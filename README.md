@@ -381,13 +381,15 @@ PUT, PATCH, DELETE, HEAD, OPTIONS and CONNECT), `status:404`, `status:4xx` or `s
 response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `xml`, `doc`,
 `binary`, `other`, or a list such as `kind:html,css`), `size:` (response) and `reqsize:` (request)
 with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `duration:` in `ms` or
-`s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https` or `tunnel` (a
-tunnel passed on without being inspected), `proto:h1`, `h2` or `quic`, `device:`, `package:`, `type:`,
+`s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https`, `ws`, `wss` or
+`tunnel` (a tunnel passed on without being inspected), `proto:h1`, `h2`, `quic` or `ws` (a
+WebSocket), `device:`, `package:`, `type:`,
 `after:"12-16 10:00:05"` and `before:"12-16 10:00:15.500"` (started at or after, or at or before, a
 time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
-response), `is:sent` (sent from the Repeater or the Intruder), `is:finding` (a passive check found
+response), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
+opened or not), `is:finding` (a passive check found
 something; see **Findings** below) and `finding:<kind>` (one kind, such as `finding:token-in-url`), `-` to leave rows out,
 quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
 the field in red and the rest still applies. Four keys look inside the messages: `body:x` (either
@@ -455,6 +457,18 @@ traffic shown as a `.aemutraffic` file (always a new file: an existing one is re
 message), **Open session…** shows a saved one read-only under the banner "Saved session: <name> —
 read-only" while live traffic keeps recording, and **Close session** goes back to it. What an
 export, copy or save did, or why it failed, shows right under these buttons.
+
+**WebSockets.** `ws://` and `wss://` connections pass through the proxy (a `wss` server's
+certificate is checked like an HTTPS server's) and show as one row each, with the scheme `ws` or
+`wss` and status 101 while open; the row ends when the socket closes (an error when it broke off
+without a close). Every message is recorded: direction, time, kind (text, binary, ping, pong,
+close and its code), size and its first 64 KiB, at most 10,000 messages and 16 MiB per flow
+(beyond that messages are counted, not kept). A message over 16 MiB ends the socket. HAR exports
+list the messages under `_webSocketMessages` (in Redact mode a message holding credentials, or
+one that isn't text, is left out with a note), and saved sessions keep them. Messages are relayed
+as they are: Intercept and Match & Replace don't apply to them, and compression
+(`permessage-deflate`) is not negotiated through the proxy. WebSockets over HTTP/2 aren't offered,
+so apps use HTTP/1.1 for them.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
@@ -1285,12 +1299,9 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **The app behind a connection is a guess.** On Research devices it is matched by time and port
   from the device's connection table; `unknown` is normal when that isn't certain.
 - **Brotli and zstd bodies are not decoded**; they show as encoded binary.
-- **WebSocket and HTTP/2 detail** come with M3b: WebSocket messages and HTTP/2 frames and streams
-  aren't shown yet.
-- **Secure WebSockets (`wss://`) fail while the proxy is on.** The proxy refuses them (501, "WebSocket
-  over TLS isn't supported through the proxy yet"), so an app's chat, live updates or other
-  real-time features stop working on the proxy. Turn the proxy off for apps that need them; wss
-  support comes with M3b. Plain `ws://` passes through.
+- **WebSocket messages and HTTP/2 detail aren't shown in the inspector yet.** WebSocket messages
+  are recorded and exported (HAR, sessions); the Messages view and the HTTP/2 view come later in
+  M3b. WebSocket messages can't be paused or edited.
 - **Snapshots from before 1.0.** Research devices now start with `-feature -WiFiPacketStream` (see
   What a capture holds). Named snapshots of a Research device saved before 1.0 were saved with the
   other network and can't be saved again under it: loading one may need a cold boot (the emulator

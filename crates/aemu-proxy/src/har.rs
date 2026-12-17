@@ -8,8 +8,14 @@
 //! `_device`, `_package` (an inferred label, `unknown` when not known),
 //! `_state`, `_origin` (`device`, `repeater` or `intruder`), `_edited`
 //! (`true` when either side was changed before it went on; the entry is
-//! what went on the wire, never the original), `_headersTruncated`. The
-//! whole file is capped at 4 GiB.
+//! what went on the wire, never the original), `_headersTruncated`. A
+//! WebSocket flow has `_webSocketMessages` as browsers write it (`type`
+//! `send` or `receive`, `time` in seconds since 1970, `opcode`, `data`:
+//! text as text, other payloads in base64), each with `_truncated` when
+//! only its first 64 KiB were kept, and `_webSocketMessagesNotKept` when
+//! messages were only counted. In Redact mode a message the rules flag, or
+//! one that isn't text (which can't be checked), is left out with a note
+//! and `"_omitted": true`. The whole file is capped at 4 GiB.
 
 use std::io::{self, Write};
 
@@ -21,6 +27,7 @@ use time::format_description::well_known::Rfc3339;
 use crate::credentials::{CredentialMode, MAX_PARAMS, Redactor, is_compressed, overlap_tail};
 use crate::flow::{BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, Header, Protocol, Side};
 use crate::store::FlowStore;
+use crate::ws::{MAX_WS_MESSAGES, WsDir, WsMessage};
 
 /// The largest HAR file written.
 pub const MAX_HAR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -336,7 +343,77 @@ fn write_entry(
     if d.headers_truncated {
         e.field("_headersTruncated", &json!(true))?;
     }
+    let ws = store.ws_page(s.id, 0, MAX_WS_MESSAGES);
+    if ws.total > 0 {
+        e.key("_webSocketMessages")?;
+        e.w.write_all(b"[")?;
+        for (i, m) in ws.messages.iter().enumerate() {
+            if i > 0 {
+                e.w.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *e.w, &ws_message_json(m, r))?;
+        }
+        e.w.write_all(b"]")?;
+        if ws.dropped > 0 {
+            e.field("_webSocketMessagesNotKept", &json!(ws.dropped))?;
+        }
+    }
     e.close()
+}
+
+/// What a WebSocket message left out in Redact mode says.
+const MESSAGE_OMITTED: &str = "[message omitted: contains credentials]";
+const MESSAGE_UNCHECKED: &str = "[message omitted: could not be checked for credentials]";
+
+/// How a message's data goes out: `None` as base64, `Some(Ok)` as text,
+/// `Some(Err(note))` left out (Redact mode).
+fn ws_message_text(m: &WsMessage, r: &Redactor<'_>) -> Option<Result<String, &'static str>> {
+    let text = if m.kind.is_text() {
+        // A text message cut at 64 KiB may end inside a character.
+        Some(String::from_utf8_lossy(&m.data).into_owned())
+    } else {
+        None
+    };
+    if !r.redacting() {
+        return text.map(Ok);
+    }
+    match text {
+        Some(t) if r.hides_body(&t) => Some(Err(MESSAGE_OMITTED)),
+        Some(t) => Some(Ok(t)),
+        None if m.data.is_empty() => Some(Ok(String::new())),
+        None => Some(Err(MESSAGE_UNCHECKED)),
+    }
+}
+
+fn ws_message_json(m: &WsMessage, r: &Redactor<'_>) -> Value {
+    let time = (m.at.unix_timestamp_nanos() as f64) / 1e9;
+    let kind = match m.dir {
+        WsDir::ToServer => "send",
+        WsDir::ToClient => "receive",
+    };
+    let mut o = serde_json::Map::new();
+    o.insert("type".into(), json!(kind));
+    o.insert("time".into(), json!(time));
+    o.insert("opcode".into(), json!(m.kind.opcode()));
+    match ws_message_text(m, r) {
+        Some(Ok(text)) => {
+            o.insert("data".into(), json!(text));
+        }
+        Some(Err(note)) => {
+            o.insert("data".into(), json!(note));
+            o.insert("_omitted".into(), json!(true));
+        }
+        None => {
+            o.insert("data".into(), json!(STANDARD.encode(&m.data)));
+        }
+    }
+    if let crate::ws::WsKind::Close(Some(code)) = m.kind {
+        o.insert("_closeCode".into(), json!(code));
+    }
+    if m.is_cut() {
+        o.insert("_truncated".into(), json!(true));
+    }
+    Value::Object(o)
 }
 
 /// Bytes read from a stored body at once (a multiple of 3, so base64
@@ -591,6 +668,16 @@ pub fn flow_credential_check(
         match plan(&src, info, &r) {
             Plan::Omit(UNCHECKED) => check.unchecked = true,
             Plan::Omit(_) => check.found = true,
+            _ => {}
+        }
+    }
+    for m in store.ws_page(id, 0, MAX_WS_MESSAGES).messages {
+        if check.both() {
+            break;
+        }
+        match ws_message_text(&m, &r) {
+            Some(Err(MESSAGE_UNCHECKED)) => check.unchecked = true,
+            Some(Err(_)) => check.found = true,
             _ => {}
         }
     }

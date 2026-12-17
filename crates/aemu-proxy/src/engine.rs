@@ -36,7 +36,7 @@ use crate::ca::{LEAF_CACHE, LeafAuthority};
 use crate::check::Checks;
 use crate::dest::Policy;
 use crate::dial::Dialer;
-use crate::handler::{FlowHandler, ListenerCtx};
+use crate::handler::{FlowHandler, ListenerCtx, WsDeps};
 use crate::handler::{SharedRules, StripHsts};
 use crate::intercept::InterceptHub;
 use crate::rules::RuleSet;
@@ -196,6 +196,9 @@ struct EngineInner {
     /// The senders' client, made on first use (its own share of server
     /// connections and its own pool).
     send_client: Mutex<Option<SendClient>>,
+    /// Whether listeners offer RFC 8441 (WebSockets over HTTP/2): never,
+    /// except in a test that checks the refusal.
+    h2_connect_protocol: AtomicBool,
 }
 
 /// A listener started beside a device's current one
@@ -333,6 +336,7 @@ impl ProxyEngine {
                 server_wait_ms: AtomicU64::new(millis(SERVER_WAIT)),
                 sends: Arc::new(Semaphore::new(MAX_SENDS_IN_FLIGHT)),
                 send_client: Mutex::new(None),
+                h2_connect_protocol: AtomicBool::new(false),
             }),
         };
         (engine, accept_rx)
@@ -439,17 +443,22 @@ impl ProxyEngine {
         );
         ctx.strip_hsts = Arc::clone(&inner.strip_hsts);
         ctx.rules = Arc::clone(&inner.rules);
+        // HTTP requests and WebSockets share the listener's server slots.
+        let slots = Arc::new(inner.server_slots());
+        ctx.ws = Some(WsDeps {
+            upstream: Arc::clone(&inner.upstream),
+            slots: Arc::clone(&slots),
+        });
         let ctx = Arc::new(ctx);
         let token = CancellationToken::new();
         let proxy = Proxy::builder()
             .with_listener(internal)
             .with_ca(ca)
-            .with_http_connector(UpstreamConnector::new(
-                Arc::clone(&inner.upstream),
-                inner.server_slots(),
-            ))
+            .with_http_connector(UpstreamConnector::new(Arc::clone(&inner.upstream), slots))
             .with_http_handler(FlowHandler::new(Arc::clone(&ctx)))
-            .with_server(server_builder())
+            .with_server(server_builder(
+                inner.h2_connect_protocol.load(Ordering::SeqCst),
+            ))
             .with_client(client_builder())
             .with_graceful_shutdown(token.clone().cancelled_owned())
             .build()
@@ -740,6 +749,15 @@ impl ProxyEngine {
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
+    /// Test knob: listeners started afterwards offer RFC 8441 (extended
+    /// CONNECT), so a test can check that a WebSocket over HTTP/2 is
+    /// refused with a reason. Off by default and in the app.
+    #[doc(hidden)]
+    pub fn set_h2_connect_protocol(&self, on: bool) {
+        self.inner.h2_connect_protocol.store(on, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: the connection budgets (engine-wide, per listener;
     /// defaults 256 and 128).
     #[doc(hidden)]
@@ -768,8 +786,13 @@ fn millis(d: Duration) -> u64 {
 
 /// The server side towards the device: header size and count caps, a
 /// header timeout (slowloris), bounded h2 streams.
-fn server_builder() -> ServerBuilder<TokioExecutor> {
+/// RFC 8441 is not offered (`h2_connect_protocol` only in a test): clients
+/// then open WebSockets over HTTP/1.1, which the proxy relays.
+fn server_builder(h2_connect_protocol: bool) -> ServerBuilder<TokioExecutor> {
     let mut b = ServerBuilder::new(TokioExecutor::new());
+    if h2_connect_protocol {
+        b.http2().enable_connect_protocol();
+    }
     b.http1()
         .title_case_headers(true)
         .preserve_header_case(true)

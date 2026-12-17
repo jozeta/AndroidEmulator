@@ -703,6 +703,7 @@ mod tests {
                 origin: Origin::Device,
                 req_edit: EditMark::default(),
                 res_edit: EditMark::default(),
+                ws_messages: 0,
             },
             req_headers: headers(req_headers),
             res_headers: headers(&[("content-type", "image/png")]),

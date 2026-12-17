@@ -535,6 +535,7 @@ mod tests {
             origin: Origin::default(),
             req_edit: Default::default(),
             res_edit: Default::default(),
+            ws_messages: 0,
         }
     }
 

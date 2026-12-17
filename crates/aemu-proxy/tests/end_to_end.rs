@@ -698,8 +698,10 @@ async fn ws_upgrade_to_a_name_resolving_to_loopback_is_refused() {
     assert_eq!(echo.hits(), 0);
 }
 
+/// A WebSocket over TLS goes to the server (checked TLS); one that isn't a
+/// WebSocket server answers as it likes, and that answer is passed on.
 #[tokio::test]
-async fn wss_upgrade_gets_501_and_no_upstream_connect() {
+async fn wss_upgrade_reaches_the_server_and_its_answer_is_passed() {
     use tokio::io::AsyncWriteExt;
     let rig = rig().await;
     let server = support::https_server(&rig.server_ca).await;
@@ -731,13 +733,11 @@ async fn wss_upgrade_gets_501_and_no_upstream_connect() {
     );
     tls.write_all(head.as_bytes()).await.unwrap();
     let reply = support::read_head(&mut tls).await;
-    assert!(reply.starts_with("HTTP/1.1 501"), "{reply}");
-    assert_eq!(server.hits(), 0);
+    assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
+    assert_eq!(server.hits(), 1);
     let flow = rig.finished_flow().await;
-    match &flow.summary.state {
-        FlowState::Error(text) => assert!(text.contains("WebSocket over TLS"), "{text}"),
-        other => panic!("expected an error, got {other:?}"),
-    }
+    assert_eq!(flow.summary.scheme, "wss");
+    assert_eq!(flow.summary.status, Some(404));
 }
 
 #[tokio::test]
@@ -882,10 +882,10 @@ async fn upstream_mode_still_refuses_a_websocket_to_loopback() {
 }
 
 #[tokio::test]
-async fn upgrades_other_than_plain_http_get_501() {
+async fn upgrades_to_other_schemes_get_501() {
     let rig = rig().await;
     let echo = support::echo_server().await;
-    for scheme in ["ws", "wss", "ftp"] {
+    for scheme in ["ftp", "gopher"] {
         let host = format!("127.0.0.1:{}", echo.port);
         let head = ws_head(&host).replacen("GET http://", &format!("GET {scheme}://"), 1);
         let (_tcp, reply) = support::raw_request(rig.port, &head).await;

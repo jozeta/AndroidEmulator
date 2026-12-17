@@ -7,10 +7,13 @@
 //! `bodies/<flow id>-req` / `bodies/<flow id>-res` (the stored raw bytes)
 //! and, for an edited side whose original body was kept,
 //! `bodies/<flow id>-req-orig` / `bodies/<flow id>-res-orig` (at most
-//! 1 MiB each). It holds only what the flows carried: no key, no
+//! 1 MiB each), and for a WebSocket flow `ws/<flow id>.jsonl` (its kept
+//! messages, one JSON object per line: time, direction, kind, close code,
+//! full size and the kept bytes in base64; at most 10 000 lines and 16 MiB
+//! of message bytes). It holds only what the flows carried: no key, no
 //! certificate, no setting. Version 2 added origins, edit marks, originals,
-//! rule names, hold outcomes and trailers to the records; a version 1 file
-//! loads with their defaults.
+//! rule names, hold outcomes, trailers and WebSocket messages to the
+//! records; a version 1 file loads with their defaults.
 //!
 //! A loaded file is hostile input (someone may have sent it). Entries are
 //! read only by those exact names, never by a name the file gives, and
@@ -36,6 +39,7 @@ use crate::flow::{
 };
 use crate::raw::MAX_EDIT_BODY;
 use crate::store::FlowStore;
+use crate::ws::{MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WsDir, WsKind, WsMessage};
 
 /// The `format` a session's manifest names.
 pub const SESSION_FORMAT: &str = "aemu-traffic";
@@ -96,6 +100,12 @@ pub struct FlowRecord {
     pub res_hold: Option<HoldOutcome>,
     #[serde(default)]
     pub trailers: Vec<Header>,
+    /// WebSocket messages seen on the flow, kept or only counted.
+    #[serde(default)]
+    pub ws_messages: u64,
+    /// The kept WebSocket messages: their own entry, not part of the line.
+    #[serde(skip)]
+    pub ws: Vec<WsMessage>,
 }
 
 impl FlowRecord {
@@ -133,6 +143,8 @@ impl FlowRecord {
             req_hold: d.req_hold,
             res_hold: d.res_hold,
             trailers: d.trailers,
+            ws_messages: 0,
+            ws: Vec::new(),
         }
     }
 
@@ -178,6 +190,8 @@ impl fmt::Debug for FlowRecord {
             .field("req_hold", &self.req_hold)
             .field("res_hold", &self.res_hold)
             .field("trailers", &self.trailers)
+            .field("ws_messages", &self.ws_messages)
+            .field("ws", &format_args!("<{} kept>", self.ws.len()))
             .finish()
     }
 }
@@ -223,6 +237,8 @@ pub(crate) struct Caps {
     pub body: u64,
     /// One original body entry.
     pub original: u64,
+    /// One flow's WebSocket messages entry.
+    pub ws: u64,
     /// Uncompressed bytes of all entries together.
     pub total: u64,
     /// The session file itself.
@@ -243,6 +259,8 @@ impl Default for Caps {
             line: 1024 * 1024,
             body: 64 * 1024 * 1024,
             original: MAX_EDIT_BODY as u64,
+            // 16 MiB of kept bytes in base64, and 10 000 lines' fields.
+            ws: 32 * 1024 * 1024,
             total: 4 * 1024 * 1024 * 1024,
             // The total, the central directory's budget and some slack.
             file: 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK,
@@ -310,6 +328,65 @@ fn original_name(file_id: u64, side: Side) -> String {
     format!("bodies/{file_id}-{}-orig", side_name(side))
 }
 
+fn ws_name(file_id: u64) -> String {
+    format!("ws/{file_id}.jsonl")
+}
+
+/// One line of `ws/<id>.jsonl`.
+#[derive(Serialize, Deserialize)]
+struct WsLine {
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    dir: WsDir,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<u16>,
+    len: u64,
+    /// The kept bytes, standard base64.
+    data: String,
+}
+
+impl WsLine {
+    fn of(m: &WsMessage) -> WsLine {
+        use base64::Engine as _;
+        let code = match m.kind {
+            WsKind::Close(code) => code,
+            _ => None,
+        };
+        WsLine {
+            at: m.at,
+            dir: m.dir,
+            kind: m.kind.label().into(),
+            code,
+            len: m.len,
+            data: base64::engine::general_purpose::STANDARD.encode(&m.data),
+        }
+    }
+
+    /// The message, when the line is within the caps (kept bytes at most
+    /// `MAX_WS_MESSAGE_KEPT` and no more than its size) and names a kind.
+    fn message(self) -> Option<WsMessage> {
+        use base64::Engine as _;
+        // Base64 of the largest kept part, so decoding stays bounded.
+        if self.data.len() > MAX_WS_MESSAGE_KEPT.div_ceil(3) * 4 {
+            return None;
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(self.data.as_bytes())
+            .ok()?;
+        if data.len() > MAX_WS_MESSAGE_KEPT || data.len() as u64 > self.len {
+            return None;
+        }
+        Some(WsMessage {
+            at: self.at,
+            dir: self.dir,
+            kind: WsKind::from_label(&self.kind, self.code)?,
+            len: self.len,
+            data,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: String,
@@ -365,6 +442,7 @@ fn write_session(
     let mut flows = Budget { left: caps.flows };
     let mut bodies = Vec::new();
     let mut originals = Vec::new();
+    let mut sockets = Vec::new();
     zip.start_file(FLOWS, options).map_err(zip_write_error)?;
     for &id in ids {
         let Some(detail) = store.detail(id) else {
@@ -386,8 +464,13 @@ fn write_session(
                 originals.push((id, side));
             }
         }
-        let mut line = serde_json::to_vec(&FlowRecord::from_detail(detail))
-            .map_err(|e| SessionError::Io(e.to_string()))?;
+        let ws = store.ws_page(id, 0, 0);
+        if ws.kept > 0 {
+            sockets.push(id);
+        }
+        let mut record = FlowRecord::from_detail(detail);
+        record.ws_messages = ws.total;
+        let mut line = serde_json::to_vec(&record).map_err(|e| SessionError::Io(e.to_string()))?;
         line.push(b'\n');
         flows.spend(line.len() as u64, "the flow list")?;
         total.spend(line.len() as u64, "the whole file")?;
@@ -428,6 +511,22 @@ fn write_session(
         zip.start_file(original_name(id.0, side), options)
             .map_err(zip_write_error)?;
         zip.write_all(&body).map_err(io_error)?;
+    }
+    for id in sockets {
+        // A flow dropped meanwhile (the live store) has none any more.
+        let page = store.ws_page(id, 0, MAX_WS_MESSAGES);
+        if page.messages.is_empty() {
+            continue;
+        }
+        zip.start_file(ws_name(id.0), options)
+            .map_err(zip_write_error)?;
+        for m in &page.messages {
+            let mut line =
+                serde_json::to_vec(&WsLine::of(m)).map_err(|e| SessionError::Io(e.to_string()))?;
+            line.push(b'\n');
+            total.spend(line.len() as u64, "the whole file")?;
+            zip.write_all(&line).map_err(io_error)?;
+        }
     }
     let out = zip.finish().map_err(zip_write_error)?;
     let file = out.into_inner().map_err(|e| io_error(e.into_error()))?;
@@ -757,6 +856,32 @@ fn load_from<R: Read + Seek>(
             bytes.shrink_to_fit();
             original.body = Some(bytes);
         }
+        // The flow's WebSocket messages, within the same budget.
+        let Some(index) = archive.index_for_name(&ws_name(file_id)) else {
+            continue;
+        };
+        let (cap, what) = reads.cap(caps.ws, "a WebSocket message list");
+        let entry = archive.by_index(index).map_err(corrupt)?;
+        if entry.size() > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        let mut counted = Counted {
+            inner: entry.take(cap + 1),
+            n: 0,
+        };
+        let (messages, bad, used) = read_ws_lines(
+            &mut io::BufReader::new(&mut counted),
+            caps.line,
+            limits.max_meta.saturating_sub(meta),
+        )
+        .map_err(corrupt)?;
+        if counted.n > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        reads.spend(counted.n);
+        skipped += bad;
+        meta += used;
+        record.ws = messages;
     }
 
     let body_cap = caps.body;
@@ -792,6 +917,51 @@ fn load_from<R: Read + Seek>(
     ))
 }
 
+/// The messages of one `ws/<id>.jsonl`, how many lines were left out (too
+/// long, not a message, over a cap, or beyond `room` bytes of memory) and
+/// the memory the kept ones take. At most `MAX_WS_MESSAGES` messages and
+/// `MAX_WS_KEPT` bytes are kept; blank lines are passed over.
+fn read_ws_lines(
+    reader: &mut impl BufRead,
+    max_line: usize,
+    room: usize,
+) -> io::Result<(Vec<WsMessage>, usize, usize)> {
+    let mut messages: Vec<WsMessage> = Vec::new();
+    let mut skipped = 0;
+    let mut kept_bytes = 0usize;
+    let mut used = 0usize;
+    let mut buf = Vec::new();
+    while let Some(too_long) = read_line_capped(reader, &mut buf, max_line)? {
+        if too_long {
+            skipped += 1;
+            continue;
+        }
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Some(m) = serde_json::from_slice::<WsLine>(&buf)
+            .ok()
+            .and_then(WsLine::message)
+        else {
+            skipped += 1;
+            continue;
+        };
+        let cost = std::mem::size_of::<WsMessage>() + m.data.len();
+        if messages.len() >= MAX_WS_MESSAGES
+            || kept_bytes + m.data.len() > MAX_WS_KEPT
+            || used + cost > room
+        {
+            skipped += 1;
+            continue;
+        }
+        kept_bytes += m.data.len();
+        used += cost;
+        messages.push(m);
+    }
+    messages.shrink_to_fit();
+    Ok((messages, skipped, used))
+}
+
 /// Entries whose names are none of ours (never opened; counted).
 fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> usize {
     archive
@@ -806,6 +976,15 @@ fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> usize {
 fn is_our_name(name: &[u8]) -> bool {
     if name == MANIFEST.as_bytes() || name == FLOWS.as_bytes() {
         return true;
+    }
+    if let Some(id) = name
+        .strip_prefix(b"ws/")
+        .and_then(|rest| rest.strip_suffix(b".jsonl"))
+    {
+        return std::str::from_utf8(id)
+            .ok()
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_some_and(|id| ws_name(id).as_bytes() == name);
     }
     let Some(rest) = name.strip_prefix(b"bodies/") else {
         return false;
@@ -1096,6 +1275,8 @@ mod tests {
             req_hold: None,
             res_hold: None,
             trailers: vec![],
+            ws_messages: 0,
+            ws: vec![],
         }
     }
 
@@ -2319,5 +2500,95 @@ mod tests {
         assert_eq!(with_body, 2);
         assert!(kept.iter().all(|d| d.req_original.is_some()), "heads stay");
         assert!(store.shutdown(WAIT));
+    }
+
+    fn ws_line(kind: &str, len: u64, data: &[u8]) -> String {
+        use base64::Engine as _;
+        format!(
+            "{{\"at\":\"2026-12-16T10:00:00.5Z\",\"dir\":\"to_client\",\"kind\":\"{kind}\",\"len\":{len},\"data\":\"{}\"}}",
+            base64::engine::general_purpose::STANDARD.encode(data)
+        )
+    }
+
+    #[test]
+    fn ws_entry_lines_are_checked_one_by_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(2);
+        let mut rec = record(1);
+        rec.scheme = "wss".into();
+        rec.ws_messages = 9;
+        let flows = format!("{}\n", line(&rec));
+        let too_long = vec![b'x'; MAX_WS_MESSAGE_KEPT + 1];
+        let ws = [
+            ws_line("text", 5, b"hello"),
+            "not json".to_string(),
+            ws_line("frame", 1, b"x"),
+            // More kept than the message's size.
+            ws_line("binary", 1, b"xy"),
+            ws_line("binary", too_long.len() as u64, &too_long),
+            String::new(),
+            ws_line("close", 2, b""),
+        ]
+        .join("\n");
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("ws/1.jsonl", ws.as_bytes()),
+        ]);
+        let path = write_file(tmp.path(), "ws.aemutraffic", &zip);
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(report.skipped, 4);
+        let id = store.ids()[0];
+        let page = store.ws_page(id, 0, 100);
+        assert_eq!(page.kept, 2);
+        assert_eq!((page.total, page.dropped), (9, 7));
+        assert_eq!(page.messages[0].kind, WsKind::Text);
+        assert_eq!(page.messages[0].data, b"hello");
+        assert_eq!(page.messages[1].kind, WsKind::Close(None));
+        assert_eq!(rows(&store)[0].ws_messages, 9);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn ws_entry_over_its_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(2);
+        let flows = format!("{}\n", line(&record(1)));
+        let ws = format!("{}\n", ws_line("text", 5, b"hello")).repeat(10);
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("ws/1.jsonl", ws.as_bytes()),
+        ]);
+        let path = write_file(tmp.path(), "big.aemutraffic", &zip);
+        let caps = Caps {
+            ws: 64,
+            ..Caps::default()
+        };
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // Within the cap it loads.
+        let (store, _) = load(&path, tmp.path()).unwrap();
+        assert_eq!(store.ws_page(store.ids()[0], 0, 100).kept, 10);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn ws_entries_are_ours_only_by_exact_name() {
+        assert!(is_our_name(b"ws/1.jsonl"));
+        assert!(is_our_name(b"ws/18446744073709551615.jsonl"));
+        for name in [
+            &b"ws/01.jsonl"[..],
+            b"ws/1.json",
+            b"ws/../1.jsonl",
+            b"ws/.jsonl",
+            b"ws/1.jsonl/x",
+            b"/ws/1.jsonl",
+            b"ws/-1.jsonl",
+        ] {
+            assert!(!is_our_name(name), "{}", String::from_utf8_lossy(name));
+        }
     }
 }

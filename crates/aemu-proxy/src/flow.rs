@@ -247,6 +247,9 @@ pub struct FlowSummary {
     /// (the flow then shows what was sent; the original is in the detail).
     pub req_edit: EditMark,
     pub res_edit: EditMark,
+    /// WebSocket messages seen on this flow (kept or only counted; at most
+    /// `u32::MAX`). Non-zero only for a WebSocket.
+    pub ws_messages: u32,
 }
 
 impl FlowSummary {
@@ -291,6 +294,7 @@ impl fmt::Debug for FlowSummary {
             .field("origin", &self.origin)
             .field("req_edit", &self.req_edit)
             .field("res_edit", &self.res_edit)
+            .field("ws_messages", &self.ws_messages)
             .finish()
     }
 }
@@ -461,6 +465,7 @@ mod tests {
             origin: Origin::Device,
             req_edit: EditMark::default(),
             res_edit: EditMark::default(),
+            ws_messages: 0,
         }
     }
 

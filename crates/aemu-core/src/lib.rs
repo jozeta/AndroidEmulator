@@ -76,6 +76,12 @@ pub use aemu_proxy::{
 /// saves and loads them through `ProxyCommand`.
 pub use aemu_proxy::{LoadReport, SessionError, load_session, save_session};
 pub use aemu_proxy::{MAX_SEND_TIMEOUT, SendTarget};
+/// Recorded WebSocket messages (the Messages view reads them with
+/// `FlowStore::ws_page`).
+pub use aemu_proxy::{
+    MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WS_MAX_MESSAGE, WsDir, WsKind, WsMessage,
+    WsPage,
+};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
@@ -103,7 +109,7 @@ pub use findings::{
 pub use flowquery::{
     BodyText, COMMON_METHODS, ContentQuery, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FindingTag,
     FlowContent, FlowFacts, FlowKind, FlowQuery, FlowToken, MAX_SEARCH_BYTES, NoFacts, SortKey,
-    flow_kind, flow_query_help, flow_token, request_kind, sort_flows,
+    flow_kind, flow_query_help, flow_token, is_websocket, request_kind, sort_flows,
 };
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;

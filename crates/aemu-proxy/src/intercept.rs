@@ -755,6 +755,7 @@ mod tests {
             origin: Origin::Device,
             req_edit: EditMark::default(),
             res_edit: EditMark::default(),
+            ws_messages: 0,
         }
     }
 

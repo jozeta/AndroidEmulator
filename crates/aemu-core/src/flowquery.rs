@@ -17,15 +17,18 @@
 //!   `>`, `>=`, `<`, `<=` or `=` (the default), units `b`, `k`/`kb`,
 //!   `m`/`mb` (1024-based). `duration:>500` in `ms` (the default) or `s`;
 //!   a flow without a duration never matches.
-//! - `scheme:http|https|tunnel` (`tunnel`: a CONNECT tunnel that was
-//!   relayed without being inspected); `proto:h1|h2|quic`.
+//! - `scheme:http|https|ws|wss|tunnel` (`tunnel`: a CONNECT tunnel that
+//!   was relayed without being inspected); `proto:h1|h2|quic|ws` (`ws`: a
+//!   WebSocket, plain or over TLS).
 //! - `is:error` (the exchange failed in the proxy or upstream),
 //!   `is:tls-rejected` (the app refused our certificate), `is:tunnel` (a
 //!   CONNECT tunnel whose TLS was decrypted; the live proxy records only
 //!   its requests, so this finds such rows in opened sessions; see
 //!   [`is_decrypted_tunnel`]).
 //! - `is:edited` (a rule or the owner changed the request or response),
-//!   `is:sent` (the owner sent it from the Repeater or the Intruder).
+//!   `is:sent` (the owner sent it from the Repeater or the Intruder),
+//!   `is:websocket` (a WebSocket upgrade, whether it opened or not; see
+//!   [`is_websocket`]).
 //! - `is:finding` (a passive check found something) and `finding:<kind>`
 //!   (`FindingKind::id`, e.g. `finding:token-in-url`): decided by the
 //!   [`FlowFacts`] source; a flow not checked yet has none.
@@ -311,6 +314,7 @@ enum Test {
     Tunnel,
     Edited,
     Sent,
+    WebSocket,
     /// Text in the body or headers; decided by [`ContentQuery`].
     Content(ContentTest),
     /// `is:finding` (`None`: any kind) or `finding:<kind-id>`; decided by
@@ -507,6 +511,7 @@ enum Proto {
     H1,
     H2,
     Quic,
+    Ws,
 }
 
 const KEYS: [&str; 21] = [
@@ -517,14 +522,21 @@ const KEYS: [&str; 21] = [
 /// The keys the filter knows (for its help).
 pub const FLOW_QUERY_KEYS: [&str; 21] = KEYS;
 /// What `is:` takes.
-pub const FLOW_IS_VALUES: [&str; 6] = [
+pub const FLOW_IS_VALUES: [&str; 7] = [
     "error",
     "tls-rejected",
     "tunnel",
     "edited",
     "sent",
+    "websocket",
     "finding",
 ];
+
+/// Whether `s` is a WebSocket: an upgrade recorded as `ws` or `wss`
+/// (opened, refused or failed), or a flow that carried messages.
+pub fn is_websocket(s: &FlowSummary) -> bool {
+    s.scheme.eq_ignore_ascii_case("ws") || s.scheme.eq_ignore_ascii_case("wss") || s.ws_messages > 0
+}
 
 /// Whether `s` is a CONNECT tunnel whose TLS was decrypted: it ended
 /// normally and is not a raw (uninspected) tunnel. A rejected (`TlsRejected`), refused
@@ -580,9 +592,12 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                 ),
                 "scheme" => (
                     "scheme:http".into(),
-                    "http, https or tunnel (relayed without being inspected)",
+                    "http, https, ws, wss or tunnel (relayed without being inspected)",
                 ),
-                "proto" => ("proto:h2".into(), "h1 (HTTP/1.1), h2 (HTTP/2) or quic"),
+                "proto" => (
+                    "proto:h2".into(),
+                    "h1 (HTTP/1.1), h2 (HTTP/2), quic or ws (a WebSocket)",
+                ),
                 "device" => ("device:Pixel".into(), "text in the device's name"),
                 "package" => (
                     "package:com.example.app".into(),
@@ -595,7 +610,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("is:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder; has a passive finding",
+                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder; a WebSocket; has a passive finding",
                 ),
                 "finding" => (
                     "finding:token-in-url  finding:cleartext".into(),
@@ -766,6 +781,7 @@ impl Test {
             Test::After(from) => crate::timeline::local_log_ms(s.started) >= *from,
             Test::Before(to) => crate::timeline::local_log_ms(s.started) <= *to,
             Test::Scheme(v) => s.scheme.eq_ignore_ascii_case(v),
+            Test::Proto(Proto::Ws) => is_websocket(s),
             Test::Proto(p) => match (s.transport, s.protocol) {
                 (Transport::Udp, _) => *p == Proto::Quic,
                 (_, Some(Protocol::Http2)) => *p == Proto::H2,
@@ -777,6 +793,7 @@ impl Test {
             Test::Tunnel => is_decrypted_tunnel(s),
             Test::Edited => s.req_edit.is_edited() || s.res_edit.is_edited(),
             Test::Sent => s.origin != Origin::Device,
+            Test::WebSocket => is_websocket(s),
             // Decided on the content or the findings, never on the summary.
             Test::Content(_) | Test::Finding(_) => false,
         }
@@ -955,14 +972,15 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
         "after" => Test::After(parse_query_time_ms(value).ok_or(TIME_HELP)?),
         "before" => Test::Before(parse_query_time_ms(value).ok_or(TIME_HELP)?),
         "scheme" => match lower.as_str() {
-            "http" | "https" | "tunnel" => Test::Scheme(lower),
-            _ => return Err("scheme is http, https or tunnel".into()),
+            "http" | "https" | "ws" | "wss" | "tunnel" => Test::Scheme(lower),
+            _ => return Err("scheme is http, https, ws, wss or tunnel".into()),
         },
         "proto" => Test::Proto(match lower.as_str() {
             "h1" => Proto::H1,
             "h2" => Proto::H2,
             "quic" => Proto::Quic,
-            _ => return Err("proto is h1, h2 or quic".into()),
+            "ws" => Proto::Ws,
+            _ => return Err("proto is h1, h2, quic or ws".into()),
         }),
         "is" => match lower.as_str() {
             "error" => Test::Error,
@@ -970,6 +988,7 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             "tunnel" => Test::Tunnel,
             "edited" => Test::Edited,
             "sent" => Test::Sent,
+            "websocket" => Test::WebSocket,
             "finding" => Test::Finding(None),
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
         },
@@ -1116,6 +1135,7 @@ mod tests {
             origin: aemu_proxy::Origin::Device,
             req_edit: aemu_proxy::EditMark::default(),
             res_edit: aemu_proxy::EditMark::default(),
+            ws_messages: 0,
         }
     }
 
@@ -1504,6 +1524,28 @@ mod tests {
         assert!(!q("proto:h1").matches(&r));
         assert_eq!(errs("scheme:ftp").len(), 1);
         assert_eq!(errs("proto:h3").len(), 1);
+    }
+
+    #[test]
+    fn websocket_keys() {
+        let mut r = flow("/chat", None);
+        assert!(!q("is:websocket").matches(&r) && !q("proto:ws").matches(&r));
+        assert!(q("-is:websocket").matches(&r));
+        // An upgrade the server refused: no messages, still a WebSocket.
+        r.scheme = "wss".into();
+        r.status = Some(403);
+        assert!(q("is:websocket").matches(&r));
+        assert!(q("proto:ws").matches(&r));
+        assert!(q("scheme:wss").matches(&r) && !q("scheme:ws").matches(&r));
+        assert!(q("proto:h1").matches(&r), "it is HTTP/1.1 all the same");
+        r.scheme = "ws".into();
+        assert!(q("scheme:ws").matches(&r) && q("is:websocket").matches(&r));
+        // Messages make one too, whatever the scheme says.
+        r.scheme = "https".into();
+        r.ws_messages = 3;
+        assert!(q("is:websocket").matches(&r) && q("proto:ws").matches(&r));
+        assert!(!q("-proto:ws").matches(&r));
+        assert!(errs("is:websocket").is_empty() && errs("scheme:wss").is_empty());
     }
 
     /// A CONNECT row as the proxy records it (`scheme`, `state`).

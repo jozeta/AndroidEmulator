@@ -120,9 +120,17 @@ pub(crate) struct Upstream {
     /// [`RESPONSE_TIMEOUT`] in milliseconds (shared with the connectors).
     response_timeout_ms: Arc<AtomicU64>,
     cfg: RwLock<UpstreamConfig>,
-    /// The built connector, or why the configuration can't be used (then
-    /// every connection fails with that text: fail closed).
-    built: RwLock<Arc<Result<HttpsConnector<Route>, String>>>,
+    /// The built connector and WebSocket TLS, or why the configuration
+    /// can't be used (then every connection fails with that text: fail
+    /// closed).
+    built: RwLock<Arc<Result<Built, String>>>,
+}
+
+/// What one configuration builds: the connector for HTTP(S) and the TLS
+/// setup for WebSocket servers (the same verifier, ALPN `http/1.1`).
+pub(crate) struct Built {
+    https: HttpsConnector<Route>,
+    ws_tls: Arc<ClientConfig>,
 }
 
 impl Upstream {
@@ -168,8 +176,20 @@ impl Upstream {
             .store(millis(timeout), Ordering::Relaxed);
     }
 
-    fn current(&self) -> Arc<Result<HttpsConnector<Route>, String>> {
+    fn current(&self) -> Arc<Result<Built, String>> {
         Arc::clone(&self.built.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// TLS for a WebSocket server: the configuration's verifier (OS trust,
+    /// the upstream CA, or "accept invalid"), with ALPN `http/1.1` only.
+    /// WebSockets never go through the upstream proxy (they connect to
+    /// checked addresses), but use the same server checks. `Err` is the
+    /// reason the settings can't be used.
+    pub(crate) fn ws_tls(&self) -> Result<Arc<ClientConfig>, String> {
+        match self.current().as_ref() {
+            Ok(built) => Ok(Arc::clone(&built.ws_tls)),
+            Err(e) => Err(format!("Upstream settings: {e}")),
+        }
     }
 }
 
@@ -200,7 +220,7 @@ fn build(
     os_trust: bool,
     policy: &Arc<Policy>,
     response_timeout_ms: &Arc<AtomicU64>,
-) -> Result<HttpsConnector<Route>, String> {
+) -> Result<Built, String> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = match &cfg.extra_roots_pem {
         None => Vec::new(),
@@ -257,12 +277,18 @@ fn build(
             ))
         }
     };
-    Ok(hyper_rustls::HttpsConnectorBuilder::new()
+    let mut ws_tls = tls.clone();
+    ws_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(route))
+        .wrap_connector(route);
+    Ok(Built {
+        https,
+        ws_tls: Arc::new(ws_tls),
+    })
 }
 
 /// An IPv6 literal in brackets, as a URI needs it.
@@ -292,7 +318,7 @@ impl ServerSlots {
     }
 
     /// Both permits, waiting at most `wait`.
-    async fn acquire(&self) -> Result<[OwnedSemaphorePermit; 2], BoxError> {
+    pub(crate) async fn acquire(&self) -> Result<[OwnedSemaphorePermit; 2], BoxError> {
         let listener = Arc::clone(&self.listener);
         let total = Arc::clone(&self.total);
         let both = async move {
@@ -464,10 +490,12 @@ pub(crate) struct UpstreamConnector {
 }
 
 impl UpstreamConnector {
-    pub fn new(up: Arc<Upstream>, slots: ServerSlots) -> UpstreamConnector {
+    /// The connector, taking its server connections from `slots` (shared
+    /// with the listener's WebSockets when given as an `Arc`).
+    pub fn new(up: Arc<Upstream>, slots: impl Into<Arc<ServerSlots>>) -> UpstreamConnector {
         UpstreamConnector {
             up,
-            slots: Arc::new(slots),
+            slots: slots.into(),
         }
     }
 }
@@ -497,7 +525,7 @@ impl Service<Uri> for UpstreamConnector {
         Box::pin(async move {
             checked?;
             let mut https = match current.as_ref() {
-                Ok(https) => https.clone(),
+                Ok(built) => built.https.clone(),
                 Err(e) => return Err(format!("Upstream settings: {e}").into()),
             };
             let permits = slots.acquire().await?;
@@ -580,20 +608,27 @@ impl Service<Uri> for TcpConnect {
                         .collect()
                 }
             };
-            let mut last: Option<BoxError> = None;
-            for addr in addrs {
-                match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-                    Ok(Ok(tcp)) => {
-                        let _ = tcp.set_nodelay(true);
-                        return Ok(TokioIo::new(Watched::new(tcp, timeout)));
-                    }
-                    Ok(Err(e)) => last = Some(Box::new(e)),
-                    Err(_) => last = Some("The connection timed out".into()),
-                }
-            }
-            Err(last.unwrap_or_else(|| "The name has no address".into()))
+            let tcp = connect_first(addrs).await?;
+            Ok(TokioIo::new(Watched::new(tcp, timeout)))
         })
     }
+}
+
+/// A TCP connection to the first of `addrs` that answers, in order, each
+/// within the connect timeout. The addresses must already be checked.
+pub(crate) async fn connect_first(addrs: Vec<SocketAddr>) -> Result<TcpStream, BoxError> {
+    let mut last: Option<BoxError> = None;
+    for addr in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last = Some(Box::new(e)),
+            Err(_) => last = Some("The connection timed out".into()),
+        }
+    }
+    Err(last.unwrap_or_else(|| "The name has no address".into()))
 }
 
 /// Accepts any server certificate; signatures are still checked. Used only

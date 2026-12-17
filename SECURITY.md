@@ -281,8 +281,8 @@ with leaf certificates signed by the device's CA.
   refused with 403 and recorded as refused. Without an upstream proxy, names are resolved by the
   proxy itself, a failed or slow lookup is refused (fail closed), and every address is checked
   before it connects. Every CONNECT and every WebSocket upgrade is resolved and checked by the
-  proxy before it is answered, with or without an upstream proxy, because hudsucker connects raw
-  tunnels (neither TLS nor HTTP inside) and WebSocket upgrades itself. It is pointed at a
+  proxy before it is answered, with or without an upstream proxy. hudsucker connects raw
+  tunnels (neither TLS nor HTTP inside) itself, so a CONNECT is pointed at a
   one-shot loopback port of the proxy instead of the server, which connects to the checked
   addresses (at most four, IPv4 first, the next one when one fails, each checked again, 20 seconds
   in all) and never looks the name up again. That port is open only while needed, at most 10
@@ -295,16 +295,32 @@ with leaf certificates signed by the device's CA.
   recorded as Complete. Once one side of a relayed dial has finished, it is cut when no byte has
   moved either way for 30 seconds; any relayed dial is cut after 5 minutes without a byte. At
   most 512 dials are open over the whole engine (256 per listener), and one connection holds at
-  most 16 tunnels and 16 WebSocket dials; beyond that the request gets 503 and an error flow. A raw tunnel to the check host is refused. Raw tunnels are recorded as
+  most 16 tunnels; beyond that the request gets 503 and an error flow. A raw tunnel to the check host is refused. Raw tunnels are recorded as
   "Tunnel (not inspected)" flows when they end or their connection closes, and as errors when no
   address could be reached, the port wasn't used in time, the client closed before the server was
-  reached, or the tunnel closed without carrying any data. WebSocket upgrades pass only for
-  `http://` targets (any other scheme, including WebSocket over TLS, gets 501), and only when
-  they are valid (HTTP/1.1, a key, version 13; otherwise 400 and no dial).
+  reached, or the tunnel closed without carrying any data.
+- **WebSockets** (`ws://` and `wss://`, plain or inside a tunnel) are answered by the proxy
+  itself, never by hudsucker's WebSocket code: only valid upgrades (HTTP/1.1, a key, version 13;
+  otherwise 400) for `http`, `https`, `ws` or `wss` URLs (any other scheme gets 501). The name is
+  resolved and checked like a CONNECT's, the proxy connects to those addresses itself (the next
+  one when one fails), and `wss` uses the same server certificate checks as HTTPS (OS trust, the
+  upstream CA, or "accept invalid"), with ALPN `http/1.1`; an untrusted server is an error flow
+  and the device gets 502. Each open WebSocket holds one of the listener's server connections
+  (503 when none is free in 10 seconds) until it ends. `Sec-WebSocket-Extensions` is removed
+  from the device's request, so no compression is negotiated; the key and the subprotocol pass
+  unchanged, so the device checks the server's answer itself, and a server that refuses the
+  upgrade has its answer passed on. Messages and frames are limited to 16 MiB (a larger one ends
+  the socket as an error flow). Every message is recorded (direction, time, kind, size and its
+  first 64 KiB), at most 10,000 messages and 16 MiB per flow and within the store's metadata
+  budget; beyond that messages are counted, not kept. Message data is never logged and never in
+  `Debug` output. When one side fails the other is closed with it; after a close the other side
+  has 5 seconds to answer; stopping the listener ends its WebSockets. Messages are never held or
+  rewritten (Intercept and Match & Replace skip them). WebSockets over HTTP/2 (RFC 8441) are never
+  offered (clients then use HTTP/1.1); one that arrives anyway is refused with 501 and a reason.
 - **With an upstream proxy**, plain HTTP and intercepted HTTPS requests go through it and their
   names are resolved by it (the literal and numeric checks still apply), but the CONNECT that
   carries HTTPS is still resolved and checked locally first, so a name that doesn't resolve on
-  this computer is refused. Raw tunnels and WebSocket upgrades don't use the upstream proxy: they
+  this computer is refused. Raw tunnels and WebSockets don't use the upstream proxy: they
   connect directly to the locally checked addresses.
 - **Host LAN addresses are not refused.** Services the host exposes on its LAN addresses (for
   example 192.168.x.y) are reachable through the proxy like any other server.

@@ -12,7 +12,9 @@
 //! statuses only. Recorded flows go
 //! out as HAR or a cURL command, with credentials masked on request, and
 //! are saved and loaded as session files (a loaded file is hostile input:
-//! read by exact entry names, capped, into a read-only store).
+//! read by exact entry names, capped, into a read-only store). WebSockets
+//! are relayed by the proxy itself (see `ws`): connected to checked
+//! addresses, their messages recorded within per-flow caps.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod body;
@@ -36,6 +38,7 @@ mod spill;
 mod store;
 mod tee;
 mod upstream;
+mod ws;
 
 pub use body::BodySink;
 pub use check::CHECK_HOST;
@@ -85,3 +88,7 @@ pub use session::{
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
 pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};
+pub use ws::{
+    MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WS_MAX_MESSAGE, WsDir, WsKind, WsMessage,
+    WsPage,
+};

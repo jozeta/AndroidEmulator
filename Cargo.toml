@@ -95,8 +95,12 @@ rustls-platform-verifier = "0.7"
 # hudsucker's tokio-graceful/loom, base64 0.22 through tonic).
 serde_json = "1"
 base64 = "0.22"
-# The proxy's end-to-end tests (a local TLS server); already in the graph.
+# TLS to WebSocket servers (aemu-proxy) and the proxy's end-to-end tests (a
+# local TLS server); already in the graph through hudsucker.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# WebSocket framing for the proxy's relay (aemu-proxy), over sockets we
+# upgrade and connect ourselves; already in the graph through hudsucker.
+tokio-tungstenite = { version = "0.30", default-features = false }
 # The Traffic inspector's image preview (aemu-app): PNG and JPEG only, decoded
 # on a click with size limits. `png` is already built through eframe; `jpeg`
 # adds zune-jpeg.

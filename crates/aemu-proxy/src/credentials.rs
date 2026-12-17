@@ -422,6 +422,7 @@ pub(crate) mod tests {
                 origin: Origin::Device,
                 req_edit: EditMark::default(),
                 res_edit: EditMark::default(),
+                ws_messages: 0,
             },
             req_headers: hs(req),
             res_headers: hs(res),

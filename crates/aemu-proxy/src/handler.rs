@@ -9,8 +9,11 @@
 //! Bodies are teed raw into the store as sent. Destinations on the host
 //! itself are refused, and an edit never changes where a request goes. An
 //! intercepted TLS connection that sends no request within the timer, or is
-//! closed by the client first, becomes a `TlsRejected` flow. Logs carry the
-//! host and status only, never headers, bodies or paths.
+//! closed by the client first, becomes a `TlsRejected` flow. A WebSocket
+//! upgrade is answered here (see `ws`): never held, never rewritten by
+//! rules, connected to checked addresses also in upstream mode; over
+//! HTTP/2 (RFC 8441) it is refused with a reason. Logs carry the host and
+//! status only, never headers, bodies, paths or messages.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
@@ -26,6 +29,7 @@ use hudsucker::hyper::{Request, Response};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 use rustls::server::ClientHello;
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
 use crate::check::{self, Checks, is_check_host};
 use crate::collect::{Collected, collect_capped, keeping, resume, with_trailers};
@@ -46,7 +50,8 @@ use crate::raw::{
 use crate::rules::{BodySkip, EditableMessage, RuleOutcome, RuleSet, RuleSide};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
-use crate::upstream::{ServerBusy, is_response_timeout};
+use crate::upstream::{ServerBusy, ServerSlots, Upstream, is_response_timeout};
+use crate::ws::{self, Answer, Socket};
 
 /// The label a `TlsRejected` flow is shown with, picked when drawn from the
 /// device's current trust: on Android 17 (API 37) and later with our CA in
@@ -85,10 +90,21 @@ pub(crate) struct ListenerCtx {
     next_token: AtomicU64,
     /// This listener's pinned dials (its share of the engine's).
     dial_share: Arc<AtomicUsize>,
+    /// What WebSockets connect with (the engine sets it; without it an
+    /// upgrade gets 503).
+    pub ws: Option<WsDeps>,
+    /// Cancelled when the listener stops: its open WebSockets end.
+    ws_cancel: CancellationToken,
 }
 
-/// Tunnels, and upgrade slots, one connection may hold at once (the h2
-/// stream limit).
+/// The upstream settings (for `wss` server checks) and the listener's
+/// server slots (one held per open WebSocket).
+pub(crate) struct WsDeps {
+    pub upstream: Arc<Upstream>,
+    pub slots: Arc<ServerSlots>,
+}
+
+/// Tunnels one connection may hold at once (the h2 stream limit).
 const MAX_TUNNELS: usize = 16;
 
 #[derive(Debug)]
@@ -96,9 +112,6 @@ struct Conn {
     id: u64,
     /// CONNECTs on this connection not (yet) inspected, by tunnel id.
     tunnels: HashMap<u64, Tunnel>,
-    /// The pinned dial of the latest WebSocket upgrade per request stream:
-    /// the connection itself (`None`) or a tunnel.
-    upgrades: HashMap<Option<u64>, Dial>,
 }
 
 /// A CONNECT on a connection. Dropping it drops its dial's handle (which
@@ -124,8 +137,13 @@ struct TunnelRef {
     pinned: String,
 }
 
-const WSS_TEXT: &str = "WebSocket over TLS isn't supported through the proxy yet";
-const UPGRADE_SCHEME_TEXT: &str = "The proxy passes WebSocket upgrades only for http:// URLs";
+const UPGRADE_SCHEME_TEXT: &str =
+    "The proxy passes WebSocket upgrades only for http, https, ws and wss URLs";
+/// The error of a WebSocket over HTTP/2 (RFC 8441), which the proxy never
+/// offers (clients then use HTTP/1.1).
+const H2_WS_TEXT: &str =
+    "WebSockets over HTTP/2 aren't passed by the proxy; the app can use HTTP/1.1 instead";
+const WS_BUSY_TEXT: &str = "Too many server connections at once";
 const BAD_UPGRADE_TEXT: &str = "Not a valid WebSocket upgrade (HTTP/1.1, key and version 13)";
 const CHECK_TUNNEL_TEXT: &str = "The proxy refused it: a tunnel to the check host that isn't TLS";
 const UNUSED_TUNNEL_TEXT: &str = "The tunnel closed before the proxy connected it";
@@ -214,6 +232,8 @@ impl ListenerCtx {
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             dial_share: Arc::new(AtomicUsize::new(0)),
+            ws: None,
+            ws_cancel: CancellationToken::new(),
         }
     }
 
@@ -242,7 +262,6 @@ impl ListenerCtx {
             Conn {
                 id: conn,
                 tunnels: HashMap::new(),
-                upgrades: HashMap::new(),
             },
         );
     }
@@ -263,8 +282,10 @@ impl ListenerCtx {
         }
     }
 
-    /// Forgets everything and cuts every pinned dial (the listener stopped).
+    /// Forgets everything, cuts every pinned dial and ends every open
+    /// WebSocket (the listener stopped).
     pub fn clear(&self) {
+        self.ws_cancel.cancel();
         let conns: Vec<Conn> = lock(&self.conns).drain().map(|(_, c)| c).collect();
         drop(conns);
         lock(&self.pending).clear();
@@ -322,27 +343,6 @@ impl ListenerCtx {
             .get_mut(&relay)
             .and_then(|c| c.tunnels.remove(&id));
         drop(gone);
-    }
-
-    /// Keeps an upgrade's dial in its stream's slot; the slot's previous
-    /// dial is dropped, and slots whose dial has ended are cleared first.
-    /// `Err` when the connection is gone or holds [`MAX_TUNNELS`] slots.
-    fn set_upgrade(
-        &self,
-        relay: SocketAddr,
-        slot: Option<u64>,
-        dial: Dial,
-    ) -> Result<(), &'static str> {
-        let mut conns = lock(&self.conns);
-        let Some(c) = conns.get_mut(&relay) else {
-            return Err(GONE_TEXT);
-        };
-        c.upgrades.retain(|_, d| !d.is_done());
-        if !c.upgrades.contains_key(&slot) && c.upgrades.len() >= MAX_TUNNELS {
-            return Err(TOO_MANY_TEXT);
-        }
-        c.upgrades.insert(slot, dial);
-        Ok(())
     }
 
     fn record_raw_tunnel(&self, conn: u64, t: Tunnel) {
@@ -883,28 +883,30 @@ impl FlowHandler {
         }
     }
 
-    /// A WebSocket upgrade: hudsucker connects it itself (not through our
-    /// connector or an upstream proxy), so it goes through a pinned dial to
-    /// checked addresses, in upstream mode too. Not inspected (M3b); only
-    /// valid upgrades to `http://` targets are passed (over TLS it isn't
-    /// supported yet). One dial per request stream: a new upgrade drops
-    /// the previous one's.
+    /// A WebSocket upgrade, answered here (hudsucker's own WebSocket code
+    /// would connect past our checks): resolved and checked, also in
+    /// upstream mode (which WebSockets never use), connected to those
+    /// addresses (TLS with the upstream settings' verifier for `wss`) with
+    /// one server slot held for the socket's life, and relayed with every
+    /// message recorded. Never held at a breakpoint, never rewritten by
+    /// rules. A server that refuses the upgrade has its answer passed on.
     async fn on_upgrade(
         &self,
-        relay: SocketAddr,
         conn: u64,
         target: &Target,
         mut req: Request<Body>,
     ) -> RequestOrResponse {
         let method = req.method().clone();
-        if target.scheme != "http" {
-            let tls = target.scheme == "https" || target.scheme == "wss";
-            let text = if tls { WSS_TEXT } else { UPGRADE_SCHEME_TEXT };
-            self.ctx
-                .record_local(conn, target, &method, FlowState::Error(text.into()));
+        if target.scheme != "ws" && target.scheme != "wss" {
+            self.ctx.record_local(
+                conn,
+                target,
+                &method,
+                FlowState::Error(UPGRADE_SCHEME_TEXT.into()),
+            );
             return check::plain(
                 StatusCode::NOT_IMPLEMENTED,
-                "AndroidEmulator's proxy passes WebSockets only for http:// URLs (not over TLS yet).\n",
+                "AndroidEmulator's proxy passes WebSockets only for http, https, ws and wss URLs.\n",
             )
             .into();
         }
@@ -918,6 +920,11 @@ impl FlowHandler {
             return check::plain(StatusCode::BAD_REQUEST, "Not a valid WebSocket upgrade.\n")
                 .into();
         }
+        let Some(deps) = self.ctx.ws.as_ref() else {
+            return self
+                .unavailable(conn, target, &method, "WebSockets aren't set up")
+                .into();
+        };
         let addrs = match self.ctx.policy.resolve(&target.host, target.port).await {
             Ok(addrs) => addrs,
             Err(e) => {
@@ -926,26 +933,105 @@ impl FlowHandler {
                     .into();
             }
         };
-        let dial = match self.open_dial(addrs, target, &method, conn).await {
-            Ok(dial) => dial,
-            Err(res) => return (*res).into(),
+        // The request as the server gets it: origin-form, HTTP/1.1, the
+        // client's headers (its Host, key and subprotocol) without
+        // extensions.
+        let client_upgrade = hyper::upgrade::on(&mut req);
+        let (mut parts, _) = req.into_parts();
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        parts.uri = path.parse().unwrap_or_else(|_| http::Uri::from_static("/"));
+        parts.version = Version::HTTP_11;
+        ws::without_extensions(&mut parts.headers);
+        if !parts.headers.contains_key(http::header::HOST)
+            && let Ok(host) = HeaderValue::from_str(&authority_text(&target.host, target.port))
+        {
+            parts.headers.insert(http::header::HOST, host);
+        }
+        let store = Arc::clone(&self.ctx.store);
+        let id = store.begin(
+            target.new_flow(&self.ctx, conn, &method),
+            headers_of(&parts.headers),
+        );
+        let Ok(permits) = deps.slots.acquire().await else {
+            store.finish(id, FlowState::Error(WS_BUSY_TEXT.into()));
+            return check::plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AndroidEmulator's proxy has too many server connections open; try again.\n",
+            )
+            .into();
         };
-        // The client's Host header stays; only where hudsucker connects
-        // changes.
-        match with_authority(req.uri(), &dial.addr().to_string()) {
-            Some(uri) => *req.uri_mut() = uri,
-            None => {
-                return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n")
-                    .into();
+        let tls = if target.scheme == "wss" {
+            match deps.upstream.ws_tls() {
+                Ok(cfg) => Some((cfg, target.host.as_str())),
+                Err(text) => return ws_failed(&store, id, text),
+            }
+        } else {
+            None
+        };
+        let server_req = Request::from_parts(parts, http_body_util::Empty::new());
+        match ws::handshake(addrs, tls, server_req).await {
+            Err(text) => ws_failed(&store, id, text),
+            Ok(Answer::Refused(res)) => {
+                tracing::debug!(host = %target.host, status = res.status().as_u16(), "a server refused a WebSocket upgrade");
+                store.respond(id, res.status().as_u16(), headers_of(res.headers()));
+                let (mut parts, body) = res.into_parts();
+                for name in HOP_BY_HOP {
+                    parts.headers.remove(name);
+                }
+                let sink = store.body_sink(id, Side::Response);
+                let body = tee_body_then(Body::from(body), sink, move |end| {
+                    // The server connection goes with the body.
+                    drop(permits);
+                    store.finish(id, end_state(end));
+                });
+                Response::from_parts(parts, body).into()
+            }
+            Ok(Answer::Switched { head, io }) => {
+                tracing::debug!(host = %target.host, "WebSocket opened");
+                let mut shown = head.headers.clone();
+                ws::without_extensions(&mut shown);
+                store.respond(
+                    id,
+                    StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+                    headers_of(&shown),
+                );
+                let socket = Socket {
+                    store,
+                    id,
+                    cancel: self.ctx.ws_cancel.clone(),
+                    permits,
+                };
+                tokio::spawn(socket.run(client_upgrade, io));
+                ws::switching_response(head, Body::empty()).into()
             }
         }
-        let slot = self.tunnel.as_ref().map(|t| t.id);
-        if let Err(text) = self.ctx.set_upgrade(relay, slot, dial) {
-            return self.unavailable(conn, target, &method, text).into();
+    }
+
+    /// A WebSocket over HTTP/2 (an extended CONNECT, RFC 8441): refused
+    /// with a reason. The proxy never offers it, so only a client that
+    /// ignores that gets here.
+    fn refuse_h2_websocket(&self, conn: u64, req: &Request<Body>) -> RequestOrResponse {
+        if let Some(mut target) = Target::of(req) {
+            target.scheme = ws::ws_scheme(&target.scheme).unwrap_or("ws").into();
+            target.path = req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| "/".to_string(), |p| p.as_str().to_string());
+            self.ctx.record_local(
+                conn,
+                &target,
+                req.method(),
+                FlowState::Error(H2_WS_TEXT.into()),
+            );
         }
-        self.ctx
-            .record_local(conn, target, &method, FlowState::Complete);
-        req.into()
+        check::plain(
+            StatusCode::NOT_IMPLEMENTED,
+            "AndroidEmulator's proxy doesn't pass WebSockets over HTTP/2; use HTTP/1.1.\n",
+        )
+        .into()
     }
 
     fn on_check(&self, conn: u64, target: &Target, req: &Request<Body>) -> RequestOrResponse {
@@ -969,6 +1055,17 @@ impl FlowHandler {
         })
         .into()
     }
+}
+
+/// A WebSocket that couldn't be opened: the flow's error and a 502.
+fn ws_failed(store: &FlowStore, id: FlowId, text: String) -> RequestOrResponse {
+    tracing::info!("a WebSocket couldn't be opened to the server");
+    store.finish(id, FlowState::Error(text));
+    check::plain(
+        StatusCode::BAD_GATEWAY,
+        "AndroidEmulator's proxy could not open the WebSocket to the server.\n",
+    )
+    .into()
 }
 
 fn end_state(end: End) -> FlowState {
@@ -1913,6 +2010,7 @@ fn pause_summary(id: FlowId, new: NewFlow) -> FlowSummary {
         origin: new.origin,
         req_edit: EditMark::default(),
         res_edit: EditMark::default(),
+        ws_messages: 0,
     }
 }
 
@@ -2145,6 +2243,9 @@ impl HttpHandler for FlowHandler {
             return res.into();
         };
         if req.method() == Method::CONNECT {
+            if req.extensions().get::<hyper::ext::Protocol>().is_some() {
+                return self.refuse_h2_websocket(conn, &req);
+            }
             return self.on_connect(hctx.client_addr, conn, req).await;
         }
         self.ctx.request_seen(conn);
@@ -2164,18 +2265,23 @@ impl HttpHandler for FlowHandler {
                 *req.uri_mut() = uri;
             }
         }
-        let Some(target) = Target::of(&req) else {
+        let Some(mut target) = Target::of(&req) else {
             return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n").into();
         };
         if is_check_host(&target.host) {
             return self.on_check(conn, &target, &req);
         }
+        let upgrade = is_upgrade(&req);
+        if upgrade && let Some(scheme) = ws::ws_scheme(&target.scheme) {
+            // Shown as the WebSocket it is, refused or not.
+            target.scheme = scheme.into();
+        }
         let method = req.method().clone();
         if let Err(r) = self.ctx.policy.check_host(&target.host, target.port) {
             return self.refuse(conn, &target, &method, r).into();
         }
-        if is_upgrade(&req) {
-            return self.on_upgrade(hctx.client_addr, conn, &target, req).await;
+        if upgrade {
+            return self.on_upgrade(conn, &target, req).await;
         }
         // Begun before any hold, so the table shows it as pending.
         let new = target.new_flow(&self.ctx, conn, &method);

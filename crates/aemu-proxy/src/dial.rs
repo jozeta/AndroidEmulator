@@ -1,8 +1,9 @@
 //! Pinned dials for the connections hudsucker makes itself.
 //!
-//! hudsucker connects a raw CONNECT tunnel and a WebSocket upgrade with its
-//! own `TcpStream::connect`, past our connector (and past an upstream
-//! proxy). Such a request is pointed at a one-shot loopback port of ours
+//! hudsucker connects a raw CONNECT tunnel with its own
+//! `TcpStream::connect`, past our connector (and past an upstream proxy).
+//! (WebSocket upgrades are answered by the handler itself, see `ws`.) Such
+//! a request is pointed at a one-shot loopback port of ours
 //! instead: the first connection to it is relayed to the addresses checked
 //! for the request, in order (the next one when one fails), and the outcome
 //! is kept for the flow. The port counts as one of the engine's own while it

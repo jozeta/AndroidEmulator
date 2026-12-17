@@ -31,6 +31,7 @@ use crate::flow::{
 use crate::raw::{MAX_EDIT_BODY, RequestHead, ResponseHead};
 use crate::session::{FlowRecord, SessionError};
 use crate::spill::{CHECK_EVERY, Spill, SpillConfig, SpillKey};
+use crate::ws::{MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WsDir, WsMessage, WsPage};
 
 /// Text cuts for fields the limits don't name (bytes, on a char boundary).
 const MAX_SCHEME: usize = 32;
@@ -88,6 +89,11 @@ struct Flow {
     req_hold: Option<HoldOutcome>,
     res_hold: Option<HoldOutcome>,
     trailers: Vec<Header>,
+    /// WebSocket messages kept (at most `MAX_WS_MESSAGES` and
+    /// `MAX_WS_KEPT` bytes), all seen, and the bytes the kept ones hold.
+    ws: Vec<WsMessage>,
+    ws_total: u64,
+    ws_data: usize,
     /// What this flow counts in `State::meta_used`.
     meta: usize,
 }
@@ -139,6 +145,8 @@ impl Flow {
                 .map(String::capacity)
                 .sum::<usize>()
             + headers_meta(&self.trailers)
+            + self.ws.capacity() * std::mem::size_of::<WsMessage>()
+            + self.ws_data
     }
 
     fn original_mut(&mut self, side: Side) -> &mut Option<Original> {
@@ -724,6 +732,7 @@ impl FlowStore {
                 origin: new.origin,
                 req_edit: EditMark::default(),
                 res_edit: EditMark::default(),
+                ws_messages: 0,
             },
             req_headers,
             res_headers: Vec::new(),
@@ -736,6 +745,9 @@ impl FlowStore {
             req_hold: None,
             res_hold: None,
             trailers: Vec::new(),
+            ws: Vec::new(),
+            ws_total: 0,
+            ws_data: 0,
             meta: 0,
         };
         flow.meta = flow.measure();
@@ -785,6 +797,67 @@ impl FlowStore {
         st.remeasure(id.0);
         st.touch(id.0);
         self.inner.fit_meta(st, id.0);
+    }
+
+    /// Records one WebSocket message of flow `id`: counted always (and its
+    /// size added to the flow's), kept while the flow holds fewer than
+    /// `MAX_WS_MESSAGES` and `MAX_WS_KEPT` bytes and the metadata budget has
+    /// room (older flows go when that makes it). At most
+    /// `MAX_WS_MESSAGE_KEPT` bytes of it are kept.
+    pub fn push_ws(&self, id: FlowId, m: WsMessage) {
+        if self.inner.read_only {
+            return;
+        }
+        let mut m = m;
+        m.data.truncate(MAX_WS_MESSAGE_KEPT);
+        m.data.shrink_to_fit();
+        let max = self.inner.limits.max_meta;
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        flow.ws_total = flow.ws_total.saturating_add(1);
+        flow.summary.ws_messages = u32::try_from(flow.ws_total).unwrap_or(u32::MAX);
+        match m.dir {
+            WsDir::ToServer => flow.summary.req_size = flow.summary.req_size.saturating_add(m.len),
+            WsDir::ToClient => flow.summary.res_size = flow.summary.res_size.saturating_add(m.len),
+        }
+        let data = m.data.len();
+        if flow.ws.len() < MAX_WS_MESSAGES && flow.ws_data + data <= MAX_WS_KEPT {
+            flow.ws_data += data;
+            flow.ws.push(m);
+            st.remeasure(id.0);
+            if st.meta_used > max {
+                let older: usize = st.flows.range(..id.0).map(|(_, f)| f.meta).sum();
+                if st.meta_used.saturating_sub(older) <= max {
+                    self.inner
+                        .evict_front_while(st, Some(id.0), |st| st.meta_used > max);
+                } else if let Some(flow) = st.flows.get_mut(&id.0) {
+                    // No room even alone: counted, not kept.
+                    flow.ws.pop();
+                    flow.ws_data -= data;
+                    st.remeasure(id.0);
+                }
+            }
+        }
+        st.touch(id.0);
+    }
+
+    /// Up to `max` of flow `id`'s kept WebSocket messages from index
+    /// `from`, with the counts (empty for a flow no longer kept).
+    pub fn ws_page(&self, id: FlowId, from: usize, max: usize) -> WsPage {
+        let st = self.inner.read();
+        let Some(flow) = st.flows.get(&id.0) else {
+            return WsPage::default();
+        };
+        let kept = flow.ws.len();
+        WsPage {
+            messages: flow.ws.iter().skip(from).take(max).cloned().collect(),
+            total: flow.ws_total,
+            kept,
+            dropped: flow.ws_total.saturating_sub(kept as u64),
+        }
     }
 
     pub fn finish(&self, id: FlowId, state: FlowState) {
@@ -1495,6 +1568,20 @@ fn flow_from_record(r: FlowRecord, id: u64) -> Flow {
         FlowState::Error(e) => FlowState::Error(cut(e, MAX_ERROR)),
         other => other,
     };
+    // The session reader kept these within the caps; cut again all the same.
+    let mut ws: Vec<WsMessage> = Vec::new();
+    let mut ws_data = 0usize;
+    for mut m in r.ws {
+        m.data.truncate(MAX_WS_MESSAGE_KEPT);
+        m.data.shrink_to_fit();
+        if ws.len() >= MAX_WS_MESSAGES || ws_data + m.data.len() > MAX_WS_KEPT {
+            break;
+        }
+        ws_data += m.data.len();
+        ws.push(m);
+    }
+    ws.shrink_to_fit();
+    let ws_total = r.ws_messages.max(ws.len() as u64);
     Flow {
         summary: FlowSummary {
             id: FlowId(id),
@@ -1518,7 +1605,11 @@ fn flow_from_record(r: FlowRecord, id: u64) -> Flow {
             origin: r.origin,
             req_edit: r.req_edit,
             res_edit: r.res_edit,
+            ws_messages: u32::try_from(ws_total).unwrap_or(u32::MAX),
         },
+        ws,
+        ws_total,
+        ws_data,
         req_original: r.req_original.map(kept_original),
         res_original: r.res_original.map(kept_original),
         rules_applied: {
@@ -3285,5 +3376,105 @@ mod tests {
         assert!(d.req_original.is_none() && d.req_hold.is_none() && d.trailers.is_empty());
         assert_eq!(store.version(), version);
         assert!(store.shutdown(Duration::from_secs(5)));
+    }
+
+    fn ws_msg(dir: WsDir, data: Vec<u8>) -> WsMessage {
+        WsMessage {
+            at: OffsetDateTime::now_utc(),
+            dir,
+            kind: crate::ws::WsKind::Binary,
+            len: data.len() as u64,
+            data,
+        }
+    }
+
+    #[test]
+    fn ws_messages_are_capped_by_count_and_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let id = store.begin(new_flow(1), vec![]);
+        // Bytes first: 256 messages of 64 KiB fill the 16 MiB.
+        for _ in 0..(MAX_WS_KEPT / MAX_WS_MESSAGE_KEPT) {
+            store.push_ws(id, ws_msg(WsDir::ToServer, vec![1; MAX_WS_MESSAGE_KEPT]));
+        }
+        store.push_ws(id, ws_msg(WsDir::ToClient, vec![2; 10]));
+        let page = store.ws_page(id, 0, usize::MAX);
+        assert_eq!(page.kept, MAX_WS_KEPT / MAX_WS_MESSAGE_KEPT);
+        assert_eq!((page.total, page.dropped), (page.kept as u64 + 1, 1));
+        let s = &store.summaries_since(0, 10).rows[0];
+        assert_eq!(s.req_size, MAX_WS_KEPT as u64);
+        assert_eq!(s.res_size, 10, "a message not kept still counts");
+
+        // Then the count: empty messages up to 10 000.
+        let other = store.begin(new_flow(2), vec![]);
+        for _ in 0..MAX_WS_MESSAGES + 5 {
+            store.push_ws(other, ws_msg(WsDir::ToClient, Vec::new()));
+        }
+        let page = store.ws_page(other, MAX_WS_MESSAGES - 2, 100);
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!((page.kept, page.dropped), (MAX_WS_MESSAGES, 5));
+        let row = store
+            .summaries_since(0, 10)
+            .rows
+            .into_iter()
+            .find(|r| r.id == other)
+            .unwrap();
+        assert_eq!(row.ws_messages, (MAX_WS_MESSAGES + 5) as u32);
+    }
+
+    #[test]
+    fn a_message_over_64_kib_is_cut_when_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let id = store.begin(new_flow(1), vec![]);
+        let mut m = ws_msg(WsDir::ToServer, vec![3; MAX_WS_MESSAGE_KEPT + 100]);
+        m.len = 1 << 30;
+        store.push_ws(id, m);
+        let page = store.ws_page(id, 0, 1);
+        assert_eq!(page.messages[0].data.len(), MAX_WS_MESSAGE_KEPT);
+        assert_eq!(page.messages[0].len, 1 << 30);
+    }
+
+    #[test]
+    fn ws_messages_count_against_the_metadata_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_meta: 256 * 1024,
+            ..StoreLimits::default()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let big = || ws_msg(WsDir::ToServer, vec![4; MAX_WS_MESSAGE_KEPT]);
+        let old = store.begin(new_flow(1), vec![]);
+        for _ in 0..3 {
+            store.push_ws(old, big());
+        }
+        assert_eq!(store.ws_page(old, 0, 10).kept, 3);
+        // The older flow goes when that makes room.
+        let id = store.begin(new_flow(2), vec![]);
+        for _ in 0..2 {
+            store.push_ws(id, big());
+        }
+        assert!(store.detail(old).is_none(), "the older flow made room");
+        assert_eq!(store.ws_page(id, 0, 10).kept, 2);
+        // Beyond what the flow can hold alone: counted, not kept.
+        for _ in 0..6 {
+            store.push_ws(id, big());
+        }
+        assert!(store.meta_used() <= 256 * 1024, "{}", store.meta_used());
+        let page = store.ws_page(id, 0, 100);
+        assert_eq!(page.total, 8);
+        assert!(page.kept < 8 && page.kept >= 3, "{}", page.kept);
+        assert_eq!(page.dropped, 8 - page.kept as u64);
+        // Dropping the flow gives all of it back.
+        store.clear();
+        assert_eq!(store.meta_used(), 0);
+    }
+
+    #[test]
+    fn a_gone_flow_takes_no_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        store.push_ws(FlowId(99), ws_msg(WsDir::ToServer, vec![1]));
+        assert_eq!(store.ws_page(FlowId(99), 0, 10), WsPage::default());
     }
 }
