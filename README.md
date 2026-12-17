@@ -36,9 +36,11 @@ rest of the security toolbox (Frida, assessment workspace) comes in later milest
   second, after a consent that names the target. Sends are refused for hosts the proxy refuses.
   Repeater sends are recorded as flows (↻, `is:sent`); Intruder requests are not.
 - **Search and findings:** the filter's `body:`, `header:`, `req:` and `res:` keys search messages
-  in the background; passive **Findings** per app (secrets, cleartext, tokens in URLs, JWT
-  `alg: none`, verbose errors, cookie flags, CORS, GraphQL introspection) with a Markdown report
-  that holds no secret values.
+  in the background; passive **Findings** per app (secrets, cleartext, tokens and credentials in
+  URLs, JWTs, verbose errors, cookie flags, CORS, cacheable sensitive answers, open bucket listings
+  and Firebase databases, open redirects, internal addresses, HTML security headers, mixed content,
+  GraphQL) and the **technologies** seen (web servers, CDNs, frameworks, backends, CMSs, SDKs) with
+  a Markdown report that holds no secret values.
 - **Endpoint map, Timeline and Compare:** endpoints grouped with `{id}` folding, Traffic and Logcat
   jumps in both directions around a request or a crash, and a line-by-line comparison of two flows.
 - **WebSockets and HTTP/2:** `ws://` and `wss://` work through the proxy with a **Messages** tab;
@@ -724,7 +726,7 @@ parameter, field or secret rule; names only, never a value). The row the keyboar
 without hover, and the inspector's Overview lists them under **Findings**.
 `is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** tab in the strip at
 the top of the Traffic tab carries a badge with the number of findings of Low severity and above
-(Info, technologies included, is not counted), coloured by the most severe one, up to "999+", in the
+(Info is not counted, and technologies never are), coloured by the most severe one, up to "999+", in the
 same scope as the view (this device or all devices, narrowed by the Flows filter); its hover splits
 the count by severity, and the badge is hidden at zero. The **Findings** view groups them by kind (the most severe first) and then by app, with the
 number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
@@ -743,20 +745,47 @@ most severe). The checks, their `finding:` names and severities:
 | Secret or personal data (the secret rules: provider and private keys; a password, bearer token or JWT, which logins expect, is Info; email addresses are not reported) | `secret` | High (keys) or Info |
 | JWT with `alg: none` (an unsigned token) | `jwt-alg-none` | High |
 | CORS reflects another site's Origin and allows credentials | `cors-reflected-with-credentials` | High |
+| Firebase Realtime Database read without any authentication (a `.json` read answered with data) | `firebase-open-database` | High |
 | Cleartext HTTP | `cleartext` | Medium |
 | Token or key in the URL | `token-in-url` | Medium |
+| Credentials in the URL (user info before the host, or a password parameter: `password`, `passwd`, `pwd`, `pass`, `secret`, `client_secret`) | `credentials-in-url` | Medium |
 | CORS allows the `null` origin | `cors-null-origin` | Medium with credentials, else Low |
+| Storage bucket listing (an S3, GCS or Azure listing answered to a request without authorization or a signature) | `bucket-listing` | Medium |
+| Possible open redirect (a redirect to another site named in a query parameter; OAuth, OIDC and SAML return addresses are left out) | `open-redirect-candidate` | Medium |
 | Verbose error (stack trace or SQL error in a response) | `verbose-error` | Low |
+| HTTP Basic authentication | `basic-auth` | Low |
+| Long-lived JWT sent (valid for more than 30 days; times in seconds or milliseconds) | `jwt-long-lived` | Low |
+| Internal IP address revealed (RFC 1918, 169.254/16 or fc00::/7 in a response, not a version number, not the emulator's own 10.0.2.0/24, not when the request went to an internal host) | `internal-ip-disclosure` | Low |
 | Cookie without Secure (set over HTTPS) | `cookie-no-secure` | Low |
 | Cookie without HttpOnly | `cookie-no-httponly` | Low |
 | SameSite=None cookie without Secure | `cookie-samesite-none-insecure` | Low |
+| Sensitive response may be cached (a 2xx GET answer with `Authorization`, a session cookie, or setting one, without `no-store` or `private`) | `sensitive-response-cacheable` | Low |
+| Mixed content (an HTTPS page loading scripts, frames, styles or images over HTTP) | `mixed-content` | Low |
 | GraphQL introspection answered | `graphql-introspection` | Low |
+| GraphQL field suggestions ("Did you mean …" in an error) | `graphql-field-suggestions` | Low |
 | JWT without expiry (no `exp`) | `jwt-no-expiry` | Info |
 | Server version revealed (`Server`, `X-Powered-By`, `X-AspNet-Version`) | `server-version` | Info |
 | CORS `*` with credentials (browsers refuse it) | `cors-any-with-credentials` | Info |
+| Location sent (latitude and longitude in a query or body field) | `location-sent` | Info |
+| HTML page without HSTS (over HTTPS) | `missing-hsts` | Info |
+| HTML page without CSP or frame protection (X-Frame-Options or `frame-ancestors`) | `html-missing-security-headers` | Info |
 
-Browser-only headers (CSP, X-Frame-Options) aren't checked. The findings start over when the traffic
-is cleared or another session is shown.
+**See what an app's servers run on (Technologies).** The same passive checks name the technologies
+each flow shows: web servers (nginx, Apache, IIS, …), CDNs, WAFs and edges (Cloudflare, Akamai,
+CloudFront, …), languages and frameworks (PHP, ASP.NET, Express, Next.js, Django, …), APIs and
+backends (GraphQL servers, Hasura, gRPC, Firebase, Supabase, …), cloud providers (AWS, Azure), CMSs
+(WordPress, Drupal, Shopify, …) and analytics and crash SDKs (Firebase Analytics, Crashlytics,
+Sentry, AppsFlyer, …), from response and request headers, cookie names (never their values), hosts,
+paths and, on HTML pages only, markers in the page. The **Technologies** section at the end of the
+Findings view lists them per app and host, with the version when one was exposed, the category and
+what showed it ("nginx 1.25.3 · Web server · Server header"); sort by host or by category, and click
+a host to see its flows (the filter becomes `host:` and `package:`). It follows the Flows filter.
+Technologies are Info and kept apart from findings: they never set **⚑**, never count for
+`is:finding`, the Findings tab's badge or the Map's counts, and have no kind group of their own;
+`finding:technology` filters the flows that show one. The report lists them in a **Technologies**
+table (app, host, technology, version, category, evidence).
+
+The findings start over when the traffic is cleared or another session is shown.
 
 **Map an app's endpoints (Endpoint map).** The **Map** view in the strip at the top of the Traffic tab
 groups the traffic shown by app, then host, then path template, then method. A path segment that is
