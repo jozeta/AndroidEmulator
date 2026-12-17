@@ -71,6 +71,18 @@ pub enum InspectTab {
     Http2,
 }
 
+/// The HTTP/2 tab's built lines.
+#[derive(Debug)]
+struct H2Cache {
+    /// The flow, the store `(epoch, version)` and the table's row count.
+    key: (Option<FlowId>, (u64, u64), usize),
+    built: std::time::Instant,
+    lines: Vec<(String, Vec<Hit>)>,
+}
+
+/// The HTTP/2 lines are rebuilt for the same flow at most this often.
+const H2_REBUILD: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the HTTP/2 tab can't show (Decision 21).
 pub const FRAME_NOTE: &str =
     "Frame details (SETTINGS, flow control, priorities) aren't visible through the proxy.";
@@ -432,7 +444,12 @@ pub fn h2_lines(d: &FlowDetail, rows: &[FlowSummary]) -> Vec<String> {
     }
     out.push(String::new());
     let streams = connection_streams(rows, &d.summary);
-    out.push(format!("Same connection ({} streams)", streams.len()));
+    let cut = if streams.len() >= aemu_core::MAX_STREAMS {
+        ", the first 500 only"
+    } else {
+        ""
+    };
+    out.push(format!("Same connection ({} streams{cut})", streams.len()));
     out.push(format!(
         "Peak of concurrent streams: {}",
         peak_concurrency(&streams)
@@ -737,6 +754,8 @@ pub struct Inspector {
     send_to_repeater: Option<FlowId>,
     /// The Messages tab's page and selection.
     ws: WsView,
+    /// The HTTP/2 tab's lines, with what they were built for and when.
+    h2: Option<H2Cache>,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -750,6 +769,8 @@ pub struct Work {
     pub reads: Vec<(u64, usize)>,
     pub raw_builds: usize,
     pub form_parses: usize,
+    /// Builds of the HTTP/2 tab's lines.
+    pub h2_builds: usize,
 }
 
 impl Default for Inspector {
@@ -773,6 +794,7 @@ impl Default for Inspector {
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             send_to_repeater: None,
             ws: WsView::default(),
+            h2: None,
             #[cfg(test)]
             work: Work::default(),
         }
@@ -783,6 +805,35 @@ impl Inspector {
     /// The flow whose "Send to Repeater" was clicked (once).
     pub fn take_send_to_repeater(&mut self) -> Option<FlowId> {
         self.send_to_repeater.take()
+    }
+
+    /// Makes the HTTP/2 lines current: built when the flow, the store or the
+    /// table's rows changed, another flow at once, the same flow at most once
+    /// a second. `true` while a change is waiting for that second.
+    fn h2_cached(&mut self, d: &FlowDetail, rows: &[FlowSummary], now: std::time::Instant) -> bool {
+        let key = (Some(d.summary.id), self.key, rows.len());
+        if let Some(c) = &self.h2 {
+            if c.key == key {
+                return false;
+            }
+            if c.key.0 == key.0 && now.saturating_duration_since(c.built) < H2_REBUILD {
+                return true;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.work.h2_builds += 1;
+        }
+        let lines = h2_lines(d, rows)
+            .into_iter()
+            .map(|l| (l, Vec::new()))
+            .collect();
+        self.h2 = Some(H2Cache {
+            key,
+            built: now,
+            lines,
+        });
+        false
     }
 
     /// Forgets what was read.
@@ -1253,11 +1304,13 @@ impl Inspector {
                 }
             }
             InspectTab::Http2 => {
-                let lines: Vec<(String, Vec<Hit>)> = h2_lines(&d, rows)
-                    .into_iter()
-                    .map(|l| (l, Vec::new()))
-                    .collect();
-                text_lines(ui, ("inspector-h2", salt), &lines, &[], height, &p);
+                let now = std::time::Instant::now();
+                if self.h2_cached(&d, rows, now) {
+                    ui.ctx().request_repaint_after(H2_REBUILD);
+                }
+                if let Some(c) = &self.h2 {
+                    text_lines(ui, ("inspector-h2", salt), &c.lines, &[], height, &p);
+                }
             }
         }
     }
@@ -3231,5 +3284,38 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("Peak")), "{lines:?}");
+    }
+
+    #[test]
+    fn h2_tab_builds_once_per_change() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        let mut d = s.detail(id).expect("flow");
+        d.summary.protocol = Some(Protocol::Http2);
+        let mut rows = vec![d.summary.clone()];
+        let mut i = Inspector::default();
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            i.h2_cached(&d, &rows, t0);
+        }
+        assert_eq!(i.work.h2_builds, 1, "frames with nothing new build nothing");
+        // A change inside the second waits; the old lines stay.
+        let mut other = rows[0].clone();
+        other.id = FlowId(99);
+        rows.push(other);
+        i.h2_cached(&d, &rows, t0 + Duration::from_millis(300));
+        assert_eq!(i.work.h2_builds, 1);
+        // After the second it is built once, however many frames follow.
+        for _ in 0..10 {
+            i.h2_cached(&d, &rows, t0 + Duration::from_millis(1500));
+        }
+        assert_eq!(i.work.h2_builds, 2);
+        // Another flow builds at once.
+        let mut d2 = d.clone();
+        d2.summary.id = FlowId(77);
+        i.h2_cached(&d2, &rows, t0 + Duration::from_millis(1600));
+        assert_eq!(i.work.h2_builds, 3);
     }
 }

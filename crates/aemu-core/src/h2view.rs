@@ -98,14 +98,19 @@ pub fn peak_concurrency(streams: &[StreamRow]) -> usize {
 pub fn grpc_status(trailers: &[Header]) -> Option<(u32, String)> {
     let find = |name: &str| trailers.iter().find(|h| h.name.eq_ignore_ascii_case(name));
     let status = find("grpc-status")?;
-    let code: u32 = std::str::from_utf8(&status.value)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+    let digits = std::str::from_utf8(&status.value).ok()?.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code: u32 = digits.parse().ok()?;
     let message = find("grpc-message")
         .map(|h| {
-            let decoded = percent_decode(&h.value);
+            // At most 3 bytes per kept character (%XX), before decoding.
+            let head = h
+                .value
+                .get(..h.value.len().min(MAX_GRPC_MESSAGE * 3))
+                .unwrap_or_default();
+            let decoded = percent_decode(head);
             let text = String::from_utf8_lossy(&decoded);
             let cut: String = text.chars().take(MAX_GRPC_MESSAGE).collect();
             sanitize_line(&cut, false)
@@ -267,6 +272,7 @@ mod tests {
         assert_eq!(grpc_status(&[h("grpc-message", "x")]), None);
         assert_eq!(grpc_status(&[h("grpc-status", "ok")]), None);
         assert_eq!(grpc_status(&[h("grpc-status", "-1")]), None);
+        assert_eq!(grpc_status(&[h("grpc-status", "+5")]), None);
         assert_eq!(grpc_status(&[h("grpc-status", "99999999999")]), None);
         let bad = Header {
             name: "grpc-status".into(),
