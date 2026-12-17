@@ -410,7 +410,8 @@ WebSocket), `device:`, `package:`, `type:`,
 time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
-response), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
+response; `edited:hand` only your Intercept edits, `edited:rules` only Match & Replace rules,
+`edited:any` either), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
 opened or not), `is:finding` (a passive check found
 something; see **Findings** below) and `finding:<kind>` (one kind, such as `finding:token-in-url`), `-` to leave rows out,
 quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
@@ -596,7 +597,11 @@ rule may take 100 ms, all rules 250 ms per message. A change past a limit is dro
 goes on as it came: "Rules took too long; forwarded unchanged", or "Body rules skipped: …" with the
 reason (larger than 1 MiB, took too long, streaming, buffer full, br- or zstd-encoded, unsupported
 encoding, couldn't be decoded), shown as a note in the inspector. A changed flow is marked **✎** at
-the start of its Path cell (**↻** marks one you sent yourself) and `is:edited` finds it; its
+the start of its Path cell (**↻** marks one you sent yourself) and `is:edited` finds it. Its Method
+cell carries a tag after the method: **Edited** (on the accent colour) when you changed it in
+Intercept, or a quieter **Rule** when only rules did; a column too narrow for the tag shows a dot
+before the method instead. The inspector's Overview has a **Changed** row ("By you in Intercept
+(request, response)" or "By rules (response)"), and its
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.

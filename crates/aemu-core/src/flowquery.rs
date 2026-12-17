@@ -26,6 +26,8 @@
 //!   its requests, so this finds such rows in opened sessions; see
 //!   [`is_decrypted_tunnel`]).
 //! - `is:edited` (a rule or the owner changed the request or response),
+//!   or more precisely `edited:hand` (the owner changed it in Intercept),
+//!   `edited:rules` (a Match & Replace rule did) and `edited:any` (either),
 //!   `is:sent` (the owner sent it from the Repeater or the Intruder),
 //!   `is:websocket` (a WebSocket upgrade, whether it opened or not; see
 //!   [`is_websocket`]).
@@ -313,6 +315,10 @@ enum Test {
     TlsRejected,
     Tunnel,
     Edited,
+    /// `edited:hand`: the owner changed a side in Intercept.
+    EditedByHand,
+    /// `edited:rules`: a Match & Replace rule changed a side.
+    EditedByRules,
     Sent,
     WebSocket,
     /// Text in the body or headers; decided by [`ContentQuery`].
@@ -514,13 +520,15 @@ enum Proto {
     Ws,
 }
 
-const KEYS: [&str; 21] = [
+const KEYS: [&str; 22] = [
     "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "after", "before",
-    "scheme", "proto", "device", "package", "type", "is", "body", "header", "req", "res",
+    "scheme", "proto", "device", "package", "type", "is", "edited", "body", "header", "req", "res",
     "finding",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 21] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 22] = KEYS;
+/// What `edited:` takes.
+pub const FLOW_EDITED_VALUES: [&str; 3] = ["hand", "rules", "any"];
 /// What `is:` takes.
 pub const FLOW_IS_VALUES: [&str; 7] = [
     "error",
@@ -611,6 +619,14 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .collect::<Vec<_>>()
                         .join("  "),
                     "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder; a WebSocket; has a passive finding",
+                ),
+                "edited" => (
+                    FLOW_EDITED_VALUES
+                        .iter()
+                        .map(|v| format!("edited:{v}"))
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                    "changed by you in Intercept, by a Match & Replace rule, or either",
                 ),
                 "finding" => (
                     "finding:token-in-url  finding:cleartext".into(),
@@ -792,6 +808,8 @@ impl Test {
             Test::TlsRejected => s.state == FlowState::TlsRejected,
             Test::Tunnel => is_decrypted_tunnel(s),
             Test::Edited => s.req_edit.is_edited() || s.res_edit.is_edited(),
+            Test::EditedByHand => s.req_edit.hand || s.res_edit.hand,
+            Test::EditedByRules => s.req_edit.rules || s.res_edit.rules,
             Test::Sent => s.origin != Origin::Device,
             Test::WebSocket => is_websocket(s),
             // Decided on the content or the findings, never on the summary.
@@ -991,6 +1009,12 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             "websocket" => Test::WebSocket,
             "finding" => Test::Finding(None),
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
+        },
+        "edited" => match lower.as_str() {
+            "hand" => Test::EditedByHand,
+            "rules" => Test::EditedByRules,
+            "any" => Test::Edited,
+            _ => return Err(format!("edited is {}", FLOW_EDITED_VALUES.join(", "))),
         },
         "finding" => match FindingKind::from_id(&lower) {
             Some(kind) => Test::Finding(Some(kind.id())),
@@ -1838,6 +1862,38 @@ mod tests {
         for key in ["body", "header", "req", "res"] {
             assert_eq!(errs(&format!("{key}:")).len(), 1, "{key}");
         }
+    }
+
+    #[test]
+    fn edited_filter_matches_hand_and_rules() {
+        let mut r = row(1, "a", "GET", Some(200));
+        for t in ["edited:hand", "edited:rules", "edited:any"] {
+            assert!(!q(t).matches(&r), "{t}");
+            assert!(q(&format!("-{t}")).matches(&r), "{t}");
+        }
+        r.req_edit = aemu_proxy::EditMark {
+            rules: false,
+            hand: true,
+        };
+        assert!(q("edited:hand").matches(&r) && q("EDITED:Hand").matches(&r));
+        assert!(!q("edited:rules").matches(&r));
+        assert!(q("edited:any").matches(&r));
+        r.req_edit = Default::default();
+        r.res_edit = aemu_proxy::EditMark {
+            rules: true,
+            hand: false,
+        };
+        assert!(!q("edited:hand").matches(&r));
+        assert!(q("edited:rules").matches(&r) && q("edited:any").matches(&r));
+        r.res_edit.hand = true;
+        assert!(q("edited:hand edited:rules").matches(&r));
+        assert_eq!(errs("edited:someone").len(), 1);
+        assert!(FLOW_QUERY_KEYS.contains(&"edited"));
+        assert!(
+            flow_query_help()
+                .iter()
+                .any(|(example, _)| example.contains("edited:hand"))
+        );
     }
 
     #[test]

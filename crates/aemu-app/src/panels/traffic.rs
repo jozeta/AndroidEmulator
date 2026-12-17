@@ -457,6 +457,83 @@ pub fn path_marks(s: &FlowSummary, flagged: bool) -> String {
     marks
 }
 
+/// Who changed a flow, as its Method cell's tag says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTag {
+    /// The owner changed a side in Intercept.
+    Hand,
+    /// Only Match & Replace rules changed it.
+    Rule,
+}
+
+impl EditTag {
+    /// The tag of flow `s`: by hand wins over rules; `None` unedited.
+    pub fn of(s: &FlowSummary) -> Option<EditTag> {
+        if s.req_edit.hand || s.res_edit.hand {
+            Some(EditTag::Hand)
+        } else if s.req_edit.rules || s.res_edit.rules {
+            Some(EditTag::Rule)
+        } else {
+            None
+        }
+    }
+
+    /// The tag's word (the meaning never rests on its colour).
+    pub fn word(self) -> &'static str {
+        match self {
+            EditTag::Hand => "Edited",
+            EditTag::Rule => "Rule",
+        }
+    }
+}
+
+/// The Method cell of an edited flow: the method and a painted tag ("Edited"
+/// on the accent, "Rule" quieter), or, where the column is too narrow for
+/// the tag, a painted dot before the method.
+fn method_cell(ui: &mut Ui, method: String, tag: EditTag, p: &crate::theme::Palette) {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let (fill, stroke, ink) = match tag {
+        EditTag::Hand => (p.accent, p.accent, p.on_accent),
+        EditTag::Rule => (p.elevated, p.border, p.muted),
+    };
+    let word = ui
+        .painter()
+        .layout_no_wrap(tag.word().to_string(), font, ink);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let method_w = ui
+        .painter()
+        .layout_no_wrap(method.clone(), body, p.text)
+        .size()
+        .x;
+    let pad = 4.0;
+    let tag_size = vec2(word.size().x + 2.0 * pad, word.size().y + 2.0);
+    let gap = 6.0;
+    if ui.available_width() >= method_w + gap + tag_size.x {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add(Label::new(method));
+            let (rect, _) = ui.allocate_exact_size(tag_size, egui::Sense::hover());
+            ui.painter().rect(
+                rect,
+                crate::theme::control_radius(),
+                fill,
+                egui::Stroke::new(1.0, stroke),
+                egui::StrokeKind::Inside,
+            );
+            let at = rect.center() - word.size() / 2.0;
+            ui.painter().galley(at, word, ink);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::hover());
+            ui.painter()
+                .circle(rect.center(), 3.0, fill, egui::Stroke::new(1.0, stroke));
+            ui.add(Label::new(method).truncate());
+        });
+    }
+}
+
 /// What a Path cell's marks mean, for its hover; `findings` are the kinds
 /// found on the flow.
 fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
@@ -3544,6 +3621,12 @@ impl TrafficView {
                         };
                         let flagged = !tags_of(s.id).is_empty();
                         let text = cell_text_marked(s, col, api, trusted, flagged);
+                        if col == 3
+                            && let Some(tag) = EditTag::of(s)
+                        {
+                            method_cell(ui, text, tag, &p);
+                            return;
+                        }
                         let rich = match col {
                             0 | 10 | 11 | 12 => mono(text),
                             2 if s.package.as_deref().is_none_or(|p| p == "unknown") => {
@@ -5654,5 +5737,143 @@ mod tests {
         assert_eq!(held(&after), held(&before), "{after:?}");
         v.set_mode(TrafficMode::Repeater);
         assert!(!has_banner(&drawn(&mut v, DeviceKind::Research)));
+    }
+
+    /// The shapes `method_cell` draws for `tag` in a cell `width` wide.
+    fn method_shapes(tag: EditTag, width: f32, dark: bool) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        let mut shapes = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((600.0, 200.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                let p = crate::theme::palette_of(ui);
+                ui.allocate_ui(vec2(width, 20.0), |ui| {
+                    ui.set_max_width(width);
+                    method_cell(ui, "GET".into(), tag, &p);
+                });
+            });
+            output.textures_delta.clear();
+            shapes = output.shapes.into_iter().map(|c| c.shape).collect();
+        }
+        shapes
+    }
+
+    fn shape_texts(shapes: &[egui::Shape]) -> Vec<(String, egui::Color32)> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => {
+                    let color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(t.fallback_color, |s| s.format.color);
+                    Some((t.galley.text().to_string(), color))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rect_fills(shapes: &[egui::Shape]) -> Vec<egui::Color32> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.fill),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hand_edit_tags_the_method_cell() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.rows[0].req_edit.hand = true;
+        v.version += 1;
+        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Edited").count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Rule"), "{texts:?}");
+        // By hand wins over rules; a response edited by hand counts too.
+        v.rows[0].res_edit.rules = true;
+        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
+        v.rows[0].req_edit.hand = false;
+        v.rows[0].res_edit.hand = true;
+        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
+        // The tag is the word on the accent, with the method beside it.
+        let shapes = method_shapes(EditTag::Hand, 200.0, true);
+        let texts = shape_texts(&shapes);
+        let p = crate::theme::DARK;
+        assert!(texts.iter().any(|(t, _)| t == "GET"), "{texts:?}");
+        assert!(
+            texts.contains(&("Edited".to_string(), p.on_accent)),
+            "{texts:?}"
+        );
+        assert!(rect_fills(&shapes).contains(&p.accent));
+    }
+
+    #[test]
+    fn rule_edit_shows_a_quieter_tag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.rows[1].res_edit.rules = true;
+        v.version += 1;
+        assert_eq!(EditTag::of(&v.rows[1]), Some(EditTag::Rule));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Rule").count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Edited"), "{texts:?}");
+        let shapes = method_shapes(EditTag::Rule, 200.0, false);
+        let p = crate::theme::LIGHT;
+        assert!(shape_texts(&shapes).contains(&("Rule".to_string(), p.muted)));
+        let fills = rect_fills(&shapes);
+        assert!(
+            fills.contains(&p.elevated) && !fills.contains(&p.accent),
+            "{fills:?}"
+        );
+    }
+
+    #[test]
+    fn unedited_flow_has_no_tag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        assert_eq!(EditTag::of(&v.rows[0]), None);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "GET"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Edited" || t == "Rule"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_method_cell_keeps_a_dot() {
+        for tag in [EditTag::Hand, EditTag::Rule] {
+            let shapes = method_shapes(tag, 36.0, true);
+            let texts = shape_texts(&shapes);
+            assert!(!texts.iter().any(|(t, _)| t == tag.word()), "{texts:?}");
+            assert!(
+                texts.iter().any(|(t, _)| t == "GET" || t.starts_with('G')),
+                "{texts:?}"
+            );
+            assert!(
+                shapes.iter().any(|s| matches!(s, egui::Shape::Circle(_))),
+                "a dot"
+            );
+        }
     }
 }

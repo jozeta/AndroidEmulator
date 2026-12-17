@@ -1762,8 +1762,11 @@ fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &the
         (FlowState::Pending, None) => "Waiting for the response…".to_string(),
         (FlowState::Complete, None) => String::new(),
     };
-    let rows: [(&str, String); 8] = [
-        ("Status", status),
+    let mut rows: Vec<(&str, String)> = vec![("Status", status)];
+    if let Some(changed) = changed_text(s) {
+        rows.push(("Changed", changed));
+    }
+    rows.extend([
         ("Protocol", protocol),
         ("Device", plain(&s.device)),
         (
@@ -1782,7 +1785,7 @@ fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &the
                 .map(|ms| format!("{ms} ms"))
                 .unwrap_or_default(),
         ),
-    ];
+    ]);
     egui::Grid::new("inspector-overview-grid")
         .num_columns(2)
         .striped(false)
@@ -1846,6 +1849,31 @@ pub fn edit_chips(d: &FlowDetail) -> Vec<String> {
         chips.push("Edited by you".to_string());
     }
     chips
+}
+
+/// Who changed a flow and which sides, for the Overview's "Changed" row:
+/// "By you in Intercept (request, response)", "By rules (response)", both
+/// joined by "; "; `None` when nothing changed it.
+pub fn changed_text(s: &FlowSummary) -> Option<String> {
+    let sides = |req: bool, res: bool| match (req, res) {
+        (true, true) => "request, response",
+        (true, false) => "request",
+        _ => "response",
+    };
+    let mut parts = Vec::new();
+    if s.req_edit.hand || s.res_edit.hand {
+        parts.push(format!(
+            "By you in Intercept ({})",
+            sides(s.req_edit.hand, s.res_edit.hand)
+        ));
+    }
+    if s.req_edit.rules || s.res_edit.rules {
+        parts.push(format!(
+            "By rules ({})",
+            sides(s.req_edit.rules, s.res_edit.rules)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 /// The notes Match & Replace left on a flow (it went on unchanged, or its
@@ -3434,5 +3462,76 @@ mod tests {
         d2.summary.id = FlowId(77);
         i.h2_cached(&d2, &rows, t0 + Duration::from_millis(1600));
         assert_eq!(i.work.h2_builds, 3);
+    }
+
+    #[test]
+    fn overview_says_who_changed_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = FlowStore::new(dir.path().join("spill"), StoreLimits::default());
+        let id = s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time"),
+                device: "d".into(),
+                conn: 1,
+                method: "POST".into(),
+                scheme: "https".into(),
+                host: "a.test".into(),
+                path: "/x".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
+            },
+            vec![],
+        );
+        let mut row = s.summaries_since(0, 10).rows.remove(0);
+        assert_eq!(row.id, id);
+        assert_eq!(changed_text(&row), None);
+        row.req_edit.hand = true;
+        assert_eq!(
+            changed_text(&row).as_deref(),
+            Some("By you in Intercept (request)")
+        );
+        row.res_edit.hand = true;
+        assert_eq!(
+            changed_text(&row).as_deref(),
+            Some("By you in Intercept (request, response)")
+        );
+        row.req_edit.hand = false;
+        row.res_edit.hand = false;
+        row.res_edit.rules = true;
+        assert_eq!(changed_text(&row).as_deref(), Some("By rules (response)"));
+        row.req_edit.hand = true;
+        assert_eq!(
+            changed_text(&row).as_deref(),
+            Some("By you in Intercept (request); By rules (response)")
+        );
+        // The Overview shows it as a row.
+        let ctx = egui::Context::default();
+        let mut detail = s.detail(id).expect("detail");
+        detail.summary = row;
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((900.0, 600.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                let p = crate::theme::palette_of(ui);
+                overview(ui, &detail, 34, false, &p);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        assert!(texts.iter().any(|t| t == "Changed"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "By you in Intercept (request); By rules (response)"),
+            "{texts:?}"
+        );
     }
 }
