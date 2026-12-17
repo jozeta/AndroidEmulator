@@ -59,9 +59,6 @@ pub struct AppsView {
     pub backup_asked: Option<String>,
     /// The reports of APK files chosen on this computer, one window each.
     pub file_reports: Vec<ReportView>,
-    /// The last refusal a tool answered with; the analysis that ends right
-    /// after it shows it as its reason.
-    pub last_failure: Option<UserError>,
 }
 
 impl AppsView {
@@ -98,6 +95,18 @@ impl AppsView {
     pub fn device_stopped(&mut self) {
         self.forget_device_state();
         self.backup_asked = None;
+        // A file analysis runs under the device's id: it ends with it.
+        for v in &mut self.file_reports {
+            let id = v.request;
+            v.failed(
+                id,
+                UserError {
+                    title: "The device stopped".to_owned(),
+                    next_step: "Start it again and analyze the file again.".to_owned(),
+                    details: String::new(),
+                },
+            );
+        }
         self.stale |= self.loaded;
         self.loading = false;
     }
@@ -136,54 +145,34 @@ impl AppsView {
         if self.file_reports.len() >= MAX_FILE_REPORTS {
             self.file_reports.remove(0);
         }
-        out.push(Command::Tool {
-            id: id.to_owned(),
-            cmd: ToolCommand::AnalyzeApkFile(path.clone()),
-        });
-        self.file_reports.push(ReportView::for_file(id, path));
+        let mut view = ReportView::for_file(id, path);
+        view.request(out);
+        self.file_reports.push(view);
     }
 
-    /// The analysis answered: `package` is the app, or `None` for an APK
-    /// file (the one waiting the longest; only one runs at a time).
-    pub fn set_report(&mut self, package: Option<&str>, report: Arc<AppReport>) {
-        match package {
-            Some(p) => {
-                if let Some(d) = self.detail.as_mut()
-                    && d.package == p
-                {
-                    d.report.loaded(report);
-                }
-            }
-            None => {
-                if let Some(v) = self.file_reports.iter_mut().find(|v| v.loading()) {
-                    v.loaded(report);
-                }
-            }
+    /// The analysis with request id `id` answered: only the view that asked
+    /// for it takes the report; a late or unknown id is dropped.
+    pub fn set_report(&mut self, id: u64, report: Arc<AppReport>) {
+        if let Some(v) = self.report_of(id) {
+            v.loaded(id, report);
         }
     }
 
-    /// A tool refused (`ToolUpdate::Failed`): kept for the analysis that
-    /// ends next.
-    pub fn note_failure(&mut self, error: &UserError) {
-        self.last_failure = Some(error.clone());
+    /// The analysis with request id `id` failed (refused, timed out or
+    /// cancelled): its own view shows the reason.
+    pub fn report_failed(&mut self, id: u64, reason: UserError) {
+        if let Some(v) = self.report_of(id) {
+            v.failed(id, reason);
+        }
     }
 
-    /// Action `key` ended: an analysis that has no report by now shows why.
-    pub fn action_ended(&mut self, key: &str) {
-        let reason = self.last_failure.take().unwrap_or_else(|| UserError {
-            title: "The analysis stopped".to_owned(),
-            next_step: "Try again.".to_owned(),
-            details: String::new(),
-        });
-        if key == keys::analyze_file() {
-            if let Some(v) = self.file_reports.iter_mut().find(|v| v.loading()) {
-                v.failed(reason);
-            }
-        } else if let Some(d) = self.detail.as_mut()
-            && key == keys::analyze(&d.package)
-        {
-            d.report.failed(reason);
-        }
+    fn report_of(&mut self, id: u64) -> Option<&mut ReportView> {
+        self.detail
+            .as_mut()
+            .map(|d| &mut d.report)
+            .into_iter()
+            .chain(self.file_reports.iter_mut())
+            .find(|v| v.request == id)
     }
 
     /// Back to the list.
@@ -410,11 +399,8 @@ impl AppsView {
 impl AppsView {
     /// The windows of the APK file reports; a closed one is dropped.
     fn file_report_windows(&mut self, ctx: &egui::Context, out: &mut Vec<Command>) {
-        let mut n = 0;
-        self.file_reports.retain_mut(|view| {
-            n += 1;
-            app_report::show_file_window(ctx, n, view, out)
-        });
+        self.file_reports
+            .retain_mut(|view| app_report::show_file_window(ctx, view, out));
     }
 
     /// The running backup as the detail view shows it.
@@ -810,9 +796,40 @@ mod tests {
         ));
     }
 
+    fn reason(title: &str) -> UserError {
+        UserError {
+            title: title.into(),
+            next_step: "Try again in a moment.".into(),
+            details: String::new(),
+        }
+    }
+
+    /// A report whose package is `name`.
+    fn report_of(name: &str) -> Arc<AppReport> {
+        let mut r = super::super::app_report::tests::report();
+        r.manifest.package = name.into();
+        Arc::new(r)
+    }
+
+    /// The package of the report a view shows, or `None` if none loaded.
+    fn shown(v: &ReportView) -> Option<String> {
+        match &v.state {
+            super::super::app_report::ReportState::Loaded(r) => Some(r.manifest.package.clone()),
+            _ => None,
+        }
+    }
+
+    fn files(n: usize) -> (AppsView, Vec<Command>) {
+        let mut v = AppsView::default();
+        let mut out = vec![];
+        for i in 0..n {
+            v.open_file_report("d", PathBuf::from(format!("/x/{i}.apk")), &mut out);
+        }
+        (v, out)
+    }
+
     #[test]
-    fn the_report_follows_the_open_app_and_shows_a_refusal_as_its_reason() {
-        use super::super::app_report::{ReportState, tests::report};
+    fn an_app_analysis_asks_with_its_own_id_for_the_open_app() {
         let mut v = AppsView::default();
         let mut out = vec![];
         v.open_detail("d", "com.example.notes", &mut out);
@@ -820,55 +837,124 @@ mod tests {
         assert_eq!(view.report.device, "d");
         let mut cmds = vec![];
         view.report.request(&mut cmds);
+        let id = view.report.request;
         assert!(matches!(
             cmds.as_slice(),
-            [Command::Tool { id, cmd: ToolCommand::AnalyzeApp(p) }]
-                if id == "d" && p == "com.example.notes"
+            [Command::Tool { id: d, cmd: ToolCommand::AnalyzeApp(p, r) }]
+                if d == "d" && p == "com.example.notes" && *r == id
         ));
-        // A report for another app is dropped; the open app's is kept.
-        v.set_report(Some("org.other"), Arc::new(report()));
-        let loaded = |v: &AppsView| {
-            v.detail
-                .as_ref()
-                .map(|d| matches!(d.report.state, ReportState::Loaded(_)))
-        };
-        assert_eq!(loaded(&v), Some(false));
-        v.set_report(Some("com.example.notes"), Arc::new(report()));
-        assert_eq!(loaded(&v), Some(true));
-        // A refusal, then the end of the action, becomes the reason.
-        let view = v.detail.as_mut().expect("open");
-        view.report.state = ReportState::Loading;
-        v.note_failure(&UserError {
-            title: "An analysis is still finishing".into(),
-            next_step: "Try again in a moment.".into(),
-            details: String::new(),
-        });
-        v.action_ended(&keys::analyze("com.example.notes"));
-        match &v.detail.as_ref().expect("open").report.state {
-            ReportState::Failed(e) => assert_eq!(e.title, "An analysis is still finishing"),
-            other => panic!("{other:?}"),
-        }
+        v.set_report(id, report_of("com.example.notes"));
+        assert_eq!(
+            shown(&v.detail.as_ref().expect("open").report).as_deref(),
+            Some("com.example.notes")
+        );
     }
 
     #[test]
-    fn an_apk_file_report_has_its_own_window_state_and_answer() {
-        use super::super::app_report::ReportState;
-        let mut v = AppsView::default();
-        let mut out = vec![];
-        v.open_file_report("d", PathBuf::from("/x/a.apk"), &mut out);
-        assert!(matches!(
-            out.as_slice(),
-            [Command::Tool { cmd: ToolCommand::AnalyzeApkFile(p), .. }]
-                if p == &PathBuf::from("/x/a.apk")
-        ));
-        assert!(v.file_reports[0].loading());
-        v.action_ended(&keys::analyze_file());
-        assert!(matches!(v.file_reports[0].state, ReportState::Failed(_)));
-        // The oldest report goes when too many are open.
-        for n in 0..MAX_FILE_REPORTS {
-            v.open_file_report("d", PathBuf::from(format!("/x/{n}.apk")), &mut out);
+    fn two_file_windows_get_their_own_reports() {
+        // A (large) and B (small) are asked for in that order; B answers
+        // first. Each window shows its own file's report.
+        let (mut v, out) = files(2);
+        let ids: Vec<u64> = out
+            .iter()
+            .map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::AnalyzeApkFile(_, r),
+                    ..
+                } => *r,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1]);
+        v.set_report(ids[1], report_of("b.small"));
+        assert_eq!(shown(&v.file_reports[0]), None, "A is still waiting");
+        assert_eq!(shown(&v.file_reports[1]).as_deref(), Some("b.small"));
+        v.set_report(ids[0], report_of("a.large"));
+        assert_eq!(shown(&v.file_reports[0]).as_deref(), Some("a.large"));
+        assert_eq!(shown(&v.file_reports[1]).as_deref(), Some("b.small"));
+    }
+
+    #[test]
+    fn refused_third_file_marks_only_its_own_window() {
+        let (mut v, _) = files(3);
+        let third = v.file_reports[2].request;
+        v.report_failed(third, reason("An analysis is still finishing"));
+        assert!(v.file_reports[0].loading() && v.file_reports[1].loading());
+        match &v.file_reports[2].state {
+            super::super::app_report::ReportState::Failed(e) => {
+                assert_eq!(e.title, "An analysis is still finishing");
+            }
+            other => panic!("{other:?}"),
         }
-        assert_eq!(v.file_reports.len(), MAX_FILE_REPORTS);
+        // The first one's report still lands in the first window.
+        let first = v.file_reports[0].request;
+        v.set_report(first, report_of("a"));
+        assert_eq!(shown(&v.file_reports[0]).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn failure_reason_is_the_analysis_own() {
+        let (mut v, _) = files(1);
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        let detail = v.detail.as_mut().expect("open");
+        let mut cmds = vec![];
+        detail.report.request(&mut cmds);
+        let (app_id, file_id) = (detail.report.request, v.file_reports[0].request);
+        v.report_failed(file_id, reason("file reason"));
+        assert!(v.detail.as_ref().expect("open").report.loading());
+        v.report_failed(app_id, reason("app reason"));
+        let title = |r: &ReportView| match &r.state {
+            super::super::app_report::ReportState::Failed(e) => e.title.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(title(&v.file_reports[0]), "file reason");
+        assert_eq!(
+            title(&v.detail.as_ref().expect("open").report),
+            "app reason"
+        );
+    }
+
+    #[test]
+    fn stale_id_is_dropped() {
+        let (mut v, _) = files(1);
+        let old = v.file_reports[0].request;
+        // Unknown ids change nothing.
+        v.set_report(old + 1_000, report_of("x"));
+        v.report_failed(old + 1_000, reason("x"));
+        assert!(v.file_reports[0].loading());
+        // After a failure and Try again the old id is stale.
+        v.report_failed(old, reason("first"));
+        let mut out = vec![];
+        v.file_reports[0].retry(&mut out);
+        let new = v.file_reports[0].request;
+        assert_ne!(old, new);
+        v.set_report(old, report_of("late"));
+        assert_eq!(
+            shown(&v.file_reports[0]),
+            None,
+            "the late answer is dropped"
+        );
+        v.set_report(new, report_of("fresh"));
+        assert_eq!(shown(&v.file_reports[0]).as_deref(), Some("fresh"));
+        // A closed detail view takes nothing.
+        let mut cmds = vec![];
+        v.open_detail("d", "com.example.notes", &mut cmds);
+        let id = {
+            let d = v.detail.as_mut().expect("open");
+            d.report.request(&mut cmds);
+            d.report.request
+        };
+        v.close_detail();
+        v.set_report(id, report_of("gone"));
+        assert!(v.detail.is_none());
+    }
+
+    #[test]
+    fn a_stopped_device_ends_the_file_analyses_waiting() {
+        let (mut v, _) = files(2);
+        v.device_stopped();
+        assert!(v.file_reports.iter().all(|r| !r.loading()));
     }
 
     #[test]

@@ -519,7 +519,6 @@ impl Tools {
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
             ToolUpdate::Failed(e) => {
-                self.apps.note_failure(&e);
                 self.adb.clipboard.failed();
                 self.set_notice(Message::error(e));
             }
@@ -533,9 +532,8 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
-            ToolUpdate::AppReport { package, report } => {
-                self.apps.set_report(package.as_deref(), report);
-            }
+            ToolUpdate::AppReport { id, report, .. } => self.apps.set_report(id, report),
+            ToolUpdate::AppReportFailed { id, reason } => self.apps.report_failed(id, reason),
             ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);
@@ -557,7 +555,6 @@ impl Tools {
                 }
             }
             ToolUpdate::ActionEnded(key) => {
-                self.apps.action_ended(&key);
                 if key.starts_with(aemu_core::BACKUP_KEY_PREFIX) {
                     self.apps.backup_asked = None;
                 }

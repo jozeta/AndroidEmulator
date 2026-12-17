@@ -254,6 +254,7 @@ async fn analyze(
 pub(crate) async fn analyze_file(
     core: &SharedCore,
     path: PathBuf,
+    request: u64,
 ) -> Result<ToolUpdate, UserError> {
     let meta = std::fs::metadata(&path).map_err(|e| {
         uerr(
@@ -271,6 +272,7 @@ pub(crate) async fn analyze_file(
     let slot = RunSlot::take(&core.apk_running)?;
     let report = analyze(path, Vec::new(), None, slot, ANALYZE_LIMIT).await?;
     Ok(ToolUpdate::AppReport {
+        id: request,
         package: None,
         report,
     })
@@ -281,9 +283,11 @@ pub(crate) async fn analyze_app(
     core: &SharedCore,
     device: &str,
     package: &str,
+    request: u64,
 ) -> Result<ToolUpdate, UserError> {
     let report = report_for(core, device, package).await?;
     Ok(ToolUpdate::AppReport {
+        id: request,
         package: Some(package.to_owned()),
         report,
     })

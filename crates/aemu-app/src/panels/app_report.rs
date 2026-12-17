@@ -10,7 +10,7 @@ use crate::theme::palette_of;
 use crate::widgets::muted;
 use aemu_core::{
     AppReport, ClassifiedPermission, Command, ComponentKind, Exported, ExportedComponent,
-    FLAG_PRIVILEGED, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, NoteLevel, PackageFacts,
+    FLAG_PRIVILEGED, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, Note, NoteLevel, PackageFacts,
     PermissionClass, Protection, ProtectionBase, ToolCommand, UserError, sanitize_line,
 };
 use egui::text::{LayoutJob, TextWrapping};
@@ -20,6 +20,14 @@ use egui::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The last request or window id given; ids only grow.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Characters of one value shown in the summary grid.
 const VALUE_LIMIT: usize = 160;
@@ -67,6 +75,8 @@ struct ManifestText {
     /// Lines were left out ([`MAX_LINES`]) or the report cut the text.
     cut: bool,
     find: String,
+    /// The lines that contain `find` (lower-cased), worked out once per query.
+    found: Option<(String, Vec<usize>)>,
 }
 
 /// One report on show: its state and what the user typed into its filters.
@@ -82,6 +92,12 @@ pub struct ReportView {
     pub permission_filter: String,
     pub component_filter: String,
     pub entry_filter: String,
+    /// The id of the analysis asked for last: only its answer is taken.
+    pub request: u64,
+    /// This view's own id (a window's id and scroll state follow it).
+    pub uid: u64,
+    /// The last copy had to use the cleaned form of a name.
+    copy_note: bool,
     manifest: Option<ManifestText>,
 }
 
@@ -90,11 +106,9 @@ impl ReportView {
         ReportView::new(device, Source::App(package.to_owned()), false)
     }
 
-    /// A report of a file whose analysis was just asked for.
+    /// A report of a file; call [`ReportView::request`] to ask for it.
     pub fn for_file(device: &str, path: PathBuf) -> ReportView {
-        let mut view = ReportView::new(device, Source::File(path), true);
-        view.state = ReportState::Loading;
-        view
+        ReportView::new(device, Source::File(path), true)
     }
 
     fn new(device: &str, source: Source, default_open: bool) -> ReportView {
@@ -106,6 +120,9 @@ impl ReportView {
             permission_filter: String::new(),
             component_filter: String::new(),
             entry_filter: String::new(),
+            request: 0,
+            uid: next_id(),
+            copy_note: false,
             manifest: None,
         }
     }
@@ -116,9 +133,10 @@ impl ReportView {
         if !matches!(self.state, ReportState::Idle) {
             return;
         }
+        self.request = next_id();
         let cmd = match &self.source {
-            Source::App(package) => ToolCommand::AnalyzeApp(package.clone()),
-            Source::File(path) => ToolCommand::AnalyzeApkFile(path.clone()),
+            Source::App(package) => ToolCommand::AnalyzeApp(package.clone(), self.request),
+            Source::File(path) => ToolCommand::AnalyzeApkFile(path.clone(), self.request),
         };
         out.push(Command::Tool {
             id: self.device.clone(),
@@ -140,16 +158,17 @@ impl ReportView {
         matches!(self.state, ReportState::Loading)
     }
 
-    /// The report arrived; one nobody asked for is ignored.
-    pub fn loaded(&mut self, report: Arc<AppReport>) {
-        if self.loading() {
+    /// The report of request `id` arrived; another request's, a late one
+    /// or one nobody asked for is ignored.
+    pub fn loaded(&mut self, id: u64, report: Arc<AppReport>) {
+        if self.loading() && id == self.request {
             self.state = ReportState::Loaded(report);
         }
     }
 
     /// The analysis failed or stopped; the reason is shown with Try again.
-    pub fn failed(&mut self, error: UserError) {
-        if self.loading() {
+    pub fn failed(&mut self, id: u64, error: UserError) {
+        if self.loading() && id == self.request {
             self.state = ReportState::Failed(error);
         }
     }
@@ -249,6 +268,9 @@ pub fn component_marks(c: &ExportedComponent) -> Vec<&'static str> {
     }
     if c.component.differs_by_config {
         marks.push("Varies by device");
+    }
+    if c.component.missing_exported_on_31 {
+        marks.push("No exported attribute (Android 12+ won't install it)");
     }
     marks
 }
@@ -533,7 +555,7 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 let p = palette_of(ui);
-                for n in &r.notes {
+                for n in ordered_notes(r) {
                     let (word, color) = match n.level {
                         NoteLevel::Warn => ("Warning: ", p.warn_text),
                         NoteLevel::Info => ("Note: ", p.muted),
@@ -555,6 +577,7 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             lines,
             cut: cut || r.manifest_cut,
             find: String::new(),
+            found: None,
         });
     }
 }
@@ -565,36 +588,48 @@ fn manifest_text_view(ui: &mut Ui, view: &mut ReportView) {
     let Some(text) = view.manifest.as_mut() else {
         return;
     };
-    let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut back = false;
     ui.horizontal_wrapped(|ui| {
         if ui.button("Back").clicked() {
             back = true;
         }
-        ui.add(
+        let find = ui.add(
             TextEdit::singleline(&mut text.find)
                 .hint_text("Find in the manifest")
                 .char_limit(255)
                 .desired_width(ui.available_width().clamp(120.0, 240.0)),
         );
+        // Escape leaves the view only from its own field (it is not read
+        // from the whole window's input).
+        if find.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            back = true;
+        }
         if ui.button("Copy all").clicked() {
-            let all = text.lines.join("\n");
-            ui.ctx().copy_text(all);
+            // The lines are already cleaned (control and bidi characters
+            // made harmless), so this is the cleaned text.
+            ui.ctx().copy_text(copy_all_text(&text.lines));
         }
     });
     if text.cut {
         muted(ui, "The manifest is cut: showing the first part.");
     }
     let q = text.find.trim().to_lowercase();
-    let shown: Vec<usize> = if q.is_empty() {
-        (0..text.lines.len()).collect()
-    } else {
-        text.lines
+    if q.is_empty() {
+        text.found = None;
+    } else if text.found.as_ref().is_none_or(|(k, _)| *k != q) {
+        let hits = text
+            .lines
             .iter()
             .enumerate()
             .filter(|(_, l)| l.to_lowercase().contains(&q))
             .map(|(i, _)| i)
             .take(MAX_FOUND)
-            .collect()
+            .collect();
+        text.found = Some((q.clone(), hits));
+    }
+    let shown: Vec<usize> = match &text.found {
+        Some((_, hits)) => hits.clone(),
+        None => (0..text.lines.len()).collect(),
     };
     if !q.is_empty() {
         muted(
@@ -611,7 +646,7 @@ fn manifest_text_view(ui: &mut Ui, view: &mut ReportView) {
     let font = TextStyle::Monospace.resolve(ui.style());
     let row_height = ui.fonts_mut(|f| f.row_height(&font));
     ScrollArea::both()
-        .id_salt("report-manifest-text")
+        .id_salt(("report-manifest-text", view.uid))
         .max_height(ui.available_height().max(LIST_HEIGHT))
         .auto_shrink([false, false])
         .show_rows(ui, row_height, shown.len(), |ui, range| {
@@ -627,6 +662,63 @@ fn manifest_text_view(ui: &mut Ui, view: &mut ReportView) {
     if back {
         view.manifest = None;
     }
+}
+
+/// The lines for Copy all.
+fn copy_all_text(lines: &[String]) -> String {
+    lines.join("\n")
+}
+
+/// What a click on a name puts on the clipboard: its cleaned form (control,
+/// direction and invisible characters made harmless, never cut), and whether
+/// the raw name had any such character.
+pub fn copy_name(raw: &str) -> (String, bool) {
+    let cleaned = sanitize_line(raw, false);
+    let hidden = cleaned != raw;
+    (cleaned, hidden)
+}
+
+fn note_copy(flag: &mut bool, copied: Option<bool>) {
+    if let Some(hidden) = copied {
+        *flag = hidden;
+    }
+}
+
+fn copy_note(ui: &mut Ui, show: bool) {
+    if show {
+        muted(
+            ui,
+            "This name has hidden characters; copied the cleaned form",
+        );
+    }
+}
+
+/// The notes in the order shown: the incomplete-report note, then the
+/// manifest's own notes in their order (its cap, budget and incomplete-read
+/// notes come first there), then the warnings, then the other information.
+pub fn ordered_notes(r: &AppReport) -> Vec<&Note> {
+    let mut order: Vec<usize> = Vec::with_capacity(r.notes.len());
+    let mut take = |text: &str| {
+        let next = r
+            .notes
+            .iter()
+            .enumerate()
+            .find(|(i, n)| n.text == text && !order.contains(i))
+            .map(|(i, _)| i);
+        order.extend(next);
+    };
+    take(NOTE_INCOMPLETE);
+    for m in &r.manifest.notes {
+        take(m);
+    }
+    for want in [NoteLevel::Warn, NoteLevel::Info] {
+        for (i, n) in r.notes.iter().enumerate() {
+            if n.level == want && !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    order.into_iter().filter_map(|i| r.notes.get(i)).collect()
 }
 
 fn filter_field(ui: &mut Ui, text: &mut String, hint: &str) {
@@ -656,14 +748,16 @@ fn permissions_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         if let Some(max) = p.max_sdk {
             detail.push_str(&format!(" · up to SDK {max}"));
         }
-        info_row(
+        let (_, copied) = info_row(
             ui,
             Id::unique(("perm", &view.source, i)),
             &p.name,
             &[],
             &detail,
         );
+        note_copy(&mut view.copy_note, copied);
     });
+    copy_note(ui, view.copy_note);
 }
 
 fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
@@ -680,14 +774,16 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     }
     list(ui, "report-components", rows.len(), |ui, i| {
         let Some(c) = rows.get(i) else { return };
-        info_row(
+        let (_, copied) = info_row(
             ui,
             Id::unique(("comp", &view.source, i)),
             &c.component.name,
             &component_marks(c),
             &component_detail(c),
         );
+        note_copy(&mut view.copy_note, copied);
     });
+    copy_note(ui, view.copy_note);
 }
 
 fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
@@ -756,14 +852,16 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
                     format_bytes(e.size),
                     format_bytes(e.compressed)
                 );
-                info_row(
+                let (_, copied) = info_row(
                     ui,
                     Id::unique(("entry", &view.source, i)),
                     &e.name,
                     &[],
                     &detail,
                 );
+                note_copy(&mut view.copy_note, copied);
             });
+            copy_note(ui, view.copy_note);
         }
     }
 }
@@ -803,7 +901,13 @@ fn list(ui: &mut Ui, salt: &str, len: usize, mut row: impl FnMut(&mut Ui, usize)
 
 /// One row: the name, then the marks (in words) and a muted detail line.
 /// Focusable with Tab; Enter or a click copies the name.
-fn info_row(ui: &mut Ui, id: Id, name: &str, marks: &[&str], detail: &str) -> Response {
+fn info_row(
+    ui: &mut Ui,
+    id: Id,
+    name: &str,
+    marks: &[&str],
+    detail: &str,
+) -> (Response, Option<bool>) {
     let p = palette_of(ui);
     let h = row_height(ui);
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), h));
@@ -817,11 +921,15 @@ fn info_row(ui: &mut Ui, id: Id, name: &str, marks: &[&str], detail: &str) -> Re
         label.push_str(&format!(", {detail}"));
         egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
     });
-    if row.clicked() {
-        ui.ctx().copy_text(name.to_owned());
-    }
+    // Only the cleaned form goes to the clipboard: a name with a newline or
+    // a direction mark must not reach a terminal.
+    let copied = row.clicked().then(|| {
+        let (text, hidden) = copy_name(name);
+        ui.ctx().copy_text(text);
+        hidden
+    });
     if !ui.is_rect_visible(rect) {
-        return row;
+        return (row, copied);
     }
     let paint = ui.painter_at(rect);
     let radius = ui.visuals().widgets.inactive.corner_radius;
@@ -873,16 +981,16 @@ fn info_row(ui: &mut Ui, id: Id, name: &str, marks: &[&str], detail: &str) -> Re
         let g = cut(detail.to_owned(), TextStyle::Small, p.muted, right - x);
         paint.galley(egui::pos2(x, y), g, p.muted);
     }
-    row
+    (row, copied)
 }
 
 /// The window of one APK file's report.
 pub fn show_file_window(
     ctx: &egui::Context,
-    n: usize,
     view: &mut ReportView,
     out: &mut Vec<Command>,
 ) -> bool {
+    let n = view.uid;
     let title = match &view.source {
         Source::File(path) => path
             .file_name()
@@ -1069,7 +1177,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 out.as_slice(),
-                [Command::Tool { id, cmd: ToolCommand::AnalyzeApp(p) }]
+                [Command::Tool { id, cmd: ToolCommand::AnalyzeApp(p, _) }]
                     if id == "d" && p == "com.example.app"
             ),
             "{out:?}"
@@ -1135,11 +1243,15 @@ pub(crate) mod tests {
         let mut view = ReportView::for_app("d", "com.example.app");
         view.default_open = true;
         view.state = ReportState::Loading;
-        view.failed(UserError {
-            title: "An analysis is still finishing".into(),
-            next_step: "Try again in a moment.".into(),
-            details: String::new(),
-        });
+        view.request = 5;
+        view.failed(
+            5,
+            UserError {
+                title: "An analysis is still finishing".into(),
+                next_step: "Try again in a moment.".into(),
+                details: String::new(),
+            },
+        );
         let mut out = vec![];
         let shown = draw(&mut view, &mut out);
         assert!(
@@ -1153,14 +1265,14 @@ pub(crate) mod tests {
         assert!(matches!(
             out.as_slice(),
             [Command::Tool {
-                cmd: ToolCommand::AnalyzeApp(_),
+                cmd: ToolCommand::AnalyzeApp(..),
                 ..
             }]
         ));
         assert!(view.loading());
         // An answer nobody waits for changes nothing.
         let mut idle = ReportView::for_app("d", "a.b");
-        idle.loaded(Arc::new(report()));
+        idle.loaded(0, Arc::new(report()));
         assert!(matches!(idle.state, ReportState::Idle));
     }
 
@@ -1270,11 +1382,112 @@ pub(crate) mod tests {
         let mut open = false;
         for _ in 0..2 {
             let mut o = ctx.run_ui(screen(), |ui| {
-                open = show_file_window(ui.ctx(), 1, &mut view, &mut out);
+                open = show_file_window(ui.ctx(), &mut view, &mut out);
             });
             o.textures_delta.clear();
         }
         assert!(open && out.is_empty());
+    }
+
+    #[test]
+    fn cap_notes_come_first() {
+        let mut r = report();
+        r.manifest.notes = vec![
+            "Too many resource references; some values couldn't be read".into(),
+            "<activity>: something".into(),
+        ];
+        let info = |t: &str| Note {
+            level: NoteLevel::Info,
+            text: t.into(),
+        };
+        r.notes = vec![
+            Note {
+                level: NoteLevel::Warn,
+                text: "Debuggable".into(),
+            },
+            info("Certificate pins for 2 domains"),
+            info("<activity>: something"),
+            info("Too many resource references; some values couldn't be read"),
+            Note {
+                level: NoteLevel::Warn,
+                text: NOTE_INCOMPLETE.into(),
+            },
+        ];
+        let order: Vec<&str> = ordered_notes(&r).iter().map(|n| n.text.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                NOTE_INCOMPLETE,
+                "Too many resource references; some values couldn't be read",
+                "<activity>: something",
+                "Debuggable",
+                "Certificate pins for 2 domains",
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_never_puts_control_or_bidi_on_the_clipboard() {
+        let (text, hidden) = copy_name("com.ex\u{202e}evil\nrm -rf\x1b[0m");
+        assert!(hidden);
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() || c == '\u{202e}' || c == '\n'),
+            "{text:?}"
+        );
+        assert_eq!(
+            copy_name("com.example.Main"),
+            ("com.example.Main".into(), false)
+        );
+        assert_eq!(
+            copy_all_text(&manifest_lines("<a\u{202e} b=\"\x07\"/>\nline\u{200f}two").0),
+            "<a b=\"\u{2407}\"/>\nlinetwo"
+        );
+        // Through the row: a click copies the cleaned form and says so.
+        let mut r = report();
+        r.exported = vec![component("com.ex\u{202e}evil\nrm", true, true)];
+        let mut view = ReportView::for_app("d", "a.b");
+        let ctx = egui::Context::default();
+        let size = (700.0, 900.0);
+        let mut at = None;
+        let mut o = ctx.run_ui(crate::panels::table::testing::input(size, vec![]), |ui| {
+            components_section(ui, &mut view, &r)
+        });
+        for s in &o.shapes {
+            if let egui::Shape::Text(t) = &s.shape
+                && t.galley.text().starts_with("com.ex")
+            {
+                at = Some(t.visual_bounding_rect().center());
+            }
+        }
+        o.textures_delta.clear();
+        let at = at.expect("the row is drawn");
+        let mut copied = vec![];
+        let [down, up] = crate::panels::table::testing::click_at(at);
+        for events in [down, up] {
+            let mut o = ctx.run_ui(crate::panels::table::testing::input(size, events), |ui| {
+                components_section(ui, &mut view, &r)
+            });
+            for c in &o.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    copied.push(t.clone());
+                }
+            }
+            o.textures_delta.clear();
+        }
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        assert!(
+            !copied[0].chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{:?}",
+            copied[0]
+        );
+        assert!(view.copy_note);
+        let all = run(&ctx, |ui| components_section(ui, &mut view, &r));
+        assert!(
+            all.iter().any(|t| t.contains("hidden characters")),
+            "{all:?}"
+        );
     }
 
     #[test]

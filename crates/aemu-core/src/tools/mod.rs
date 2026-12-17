@@ -244,6 +244,16 @@ fn cancel_registered(core: &SharedCore, id: &str, wanted: impl Fn(&str) -> bool,
     }
     for t in cancelled {
         t.cancel.cancel();
+        if let Some(rid) = t.analysis {
+            emit(
+                core,
+                id,
+                ToolUpdate::AppReportFailed {
+                    id: rid,
+                    reason: uerr("The analysis was cancelled", "Start it again.", ""),
+                },
+            );
+        }
         if let Some(task) = t.task
             && !t.graceful
         {
@@ -279,10 +289,12 @@ pub enum ToolCommand {
     /// temporary folder (removed afterwards) and read; answers `AppReport`.
     /// A report is cached by device, package and version code. It runs like
     /// a transfer: `CancelTransfer` stops it.
-    AnalyzeApp(String),
+    /// The `u64` is the UI's request id: the answer (`AppReport`) or the
+    /// refusal (`AppReportFailed`) carries it back.
+    AnalyzeApp(String, u64),
     /// Analyses an APK file on this computer (no device is used); answers
     /// `AppReport` with no package.
-    AnalyzeApkFile(PathBuf),
+    AnalyzeApkFile(PathBuf, u64),
     /// Grants or revokes a runtime permission, then reads the card again.
     SetPermission {
         package: String,
@@ -425,8 +437,8 @@ impl ToolCommand {
             ToolCommand::ExportApk(p) => keys::export_apk(p),
             ToolCommand::ExportAppData(p) => keys::export_data(p),
             ToolCommand::BackupApp(p) => backup_key(p),
-            ToolCommand::AnalyzeApp(p) => keys::analyze(p),
-            ToolCommand::AnalyzeApkFile(_) => keys::analyze_file(),
+            ToolCommand::AnalyzeApp(p, _) => keys::analyze(p),
+            ToolCommand::AnalyzeApkFile(..) => keys::analyze_file(),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
@@ -470,7 +482,7 @@ impl ToolCommand {
                 | ToolCommand::Push { .. }
                 | ToolCommand::ExportApk(_)
                 | ToolCommand::ExportAppData(_)
-                | ToolCommand::AnalyzeApp(_)
+                | ToolCommand::AnalyzeApp(..)
                 | ToolCommand::SearchSecrets { .. }
                 | ToolCommand::PullDatabase(_)
                 | ToolCommand::BackupApp(_)
@@ -500,8 +512,16 @@ pub enum ToolUpdate {
     /// The answer of `AnalyzeApp` (`package` is the app) or `AnalyzeApkFile`
     /// (`package` is `None`).
     AppReport {
+        /// The request id of the command.
+        id: u64,
         package: Option<String>,
         report: std::sync::Arc<aemu_apk::AppReport>,
+    },
+    /// `AnalyzeApp` or `AnalyzeApkFile` request `id` failed, was refused
+    /// (two analyses already running), timed out or was cancelled.
+    AppReportFailed {
+        id: u64,
+        reason: UserError,
     },
     /// The backup of `package` started: the device shows its confirmation,
     /// which the user answers on the device screen.
@@ -1114,6 +1134,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::AppDetail(package) => Some(package.clone()),
         _ => None,
     };
+    let analysis = match &cmd {
+        ToolCommand::AnalyzeApp(_, rid) | ToolCommand::AnalyzeApkFile(_, rid) => Some(*rid),
+        _ => None,
+    };
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
     let detail_pid = match &cmd {
         ToolCommand::ProcessDetail(pid) => Some(*pid),
@@ -1153,12 +1177,24 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                         key,
                         cancel: cancel.clone(),
                         graceful: cmd.stops_itself(),
+                        analysis,
                     },
                 );
             }
             None => {
                 // Answered like any refusal, and the action ends.
-                emit(&core, &id, ToolUpdate::Failed(not_running(&id)));
+                let refusal = not_running(&id);
+                emit(
+                    &core,
+                    &id,
+                    match analysis {
+                        Some(rid) => ToolUpdate::AppReportFailed {
+                            id: rid,
+                            reason: refusal,
+                        },
+                        None => ToolUpdate::Failed(refusal),
+                    },
+                );
                 emit(&core, &id, ToolUpdate::ActionEnded(key));
                 return;
             }
@@ -1220,6 +1256,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             };
             let mut updates = match result {
                 Ok(u) => u,
+                Err(reason) if analysis.is_some() => vec![ToolUpdate::AppReportFailed {
+                    id: analysis.unwrap_or_default(),
+                    reason,
+                }],
                 Err(e) if is_adb => vec![ToolUpdate::AdbFailed(e)],
                 Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
                 Err(e) if detail_of.is_some() => vec![ToolUpdate::AppDetailFailed {
@@ -1342,8 +1382,12 @@ async fn run(
         ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
         ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
         ToolCommand::AppDetail(pkg) => one(apps::detail(core, id, &pkg).await),
-        ToolCommand::AnalyzeApp(pkg) => one(crate::apkscan::analyze_app(core, id, &pkg).await),
-        ToolCommand::AnalyzeApkFile(path) => one(crate::apkscan::analyze_file(core, path).await),
+        ToolCommand::AnalyzeApp(pkg, rid) => {
+            one(crate::apkscan::analyze_app(core, id, &pkg, rid).await)
+        }
+        ToolCommand::AnalyzeApkFile(path, rid) => {
+            one(crate::apkscan::analyze_file(core, path, rid).await)
+        }
         ToolCommand::SetPermission {
             package,
             permission,

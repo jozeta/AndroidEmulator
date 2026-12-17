@@ -150,14 +150,16 @@ fn pulls(h: &Harness) -> usize {
 
 fn report(u: ToolUpdate) -> (Option<String>, Arc<AppReport>) {
     match u {
-        ToolUpdate::AppReport { package, report } => (package, report),
+        ToolUpdate::AppReport {
+            package, report, ..
+        } => (package, report),
         other => panic!("expected an app report, got {other:?}"),
     }
 }
 
 fn failed(u: ToolUpdate) -> UserError {
     match u {
-        ToolUpdate::Failed(e) => e,
+        ToolUpdate::AppReportFailed { reason, .. } => reason,
         other => panic!("expected a failure, got {other:?}"),
     }
 }
@@ -180,7 +182,7 @@ fn analyze_app_pulls_and_reports() {
     let (r, _) = rules(&h, &apk, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (package, rep) = report(h.wait_tool(&id, any_update));
     assert_eq!(package.as_deref(), Some(PKG));
     assert_eq!(rep.manifest.package, "com.example.notes");
@@ -195,9 +197,9 @@ fn second_analyze_uses_the_cache() {
     let (r, _) = rules(&h, &apk, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, first) = report(h.wait_tool(&id, any_update));
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, second) = report(h.wait_tool(&id, any_update));
     assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(pulls(&h), 1);
@@ -211,10 +213,10 @@ fn new_version_code_misses_the_cache() {
     let (r, ver) = rules(&h, &apk, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, first) = report(h.wait_tool(&id, any_update));
     std::fs::write(&ver, "43").unwrap();
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, second) = report(h.wait_tool(&id, any_update));
     assert!(!Arc::ptr_eq(&first, &second));
     assert_eq!(pulls(&h), 2);
@@ -228,7 +230,7 @@ fn temporary_folder_removed_after_success_and_failure() {
     let (r, _) = rules(&h, &good, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     report(h.wait_tool(&id, any_update));
     assert_eq!(apk_folders(&h), Vec::<String>::new());
     h.quit(true);
@@ -238,7 +240,7 @@ fn temporary_folder_removed_after_success_and_failure() {
     let (r, _) = rules(&h, &bad, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     failed(h.wait_tool(&id, any_update));
     assert_eq!(apk_folders(&h), Vec::<String>::new());
     h.quit(true);
@@ -249,7 +251,7 @@ fn bad_package_name_is_refused() {
     let mut h = Harness::new();
     h.with_adb(&[]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp("--help; rm".into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp("--help; rm".into(), 1));
     let e = failed(h.wait_tool(&id, any_update));
     assert_eq!(e.title, "That isn't a package name");
     assert_eq!(pulls(&h), 0);
@@ -261,7 +263,11 @@ fn missing_app_says_so() {
     let mut h = Harness::new();
     h.with_adb(&[]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp("com.example.gone".into()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::AnalyzeApp("com.example.gone".into(), 1),
+    );
     let e = failed(h.wait_tool(&id, any_update));
     assert_eq!(e.title, "That app isn't installed");
     h.quit(true);
@@ -281,7 +287,7 @@ fn hostile_device_paths_are_refused_before_a_pull() {
         r[1] = AdbRule::ok("*\"'pm' 'path'\"*", path);
         h.with_adb(&r);
         let id = h.running(DeviceKind::Research);
-        tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+        tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
         failed(h.wait_tool(&id, any_update));
         assert_eq!(pulls(&h), 0, "{path}");
         h.quit(true);
@@ -299,7 +305,7 @@ fn more_than_32_splits_are_refused() {
     r[1] = AdbRule::ok("*\"'pm' 'path'\"*", &many);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     failed(h.wait_tool(&id, any_update));
     assert_eq!(pulls(&h), 0);
     h.quit(true);
@@ -311,8 +317,10 @@ fn local_file_is_analysed_without_a_package() {
     h.with_adb(&[]);
     let id = h.running(DeviceKind::Research);
     let apk = write_apk(h.tmp.path(), "local.apk", &axml("com.example.local"));
-    tool(&h, &id, ToolCommand::AnalyzeApkFile(apk));
-    let (package, rep) = report(h.wait_tool(&id, any_update));
+    tool(&h, &id, ToolCommand::AnalyzeApkFile(apk, 77));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(&u, ToolUpdate::AppReport { id: 77, .. }), "{u:?}");
+    let (package, rep) = report(u);
     assert_eq!(package, None);
     assert_eq!(rep.manifest.package, "com.example.local");
     h.quit(true);
@@ -326,7 +334,7 @@ fn local_file_over_1_gib_is_refused() {
     let big = h.tmp.path().join("big.apk");
     let f = std::fs::File::create(&big).unwrap();
     f.set_len((1u64 << 30) + 1).unwrap();
-    tool(&h, &id, ToolCommand::AnalyzeApkFile(big));
+    tool(&h, &id, ToolCommand::AnalyzeApkFile(big, 1));
     let e = failed(h.wait_tool(&id, any_update));
     assert_eq!(e.title, "The APK is larger than 1 GiB");
     h.quit(true);
@@ -339,8 +347,12 @@ fn local_folder_is_refused() {
     let id = h.running(DeviceKind::Research);
     let dir = h.tmp.path().join("folder.apk");
     std::fs::create_dir(&dir).unwrap();
-    tool(&h, &id, ToolCommand::AnalyzeApkFile(dir));
-    failed(h.wait_tool(&id, any_update));
+    tool(&h, &id, ToolCommand::AnalyzeApkFile(dir, 5));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::AppReportFailed { id: 5, .. }),
+        "{u:?}"
+    );
     h.quit(true);
 }
 
@@ -353,7 +365,7 @@ fn damaged_manifest_error_names_the_part() {
     // Cut inside the string pool.
     bad.truncate(40);
     let apk = write_apk(h.tmp.path(), "bad.apk", &bad);
-    tool(&h, &id, ToolCommand::AnalyzeApkFile(apk));
+    tool(&h, &id, ToolCommand::AnalyzeApkFile(apk, 1));
     let e = failed(h.wait_tool(&id, any_update));
     assert!(
         e.title.starts_with("Couldn't read AndroidManifest.xml: "),
@@ -379,7 +391,7 @@ fn sizes_over_1_gib_in_total_are_refused_before_a_pull() {
     );
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let e = failed(h.wait_tool(&id, any_update));
     assert_eq!(e.title, "The APK is larger than 1 GiB");
     assert_eq!(pulls(&h), 0);
@@ -393,10 +405,10 @@ fn reinstall_with_same_version_code_misses_the_cache() {
     let (r, _) = rules(&h, &apk, 42);
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, first) = report(h.wait_tool(&id, any_update));
     std::fs::write(h.tmp.path().join("upd"), "2026-12-16 08:00:00").unwrap();
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, second) = report(h.wait_tool(&id, any_update));
     assert!(!Arc::ptr_eq(&first, &second));
     assert_eq!(pulls(&h), 2);
@@ -413,9 +425,9 @@ fn missing_update_time_skips_the_cache() {
         .then(&format!("sed -e '/lastUpdateTime/d' '{}'", dump.display()));
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, first) = report(h.wait_tool(&id, any_update));
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     let (_, second) = report(h.wait_tool(&id, any_update));
     assert!(!Arc::ptr_eq(&first, &second));
     assert_eq!(pulls(&h), 2);
@@ -433,7 +445,7 @@ fn system_ext_app_is_allowed() {
     );
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
     report(h.wait_tool(&id, any_update));
     assert_eq!(pulls(&h), 1);
     h.quit(true);
@@ -453,8 +465,15 @@ fn third_concurrent_analysis_is_refused() {
     r[2] = AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then("sleep 4");
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
-    for pkg in ["com.example.notes", "com.example.notes2"] {
-        tool(&h, &id, ToolCommand::AnalyzeApp(pkg.into()));
+    for (n, pkg) in ["com.example.notes", "com.example.notes2"]
+        .iter()
+        .enumerate()
+    {
+        tool(
+            &h,
+            &id,
+            ToolCommand::AnalyzeApp((*pkg).into(), 11 + n as u64),
+        );
     }
     // Both hold their place once their pulls have started.
     for _ in 0..100 {
@@ -467,9 +486,15 @@ fn third_concurrent_analysis_is_refused() {
     tool(
         &h,
         &id,
-        ToolCommand::AnalyzeApp("com.example.notes3".into()),
+        ToolCommand::AnalyzeApp("com.example.notes3".into(), 13),
     );
-    let e = failed(h.wait_tool(&id, any_update));
+    let u = h.wait_tool(&id, any_update);
+    // The refusal is keyed: it belongs to request 13 only.
+    assert!(
+        matches!(&u, ToolUpdate::AppReportFailed { id: 13, .. }),
+        "{u:?}"
+    );
+    let e = failed(u);
     assert_eq!(e.title, "An analysis is still finishing");
     h.quit(true);
 }

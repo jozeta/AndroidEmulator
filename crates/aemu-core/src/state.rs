@@ -146,6 +146,9 @@ pub(crate) struct TransferHandle {
     pub cancel: Arc<crate::tools::Cancel>,
     /// Whether the transfer stops by itself when cancelled (see `cancel`).
     pub graceful: bool,
+    /// The UI's request id when this is an app analysis (a cancel answers
+    /// it with `AppReportFailed`).
+    pub analysis: Option<u64>,
 }
 
 /// A command of the adb tab that runs: the task that owns the adb child
@@ -786,6 +789,7 @@ mod tests {
                 key: "pull".into(),
                 cancel: cancel.clone(),
                 graceful: true,
+                analysis: None,
             },
         );
         let copies = live.disconnect();
@@ -807,6 +811,7 @@ mod tests {
                 key: "pull".into(),
                 cancel: Arc::new(crate::tools::Cancel::default()),
                 graceful: false,
+                analysis: None,
             },
         );
         drop(live.disconnect());

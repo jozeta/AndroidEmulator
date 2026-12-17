@@ -215,7 +215,11 @@ pub fn payload_file(pick: &Pick, paths: &[PathBuf]) -> Option<(u64, Option<PathB
 /// another picker).
 pub fn analyze_apk(pick: &Pick, paths: &[PathBuf]) -> Option<PathBuf> {
     match pick {
-        Pick::AnalyzeApk => paths.first().cloned(),
+        // The dialog's filter is advisory on some platforms.
+        Pick::AnalyzeApk => paths
+            .first()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
+            .cloned(),
         _ => None,
     }
 }
