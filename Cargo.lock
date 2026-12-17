@@ -232,6 +232,7 @@ name = "aemu-core"
 version = "1.1.0"
 dependencies = [
  "aemu-adb",
+ "aemu-apk",
  "aemu-avd",
  "aemu-capture",
  "aemu-certs",
@@ -260,6 +261,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "zip",
 ]
 
 [[package]]

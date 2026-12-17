@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod analysis;
+mod apkscan;
 mod backup_format;
 mod capture;
 mod capture_record;
@@ -45,6 +46,25 @@ mod uidmap;
 mod view;
 
 pub use aemu_adb::{LINE_LIMIT, LogBufferKind, is_invisible_format, sanitize_line, sanitize_text};
+/// The app analysis types (from `aemu-apk`): the UI reaches the crate only
+/// through here.
+pub use aemu_apk::{
+    Apk, ApkEntry, ApkError, AppFlags, AppReport, AttrValue, ClassifiedPermission, Component,
+    ComponentKind, DefinedPermission, DomainConfig, DomainRules, EffectiveDomain, EffectiveNsc,
+    EffectiveRules, Exported, ExportedComponent, FLAG_PRIVILEGED, MAX_ACTIONS, MAX_APK_BYTES,
+    MAX_ARSC_BYTES, MAX_ATTRS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_DEPTH,
+    MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_EFFECTIVE_DOMAINS, MAX_ELEMENT_TEXT,
+    MAX_ELEMENTS, MAX_HOST_LEN, MAX_INTENT_FILTERS, MAX_MANIFEST_BYTES, MAX_MANIFEST_TEXT,
+    MAX_NOTES, MAX_NSC_CANDIDATES, MAX_PATH_PERMISSIONS, MAX_SPLITS, MAX_STRING_CHARS, MAX_STRINGS,
+    MAX_USES_PERMISSIONS, MAX_XML_RES_BYTES, MAX_ZIP_ENTRIES, Manifest, NOTE_BACKUP,
+    NOTE_BOTH_OPEN, NOTE_CLEARTEXT, NOTE_CLEARTEXT_SOME, NOTE_CONFIG, NOTE_DEBUGGABLE, NOTE_FLAG,
+    NOTE_INCOMPLETE, NOTE_NO_ID, NOTE_NSC_DIFFERS, NOTE_NSC_INCOMPLETE, NOTE_NSC_UNREADABLE,
+    NOTE_ORDER, NOTE_READS_OPEN, NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, NOTE_WRITES_OPEN,
+    NetworkSecurityConfig, Note, NoteLevel, PackageFacts, PathPermission, PermissionClass, PinSet,
+    Protection, ProtectionBase, ResourceTable, SigningSchemes, UsesPermission, XmlAttr, XmlElement,
+    analyze_apks, classify, classify_permissions, manifest_from_xml, open_apk, package_facts,
+    parse_arsc, parse_axml, parse_nsc, platform_protection, render_xml,
+};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
@@ -715,6 +735,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         cert_ops: Mutex::default(),
         chrome_fix: chrome_fix::ChromeFixState::default(),
         clocks: timeline::ClockCache::default(),
+        apk_cache: Mutex::default(),
         proxy,
         capture_job: Mutex::default(),
     });
@@ -859,11 +880,7 @@ async fn run(
     // without removing them (this run's folder is new).
     let tmp = tools::copies_dir(&core.paths.root);
     tokio::task::spawn_blocking(move || {
-        sweep::sweep_stale(
-            &tmp,
-            &[tools::DB_COPY_PREFIX, "flows-", proxy::SESSION_PREFIX],
-            tools::STALE_DB_AGE,
-        );
+        sweep::sweep_stale(&tmp, &apkscan::swept_prefixes(), tools::STALE_DB_AGE);
     });
 
     loop {

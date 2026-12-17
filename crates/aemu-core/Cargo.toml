@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aemu-adb = { path = "../aemu-adb" }
+aemu-apk = { path = "../aemu-apk" }
 aemu-avd = { path = "../aemu-avd" }
 aemu-capture = { path = "../aemu-capture" }
 aemu-certs = { path = "../aemu-certs" }
@@ -40,6 +41,8 @@ libc = { workspace = true }
 [dev-dependencies]
 aemu-testkit = { path = "../aemu-testkit" }
 reqwest = { workspace = true }
+# Test APKs are built with `zip::ZipWriter`.
+zip = { workspace = true }
 # Paused time for the coalescing test (a tokio feature, no new crate).
 tokio = { workspace = true, features = ["test-util"] }
 

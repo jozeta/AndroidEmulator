@@ -53,7 +53,7 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// A fresh private directory `<dir>/<stem>` (`-2`, `-3`, ... if taken).
-pub(super) fn new_private_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn new_private_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
     let mut n = 1;
     loop {
         let p = if n == 1 {
@@ -121,20 +121,20 @@ fn private_walk(
 
 /// Removes a file or folder (a temporary or partial export) when dropped,
 /// unless disarmed; also runs if the owning future is cancelled.
-pub(super) struct RemoveOnDrop {
+pub(crate) struct RemoveOnDrop {
     path: PathBuf,
     armed: bool,
 }
 
 impl RemoveOnDrop {
-    pub(super) fn new(path: &Path) -> Self {
+    pub(crate) fn new(path: &Path) -> Self {
         Self {
             path: path.to_path_buf(),
             armed: true,
         }
     }
 
-    pub(super) fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -158,7 +158,7 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-pub(super) fn pull_error(what: &str, e: &AdbError) -> UserError {
+pub(crate) fn pull_error(what: &str, e: &AdbError) -> UserError {
     let next = match e {
         AdbError::TooLarge { .. } => "Pulls are limited to 2 GiB. Copy a smaller item.",
         AdbError::DiskLow { .. } => "Free some disk space and try again.",
@@ -311,6 +311,22 @@ pub(super) async fn pull_private(
     dir: &Path,
     name: &str,
 ) -> Result<PathBuf, UserError> {
+    pull_private_with(t, remote, dir, name, TransferLimits::DEFAULT, &|e| {
+        pull_error("the file", e)
+    })
+    .await
+}
+
+/// [`pull_private`] with its own transfer limits and its own words for an
+/// adb failure (a limit that is the caller's, not the 2 GiB one).
+pub(crate) async fn pull_private_with(
+    t: &Target,
+    remote: &str,
+    dir: &Path,
+    name: &str,
+    limits: TransferLimits,
+    on_error: &(dyn Fn(&AdbError) -> UserError + Sync),
+) -> Result<PathBuf, UserError> {
     // Also covers paths that come from the device (`pm path`).
     if !remote.starts_with('/') {
         return Err(bad_path());
@@ -328,11 +344,11 @@ pub(super) async fn pull_private(
             &t.serial,
             &file_cat_args(remote, &marker),
             &part,
-            TransferLimits::DEFAULT,
+            limits,
             &t.progress,
         )
         .await
-        .map_err(|e| pull_error("the file", &e))?;
+        .map_err(|e| on_error(&e))?;
     strip_marker(&part, &marker)?;
     make_private(&part).map_err(|e| save_error(&e))?;
     publish(&part, dir, name).map_err(|e| save_error(&e))

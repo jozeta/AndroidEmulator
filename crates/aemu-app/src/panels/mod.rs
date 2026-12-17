@@ -530,6 +530,8 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
+            // The report's view comes with the Apps tab's analysis page.
+            ToolUpdate::AppReport { .. } => {}
             ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);

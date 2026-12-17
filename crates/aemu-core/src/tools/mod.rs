@@ -26,7 +26,8 @@ mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
 pub(crate) use files::{
-    PULL_TEMP, STALE_PULL_AGE, create_private_dir, fresh_marker, make_private, read_marked,
+    PULL_TEMP, RemoveOnDrop, STALE_PULL_AGE, create_private_dir, fresh_marker, make_private,
+    new_private_dir, pull_error, pull_private_with, read_marked,
 };
 pub use flow::Credit;
 mod logcat;
@@ -183,6 +184,10 @@ pub mod keys {
     pub fn export_data(package: &str) -> String {
         format!("export-data:{package}")
     }
+    /// The analysis of the app `package`.
+    pub fn analyze(package: &str) -> String {
+        format!("analyze:{package}")
+    }
     /// A pull of the file or folder `path`.
     pub fn pull(path: &str) -> String {
         format!("pull:{path}")
@@ -266,6 +271,14 @@ pub enum ToolCommand {
     BackupApp(String),
     /// The info card of an app (`dumpsys package`).
     AppDetail(String),
+    /// Analyses an installed app: its APK files are pulled into a private
+    /// temporary folder (removed afterwards) and read; answers `AppReport`.
+    /// A report is cached by device, package and version code. It runs like
+    /// a transfer: `CancelTransfer` stops it.
+    AnalyzeApp(String),
+    /// Analyses an APK file on this computer (no device is used); answers
+    /// `AppReport` with no package.
+    AnalyzeApkFile(PathBuf),
     /// Grants or revokes a runtime permission, then reads the card again.
     SetPermission {
         package: String,
@@ -408,6 +421,8 @@ impl ToolCommand {
             ToolCommand::ExportApk(p) => keys::export_apk(p),
             ToolCommand::ExportAppData(p) => keys::export_data(p),
             ToolCommand::BackupApp(p) => backup_key(p),
+            ToolCommand::AnalyzeApp(p) => keys::analyze(p),
+            ToolCommand::AnalyzeApkFile(_) => "analyze-file".to_string(),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
@@ -451,6 +466,7 @@ impl ToolCommand {
                 | ToolCommand::Push { .. }
                 | ToolCommand::ExportApk(_)
                 | ToolCommand::ExportAppData(_)
+                | ToolCommand::AnalyzeApp(_)
                 | ToolCommand::SearchSecrets { .. }
                 | ToolCommand::PullDatabase(_)
                 | ToolCommand::BackupApp(_)
@@ -477,6 +493,12 @@ pub enum ToolUpdate {
     },
     Apps(Vec<PackageInfo>),
     AppDetail(Box<AppDetail>),
+    /// The answer of `AnalyzeApp` (`package` is the app) or `AnalyzeApkFile`
+    /// (`package` is `None`).
+    AppReport {
+        package: Option<String>,
+        report: std::sync::Arc<aemu_apk::AppReport>,
+    },
     /// The backup of `package` started: the device shows its confirmation,
     /// which the user answers on the device screen.
     BackupWaiting {
@@ -1316,6 +1338,8 @@ async fn run(
         ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
         ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
         ToolCommand::AppDetail(pkg) => one(apps::detail(core, id, &pkg).await),
+        ToolCommand::AnalyzeApp(pkg) => one(crate::apkscan::analyze_app(core, id, &pkg).await),
+        ToolCommand::AnalyzeApkFile(path) => one(crate::apkscan::analyze_file(path).await),
         ToolCommand::SetPermission {
             package,
             permission,

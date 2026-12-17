@@ -440,6 +440,8 @@ pub(crate) struct Core {
     pub chrome_fix: crate::chrome_fix::ChromeFixState,
     /// The devices' clocks, read once per device run.
     pub(crate) clocks: crate::timeline::ClockCache,
+    /// The app reports made so far (see `apkscan`).
+    pub(crate) apk_cache: Mutex<crate::apkscan::ApkCache>,
     /// The traffic proxy: its engine, flow store and devices that use it.
     pub proxy: crate::proxy::Proxy,
     /// The cancel flag of the capture summary that runs (at most one).
