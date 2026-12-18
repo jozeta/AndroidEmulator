@@ -300,12 +300,15 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             supervisor::open_stream(core, &id, width, height)?;
         }
         Command::CloseStream(id) => {
+            // The app sends it when the device's window closes. Its
+            // workspace link ends first, and a reopen running on it does
+            // nothing more (as for StopDevice): a ProxyOn step that ends
+            // after the proxy looked below then sees the device gone and
+            // turns the proxy off again.
+            crate::workspace::device_closed(core, &id);
             supervisor::close_stream(core, &id);
-            // The app sends it when the device's window closes.
             crate::proxy::window_closed(core, &id);
             crate::frida::window_closed(core, &id);
-            // ... and its workspace link ends.
-            crate::workspace::device_closed(core, &id);
         }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));

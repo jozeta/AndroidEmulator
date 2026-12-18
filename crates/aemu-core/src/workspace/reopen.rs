@@ -229,6 +229,16 @@ impl Reopens {
     pub(crate) fn quitting(&self) -> bool {
         self.state().quitting
     }
+
+    /// Why the reopen running on `device` was stopped, if one runs and was
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) fn running_cancel(&self, device: &str) -> Option<CancelReason> {
+        self.state()
+            .running
+            .get(device)
+            .and_then(|c| CancelReason::from_u8(c.load(Ordering::SeqCst)))
+    }
 }
 
 impl ReopenSlot<'_> {
@@ -644,6 +654,26 @@ pub(crate) async fn reopen(
     reopen_with(core, id, target, choices, limit, ticket, async {}).await
 }
 
+/// Runs between the last cancel check and `WorkspaceOpened` (tests
+/// only), per data folder.
+#[cfg(test)]
+type Hook = (std::path::PathBuf, Box<dyn Fn() + Send>);
+#[cfg(test)]
+static BEFORE_OPENED: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+fn before_opened(_core: &SharedCore) {
+    #[cfg(test)]
+    for (root, f) in BEFORE_OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        if *root == _core.paths.root {
+            f();
+        }
+    }
+}
+
 /// [`reopen`] (`ticket` taken before anything else, when the command
 /// arrived), with `while_planning` awaited after it and
 /// before the plan is made (tests close or quit there).
@@ -702,11 +732,19 @@ async fn reopen_with(
                     core.emit(Event::WorkspaceClosed { device });
                 }
             } else {
+                before_opened(core);
                 core.emit(Event::WorkspaceOpened {
-                    device,
+                    device: device.clone(),
                     id: id.clone(),
                     name: plan.name.clone(),
                 });
+                // A close or stop since the check above may have said
+                // Closed before this Opened: the link ends (if it is still
+                // there) and Closed comes again, after it.
+                if cancelled() {
+                    core.open_workspaces.close(&device);
+                    core.emit(Event::WorkspaceClosed { device });
+                }
             }
             emit_list(core).await;
         }
@@ -1939,6 +1977,59 @@ mod tests {
         assert_eq!(slot.cancelled(), Some(CancelReason::Unlinked));
         crate::commands::handle(&f.core, crate::Command::CloseStream(DEV.into()));
         assert_eq!(slot.cancelled(), Some(CancelReason::DeviceGone));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn window_close_cancels_the_reopen_before_the_proxy_looks() {
+        let f = fx();
+        let slot = f
+            .core
+            .open_workspaces
+            .reopens
+            .begin(DEV, ticket(&f))
+            .unwrap();
+        crate::commands::handle(&f.core, crate::Command::CloseStream(DEV.into()));
+        let seen: Vec<_> = crate::proxy::WINDOW_CLOSED_SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(root, _)| *root == f.core.paths.root)
+            .map(|(_, why)| *why)
+            .collect();
+        // A ProxyOn step finishing after the proxy looked now always sees
+        // the device gone, and turns the proxy off again.
+        assert_eq!(seen, [Some(CancelReason::DeviceGone)]);
+        drop(slot);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_just_before_opened_is_said_after_it() {
+        let f = fx();
+        let a = f.workspace("A", |_| {});
+        let core = f.core.clone();
+        BEFORE_OPENED.lock().unwrap().push((
+            f.core.paths.root.clone(),
+            Box::new(move || {
+                crate::commands::handle(&core, crate::Command::CloseStream(DEV.into()));
+            }),
+        ));
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        BEFORE_OPENED
+            .lock()
+            .unwrap()
+            .retain(|(root, _)| *root != f.core.paths.root);
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+        let last = f
+            .events()
+            .into_iter()
+            .rev()
+            .find(|e| {
+                matches!(e, Event::WorkspaceOpened { device, .. } | Event::WorkspaceClosed { device } if device == DEV)
+            });
+        assert!(
+            matches!(last, Some(Event::WorkspaceClosed { .. })),
+            "the window must not keep a link the core ended: {last:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

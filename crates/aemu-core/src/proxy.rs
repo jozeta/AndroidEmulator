@@ -1598,10 +1598,25 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
 }
 
+/// What `window_closed` saw of the device's running reopen, per data
+/// folder (tests only).
+#[cfg(test)]
+pub(crate) static WINDOW_CLOSED_SEEN: Mutex<
+    Vec<(PathBuf, Option<crate::workspace::CancelReason>)>,
+> = Mutex::new(Vec::new());
+
 /// The device's window closed: its body search, Repeater sends and
 /// Intruder run end, Intercept goes off at once, its proxy in the
 /// background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
+    #[cfg(test)]
+    WINDOW_CLOSED_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((
+            core.paths.root.clone(),
+            core.open_workspaces.reopens.running_cancel(device),
+        ));
     core.proxy.searches.close(device);
     core.proxy.repeaters.close(device);
     core.proxy.intruders.close(device);
