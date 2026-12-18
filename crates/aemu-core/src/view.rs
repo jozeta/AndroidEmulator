@@ -239,6 +239,91 @@ pub fn pretty_json(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `text` (JSON) with every space outside strings removed. `None` when it
+/// isn't JSON (as [`pretty_json_checked`] reads it) or is over
+/// [`MAX_PRETTY_INPUT`].
+pub fn minify_json(text: &str) -> Option<String> {
+    if text.len() > MAX_PRETTY_INPUT
+        || !matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
+    {
+        return None;
+    }
+    let checked: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    serde_json::from_str::<serde::de::IgnoredAny>(&checked).ok()?;
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if matches!(c, ' ' | '\t' | '\n' | '\r') {
+            continue;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// `text` (XML) with the whitespace-only text between tags dropped;
+/// comments, CDATA and other text are kept as they are. `None` for text
+/// that isn't well-formed XML, or is too large or deep. A DOCTYPE is
+/// dropped, as [`pretty_xml`] does.
+pub fn minify_xml(text: &str) -> Option<String> {
+    use quick_xml::events::Event;
+    if text.len() > MAX_PRETTY_INPUT {
+        return None;
+    }
+    let mut reader = quick_xml::Reader::from_str(text);
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut depth = 0usize;
+    let mut seen_root = false;
+    let mut after_ref = false;
+    loop {
+        let event = reader.read_event().ok()?;
+        let this_is_ref = matches!(event, Event::GeneralRef(_));
+        match &event {
+            Event::Eof => break,
+            Event::DocType(_) => continue,
+            Event::Text(t) if !after_ref && t.xml10_content().trim().is_empty() => continue,
+            Event::Start(_) => {
+                depth += 1;
+                seen_root = true;
+                if depth > MAX_PRETTY_DEPTH {
+                    return None;
+                }
+            }
+            Event::Empty(_) => seen_root = true,
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        writer.write_event(event).ok()?;
+        after_ref = this_is_ref;
+        if writer.get_ref().len() > MAX_PRETTY_OUTPUT {
+            return None;
+        }
+    }
+    if depth != 0 || !seen_root {
+        return None;
+    }
+    String::from_utf8(writer.into_inner()).ok()
+}
+
 /// `text` (XML) indented with two spaces. A DOCTYPE is dropped, entity
 /// references other than the predefined ones are kept as the text they are
 /// (never expanded). `None` for text that isn't well-formed XML, or is too
@@ -645,6 +730,33 @@ mod tests {
         ] {
             assert_eq!(pretty_json(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn minify_json() {
+        assert_eq!(
+            super::minify_json("{\n  \"a\": [1, 2]\n}").as_deref(),
+            Some("{\"a\":[1,2]}")
+        );
+        // Spaces inside strings stay.
+        assert_eq!(
+            super::minify_json("[ \"a  b\\\" c\" ]").as_deref(),
+            Some("[\"a  b\\\" c\"]")
+        );
+        assert_eq!(super::minify_json("{\"a\":"), None);
+        assert_eq!(super::minify_json("not json"), None);
+        assert_eq!(super::minify_json(&" ".repeat(MAX_PRETTY_INPUT + 1)), None);
+    }
+
+    #[test]
+    fn minify_xml_keeps_text_and_comments() {
+        let x = "<a>\n  <!-- note -->\n  <b>hi there</b>\n  <c><![CDATA[ x ]]></c>\n  <d/>\n</a>";
+        assert_eq!(
+            super::minify_xml(x).as_deref(),
+            Some("<a><!-- note --><b>hi there</b><c><![CDATA[ x ]]></c><d/></a>")
+        );
+        assert_eq!(super::minify_xml("<a><b></a>"), None);
+        assert_eq!(super::minify_xml("plain"), None);
     }
 
     #[test]

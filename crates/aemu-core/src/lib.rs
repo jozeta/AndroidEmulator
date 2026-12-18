@@ -43,6 +43,8 @@ mod state;
 mod supervisor;
 mod sweep;
 mod technology;
+mod textcodec;
+mod textfind;
 mod timeline;
 mod tlsreject;
 mod tools;
@@ -199,6 +201,13 @@ pub use settings::{
 };
 pub use sweep::sweep_stale;
 pub use technology::{TECH_SIGNATURES, TechCategory};
+pub use textcodec::{
+    DecodedText, EncodeError, LineEnding, TextEncoding, decode_latin1, decode_text, encode_text,
+};
+pub use textfind::{
+    FindError, FindQuery, FindResult, MAX_FIND_MATCHES, MAX_FIND_PATTERN, find_all, replace_all,
+    replace_one,
+};
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
 pub use time::OffsetDateTime;
 pub use timeline::{
