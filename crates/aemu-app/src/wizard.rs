@@ -40,6 +40,16 @@ pub enum WizardStep {
     Confirm,
 }
 
+/// A device's facts the wizard starts from (a matching device for a
+/// workspace whose device is missing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardPreset {
+    pub kind: DeviceKind,
+    pub profile_id: String,
+    pub api_level: String,
+    pub abi: String,
+}
+
 /// A create that waits for its system image to finish installing.
 #[derive(Debug, Clone)]
 struct PendingCreate {
@@ -162,6 +172,35 @@ impl WizardState {
             pending: None,
             creating: false,
         }
+    }
+
+    /// A wizard with `preset`'s choices made where they are still offered
+    /// (the profile among the built-in ones, the image among `images`), on
+    /// the first step that still needs a choice.
+    pub fn from_preset(preset: &WizardPreset, images: &[ImageChoice]) -> WizardState {
+        let mut w = WizardState::new();
+        w.pick_kind(preset.kind);
+        if let Some(profile) = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == preset.profile_id)
+        {
+            w.pick_form(profile.form_factor);
+            w.pick_profile(&profile);
+        }
+        if let Some(image) = images.iter().find(|i| {
+            i.kind == preset.kind && i.api_level == preset.api_level && i.abi == preset.abi
+        }) {
+            w.show_previews = image.channel != Channel::Stable;
+            w.pick_image(image);
+        }
+        w.step = if w.form.is_none() {
+            WizardStep::FormFactor
+        } else if w.image.is_none() {
+            WizardStep::Version
+        } else {
+            WizardStep::Details
+        };
+        w
     }
 
     pub fn can_next(&self) -> bool {
@@ -750,6 +789,48 @@ mod tests {
         ));
         w.pick_profile(&profile());
         w
+    }
+
+    #[test]
+    fn a_preset_fills_in_what_is_still_offered() {
+        let images = vec![
+            image(DeviceKind::Research, "35", Channel::Stable, true),
+            image(DeviceKind::Research, "36", Channel::Beta, false),
+        ];
+        let preset = WizardPreset {
+            kind: DeviceKind::Research,
+            profile_id: "pixel_tablet".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+        };
+        let w = WizardState::from_preset(&preset, &images);
+        assert_eq!(w.step, WizardStep::Details);
+        assert_eq!(w.kind, Some(DeviceKind::Research));
+        assert_eq!(w.form, Some(FormFactor::Tablet));
+        assert_eq!(
+            w.profile.as_ref().map(|p| p.id.as_str()),
+            Some("pixel_tablet")
+        );
+        assert_eq!(w.image.as_ref().map(|i| i.api_level.as_str()), Some("36"));
+        assert!(w.show_previews, "the preview image stays chosen");
+        assert!(w.check_details().is_ok());
+        // The image isn't offered (another ABI): the version step.
+        let other = WizardPreset {
+            abi: "x86_64".into(),
+            ..preset.clone()
+        };
+        let w = WizardState::from_preset(&other, &images);
+        assert_eq!((w.step, w.image.is_none()), (WizardStep::Version, true));
+        // An unknown profile: from the form factor on.
+        let unknown = WizardPreset {
+            profile_id: "gone".into(),
+            ..preset
+        };
+        let w = WizardState::from_preset(&unknown, &images);
+        assert_eq!(
+            (w.step, w.profile.is_none()),
+            (WizardStep::FormFactor, true)
+        );
     }
 
     #[test]

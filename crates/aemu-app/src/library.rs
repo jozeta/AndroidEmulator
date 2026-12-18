@@ -12,7 +12,10 @@ use crate::widgets::{
     action_button, card, menu_item, muted, primary_button, state_color, status_dot,
     text_menu_button, truncate,
 };
-use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState};
+use crate::workspaces::{self, NEW_FROM_DEVICE, NewWorkspaceDraft};
+use aemu_core::{
+    AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState, WorkspaceSummary,
+};
 use egui::{Layout, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::BTreeMap;
 
@@ -61,6 +64,7 @@ pub struct LibraryView<'a> {
     pub emulator_installed: bool,
     pub now_unix: i64,
     pub snapshot_names: &'a mut BTreeMap<String, String>,
+    pub workspaces: &'a [WorkspaceSummary],
 }
 
 pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
@@ -71,6 +75,7 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
         emulator_installed,
         now_unix,
         snapshot_names,
+        workspaces,
     } = v;
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -107,6 +112,9 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
                     let names = snapshot_names.entry(d.id.clone()).or_default();
                     row(ui, d, now_unix, names, actions);
                 });
+            }
+            if devices_loaded {
+                workspaces::show_workspaces(ui, workspaces, now_unix, actions);
             }
             ui.add_space(8.0);
         });
@@ -319,6 +327,11 @@ fn more_menu(ui: &mut Ui, d: &DeviceSummary, a: &Actions, actions: &mut Vec<Acti
     ) {
         actions.push(Action::Send(start_command(&d.id, true)));
     }
+    if menu_item(ui, NEW_FROM_DEVICE, Ok(())) {
+        actions.push(Action::dialog(Dialog::NewWorkspace(
+            NewWorkspaceDraft::for_device(&d.id),
+        )));
+    }
     if menu_item(ui, "Open device settings", a.open_settings) {
         actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
     }
@@ -500,6 +513,24 @@ mod tests {
         let mut actions = pass(down).0;
         actions.extend(pass(up).0);
         actions
+    }
+
+    #[test]
+    fn device_menu_offers_new_workspace() {
+        for state in [RunState::Stopped, RunState::Running] {
+            let actions = click_menu_text(&device(state), crate::workspaces::NEW_FROM_DEVICE);
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::Dialog(d)] if matches!(&**d, Dialog::NewWorkspace(draft)
+                        if draft.device.as_deref() == Some("d")
+                            && draft.snapshot.is_none()
+                            && draft.name.is_empty())
+                ),
+                "{} actions",
+                actions.len()
+            );
+        }
     }
 
     #[test]

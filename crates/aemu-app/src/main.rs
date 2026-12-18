@@ -22,6 +22,7 @@ mod toolbar;
 mod view_state;
 mod widgets;
 mod wizard;
+mod workspaces;
 
 use aemu_core::AppPaths;
 

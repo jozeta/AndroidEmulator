@@ -4,6 +4,13 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Workspaces** in the library, below the devices: one card per workspace with its device, its
+  traffic recordings and captures, size and last change, and the marks **Device missing**,
+  **Imported**, **Damaged** and **Open on <device>**. **New workspace** (also **New workspace from
+  this device…** in a device card's ⋯ menu) names a device and its start snapshot or none;
+  **Rename…**, **Show in Finder / Explorer** and **Delete…** (asks first; the device and its
+  snapshots stay) are in each card's ⋯ menu; **Import…** takes a `.aemuworkspace` or a
+  `.aemutraffic` file.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,

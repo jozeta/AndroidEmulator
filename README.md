@@ -199,6 +199,23 @@ before it is unpacked.
 the Android version, the device and a name. Hardware (RAM, cores, storage) is under Advanced. The
 system image is downloaded first if needed.
 
+**Create a workspace.** A workspace keeps one assessment together: a device and its start snapshot,
+the certificate, proxy and rules, traffic, captures, traces and notes. In the library, below the
+devices, choose **New workspace** (or **New workspace from this device…** in a device card's **⋯**
+menu). Give it a name (at most 80 characters; a name that looks like a secret is refused), pick the
+device, or **No device** for a workspace that holds only traffic, captures and notes, and pick its
+start snapshot, or **None: normal boot**. The workspace names the snapshot; the snapshot itself stays
+with the device and is never copied. Each workspace has a card with its device, the number of
+traffic recordings and captures, its size and when it last changed. **Device missing** means the
+device it was made for isn't on this computer (deleting a device never deletes a workspace),
+**Imported** that it came from a file, and **Open on <device>** that it is open on that device now.
+A card's **⋯** menu has **Rename…**, **Export…**, **Show in Finder** (Explorer on Windows) and
+**Delete…**, which asks first and deletes the workspace's traffic, captures and notes but not the
+device or its snapshots (it is off while the workspace is open on a device). A **Damaged** workspace
+(its files can't be read) offers only Delete. **Import…** takes a `.aemuworkspace` file or a
+`.aemutraffic` traffic recording, which becomes a new workspace without a device; an imported name is
+shown as plain text only.
+
 **Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
 chip with the package name appears next to the tabs (the x clears it; hover shows what it scopes),
 and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store

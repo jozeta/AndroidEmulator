@@ -228,6 +228,11 @@ pub struct ViewState {
     /// the list (once per such identity).
     pub want_identities: bool,
     asked_identities: BTreeSet<String>,
+    /// The workspaces the library lists (`Event::Workspaces`).
+    pub workspaces: Vec<aemu_core::WorkspaceSummary>,
+    /// Devices came or went: the app asks for the workspace list again
+    /// (each card says whether its device is here).
+    pub want_workspaces: bool,
 }
 
 impl ViewState {
@@ -259,6 +264,8 @@ impl ViewState {
             cert_note: None,
             want_identities: false,
             asked_identities: BTreeSet::new(),
+            workspaces: vec![],
+            want_workspaces: false,
         }
     }
 
@@ -434,6 +441,12 @@ impl ViewState {
             Event::Devices(devices) => {
                 self.note_failures(&devices);
                 self.forget_stopped_device_errors(&devices);
+                let ids = |list: &[DeviceSummary]| -> BTreeSet<String> {
+                    list.iter().map(|d| d.id.clone()).collect()
+                };
+                if ids(&devices) != ids(&self.devices) {
+                    self.want_workspaces = true;
+                }
                 self.devices = devices;
                 self.devices_loaded = true;
             }
@@ -605,14 +618,19 @@ impl ViewState {
             Event::DeviceClock { .. } => {
                 self.window_events.push(WindowEvent::Traffic(event));
             }
-            // Shown by the library and the Workspace tab (later tasks).
-            Event::Workspaces(_)
-            | Event::WorkspaceNotes { .. }
+            Event::Workspaces(list) => self.workspaces = list,
+            // The name comes from the imported file: plain text, cut.
+            Event::WorkspaceImported(report) => {
+                let name = crate::workspaces::plain(&report.name, aemu_core::MAX_WORKSPACE_NAME);
+                self.push_message(Message::info(format!("Imported the workspace {name}")));
+            }
+            // Shown by the Workspace tab and the workspace dialogs (later
+            // tasks).
+            Event::WorkspaceNotes { .. }
             | Event::WorkspaceSaved { .. }
             | Event::WorkspaceUnsaved { .. }
             | Event::WorkspaceExportPreview { .. }
             | Event::WorkspaceProgress { .. }
-            | Event::WorkspaceImported(_)
             | Event::WorkspacePlan(_)
             | Event::WorkspaceStep { .. }
             | Event::WorkspaceOpened { .. }
@@ -1087,6 +1105,50 @@ mod tests {
             screen_on: None,
             chrome_fix: false,
         }
+    }
+
+    #[test]
+    fn workspaces_are_kept_and_listed_again_when_devices_change() {
+        let mut s = ViewState::new();
+        let w = aemu_core::WorkspaceSummary {
+            id: "0123456789abcdef".into(),
+            name: "Bank app".into(),
+            device: None,
+            device_present: false,
+            open_on: None,
+            traffic_parts: 0,
+            captures: 0,
+            bytes: 0,
+            updated: None,
+            imported: false,
+            damaged: false,
+        };
+        s.apply(Event::Workspaces(vec![w.clone()]));
+        assert_eq!(s.workspaces, [w]);
+        s.apply(Event::Devices(vec![sample_device()]));
+        assert!(std::mem::take(&mut s.want_workspaces), "a device came");
+        let running = DeviceSummary {
+            state: aemu_core::RunState::Running,
+            ..sample_device()
+        };
+        s.apply(Event::Devices(vec![running]));
+        assert!(!s.want_workspaces, "only its state changed");
+        s.apply(Event::Devices(vec![]));
+        assert!(s.want_workspaces, "the device went");
+        // An import says so, its name as plain text.
+        s.apply(Event::WorkspaceImported(aemu_core::ImportReport {
+            id: "0123456789abcdef".into(),
+            name: "a\u{202e}b\nc".into(),
+            skipped_entries: 0,
+            missing_parts: vec![],
+            notes_cut: false,
+            certificate_dropped: false,
+            from_session: false,
+        }));
+        assert_eq!(
+            s.messages.last().map(|m| m.title.as_str()),
+            Some("Imported the workspace ab\u{240a}c")
+        );
     }
 
     #[test]

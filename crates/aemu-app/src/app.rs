@@ -12,15 +12,18 @@ use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::panels::saved_text;
 use crate::panels::traffic::HeldPull;
+use crate::pickers;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
 use crate::view_state::{Effect, ViewState};
 use crate::widgets;
 use crate::widgets::Message;
 use crate::wizard::{self, WizardState, WizardView};
+use crate::workspaces::NewWorkspaceDraft;
 use aemu_core::Event;
 use aemu_core::{
     AppPaths, CertCommand, Command, ComponentsView, CoreHandle, Settings, ToolCommand, ToolUpdate,
+    WorkspaceCommand,
 };
 use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
@@ -56,6 +59,18 @@ pub enum Action {
     /// Open Settings → Certificates (and ask for the identity list); with
     /// the Settings draft it was opened from, which comes back on close.
     OpenCertificates(Option<Box<crate::dialogs::SettingsDraft>>),
+    /// Open the new-device wizard with a device's facts filled in.
+    #[allow(
+        dead_code,
+        reason = "sent by the reopen dialog's Create a matching device…"
+    )]
+    OpenWizardWith(wizard::WizardPreset),
+    /// Ask for a `.aemuworkspace` or `.aemutraffic` file, then import it.
+    ImportWorkspace,
+    /// Open the export dialog of workspace `id`.
+    ExportWorkspace(#[allow(dead_code, reason = "read by the export dialog")] String),
+    /// Show workspace `id`'s folder in Finder / Explorer.
+    RevealWorkspace(String),
 }
 
 impl Action {
@@ -87,6 +102,11 @@ pub enum Dialog {
         command: Box<Command>,
     },
     Certificates(Box<CertsSettings>),
+    NewWorkspace(NewWorkspaceDraft),
+    RenameWorkspace {
+        id: String,
+        name: String,
+    },
 }
 
 pub struct App {
@@ -110,6 +130,8 @@ pub struct App {
     memory_keystore: bool,
     /// Each device's view settings (`<data>/ui/<id>.json`).
     ui_store: aemu_core::UiStateStore,
+    /// The workspaces' folder (for Show in Finder / Explorer).
+    workspaces_dir: std::path::PathBuf,
 }
 
 /// The keystore the core gets: owner-only files in `keys_dir`, in front of
@@ -193,6 +215,7 @@ impl App {
         let ui_store = aemu_core::UiStateStore::new(&paths.root);
         // Temporary files a crash left (no window writes yet).
         ui_store.sweep();
+        let workspaces_dir = paths.workspaces.clone();
         let core = aemu_core::start_with(paths, core_waker(ctx), options);
         let mut app = App {
             core,
@@ -210,8 +233,10 @@ impl App {
             library_hidden: false,
             memory_keystore: choice == KeyStoreChoice::Memory,
             ui_store,
+            workspaces_dir,
         };
         app.send(Command::RefreshComponents);
+        app.send(Command::Workspace(WorkspaceCommand::List));
         // The identities, for the devices' Certificate sections.
         app.send(Command::Certs(CertCommand::List));
         app
@@ -305,6 +330,10 @@ impl App {
         }
         if std::mem::take(&mut self.state.want_identities) {
             self.send(Command::Certs(CertCommand::List));
+        }
+        // The device list changed: whether each workspace's device is here.
+        if std::mem::take(&mut self.state.want_workspaces) {
+            self.send(Command::Workspace(WorkspaceCommand::List));
         }
         for window in self.windows.values() {
             if window.set_identities(self.state.identities_seq, &self.state.identities) {
@@ -548,6 +577,25 @@ impl App {
                 certs.back = back;
                 self.dialog = Some(Dialog::Certificates(Box::new(certs)));
             }
+            Action::OpenWizardWith(preset) => {
+                let images = self.state.view.as_ref().map_or(&[][..], |v| &v.images[..]);
+                self.wizard = Some(WizardState::from_preset(&preset, images));
+            }
+            Action::ImportWorkspace => {
+                if let Some(command) =
+                    pickers::pick_workspace_import().and_then(pickers::import_command)
+                {
+                    self.send(command);
+                }
+            }
+            // The export dialog is drawn by its own module (not yet here).
+            Action::ExportWorkspace(_) => {}
+            Action::RevealWorkspace(id) => {
+                // Only a real workspace id names a folder (never a path).
+                if let Some(id) = aemu_core::WorkspaceId::parse(&id) {
+                    aemu_platform::reveal_in_file_manager(&self.workspaces_dir.join(id.as_str()));
+                }
+            }
         }
     }
 
@@ -667,6 +715,7 @@ impl App {
             &components,
             &certs,
             restart_required,
+            &self.state.devices,
             actions,
         ) {
             self.dialog = Some(dialog);
@@ -900,6 +949,7 @@ impl eframe::App for App {
                             emulator_installed: state.emulator_installed(),
                             now_unix: now_unix(),
                             snapshot_names: &mut self.snapshot_names,
+                            workspaces: &state.workspaces,
                         },
                         &mut actions,
                     );

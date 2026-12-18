@@ -1,7 +1,7 @@
 //! Native file pickers (rfd). A picker blocks until the user chooses, so it
 //! runs in the device window's callback after the window's lock is released.
 
-use aemu_core::{Command, FlowId, HarCredentials, ProxyCommand, ToolCommand};
+use aemu_core::{Command, FlowId, HarCredentials, ProxyCommand, ToolCommand, WorkspaceCommand};
 use std::path::{Path, PathBuf};
 
 /// Said by the Save session control when the chosen file exists: a session
@@ -119,6 +119,31 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
+}
+
+/// The kinds of file Import… takes: a workspace bundle or a traffic
+/// recording.
+pub const WORKSPACE_IMPORT_EXTS: [&str; 2] = [aemu_core::BUNDLE_EXT, "aemutraffic"];
+
+/// Asks for a file to import as a workspace (none if cancelled). Not
+/// unit-tested: it opens a native dialog.
+pub fn pick_workspace_import() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import workspace")
+        .add_filter("Workspace or traffic recording", &WORKSPACE_IMPORT_EXTS)
+        .add_filter("Workspace", &[aemu_core::BUNDLE_EXT])
+        .add_filter("Traffic recording", &["aemutraffic"])
+        .pick_file()
+}
+
+/// The import of the file `path`, if it is one Import… takes (the dialog's
+/// filter is advisory on some platforms).
+pub fn import_command(path: PathBuf) -> Option<Command> {
+    let ext = path.extension()?.to_str()?;
+    WORKSPACE_IMPORT_EXTS
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
+        .then(|| Command::Workspace(WorkspaceCommand::Import(path)))
 }
 
 /// Why the files chosen in `pick` are refused before anything is sent: a
@@ -262,6 +287,22 @@ mod tests {
         assert_eq!(analyze_apk(&Pick::AnalyzeApk, &[]), None, "cancelled");
         assert_eq!(analyze_apk(&Pick::Apks, &paths), None);
         assert!(commands_for("d", &Pick::AnalyzeApk, paths).is_empty());
+    }
+
+    #[test]
+    fn import_takes_workspaces_and_traffic_recordings_only() {
+        for name in ["a.aemuworkspace", "b.AEMUTRAFFIC", "c.aemutraffic"] {
+            assert!(
+                matches!(
+                    import_command(PathBuf::from(name)),
+                    Some(Command::Workspace(WorkspaceCommand::Import(p))) if p == std::path::Path::new(name)
+                ),
+                "{name}"
+            );
+        }
+        for name in ["a.zip", "aemuworkspace", "a.aemuworkspace.txt"] {
+            assert!(import_command(PathBuf::from(name)).is_none(), "{name}");
+        }
     }
 
     #[test]

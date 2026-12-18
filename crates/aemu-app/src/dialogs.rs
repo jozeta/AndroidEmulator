@@ -1,5 +1,6 @@
-//! Modal dialogs: settings, certificates, about, clone, confirm and the
-//! components list, and the license text box the license screens share.
+//! Modal dialogs: settings, certificates, about, clone, confirm, the
+//! components list and the workspace dialogs, and the license text box the
+//! license screens share.
 
 use crate::app::{Action, Dialog};
 use crate::certs_settings::{self, CertsData};
@@ -7,7 +8,7 @@ use crate::components_view::{self, ComponentsDialogView};
 use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, primary_button};
-use aemu_core::{Channel, Command, ProxySettings, SavedFilter, Settings};
+use aemu_core::{Channel, Command, DeviceSummary, ProxySettings, SavedFilter, Settings};
 use egui::{ComboBox, DragValue, Id, Modal, RichText, TextEdit, Ui};
 
 /// Shown under the upstream proxy when it isn't on this computer.
@@ -295,6 +296,7 @@ pub fn show(
     components: &ComponentsDialogView,
     certs: &CertsData,
     restart_required: bool,
+    devices: &[DeviceSummary],
     actions: &mut Vec<Action>,
 ) -> bool {
     let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
@@ -328,6 +330,12 @@ pub fn show(
                 confirm,
                 command,
             } => confirm_dialog(ui, title, message, confirm, command, actions),
+            Dialog::NewWorkspace(draft) => {
+                crate::workspaces::new_workspace_dialog(ui, draft, devices, actions)
+            }
+            Dialog::RenameWorkspace { id, name } => {
+                crate::workspaces::rename_dialog(ui, id, name, actions)
+            }
         }
     });
     response.inner || response.should_close()
