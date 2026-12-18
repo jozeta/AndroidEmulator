@@ -408,7 +408,7 @@ fn checked_paste(
     }
     let dest = checked_folder(dest)?;
     let mut checked = Vec::with_capacity(items.len());
-    let mut names = std::collections::HashSet::new();
+    let mut names = std::collections::HashMap::new();
     for item in items {
         let item = checked_target(item)?;
         let (dir, name) = split_path(&item);
@@ -416,9 +416,15 @@ fn checked_paste(
             return Err(AdbError::InvalidName);
         }
         // A second item of the same name would replace the first in `dest`.
-        if !names.insert(name.to_owned()) {
+        // Shared storage ignores case, so names are compared in lowercase on
+        // every path (a rare valid pair elsewhere is refused, never lost).
+        if let Some(first) = names.insert(name.to_lowercase(), item.clone()) {
             return Err(AdbError::DeviceRefused {
-                reason: "two of the items have the same name".to_owned(),
+                reason: format!(
+                    "two of the items have the same name: {} and {}; paste them one at a time",
+                    crate::sanitize_line(&first, false),
+                    crate::sanitize_line(&item, false)
+                ),
             });
         }
         let target = checked_target(&format!("{}/{name}", dest.trim_end_matches('/')))?;
@@ -4375,6 +4381,51 @@ mod new_file_and_paste_tests {
                 .is_err()
         );
         assert!(argv(&log).is_empty(), "nothing spawned: {:?}", argv(&log));
+    }
+
+    #[tokio::test]
+    async fn paste_names_differing_only_in_case_refused() {
+        // Shared storage is case-insensitive: `F` would replace `f`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for (a, b) in [
+            ("/sdcard/a/F", "/sdcard/b/f"),
+            ("/sdcard/a/Ärende.TXT", "/sdcard/b/ärende.txt"),
+        ] {
+            let err = adb
+                .fs_op(S, &[], paste(&[a, b], "/sdcard/c", PasteMode::Move, true))
+                .await
+                .expect_err(a);
+            match &err {
+                AdbError::DeviceRefused { reason } => {
+                    assert!(reason.contains("same name"), "{reason}");
+                    // The refusal names both items.
+                    assert!(reason.contains(a), "{reason}");
+                    assert!(reason.contains(b), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+            let items = vec![a.to_owned(), b.to_owned()];
+            assert!(
+                adb.paste_conflicts(S, &[], &items, "/sdcard/c")
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(argv(&log).is_empty(), "nothing spawned: {:?}", argv(&log));
+        // Different names still go.
+        adb.fs_op(
+            S,
+            &[],
+            paste(
+                &["/sdcard/a/f", "/sdcard/b/g"],
+                "/sdcard/c",
+                PasteMode::Copy,
+                false,
+            ),
+        )
+        .await
+        .expect("pasted");
     }
 
     #[tokio::test]
