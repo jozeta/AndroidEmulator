@@ -7,6 +7,7 @@ mod bundle;
 mod import;
 mod model;
 mod parts;
+mod plan;
 mod store;
 
 use std::collections::HashSet;
@@ -24,6 +25,7 @@ pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
 pub(crate) use parts::flows_changed;
 pub use parts::{SaveReport, UnsavedCounts};
+pub use plan::{AvdFacts, DeviceMatch, ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan};
 pub use store::*;
 
 /// A workspace as the library shows it.
@@ -108,6 +110,12 @@ pub enum WorkspaceCommand {
     /// bundle (`.aemuworkspace`) or a traffic recording (`.aemutraffic`)
     /// (answered with `Event::WorkspaceImported`, then `Event::Workspaces`).
     Import(PathBuf),
+    /// What opening workspace `id` on device `target` (or on its recorded
+    /// device) would do (answered with `Event::WorkspacePlan`).
+    Plan {
+        id: String,
+        target: Option<String>,
+    },
 }
 
 /// Notes text in an event: `Debug` shows its length only.
@@ -201,6 +209,11 @@ impl fmt::Debug for WorkspaceCommand {
             WorkspaceCommand::Import(src) => f
                 .debug_tuple("Import")
                 .field(&format!("<{} bytes>", src.as_os_str().len()))
+                .finish(),
+            WorkspaceCommand::Plan { id, target } => f
+                .debug_struct("Plan")
+                .field("id", &len(id))
+                .field("target", &target.as_deref().map(len))
                 .finish(),
         }
     }
@@ -384,6 +397,40 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
             .await
             .map_err(|e| werr("Couldn't import the workspace", &e))?;
             core.emit(Event::WorkspaceImported(report));
+        }
+        WorkspaceCommand::Plan { id, target } => {
+            let title = "Couldn't prepare to open the workspace";
+            let identities = crate::certs::store(core, |s| Ok(s.list().to_vec()))
+                .await
+                .map_err(|e| {
+                    uerr(
+                        title,
+                        "The certificate identities couldn't be read; check them under \
+                         Certificates, then try again.",
+                        e.to_string(),
+                    )
+                })?;
+            let settings = core.settings();
+            let shared = core.clone();
+            let plan = blocking(core, move |c| {
+                let wid = parse_id(&id)?;
+                let manifest = c.workspaces.load(&wid)?;
+                let scripts = c.workspaces.scripts(&wid)?;
+                let kept = plan::kept_pem_sha256(&c.workspaces, &wid);
+                let facts = plan::gather_facts(c, &settings, identities, kept, |d| {
+                    crate::proxy::is_on(&shared, d)
+                });
+                Ok(plan::build_plan(
+                    &manifest,
+                    &scripts,
+                    &facts,
+                    target.as_deref(),
+                ))
+            })
+            .await
+            .map_err(|e| werr(title, &e))?;
+            core.emit(Event::WorkspacePlan(plan));
+            return Ok(());
         }
     }
     emit_list(core).await;

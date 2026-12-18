@@ -612,7 +612,8 @@ impl ViewState {
             | Event::WorkspaceUnsaved { .. }
             | Event::WorkspaceExportPreview { .. }
             | Event::WorkspaceProgress { .. }
-            | Event::WorkspaceImported(_) => {}
+            | Event::WorkspaceImported(_)
+            | Event::WorkspacePlan(_) => {}
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];
