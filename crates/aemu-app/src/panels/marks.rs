@@ -74,7 +74,7 @@ fn floor_boundary(text: &str, at: usize) -> usize {
     not(test),
     expect(
         dead_code,
-        reason = "used by marked_text, which the tabs call from Task 6"
+        reason = "used by marked_text, which the source tabs call from Task 7"
     )
 )]
 pub fn marked_job(
@@ -118,7 +118,10 @@ pub fn marked_job(
 
 /// `text` for a label: plain rich text when there are no marks, so unmarked
 /// rows cost nothing extra, else a marked job in the body or monospace font.
-#[cfg_attr(not(test), expect(dead_code, reason = "the tabs call it from Task 6"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the source tabs call it from Task 7")
+)]
 pub fn marked_text(
     ui: &Ui,
     text: &str,
@@ -144,7 +147,7 @@ pub fn marked_text(
 /// entries, the oldest dropped first.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the traffic table and lists use it from Task 6")
+    expect(dead_code, reason = "the traffic table and lists use it from Task 8")
 )]
 pub struct MarkCache<K: Hash + Eq + Clone> {
     generation: Option<u64>,
@@ -154,7 +157,7 @@ pub struct MarkCache<K: Hash + Eq + Clone> {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the traffic table and lists use it from Task 6")
+    expect(dead_code, reason = "the traffic table and lists use it from Task 8")
 )]
 impl<K: Hash + Eq + Clone> MarkCache<K> {
     pub fn new() -> Self {

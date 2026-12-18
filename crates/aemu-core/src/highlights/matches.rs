@@ -383,6 +383,16 @@ pub struct MatchList {
     added: u64,
 }
 
+impl fmt::Debug for MatchList {
+    /// Counts only: entries hold untrusted, maybe secret text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatchList")
+            .field("buckets", &self.buckets.len())
+            .field("added", &self.added)
+            .finish()
+    }
+}
+
 impl MatchList {
     pub fn push(&mut self, mut e: MatchEntry) {
         e.time = cut(sanitize_line(&e.time, false), MAX_TIME_CHARS);
@@ -683,6 +693,17 @@ mod tests {
         assert_eq!(list.total(b.key()), 2);
         list.retain_words(&[]);
         assert_eq!(list.total(b.key()), 0);
+    }
+
+    #[test]
+    fn match_list_debug_shows_counts_only() {
+        let w = word("hunter2-unique");
+        let mut list = MatchList::default();
+        list.push(entry(&w, HighlightSource::Logcat, 1));
+        let text = format!("{list:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("buckets: 1"), "{text}");
+        assert!(text.contains("added: 1"), "{text}");
     }
 
     #[test]

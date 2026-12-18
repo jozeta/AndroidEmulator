@@ -28,6 +28,7 @@ pub mod findings;
 pub mod frida;
 pub mod h2tab;
 pub mod highlight;
+pub mod highlights;
 pub mod imagepreview;
 pub mod inspector;
 pub mod intercept;
@@ -71,10 +72,14 @@ use crate::device_window::fit_window;
 use crate::pickers::Pick;
 use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
 use crate::widgets::{self, Message, MessageKind, muted};
-use aemu_core::{Command, DeviceClock, DeviceKind, FlowSummary, ToolUpdate, UserError};
+use aemu_core::{
+    Command, DeviceClock, DeviceKind, FlowSummary, HighlightWord, Highlighter, HighlightsState,
+    JumpTarget, MatchList, ToolUpdate, TrafficHighlights, UserError, WordKey,
+};
 use egui::{Button, Ui, Vec2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use timeline::TimelineAction;
 use traffic::TrafficMode;
@@ -102,10 +107,11 @@ pub enum PanelKind {
     Shell,
     Adb,
     Workspace,
+    Highlights,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 9] = [
+    pub const ALL: [PanelKind; 10] = [
         PanelKind::Apps,
         PanelKind::Logcat,
         PanelKind::Traffic,
@@ -115,6 +121,7 @@ impl PanelKind {
         PanelKind::Shell,
         PanelKind::Adb,
         PanelKind::Workspace,
+        PanelKind::Highlights,
     ];
 
     pub fn label(self) -> &'static str {
@@ -128,6 +135,7 @@ impl PanelKind {
             PanelKind::Shell => "Shell",
             PanelKind::Adb => "adb",
             PanelKind::Workspace => "Workspace",
+            PanelKind::Highlights => highlights::TAB,
         }
     }
 }
@@ -294,6 +302,19 @@ pub struct Tools {
     pending_jump: Option<Jump>,
     /// What the Workspace tab asked of the window (the library).
     window_requests: Vec<workspace::TabRequest>,
+    pub highlights: highlights::HighlightsTab,
+    /// The highlight words in use (the core's), for marking text.
+    pub highlighter: Arc<Highlighter>,
+    /// This window's matches from its own sources (not Traffic).
+    pub matches: MatchList,
+    /// The core's Traffic matches of the store shown, every device's.
+    traffic_hl: Arc<TrafficHighlights>,
+    /// `Event::HighlightsChanged` came (or the window is new): pull them.
+    traffic_hl_stale: bool,
+    /// Traffic matches of this device counted for the badge so far, and
+    /// the (epoch, added) of the list they were counted from.
+    traffic_added: u64,
+    traffic_counted: (u64, u64),
 }
 
 /// A jump between Traffic and Logcat that needs the device's clock.
@@ -335,6 +356,13 @@ impl Default for Tools {
             clock_failed: false,
             pending_jump: None,
             window_requests: Vec::new(),
+            highlights: highlights::HighlightsTab::default(),
+            highlighter: Arc::new(Highlighter::empty()),
+            matches: MatchList::default(),
+            traffic_hl: Arc::default(),
+            traffic_hl_stale: true,
+            traffic_added: 0,
+            traffic_counted: (0, 0),
         }
     }
 }
@@ -593,6 +621,167 @@ impl Tools {
         self.processes.nav.release();
         self.files.nav.release();
         self.traffic.nav.release();
+    }
+
+    /// The core's highlight words after a change: the matcher to mark
+    /// with, the editor's list, and the matches of words no longer in use
+    /// go (a colour or order change keeps them).
+    pub fn set_highlights(&mut self, state: &HighlightsState) {
+        self.highlighter = Arc::clone(&state.matcher);
+        self.highlights.set_state(state);
+        let keys: Vec<WordKey> = self
+            .highlights
+            .applied()
+            .iter()
+            .map(HighlightWord::key)
+            .collect();
+        self.matches.retain_words(&keys);
+    }
+
+    /// The core's Traffic matches (after `Event::HighlightsChanged`); this
+    /// window shows device `id`'s. Matches new since the last snapshot of
+    /// the same store count for the badge; a list that started over (other
+    /// words, another store) counts again. Matches of a store not shown
+    /// aren't listed, so they don't count.
+    pub fn set_traffic_highlights(&mut self, id: &str, snap: Arc<TrafficHighlights>) {
+        self.traffic_hl = snap;
+        if !self.traffic_hl_current() {
+            return;
+        }
+        let snap = &self.traffic_hl;
+        let added = snap.by_device.get(id).map_or(0, |l| l.added());
+        let (epoch, last) = self.traffic_counted;
+        let new = if snap.epoch == epoch && added >= last {
+            added - last
+        } else {
+            added
+        };
+        self.traffic_added = self.traffic_added.saturating_add(new);
+        self.traffic_counted = (snap.epoch, added);
+    }
+
+    /// Whether the Traffic matches are to be pulled again (once per
+    /// `Event::HighlightsChanged`, and when the window opens).
+    pub fn take_highlights_stale(&mut self) -> bool {
+        std::mem::take(&mut self.traffic_hl_stale)
+    }
+
+    /// `Event::HighlightsChanged` came.
+    pub fn highlights_changed(&mut self) {
+        self.traffic_hl_stale = true;
+    }
+
+    /// Whether the Traffic matches are of the store the Traffic tab shows.
+    fn traffic_hl_current(&self) -> bool {
+        self.traffic.source_epoch() == Some(self.traffic_hl.epoch)
+    }
+
+    /// Device `id`'s Traffic matches in the store shown. Until a new
+    /// snapshot comes after a word change, the last one stays (the tab
+    /// lists only the words in use, by key).
+    fn traffic_matches(&self, id: &str) -> Option<&MatchList> {
+        if !self.traffic_hl_current() {
+            return None;
+        }
+        self.traffic_hl.by_device.get(id).map(|l| &**l)
+    }
+
+    /// Matches added in this window so far, for the badge.
+    fn highlights_added(&self) -> u64 {
+        self.matches.added().saturating_add(self.traffic_added)
+    }
+
+    /// A tab's label in the strip; the Highlights tab with its count of new
+    /// matches ("Highlights 12", "Highlights 99+").
+    pub fn tab_label(&self, kind: PanelKind) -> String {
+        match (kind, self.highlights.badge(self.highlights_added())) {
+            (PanelKind::Highlights, Some(count)) => format!("{} {count}", kind.label()),
+            _ => kind.label().to_string(),
+        }
+    }
+
+    /// What the Highlights tab says is stale or left out.
+    pub fn highlight_status(&self) -> Vec<String> {
+        let mut status = Vec::new();
+        if !self.traffic_hl_current() {
+            return status;
+        }
+        let snap = &self.traffic_hl;
+        let plural = |n: usize, one: &str, many: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {many}")
+            }
+        };
+        if snap.pending > 0 {
+            status.push(format!(
+                "Traffic: checking {}…",
+                plural(snap.pending, "flow", "flows")
+            ));
+        }
+        if snap.unreadable > 0 {
+            status.push(format!(
+                "Traffic: {} couldn't be read",
+                plural(snap.unreadable, "body", "bodies")
+            ));
+        }
+        if snap.devices_left_out > 0 {
+            status.push(format!(
+                "Traffic: matches on {} more {} weren't kept (at most {} devices)",
+                snap.devices_left_out,
+                if snap.devices_left_out == 1 {
+                    "device"
+                } else {
+                    "devices"
+                },
+                aemu_core::MAX_HIGHLIGHT_DEVICES
+            ));
+        }
+        status
+    }
+
+    /// Goes to a match's place: opens its tab and shows it, or says why not.
+    /// Shell and adb open their tab (their output scrolls and rotates, so
+    /// the snippet is the point); the other sources come with their tabs.
+    pub fn jump(
+        &mut self,
+        target: &JumpTarget,
+        id: &str,
+        out: &mut Vec<Command>,
+    ) -> Result<(), &'static str> {
+        let _ = (id, out);
+        match target {
+            JumpTarget::Shell => self.open(PanelKind::Shell),
+            JumpTarget::Adb => self.open(PanelKind::Adb),
+            _ => return Err(highlights::CANT_JUMP),
+        }
+        Ok(())
+    }
+
+    /// Why a match's place is gone, if it is. Shell and adb are never gone
+    /// (Jump opens the tab).
+    fn gone(&self, target: &JumpTarget) -> Option<&'static str> {
+        let _ = (self, target);
+        None
+    }
+
+    /// The Highlights tab, with this window's lists; a Jump clicked goes.
+    fn highlights_tab(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let mut tab = std::mem::take(&mut self.highlights);
+        let status = self.highlight_status();
+        let jump = {
+            let mut lists: Vec<&MatchList> = vec![&self.matches];
+            lists.extend(self.traffic_matches(id));
+            tab.ui(ui, &lists, &status, &|t| self.gone(t), out)
+        };
+        tab.shown(self.highlights_added());
+        self.highlights = tab;
+        if let Some(target) = jump
+            && let Err(why) = self.jump(&target, id, out)
+        {
+            self.set_notice(Message::info(why));
+        }
     }
 
     /// The saved log queries (the core's); the Logcat tab lists them.
@@ -1039,12 +1228,16 @@ impl Tools {
     ) {
         // Whatever the tab: the workspace open on the device and its Save.
         workspace::workspace_header(ui, &mut self.workspace, out);
+        // Matches seen while the Highlights tab shows don't count as new.
+        if self.panel == Some(PanelKind::Highlights) {
+            self.highlights.shown(self.highlights_added());
+        }
         ui.horizontal_wrapped(|ui| {
             for kind in PanelKind::ALL {
                 let available = panel_availability(kind, device);
                 let response = ui.add_enabled(
                     available.is_ok(),
-                    Button::selectable(self.panel == Some(kind), kind.label()),
+                    Button::selectable(self.panel == Some(kind), self.tab_label(kind)),
                 );
                 match available {
                     Err(reason) => {
@@ -1157,6 +1350,7 @@ impl Tools {
                         .err();
                     workspace::show_workspace_tab(ui, &mut self.workspace, out);
                 }
+                PanelKind::Highlights => self.highlights_tab(ui, id, out),
             }
         }
         self.workspace_requests(out);
@@ -1381,7 +1575,6 @@ mod tests {
     #[test]
     fn workspace_requests_reach_the_other_tabs_and_the_window() {
         use workspace::TabRequest;
-        assert_eq!(PanelKind::ALL.last(), Some(&PanelKind::Workspace));
         assert_eq!(PanelKind::Workspace.label(), "Workspace");
         let mut t = Tools::default();
         t.open(PanelKind::Workspace);
@@ -1847,7 +2040,8 @@ mod tests {
                 "Files",
                 "Shell",
                 "adb",
-                "Workspace"
+                "Workspace",
+                "Highlights"
             ]
         );
     }
@@ -2889,5 +3083,270 @@ mod tests {
         assert_eq!(t.clock, Some(CLOCK));
         t.device_stopped();
         assert_eq!(t.clock, None, "read again in the next run");
+    }
+
+    mod highlights_tab {
+        use super::*;
+        use aemu_core::{
+            HighlightColor, HighlightSource, HighlightWord, Highlighter, HighlightsState,
+            JumpTarget, MatchEntry, MatchList, PresetColor, Snippet, StoreLimits,
+            TrafficHighlights,
+        };
+        use std::sync::Arc;
+
+        fn word(pattern: &str) -> HighlightWord {
+            HighlightWord {
+                pattern: pattern.to_string(),
+                regex: false,
+                match_case: false,
+                color: HighlightColor::Preset(PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            }
+        }
+
+        fn state(words: Vec<HighlightWord>, generation: u64) -> HighlightsState {
+            let (matcher, problems) = Highlighter::compile(&words, generation);
+            HighlightsState {
+                words,
+                problems,
+                matcher: Arc::new(matcher),
+                warning: None,
+            }
+        }
+
+        fn entry(w: &HighlightWord, source: HighlightSource, text: &str) -> MatchEntry {
+            let at = text.find(&w.pattern).unwrap_or(0);
+            MatchEntry {
+                word: w.key(),
+                source,
+                time: "10:00:00".into(),
+                snippet: Snippet::of(text, at..at + w.pattern.len()),
+                hits: 1,
+                capped: false,
+                target: JumpTarget::Shell,
+            }
+        }
+
+        fn store(dir: &tempfile::TempDir) -> Arc<aemu_core::FlowStore> {
+            Arc::new(aemu_core::FlowStore::new(
+                dir.path().join("spill"),
+                StoreLimits::default(),
+            ))
+        }
+
+        /// The texts of a pass of the panel of device `id`, after a first.
+        fn texts(t: &mut Tools, id: &str) -> Vec<String> {
+            fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                    _ => {}
+                }
+            }
+            let ctx = egui::Context::default();
+            let mut texts = vec![];
+            for _ in 0..2 {
+                texts.clear();
+                let input = crate::panels::table::testing::input((440.0, 1400.0), vec![]);
+                let mut out = vec![];
+                let mut output = ctx.run_ui(input, |ui| {
+                    t.ui(ui, id, DeviceKind::Research, 1.0, &mut out);
+                });
+                output.textures_delta.clear();
+                for c in &output.shapes {
+                    walk(&c.shape, &mut texts);
+                }
+            }
+            texts
+        }
+
+        #[test]
+        fn highlights_tab_is_last_and_always_available() {
+            assert_eq!(PanelKind::ALL.last(), Some(&PanelKind::Highlights));
+            assert_eq!(PanelKind::Highlights.label(), "Highlights");
+            assert_eq!(
+                panel_availability(PanelKind::Highlights, DeviceKind::PlayStore),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn each_window_shows_its_own_device_traffic_matches() {
+            let dir = tempfile::tempdir().expect("dir");
+            let w = word("needle");
+            let mut a = MatchList::default();
+            a.push(entry(&w, HighlightSource::Traffic, "GET /a-needle"));
+            let mut b = MatchList::default();
+            b.push(entry(&w, HighlightSource::Traffic, "GET /b-needle"));
+            let snap = Arc::new(TrafficHighlights {
+                epoch: 7,
+                generation: 1,
+                version: 1,
+                by_device: [
+                    ("a".to_string(), Arc::new(a)),
+                    ("b".to_string(), Arc::new(b)),
+                ]
+                .into_iter()
+                .collect(),
+                ..TrafficHighlights::default()
+            });
+            let store = store(&dir);
+            let mut shown = vec![];
+            for id in ["a", "b"] {
+                let mut t = Tools::default();
+                t.set_highlights(&state(vec![w.clone()], 1));
+                t.traffic.set_source(Arc::clone(&store), 7);
+                t.set_traffic_highlights(id, Arc::clone(&snap));
+                t.open(PanelKind::Highlights);
+                shown.push(texts(&mut t, id));
+            }
+            let has = |i: usize, s: &str| shown[i].iter().any(|t| t == s);
+            assert!(has(0, "GET /a-needle"), "{:?}", shown[0]);
+            assert!(!has(0, "GET /b-needle"));
+            assert!(has(1, "GET /b-needle"), "{:?}", shown[1]);
+            assert!(!has(1, "GET /a-needle"));
+            // Another store's matches aren't shown.
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![w.clone()], 1));
+            t.traffic.set_source(store, 8);
+            t.set_traffic_highlights("a", snap);
+            t.open(PanelKind::Highlights);
+            assert!(!texts(&mut t, "a").iter().any(|s| s == "GET /a-needle"));
+        }
+
+        #[test]
+        fn tab_remembered_in_ui_state() {
+            let mut t = Tools::default();
+            t.open(PanelKind::Highlights);
+            t.highlights.reveal = true;
+            let saved = t.ui_state();
+            assert_eq!(saved.window.tab.as_deref(), Some("Highlights"));
+            let mut back = Tools::default();
+            back.restore_ui(&saved, DeviceKind::PlayStore);
+            assert_eq!(back.last, PanelKind::Highlights);
+            assert!(!back.highlights.reveal, "Show secret text is never kept");
+        }
+
+        #[test]
+        fn badge_in_tab_label_counts_new_and_clears_when_shown() {
+            let w = word("e");
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![w.clone()], 1));
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights");
+            for _ in 0..3 {
+                t.matches.push(entry(&w, HighlightSource::Shell, "e"));
+            }
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 3");
+            assert_eq!(t.tab_label(PanelKind::Logcat), "Logcat");
+            for _ in 0..100 {
+                t.matches.push(entry(&w, HighlightSource::Shell, "e"));
+            }
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 99+");
+            t.open(PanelKind::Highlights);
+            let shown = texts(&mut t, "d");
+            assert!(shown.iter().any(|s| s == "Highlights"), "{shown:?}");
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights");
+        }
+
+        #[test]
+        fn traffic_matches_count_toward_the_badge_once() {
+            let dir = tempfile::tempdir().expect("dir");
+            let w = word("e");
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![w.clone()], 1));
+            t.traffic.set_source(store(&dir), 1);
+            let snap = |n: usize, generation: u64| {
+                let mut l = MatchList::default();
+                for _ in 0..n {
+                    l.push(entry(&w, HighlightSource::Traffic, "e"));
+                }
+                Arc::new(TrafficHighlights {
+                    epoch: 1,
+                    generation,
+                    by_device: [("d".to_string(), Arc::new(l))].into_iter().collect(),
+                    ..TrafficHighlights::default()
+                })
+            };
+            t.set_traffic_highlights("d", snap(2, 1));
+            t.set_traffic_highlights("d", snap(5, 1));
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
+            // A colour change republishes the same list: nothing new.
+            t.set_traffic_highlights("d", snap(5, 2));
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
+            // Another store's matches aren't shown, so they don't count.
+            let other = Arc::new(TrafficHighlights {
+                epoch: 9,
+                ..(*snap(7, 2)).clone()
+            });
+            t.set_traffic_highlights("d", other);
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
+        }
+
+        #[test]
+        fn word_changes_keep_or_drop_the_windows_matches() {
+            let (a, b) = (word("apple"), word("berry"));
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![a.clone(), b.clone()], 1));
+            t.matches.push(entry(&a, HighlightSource::Shell, "apple"));
+            t.matches.push(entry(&b, HighlightSource::Shell, "berry"));
+            let red = HighlightWord {
+                color: HighlightColor::Preset(PresetColor::Red),
+                ..a.clone()
+            };
+            t.set_highlights(&state(vec![red, b.clone()], 2));
+            assert_eq!(t.matches.total(a.key()), 1, "a colour change keeps them");
+            assert_eq!(t.highlighter.generation(), 2);
+            t.set_highlights(&state(vec![b.clone()], 3));
+            assert_eq!(t.matches.total(a.key()), 0, "a removed word's go");
+            let off = HighlightWord {
+                on: false,
+                ..b.clone()
+            };
+            t.set_highlights(&state(vec![off], 4));
+            assert_eq!(
+                t.matches.total(b.key()),
+                0,
+                "a word switched off loses them"
+            );
+        }
+
+        #[test]
+        fn jump_opens_shell_and_adb() {
+            let mut t = Tools::default();
+            let mut out = vec![];
+            assert_eq!(t.jump(&JumpTarget::Shell, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Shell));
+            assert_eq!(t.jump(&JumpTarget::Adb, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Adb));
+            assert_eq!(t.gone(&JumpTarget::Shell), None);
+            assert!(out.is_empty());
+        }
+
+        #[test]
+        fn status_names_pending_flows_and_left_out_devices() {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("e")], 1));
+            t.traffic.set_source(store(&dir), 1);
+            t.set_traffic_highlights(
+                "d",
+                Arc::new(TrafficHighlights {
+                    epoch: 1,
+                    pending: 12,
+                    unreadable: 2,
+                    devices_left_out: 3,
+                    ..TrafficHighlights::default()
+                }),
+            );
+            let status = t.highlight_status();
+            let has = |s: &str| status.iter().any(|t| t == s);
+            assert!(has("Traffic: checking 12 flows…"), "{status:?}");
+            assert!(has("Traffic: 2 bodies couldn't be read"), "{status:?}");
+            assert!(
+                has("Traffic: matches on 3 more devices weren't kept (at most 16 devices)"),
+                "{status:?}"
+            );
+        }
     }
 }

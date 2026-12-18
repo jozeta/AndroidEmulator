@@ -946,9 +946,38 @@ impl DeviceWindow {
         lock(&self.state).tools.apply(update);
     }
 
+    /// The highlight words, their problems and the matcher (from the core,
+    /// for every window); true if they are new and the window must redraw.
+    pub fn set_highlights(&self, state: &aemu_core::HighlightsState) -> bool {
+        let mut st = lock(&self.state);
+        if Arc::ptr_eq(&st.tools.highlighter, &state.matcher) {
+            return false;
+        }
+        st.tools.set_highlights(state);
+        true
+    }
+
+    /// Whether the Traffic matches are to be pulled again (once per
+    /// `Event::HighlightsChanged`, and once when the window opens).
+    pub fn take_highlights_stale(&self) -> bool {
+        lock(&self.state).tools.take_highlights_stale()
+    }
+
+    /// The core's Traffic matches of the store shown; the window keeps its
+    /// device's.
+    pub fn set_traffic_highlights(&self, snap: Arc<aemu_core::TrafficHighlights>) {
+        let mut st = lock(&self.state);
+        let st = &mut *st;
+        st.tools.set_traffic_highlights(&st.device.id, snap);
+    }
+
     /// A traffic or capture event for the Traffic tab.
     pub fn traffic_event(&self, id: &str, event: &aemu_core::Event) {
         let mut state = lock(&self.state);
+        if let aemu_core::Event::HighlightsChanged = event {
+            state.tools.highlights_changed();
+            return;
+        }
         if let aemu_core::Event::DeviceClock { device, clock } = event {
             // Only this device's clock.
             if device == id {
@@ -3381,6 +3410,62 @@ mod tests {
         w.stream_ended();
         w.reset();
         assert!(!w.waiting(), "a stopped device waits for nothing");
+    }
+
+    #[test]
+    fn highlights_reach_the_window_and_traffic_matches_are_pulled_once_per_change() {
+        let w = DeviceWindow::new(device("d", RunState::Running), None);
+        // A new window pulls the Traffic matches once.
+        assert!(w.take_highlights_stale());
+        assert!(!w.take_highlights_stale());
+        w.traffic_event("d", &aemu_core::Event::HighlightsChanged);
+        assert!(w.take_highlights_stale());
+        assert!(!w.take_highlights_stale());
+        let words = vec![aemu_core::HighlightWord {
+            pattern: "abc".into(),
+            regex: false,
+            match_case: false,
+            color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Teal),
+            on: true,
+            session_only: false,
+        }];
+        let (matcher, problems) = aemu_core::Highlighter::compile(&words, 5);
+        let state = aemu_core::HighlightsState {
+            words,
+            problems,
+            matcher: Arc::new(matcher),
+            warning: None,
+        };
+        assert!(w.set_highlights(&state), "new words: redraw");
+        assert!(!w.set_highlights(&state), "the same state: nothing to do");
+        let st = lock(&w.state);
+        assert_eq!(st.tools.highlighter.generation(), 5);
+        assert_eq!(st.tools.highlights.words.len(), 1);
+        drop(st);
+        let mut list = aemu_core::MatchList::default();
+        list.push(aemu_core::MatchEntry {
+            word: state.words[0].key(),
+            source: aemu_core::HighlightSource::Traffic,
+            time: String::new(),
+            snippet: aemu_core::Snippet::of("abc", 0..3),
+            hits: 1,
+            capped: false,
+            target: aemu_core::JumpTarget::Shell,
+        });
+        let dir = tempfile::tempdir().expect("dir");
+        let store =
+            aemu_core::FlowStore::new(dir.path().join("spill"), aemu_core::StoreLimits::default());
+        w.update_traffic((Arc::new(store), 4), None);
+        w.set_traffic_highlights(Arc::new(aemu_core::TrafficHighlights {
+            epoch: 4,
+            by_device: [("d".to_string(), Arc::new(list))].into_iter().collect(),
+            ..Default::default()
+        }));
+        assert_eq!(
+            lock(&w.state).tools.tab_label(PanelKind::Highlights),
+            "Highlights 1",
+            "this window's device's matches count"
+        );
     }
 
     #[test]

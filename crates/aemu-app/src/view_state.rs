@@ -228,6 +228,9 @@ pub struct ViewState {
     /// bumped with each list.
     pub identities: Vec<IdentityView>,
     pub identities_seq: u64,
+    /// The highlight words, their problems and the matcher
+    /// (`Event::Highlights`), for every window.
+    pub highlights: Option<aemu_core::HighlightsState>,
     /// The last certificate error without a device, or the last saved
     /// export, for the Certificates dialog.
     pub cert_note: Option<CertNote>,
@@ -283,6 +286,7 @@ impl ViewState {
             license_shown: None,
             identities: vec![],
             identities_seq: 0,
+            highlights: None,
             cert_note: None,
             want_identities: false,
             asked_identities: BTreeSet::new(),
@@ -782,8 +786,19 @@ impl ViewState {
                     self.push_error(error);
                 }
             }
-            // The Highlights tab takes it (a later task).
-            Event::Highlights(_) | Event::HighlightsChanged => {}
+            Event::Highlights(state) => self.highlights = Some(state),
+            // The Traffic matches moved (for every window); several in a
+            // batch need one pull.
+            Event::HighlightsChanged => {
+                let again = self
+                    .window_events
+                    .iter()
+                    .any(|w| matches!(w, WindowEvent::Traffic(Event::HighlightsChanged)));
+                if !again {
+                    self.window_events
+                        .push(WindowEvent::Traffic(Event::HighlightsChanged));
+                }
+            }
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];
@@ -2015,6 +2030,41 @@ mod tests {
                     WindowEvent::Traffic(Event::SearchProgress { window: a }),
                     WindowEvent::Traffic(Event::SearchProgress { window: b }),
                 ] if a == "d" && b == "e"
+            ),
+            "{:?}",
+            s.window_events
+        );
+    }
+
+    #[test]
+    fn highlights_state_is_kept_and_changes_reach_the_windows_once() {
+        let mut s = ViewState::new();
+        assert!(s.highlights.is_none());
+        let words = vec![aemu_core::HighlightWord {
+            pattern: "abc".into(),
+            regex: false,
+            match_case: false,
+            color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Teal),
+            on: true,
+            session_only: false,
+        }];
+        let (matcher, problems) = aemu_core::Highlighter::compile(&words, 3);
+        s.apply(Event::Highlights(aemu_core::HighlightsState {
+            words,
+            problems,
+            matcher: std::sync::Arc::new(matcher),
+            warning: None,
+        }));
+        assert_eq!(
+            s.highlights.as_ref().map(|h| h.matcher.generation()),
+            Some(3)
+        );
+        s.apply(Event::HighlightsChanged);
+        s.apply(Event::HighlightsChanged);
+        assert!(
+            matches!(
+                s.window_events.as_slice(),
+                [WindowEvent::Traffic(Event::HighlightsChanged)]
             ),
             "{:?}",
             s.window_events

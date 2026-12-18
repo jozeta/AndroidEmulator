@@ -156,10 +156,10 @@ pub use h2view::{
 pub use highlights::{
     FlowPart, HIGHLIGHTS_VERSION, HighlightColor, HighlightSettings, HighlightSource,
     HighlightWord, Highlighter, HighlightsState, JumpTarget, MAX_COPY_BYTES, MAX_COPY_LINES,
-    MAX_KEPT, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS, MAX_WORDS, Mark, MatchBucket,
-    MatchEntry, MatchList, NEWER_VERSION_KEPT, PresetColor, ReportSection, SNIPPET_CHARS,
-    ShownSnippet, Snippet, TrafficHighlights, WordHit, WordKey, copy_text, looks_secret,
-    paint_runs, word_problem,
+    MAX_HIGHLIGHT_DEVICES, MAX_KEPT, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS, MAX_WORDS,
+    Mark, MatchBucket, MatchEntry, MatchList, NEWER_VERSION_KEPT, PresetColor, ReportSection,
+    SNIPPET_CHARS, ShownSnippet, Snippet, TrafficHighlights, WordHit, WordKey, copy_text,
+    looks_secret, paint_runs, word_problem,
 };
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};

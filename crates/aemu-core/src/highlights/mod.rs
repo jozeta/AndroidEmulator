@@ -19,7 +19,7 @@ mod matcher;
 mod matches;
 mod traffic;
 
-pub use traffic::TrafficHighlights;
+pub use traffic::{MAX_DEVICES as MAX_HIGHLIGHT_DEVICES, TrafficHighlights};
 pub(crate) use traffic::{TrafficEmit, TrafficMatcher};
 
 pub use matcher::{Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, Mark, WordHit, paint_runs};

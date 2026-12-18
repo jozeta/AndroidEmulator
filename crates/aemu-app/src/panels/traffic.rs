@@ -2823,6 +2823,11 @@ impl TrafficView {
         self.source = Some((store, epoch));
     }
 
+    /// The epoch of the store the tab shows (`None` before the first).
+    pub fn source_epoch(&self) -> Option<u64> {
+        self.source.as_ref().map(|(_, epoch)| *epoch)
+    }
+
     /// The core answered a proxy switch (or the proxy changed).
     pub fn set_proxy(&mut self, status: ProxyStatus) {
         if !status.on {
