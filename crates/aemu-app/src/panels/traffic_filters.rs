@@ -123,8 +123,10 @@ pub fn conflict_note(tokens: &[String]) -> String {
 
 /// `query` as saved by an earlier build: its bare `-tunnel:plain` (the old
 /// default, which the CONNECT box wrote) becomes `-method:connect`, unless
-/// CONNECT is unchecked already. Everything else stays as typed, and a
-/// typed `tunnel:plain` keeps working.
+/// CONNECT is unchecked already, or simply goes when another token names
+/// only CONNECT rows (`is:tls-rejected`, which the Quick chip added to the
+/// old default), so those rows stay in sight. Everything else stays as
+/// typed, and a typed `tunnel:plain` keeps working.
 pub fn migrate_query(query: &str) -> String {
     let tokens = query_tokens(query);
     if !tokens
@@ -133,7 +135,8 @@ pub fn migrate_query(query: &str) -> String {
     {
         return query.to_string();
     }
-    let mut connect_off = read(query).methods_off.contains(&"connect");
+    let mut connect_off =
+        read(query).methods_off.contains(&"connect") || !connect_only_tokens(query).is_empty();
     let mut out = Vec::with_capacity(tokens.len());
     for t in tokens {
         if t.eq_ignore_ascii_case(OLD_DEFAULT_TOKEN) {
@@ -212,29 +215,37 @@ pub fn typed_tokens(query: &str, row: Row) -> Vec<String> {
         .collect()
 }
 
-/// While CONNECT is unchecked: the plain tokens (as typed) that name only
-/// CONNECT rows (`is:tunnel`, `scheme:tunnel`, `tunnel:plain`, a
-/// `method:` list with `connect`), which can then show nothing.
-pub fn connect_conflicts(query: &str) -> Vec<String> {
-    if !read(query).methods_off.contains(&"connect") {
-        return Vec::new();
-    }
+/// The plain tokens (as typed) every one of whose rows is a CONNECT:
+/// `is:tunnel`, `is:tls-rejected` (only CONNECT rows are TLS-rejected),
+/// `scheme:tunnel`, `tunnel:plain`, `method:connect`. A list naming
+/// anything else as well (`method:connect,get`) can still show rows.
+fn connect_only_tokens(query: &str) -> Vec<String> {
     read_tokens(query)
         .into_iter()
         .filter(|(_, t)| {
             t.as_ref().is_some_and(|t| {
-                let has = |v: &str| items(&t.value).any(|x| x == v);
+                let only = |values: &[&str]| items(&t.value).all(|x| values.contains(&x.as_str()));
                 !t.negated
                     && match t.key.as_str() {
-                        "is" | "scheme" => has("tunnel"),
-                        "tunnel" => has("plain"),
-                        "method" => has("connect"),
+                        "is" => only(&["tunnel", "tls-rejected"]),
+                        "scheme" => only(&["tunnel"]),
+                        "tunnel" => only(&["plain"]),
+                        "method" => only(&["connect"]),
                         _ => false,
                     }
             })
         })
         .map(|(raw, _)| raw)
         .collect()
+}
+
+/// While CONNECT is unchecked: the plain tokens (as typed) that name only
+/// CONNECT rows ([`connect_only_tokens`]), which then show nothing.
+pub fn connect_conflicts(query: &str) -> Vec<String> {
+    if !read(query).methods_off.contains(&"connect") {
+        return Vec::new();
+    }
+    connect_only_tokens(query)
 }
 
 /// The Quick row's Errors or TLS rejected chip clicked: `is:<value>` off
@@ -471,6 +482,12 @@ pub fn token(negated: bool, key: &str, value: &str) -> String {
     }
 }
 
+/// The exact app filter `package:=<app>` (quoted when it holds spaces), as
+/// the App picker and the views' "Show flows" jumps write it.
+pub fn package_token(app: &str) -> String {
+    token(false, "package", &format!("={}", app.replace('"', "")))
+}
+
 /// Puts `value` into (or takes it out of) the comma lists of the plain or
 /// negated (`negated`) `key:` tokens. Taken out: from every such list (a
 /// list left empty goes). Put in: negated ones as a token of their own,
@@ -607,6 +624,15 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
     if !on {
         return set_listed(query, "is", false, value, false);
     }
+    // Every TLS-rejected row is a CONNECT: turning it on checks CONNECT,
+    // or it could show nothing (as Scheme tunnel does in `set_choice`).
+    let checked;
+    let query = if value.eq_ignore_ascii_case("tls-rejected") {
+        checked = set_method(query, "connect", true);
+        checked.as_str()
+    } else {
+        query
+    };
     let mut tokens = query_tokens(query);
     let present = tokens.iter().any(|raw| {
         flow_token(raw)
@@ -869,10 +895,16 @@ mod tests {
         assert!(read("").methods_off.is_empty());
         assert_eq!(set_method(DEFAULT_QUERY, "connect", true), "");
         assert_eq!(set_method("", "connect", false), "-method:connect");
+        // Every TLS-rejected row is a CONNECT: turning it on checks CONNECT.
         assert_eq!(
             set_is(DEFAULT_QUERY, "tls-rejected", true),
-            "-method:connect is:tls-rejected"
+            "is:tls-rejected"
         );
+        assert_eq!(
+            set_is(DEFAULT_QUERY, "error", true),
+            "-method:connect is:error"
+        );
+        assert_eq!(set_is("is:tls-rejected", "tls-rejected", false), "");
         assert_eq!(set_is("-is:tunnel is:error", "error", false), "-is:tunnel");
     }
 
@@ -896,6 +928,20 @@ mod tests {
         assert_eq!(migrate_query("tunnel:plain x"), "tunnel:plain x");
         assert_eq!(migrate_query("body:\"a  b\""), "body:\"a  b\"");
         assert_eq!(migrate_query(""), "");
+        // A filter that names only CONNECT rows keeps them in sight: the old
+        // default goes instead of becoming -method:connect.
+        assert_eq!(
+            migrate_query("-tunnel:plain is:tls-rejected"),
+            "is:tls-rejected"
+        );
+        assert_eq!(
+            migrate_query("method:connect -tunnel:plain"),
+            "method:connect"
+        );
+        assert_eq!(
+            migrate_query("-tunnel:plain is:error"),
+            "-method:connect is:error"
+        );
     }
 
     #[test]
@@ -954,8 +1000,21 @@ mod tests {
         );
         // CONNECT unchecked hides every row these name.
         assert_eq!(
-            connect_conflicts("-method:connect is:tunnel scheme:TUNNEL method:connect,get"),
-            ["is:tunnel", "scheme:TUNNEL", "method:connect,get"]
+            connect_conflicts(
+                "-method:connect is:tunnel scheme:TUNNEL method:connect is:tls-rejected tunnel:plain"
+            ),
+            [
+                "is:tunnel",
+                "scheme:TUNNEL",
+                "method:connect",
+                "is:tls-rejected",
+                "tunnel:plain"
+            ]
+        );
+        // A list naming more than CONNECT still shows its other rows.
+        assert!(
+            connect_conflicts("-method:connect method:connect,get scheme:tunnel,https is:error")
+                .is_empty()
         );
         assert!(connect_conflicts("is:tunnel scheme:tunnel").is_empty());
         assert!(connect_conflicts("-method:connect scheme:https").is_empty());
@@ -969,6 +1028,7 @@ mod tests {
             "body:\"a  b\" is:error"
         );
         assert_eq!(toggle_is("is:error x", "error"), "x");
+        assert_eq!(toggle_is(DEFAULT_QUERY, "tls-rejected"), "is:tls-rejected");
     }
 
     #[test]

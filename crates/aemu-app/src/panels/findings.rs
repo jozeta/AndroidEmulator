@@ -1,11 +1,11 @@
 //! The Traffic tab's Findings view: the passive findings of the traffic
 //! shown, grouped by kind and then by app, with counts and the severity as
 //! a word (and a colour). Clicking an app shows its flows of that kind in
-//! the Flows view (`finding:<kind> package:<app>`); "Save report…" writes
+//! the Flows view (`finding:<kind> package:=<app>`); "Save report…" writes
 //! the Markdown report (`ProxyCommand::ExportFindings`). Under the kinds,
 //! a Technologies table lists each app's hosts with the technologies seen
 //! (name, version, category), sorted by host or by category; clicking a
-//! host shows its flows (`host:<host> package:<app>`).
+//! host shows its flows (`host:<host> package:=<app>`).
 //!
 //! Findings hold no matched text: the view shows kinds, apps and counts
 //! only. App names came from the device and are drawn cut and made plain.
@@ -144,11 +144,7 @@ pub fn group_where(
 
 /// The Flows filter for an app's flows of `kind`.
 pub fn filter_query(kind: FindingKind, package: &str) -> String {
-    format!(
-        "finding:{} {}",
-        kind.id(),
-        filt::token(false, "package", package)
-    )
+    format!("finding:{} {}", kind.id(), filt::package_token(package))
 }
 
 /// The Flows filter for an app's flows to `host`.
@@ -156,7 +152,7 @@ pub fn tech_filter_query(host: &str, package: &str) -> String {
     format!(
         "{} {}",
         filt::token(false, "host", host),
-        filt::token(false, "package", package)
+        filt::package_token(package)
     )
 }
 
@@ -807,10 +803,10 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(v.mode(), TrafficMode::Flows);
-        assert_eq!(v.query_text(), "finding:cleartext package:com.a");
+        assert_eq!(v.query_text(), "finding:cleartext package:=com.a");
         assert_eq!(
             filter_query(FindingKind::TokenInUrl, "com.example app"),
-            "finding:token-in-url package:\"com.example app\""
+            "finding:token-in-url package:\"=com.example app\""
         );
         // Only the flows with that finding show (and the ⚑ mark).
         let shown = v.visible("d");
@@ -968,11 +964,11 @@ mod tests {
         let (out, pick) = click(&mut v, "a1.test");
         assert!(out.is_empty() && pick.is_none(), "{out:?}");
         assert_eq!(v.mode(), TrafficMode::Flows);
-        assert_eq!(v.query_text(), "host:a1.test package:com.a");
+        assert_eq!(v.query_text(), "host:a1.test package:=com.a");
         assert_eq!(v.visible("d").len(), 1);
         assert_eq!(
             tech_filter_query("a b.test", "com.example app"),
-            "host:\"a b.test\" package:\"com.example app\""
+            "host:\"a b.test\" package:\"=com.example app\""
         );
         // The table follows the Flows filter.
         let mut v = tab(&f);

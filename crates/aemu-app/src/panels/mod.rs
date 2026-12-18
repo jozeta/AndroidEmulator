@@ -2954,7 +2954,7 @@ mod tests {
         let at = timeline::host_time_of_log(ms, now, CLOCK).expect("a time");
         let expect = |app: &str| {
             format!(
-                "package:{app} after:\"{}\" before:\"{}\"",
+                "package:={app} after:\"{}\" before:\"{}\"",
                 aemu_core::query_time(at - std::time::Duration::from_secs(60)),
                 aemu_core::query_time(at + std::time::Duration::from_secs(2)),
             )

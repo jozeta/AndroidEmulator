@@ -280,7 +280,7 @@ fn filter_value(text: &str) -> String {
 /// unknown) its host's.
 pub fn show_flows_query(package: Option<&str>, hosts: &[(String, u32)]) -> String {
     let token = match (package, hosts.first()) {
-        (Some(p), _) => filt::token(false, "package", &filter_value(p)),
+        (Some(p), _) => filt::package_token(&filter_value(p)),
         (None, Some((h, _))) => filt::token(false, "host", &filter_value(h)),
         (None, None) => return "is:tls-rejected".to_owned(),
     };
@@ -1616,7 +1616,7 @@ mod tests {
         let mut v = tab(&s);
         click(&mut v, DeviceKind::Research, SHOW_FLOWS);
         assert_eq!(v.mode(), TrafficMode::Flows);
-        assert_eq!(v.query_text(), "is:tls-rejected package:com.a");
+        assert_eq!(v.query_text(), "is:tls-rejected package:=com.a");
         assert_eq!(v.visible("d").len(), 3);
         // An unknown app's group filters by its host.
         assert_eq!(

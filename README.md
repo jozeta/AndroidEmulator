@@ -469,7 +469,7 @@ same analysis as **App analysis** (cached per app version). It does that once pe
 shows ("Checking the app…" meanwhile) and again when the app is rejected on a new host; it never
 does so for a saved session or another device's card. A host whose reason differs from the card's
 gets its own line under it. **Show flows** opens Flows with the filter `is:tls-rejected
-package:<app>` (`is:tls-rejected host:<host>` for an unknown app). **Unpin and restart this app**
+package:=<app>` (`is:tls-rejected host:<host>` for an unknown app). **Unpin and restart this app**
 force-stops the app and starts it again with Frida's pinning bypass, as **Unpin and restart** in the
 Frida tab does. It works on a Research device's live traffic with Frida downloaded; otherwise it is
 off and the card says why: "Needs a Research device", "Download Frida first" (a link that opens the
@@ -693,14 +693,16 @@ and clicking always agree; tokens it can't show stay as typed. Its title counts 
 filter a new tab starts with, `-method:connect`: every flow but the CONNECT rows. An unchecked
 method hides all of its rows, and **CONNECT** is no different: it starts unchecked and then hides
 every CONNECT row, failed and TLS-rejected ones too (tick it to see them). Pinning failures still
-show in the **TLS rejections** view, which the Flows filter doesn't narrow, and **Errors** or **TLS
-rejected** find such rows once CONNECT is ticked. That default counts as no filter: the title shows
+show in the **TLS rejections** view, which the Flows filter doesn't narrow; turning on **TLS
+rejected** (the box or the Quick chip) ticks CONNECT for you, since every TLS-rejected row is a
+CONNECT, and **Errors** finds failed CONNECT rows once CONNECT is ticked. That default counts as no filter: the title shows
 no count and no "Filter on" banner appears. A filter saved by an earlier build with `-tunnel:plain`
-(the old default) loads as `-method:connect`. Small text under the controls says what they do and
+(the old default) loads as `-method:connect`, or, next to `is:tls-rejected`, is simply dropped so
+the rejections still show. Small text under the controls says what they do and
 why a button has nothing to do, so nothing depends on hovering; under the Methods, Kind and Status
 rows it also names filter text their boxes can't show ("Also filtered by the filter text:
-method:post"), and while CONNECT is unchecked it names `is:tunnel`, `scheme:tunnel` or
-`method:connect` that then can't show any row. Picking **tunnel** in the Scheme list ticks CONNECT
+method:post"), and while CONNECT is unchecked it names typed `is:tunnel`, `is:tls-rejected`, `scheme:tunnel`
+or `method:connect`, which then can't show any row. Picking **tunnel** in the Scheme list ticks CONNECT
 for you. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
 **All devices** ticked or while a `device:` token is in the filter, and unticking **All devices**
 takes that token out. Under the filters, in the same
@@ -712,7 +714,8 @@ the **Proxy** switch and its address, and the flow count ("135 of 150 flows") st
 with the section shut; warnings (such as host services not blocked) and what an export said stay in
 sight too. A CONNECT row is a connection the app rejected, one the proxy refused or couldn't
 connect, or a tunnel passed on without being inspected; a decrypted HTTPS connection shows only as
-its requests. **Errors** and **TLS rejected** are the Status row's filters (they read the filter
+its requests. A failed row's Status cell says why, cut to fit ("Error: Tunnel closed without data";
+the inspector shows it in full). **Errors** and **TLS rejected** are the Status row's filters (they read the filter
 the same way, in any case), **Clear filter** goes back to the default. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
@@ -1028,7 +1031,7 @@ the count by severity, and the badge is hidden at zero. The view's first line sa
 "20 findings in 12 flows + 3 info, 4 kinds". The **Findings** view groups them by kind (the most
 severe first) and then by app, with the number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
 check catches up. Click an app to see its flows in the Flows view (the filter becomes
-`finding:<kind> package:<app>`). **All devices** widens the view from this device's flows to every
+`finding:<kind> package:=<app>`). **All devices** widens the view from this device's flows to every
 device's. **Save report…** writes a Markdown report (while a Flows filter is on, only the flows that
 pass it: the file starts with ``Filter: `<query>` ``, and the message says "Saved N of M flows
 (filtered)"; **Save as Markdown…** in the Map view does the same): the date, the scope, a summary table (kind,

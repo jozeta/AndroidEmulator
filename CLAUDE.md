@@ -145,10 +145,15 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
   that method**, CONNECT included (failed and TLS-rejected CONNECT rows too; it writes
   `-method:connect`, never `-tunnel:plain`). CONNECT starts unchecked, so the default query is
   `-method:connect` and counts as no filter; a saved `-tunnel:plain` (the earlier default) is
-  rewritten to it on load (`traffic_filters::migrate_query`), and `tunnel:plain` stays a typed key.
+  rewritten to it on load (`traffic_filters::migrate_query`; dropped instead when another token
+  names only CONNECT rows, such as `is:tls-rejected`), and `tunnel:plain` stays a typed key.
+  A control whose every row is a CONNECT (Scheme tunnel, TLS rejected) checks CONNECT when turned
+  on; such typed tokens get a note while CONNECT is unchecked (`connect_conflicts`).
   The TLS rejections view is never narrowed by the Flows filter. **Nothing in the Filters panel is
-  hover-only**: meanings and reasons are small text. The App and Device pickers write the exact
-  forms `package:=<app>` and `device:=<name>`; typed `package:`/`device:` stay substrings.
+  hover-only**: meanings and reasons are small text (a failed row's Status cell shows its reason
+  too). The App and Device pickers and the "Show flows" jumps write the exact forms
+  `package:=<app>` (`traffic_filters::package_token`) and `device:=<name>`; typed
+  `package:`/`device:` stay substrings.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
   M3b traffic power tools (1.1) · M4 app analysis + Frida (1.2) · M5 assessment workspace (1.3).
 

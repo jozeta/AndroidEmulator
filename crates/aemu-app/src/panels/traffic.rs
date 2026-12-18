@@ -432,12 +432,14 @@ pub fn proxy_command(id: &str, on: bool) -> Command {
     })
 }
 
-/// The Status column of a flow; a TLS-rejected flow's label is chosen from
-/// the device's current certificate status.
+/// The Status column of a flow (a failed one's with its reason); a
+/// TLS-rejected flow's label is chosen from the device's current
+/// certificate status.
 pub fn status_text(s: &FlowSummary, api: u32, system_trusted: bool) -> String {
     match (&s.state, s.status) {
         (FlowState::TlsRejected, _) => tls_rejected_label(api, system_trusted).to_string(),
-        (FlowState::Error(_), _) => "Error".to_string(),
+        // The reason shows in the cell (cut to fit), not only on hover.
+        (FlowState::Error(e), _) => format!("Error: {}", sanitize_line(&truncate(e, 80), false)),
         (_, Some(code)) => code.to_string(),
         (FlowState::Pending, None) => "…".to_string(),
         (FlowState::Complete, None) => String::new(),
@@ -5708,7 +5710,16 @@ mod tests {
         v.pull(&s, 1);
         let by_host = |h: &str| v.rows().iter().find(|r| r.host == h).expect("row").clone();
         assert_eq!(status_text(&by_host("ok.test"), 37, true), "204");
-        assert_eq!(status_text(&by_host("fail.test"), 37, true), "Error");
+        assert_eq!(
+            status_text(&by_host("fail.test"), 37, true),
+            "Error: upstream refused"
+        );
+        // The reason shows in the cell itself, not only on hover.
+        assert!(
+            drawn(&mut v, DeviceKind::Research)
+                .iter()
+                .any(|t| t == "Error: upstream refused")
+        );
     }
 
     /// One pass of the tab: its commands and the texts drawn (with where).
@@ -6563,12 +6574,25 @@ mod tests {
             texts.iter().any(|t| t == filt::CONNECT_OFF_NOTE),
             "{texts:?}"
         );
-        // TLS rejected and Errors find them once CONNECT is checked.
+        // TLS rejected checks CONNECT (every TLS-rejected row is a
+        // CONNECT), so its rows show.
         v.toggle_token("is:tls-rejected");
-        assert_eq!(v.query_text, "-method:connect is:tls-rejected");
-        assert!(hosts(&v, "d").is_empty());
-        v.set_query("is:tls-rejected");
+        assert_eq!(v.query_text, "is:tls-rejected");
         assert_eq!(hosts(&v, "d"), ["rejected.test"]);
+        // The Status row's box does the same.
+        v.set_query(filt::DEFAULT_QUERY);
+        click_text(&mut v, DeviceKind::Research, "TLS rejected");
+        assert_eq!(v.query_text, "is:tls-rejected");
+        assert_eq!(hosts(&v, "d"), ["rejected.test"]);
+        // Typed under the default, a line names it.
+        v.set_query("-method:connect is:tls-rejected");
+        let want = "CONNECT is unchecked, so is:tls-rejected can't show any row. Check CONNECT to see them.";
+        assert!(
+            drawn(&mut v, DeviceKind::Research)
+                .iter()
+                .any(|t| t == want),
+            "{want}"
+        );
         v.set_query("is:error");
         assert_eq!(hosts(&v, "d"), ["refused.test"]);
         // The TLS rejections view isn't narrowed by the Flows filter.
@@ -6665,6 +6689,24 @@ mod tests {
         let want =
             "CONNECT is unchecked, so is:tunnel can't show any row. Check CONNECT to see them.";
         assert!(texts.iter().any(|t| t == want), "{texts:?}");
+    }
+
+    #[test]
+    fn device_picker_keeps_out_devices_whose_name_only_starts_alike() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 100);
+        begin(&s, "Pixel", "one.test", 1);
+        begin(&s, "Pixel 7", "seven.test", 2);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        v.set_all_devices(true);
+        v.set_query(&filt::set_device("", "Pixel"));
+        assert_eq!(hosts(&v, "Pixel"), ["one.test"]);
+        v.set_query(&filt::set_device("", "pixel 7"));
+        assert_eq!(hosts(&v, "Pixel"), ["seven.test"]);
+        // Typed without =, it is text in the name.
+        v.set_query("device:pixel");
+        assert_eq!(hosts(&v, "Pixel"), ["one.test", "seven.test"]);
     }
 
     #[test]

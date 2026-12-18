@@ -93,7 +93,11 @@ pub fn filter_query(
         ("method", method),
     ] {
         if let Some(v) = value.filter(|v| !v.is_empty()) {
-            parts.push(filt::token(false, key, v));
+            parts.push(if key == "package" {
+                filt::package_token(v)
+            } else {
+                filt::token(false, key, v)
+            });
         }
     }
     if let Some(p) = template.and_then(path_prefix) {
@@ -1404,17 +1408,17 @@ mod tests {
         assert_eq!(v.mode(), TrafficMode::Flows);
         assert_eq!(
             v.query_text(),
-            "package:com.a host:api.test method:GET path:/users/"
+            "package:=com.a host:api.test method:GET path:/users/"
         );
         assert_eq!(v.visible("d").len(), 2);
         // The filters as the view makes them.
         assert_eq!(
             filter_query("com.a", Some("h.test"), None, None),
-            "package:com.a host:h.test"
+            "package:=com.a host:h.test"
         );
         assert_eq!(
             filter_query("my app", Some("h.test"), Some("GET"), Some("/{id}")),
-            "package:\"my app\" host:h.test method:GET"
+            "package:\"=my app\" host:h.test method:GET"
         );
         assert_eq!(path_prefix("/a/b"), Some("/a/b"));
         assert_eq!(path_prefix("/a/{id}/c"), Some("/a/"));
@@ -1451,7 +1455,7 @@ mod tests {
         assert_eq!(
             a,
             Some(EndpointsAction::Filter(
-                "package:com.a host:api.test method:POST path:/v1/users".into()
+                "package:=com.a host:api.test method:POST path:/v1/users".into()
             ))
         );
     }
@@ -1818,7 +1822,10 @@ mod tests {
             filter_query("", Some(""), Some(""), Some("/a/{id}")),
             "path:/a/"
         );
-        assert_eq!(filter_query("com.a", Some(""), None, None), "package:com.a");
+        assert_eq!(
+            filter_query("com.a", Some(""), None, None),
+            "package:=com.a"
+        );
         assert_eq!(filter_query("", None, None, None), "");
     }
 

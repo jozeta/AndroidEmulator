@@ -140,7 +140,7 @@ pub fn logcat_around_query(flow: &FlowSummary, clock: DeviceClock) -> String {
     )
 }
 
-/// `package:<app> ` (when there is one) before `rest`.
+/// `package:<app> ` (when there is one) before `rest`, for a Logcat query.
 fn with_app(app: Option<&str>, rest: &str) -> String {
     match app {
         Some(app) => format!("package:{app} {rest}"),
@@ -154,10 +154,12 @@ fn with_app(app: Option<&str>, rest: &str) -> String {
 pub fn traffic_before_query(app: Option<&str>, at: OffsetDateTime) -> String {
     let from = query_time(at - BEFORE_CRASH);
     let to = query_time(at + AFTER_CRASH);
-    with_app(
-        app.and_then(filter_app),
-        &format!("after:\"{from}\" before:\"{to}\""),
-    )
+    let rest = format!("after:\"{from}\" before:\"{to}\"");
+    // The app's whole name (`package:=`), as the App picker writes it.
+    match app.and_then(filter_app) {
+        Some(app) => format!("{} {rest}", super::traffic_filters::package_token(app)),
+        None => rest,
+    }
 }
 
 /// The time of day of `t` in this computer's local time, `HH:MM:SS.mmm`.
