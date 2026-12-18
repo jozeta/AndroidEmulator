@@ -228,12 +228,13 @@ pub use workspace::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_PARTS, MAX_FRIDA_PLAN,
     MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES, MAX_SCRIPTS_BYTES,
     MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace, NotesText,
-    PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, ReopenDetails, ReopenFacts, ReopenPlan, ReopenStep,
-    SaveReport, StepKind, StepState, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT,
-    WORKSPACE_VERSION, WorkspaceCommand, WorkspaceError, WorkspaceId, WorkspaceManifest,
-    WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary,
-    build_plan, check_name as check_workspace_name, install_step_for, is_part_name,
-    is_snapshot_name, proxy_step_for,
+    PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, ReopenDetails,
+    ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind, StepState, StoredWorkspace,
+    TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
+    WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy,
+    WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
+    check_name as check_workspace_name, install_step_for, is_part_name, is_snapshot_name,
+    proxy_step_for,
 };
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
@@ -614,8 +615,21 @@ pub enum Event {
     },
     /// What `WorkspaceCommand::Import` made (`Event::Workspaces` follows).
     WorkspaceImported(ImportReport),
-    /// What opening a workspace would do (after `WorkspaceCommand::Plan`).
-    WorkspacePlan(ReopenPlan),
+    /// What opening workspace `id` would do, or why that couldn't be
+    /// worked out (titled `REOPEN_PLAN_FAILED`): the reply to the
+    /// `WorkspaceCommand::Plan` numbered `seq`.
+    WorkspacePlan {
+        id: String,
+        seq: u64,
+        plan: Result<ReopenPlan, UserError>,
+    },
+    /// A `WorkspaceCommand::Reopen` of workspace `id` is over, by whatever
+    /// way: `error` (titled `REOPEN_FAILED`) when it was refused or failed
+    /// before its steps. Sent once per reopen, after its steps.
+    WorkspaceReopenEnded {
+        id: String,
+        error: Option<UserError>,
+    },
     /// How step `step` of a reopen of workspace `id` went (after
     /// `WorkspaceCommand::Reopen`, in plan order).
     WorkspaceStep {

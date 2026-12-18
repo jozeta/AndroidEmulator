@@ -681,10 +681,17 @@ pub fn build_plan(
         let name = display(&part.name);
         steps.push(mk(
             StepKind::ShowTraffic(part.name.clone()),
-            format!(
-                "Show the saved traffic ({name}, {})",
-                count(part.flows, "flow")
-            ),
+            // Someone else's count isn't checked until the part opens.
+            match imported {
+                true => format!(
+                    "Show the saved traffic ({name}, recorded: {})",
+                    count(part.flows, "flow")
+                ),
+                false => format!(
+                    "Show the saved traffic ({name}, {})",
+                    count(part.flows, "flow")
+                ),
+            },
             true,
             false,
             Ok(()),
@@ -1407,7 +1414,10 @@ mod tests {
         let plan = build_plan(&imported(m.clone()), &scripts(), &facts(), None);
         let s = step(&plan, is_traffic);
         assert_eq!(s.kind, StepKind::ShowTraffic("t-second".into()));
-        assert_eq!(s.text, "Show the saved traffic (t-second, 1 flow)");
+        assert_eq!(
+            s.text,
+            "Show the saved traffic (t-second, recorded: 1 flow)"
+        );
         assert!(s.checked && s.enabled.is_ok());
         m.traffic.clear();
         let plan = build_plan(&m, &scripts(), &facts(), None);
@@ -1574,12 +1584,16 @@ mod tests {
             crate::WorkspaceCommand::Plan {
                 id: id.into(),
                 target: None,
+                seq: 41,
             },
         );
         for _ in 0..1000 {
             while let Ok(e) = events.try_recv() {
                 match e {
-                    crate::Event::WorkspacePlan(p) if p.workspace == id => return p,
+                    crate::Event::WorkspacePlan { id: w, seq, plan } if w == id => {
+                        assert_eq!(seq, 41, "the request's number comes back");
+                        return plan.unwrap_or_else(|e| panic!("{e:?}"));
+                    }
                     crate::Event::Error(e) => panic!("{e:?}"),
                     _ => {}
                 }
@@ -1641,11 +1655,68 @@ mod tests {
         assert_eq!(kept_pem_sha256(&core.workspaces, &m.id), None);
     }
 
+    #[tokio::test]
+    async fn a_plan_that_cant_be_made_is_its_numbered_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::AppPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let (core, events) = crate::test_core(paths);
+        let id = "ffffffffffffffff";
+        crate::workspace::handle(
+            &core,
+            crate::WorkspaceCommand::Plan {
+                id: id.into(),
+                target: None,
+                seq: 9,
+            },
+        );
+        for _ in 0..1000 {
+            while let Ok(e) = events.try_recv() {
+                match e {
+                    crate::Event::WorkspacePlan { id: w, seq, plan } if w == id => {
+                        assert_eq!(seq, 9);
+                        let e = plan.expect_err("no such workspace");
+                        assert_eq!(e.title, crate::REOPEN_PLAN_FAILED);
+                        // Said once, in the reply: no banner as well.
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        assert!(
+                            !events
+                                .try_iter()
+                                .any(|e| matches!(e, crate::Event::Error(_)))
+                        );
+                        return;
+                    }
+                    crate::Event::Error(e) => panic!("an error event: {e:?}"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no reply");
+    }
+
+    #[test]
+    fn imported_traffic_counts_are_labelled_recorded() {
+        // Someone else's manifest says how many flows: not checked until
+        // the part is opened, so it is said as recorded.
+        let plan = build_plan(&imported(manifest()), &scripts(), &facts(), None);
+        assert_eq!(
+            step(&plan, is_traffic).text,
+            "Show the saved traffic (t-first, recorded: 12 flows)"
+        );
+        let plan = build_plan(&manifest(), &scripts(), &facts(), None);
+        assert_eq!(
+            step(&plan, is_traffic).text,
+            "Show the saved traffic (t-first, 12 flows)"
+        );
+    }
+
     #[test]
     fn plan_command_debug_shows_no_names() {
         let cmd = crate::WorkspaceCommand::Plan {
             id: "0123456789abcdef".into(),
             target: Some("bank_device".into()),
+            seq: 1,
         };
         let shown = format!("{cmd:?}");
         assert!(!shown.contains("bank_device"), "{shown}");

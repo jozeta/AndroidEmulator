@@ -31,7 +31,7 @@ pub use plan::{
     ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan, install_step_for, proxy_step_for,
 };
 pub(crate) use reopen::CancelReason;
-pub use reopen::{REOPEN_BOOT_LIMIT, StepState};
+pub use reopen::{REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, StepState};
 pub use store::*;
 
 /// A workspace as the library shows it.
@@ -117,10 +117,12 @@ pub enum WorkspaceCommand {
     /// (answered with `Event::WorkspaceImported`, then `Event::Workspaces`).
     Import(PathBuf),
     /// What opening workspace `id` on device `target` (or on its recorded
-    /// device) would do (answered with `Event::WorkspacePlan`).
+    /// device) would do (answered with `Event::WorkspacePlan`, which
+    /// carries `seq` back: replies may come in any order).
     Plan {
         id: String,
         target: Option<String>,
+        seq: u64,
     },
     /// Open workspace `id` on device `target` (or its recorded device):
     /// the plan is made again from the current facts, and of its steps only
@@ -233,10 +235,11 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_tuple("Import")
                 .field(&format!("<{} bytes>", src.as_os_str().len()))
                 .finish(),
-            WorkspaceCommand::Plan { id, target } => f
+            WorkspaceCommand::Plan { id, target, seq } => f
                 .debug_struct("Plan")
                 .field("id", &len(id))
                 .field("target", &target.as_deref().map(len))
+                .field("seq", seq)
                 .finish(),
             WorkspaceCommand::Reopen {
                 id,
@@ -257,15 +260,18 @@ impl fmt::Debug for WorkspaceCommand {
 }
 
 /// Handles a workspace command in the background (file work on a blocking
-/// thread); a failure becomes `Event::Error`.
+/// thread); a failure becomes `Event::Error`, except a reopen's, which its
+/// `Event::WorkspaceReopenEnded` carries.
 pub(crate) fn handle(core: &SharedCore, cmd: WorkspaceCommand) {
     // A reopen's ticket is taken now, before the task: a close or stop
     // handled right after this command still reaches it.
-    let ticket = matches!(cmd, WorkspaceCommand::Reopen { .. })
-        .then(|| core.open_workspaces.reopens.ticket());
+    let is_reopen = matches!(cmd, WorkspaceCommand::Reopen { .. });
+    let ticket = is_reopen.then(|| core.open_workspaces.reopens.ticket());
     let c = core.clone();
     tokio::spawn(async move {
-        if let Err(e) = run_ticketed(&c, cmd, ticket).await {
+        if let Err(e) = run_ticketed(&c, cmd, ticket).await
+            && !is_reopen
+        {
             c.error(e);
         }
     });
@@ -442,10 +448,12 @@ async fn run_ticketed(
             .map_err(|e| werr("Couldn't import the workspace", &e))?;
             core.emit(Event::WorkspaceImported(report));
         }
-        WorkspaceCommand::Plan { id, target } => {
-            let fresh =
-                fresh_plan(core, id, target, "Couldn't prepare to open the workspace").await?;
-            core.emit(Event::WorkspacePlan(fresh.plan));
+        // A plan that can't be made is the reply too (with its number).
+        WorkspaceCommand::Plan { id, target, seq } => {
+            let plan = fresh_plan(core, id.clone(), target, REOPEN_PLAN_FAILED)
+                .await
+                .map(|fresh| fresh.plan);
+            core.emit(Event::WorkspacePlan { id, seq, plan });
             return Ok(());
         }
         WorkspaceCommand::Reopen {
@@ -453,8 +461,13 @@ async fn run_ticketed(
             target,
             choices,
         } => {
+            // Every way out says it ended (a panic too, when `end` drops).
+            let end = reopen::ReopenEnd::new(core, &id);
             let ticket = ticket.unwrap_or_else(|| core.open_workspaces.reopens.ticket());
-            reopen::reopen(core, id, target, &choices, REOPEN_BOOT_LIMIT, ticket).await?;
+            let result =
+                reopen::reopen(core, id, target, &choices, REOPEN_BOOT_LIMIT, ticket).await;
+            end.finish(result.as_ref().err().cloned());
+            result?;
         }
         WorkspaceCommand::Close { device } => {
             // Only the link ends; the window and its proxy stay.

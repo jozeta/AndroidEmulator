@@ -581,11 +581,13 @@ impl App {
                 self.wizard = Some(WizardState::from_preset(&preset, images));
             }
             Action::ReopenWorkspace(id) => {
+                let seq = crate::reopen_dialog::next_plan_seq();
                 self.state.reopen = None;
-                self.state.awaiting_plan = Some(id.clone());
+                self.state.awaiting_plan = Some((id.clone(), seq));
                 self.send(Command::Workspace(WorkspaceCommand::Plan {
                     id,
                     target: None,
+                    seq,
                 }));
             }
             Action::ImportWorkspace => {

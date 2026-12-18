@@ -236,8 +236,9 @@ pub struct ViewState {
     pub want_workspaces: bool,
     /// The reopen dialog, once the plan a card's Open… asked for came.
     pub reopen: Option<ReopenDialog>,
-    /// The workspace whose plan opens the reopen dialog when it comes.
-    pub awaiting_plan: Option<String>,
+    /// The workspace and request number whose plan opens the reopen
+    /// dialog when it comes.
+    pub awaiting_plan: Option<(String, u64)>,
 }
 
 impl ViewState {
@@ -276,24 +277,38 @@ impl ViewState {
         }
     }
 
-    /// A reopen plan: it replaces the one in the open dialog (another
-    /// device was chosen, before Open), or opens the dialog a card's Open…
-    /// waits for.
-    fn on_reopen_plan(&mut self, plan: aemu_core::ReopenPlan) {
-        match &mut self.reopen {
-            Some(d) if d.is_for(&plan.workspace) && d.takes_plans() => {
-                d.set_plan(plan, &self.devices);
+    /// A reply to a reopen plan request: the one a card's Open… waits for
+    /// opens the dialog (or says why it can't); others go to the dialog,
+    /// which takes only the reply to its latest request.
+    fn on_reopen_plan(
+        &mut self,
+        id: String,
+        seq: u64,
+        plan: Result<aemu_core::ReopenPlan, aemu_core::UserError>,
+    ) {
+        if self
+            .awaiting_plan
+            .as_ref()
+            .is_some_and(|(w, s)| *w == id && *s == seq)
+        {
+            self.awaiting_plan = None;
+            match plan {
+                Ok(plan) => {
+                    let recorded = self
+                        .workspaces
+                        .iter()
+                        .find(|w| w.id == plan.workspace)
+                        .and_then(|w| w.device.clone());
+                    self.reopen = Some(ReopenDialog::new(plan, recorded, &self.devices));
+                }
+                Err(e) => self.push_error(e),
             }
-            _ if self.awaiting_plan.as_deref() == Some(plan.workspace.as_str()) => {
-                self.awaiting_plan = None;
-                let recorded = self
-                    .workspaces
-                    .iter()
-                    .find(|w| w.id == plan.workspace)
-                    .and_then(|w| w.device.clone());
-                self.reopen = Some(ReopenDialog::new(plan, recorded, &self.devices));
-            }
-            _ => {}
+            return;
+        }
+        if let Some(d) = &mut self.reopen
+            && d.is_for(&id)
+        {
+            d.on_plan(seq, plan, &self.devices);
         }
     }
 
@@ -523,18 +538,6 @@ impl ViewState {
                         .push(WindowEvent::Traffic(Event::Error(e.clone())));
                 }
                 self.last_error_details = Some(e.details.clone());
-                // A refused reopen, or a plan that couldn't be made, ends
-                // the dialog's wait with its reason.
-                if e.title == crate::reopen_dialog::PLAN_FAILED {
-                    self.awaiting_plan = None;
-                }
-                if let Some(d) = &mut self.reopen {
-                    let why = match e.next_step.is_empty() {
-                        true => &e.details,
-                        false => &e.next_step,
-                    };
-                    d.on_error(&e.title, why);
-                }
                 if self.accel == AccelState::Checking {
                     self.accel = AccelState::Unknown;
                 }
@@ -664,7 +667,17 @@ impl ViewState {
                 let name = crate::workspaces::plain(&report.name, aemu_core::MAX_WORKSPACE_NAME);
                 self.push_message(Message::info(format!("Imported the workspace {name}")));
             }
-            Event::WorkspacePlan(plan) => self.on_reopen_plan(plan),
+            Event::WorkspacePlan { id, seq, plan } => self.on_reopen_plan(id, seq, plan),
+            // The open dialog shows the end and its reason; without it, a
+            // failure is a banner.
+            Event::WorkspaceReopenEnded { id, error } => match &mut self.reopen {
+                Some(d) if d.running && d.is_for(&id) => d.on_ended(&id, error),
+                _ => {
+                    if let Some(e) = error {
+                        self.push_error(e);
+                    }
+                }
+            },
             Event::WorkspaceStep { id, step, state } => {
                 if let Some(d) = &mut self.reopen {
                     d.on_step(&id, &step, state);
@@ -1174,20 +1187,28 @@ mod tests {
             proxy_installs_ca: false,
             details: Default::default(),
         };
+        let reply = |seq: u64, target: Option<&str>| Event::WorkspacePlan {
+            id: WS.into(),
+            seq,
+            plan: Ok(plan(target)),
+        };
         let mut s = ViewState::new();
         // A plan nobody asked for opens nothing.
-        s.apply(Event::WorkspacePlan(plan(None)));
+        s.apply(reply(1, None));
         assert!(s.reopen.is_none());
-        // The plan a card asked for opens the dialog.
-        s.awaiting_plan = Some(WS.into());
-        s.apply(Event::WorkspacePlan(plan(None)));
+        // Only the reply to the card's request opens the dialog.
+        s.awaiting_plan = Some((WS.into(), 7));
+        s.apply(reply(6, Some("stale")));
+        assert!(s.reopen.is_none() && s.awaiting_plan.is_some());
+        s.apply(reply(7, None));
         assert!(s.awaiting_plan.is_none());
         assert!(s.reopen.as_ref().is_some_and(|d| d.is_for(WS)));
-        // Before Open, a new plan replaces it.
-        s.apply(Event::WorkspacePlan(plan(Some("other"))));
+        // A reply the dialog didn't ask for changes nothing.
+        s.apply(reply(7, Some("other")));
         let target = |s: &ViewState| s.reopen.as_ref().and_then(|d| d.plan.target.clone());
-        assert_eq!(target(&s).as_deref(), Some("other"));
-        // Steps reach it once it runs; later plans don't.
+        assert_eq!(target(&s), None);
+        // Steps reach it once it runs, then its end; no banner for a
+        // reason the dialog shows.
         s.reopen.as_mut().unwrap().running = true;
         s.apply(Event::WorkspaceStep {
             id: WS.into(),
@@ -1198,13 +1219,27 @@ mod tests {
             s.reopen.as_ref().unwrap().progress,
             [(traffic(), StepState::Done)]
         );
-        s.apply(Event::WorkspacePlan(plan(None)));
-        assert_eq!(target(&s).as_deref(), Some("other"));
-        // A plan that couldn't be made ends the card's wait.
+        s.apply(Event::WorkspaceReopenEnded {
+            id: WS.into(),
+            error: Some(err(aemu_core::REOPEN_FAILED)),
+        });
+        assert!(s.reopen.as_ref().unwrap().finished());
+        assert!(s.messages.is_empty(), "said in the dialog only");
+        // Without its dialog, a failed reopen or plan is a banner.
         s.reopen = None;
-        s.awaiting_plan = Some(WS.into());
-        s.apply(Event::Error(err(crate::reopen_dialog::PLAN_FAILED)));
+        s.apply(Event::WorkspaceReopenEnded {
+            id: WS.into(),
+            error: Some(err(aemu_core::REOPEN_FAILED)),
+        });
+        assert_eq!(s.messages.len(), 1);
+        s.awaiting_plan = Some((WS.into(), 8));
+        s.apply(Event::WorkspacePlan {
+            id: WS.into(),
+            seq: 8,
+            plan: Err(err(aemu_core::REOPEN_PLAN_FAILED)),
+        });
         assert!(s.awaiting_plan.is_none());
+        assert_eq!(s.messages.len(), 2);
     }
 
     #[test]

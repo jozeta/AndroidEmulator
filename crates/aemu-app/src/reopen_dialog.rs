@@ -15,7 +15,7 @@ use crate::wizard::WizardPreset;
 use crate::workspaces::plain;
 use aemu_core::{
     Command, DeviceMatch, DeviceRef, DeviceSummary, ReopenPlan, ReopenStep, StepKind, StepState,
-    WorkspaceCommand, install_step_for, proxy_step_for,
+    UserError, WorkspaceCommand, install_step_for, proxy_step_for,
 };
 use egui::{Checkbox, CollapsingHeader, RichText, ScrollArea, Ui};
 
@@ -37,10 +37,27 @@ pub const NO_DEVICE_LINE: &str = "This workspace has no device; only its saved t
 /// Said under the steps: what a reopen never turns on.
 pub const STAYS_OFF: &str =
     "Match & Replace, Intercept and Remove HSTS stay off; turn them on yourself when needed.";
-/// The core's titles for a refused reopen and a plan that couldn't be made
-/// (`aemu-core` `workspace`).
-pub const OPEN_FAILED: &str = "Couldn't open the workspace";
-pub const PLAN_FAILED: &str = "Couldn't prepare to open the workspace";
+/// The latest plan asked for came for another device (the one chosen
+/// can't be used): the plan shown stays.
+pub const TARGET_REFUSED: &str =
+    "That device can't be used for this workspace; the plan shown is unchanged.";
+
+/// The number of the next `WorkspaceCommand::Plan`: unique in this run, so
+/// a reply is matched to the request it answers (replies come in any
+/// order).
+pub fn next_plan_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The text of a core error: its next step, else its details.
+fn error_text(e: &UserError) -> String {
+    let text = match e.next_step.is_empty() {
+        true => &e.details,
+        false => &e.next_step,
+    };
+    plain(text, TEXT_CHARS)
+}
 
 /// Characters of a step's text, reason or note shown.
 const TEXT_CHARS: usize = 400;
@@ -66,6 +83,10 @@ pub struct ReopenDialog {
     waiting: bool,
     /// The device that plan is for (shown chosen meanwhile).
     asked: Option<String>,
+    /// The number of the latest plan asked for: only its reply counts.
+    seq: u64,
+    /// The core said the run is over (`Event::WorkspaceReopenEnded`).
+    ended: bool,
     /// The steps sent with Open: the run is finished when each has ended.
     sent: Vec<StepKind>,
     /// The device whose window opens (its Boot step is done).
@@ -93,6 +114,8 @@ impl ReopenDialog {
             use_anyway: false,
             waiting: false,
             asked: None,
+            seq: 0,
+            ended: false,
             sent: vec![],
             open_device: None,
             error: None,
@@ -103,7 +126,7 @@ impl ReopenDialog {
     }
 
     /// A new plan (another device chosen): its ticks start as it says.
-    pub fn set_plan(&mut self, plan: ReopenPlan, devices: &[DeviceSummary]) {
+    fn set_plan(&mut self, plan: ReopenPlan, devices: &[DeviceSummary]) {
         if plan.device != self.plan.device {
             self.use_anyway = false;
         }
@@ -130,12 +153,6 @@ impl ReopenDialog {
         self.plan.workspace == id
     }
 
-    /// Whether a new plan for this workspace replaces the one shown (only
-    /// before Open).
-    pub fn takes_plans(&self) -> bool {
-        !self.running
-    }
-
     /// How a step of the run went (`Event::WorkspaceStep`).
     pub fn on_step(&mut self, workspace: &str, step: &StepKind, state: StepState) {
         if !self.running || !self.is_for(workspace) {
@@ -150,24 +167,44 @@ impl ReopenDialog {
         }
     }
 
-    /// An error from the core: a refused run, or a plan that couldn't be
-    /// made, ends the wait with its reason.
-    pub fn on_error(&mut self, title: &str, details: &str) {
-        let applies = match title {
-            OPEN_FAILED => self.running && !self.finished(),
-            PLAN_FAILED => self.waiting,
-            _ => false,
-        };
-        if applies {
-            self.waiting = false;
-            self.error = Some(plain(details, TEXT_CHARS));
+    /// A reply to a `Plan` request. Taken only while waiting, only the
+    /// reply to the latest request (`seq`), and only for the device asked
+    /// for; any other is stale and changes nothing.
+    pub fn on_plan(
+        &mut self,
+        seq: u64,
+        plan: Result<ReopenPlan, UserError>,
+        devices: &[DeviceSummary],
+    ) {
+        if self.running || !self.waiting || seq != self.seq {
+            return;
+        }
+        self.waiting = false;
+        match plan {
+            Ok(p) if p.workspace == self.plan.workspace && p.target == self.asked => {
+                self.set_plan(p, devices);
+            }
+            Ok(_) => self.error = Some(TARGET_REFUSED.to_owned()),
+            Err(e) => self.error = Some(error_text(&e)),
         }
     }
 
-    /// Every step sent has ended, or the core refused the run.
+    /// The core's end of the run of workspace `id`, with the reason when
+    /// it was refused or failed before its steps.
+    pub fn on_ended(&mut self, id: &str, error: Option<UserError>) {
+        if !self.running || !self.is_for(id) {
+            return;
+        }
+        self.ended = true;
+        if let Some(e) = error {
+            self.error = Some(error_text(&e));
+        }
+    }
+
+    /// The core said the run is over, or every step sent has ended.
     pub fn finished(&self) -> bool {
         self.running
-            && (self.error.is_some()
+            && (self.ended
                 || self.sent.iter().all(|k| {
                     self.state_of(k)
                         .is_some_and(|s| !matches!(s, StepState::Running))
@@ -218,6 +255,10 @@ impl ReopenDialog {
                     matches!(s.kind, StepKind::InstallCa { .. })
                         && self.checked.get(at).copied().unwrap_or(false)
                         && self.shown(at).is_some_and(|ca| ca.enabled.is_ok())
+                        && !matches!(
+                            self.state_of(&s.kind),
+                            Some(StepState::Failed(_) | StepState::Skipped(_))
+                        )
                 });
                 proxy_step_for(&self.plan, install_runs).unwrap_or_else(|| step.clone())
             }
@@ -366,10 +407,12 @@ impl ReopenDialog {
             if chosen != shown {
                 self.waiting = true;
                 self.asked = chosen.clone();
+                self.seq = next_plan_seq();
                 self.error = None;
                 out.push(Action::Send(Command::Workspace(WorkspaceCommand::Plan {
                     id: self.plan.workspace.clone(),
                     target: chosen,
+                    seq: self.seq,
                 })));
             }
         }
@@ -411,11 +454,18 @@ impl ReopenDialog {
             ui.label(RichText::new(text).strong());
             let (line, color) = match self.state_of(&step.kind) {
                 Some(state) => state_line(state, &p),
-                None if sent && self.error.is_none() => ("Waiting".to_owned(), p.muted),
+                None if sent && !self.ended => ("Waiting".to_owned(), p.muted),
                 None => ("Not run".to_owned(), p.muted),
             };
             ui.indent("state", |ui| {
                 ui.add(egui::Label::new(RichText::new(line).color(color)).wrap());
+                // Turn the proxy on says so when the CA install didn't run.
+                if let Some(note) = &step.note {
+                    ui.add(
+                        egui::Label::new(RichText::new(plain(note, TEXT_CHARS)).color(p.muted))
+                            .wrap(),
+                    );
+                }
             });
         } else {
             let enabled = step.enabled.is_ok();
@@ -457,6 +507,7 @@ impl ReopenDialog {
         for (kind, state) in &self.progress {
             if !listed.iter().any(|k| same_step(k, kind)) {
                 let (line, color) = state_line(state, &p);
+                let line = format!("{}: {line}", step_name(kind));
                 ui.add(egui::Label::new(RichText::new(line).color(color)).wrap());
             }
         }
@@ -540,6 +591,23 @@ fn same_step(a: &StepKind, b: &StepKind) -> bool {
     }
 }
 
+/// A step's short name, for a state the rows shown don't list.
+fn step_name(kind: &StepKind) -> String {
+    match kind {
+        StepKind::Upstream => "Upstream proxy".into(),
+        StepKind::Rules => "Match & Replace rules".into(),
+        StepKind::Intercept => "Intercept settings".into(),
+        StepKind::Identity => "Certificate identity".into(),
+        StepKind::Boot { .. } => "Start the device".into(),
+        StepKind::LoadSnapshot(name) => format!("Load the snapshot {}", plain(name, NAME_CHARS)),
+        StepKind::InstallCa { .. } => "Install the certificate".into(),
+        StepKind::ProxyOn => "Turn the proxy on".into(),
+        StepKind::ShowTraffic(part) => {
+            format!("Show the saved traffic ({})", plain(part, NAME_CHARS))
+        }
+    }
+}
+
 /// A step's state as a line, with its colour: a skip shows its reason as
 /// the core gave it.
 fn state_line(state: &StepState, p: &theme::Palette) -> (String, egui::Color32) {
@@ -559,7 +627,7 @@ mod tests {
     use aemu_core::{
         CaVariants, Command, DeviceKind, DeviceMatch, DeviceRef, DeviceSummary, FormFactor,
         PROXY_INSTALLS_CA, ReopenDetails, ReopenPlan, ReopenStep, RunState, StepKind, StepState,
-        WorkspaceCommand,
+        UserError, WorkspaceCommand,
     };
 
     const WS: &str = "00112233aabbccdd";
@@ -847,11 +915,9 @@ mod tests {
             "no target yet"
         );
         let sent = click_in(&mut d, "Pixel Tablet");
-        assert!(matches!(
-            sent.as_slice(),
-            [Action::Send(Command::Workspace(WorkspaceCommand::Plan { id, target }))]
-                if id == WS && target.as_deref() == Some("Tablet")
-        ));
+        let Some(tablet_seq) = plan_asked(&sent, "Tablet") else {
+            panic!("a plan for the tablet");
+        };
         // Open waits for the new plan.
         assert!(drawn(&mut d).iter().any(|s| s == WAITING_PLAN));
         assert!(reopen_sent(&click_in(&mut d, OPEN)).is_none());
@@ -861,7 +927,7 @@ mod tests {
             s.enabled = Ok(());
             s.checked = true;
         }
-        d.set_plan(fresh, &devices);
+        d.on_plan(tablet_seq, Ok(fresh), &devices);
         let sent = click_in(&mut d, OPEN);
         assert_eq!(
             reopen_sent(&sent).map(|(t, _)| t),
@@ -924,15 +990,136 @@ mod tests {
         assert!(t.iter().any(|s| s == CLOSE));
         click_in(&mut d, CLOSE);
         assert!(d.is_closed());
-        // A run the core refused ends with its reason.
+    }
+
+    fn plan_asked(actions: &[Action], want: &str) -> Option<u64> {
+        actions.iter().find_map(|a| match a {
+            Action::Send(Command::Workspace(WorkspaceCommand::Plan { id, target, seq }))
+                if id == WS && target.as_deref() == Some(want) =>
+            {
+                Some(*seq)
+            }
+            _ => None,
+        })
+    }
+
+    fn error(text: &str) -> UserError {
+        UserError {
+            title: aemu_core::REOPEN_FAILED.into(),
+            next_step: text.into(),
+            details: String::new(),
+        }
+    }
+
+    #[test]
+    fn every_way_out_ends_the_run() {
+        // Refused (Busy) or failed before its steps: the reason shows.
+        for why in [
+            "This workspace is open on another device",
+            "The workspace's files can't be read",
+        ] {
+            let mut d = dialog(plan());
+            click_in(&mut d, OPEN);
+            assert!(!d.finished());
+            d.on_ended("ffffffffffffffff", Some(error(why)));
+            assert!(!d.finished(), "another workspace's end");
+            d.on_ended(WS, Some(error(why)));
+            assert!(d.finished());
+            let t = drawn(&mut d);
+            assert!(t.iter().any(|s| s == why), "{why}");
+            assert!(t.iter().any(|s| s == CLOSE));
+        }
+        // Cancelled (steps skipped, some never reported) or done: it ends.
         let mut d = dialog(plan());
         click_in(&mut d, OPEN);
-        d.on_error(OPEN_FAILED, "This workspace is open on another device");
+        d.on_step(WS, &StepKind::Rules, StepState::Done);
+        d.on_ended(WS, None);
         assert!(d.finished());
+        assert!(drawn(&mut d).iter().any(|s| s == CLOSE));
+        // An end before Open is nobody's.
+        let mut d = dialog(plan());
+        d.on_ended(WS, None);
+        assert!(!d.running && !d.finished());
+    }
+
+    #[test]
+    fn stale_plan_replies_change_nothing() {
+        let mut p = plan();
+        p.device = DeviceMatch::Missing;
+        p.target = None;
+        p.candidates = vec![
+            ("Pixel_8".into(), "Pixel 8".into(), vec![]),
+            ("Tablet".into(), "Pixel Tablet".into(), vec![]),
+        ];
+        let devices = [
+            device("Pixel_8", "Pixel 8"),
+            device("Tablet", "Pixel Tablet"),
+        ];
+        let mut d = ReopenDialog::new(p.clone(), Some(recorded()), &devices);
+        let first = plan_asked(&click_in(&mut d, "Pixel 8"), "Pixel_8").unwrap();
+        let second = plan_asked(&click_in(&mut d, "Pixel Tablet"), "Tablet").unwrap();
+        assert_ne!(first, second);
+        let for_target = |t: &str| {
+            let mut fresh = p.clone();
+            fresh.target = Some(t.into());
+            fresh
+        };
+        // The user unticks a step meanwhile.
+        click_in(&mut d, "Show the saved traffic (t-first, 12 flows)");
+        let ticks = d.checked.clone();
+        // A late reply for the device chosen first changes nothing.
+        d.on_plan(first, Ok(for_target("Pixel_8")), &devices);
+        assert_eq!(d.plan.target, None);
+        assert_eq!(d.checked, ticks);
+        assert!(drawn(&mut d).iter().any(|s| s == WAITING_PLAN));
+        // Nor does a late failure end the wait.
+        d.on_plan(first, Err(error("gone")), &devices);
+        assert!(drawn(&mut d).iter().any(|s| s == WAITING_PLAN));
+        assert!(!drawn(&mut d).iter().any(|s| s == "gone"));
+        // The reply to the latest request, for the device shown, is taken.
+        d.on_plan(second, Ok(for_target("Tablet")), &devices);
+        assert_eq!(d.plan.target.as_deref(), Some("Tablet"));
+        assert!(!drawn(&mut d).iter().any(|s| s == WAITING_PLAN));
+        // A reply no request waits for, even a numbered one, is ignored.
+        d.on_plan(second, Ok(for_target("Pixel_8")), &devices);
+        assert_eq!(d.plan.target.as_deref(), Some("Tablet"));
+        // The latest reply for another device (the one asked for can't be
+        // used) keeps the plan shown and says so.
+        let third = plan_asked(&click_in(&mut d, "Pixel 8"), "Pixel_8").unwrap();
+        let mut none = p.clone();
+        none.target = None;
+        d.on_plan(third, Ok(none), &devices);
+        assert_eq!(d.plan.target.as_deref(), Some("Tablet"));
+        let t = drawn(&mut d);
+        assert!(t.iter().any(|s| s == TARGET_REFUSED));
+        assert!(!t.iter().any(|s| s == WAITING_PLAN));
+        // The latest failure ends the wait with its reason.
+        let fourth = plan_asked(&click_in(&mut d, "Pixel 8"), "Pixel_8").unwrap();
+        d.on_plan(
+            fourth,
+            Err(error("The device list couldn't be read")),
+            &devices,
+        );
         assert!(
             drawn(&mut d)
                 .iter()
-                .any(|s| s == "This workspace is open on another device")
+                .any(|s| s == "The device list couldn't be read")
+        );
+    }
+
+    #[test]
+    fn steps_not_in_the_shown_plan_are_named() {
+        let mut d = dialog(plan());
+        click_in(&mut d, OPEN);
+        d.on_step(
+            WS,
+            &StepKind::LoadSnapshot("clean".into()),
+            StepState::Skipped("This step no longer applies".into()),
+        );
+        assert!(
+            drawn(&mut d)
+                .iter()
+                .any(|s| s == "Load the snapshot clean: This step no longer applies")
         );
     }
 
@@ -1022,6 +1209,8 @@ mod tests {
         assert!(!d.finished());
         d.on_step(WS, &ca("fresh"), StepState::Failed(changed.into()));
         assert!(d.finished());
+        // The proxy switch then installs the device's own certificate.
+        assert!(drawn(&mut d).iter().any(|s| s == PROXY_INSTALLS_CA));
         let t = drawn(&mut d);
         assert!(t.iter().any(|s| *s == format!("Failed: {changed}")));
         assert!(!t.iter().any(|s| s == "Waiting"));

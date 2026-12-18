@@ -22,6 +22,53 @@ use super::{
 use crate::state::SharedCore;
 use crate::{Event, RunState};
 
+/// The title of a reopen that couldn't run (`Event::WorkspaceReopenEnded`).
+pub const REOPEN_FAILED: &str = "Couldn't open the workspace";
+/// The title of a plan that couldn't be made (`Event::WorkspacePlan`).
+pub const REOPEN_PLAN_FAILED: &str = "Couldn't prepare to open the workspace";
+
+/// Says `Event::WorkspaceReopenEnded` for one reopen: with its outcome
+/// through [`ReopenEnd::finish`], or as a failure when dropped unfinished
+/// (the run stopped, e.g. by a panic), so the dialog never waits forever.
+pub(crate) struct ReopenEnd<'a> {
+    core: &'a SharedCore,
+    id: String,
+    done: bool,
+}
+
+impl<'a> ReopenEnd<'a> {
+    pub(crate) fn new(core: &'a SharedCore, id: &str) -> ReopenEnd<'a> {
+        ReopenEnd {
+            core,
+            id: id.to_owned(),
+            done: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self, error: Option<UserError>) {
+        self.done = true;
+        self.core.emit(Event::WorkspaceReopenEnded {
+            id: std::mem::take(&mut self.id),
+            error,
+        });
+    }
+}
+
+impl Drop for ReopenEnd<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.core.emit(Event::WorkspaceReopenEnded {
+                id: std::mem::take(&mut self.id),
+                error: Some(crate::state::uerr(
+                    REOPEN_FAILED,
+                    "Opening the workspace stopped unexpectedly; open it again.",
+                    "",
+                )),
+            });
+        }
+    }
+}
+
 /// How long a reopen waits for the device to run after its Boot step.
 pub const REOPEN_BOOT_LIMIT: Duration = Duration::from_secs(180);
 /// How often the Boot step looks at the device's state.
@@ -472,7 +519,7 @@ struct CoreRunner<'a> {
 
 impl CoreRunner<'_> {
     fn device<'d>(&self, device: Option<&'d str>) -> Result<&'d str, UserError> {
-        device.ok_or_else(|| werr("Couldn't open the workspace", &no_device()))
+        device.ok_or_else(|| werr(REOPEN_FAILED, &no_device()))
     }
 
     async fn run_step(&self, step: &StepKind, device: Option<&str>) -> Result<Ran, UserError> {
@@ -609,7 +656,7 @@ async fn reopen_with(
     ticket: Result<ReopenTicket, WorkspaceError>,
     while_planning: impl std::future::Future<Output = ()>,
 ) -> Result<(), UserError> {
-    let title = "Couldn't open the workspace";
+    let title = REOPEN_FAILED;
     // A close, stop or quit since the ticket reaches this run even before
     // it holds its slot.
     let ticket = ticket.map_err(|e| werr(title, &e))?;
@@ -1491,6 +1538,90 @@ mod tests {
             !f.events()
                 .iter()
                 .any(|e| matches!(e, Event::WorkspaceStep { id, .. } if *id == b))
+        );
+    }
+
+    /// The ends `events` report for workspace `w`.
+    fn ends_of(events: &[Event], w: &str) -> Vec<Option<UserError>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::WorkspaceReopenEnded { id, error } if id == w => Some(error.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_way_out_of_a_reopen_says_it_ended() {
+        let f = fx();
+        let a = f.workspace("A", |_| {});
+        let b = f.workspace("B", |_| {});
+        // Success.
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        assert_eq!(ends_of(&f.events(), &a), [None]);
+        // Busy: the device has another workspace open.
+        let e = f.reopen(&b, Some(DEV), Vec::new()).await.unwrap_err();
+        assert_eq!(ends_of(&f.events(), &b), [Some(e)]);
+        // A workspace that isn't there.
+        let gone = "ffffffffffffffff";
+        let e = f.reopen(gone, None, Vec::new()).await.unwrap_err();
+        assert_eq!(e.title, crate::REOPEN_FAILED);
+        assert_eq!(ends_of(&f.events(), gone), [Some(e)]);
+        // Cancelled: the device stopped after the command came.
+        super::super::run(&f.core, WorkspaceCommand::Close { device: DEV.into() })
+            .await
+            .unwrap();
+        f.events();
+        let early = ticket(&f);
+        crate::commands::handle(&f.core, crate::Command::StopDevice(DEV.into()));
+        let choices = all_steps(&f, &a).await;
+        super::super::run_ticketed(
+            &f.core,
+            WorkspaceCommand::Reopen {
+                id: a.clone(),
+                target: None,
+                choices,
+            },
+            Some(Ok(early)),
+        )
+        .await
+        .unwrap();
+        let events = f.events();
+        assert!(!steps_of(&events).is_empty());
+        assert_eq!(ends_of(&events, &a), [None]);
+        // A run that stops without finishing (a panic) still ends.
+        drop(ReopenEnd::new(&f.core, &a));
+        let ends = ends_of(&f.events(), &a);
+        assert!(matches!(ends.as_slice(), [Some(e)] if e.title == crate::REOPEN_FAILED));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_reopen_is_said_once() {
+        let f = fx();
+        let gone = "ffffffffffffffff";
+        super::super::handle(
+            &f.core,
+            WorkspaceCommand::Reopen {
+                id: gone.into(),
+                target: None,
+                choices: Vec::new(),
+            },
+        );
+        let mut seen = Vec::new();
+        for _ in 0..500 {
+            seen.extend(f.events());
+            if !ends_of(&seen, gone).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(ends_of(&seen, gone).as_slice(), [Some(_)]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        seen.extend(f.events());
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::Error(_))),
+            "no banner as well"
         );
     }
 

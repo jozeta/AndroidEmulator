@@ -30,9 +30,10 @@ fn reopen_starts_the_stopped_device_and_links_it() {
     h.send(Command::Workspace(WorkspaceCommand::Plan {
         id: id.clone(),
         target: None,
+        seq: 1,
     }));
-    let plan = match h.wait_for("the plan", |e| matches!(e, Event::WorkspacePlan(_))) {
-        Event::WorkspacePlan(p) => p,
+    let plan = match h.wait_for("the plan", |e| matches!(e, Event::WorkspacePlan { .. })) {
+        Event::WorkspacePlan { plan, .. } => plan.expect("a plan"),
         _ => unreachable!(),
     };
     let boot = StepKind::Boot { snapshot: None };
