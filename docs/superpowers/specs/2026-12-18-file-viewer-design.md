@@ -256,3 +256,35 @@ Up button goes. The list's first row in every folder but `/` is "..", which open
 (double-click or Enter, like any folder row; also Backspace on macOS and Windows). It has no size,
 owner or date, can't be selected for Rename, Delete or Download, has no row menu (its right-click
 opens the folder menu of the folder on show), and is never part of a sort or a filter.
+
+### Owner's change (2026-12-18): a traditional file browser
+
+The owner, verbatim: "the file browser should look and act like a traditional file browser/explorer".
+Designer's calls for what that means here (Finder's list view and Windows Explorer's details view as
+the reference):
+
+- **Layout:** a left sidebar of places (today's quick links and the app's folder links, each with its
+  reason as small text when disabled), and the list on the right. Above it a breadcrumb path bar: each
+  segment is clickable; clicking the empty end (or Cmd+L / Ctrl+L) turns it into the editable path
+  field. A status bar below: "N items", "M selected, X MB", and the read access in use (root, run-as,
+  shell).
+- **The list:** columns Name, Size, Kind, Modified, and the optional Permissions, Owner, Group and
+  SELinux columns (today's Columns toggle, now in the column header's right-click menu). Click a
+  header to sort, again to reverse, with an arrow; folders first. Icons by kind (folder, link, text,
+  code, image, archive/APK, database, binary/ELF, unknown), drawn from egui's shapes or text glyphs
+  we ship, no image assets from elsewhere. Links show their target in Kind.
+- **Selection and keys:** click selects, Shift-click a range, Cmd-click (Ctrl on Windows) toggles,
+  Cmd+A all; arrows, Home/End, Page Up/Down move; typing a name's first letters jumps to it; Enter or
+  double-click opens (a folder goes in, a file opens in the viewer); Backspace or ".." goes up;
+  F2 or a slow second click renames in place; Delete (Cmd+Backspace on macOS) deletes after the
+  confirm; Cmd+C copies the selection's paths as text. Focus in the list never sends keys to the
+  device.
+- **Clipboard of files on the device:** Cut, Copy and Paste in the row and folder menus (Cmd+X/C/V
+  when the list has focus and no text field does) copy or move items between device folders with the
+  device's own `cp -a`/`mv`, under the same access rules, after a confirm when it would replace
+  anything. Undo is not offered for these; the confirm says so.
+- **Drag and drop:** files from Finder or Explorer dropped on the list upload into the folder on show
+  (or the folder row under the pointer), when egui gives the dropped paths; dragging rows inside the
+  list to a folder row moves them, after the same confirm.
+- **Refresh** is F5 / Cmd+R and the folder menu's Refresh; the toolbar keeps only the breadcrumb, a
+  Refresh button and the search field that filters the folder on show by name (as today).
