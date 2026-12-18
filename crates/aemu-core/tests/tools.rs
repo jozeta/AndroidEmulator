@@ -4484,7 +4484,7 @@ fn file_properties_have_facts_type_and_hashes() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/a", false),
-        head_script_rule("PK\x03\x04rest").then(PRINT_MARKER),
+        props_head_rule("PK\x03\x04rest").then(PRINT_MARKER),
         hash_rule(
             "md5sum",
             "/sdcard/a",
@@ -4523,7 +4523,7 @@ fn file_properties_hashes_error_names_the_tool() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/a", false),
-        head_script_rule("x").then(PRINT_MARKER),
+        props_head_rule("x").then(PRINT_MARKER),
         // 31 digits.
         hash_rule(
             "md5sum",
@@ -4549,10 +4549,7 @@ fn folder_has_no_hashes() {
     assert!(p.hashes_error.is_some());
     assert_eq!(p.head_type, FileType::Unknown);
     let log = log_text(&h);
-    assert!(
-        !log.contains("md5sum") && !log.contains("'head -c"),
-        "{log}"
-    );
+    assert!(!log.contains("md5sum") && !log.contains("head -c"), "{log}");
     h.quit(true);
 }
 
@@ -4561,7 +4558,7 @@ fn totals_capped_at_one_million() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("find", "1000001"),
+        script_rule("cd", "0 1000001"),
     ]);
     let id = h.running(DeviceKind::Research);
     let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
@@ -4577,8 +4574,8 @@ fn totals_run_du_below_cap() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("find", " 42\n"),
-        script_rule("du -sk", "128\t.\n"),
+        script_rule("cd", "0 42"),
+        script_rule("d=", "0 128\t.\n"),
     ]);
     let id = h.running(DeviceKind::Research);
     let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
@@ -4594,8 +4591,8 @@ fn totals_keep_the_count_when_du_gives_nothing() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("find", "7"),
-        script_rule("du -sk", "du: bad\n"),
+        script_rule("cd", "0 7"),
+        script_rule("d=", "du: bad\n"),
     ]);
     let id = h.running(DeviceKind::Research);
     let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
@@ -4634,7 +4631,7 @@ fn play_store_app_data_uses_run_as() {
     let path = "/data/data/com.x/files/a";
     h.with_adb(&[
         path_facts_rule(path, false),
-        head_script_rule("hi").then(PRINT_MARKER),
+        props_head_rule("hi").then(PRINT_MARKER),
         hash_rule("md5sum", path, &format!("{}  x\n", "3".repeat(32))),
         hash_rule("sha1sum", path, &format!("{}  x\n", "3".repeat(40))),
         hash_rule("sha256sum", path, &format!("{}  x\n", "3".repeat(64))),
@@ -4670,5 +4667,70 @@ fn properties_fail_when_the_item_is_missing() {
         }
         other => panic!("expected a failure, got {other:?}"),
     }
+    h.quit(true);
+}
+
+/// The head read of Properties (guarded by `[ -f ]` on the device).
+fn props_head_rule(out: &str) -> AdbRule {
+    AdbRule::ok("*\"&& head -c\"*", out)
+}
+
+#[test]
+fn head_type_skips_non_regular() {
+    let mut h = Harness::new();
+    // A link whose target is a pipe: the device's `[ -f ]` guard fails, so
+    // the script prints nothing and no marker.
+    h.with_adb(&[
+        AdbRule::ok(
+            "*exec-out*\"'sh' '-c' 'f=\"*",
+            "0/symbolic link/777/root/root/1700000000\0u:object_r:x:s0\0/dev/fifo\0",
+        )
+        .then(PRINT_MARKER),
+        props_head_rule(""),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/link", false, false));
+    assert_eq!(p.head_type, FileType::Unknown);
+    assert_eq!(p.facts.file_type, FileType::Unknown);
+    // The only head call is the guarded script, never a bare `head`.
+    let log = log_text(&h);
+    assert!(log.contains("'[ -f \"$1\" ] && head -c"), "{log}");
+    assert!(!log.contains("'head -c"), "{log}");
+    h.quit(true);
+}
+
+#[test]
+fn totals_partial_walk_is_marked() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/d", true),
+        // find said something on stderr: flag 1, count 17.
+        script_rule("cd", "1 17"),
+        script_rule("d=", "1 96\t.\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    let t = p.totals.expect("totals");
+    assert_eq!((t.items, t.items_capped, t.kib), (17, false, Some(96)));
+    let e = p.totals_error.expect("a partial walk is said");
+    assert!(e.contains("lower bound"), "{e}");
+    assert!(e.contains("count") && e.contains("size"), "both said: {e}");
+    h.quit(true);
+}
+
+#[test]
+fn totals_unreadable_folder_is_an_error_not_zero() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/d", true),
+        // `cd` failed: the script prints its message and no marker.
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'cd\"*", "can't read the folder\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    assert_eq!(p.totals, None, "not 0 items");
+    let e = p.totals_error.expect("an error");
+    assert!(e.contains("can't read the folder"), "{e}");
+    assert!(!log_text(&h).contains("du -sk"));
     h.quit(true);
 }

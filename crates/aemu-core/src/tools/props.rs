@@ -7,8 +7,8 @@
 
 use super::access::{AccessKind, DataAccess, access_kind};
 use super::fileread::{
-    FACTS_OUTPUT_CAP, FACTS_TIMEOUT, FileFacts, FileType, error_line, facts_args, file_head_args,
-    file_type, parse_facts,
+    FACTS_OUTPUT_CAP, FACTS_TIMEOUT, FileFacts, FileType, error_line, facts_args, file_type,
+    parse_facts,
 };
 use super::files::{bad_path, name_for_text};
 use super::{Target, ToolUpdate, target};
@@ -70,13 +70,28 @@ pub struct FileProperties {
 /// option), `$3` the marker, printed only when the tool worked. A path that
 /// isn't a regular file (through links) is refused, so a pipe is never read.
 const HASH_SCRIPT: &str = r#"[ -f "$2" ] && "$1" -- "$2" && printf %s "$3""#;
-/// Counts what is below `$1` (at most one more than the cap); `$2` is the
-/// marker.
-const COUNT_SCRIPT: &str =
-    r#"find "$1" -mindepth 1 2>/dev/null | head -n 1000001 | wc -l && printf %s "$2""#;
-/// The folder's disk use in KiB; the marker is always printed, a missing
-/// size is judged by the reader.
-const DU_SCRIPT: &str = r#"du -sk -- "$1" 2>/dev/null; printf %s "$2""#;
+/// The start of a file, read only when the path (through links) is a regular
+/// file, so a link to a pipe is never opened: `$1` the path, `$2` the byte
+/// count, `$3` the marker (printed only when the read worked).
+const HEAD_SCRIPT: &str = r#"[ -f "$1" ] && head -c "$2" -- "$1" && printf %s "$3""#;
+/// Counts what is below the folder `$1` (at most one more than the cap),
+/// from inside it (`cd`, so the path is never a `find` argument; `$1` is
+/// absolute). `find`'s stderr is kept apart from the count: any text on it
+/// means the walk was partial. It prints `<0|1> <count>` (1: partial) and
+/// then the marker `$2`. A folder that can't be entered prints a message and
+/// no marker.
+const COUNT_SCRIPT: &str = r#"cd "$1" 2>/dev/null || { echo "can't read the folder"; exit 1; }
+r=$( { find . -mindepth 1 2>&3 | head -n 1000001 | wc -l; } 3>&1 )
+n=$(printf %s "$r" | tail -n 1)
+w=0
+case $r in *[!0-9\ ]*) w=1;; esac
+printf '%s %s' "$w" "$n"
+printf %s "$2""#;
+/// The folder's disk use in KiB: `<du's exit status> <KiB>`, then the marker
+/// `$2` always (the reader judges the answer). `$1` is absolute.
+const DU_SCRIPT: &str = r#"d=$(du -sk "$1" 2>/dev/null)
+printf '%s %s' "$?" "$d"
+printf %s "$2""#;
 
 const HASH_TOOLS: [(&str, usize); 3] = [("md5sum", 32), ("sha1sum", 40), ("sha256sum", 64)];
 
@@ -100,6 +115,29 @@ pub(crate) fn parse_number(out: &[u8]) -> Option<u64> {
         return None;
     }
     std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+/// The count script's answer: whether the walk was partial and the count.
+pub(crate) fn parse_count_answer(out: &[u8]) -> Option<(bool, u64)> {
+    let mut tokens = out.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty());
+    let partial = match tokens.next()? {
+        b"0" => false,
+        b"1" => true,
+        _ => return None,
+    };
+    Some((partial, parse_number(tokens.next()?)?))
+}
+
+/// The `du` script's answer: whether `du` exited non-zero and the size, when
+/// it gave one.
+pub(crate) fn parse_du_answer(out: &[u8]) -> Option<(bool, Option<u64>)> {
+    let mut tokens = out.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty());
+    let status = tokens.next()?;
+    if status.len() > 3 || !status.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let kib = tokens.next().and_then(parse_number);
+    Some((status != b"0", kib))
 }
 
 /// One device call: `Ok(Ok(body))` when the marker came, `Ok(Err(output))`
@@ -160,7 +198,12 @@ async fn folder_totals(
         Ok(Err(out)) => return Err(format!("The count failed: {}", error_line(&out))),
         Err(_) => return Err("The count failed".to_owned()),
     };
-    let n = parse_number(&body).ok_or_else(|| "The count gave no number".to_owned())?;
+    let (count_partial, n) =
+        parse_count_answer(&body).ok_or_else(|| "The count gave no number".to_owned())?;
+    let mut notes = Vec::new();
+    if count_partial && n <= MAX_TOTAL_ITEMS {
+        notes.push("Some folders couldn't be read; the count is a lower bound");
+    }
     if n > MAX_TOTAL_ITEMS {
         let totals = FolderTotals {
             items: MAX_TOTAL_ITEMS,
@@ -171,11 +214,17 @@ async fn folder_totals(
     }
     let marker = fresh_marker();
     let words = ["sh", "-c", DU_SCRIPT, "sh", path, marker.as_str()];
-    let kib = match run(t, access, &words, SMALL_OUTPUT_CAP, TOTALS_TIMEOUT, &marker).await {
-        Ok(Ok(body)) => parse_number(&body),
+    let answer = match run(t, access, &words, SMALL_OUTPUT_CAP, TOTALS_TIMEOUT, &marker).await {
+        Ok(Ok(body)) => parse_du_answer(&body),
         _ => None,
     };
-    let note = kib.is_none().then(|| "du gave no size".to_owned());
+    let kib = answer.and_then(|(_, kib)| kib);
+    if kib.is_none() {
+        notes.push("du gave no size");
+    } else if answer.is_some_and(|(partial, _)| partial) {
+        notes.push("Some folders couldn't be read; the size is a lower bound");
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
     let totals = FolderTotals {
         items: n,
         items_capped: false,
@@ -241,7 +290,15 @@ pub(crate) async fn file_properties(
     if readable {
         let cap = HEAD_BYTES.to_string();
         let marker = fresh_marker();
-        let words = file_head_args(path, &cap, &marker);
+        let words = [
+            "sh",
+            "-c",
+            HEAD_SCRIPT,
+            "sh",
+            path,
+            cap.as_str(),
+            marker.as_str(),
+        ];
         let cap = HEAD_BYTES + marker.len();
         if let Ok(Ok(bytes)) = run(&t, &access, &words, cap, FACTS_TIMEOUT, &marker).await {
             head_type = file_type(&bytes);
@@ -330,6 +387,22 @@ mod tests {
     }
 
     #[test]
+    fn totals_answers_carry_a_status_and_a_number() {
+        assert_eq!(parse_count_answer(b"0 42"), Some((false, 42)));
+        assert_eq!(parse_count_answer(b"1 17\n"), Some((true, 17)));
+        for bad in [&b""[..], b"0", b"2 5", b"x 5", b"0 y", b"0 -1"] {
+            assert_eq!(parse_count_answer(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_du_answer(b"0 128\t."), Some((false, Some(128))));
+        assert_eq!(parse_du_answer(b"1 96\t.\n"), Some((true, Some(96))));
+        // No size: the status alone, or a size that isn't digits.
+        assert_eq!(parse_du_answer(b"1"), Some((true, None)));
+        assert_eq!(parse_du_answer(b"0 x"), Some((false, None)));
+        assert_eq!(parse_du_answer(b"du: bad"), None);
+        assert_eq!(parse_du_answer(b""), None);
+    }
+
+    #[test]
     fn parsers_never_panic_on_random_bytes() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
@@ -346,6 +419,8 @@ mod tests {
                 .collect();
             let _ = parse_hash("md5sum", &v, 32);
             let _ = parse_number(&v);
+            let _ = parse_count_answer(&v);
+            let _ = parse_du_answer(&v);
         }
     }
 }
