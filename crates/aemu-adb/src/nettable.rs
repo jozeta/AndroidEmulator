@@ -33,6 +33,9 @@ pub struct GuestSocket {
     /// The kernel's TCP state (`01` established, `06` time-wait, `0A`
     /// listen, ...).
     pub state: u8,
+    /// The socket's inode: another socket on the same ports has another
+    /// one. 0 when no process holds it (`TIME_WAIT`, orphans).
+    pub inode: u64,
 }
 
 /// The rows of one table (`v6`: `/proc/net/tcp6`). The header and rows
@@ -102,11 +105,13 @@ fn parse_row(line: &str, v6: bool) -> Option<GuestSocket> {
     }
     let state = u8::from_str_radix(f[3], 16).ok()?;
     let uid = f[7].parse::<u32>().ok()?;
+    let inode = f[9].parse::<u64>().ok()?;
     Some(GuestSocket {
         local_port,
         remote: SocketAddr::new(ip, port),
         uid,
         state,
+        inode,
     })
 }
 
@@ -207,6 +212,7 @@ mod tests {
                 remote: v4([0, 0, 0, 0], 0),
                 uid: 0,
                 state: 0x0A,
+                inode: 11111,
             }
         );
         assert_eq!(
@@ -216,9 +222,10 @@ mod tests {
                 remote: v4([10, 0, 2, 2], 0xA0B2),
                 uid: 10190,
                 state: 1,
+                inode: 54321,
             }
         );
-        assert_eq!(rows[2].state, 6);
+        assert_eq!((rows[2].state, rows[2].inode), (6, 0));
         assert_eq!(rows[3].remote, v4([8, 8, 8, 8], 443));
         let six = parse_proc_net_tcp(PROC_NET_TCP6, true);
         assert_eq!(
@@ -228,6 +235,7 @@ mod tests {
                 remote: v4([10, 0, 2, 2], 41138),
                 uid: 10200,
                 state: 1,
+                inode: 54322,
             }]
         );
         // A plain IPv6 peer stays IPv6 (fec0::2, the host alias).

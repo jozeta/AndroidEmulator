@@ -57,6 +57,32 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_reaches_the_handle() {
+        let (peer, ours) = pair();
+        let handle = tcp_handle(&ours).unwrap();
+        // A zero linger makes the close a reset.
+        let peer = zero_linger(peer);
+        drop(peer);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!would_block(&handle), "a reset never reads as open");
+        drop(ours);
+    }
+
+    /// `s` with a zero linger, so its close is a reset (std has no stable
+    /// setter; tokio's is used on a converted stream).
+    fn zero_linger(s: TcpStream) -> TcpStream {
+        s.set_nonblocking(true).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _guard = rt.enter();
+        let t = tokio::net::TcpStream::from_std(s).unwrap();
+        t.set_zero_linger().unwrap();
+        t.into_std().unwrap()
+    }
+
+    #[test]
     fn dropping_the_handle_keeps_the_socket_open() {
         let (peer, ours) = pair();
         drop(tcp_handle(&ours).unwrap());

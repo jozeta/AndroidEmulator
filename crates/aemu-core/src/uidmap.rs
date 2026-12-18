@@ -35,8 +35,8 @@
 //!
 //! Otherwise the accept gets the uid of the oldest socket not given out yet.
 //!
-//! These window rules block a whole burst for one short connection, so an
-//! open connection is also proven on its own. When it is decided, the proxy
+//! The ownerless rule blocks a whole burst for one short connection, so an
+//! open connection can also be proven without it. When it is decided, the proxy
 //! is asked whether the device's side of it is still open with nothing from
 //! it waiting (`ProxyEngine::device_side_open`: no byte, FIN or reset has
 //! reached the proxy's socket). If so, the device sent no FIN and no reset
@@ -44,13 +44,22 @@
 //! every complete read that started after the accept and completed by then,
 //! its socket was there: owned (its app still had it), in a state before its
 //! own close (not `TIME_WAIT`), first seen at most [`WINDOW`] before the
-//! accept. When every such socket in such a read has one uid, the socket's
-//! uid is that one. It doesn't depend on any other connection, so blind
-//! spans, ownerless sockets and counts don't touch it; a read of a new run
-//! proves nothing; reads that disagree (or show no such socket) make it
-//! `unknown`, as does a window rule naming another uid. A connection that
-//! ended first is never proven: a socket already closed shows no owner,
-//! and another app's short connection looks the same.
+//! accept. When every such socket in such a read has one uid (and no row
+//! left out as older has another: a key can pass to a new socket between
+//! reads), the socket's uid is that one. All of this holds only for an
+//! accept that came from this device's guest, which the proxy can't tell
+//! (a host process or another emulator can use the listener too), so the
+//! proof also needs the window's count and no blind span: every accept in
+//! the window must have a device socket there. Ownerless sockets don't
+//! block it. A read of a new run proves nothing; reads that disagree (or
+//! show no such socket) make it `unknown`, as does a window rule naming
+//! another uid. A connection that ended first is never proven: a socket
+//! already closed shows no owner, and another app's short connection looks
+//! the same.
+//!
+//! Sockets are known by their ports and peer; a row with another inode on
+//! the same ports is a new socket (first seen then), while an owned socket
+//! that goes to `TIME_WAIT` (inode 0) stays the one first seen.
 //!
 //! Anything blocked is `unknown`; it is never a guess between apps. The uid
 //! names a package from `pm list packages -U`, cached per device and read
@@ -83,7 +92,11 @@ const MAX_PENDING: usize = 4096;
 /// An accept decided later than this after its window is `unknown`.
 const SETTLE_SLACK: Duration = Duration::from_secs(1);
 /// How long the device's close or reset of a connection may take to reach
-/// the proxy's side of it (through the emulator's network).
+/// the proxy's side of it (through the emulator's network). An assumption,
+/// not a measurement: slirp normally passes it on within milliseconds, and
+/// it runs in the emulator's main loop, which also serves the adb reads, so
+/// a stall there delays the reads' completion too. The live run should log
+/// the lag seen.
 pub const CLOSE_LAG: Duration = Duration::from_secs(1);
 /// The most reads remembered for one waiting accept (see [`Clue`]).
 const MAX_CLUES: usize = 8;
@@ -104,6 +117,8 @@ struct Seen {
     used: bool,
     /// In the latest read.
     present: bool,
+    /// The socket's inode as first seen with one (0: not yet).
+    inode: u64,
 }
 
 /// Pairs the accepts of one device's listener with the device sockets to it.
@@ -204,24 +219,28 @@ impl UidCorrelator {
             }
             let key = (s.local_port, s.remote);
             present.insert(key);
-            if self.seen.contains_key(&key) {
+            let new = Seen {
+                owner: has_owner(s.state).then_some(s.uid),
+                first: now,
+                used: false,
+                present: true,
+                inode: s.inode,
+            };
+            if let Some(old) = self.seen.get_mut(&key) {
+                // A socket keeps what it was first seen as (an owned one
+                // that goes to time-wait, inode 0, is still that known
+                // connection); another inode on the same ports is another
+                // socket, which ended and was replaced between two reads.
+                if s.inode != 0 && old.inode != s.inode {
+                    *old = new;
+                }
                 continue;
             }
             if self.seen.len() >= MAX_SEEN {
                 fit = false;
                 continue;
             }
-            // A socket keeps what it was first seen as (an owned one that
-            // goes to time-wait is still that known connection).
-            self.seen.insert(
-                key,
-                Seen {
-                    owner: has_owner(s.state).then_some(s.uid),
-                    first: now,
-                    used: false,
-                    present: true,
-                },
-            );
+            self.seen.insert(key, new);
         }
         for (k, s) in &mut self.seen {
             s.present = present.contains(k);
@@ -280,12 +299,18 @@ impl UidCorrelator {
     fn clue(&self, sockets: &[GuestSocket], port: u16, at: Instant) -> Clue {
         let since = at.checked_sub(WINDOW);
         let mut uid = None;
+        // Uids of the rows left out as too old: a row's first sight is
+        // only as good as its key (a socket can end and another take its
+        // key between two reads), so one of another app's leaves nothing
+        // proven.
+        let mut older = Vec::new();
         for s in sockets {
             if !is_host(s.remote.ip()) || s.remote.port() != port || !before_own_close(s.state) {
                 continue;
             }
             let first = self.seen.get(&(s.local_port, s.remote)).map(|x| x.first);
             if first.zip(since).is_some_and(|(f, since)| f < since) {
+                older.push(s.uid);
                 continue;
             }
             match uid {
@@ -294,7 +319,11 @@ impl UidCorrelator {
                 Some(_) => {}
             }
         }
-        uid.map_or(Clue::Missing, Clue::One)
+        match uid {
+            None => Clue::Missing,
+            Some(u) if older.iter().any(|&o| o != u) => Clue::Several,
+            Some(u) => Clue::One(u),
+        }
     }
 
     /// Forgets every socket seen (a new run of the device).
@@ -315,9 +344,14 @@ impl UidCorrelator {
 
     /// The uid of the connection accepted on `port` at `at` (noted with
     /// [`accept`](Self::accept)), by the module's rules.
-    pub fn decide(&mut self, port: u16, at: Instant) -> Assignment {
+    /// Whether the sockets seen on `port` within [`WINDOW`] of `at` can
+    /// account for every accept there (no more accepts than sockets) and no
+    /// blind span overlaps that window. An accept no device socket explains
+    /// (a host process or another emulator using this listener, or a
+    /// connection that closed unseen) fails it.
+    fn accounted(&self, port: u16, at: Instant) -> bool {
         if self.blind_at(at) {
-            return Assignment::Unknown;
+            return false;
         }
         let accepts = self
             .accepts
@@ -325,15 +359,27 @@ impl UidCorrelator {
             .filter(|&&(p, t)| p == port && within(t, at, WINDOW))
             .count()
             .max(1);
+        let sockets = self
+            .seen
+            .iter()
+            .filter(|((_, remote), s)| remote.port() == port && within(s.first, at, WINDOW))
+            .count();
+        accepts <= sockets
+    }
+
+    pub fn decide(&mut self, port: u16, at: Instant) -> Assignment {
+        if !self.accounted(port, at) {
+            return Assignment::Unknown;
+        }
         let window: Vec<&mut Seen> = self
             .seen
             .iter_mut()
             .filter(|((_, remote), s)| remote.port() == port && within(s.first, at, WINDOW))
             .map(|(_, s)| s)
             .collect();
-        // A connection whose app is unknown, or more accepts than sockets:
-        // any pairing could be someone else's.
-        if window.iter().any(|s| s.owner.is_none()) || accepts > window.len() {
+        // A connection whose app is unknown: any pairing could be someone
+        // else's.
+        if window.iter().any(|s| s.owner.is_none()) {
             return Assignment::Unknown;
         }
         let mut free = window.into_iter().filter(|s| !s.used);
@@ -645,6 +691,9 @@ impl DeviceMapper {
         for p in due {
             // Decided late, reads may have come and gone unseen.
             let late = now > p.at + WINDOW + SETTLE_SLACK;
+            // The proof needs the window's count too: it can't tell an
+            // accept that never came from the device.
+            let accounted = self.corr.accounted(p.port, p.at);
             // The window rules always run, so what they give out stays as
             // it was; the proof names what they can't, never against them.
             let window = match self.corr.decide(p.port, p.at) {
@@ -654,7 +703,8 @@ impl DeviceMapper {
             let uid = match (Self::proof(guest, &p, now), window) {
                 (Proof::Broken, _) => None,
                 (Proof::Uid(u), Some(w)) if u != w => None,
-                (Proof::Uid(u), _) => Some(u),
+                (Proof::Uid(u), _) if accounted => Some(u),
+                (Proof::Uid(_), w) => w,
                 (Proof::None, w) => w,
             };
             let pkg = match uid {
@@ -725,6 +775,7 @@ mod tests {
             remote: remote.parse().unwrap(),
             uid,
             state: 1,
+            inode: 100_000 + u64::from(local_port),
         }
     }
 
@@ -735,6 +786,7 @@ mod tests {
     fn time_wait(local_port: u16) -> GuestSocket {
         GuestSocket {
             state: 6,
+            inode: 0,
             ..to_proxy(local_port, 0)
         }
     }
@@ -829,6 +881,26 @@ mod tests {
         c.prune(ms(t, 4500) - 2 * WINDOW);
         c.observe(&[to_proxy(50002, 10192)], ms(t, 5000));
         assert_eq!(c.assign(ms(t, 5000)), Assignment::Uid(10192));
+    }
+
+    #[test]
+    fn a_socket_on_a_reused_key_is_a_new_socket() {
+        // Notes' socket on local port 50000 is seen and given out; between
+        // reads it ends and chat's new socket takes the same ports (another
+        // inode). It is a new socket, first seen now, not given out yet.
+        let t = Instant::now();
+        let mut c = UidCorrelator::new(PORT);
+        c.observe(&[to_proxy(50000, 10190)], t);
+        assert_eq!(c.assign(t), Assignment::Uid(10190));
+        let reused = GuestSocket {
+            inode: 777,
+            ..to_proxy(50000, 10191)
+        };
+        c.observe(&[reused], ms(t, 3000));
+        assert_eq!(c.assign(ms(t, 3000)), Assignment::Uid(10191));
+        // The same socket going to TIME_WAIT (inode 0) stays the one seen.
+        c.observe(&[time_wait(50000)], ms(t, 3500));
+        assert_eq!(c.assign(ms(t, 3500)), Assignment::Unknown);
     }
 
     #[test]
@@ -1300,6 +1372,7 @@ mod tests {
             remote: SocketAddr::from(([10, 0, 2, 2], RUN_PORT)),
             uid: if state == 6 { 0 } else { CHROME },
             state,
+            inode: if state == 6 { 0 } else { u64::from(local_port) },
         }
     }
 
@@ -1451,9 +1524,17 @@ mod tests {
         // in TIME_WAIT is one that ended: 59310 (conn 3), 54816 (conn 15,
         // accepted between the read's start and its end), 54820 (16) and
         // 54836 (17). The batch of conns 6 to 11 brought 4 new sockets for
-        // 6 accepts: 2 of them ended unseen (taken as 6 and 7).
+        // 6 accepts: 2 of them ended unseen (taken as 6 and 7). So this is
+        // a regression lock on a guessed history, not evidence of live
+        // behaviour.
+        //
+        // A proof also needs its window's count (every accept there must
+        // have a socket, or it could be a host process or another emulator):
+        // conns 1 to 11 overlap the first read's blind span, and the two
+        // that ended unseen leave 12 and 13 two sockets short. Only 14, an
+        // open connection beside 15's TIME_WAIT socket, is named.
         let out = replay_recorded_run(&[3, 6, 7, 15, 16, 17]);
-        assert_eq!(named(&out), [1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(named(&out), [14]);
     }
 
     #[test]
@@ -1543,7 +1624,8 @@ mod tests {
     fn a_reset_connection_beside_an_open_one_launders_nothing() {
         // The hostile app's connection (1) was reset before the read: its
         // socket is gone and its device side is closed. The victim's (2)
-        // is open: only it is named, as its own app.
+        // is open, but two accepts with one socket can't be told apart from
+        // an accept that never came from the device: neither is named.
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[2]);
@@ -1555,10 +1637,7 @@ mod tests {
             &[accept(1, t), accept(2, ms(t, 5))],
             ms(t, 5),
         );
-        assert_eq!(
-            sorted(out),
-            [(1, "unknown".into()), (2, "com.example.notes".into())]
-        );
+        assert_eq!(sorted(out), [(1, "unknown".into()), (2, "unknown".into())]);
     }
 
     #[test]
@@ -1644,6 +1723,47 @@ mod tests {
         g.sockets.push(time_wait(50001));
         let out = run(&rt, &mut m, &mut g, &[accept(2, at)], at);
         assert_eq!(out, [(2, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_foreign_accept_beside_an_apps_open_socket_stays_unknown() {
+        // Review C1: notes opens a connection (0, its socket fresh and
+        // open); 300 ms later a host process (`curl -x 127.0.0.1:L`) or
+        // another emulator's app connects to this device's listener (1). It
+        // has no row on this device and keeps its connection open and
+        // quiet: the read shows only notes' socket.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[0, 1]);
+        let mut m = mapper(t);
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(0, t)], t));
+        let at = ms(t, 300);
+        g.clock = at;
+        out.extend(rt.block_on(m.accept(&mut g, &[accept(1, at)], at)));
+        out.extend(rt.block_on(m.settle(&mut g, at + WINDOW)));
+        assert_eq!(sorted(out), [(0, "unknown".into()), (1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_reused_socket_key_hides_nothing() {
+        // Review C2: the hostile app (10191) connects from local port 50000
+        // (accept 1, seen at t), resets it between reads, binds 50000 again
+        // and connects (accept 2 at t + 3 s), keeping it open; the victim
+        // (notes) connects at the same moment (accept 3). The kept first
+        // sight of 50000 must not let the victim's row stand alone.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10191)], t, &[2, 3]);
+        let mut m = mapper(t);
+        run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        let at = ms(t, 3000);
+        let rebound = GuestSocket {
+            inode: 777,
+            ..to_proxy(50000, 10191)
+        };
+        g.sockets = vec![rebound, to_proxy(50001, 10190)];
+        let out = run(&rt, &mut m, &mut g, &[accept(2, at), accept(3, at)], at);
+        assert_eq!(sorted(out), [(2, "unknown".into()), (3, "unknown".into())]);
     }
 
     #[test]
