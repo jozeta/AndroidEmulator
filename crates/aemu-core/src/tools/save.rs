@@ -141,8 +141,18 @@ sh -c "$3" sh "$n" "$k" < "$2"
 else
 su "$o" sh -c "$3" sh "$n" "$k" < "$2"
 fi"#;
-/// The canonical path of `$1` (`readlink -f`), then the marker `$2`.
-pub(crate) const RESOLVE_SCRIPT: &str = r#"readlink -f -- "$1" && printf %s "$2""#;
+/// `$1` with its parent folder made canonical (`cd -P`, `pwd -P`) and its
+/// base name kept exactly as given, then the marker `$2`. The last name is
+/// never followed: a link there stays a link, so the facts step sees it and
+/// refuses it. Nothing (no marker) when the parent can't be entered or the
+/// name is empty, `.` or `..`.
+pub(crate) const RESOLVE_SCRIPT: &str = r#"d=${1%/*}; [ -n "$d" ] || d=/
+n=${1##*/}
+case $n in ''|.|..) exit 1;; esac
+cd -P -- "$d" 2>/dev/null || exit 1
+p=$(pwd -P) || exit 1
+[ "$p" = / ] && p=
+printf '%s/%s\n%s' "$p" "$n" "$2""#;
 /// Removes the staging folder `$1`, then prints the marker `$2`.
 pub(crate) const RM_SCRIPT: &str = r#"rm -rf -- "$1"; printf %s "$2""#;
 /// Removes an app's leftover staging folders in its cache folder `$1`
@@ -438,9 +448,10 @@ pub(crate) async fn save_on(
     } else {
         DataAccess::for_path(t, &req.path)
     };
-    // As root, every step works on the real path, resolved once here
-    // (`/data/user/0` is a link); the answer and the backup keep the path
-    // the user opened.
+    // As root, every step works on the real path: the parent resolved once
+    // here (`/data/user/0` is a link), the base name as opened, so a link
+    // there is still refused below. The answer and the backup keep the
+    // path the user opened.
     let real = match access {
         DataAccess::Root => match resolve(t, &req.path).await {
             Ok(real) => real,
@@ -558,8 +569,9 @@ pub(crate) async fn save_on(
     }
 }
 
-/// The canonical path of `path` on the device (as root); the error is the
-/// next step and details. Only a plain absolute path is taken.
+/// `path` with its parent folder made canonical on the device (as root) and
+/// its base name kept (see [`RESOLVE_SCRIPT`]); the error is the next step
+/// and details. Only a plain absolute path is taken.
 async fn resolve(t: &Target, path: &str) -> Result<String, (&'static str, String)> {
     let marker = fresh_marker();
     let words = ["sh", "-c", RESOLVE_SCRIPT, "sh", path, marker.as_str()];
@@ -1077,16 +1089,17 @@ mod tests {
         } else {
             "echo 'mkdir: No space left on device'".to_owned()
         };
+        let resolve = format!(
+            r#"{last}; eval "p=\${{$(($# - 1))}}"; r='{}'; printf '%s\n%s' "${{r:-$p}}" "$m""#,
+            f.resolved.clone().unwrap_or_default()
+        );
         vec![
             AdbRule::ok("*exec-in*", "").then(&format!("cat > '{d}/staged.bin'")),
             AdbRule::ok("*r=70*", "").then(&format!(
                 r#"{last}; case {w} in 0|72) : > '{d}/written';; esac; printf '%s %s' {w} "$m""#,
                 w = f.write
             )),
-            AdbRule::ok("*\"readlink -f\"*", "").then(&format!(
-                r#"{last}; eval "p=\${{$(($# - 1))}}"; r='{}'; printf '%s\n%s' "${{r:-$p}}" "$m""#,
-                f.resolved.clone().unwrap_or_default()
-            )),
+            AdbRule::ok("*\"pwd -P\"*", "").then(&resolve),
             AdbRule::ok("*readlink*", "").then(&format!(
                 r#"{last}; printf '%s\0%s\0%s\0%s' '{}' '' '{}' "$m""#,
                 f.stat, f.target
@@ -1126,7 +1139,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
                     "exec-in"
                 } else if c.contains("r=70") {
                     "write"
-                } else if c.contains("readlink -f") {
+                } else if c.contains("pwd -P") {
                     "resolve"
                 } else if c.contains("readlink") {
                     "facts"
@@ -1326,6 +1339,67 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(!touched);
         assert!(e.next_step.contains("regular file"), "{e:?}");
         assert_eq!(r.kinds, ["resolve", "facts"]);
+    }
+
+    /// Runs [`RESOLVE_SCRIPT`] on the host for `path`; its output.
+    fn run_resolve(path: &Path) -> String {
+        let out = std::process::Command::new("sh")
+            .args(["-c", RESOLVE_SCRIPT, "sh", path.to_str().unwrap(), "MK"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A link at the opened name is never resolved to its target: the
+    /// resolve keeps the name, so the facts see the link and the save is
+    /// refused with its target, nothing written as root into it.
+    #[tokio::test]
+    async fn link_at_final_name_is_refused_not_resolved() {
+        let t = tree();
+        let target = t.root.join("root-owned.conf");
+        std::fs::write(&target, OLD).unwrap();
+        std::fs::remove_file(&t.file).unwrap();
+        std::os::unix::fs::symlink(&target, &t.file).unwrap();
+        assert_eq!(run_resolve(&t.file), format!("{}\nMK", t.file.display()));
+        assert!(!RESOLVE_SCRIPT.contains("readlink"));
+
+        let f = Fake {
+            stat: "20/symbolic link/777/u0_a1/u0_a1/1700000000".to_owned(),
+            target: "/system/etc/hosts".to_owned(),
+            ..Fake::default()
+        };
+        let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+        let (e, touched) = failed(&r.update);
+        assert!(!touched);
+        assert_eq!(
+            e.next_step,
+            "This is a link to /system/etc/hosts; open the target to edit it"
+        );
+        assert_eq!(r.kinds, ["resolve", "facts"]);
+        let resolve_call = r.log.split("-P\n5137\n").find(|c| !c.is_empty()).unwrap();
+        assert!(!resolve_call.contains("readlink -f"), "{resolve_call}");
+    }
+
+    /// The parent's links are resolved (`/data/user/0` → `/data/data`), the
+    /// base name is kept as opened, even when it is a link itself.
+    #[test]
+    fn parent_alias_resolved_base_name_kept() {
+        let t = tree();
+        let alias = t.root.join("alias");
+        std::os::unix::fs::symlink(&t.sub, &alias).unwrap();
+        assert_eq!(
+            run_resolve(&alias.join("a.xml")),
+            format!("{}\nMK", t.file.display())
+        );
+        std::os::unix::fs::symlink(&t.staged, t.sub.join("l.xml")).unwrap();
+        assert_eq!(
+            run_resolve(&alias.join("l.xml")),
+            format!("{}\nMK", t.sub.join("l.xml").display())
+        );
+        // A file at the top folder.
+        assert_eq!(run_resolve(Path::new("/x.conf")), "/x.conf\nMK");
+        // A parent that isn't there: no answer.
+        assert_eq!(run_resolve(&t.root.join("none/a.xml")), "");
     }
 
     #[tokio::test]
