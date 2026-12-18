@@ -10,13 +10,16 @@
 //! Findings hold no matched text: the view shows kinds, apps and counts
 //! only. App names came from the device and are drawn cut and made plain.
 
+use super::marks::{TextMarks, marked_job};
 use super::traffic_filters as filt;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    FindingKind, FindingsSnapshot, FlowSummary, Severity, TechRow, sanitize_line, technology_rows,
+    FindingKind, FindingsSnapshot, FlowSummary, Highlighter, Severity, TechRow, sanitize_line,
+    technology_rows,
 };
 use egui::{Button, CollapsingHeader, Label, RichText, Ui};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The view's button that saves the report.
 pub const SAVE_REPORT: &str = "Save report…";
@@ -332,13 +335,43 @@ pub enum FindingsAction {
 type GroupsKey = (u64, u64, u64, bool, u64);
 
 /// The grouping as last made, and for which snapshot, rows and scope.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FindingsView {
     cache: Option<(GroupsKey, (Vec<KindCount>, FindingsCount))>,
     /// The technologies of the same flows as the cached groups.
     tech: Vec<TechRow>,
     /// The Technologies table is sorted by category (else by host).
     tech_by_category: bool,
+    /// The highlight words the titles and details are marked with.
+    pub highlighter: Arc<Highlighter>,
+    marks: TextMarks,
+}
+
+impl Default for FindingsView {
+    fn default() -> Self {
+        FindingsView {
+            cache: None,
+            tech: Vec::new(),
+            tech_by_category: false,
+            highlighter: Arc::new(Highlighter::empty()),
+            marks: TextMarks::default(),
+        }
+    }
+}
+
+/// `text` in `color`, its highlight words marked.
+fn marked(
+    ui: &Ui,
+    (hl, marks): (&Highlighter, &mut TextMarks),
+    text: &str,
+    color: egui::Color32,
+) -> egui::WidgetText {
+    let found = marks.of(hl, text);
+    if found.is_empty() {
+        return RichText::new(text).color(color).into();
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    marked_job(text, &found, hl, &font, color).into()
 }
 
 impl FindingsView {
@@ -421,19 +454,18 @@ impl FindingsView {
         ui.add_space(4.0);
         let tech = &self.tech;
         let by_category = &mut self.tech_by_category;
+        let hl = &*self.highlighter;
+        let marks = &mut self.marks;
         egui::ScrollArea::vertical()
             .id_salt(("findings-view", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for g in groups {
                     let severity = severity_text(g.lo, g.hi);
-                    let mut title = egui::text::LayoutJob::default();
                     let font = egui::TextStyle::Body.resolve(ui.style());
-                    title.append(
-                        g.kind.title(),
-                        0.0,
-                        egui::TextFormat::simple(font.clone(), p.text),
-                    );
+                    // The kind's title, its highlight words marked.
+                    let found = marks.of(hl, g.kind.title());
+                    let mut title = marked_job(g.kind.title(), &found, hl, &font, p.text);
                     title.append(" · ", 0.0, egui::TextFormat::simple(font.clone(), p.muted));
                     title.append(
                         &severity,
@@ -449,7 +481,8 @@ impl FindingsView {
                         .id_salt(("finding-kind", id, g.kind.id()))
                         .default_open(true)
                         .show(ui, |ui| {
-                            note(ui, g.kind.advice());
+                            let advice = marked(ui, (hl, &mut *marks), g.kind.advice(), p.muted);
+                            ui.add(Label::new(advice).wrap());
                             for a in &g.apps {
                                 ui.horizontal(|ui| {
                                     let label = format!("{} · {}", a.app, flows(a.flows));
@@ -473,7 +506,7 @@ impl FindingsView {
                         });
                 }
                 if !tech.is_empty()
-                    && let Some(a) = technologies_ui(ui, id, tech, by_category)
+                    && let Some(a) = technologies_ui(ui, id, tech, by_category, (hl, marks))
                 {
                     action = Some(a);
                 }
@@ -489,6 +522,7 @@ fn technologies_ui(
     id: &str,
     tech: &[TechRow],
     by_category: &mut bool,
+    (hl, marks): (&Highlighter, &mut TextMarks),
 ) -> Option<FindingsAction> {
     let mut action = None;
     let hosts = tech
@@ -530,7 +564,9 @@ fn technologies_ui(
                                     &app.package,
                                 )));
                             }
-                            ui.label(tech_label(r)).on_hover_text(r.evidence);
+                            let text = ui.visuals().text_color();
+                            let label = marked(ui, (hl, &mut *marks), &tech_label(r), text);
+                            ui.label(label).on_hover_text(r.evidence);
                             muted(ui, r.category.label().to_owned());
                             ui.end_row();
                         }

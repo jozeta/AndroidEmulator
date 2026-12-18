@@ -64,6 +64,11 @@ impl DetailView {
             bar_rect: None,
         }
     }
+
+    /// Opens the report's section `section` (a jump to a match in it).
+    pub fn open_section(&mut self, section: aemu_core::ReportSection) {
+        self.report.open_section(section);
+    }
 }
 
 /// What the user asked for in one pass of the view.

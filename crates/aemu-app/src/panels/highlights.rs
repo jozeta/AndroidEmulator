@@ -53,12 +53,102 @@ pub const LOGCAT_WHEN: &str = "Logcat: matched while the panel is open";
 /// What the status line says of the Shell's matches (decision 6).
 pub const SHELL_WHEN: &str = "Shell: matched when the output last changed";
 
+/// In place of Jump on a Frida match whose run the tab no longer lists.
+pub const RUN_GONE: &str = "Gone: the run is no longer listed";
+/// In place of Jump on a trace match whose trace was dropped.
+pub const TRACE_GONE: &str = "Gone: the trace was dropped";
+/// A Jump to an app's report whose detail view couldn't be opened.
+pub const APP_NOT_OPENED: &str = "That app's details couldn't be opened";
+/// What the status line says of App analysis's matches (decision 6).
+pub const APP_ANALYSIS_WHEN: &str = "App analysis: matched when the report was made";
+
 /// This computer's time of day now, `HH:MM:SS` (the time of a match in
 /// output that has none of its own).
 pub fn clock_now() -> String {
-    let unix = aemu_core::OffsetDateTime::now_utc().unix_timestamp();
+    clock_at(aemu_core::OffsetDateTime::now_utc().unix_timestamp())
+}
+
+/// The time of day `unix` (seconds) is on this computer, `HH:MM:SS`.
+pub fn clock_at(unix: i64) -> String {
     let t = (unix + i64::from(aemu_platform::local_offset_secs(unix))).rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60)
+}
+
+/// A source's matches listed again whenever its data changes (a run's
+/// texts, an app's report, the findings): one list per part (`K`: a run, a
+/// package), each replaced whole. A match listed before (same word and
+/// place) keeps its time and doesn't count again for the badge.
+#[derive(Debug)]
+pub struct Relisted<K> {
+    lists: HashMap<K, MatchList>,
+    /// Matches new to their list so far, for the badge.
+    pub added: u64,
+}
+
+impl<K> Default for Relisted<K> {
+    fn default() -> Self {
+        Relisted {
+            lists: HashMap::new(),
+            added: 0,
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Relisted<K> {
+    /// `fresh` (matched with `words`, in `source`) becomes part `part`'s list.
+    pub fn replace(
+        &mut self,
+        part: K,
+        source: HighlightSource,
+        words: &[WordKey],
+        mut fresh: MatchList,
+    ) {
+        let old = self.lists.remove(&part).unwrap_or_default();
+        let mut before: HashMap<(WordKey, JumpTarget), String> = HashMap::new();
+        for &w in words {
+            if let Some(b) = old.bucket(w, source) {
+                for e in &b.entries {
+                    before.insert((w, e.target.clone()), e.time.clone());
+                }
+            }
+        }
+        let mut new = 0u64;
+        for &w in words {
+            fresh.retime(w, source, |e| {
+                let kept = before.get(&(w, e.target.clone())).cloned();
+                if kept.is_none() {
+                    new += 1;
+                }
+                kept
+            });
+            let more = |l: &MatchList| l.bucket(w, source).map_or(0, |b| b.more);
+            new = new.saturating_add(more(&fresh).saturating_sub(more(&old)));
+        }
+        self.added = self.added.saturating_add(new);
+        self.lists.insert(part, fresh);
+    }
+
+    /// Keeps only the parts `keep` takes (the others' data is gone).
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.lists.retain(|k, _| keep(k));
+    }
+
+    /// Keeps only the words in `keys`.
+    pub fn retain_words(&mut self, keys: &[WordKey]) {
+        for l in self.lists.values_mut() {
+            l.retain_words(keys);
+        }
+    }
+
+    /// The lists, for the tab.
+    pub fn lists(&self) -> impl Iterator<Item = &MatchList> {
+        self.lists.values()
+    }
+
+    /// Whether any part is listed.
+    pub fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
 }
 /// The core's word for a repeated word (shown before it answers).
 const DUPLICATE: &str = "Already in the list";

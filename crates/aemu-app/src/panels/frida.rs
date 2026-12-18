@@ -10,16 +10,20 @@
 //! texts (package names, hooked and missing lists, script errors, end
 //! texts) come from the device: plain text, cut, never markup.
 
+use super::highlights::{Relisted, clock_at};
+use super::marks::TextMarks;
 use super::traces::{TraceSource, TraceView, plain, preset_names};
 use crate::model::Availability;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
     Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
-    FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, MAX_RUNS_PER_DEVICE, PackageInfo,
-    Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView, ServerHealth,
+    FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource, Highlighter,
+    JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, PackageInfo, Preset, RUN_COULDNT_START, RunId,
+    RunKind, RunUpdate, RunView, ServerHealth,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// The license dialog's accept button.
 pub const ACCEPT_LABEL: &str = "Accept and download";
@@ -90,6 +94,18 @@ pub struct FridaTab {
     installs_ended: u64,
     /// Each run's latest script error (plain, cut), by run id.
     last_error: HashMap<u64, String>,
+    /// Each run's hosts whose pinning checks were bypassed (plain, cut, at
+    /// most [`LIST_SHOWN`] each), by run id.
+    hit_hosts: HashMap<u64, Vec<String>>,
+    /// The highlight words the run rows are marked and listed with.
+    hl: Option<Arc<Highlighter>>,
+    /// The runs' highlight matches (the Highlights tab's Frida source).
+    pub matches: Relisted<u64>,
+    /// The text each run was last listed with.
+    listed_texts: HashMap<u64, String>,
+    marks: TextMarks,
+    /// A jump's run, scrolled to in the next pass.
+    scroll_to_run: Option<u64>,
     /// Runs whose details are open.
     open_runs: BTreeSet<u64>,
     /// "How to use Frida" is open (closed at first; never saved).
@@ -205,6 +221,12 @@ impl Default for FridaTab {
             installs_ended: 0,
             last_error: HashMap::new(),
             open_runs: BTreeSet::new(),
+            hit_hosts: HashMap::new(),
+            hl: None,
+            matches: Relisted::default(),
+            listed_texts: HashMap::new(),
+            marks: TextMarks::default(),
+            scroll_to_run: None,
             help_open: false,
             traces: TraceView::default(),
         }
@@ -293,16 +315,29 @@ impl FridaTab {
             .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
         self.open_runs
             .retain(|run| view.runs.iter().any(|r| r.run.0 == *run));
+        self.hit_hosts
+            .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
         if view.installed.as_deref() == Some(FRIDA_VERSION) && self.progress.is_none() {
             self.install_job = None;
         }
         self.view = Some(view);
+        self.relist();
     }
 
     /// What run `run` reported (between views).
     pub fn on_run(&mut self, run: RunId, update: RunUpdate) {
         if let RunUpdate::ScriptError(text) = &update {
             self.last_error.insert(run.0, plain(text, ERROR_CHARS));
+        }
+        if let RunUpdate::Hit {
+            host: Some(host), ..
+        } = &update
+        {
+            let host = plain(host, NAME_CHARS);
+            let hosts = self.hit_hosts.entry(run.0).or_default();
+            if hosts.len() < LIST_SHOWN && !hosts.contains(&host) {
+                hosts.push(host);
+            }
         }
         let Some(r) = self
             .view
@@ -323,6 +358,95 @@ impl FridaTab {
             }
             RunUpdate::Dropped(total) => r.dropped = r.dropped.max(total),
             RunUpdate::ScriptError(_) => r.errors = r.errors.saturating_add(1),
+        }
+        self.relist();
+    }
+
+    /// The highlight words changed: the rows are marked and listed with
+    /// them (a colour or order change lists nothing again).
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.traces.set_highlighter(hl);
+        if self.hl.as_ref().is_some_and(|old| old.same_words(hl)) {
+            self.hl = Some(Arc::clone(hl));
+            return;
+        }
+        self.hl = Some(Arc::clone(hl));
+        self.listed_texts.clear();
+        self.relist();
+    }
+
+    /// Opens run `run`'s details and scrolls to it (a jump).
+    pub fn open_run(&mut self, run: RunId) {
+        self.open_runs.insert(run.0);
+        self.scroll_to_run = Some(run.0);
+    }
+
+    /// Whether run `run`'s details are open (tests).
+    #[cfg(test)]
+    pub fn is_open(&self, run: RunId) -> bool {
+        self.open_runs.contains(&run.0)
+    }
+
+    /// Whether the tab lists run `run`.
+    pub fn has_run(&self, run: RunId) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|v| v.runs.iter().any(|r| r.run == run))
+    }
+
+    /// The texts of a run's row and details, as the tab shows them: the
+    /// package, the hooked and missing lists, the latest script error and
+    /// the hosts whose pinning was bypassed.
+    fn run_lines(&self, r: &RunView) -> Vec<String> {
+        let mut lines = vec![plain(&r.package, NAME_CHARS)];
+        if !r.hooked.is_empty() {
+            lines.push(format!("Hooked: {}", list_text(&r.hooked)));
+        }
+        if !r.missing.is_empty() {
+            lines.push(format!("Not found: {}", list_text(&r.missing)));
+        }
+        if let Some(e) = self.last_error.get(&r.run.0) {
+            lines.push(format!("Latest script error: {e}"));
+        }
+        if let Some(hosts) = self.hit_hosts.get(&r.run.0).filter(|h| !h.is_empty()) {
+            lines.push(format!("Hosts: {}", hosts.join(", ")));
+        }
+        lines
+    }
+
+    /// Lists the runs whose texts changed (each run's matches replace its
+    /// last ones); the runs no longer listed take theirs with them.
+    fn relist(&mut self) {
+        let Some(hl) = self.hl.clone() else {
+            return;
+        };
+        let runs = self
+            .view
+            .as_ref()
+            .map(|v| v.runs.clone())
+            .unwrap_or_default();
+        self.matches
+            .retain(|run| runs.iter().any(|r| r.run.0 == *run));
+        self.listed_texts
+            .retain(|run, _| runs.iter().any(|r| r.run.0 == *run));
+        let keys = hl.keys();
+        for r in &runs {
+            let text = self.run_lines(r).join("\n");
+            if self.listed_texts.get(&r.run.0) == Some(&text) {
+                continue;
+            }
+            let mut fresh = MatchList::default();
+            let run = r.run;
+            fresh.add_text(
+                &hl,
+                HighlightSource::Frida,
+                &clock_at(r.started.unix_timestamp()),
+                &text,
+                || JumpTarget::FridaRun { run },
+            );
+            self.matches
+                .replace(run.0, HighlightSource::Frida, &keys, fresh);
+            self.listed_texts.insert(run.0, text);
         }
     }
 
@@ -367,6 +491,8 @@ impl FridaTab {
         self.confirm_copy = false;
         self.last_error.clear();
         self.open_runs.clear();
+        self.hit_hosts.clear();
+        self.relist();
     }
 
     /// Whether a run is starting or running.
@@ -832,8 +958,19 @@ impl FridaTab {
     fn run_row(&mut self, ui: &mut Ui, id: &str, r: &RunView, out: &mut Vec<Command>) {
         let p = crate::theme::palette_of(ui);
         let error = self.last_error.get(&r.run.0).cloned();
-        let has_details = !r.hooked.is_empty() || !r.missing.is_empty() || error.is_some();
+        let has_hosts = self.hit_hosts.get(&r.run.0).is_some_and(|h| !h.is_empty());
+        let has_details =
+            !r.hooked.is_empty() || !r.missing.is_empty() || error.is_some() || has_hosts;
         let open = self.open_runs.contains(&r.run.0);
+        let hl = self
+            .hl
+            .clone()
+            .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+        let lines = self.run_lines(r);
+        let scroll = self.scroll_to_run == Some(r.run.0);
+        if scroll {
+            self.scroll_to_run = None;
+        }
         ui.horizontal_wrapped(|ui| {
             let mut toggle = false;
             if has_details {
@@ -846,10 +983,17 @@ impl FridaTab {
                 FridaRunState::Ended(_) => p.muted,
             };
             widgets::status_dot(ui, dot);
-            let name = ui.add(
-                Label::new(RichText::new(plain(&r.package, NAME_CHARS)).strong())
-                    .sense(egui::Sense::click()),
-            );
+            let package = lines.first().map_or("", String::as_str);
+            let marks = self.marks.of(&hl, package);
+            let label = if marks.is_empty() {
+                RichText::new(package).strong().into()
+            } else {
+                super::marks::marked_text(ui, package, &marks, &hl, false)
+            };
+            let name = ui.add(Label::new(label).sense(egui::Sense::click()));
+            if scroll {
+                name.scroll_to_me(Some(egui::Align::Center));
+            }
             if has_details {
                 toggle |= name
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -902,15 +1046,12 @@ impl FridaTab {
             }
         });
         if open && has_details {
+            // Hooked, not found, the latest error and the hosts, each with
+            // its highlight words marked.
             ui.indent(("frida-run", r.run.0), |ui| {
-                if !r.hooked.is_empty() {
-                    ui.add(Label::new(format!("Hooked: {}", list_text(&r.hooked))).wrap());
-                }
-                if !r.missing.is_empty() {
-                    ui.add(Label::new(format!("Not found: {}", list_text(&r.missing))).wrap());
-                }
-                if let Some(e) = &error {
-                    ui.add(Label::new(format!("Latest script error: {e}")).wrap());
+                for line in lines.iter().skip(1) {
+                    let text = self.marks.text(ui, &hl, line, false);
+                    ui.add(Label::new(text).wrap());
                 }
             });
         }

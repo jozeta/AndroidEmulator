@@ -650,6 +650,24 @@ fn edit_dialog(
 /// Plain text (a license, a trace call) in a fixed-height box that scrolls:
 /// read-only, never markup (`salt` keeps its scroll place apart).
 pub fn text_box(ui: &mut Ui, text: &str, salt: &str, height: f32) {
+    text_box_marked(
+        ui,
+        text,
+        salt,
+        height,
+        (&aemu_core::Highlighter::empty(), &[]),
+    );
+}
+
+/// As [`text_box`], with the highlight words' `marks` (ranges of `text`)
+/// on their colours.
+pub fn text_box_marked(
+    ui: &mut Ui,
+    text: &str,
+    salt: &str,
+    height: f32,
+    (hl, marks): (&aemu_core::Highlighter, &[aemu_core::Mark]),
+) {
     let p = theme::palette_of(ui);
     egui::Frame::new()
         .fill(p.code)
@@ -661,12 +679,25 @@ pub fn text_box(ui: &mut Ui, text: &str, salt: &str, height: f32) {
                 .max_height(height)
                 .show(ui, |ui| {
                     let mut text: &str = text;
-                    ui.add(
-                        TextEdit::multiline(&mut text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .frame(egui::Frame::NONE),
-                    );
+                    let edit = TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .frame(egui::Frame::NONE);
+                    if marks.is_empty() {
+                        ui.add(edit);
+                        return;
+                    }
+                    // The text never changes (read-only), so the marks
+                    // always fit it.
+                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let color = ui.visuals().text_color();
+                        let mut job =
+                            crate::panels::marks::marked_job(buf.as_str(), marks, hl, &font, color);
+                        job.wrap.max_width = wrap;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    ui.add(edit.layouter(&mut layouter));
                 });
         });
 }

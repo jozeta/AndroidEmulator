@@ -1717,6 +1717,7 @@ impl TrafficView {
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
         self.highlighter = Arc::clone(hl);
         self.inspector.highlighter = Arc::clone(hl);
+        self.findings_view.highlighter = Arc::clone(hl);
     }
 
     /// Whether "Download Frida first" was clicked (once).
@@ -2735,6 +2736,14 @@ impl TrafficView {
         self.finding_tags = snap.tags();
         self.findings = Some(snap);
         self.findings_seq += 1;
+    }
+
+    /// The core's findings, when they are of the store the tab shows.
+    pub fn findings_snapshot(&self) -> Option<Arc<FindingsSnapshot>> {
+        self.findings
+            .as_ref()
+            .filter(|s| self.source_epoch() == Some(s.epoch))
+            .cloned()
     }
 
     /// Whether the findings are to be pulled again (once per change).

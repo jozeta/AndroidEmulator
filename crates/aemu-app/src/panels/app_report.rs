@@ -5,13 +5,15 @@
 //! bidi characters made harmless, cut to a limit) and is drawn as plain text.
 //! Long lists draw only the rows on screen.
 
+use super::marks::{TextMarks, append_marked};
 use crate::model::format_bytes;
 use crate::theme::palette_of;
 use crate::widgets::muted;
 use aemu_core::{
     AppReport, ClassifiedPermission, Command, ComponentKind, Exported, ExportedComponent,
-    FLAG_PRIVILEGED, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, Note, NoteLevel, PackageFacts,
-    PermissionClass, Protection, ProtectionBase, ToolCommand, UserError, sanitize_line,
+    FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, Note,
+    NoteLevel, PackageFacts, PermissionClass, Protection, ProtectionBase, ReportSection,
+    ToolCommand, UserError, sanitize_line,
 };
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -99,9 +101,35 @@ pub struct ReportView {
     /// The last copy had to use the cleaned form of a name.
     copy_note: bool,
     manifest: Option<ManifestText>,
+    /// The highlight words every shown line is marked with.
+    hl: Arc<Highlighter>,
+    marks: TextMarks,
+    /// A jump's section, opened (with the header over it) in the next pass
+    /// that draws the report.
+    pub pending_section: Option<ReportSection>,
 }
 
 impl ReportView {
+    /// The highlight words to mark the report with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.hl = Arc::clone(hl);
+    }
+
+    /// Opens section `section` (and the report's header) in the next pass:
+    /// a jump to a match in it.
+    pub fn open_section(&mut self, section: ReportSection) {
+        self.manifest = None;
+        self.pending_section = Some(section);
+    }
+
+    /// The report, once it has arrived.
+    pub fn report(&self) -> Option<&Arc<AppReport>> {
+        match &self.state {
+            ReportState::Loaded(r) => Some(r),
+            _ => None,
+        }
+    }
+
     pub fn for_app(device: &str, package: &str) -> ReportView {
         ReportView::new(device, Source::App(package.to_owned()), false)
     }
@@ -124,6 +152,9 @@ impl ReportView {
             uid: next_id(),
             copy_note: false,
             manifest: None,
+            hl: Arc::new(Highlighter::empty()),
+            marks: TextMarks::default(),
+            pending_section: None,
         }
     }
 
@@ -454,15 +485,139 @@ fn manifest_lines(text: &str) -> (Vec<String>, bool) {
     (lines, cut)
 }
 
+/// Lines joined into one text, up to the matcher's cap (later lines are
+/// left out, so a long manifest never builds a huge text).
+fn joined(lines: impl IntoIterator<Item = String>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        if text.len() + line.len() + 1 > MAX_MATCH_TEXT {
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+    text
+}
+
+/// A permission's detail line, as its row shows it.
+fn permission_detail(p: &ClassifiedPermission) -> String {
+    let mut detail = format!(
+        "{} · level {}",
+        class_label(p.class),
+        protection_label(p.protection)
+    );
+    if let Some(max) = p.max_sdk {
+        detail.push_str(&format!(" · up to SDK {max}"));
+    }
+    detail
+}
+
+/// The package section's grid, as it shows.
+fn package_rows(r: &AppReport) -> Vec<(&'static str, String)> {
+    let p = &r.package;
+    vec![
+        ("Size", format_bytes(p.size)),
+        ("Files in the APK", p.entries.to_string()),
+        ("Signing schemes", signing_text(p)),
+        ("Dex files", p.dex_files.to_string()),
+        (
+            "Native ABIs",
+            if p.native_abis.is_empty() {
+                "none".to_owned()
+            } else {
+                p.native_abis
+                    .iter()
+                    .map(|a| clean(a, 40))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        ),
+        ("Splits", r.splits.len().to_string()),
+    ]
+}
+
+/// The report's text per section for the highlight words: every line the
+/// section shows, cleaned as it is shown, one text per section (at most
+/// the matcher's 1 MiB).
+pub fn section_texts(r: &AppReport) -> Vec<(ReportSection, String)> {
+    let mut manifest: Vec<String> = manifest_rows(r)
+        .into_iter()
+        .map(|(label, value)| format!("{label}: {value}"))
+        .collect();
+    manifest.extend(ordered_notes(r).into_iter().map(note_text));
+    manifest.extend(manifest_lines(&r.manifest_text).0);
+    let permissions = r
+        .permissions
+        .iter()
+        .map(|p| format!("{} · {}", clean(&p.name, NAME_LIMIT), permission_detail(p)));
+    let exported = r.exported.iter().map(|c| {
+        let mut line = clean(&c.component.name, NAME_LIMIT);
+        for m in component_marks(c) {
+            line.push_str(&format!(" · {m}"));
+        }
+        format!("{line} · {}", component_detail(c))
+    });
+    let p = &r.package;
+    let mut package: Vec<String> = package_rows(r)
+        .into_iter()
+        .map(|(label, value)| format!("{label}: {value}"))
+        .collect();
+    package.extend(p.oddities.iter().map(|o| clean(o, NOTE_LIMIT)));
+    package.extend(p.largest.iter().map(|e| clean(&e.name, NAME_LIMIT)));
+    vec![
+        (ReportSection::Manifest, joined(manifest)),
+        (ReportSection::Permissions, joined(permissions)),
+        (ReportSection::Exported, joined(exported)),
+        (ReportSection::Package, joined(package)),
+    ]
+}
+
+/// A note as shown: "Warning: …" or "Note: …".
+fn note_text(n: &Note) -> String {
+    let word = match n.level {
+        NoteLevel::Warn => "Warning: ",
+        NoteLevel::Info => "Note: ",
+    };
+    format!("{word}{}", clean(&n.text, NOTE_LIMIT))
+}
+
+/// `text` (shown already cleaned) with its highlight words marked, in
+/// `color` (the label's default when `None`).
+fn marked(
+    ui: &Ui,
+    (hl, marks): (&Highlighter, &mut TextMarks),
+    text: &str,
+    color: Option<egui::Color32>,
+) -> egui::WidgetText {
+    let found = marks.of(hl, text);
+    if found.is_empty() {
+        let t = RichText::new(text);
+        return match color {
+            Some(c) => t.color(c).into(),
+            None => t.into(),
+        };
+    }
+    let font = TextStyle::Body.resolve(ui.style());
+    let color = color.unwrap_or_else(|| ui.visuals().text_color());
+    let mut job = LayoutJob::default();
+    append_marked(&mut job, text, &found, hl, &font, color);
+    job.into()
+}
+
 // ---- Drawing ------------------------------------------------------------
 
 /// The sections under one header "App analysis": asks for the analysis the
 /// first time the header is open.
 pub fn show_report_sections(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Command>) {
     let salt = format!("{:?}", view.source);
+    // A jump opens the header (and then its section).
+    let jump = view.pending_section.is_some().then_some(true);
     CollapsingHeader::new("App analysis")
         .id_salt(("app-report", salt))
         .default_open(view.default_open)
+        .open(jump)
         .show(ui, |ui| show_report_body(ui, view, out));
 }
 
@@ -517,18 +672,34 @@ fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         warn_label(ui, &format!("Incomplete: {NOTE_INCOMPLETE}"));
         ui.add_space(4.0);
     }
-    CollapsingHeader::new("Manifest")
+    // A jump opens its section and scrolls to it, once.
+    let jump = view.pending_section.take();
+    let opened = |s: ReportSection| (jump == Some(s)).then_some(true);
+    let scroll = |s: ReportSection, header: &Response| {
+        if jump == Some(s) {
+            header.scroll_to_me(Some(egui::Align::TOP));
+        }
+    };
+    let h = CollapsingHeader::new("Manifest")
         .default_open(true)
+        .open(opened(ReportSection::Manifest))
         .show(ui, |ui| manifest_section(ui, view, r));
-    CollapsingHeader::new(format!("Permissions ({})", r.permissions.len()))
+    scroll(ReportSection::Manifest, &h.header_response);
+    let h = CollapsingHeader::new(format!("Permissions ({})", r.permissions.len()))
         .default_open(false)
+        .open(opened(ReportSection::Permissions))
         .show(ui, |ui| permissions_section(ui, view, r));
-    CollapsingHeader::new(format!("Exported components ({})", r.exported.len()))
+    scroll(ReportSection::Permissions, &h.header_response);
+    let h = CollapsingHeader::new(format!("Exported components ({})", r.exported.len()))
         .default_open(false)
+        .open(opened(ReportSection::Exported))
         .show(ui, |ui| components_section(ui, view, r));
-    CollapsingHeader::new("Package")
+    scroll(ReportSection::Exported, &h.header_response);
+    let h = CollapsingHeader::new("Package")
         .default_open(false)
+        .open(opened(ReportSection::Package))
         .show(ui, |ui| package_section(ui, view, r));
+    scroll(ReportSection::Package, &h.header_response);
 }
 
 fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
@@ -538,6 +709,7 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         .show(ui, |ui| {
             for (label, value) in manifest_rows(r) {
                 muted(ui, label);
+                let value = marked(ui, (&view.hl, &mut view.marks), &value, None);
                 ui.add(Label::new(value).wrap());
                 ui.end_row();
             }
@@ -556,17 +728,12 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             .show(ui, |ui| {
                 let p = palette_of(ui);
                 for n in ordered_notes(r) {
-                    let (word, color) = match n.level {
-                        NoteLevel::Warn => ("Warning: ", p.warn_text),
-                        NoteLevel::Info => ("Note: ", p.muted),
+                    let color = match n.level {
+                        NoteLevel::Warn => p.warn_text,
+                        NoteLevel::Info => p.muted,
                     };
-                    ui.add(
-                        Label::new(
-                            RichText::new(format!("{word}{}", clean(&n.text, NOTE_LIMIT)))
-                                .color(color),
-                        )
-                        .wrap(),
-                    );
+                    let text = marked(ui, (&view.hl, &mut view.marks), &note_text(n), Some(color));
+                    ui.add(Label::new(text).wrap());
                 }
             });
     }
@@ -652,10 +819,19 @@ fn manifest_text_view(ui: &mut Ui, view: &mut ReportView) {
         .show_rows(ui, row_height, shown.len(), |ui, range| {
             for &i in shown.get(range).unwrap_or_default() {
                 if let Some(line) = text.lines.get(i) {
-                    ui.add(
-                        Label::new(RichText::new(format!("{:>5}  {line}", i + 1)).monospace())
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    );
+                    // The line's highlight words marked (not its number).
+                    let found = view.marks.of(&view.hl, line);
+                    let number = format!("{:>5}  ", i + 1);
+                    let shown: egui::WidgetText = if found.is_empty() {
+                        RichText::new(format!("{number}{line}")).monospace().into()
+                    } else {
+                        let color = ui.visuals().text_color();
+                        let mut job = LayoutJob::default();
+                        append_marked(&mut job, &number, &[], &view.hl, &font, color);
+                        append_marked(&mut job, line, &found, &view.hl, &font, color);
+                        job.into()
+                    };
+                    ui.add(Label::new(shown).wrap_mode(egui::TextWrapMode::Extend));
                 }
             }
         });
@@ -740,20 +916,13 @@ fn permissions_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     }
     list(ui, "report-permissions", rows.len(), |ui, i| {
         let Some(p) = rows.get(i) else { return };
-        let mut detail = format!(
-            "{} · level {}",
-            class_label(p.class),
-            protection_label(p.protection)
-        );
-        if let Some(max) = p.max_sdk {
-            detail.push_str(&format!(" · up to SDK {max}"));
-        }
         let (_, copied) = info_row(
             ui,
             Id::unique(("perm", &view.source, i)),
             &p.name,
             &[],
-            &detail,
+            &permission_detail(p),
+            (&view.hl, &mut view.marks),
         );
         note_copy(&mut view.copy_note, copied);
     });
@@ -780,6 +949,7 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             &c.component.name,
             &component_marks(c),
             &component_detail(c),
+            (&view.hl, &mut view.marks),
         );
         note_copy(&mut view.copy_note, copied);
     });
@@ -792,28 +962,12 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         .num_columns(2)
         .spacing([12.0, 4.0])
         .show(ui, |ui| {
-            let mut row = |label: &str, value: String| {
+            for (label, value) in package_rows(r) {
                 muted(ui, label);
+                let value = marked(ui, (&view.hl, &mut view.marks), &value, None);
                 ui.add(Label::new(value).wrap());
                 ui.end_row();
-            };
-            row("Size", format_bytes(p.size));
-            row("Files in the APK", p.entries.to_string());
-            row("Signing schemes", signing_text(p));
-            row("Dex files", p.dex_files.to_string());
-            row(
-                "Native ABIs",
-                if p.native_abis.is_empty() {
-                    "none".to_owned()
-                } else {
-                    p.native_abis
-                        .iter()
-                        .map(|a| clean(a, 40))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-            );
-            row("Splits", r.splits.len().to_string());
+            }
         });
     sha_row(ui, "SHA-256", &p.sha256);
     if p.odd_names > 0 {
@@ -823,7 +977,14 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         );
     }
     for o in &p.oddities {
-        muted(ui, clean(o, NOTE_LIMIT));
+        let muted_color = palette_of(ui).muted;
+        let text = marked(
+            ui,
+            (&view.hl, &mut view.marks),
+            &clean(o, NOTE_LIMIT),
+            Some(muted_color),
+        );
+        ui.add(Label::new(text).wrap());
     }
     for (n, s) in r.splits.iter().enumerate() {
         sha_row(
@@ -858,6 +1019,7 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
                     &e.name,
                     &[],
                     &detail,
+                    (&view.hl, &mut view.marks),
                 );
                 note_copy(&mut view.copy_note, copied);
             });
@@ -907,6 +1069,7 @@ fn info_row(
     name: &str,
     marks: &[&str],
     detail: &str,
+    (hl, words): (&Highlighter, &mut TextMarks),
 ) -> (Response, Option<bool>) {
     let p = palette_of(ui);
     let h = row_height(ui);
@@ -951,12 +1114,28 @@ fn info_row(
         );
     }
     let width = (rect.width() - 2.0 * ROW_PAD).max(20.0);
-    let cut = |text: String, font: TextStyle, color: egui::Color32, w: f32| {
-        let mut job = LayoutJob::simple_singleline(text, font.resolve(ui.style()), color);
-        job.wrap = TextWrapping::truncate_at_width(w);
-        paint.layout_job(job)
-    };
-    let name_galley = cut(shown, TextStyle::Body, p.text, width);
+    // The name and the detail carry the highlight words (matched once per
+    // text); the marks in words never do.
+    let mut cut_marked =
+        |text: String, font: TextStyle, color: egui::Color32, w: f32, mark: bool| {
+            let found = if mark {
+                words.of(hl, &text)
+            } else {
+                std::sync::Arc::from([])
+            };
+            let mut job = LayoutJob::default();
+            append_marked(
+                &mut job,
+                &text,
+                &found,
+                hl,
+                &font.resolve(ui.style()),
+                color,
+            );
+            job.wrap = TextWrapping::truncate_at_width(w);
+            paint.layout_job(job)
+        };
+    let name_galley = cut_marked(shown, TextStyle::Body, p.text, width, true);
     let line1_h = name_galley.size().y;
     paint.galley(
         egui::pos2(rect.left() + ROW_PAD, rect.top() + ROW_PAD),
@@ -967,18 +1146,25 @@ fn info_row(
     let y = rect.top() + ROW_PAD + line1_h;
     let right = rect.right() - ROW_PAD;
     for m in marks {
-        let g = cut(
+        let g = cut_marked(
             (*m).to_owned(),
             TextStyle::Small,
             p.warn_text,
             (right - x).max(1.0),
+            false,
         );
         let w = g.size().x;
         paint.galley(egui::pos2(x, y), g, p.warn_text);
         x += w + MARK_GAP;
     }
     if x < right {
-        let g = cut(detail.to_owned(), TextStyle::Small, p.muted, right - x);
+        let g = cut_marked(
+            detail.to_owned(),
+            TextStyle::Small,
+            p.muted,
+            right - x,
+            true,
+        );
         paint.galley(egui::pos2(x, y), g, p.muted);
     }
     (row, copied)
@@ -1503,5 +1689,101 @@ pub(crate) mod tests {
             .filter(|t| t.starts_with("com.example.PERM_"))
             .count();
         assert!(names > 0 && names < 60, "{names} rows drawn");
+    }
+
+    pub(crate) fn highlighter(words: &[&str]) -> Arc<aemu_core::Highlighter> {
+        let words: Vec<aemu_core::HighlightWord> = words
+            .iter()
+            .map(|p| aemu_core::HighlightWord {
+                pattern: (*p).to_owned(),
+                regex: false,
+                match_case: false,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        Arc::new(aemu_core::Highlighter::compile(&words, 1).0)
+    }
+
+    /// The pieces of text drawn on a highlight background.
+    pub(crate) fn marked_in(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let job = &t.galley.job;
+                    for sec in &job.sections {
+                        if sec.format.background != egui::Color32::TRANSPARENT {
+                            out.extend(
+                                job.text
+                                    .get(sec.byte_range.start.0..sec.byte_range.end.0)
+                                    .map(str::to_owned),
+                            );
+                        }
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        for s in shapes {
+            walk(&s.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn app_report_lines_marked_and_section_jump_expands() {
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.state = ReportState::Loaded(Arc::new(report()));
+        view.set_highlighter(&highlighter(&["record_audio", "debuggable"]));
+        // The header starts closed; a jump opens it and the section.
+        view.open_section(ReportSection::Permissions);
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        let (mut texts, mut marked) = (vec![], vec![]);
+        for _ in 0..3 {
+            let mut o = ctx.run_ui(screen(), |ui| show_report_sections(ui, &mut view, &mut out));
+            o.textures_delta.clear();
+            texts = texts_in(&o.shapes);
+            marked = marked_in(&o.shapes);
+        }
+        assert!(
+            texts.iter().any(|t| t == "android.permission.RECORD_AUDIO"),
+            "{texts:?}"
+        );
+        assert!(marked.iter().any(|m| m == "RECORD_AUDIO"), "{marked:?}");
+        assert!(marked.iter().any(|m| m == "Debuggable"), "{marked:?}");
+        assert!(view.pending_section.is_none(), "the jump is taken once");
+        // Each section's text is what it shows, one text per section.
+        let texts = section_texts(&report());
+        let sections: Vec<ReportSection> = texts.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            sections,
+            [
+                ReportSection::Manifest,
+                ReportSection::Permissions,
+                ReportSection::Exported,
+                ReportSection::Package
+            ]
+        );
+        assert!(texts[1].1.contains("android.permission.RECORD_AUDIO"));
+        assert!(texts[2].1.contains("com.example.app.Main"));
+    }
+
+    #[test]
+    fn report_text_stays_plain() {
+        let mut r = report();
+        r.permissions[0].name = "evil\u{202e}needle\x1b[31m".into();
+        r.manifest_text = "<a b=\"needle\u{200f}\x07\"/>".into();
+        for (_, text) in section_texts(&r) {
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}' || c == '\u{200f}'),
+                "{text:?}"
+            );
+        }
     }
 }

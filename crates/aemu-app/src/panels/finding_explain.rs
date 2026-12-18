@@ -3,8 +3,9 @@
 //! value). The Findings column's hover (on its mark) and the inspector's
 //! Overview show the same explanations.
 
+use super::marks::{TextMarks, marked_job};
 use crate::widgets::truncate;
-use aemu_core::{Finding, FindingKind, Side, Where, sanitize_line};
+use aemu_core::{Finding, FindingKind, Highlighter, Side, Where, sanitize_line};
 use egui::{Label, RichText, Ui};
 
 /// Why each kind of finding matters: the risk, in one plain sentence (the
@@ -230,15 +231,52 @@ pub fn append_explained(
     }
 }
 
+/// A flow's findings as one text for the highlight words: each explained
+/// finding's title and what was seen (as the Overview shows them), then
+/// each technology's detail.
+pub fn flow_text(findings: &[Finding], technologies: &[Finding]) -> String {
+    let (shown, _) = explain(findings);
+    let mut lines: Vec<String> = Vec::new();
+    for e in shown {
+        lines.push(e.title);
+        lines.push(e.seen);
+    }
+    for t in technologies {
+        if let Some(detail) = t.detail() {
+            lines.push(sanitize_line(&truncate(&detail, NAME_CHARS * 4), false));
+        }
+    }
+    lines.join("\n")
+}
+
 /// The explanations drawn in `ui` (the inspector): each title strong, why
-/// and what was seen wrapped under it.
-pub fn show_explained(ui: &mut Ui, shown: &[Explained], more: usize) {
+/// and what was seen wrapped under it; titles and what was seen with their
+/// highlight words marked.
+pub fn show_explained(
+    ui: &mut Ui,
+    shown: &[Explained],
+    more: usize,
+    (hl, marks): (&Highlighter, &mut TextMarks),
+) {
     let p = crate::theme::palette_of(ui);
     for e in shown {
         ui.add_space(4.0);
-        ui.label(RichText::new(&e.title).strong());
+        let found = marks.of(hl, &e.title);
+        if found.is_empty() {
+            ui.label(RichText::new(&e.title).strong());
+        } else {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            ui.label(marked_job(&e.title, &found, hl, &font, p.text));
+        }
         ui.add(Label::new(e.why).wrap());
-        ui.add(Label::new(RichText::new(&e.seen).color(p.muted)).wrap());
+        let found = marks.of(hl, &e.seen);
+        let seen: egui::WidgetText = if found.is_empty() {
+            RichText::new(&e.seen).color(p.muted).into()
+        } else {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            marked_job(&e.seen, &found, hl, &font, p.muted).into()
+        };
+        ui.add(Label::new(seen).wrap());
     }
     if more > 0 {
         ui.add_space(4.0);

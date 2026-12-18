@@ -77,12 +77,27 @@ pub fn marked_job(
     font: &FontId,
     color: Color32,
 ) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    append_marked(&mut job, text, marks, hl, font, color);
+    job
+}
+
+/// `text` appended to `job` as [`marked_job`] makes it (after what `job`
+/// holds already, such as a line number).
+pub fn append_marked(
+    job: &mut LayoutJob,
+    text: &str,
+    marks: &[Mark],
+    hl: &Highlighter,
+    font: &FontId,
+    color: Color32,
+) {
     let plain = TextFormat {
         font_id: font.clone(),
         color,
         ..Default::default()
     };
-    let mut job = LayoutJob::default();
+    let first = job.sections.len();
     let mut pos = 0;
     for (range, word) in paint_runs(text.len(), marks) {
         let end = floor_boundary(text, range.end);
@@ -103,10 +118,9 @@ pub fn marked_job(
     if let Some(rest) = text.get(pos..).filter(|p| !p.is_empty()) {
         job.append(rest, 0.0, plain.clone());
     }
-    if job.sections.is_empty() {
+    if job.sections.len() == first {
         job.append(text, 0.0, plain);
     }
-    job
 }
 
 /// `text` for a label: plain rich text when there are no marks, so unmarked
@@ -191,6 +205,40 @@ impl<K: Hash + Eq + Clone> MarkCache<K> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+/// A key that names a text: its hash and its length.
+pub type TextKey = (u64, usize);
+
+/// The [`TextKey`] of `text`.
+pub fn text_key(text: &str) -> TextKey {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(text.as_bytes());
+    (h.finish(), text.len())
+}
+
+/// Marks of texts drawn again and again (a view's labels), matched once per
+/// text and word list: keyed by the text itself.
+#[derive(Debug, Default)]
+pub struct TextMarks {
+    cache: MarkCache<TextKey>,
+}
+
+impl TextMarks {
+    /// The marks of `text` (none without words).
+    pub fn of(&mut self, hl: &Highlighter, text: &str) -> Arc<[Mark]> {
+        if hl.is_empty() {
+            return Arc::from([]);
+        }
+        self.cache.get_or(hl, text_key(text), text)
+    }
+
+    /// `text` for a label, its matches marked.
+    pub fn text(&mut self, ui: &Ui, hl: &Highlighter, text: &str, mono: bool) -> WidgetText {
+        let marks = self.of(hl, text);
+        marked_text(ui, text, &marks, hl, mono)
     }
 }
 

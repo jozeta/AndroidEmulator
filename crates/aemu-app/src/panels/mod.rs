@@ -73,8 +73,9 @@ use crate::pickers::Pick;
 use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
 use crate::widgets::{self, Message, MessageKind, muted};
 use aemu_core::{
-    Command, DeviceClock, DeviceKind, FlowSummary, HighlightWord, Highlighter, HighlightsState,
-    JumpTarget, MatchList, ToolUpdate, TrafficHighlights, UserError, WordKey,
+    Command, DeviceClock, DeviceKind, FlowPart, FlowSummary, HighlightSource, HighlightWord,
+    Highlighter, HighlightsState, JumpTarget, MatchList, ToolUpdate, TrafficHighlights, UserError,
+    WordKey,
 };
 use egui::{Button, Ui, Vec2, vec2};
 use std::collections::HashMap;
@@ -315,6 +316,18 @@ pub struct Tools {
     /// the (epoch, added) of the list they were counted from.
     traffic_added: u64,
     traffic_counted: (u64, u64),
+    /// The Findings matches of this device's flows, and the findings
+    /// (epoch, version) and words they were made for.
+    findings_hl: highlights::Relisted<()>,
+    findings_made: Option<(u64, u64, u64)>,
+    /// Matches the device's traces (into `matches`), and how far: calls
+    /// checked and in all.
+    trace_matcher: traces::TraceMatcher,
+    trace_progress: (usize, usize),
+    /// The App analysis matches, per package, and the report and words
+    /// the shown app's were made for.
+    reports_hl: highlights::Relisted<String>,
+    report_made: Option<(String, usize, u64)>,
 }
 
 /// The most Logcat lines matched with the highlight words per frame.
@@ -366,6 +379,12 @@ impl Default for Tools {
             traffic_hl_stale: true,
             traffic_added: 0,
             traffic_counted: (0, 0),
+            findings_hl: highlights::Relisted::default(),
+            findings_made: None,
+            trace_matcher: traces::TraceMatcher::default(),
+            trace_progress: (0, 0),
+            reports_hl: highlights::Relisted::default(),
+            report_made: None,
         }
     }
 }
@@ -646,6 +665,88 @@ impl Tools {
         self.shell.retain_words(&keys);
         self.shell.set_highlighter(&self.highlighter);
         self.traffic.set_highlighter(&self.highlighter);
+        // The traces' record of what is listed follows the list's own
+        // update (`matches` above).
+        self.trace_matcher.set_words(&self.highlighter);
+        self.frida.set_highlighter(&self.highlighter);
+        self.apps.set_highlighter(&self.highlighter);
+        self.findings_hl.retain_words(&keys);
+        self.reports_hl.retain_words(&keys);
+    }
+
+    /// Lists the Findings of this device's flows again when the findings
+    /// or the words changed: each flow's titles and details, one entry per
+    /// flow and word, the whole source replaced.
+    fn relist_findings(&mut self, id: &str) {
+        let Some(snap) = self.traffic.findings_snapshot() else {
+            return;
+        };
+        let made = (snap.epoch, snap.version, self.highlighter.generation());
+        if self.findings_made == Some(made) {
+            return;
+        }
+        let Some((store, epoch)) = self
+            .traffic
+            .source()
+            .filter(|(_, e)| *e == snap.epoch)
+            .map(|(s, e)| (Arc::clone(s), e))
+        else {
+            return;
+        };
+        self.findings_made = Some(made);
+        let hl = Arc::clone(&self.highlighter);
+        let mut fresh = MatchList::default();
+        if !hl.is_empty() {
+            let time = highlights::clock_now();
+            for flow in store.ids_of_device(id) {
+                let findings = snap.by_flow.get(&flow).map_or(&[][..], Vec::as_slice);
+                let tech = snap.tech.get(&flow).map_or(&[][..], Vec::as_slice);
+                if findings.is_empty() && tech.is_empty() {
+                    continue;
+                }
+                let text = finding_explain::flow_text(findings, tech);
+                fresh.add_text(&hl, HighlightSource::Findings, &time, &text, || {
+                    JumpTarget::Finding { epoch, flow }
+                });
+            }
+        }
+        self.findings_hl
+            .replace((), HighlightSource::Findings, &hl.keys(), fresh);
+    }
+
+    /// Lists the App analysis of the app whose detail shows when its report
+    /// arrived or the words changed: one entry per section and word, that
+    /// package's entries replaced.
+    fn relist_report(&mut self) {
+        let Some(d) = &self.apps.detail else {
+            return;
+        };
+        let Some(report) = d.report.report() else {
+            return;
+        };
+        let made = (
+            d.package.clone(),
+            Arc::as_ptr(report) as usize,
+            self.highlighter.generation(),
+        );
+        if self.report_made.as_ref() == Some(&made) {
+            return;
+        }
+        let hl = Arc::clone(&self.highlighter);
+        let package = d.package.clone();
+        let mut fresh = MatchList::default();
+        let time = highlights::clock_now();
+        for (section, text) in app_report::section_texts(report) {
+            fresh.add_text(&hl, HighlightSource::AppAnalysis, &time, &text, || {
+                JumpTarget::AppReport {
+                    package: package.clone(),
+                    section,
+                }
+            });
+        }
+        self.reports_hl
+            .replace(package, HighlightSource::AppAnalysis, &hl.keys(), fresh);
+        self.report_made = Some(made);
     }
 
     /// The core's Traffic matches (after `Event::HighlightsChanged`); this
@@ -708,6 +809,9 @@ impl Tools {
         .iter()
         .fold(self.traffic_added, |sum, l| sum.saturating_add(l.added()))
         .saturating_add(self.shell.added)
+        .saturating_add(self.findings_hl.added)
+        .saturating_add(self.frida.matches.added)
+        .saturating_add(self.reports_hl.added)
     }
 
     /// This window's own match lists (every source but Traffic).
@@ -718,6 +822,9 @@ impl Tools {
             &self.adb.matches,
         ];
         lists.extend(self.shell.lists());
+        lists.extend(self.findings_hl.lists());
+        lists.extend(self.frida.matches.lists());
+        lists.extend(self.reports_hl.lists());
         lists
     }
 
@@ -743,6 +850,16 @@ impl Tools {
                 || self.shell.lists().iter().any(|l| l.added() > 0)
             {
                 status.push(highlights::SHELL_WHEN.to_string());
+            }
+            let (checked, total) = self.trace_progress;
+            if total > 0 {
+                status.push(format!(
+                    "Traces: {checked} of {total} {} checked",
+                    if total == 1 { "call" } else { "calls" }
+                ));
+            }
+            if !self.reports_hl.is_empty() {
+                status.push(highlights::APP_ANALYSIS_WHEN.to_string());
             }
         }
         if !self.traffic_hl_current() {
@@ -795,8 +912,7 @@ impl Tools {
         id: &str,
         out: &mut Vec<Command>,
     ) -> Result<(), &'static str> {
-        let _ = out;
-        if let Some(why) = self.gone(target) {
+        if let Some(why) = self.gone_in(id, target) {
             return Err(why);
         }
         match target {
@@ -807,17 +923,65 @@ impl Tools {
                 self.traffic.show_flow_part(id, *flow, *part)?;
                 self.open(PanelKind::Traffic);
             }
+            // A finding: its flow, on the inspector's Overview (which
+            // explains its findings).
+            JumpTarget::Finding { flow, .. } => {
+                self.traffic.show_flow_part(id, *flow, FlowPart::Url)?;
+                self.open(PanelKind::Traffic);
+            }
+            JumpTarget::FridaRun { run } => {
+                self.frida.open_run(*run);
+                self.open(PanelKind::Frida);
+            }
+            JumpTarget::TraceCall { trace, index } => {
+                self.frida.traces.show_call(trace, *index);
+                self.open(PanelKind::Frida);
+            }
+            JumpTarget::AppReport { package, section } => {
+                if !self.apps.show_report_section(id, package, *section, out) {
+                    return Err(highlights::APP_NOT_OPENED);
+                }
+                self.open(PanelKind::Apps);
+            }
             _ => return Err(highlights::CANT_JUMP),
         }
         Ok(())
     }
 
-    /// Why a match's place is gone, if it is. Shell and adb are never gone
-    /// (Jump opens the tab); a flow is gone when another store is shown
-    /// than the one it was matched in, or the store dropped it; a source
-    /// without a jump yet says so in place of the button.
+    /// [`gone_in`](Self::gone_in) on device "d" (tests).
+    #[cfg(test)]
     fn gone(&self, target: &JumpTarget) -> Option<&'static str> {
+        self.gone_in("d", target)
+    }
+
+    /// Why a match's place is gone, if it is. Shell and adb are never gone
+    /// (Jump opens the tab); a flow (or a finding's) is gone when another
+    /// store is shown than the one it was matched in, or the store dropped
+    /// it; a Frida run when the tab no longer lists it; a trace call when
+    /// device `id` no longer has its trace; a source without a jump yet
+    /// says so in place of the button.
+    fn gone_in(&self, id: &str, target: &JumpTarget) -> Option<&'static str> {
         match target {
+            JumpTarget::Finding { epoch, flow } => {
+                let kept = self
+                    .traffic
+                    .source()
+                    .filter(|(_, shown)| shown == epoch)
+                    .is_some_and(|(store, _)| store.detail(*flow).is_some());
+                (!kept).then_some(highlights::FLOW_GONE)
+            }
+            JumpTarget::FridaRun { run } => {
+                (!self.frida.has_run(*run)).then_some(highlights::RUN_GONE)
+            }
+            JumpTarget::TraceCall { trace, index } => {
+                let kept = self.traces.as_ref().is_some_and(|t| {
+                    t.0.traces(id).iter().any(|m| {
+                        &m.name == trace && usize::try_from(m.events).is_ok_and(|n| *index < n)
+                    })
+                });
+                (!kept).then_some(highlights::TRACE_GONE)
+            }
+            JumpTarget::AppReport { .. } => None,
             JumpTarget::LogLine { seq } => self
                 .logcat
                 .buffer
@@ -844,7 +1008,7 @@ impl Tools {
         let jump = {
             let mut lists = self.own_matches();
             lists.extend(self.traffic_matches(id));
-            tab.ui(ui, &lists, &status, &|t| self.gone(t), out)
+            tab.ui(ui, &lists, &status, &|t| self.gone_in(id, t), out)
         };
         tab.shown(self.highlights_added());
         self.highlights = tab;
@@ -1339,6 +1503,18 @@ impl Tools {
             shell::Refresh::WaitFor(seconds) => ui
                 .ctx()
                 .request_repaint_after(Duration::from_secs_f64(seconds.max(0.0))),
+        }
+        // The Findings and the shown app's report are listed when they (or
+        // the words) change; the traces a frame's share at a time.
+        self.relist_findings(id);
+        self.relist_report();
+        if let Some(t) = self.traces.clone() {
+            self.trace_progress =
+                self.trace_matcher
+                    .step(&*t.0, id, &self.highlighter, &mut self.matches);
+            if self.trace_progress.0 < self.trace_progress.1 {
+                ui.ctx().request_repaint();
+            }
         }
         let Some(kind) = self.panel else {
             return;
@@ -3808,6 +3984,418 @@ mod tests {
             assert_eq!(t.jump(&to, "d", &mut vec![]), Err(highlights::FLOW_GONE));
             // No store shown at all.
             assert_eq!(Tools::default().gone(&to), Some(highlights::FLOW_GONE));
+        }
+
+        // ---- Findings, Frida, traces and App analysis ----
+
+        use aemu_core::{
+            Finding, FindingKind, FindingsSnapshot, FridaRunState, FridaView, RunId, RunKind,
+            RunUpdate, RunView, ServerHealth, Where,
+        };
+        use traces::testing::{FakeTraces, call};
+
+        /// A finished flow of `device`.
+        fn flow_of(s: &aemu_core::FlowStore, device: &str, host: &str) -> aemu_core::FlowId {
+            let id = flow(s, "GET", host);
+            if device == "d" {
+                return id;
+            }
+            let other = s.begin(
+                aemu_core::NewFlow {
+                    started: aemu_core::OffsetDateTime::from_unix_timestamp(1_800_000_000)
+                        .expect("time"),
+                    device: device.into(),
+                    conn: 2,
+                    method: "GET".into(),
+                    scheme: "http".into(),
+                    host: host.into(),
+                    path: "/x".into(),
+                    protocol: Some(aemu_core::Protocol::Http1),
+                    transport: aemu_core::Transport::Tcp,
+                    origin: aemu_core::Origin::Device,
+                },
+                vec![],
+            );
+            s.respond(other, 200, vec![]);
+            s.finish(other, aemu_core::FlowState::Complete);
+            other
+        }
+
+        fn cleartext() -> Finding {
+            Finding {
+                kind: FindingKind::Cleartext,
+                side: aemu_core::Side::Request,
+                at: Where::Url,
+                rule: "cleartext",
+            }
+        }
+
+        /// A window of device "d" showing store `s` (epoch 3) with findings
+        /// on `flows`, and the word "cleartext".
+        fn findings_tools(s: &Arc<aemu_core::FlowStore>, flows: &[aemu_core::FlowId]) -> Tools {
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(s), 3);
+            t.traffic.set_findings(Arc::new(FindingsSnapshot {
+                epoch: 3,
+                version: 1,
+                by_flow: flows.iter().map(|f| (*f, vec![cleartext()])).collect(),
+                tech: std::collections::HashMap::new(),
+                pending: 0,
+            }));
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            t
+        }
+
+        fn listed_targets(t: &Tools, source: HighlightSource) -> Vec<JumpTarget> {
+            let key = word("cleartext").key();
+            let mut out = vec![];
+            for l in t.own_matches() {
+                if let Some(b) = l.bucket(key, source) {
+                    out.extend(b.entries.iter().map(|e| e.target.clone()));
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn finding_detail_marked_and_listed_per_device() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            let mine = flow_of(&s, "d", "a.test");
+            let theirs = flow_of(&s, "e", "b.test");
+            let mut t = findings_tools(&s, &[mine, theirs]);
+            texts(&mut t, "d");
+            assert_eq!(
+                listed_targets(&t, HighlightSource::Findings),
+                [JumpTarget::Finding {
+                    epoch: 3,
+                    flow: mine
+                }],
+                "only this device's flows"
+            );
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            // Drawn again, and a new snapshot of the same findings: listed
+            // once, counted once.
+            texts(&mut t, "d");
+            let snap = t.traffic.findings_snapshot().expect("findings");
+            t.traffic.set_findings(Arc::new(FindingsSnapshot {
+                version: 2,
+                by_flow: snap.by_flow.clone(),
+                tech: snap.tech.clone(),
+                ..*snap
+            }));
+            texts(&mut t, "d");
+            assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), 1);
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            // The Overview's finding title is marked.
+            let (shown, more) = finding_explain::explain(&[cleartext()]);
+            let hl = Arc::clone(&t.highlighter);
+            let mut marks = marks::TextMarks::default();
+            let ctx = egui::Context::default();
+            let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+                finding_explain::show_explained(ui, &shown, more, (&hl, &mut marks));
+            });
+            o.textures_delta.clear();
+            let marked = app_report::tests::marked_in(&o.shapes);
+            assert_eq!(marked, ["Cleartext"], "{marked:?}");
+        }
+
+        #[test]
+        fn jump_to_finding_shows_flow_overview() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            let id = flow_of(&s, "d", "a.test");
+            let mut t = findings_tools(&s, &[id]);
+            t.traffic.set_mode(TrafficMode::Findings);
+            t.traffic.inspector.show_part(id, InspectTab::Headers, None);
+            let to = JumpTarget::Finding { epoch: 3, flow: id };
+            assert_eq!(t.gone(&to), None);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Traffic));
+            assert_eq!(t.traffic.mode(), TrafficMode::Flows);
+            assert_eq!(
+                t.traffic.selected_ids(),
+                &std::collections::BTreeSet::from([id])
+            );
+            assert_eq!(t.traffic.inspector.tab, InspectTab::Overview);
+            // Another store shown: gone.
+            let gone = JumpTarget::Finding { epoch: 2, flow: id };
+            assert_eq!(t.gone(&gone), Some(highlights::FLOW_GONE));
+        }
+
+        fn frida_view(runs: Vec<RunView>) -> FridaView {
+            FridaView {
+                support: Ok(aemu_core::FridaAbi::Arm64),
+                installed: None,
+                on_device: false,
+                server: ServerHealth::Stopped,
+                runs,
+            }
+        }
+
+        fn run_view(id: u64, package: &str) -> RunView {
+            RunView {
+                run: RunId(id),
+                package: package.into(),
+                kind: RunKind::Unpin,
+                started: aemu_core::OffsetDateTime::UNIX_EPOCH,
+                spawned: None,
+                ended: None,
+                state: FridaRunState::Running,
+                hooked: vec![],
+                missing: vec![],
+                hits: 0,
+                events: 0,
+                dropped: 0,
+                too_long: 0,
+                errors: 0,
+            }
+        }
+
+        #[test]
+        fn frida_run_texts_listed_and_jump_opens_details() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            t.frida
+                .on_view(frida_view(vec![run_view(5, "com.example.app")]));
+            assert!(listed_targets(&t, HighlightSource::Frida).is_empty());
+            // A bypassed host and a script error name the word.
+            t.frida.on_run(
+                RunId(5),
+                RunUpdate::Hit {
+                    what: "okhttp".into(),
+                    host: Some("cleartext.example\u{202e}".into()),
+                },
+            );
+            t.frida
+                .on_run(RunId(5), RunUpdate::ScriptError("cleartext refused".into()));
+            assert_eq!(
+                listed_targets(&t, HighlightSource::Frida),
+                [JumpTarget::FridaRun { run: RunId(5) }],
+                "one entry per run and word"
+            );
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            // A trace batch changes no text: nothing listed again.
+            t.frida.on_run(RunId(5), RunUpdate::Trace(vec![]));
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            // The snippet is plain.
+            let key = word("cleartext").key();
+            let lists = t.own_matches();
+            let e = lists
+                .iter()
+                .find_map(|l| l.bucket(key, HighlightSource::Frida))
+                .and_then(|b| b.entries.front())
+                .expect("listed");
+            assert!(!e.snippet.shown(true).text.contains('\u{202e}'));
+            // Jump opens the tab with the run's details open.
+            let to = JumpTarget::FridaRun { run: RunId(5) };
+            assert_eq!(t.gone(&to), None);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Frida));
+            assert!(t.frida.is_open(RunId(5)));
+            // The details show the hosts and the error, marked.
+            let ctx = egui::Context::default();
+            let mut marked = vec![];
+            for _ in 0..2 {
+                let input = crate::panels::table::testing::input((440.0, 1400.0), vec![]);
+                let mut o = ctx.run_ui(input, |ui| {
+                    t.ui(ui, "d", DeviceKind::Research, 1.0, &mut vec![]);
+                });
+                o.textures_delta.clear();
+                marked = app_report::tests::marked_in(&o.shapes);
+            }
+            assert!(marked.len() >= 2, "{marked:?}");
+            // A run no longer listed: gone, and its matches go.
+            t.frida.on_view(frida_view(vec![]));
+            assert_eq!(t.gone(&to), Some(highlights::RUN_GONE));
+            assert!(listed_targets(&t, HighlightSource::Frida).is_empty());
+        }
+
+        fn traced(calls: usize) -> (Arc<FakeTraces>, Tools) {
+            let calls = (0..calls)
+                .map(|i| call(&format!("a.B.n{i}"), &["cleartext"], None))
+                .collect();
+            let fake = Arc::new(FakeTraces::with_device("t1", calls));
+            let t = Tools {
+                traces: Some(traces::SharedTraces(fake.clone())),
+                ..Tools::default()
+            };
+            (fake, t)
+        }
+
+        #[test]
+        fn jump_to_trace_call_pages_and_selects() {
+            let (fake, mut t) = traced(1_200);
+            // A filter that hides the call is cleared by the jump.
+            t.frida.traces.filter = "nothing like it".into();
+            let to = JumpTarget::TraceCall {
+                trace: "t1".into(),
+                index: 700,
+            };
+            assert_eq!(t.gone(&to), None);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Frida));
+            let ctx = egui::Context::default();
+            for _ in 0..2 {
+                let input = crate::panels::table::testing::input((440.0, 900.0), vec![]);
+                let mut o = ctx.run_ui(input, |ui| t.frida.traces.ui(ui, "d", &*fake, 1.0));
+                o.textures_delta.clear();
+            }
+            assert_eq!(
+                t.frida.traces.selected_row().map(|e| e.api.as_str()),
+                Some("a.B.n700")
+            );
+            assert_eq!(t.frida.traces.filter, "");
+        }
+
+        #[test]
+        fn jump_to_dropped_trace_shows_gone() {
+            let (_fake, mut t) = traced(10);
+            let dropped = JumpTarget::TraceCall {
+                trace: "t0".into(),
+                index: 3,
+            };
+            assert_eq!(t.gone(&dropped), Some(highlights::TRACE_GONE));
+            assert_eq!(
+                t.jump(&dropped, "d", &mut vec![]),
+                Err(highlights::TRACE_GONE)
+            );
+            assert_eq!(t.panel, None);
+            // A call past the trace's end, and no trace source at all.
+            let past = JumpTarget::TraceCall {
+                trace: "t1".into(),
+                index: 10,
+            };
+            assert_eq!(t.gone(&past), Some(highlights::TRACE_GONE));
+            let kept = JumpTarget::TraceCall {
+                trace: "t1".into(),
+                index: 9,
+            };
+            assert_eq!(t.gone(&kept), None);
+            assert_eq!(Tools::default().gone(&kept), Some(highlights::TRACE_GONE));
+        }
+
+        #[test]
+        fn traces_are_listed_a_frame_at_a_time_with_their_status() {
+            let (_fake, mut t) = traced(4_500);
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            texts(&mut t, "d");
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == "Traces: 4000 of 4500 calls checked"),
+                "{:?}",
+                t.highlight_status()
+            );
+            texts(&mut t, "d");
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == "Traces: 4500 of 4500 calls checked")
+            );
+            let key = word("cleartext").key();
+            let b = t
+                .matches
+                .bucket(key, HighlightSource::Frida)
+                .expect("listed");
+            assert_eq!(b.entries.len() as u64 + b.more, 4_500);
+        }
+
+        #[test]
+        fn new_report_replaces_its_package_entries() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            let mut out = vec![];
+            t.apps.open_detail("d", "com.example.app", &mut out);
+            let ask = |t: &mut Tools| {
+                let d = t.apps.detail.as_mut().expect("detail");
+                d.report.state = app_report::ReportState::Idle;
+                d.report.request(&mut vec![]);
+                d.report.request
+            };
+            let id = ask(&mut t);
+            t.apply(ToolUpdate::AppReport {
+                id,
+                package: Some("com.example.app".into()),
+                report: Arc::new(app_report::tests::report()),
+            });
+            texts(&mut t, "d");
+            // "Cleartext HTTP (manifest)" is in the Manifest section.
+            let manifest = JumpTarget::AppReport {
+                package: "com.example.app".into(),
+                section: aemu_core::ReportSection::Manifest,
+            };
+            assert_eq!(
+                listed_targets(&t, HighlightSource::AppAnalysis),
+                std::slice::from_ref(&manifest)
+            );
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == highlights::APP_ANALYSIS_WHEN)
+            );
+            // A new report of the same app replaces its entries.
+            let mut r = app_report::tests::report();
+            r.permissions[0].name = "com.example.CLEARTEXT_OK".into();
+            let id = ask(&mut t);
+            t.apply(ToolUpdate::AppReport {
+                id,
+                package: Some("com.example.app".into()),
+                report: Arc::new(r),
+            });
+            texts(&mut t, "d");
+            let mut listed = listed_targets(&t, HighlightSource::AppAnalysis);
+            listed.sort_by_key(|t| format!("{t:?}"));
+            let permissions = JumpTarget::AppReport {
+                package: "com.example.app".into(),
+                section: aemu_core::ReportSection::Permissions,
+            };
+            assert_eq!(listed, [manifest.clone(), permissions]);
+            assert_eq!(
+                t.tab_label(PanelKind::Highlights),
+                "Highlights 2",
+                "only the new one counts"
+            );
+            // Jump opens Apps, the app's detail and the section.
+            assert_eq!(t.gone(&manifest), None);
+            assert_eq!(t.jump(&manifest, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Apps));
+            assert_eq!(
+                t.apps.detail.as_ref().map(|d| d.report.pending_section),
+                Some(Some(aemu_core::ReportSection::Manifest))
+            );
+        }
+
+        #[test]
+        fn trace_and_report_text_stays_plain() {
+            let e = call(
+                "a.\u{202e}B\x1b[31m",
+                &["cleartext\u{200f}\x07"],
+                Some("x\ny"),
+            );
+            let text = traces::call_text(&e);
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200f}'),
+                "{text:?}"
+            );
+            let hl = Arc::new(Highlighter::compile(&[word("cleartext")], 1).0);
+            let mut list = MatchList::default();
+            let mut m = traces::TraceMatcher::default();
+            let fake = FakeTraces::with_device("t1", vec![e]);
+            assert_eq!(m.step(&fake, "d", &hl, &mut list), (1, 1));
+            let b = list
+                .bucket(word("cleartext").key(), HighlightSource::Frida)
+                .expect("listed");
+            let shown = b.entries[0].snippet.shown(true).text;
+            assert!(
+                !shown
+                    .chars()
+                    .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200f}'),
+                "{shown:?}"
+            );
         }
     }
 }

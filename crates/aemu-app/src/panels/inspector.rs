@@ -25,7 +25,7 @@ use super::imagepreview::PreviewJob;
 use super::lines::fixed_row;
 use super::logbuffer::{Hit, hits_of};
 use super::logcat::message_job;
-use super::marks::{MarkCache, marked_text};
+use super::marks::{MarkCache, TextMarks, marked_text};
 use super::wsview::WsView;
 use crate::model::format_bytes;
 use crate::theme;
@@ -814,6 +814,8 @@ pub struct Inspector {
     pub highlighter: Arc<aemu_core::Highlighter>,
     /// The marks of the lines drawn (the request line, headers, body, raw).
     line_marks: MarkCache<LineKey>,
+    /// The marks of the Overview's finding texts.
+    text_marks: TextMarks,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -862,6 +864,7 @@ impl Default for Inspector {
             h2: None,
             highlighter: Arc::new(aemu_core::Highlighter::empty()),
             line_marks: MarkCache::new(),
+            text_marks: TextMarks::default(),
             #[cfg(test)]
             work: Work::default(),
         }
@@ -1446,6 +1449,7 @@ impl Inspector {
                             system_trusted,
                             &p,
                             (&self.findings, &self.technologies),
+                            (&self.highlighter, &mut self.text_marks),
                         );
                     });
             }
@@ -2695,6 +2699,7 @@ fn overview(
     system_trusted: bool,
     p: &theme::Palette,
     (findings, technologies): (&[aemu_core::Finding], &[aemu_core::Finding]),
+    marks: (&aemu_core::Highlighter, &mut TextMarks),
 ) {
     let s = &d.summary;
     let plain = |t: &str| sanitize_line(&truncate(t, ROW_CHARS), false);
@@ -2751,7 +2756,7 @@ fn overview(
         ui.add_space(6.0);
         ui.label(RichText::new("Findings").strong());
         let (shown, more) = super::finding_explain::explain(findings);
-        super::finding_explain::show_explained(ui, &shown, more);
+        super::finding_explain::show_explained(ui, &shown, more, marks);
     }
     if let Some(line) = technologies_line(technologies) {
         ui.add(Label::new(RichText::new(line).color(p.muted)).wrap());
@@ -4556,7 +4561,15 @@ mod tests {
             let input = table::testing::input((900.0, 600.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                overview(ui, &detail, 34, false, &p, (&[], &[]));
+                overview(
+                    ui,
+                    &detail,
+                    34,
+                    false,
+                    &p,
+                    (&[], &[]),
+                    (&aemu_core::Highlighter::empty(), &mut TextMarks::default()),
+                );
             });
             output.textures_delta.clear();
             texts = output
@@ -4633,7 +4646,15 @@ mod tests {
             let input = table::testing::input((900.0, 1200.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                overview(ui, &detail, 34, false, &p, (&list, &[]));
+                overview(
+                    ui,
+                    &detail,
+                    34,
+                    false,
+                    &p,
+                    (&list, &[]),
+                    (&aemu_core::Highlighter::empty(), &mut TextMarks::default()),
+                );
             });
             output.textures_delta.clear();
             texts = output
@@ -4667,7 +4688,15 @@ mod tests {
             let input = table::testing::input((900.0, 1200.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                overview(ui, &detail, 34, false, &p, (&[], &[]));
+                overview(
+                    ui,
+                    &detail,
+                    34,
+                    false,
+                    &p,
+                    (&[], &[]),
+                    (&aemu_core::Highlighter::empty(), &mut TextMarks::default()),
+                );
             });
             output.textures_delta.clear();
             texts = output
@@ -4729,7 +4758,15 @@ mod tests {
             let input = table::testing::input((900.0, 1200.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                overview(ui, &detail, 34, false, &p, (&[], &list));
+                overview(
+                    ui,
+                    &detail,
+                    34,
+                    false,
+                    &p,
+                    (&[], &list),
+                    (&aemu_core::Highlighter::empty(), &mut TextMarks::default()),
+                );
             });
             output.textures_delta.clear();
             texts = output

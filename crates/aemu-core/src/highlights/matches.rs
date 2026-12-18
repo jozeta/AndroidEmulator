@@ -80,7 +80,7 @@ impl HighlightSource {
 }
 
 /// The part of a flow a match is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlowPart {
     Url,
     RequestHeaders,
@@ -102,7 +102,7 @@ impl FlowPart {
 }
 
 /// The section of an app's report a match is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReportSection {
     Manifest,
     Permissions,
@@ -111,7 +111,7 @@ pub enum ReportSection {
 }
 
 /// Where Jump goes. Strings are cut to their caps when an entry is pushed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum JumpTarget {
     LogLine {
         seq: u64,

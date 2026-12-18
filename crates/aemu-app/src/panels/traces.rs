@@ -9,10 +9,16 @@
 //! cut, never formatted as markup.
 
 use super::listnav::ListNav;
+use super::marks::TextMarks;
 use super::table::{self, Col, Spec, mono};
 use crate::widgets::{muted, truncate};
-use aemu_core::{Preset, TraceEvent, TraceMeta, TraceStore, sanitize_line};
+use aemu_core::{
+    HighlightSource, Highlighter, JumpTarget, MatchList, Preset, TraceEvent, TraceMeta, TraceStore,
+    WordKey, sanitize_line,
+};
 use egui::{ComboBox, Id, Label, RichText, TextEdit, Ui, vec2};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Calls in one page of the table.
 pub const PAGE_ROWS: usize = 500;
@@ -115,6 +121,166 @@ struct Scan {
     page: usize,
 }
 
+/// Bytes of call text matched with the highlight words per frame at most
+/// (a chunk of long calls ends sooner).
+const MATCH_WORK: usize = 1 << 20;
+/// Most records of earlier word lists kept per trace (see [`TraceMatcher`]).
+const MAX_LISTED: usize = 8;
+
+/// A call as the highlight words see it, as `trace_query` reads it: the
+/// API, the arguments and the return value, each made plain and cut as the
+/// selected call's text shows it.
+pub fn call_text(e: &TraceEvent) -> String {
+    let args: Vec<String> = e.args.iter().map(|a| plain(a, DETAIL_CHARS)).collect();
+    let mut text = format!("{}({})", plain(&e.api, DETAIL_CHARS), args.join(", "));
+    if let Some(r) = &e.ret {
+        text.push_str(" → ");
+        text.push_str(&plain(r, DETAIL_CHARS));
+    }
+    text
+}
+
+/// Calls of a trace listed by earlier word lists: those below `end` (and
+/// not below an earlier record's) were listed for `words`.
+#[derive(Debug)]
+struct Listed {
+    end: usize,
+    words: Vec<WordKey>,
+}
+
+/// How far one trace is matched.
+#[derive(Debug, Default)]
+struct TraceProgress {
+    /// Calls matched with the current words, from the trace's start.
+    checked: usize,
+    /// What earlier word lists listed past `checked`, ascending by `end`.
+    listed: Vec<Listed>,
+}
+
+/// Lists the highlight words' matches in a device's traces (the Highlights
+/// tab's Frida source): each trace from where it was left, at most
+/// [`SCAN_CHUNK`] calls and [`MATCH_WORK`] bytes a frame over all of them.
+/// A trace only grows, so its new calls are matched as they come. After a
+/// word change every call is matched again, but a call listed before isn't
+/// listed again for a word it was listed for; a colour or order change
+/// matches nothing again.
+#[derive(Debug, Default)]
+pub struct TraceMatcher {
+    /// The generation and words the progress was made with.
+    words: Option<(u64, Vec<WordKey>)>,
+    traces: HashMap<String, TraceProgress>,
+}
+
+impl TraceMatcher {
+    /// The words changed (called with the list's own update, so what is
+    /// recorded as listed always agrees with the list).
+    pub fn set_words(&mut self, hl: &Highlighter) {
+        let generation = hl.generation();
+        let mut keys = hl.keys();
+        keys.sort_unstable();
+        let old = match self.words.take() {
+            Some((g, old)) if g == generation || old == keys => {
+                self.words = Some((generation, keys));
+                return;
+            }
+            Some((_, old)) => old,
+            None => Vec::new(),
+        };
+        for p in self.traces.values_mut() {
+            let mut listed = Vec::with_capacity(p.listed.len() + 1);
+            if p.checked > 0 {
+                listed.push(Listed {
+                    end: p.checked,
+                    words: old.clone(),
+                });
+            }
+            for l in std::mem::take(&mut p.listed) {
+                if l.end > p.checked {
+                    listed.push(Listed {
+                        end: l.end,
+                        words: l.words.into_iter().filter(|w| old.contains(w)).collect(),
+                    });
+                }
+            }
+            // The oldest records go first; what they listed is listed again.
+            while listed.len() > MAX_LISTED {
+                let gone = listed.remove(0);
+                if let Some(next) = listed.first_mut() {
+                    next.words.retain(|w| gone.words.contains(w));
+                }
+            }
+            p.listed = listed;
+            p.checked = 0;
+        }
+        self.words = Some((generation, keys));
+    }
+
+    /// Matches the next calls of `device`'s traces into `list`; returns the
+    /// calls checked and in all (for "Traces: N of M calls checked").
+    pub fn step(
+        &mut self,
+        src: &dyn TraceSource,
+        device: &str,
+        hl: &Highlighter,
+        list: &mut MatchList,
+    ) -> (usize, usize) {
+        self.set_words(hl);
+        let metas = src.traces(device);
+        self.traces
+            .retain(|name, _| metas.iter().any(|m| &m.name == name));
+        let (mut calls, mut work) = (SCAN_CHUNK, MATCH_WORK);
+        let (mut checked, mut total) = (0, 0);
+        for m in &metas {
+            let n = scan_total(m);
+            total += n;
+            if hl.is_empty() {
+                checked += n;
+                continue;
+            }
+            let p = self.traces.entry(m.name.clone()).or_default();
+            if p.checked < n && calls > 0 && work > 0 {
+                let from = p.checked;
+                let chunk = src.page(device, &m.name, from, calls.min(n - from));
+                if chunk.is_empty() {
+                    // Gone or smaller than it said: counts as checked.
+                    p.checked = n;
+                }
+                for (i, e) in chunk.iter().enumerate() {
+                    if calls == 0 || work == 0 {
+                        break;
+                    }
+                    let index = from + i;
+                    let text = call_text(e);
+                    calls -= 1;
+                    work = work.saturating_sub(text.len().max(1));
+                    let except = p
+                        .listed
+                        .iter()
+                        .find(|l| index < l.end)
+                        .map_or(&[][..], |l| l.words.as_slice());
+                    let hits = hl.word_hits(&text);
+                    list.add_hits(
+                        HighlightSource::Frida,
+                        &clock(e.at_ms),
+                        &text,
+                        &hits,
+                        except,
+                        || JumpTarget::TraceCall {
+                            trace: m.name.clone(),
+                            index,
+                        },
+                    );
+                    p.checked = index + 1;
+                }
+                let done = p.checked;
+                p.listed.retain(|l| l.end > done);
+            }
+            checked += p.checked.min(n);
+        }
+        (checked, total)
+    }
+}
+
 /// The trace view's state (kept while the panel is closed).
 #[derive(Debug, Default)]
 pub struct TraceView {
@@ -131,6 +297,13 @@ pub struct TraceView {
     /// The filtered trace's matches (`None` without a filter).
     scan: Option<Scan>,
     nav: ListNav,
+    /// The highlight words the cells and the selected call are marked with.
+    hl: Option<Arc<Highlighter>>,
+    marks: TextMarks,
+    /// A jump's row on its page, selected once the page is read.
+    pending_row: Option<usize>,
+    /// The row to scroll to in the next pass.
+    scroll_to: Option<usize>,
 }
 
 /// A value from the trace as one plain, cut line.
@@ -222,6 +395,33 @@ impl TraceView {
     /// The selected call.
     pub fn selected_row(&self) -> Option<&TraceEvent> {
         self.nav.selected.and_then(|i| self.rows.get(i))
+    }
+
+    /// The highlight words to mark the cells and the selected call with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.hl = Some(Arc::clone(hl));
+    }
+
+    /// Shows call `index` of the device's trace `name` (a jump): the trace,
+    /// its page without a filter (which could hide it), the call selected
+    /// once the page is read.
+    pub fn show_call(&mut self, name: &str, index: usize) {
+        self.selected = Some(TraceKey::Device(name.to_owned()));
+        self.filter.clear();
+        self.scan = None;
+        self.page = index / PAGE_ROWS;
+        self.pending_row = Some(index % PAGE_ROWS);
+    }
+
+    /// The jump's row, once its page is read.
+    fn take_pending_row(&mut self) {
+        let Some(row) = self.pending_row.take() else {
+            return;
+        };
+        if row < self.rows.len() {
+            self.nav.selected = Some(row);
+            self.scroll_to = Some(row);
+        }
     }
 
     /// Picks the trace to show: the one chosen if it still exists, else
@@ -384,6 +584,7 @@ impl TraceView {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(after));
         }
+        self.take_pending_row();
         // The pager above the table and the selected call below it, both in
         // the view's own height: the table takes what is left.
         self.pager(ui, &meta);
@@ -397,7 +598,13 @@ impl TraceView {
         self.table(ui, id, (rest - detail - framing).max(TABLE_MIN));
         if let Some(e) = selected {
             ui.add_space(4.0);
-            crate::dialogs::text_box(ui, &detail_text(&e), "frida-trace-detail", detail);
+            let text = detail_text(&e);
+            let hl = self
+                .hl
+                .clone()
+                .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+            let marks = self.marks.of(&hl, &text);
+            crate::dialogs::text_box_marked(ui, &text, "frida-trace-detail", detail, (&hl, &marks));
         }
     }
 
@@ -483,9 +690,14 @@ impl TraceView {
             keyboard: false,
             scroll_top: false,
             scroll_bottom: false,
-            scroll_row: None,
+            scroll_row: self.scroll_to.take(),
         };
         let rows = &self.rows;
+        let hl = self
+            .hl
+            .clone()
+            .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+        let marks = &mut self.marks;
         let mut nav = std::mem::take(&mut self.nav);
         let out = ui
             .allocate_ui(vec2(ui.available_width(), height), |ui| {
@@ -508,7 +720,13 @@ impl TraceView {
                                 .map(|r| plain(r, CELL_CHARS))
                                 .unwrap_or_default(),
                         };
-                        ui.add(Label::new(mono(text)).truncate());
+                        // The API, arguments and return value carry the
+                        // highlight words (matched once per text).
+                        if col >= 2 {
+                            ui.add(Label::new(marks.text(ui, &hl, &text, true)).truncate());
+                        } else {
+                            ui.add(Label::new(mono(text)).truncate());
+                        }
                     },
                     |row, col| {
                         let e = rows.get(row)?;
@@ -1181,5 +1399,78 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn words(patterns: &[&str], generation: u64) -> Highlighter {
+        let words: Vec<aemu_core::HighlightWord> = patterns
+            .iter()
+            .map(|p| aemu_core::HighlightWord {
+                pattern: (*p).to_owned(),
+                regex: false,
+                match_case: false,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        Highlighter::compile(&words, generation).0
+    }
+
+    fn listed(list: &MatchList, hl: &Highlighter, word: usize) -> Vec<usize> {
+        let key = hl.keys()[word];
+        list.bucket(key, HighlightSource::Frida)
+            .map(|b| {
+                b.entries
+                    .iter()
+                    .filter_map(|e| match &e.target {
+                        JumpTarget::TraceCall { index, .. } => Some(*index),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn trace_matcher_resumes_in_chunks() {
+        let calls = (0..5_000)
+            .map(|i| {
+                let api = if i % 1000 == 0 { "a.Needle.x" } else { "a.B.c" };
+                call(api, &[&format!("arg{i}")], Some("ok"))
+            })
+            .collect();
+        let src = FakeTraces::with_device("t1", calls);
+        let hl = words(&["needle"], 1);
+        let mut m = TraceMatcher::default();
+        let mut list = MatchList::default();
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (2_000, 5_000));
+        assert_eq!(listed(&list, &hl, 0), [0, 1_000]);
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (4_000, 5_000));
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (5_000, 5_000));
+        assert_eq!(listed(&list, &hl, 0), [0, 1_000, 2_000, 3_000, 4_000]);
+        // Done: nothing is read again until the trace grows.
+        src.reads.lock().unwrap().clear();
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (5_000, 5_000));
+        assert!(src.reads.lock().unwrap().is_empty());
+        // A colour change matches nothing again.
+        let again = words(&["needle"], 2);
+        assert_eq!(m.step(&src, "d", &again, &mut list), (5_000, 5_000));
+        assert!(src.reads.lock().unwrap().is_empty());
+        // A word added: every call is matched again, the old word's calls
+        // aren't listed twice.
+        let more = words(&["needle", "arg4999"], 3);
+        m.set_words(&more);
+        while m.step(&src, "d", &more, &mut list).0 < 5_000 {}
+        assert_eq!(listed(&list, &more, 0), [0, 1_000, 2_000, 3_000, 4_000]);
+        assert_eq!(listed(&list, &more, 1), [4_999]);
+        // Long calls end a frame's chunk sooner (the bytes matched count).
+        let long = "x".repeat(DETAIL_CHARS);
+        let l = long.as_str();
+        let calls = (0..2_000).map(|_| call("a.B.c", &[l; 4], None)).collect();
+        let src = FakeTraces::with_device("t2", calls);
+        let mut m = TraceMatcher::default();
+        let (checked, total) = m.step(&src, "d", &hl, &mut MatchList::default());
+        assert_eq!(total, 2_000);
+        assert!(checked < 2_000 && checked > 0, "{checked}");
     }
 }

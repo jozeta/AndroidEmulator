@@ -9,8 +9,8 @@ use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, AppDetail, AppReport, Command, DeviceKind, PackageInfo, ToolCommand, UserError,
-    backup_key, keys, valid_package_name,
+    AppAction, AppDetail, AppReport, Command, DeviceKind, Highlighter, PackageInfo, ReportSection,
+    ToolCommand, UserError, backup_key, keys, valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
 use std::path::PathBuf;
@@ -59,6 +59,8 @@ pub struct AppsView {
     pub backup_asked: Option<String>,
     /// The reports of APK files chosen on this computer, one window each.
     pub file_reports: Vec<ReportView>,
+    /// The highlight words the reports are marked with.
+    hl: Option<Arc<Highlighter>>,
 }
 
 impl AppsView {
@@ -152,6 +154,9 @@ impl AppsView {
         }
         let mut view = DetailView::new(package);
         view.report.device = id.to_owned();
+        if let Some(hl) = &self.hl {
+            view.report.set_highlighter(hl);
+        }
         self.detail = Some(view);
         out.push(Command::Tool {
             id: id.to_string(),
@@ -165,8 +170,43 @@ impl AppsView {
             self.file_reports.remove(0);
         }
         let mut view = ReportView::for_file(id, path);
+        if let Some(hl) = &self.hl {
+            view.set_highlighter(hl);
+        }
         view.request(out);
         self.file_reports.push(view);
+    }
+
+    /// The highlight words to mark the reports with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.hl = Some(Arc::clone(hl));
+        if let Some(d) = &mut self.detail {
+            d.report.set_highlighter(hl);
+        }
+        for v in &mut self.file_reports {
+            v.set_highlighter(hl);
+        }
+    }
+
+    /// Shows the app analysis of `package` with `section` open (a jump):
+    /// its detail view, opened first if another app's (or none) shows.
+    pub fn show_report_section(
+        &mut self,
+        id: &str,
+        package: &str,
+        section: ReportSection,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        if self.detail.as_ref().is_none_or(|d| d.package != package) {
+            self.open_detail(id, package, out);
+        }
+        match &mut self.detail {
+            Some(d) if d.package == package => {
+                d.open_section(section);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The analysis with request id `id` answered: only the view that asked
