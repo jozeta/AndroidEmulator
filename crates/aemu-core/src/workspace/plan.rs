@@ -77,8 +77,10 @@ pub enum StepKind {
     Boot { snapshot: Option<String> },
     /// Load the snapshot on the running device (off by default).
     LoadSnapshot(String),
-    /// Install the CA certificate on the device.
-    InstallCa,
+    /// Install the CA certificate of identity `identity` (its id) on the
+    /// device: exactly that one, the one the step's text names (`None` only
+    /// on a step that can't run).
+    InstallCa { identity: Option<String> },
     /// Turn the device's proxy on.
     ProxyOn,
     /// Show this traffic part read-only.
@@ -96,6 +98,11 @@ pub struct ReopenStep {
     /// `Err(reason)`: shown, can't be ticked.
     pub enabled: Result<(), String>,
     pub note: Option<String>,
+    /// The index in `ReopenPlan::steps` of a step this one needs ticked:
+    /// the CA install that names the workspace's identity needs the
+    /// Identity step. When that step is unticked, `install_step_for` gives
+    /// the install step to show instead.
+    pub depends_on: Option<usize>,
 }
 
 /// What opening a workspace would do.
@@ -110,10 +117,39 @@ pub struct ReopenPlan {
     /// Other devices of the recorded kind: id, name and differences.
     pub candidates: Vec<(String, String, Vec<String>)>,
     pub steps: Vec<ReopenStep>,
+    /// The CA install with and without the Identity step, when it depends
+    /// on it (see `install_step_for`).
+    pub ca_variants: Option<Box<CaVariants>>,
+}
+
+/// The two forms of the CA install step when it depends on the Identity
+/// step: installing the workspace's identity (Identity ticked), or the
+/// device's own one with decision 7's note (Identity unticked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaVariants {
+    pub with_identity: ReopenStep,
+    pub without_identity: ReopenStep,
+}
+
+/// The CA install step as it reads with the Identity step ticked or not:
+/// its text names the identity it would really install. `None` when the
+/// plan has no CA install step. Pure.
+pub fn install_step_for(plan: &ReopenPlan, identity_ticked: bool) -> Option<ReopenStep> {
+    match &plan.ca_variants {
+        Some(v) if identity_ticked => Some(v.with_identity.clone()),
+        Some(v) => Some(v.without_identity.clone()),
+        None => plan
+            .steps
+            .iter()
+            .find(|s| matches!(s.kind, StepKind::InstallCa { .. }))
+            .cloned(),
+    }
 }
 
 /// The reason a device step can't run without a device.
 pub const CHOOSE_DEVICE: &str = "Choose a device first";
+/// The reason a step can't run for a workspace that records no device.
+pub const NO_DEVICE: &str = "This workspace has no device; only its saved traffic opens";
 /// The reason a CA install isn't offered on Play Store devices.
 pub const PLAY_STORE_CA: &str =
     "Install the certificate in Android's settings on Play Store devices";
@@ -264,28 +300,31 @@ pub fn build_plan(
         None => recorded_avd,
     };
     let on_recorded = chosen.is_some_and(|a| recorded.is_some_and(|d| d.avd_id == a.id));
-    let need_device: Result<(), String> = match chosen {
-        Some(_) => Ok(()),
-        None => Err(CHOOSE_DEVICE.to_owned()),
+    let need_device: Result<(), String> = match (chosen, recorded) {
+        (Some(_), _) => Ok(()),
+        (None, Some(_)) => Err(CHOOSE_DEVICE.to_owned()),
+        (None, None) => Err(NO_DEVICE.to_owned()),
     };
 
     let mut steps = Vec::new();
+    let mut ca_variants = None;
     // `record`: ticked in a local workspace; `changes`: changes the device
     // or global settings, so never ticked in an imported one.
-    let mut push = |kind: StepKind,
-                    text: String,
-                    record: bool,
-                    changes: bool,
-                    enabled: Result<(), String>,
-                    note: Option<String>| {
+    let mk = |kind: StepKind,
+              text: String,
+              record: bool,
+              changes: bool,
+              enabled: Result<(), String>,
+              note: Option<String>| {
         let checked = enabled.is_ok() && record && !(imported && changes);
-        steps.push(ReopenStep {
+        ReopenStep {
             kind,
             text,
             checked,
             enabled,
             note,
-        });
+            depends_on: None,
+        }
     };
 
     // (a) Settings that don't need the device, each only when it differs.
@@ -293,39 +332,41 @@ pub fn build_plan(
     if m.proxy.upstream != current_upstream
         || m.proxy.accept_invalid_upstream != f.proxy.accept_invalid_upstream
     {
-        push(
+        steps.push(mk(
             StepKind::Upstream,
             upstream_text(m, &f.proxy),
             true,
             true,
             need_device.clone(),
             None,
-        );
+        ));
     }
     if s.rules != f.rules {
-        push(
+        steps.push(mk(
             StepKind::Rules,
             rules_text(s.rules.len(), f.rules.len()),
             true,
             true,
             need_device.clone(),
             None,
-        );
+        ));
     }
     if s.intercept != f.intercept {
-        push(
+        steps.push(mk(
             StepKind::Intercept,
             "Use the workspace's Intercept settings (Intercept stays off)".to_owned(),
             true,
             true,
             need_device.clone(),
             None,
-        );
+        ));
     }
 
     // (b) to (e) are for the recorded device; a workspace without one has
     // none of them.
     let ws_identity = workspace_identity(m, f);
+    // Where the Identity step that assigns a usable identity is.
+    let mut identity_step = None;
     if recorded.is_some() {
         // (b) The certificate identity, unless the device uses it already.
         if let (Some(result), Some(r)) = (&ws_identity, &m.identity) {
@@ -342,14 +383,17 @@ pub fn build_plan(
                     Ok(_) => need_device.clone(),
                     Err(reason) => Err(reason.clone()),
                 };
-                push(
+                if result.is_ok() {
+                    identity_step = Some(steps.len());
+                }
+                steps.push(mk(
                     StepKind::Identity,
                     format!("Use the certificate identity {name}"),
                     true,
                     true,
                     enabled,
                     None,
-                );
+                ));
             }
         }
 
@@ -361,14 +405,14 @@ pub fn build_plan(
                     Some(n) => format!("Start from the snapshot {n}"),
                     None => "Start the device".to_owned(),
                 };
-                push(
+                steps.push(mk(
                     StepKind::Boot { snapshot },
                     text,
                     true,
                     false,
                     need_device.clone(),
                     None,
-                );
+                ));
             }
             Some((a, RunState::Stopped | RunState::Failed(_))) => {
                 let (from, note) = match snapshot {
@@ -392,27 +436,27 @@ pub fn build_plan(
                     Some(n) => format!("Start from the snapshot {n}"),
                     None => "Start the device".to_owned(),
                 };
-                push(
+                steps.push(mk(
                     StepKind::Boot { snapshot: from },
                     text,
                     true,
                     false,
                     Ok(()),
                     note,
-                );
+                ));
             }
             Some((_, RunState::Starting | RunState::Booting)) => {
-                push(
+                steps.push(mk(
                     StepKind::Boot { snapshot: None },
                     "Wait for the device to finish starting".to_owned(),
                     true,
                     false,
                     Ok(()),
                     None,
-                );
+                ));
             }
             Some((_, RunState::Stopping)) => {
-                push(
+                steps.push(mk(
                     StepKind::Boot { snapshot: None },
                     "Start the device".to_owned(),
                     false,
@@ -422,77 +466,121 @@ pub fn build_plan(
                             .to_owned(),
                     ),
                     None,
-                );
+                ));
             }
             Some((a, RunState::Running)) => {
-                if let Some(n) = snapshot.filter(|n| on_recorded && a.snapshots.contains(n)) {
+                if let Some(n) = snapshot {
                     // Off by default: it throws the current state away.
-                    push(
+                    let enabled = if !on_recorded {
+                        Err(format!(
+                            "The snapshot {n} is on the recorded device, not this one"
+                        ))
+                    } else if !a.snapshots.contains(&n) {
+                        Err(format!("The snapshot {n} is gone from this device"))
+                    } else {
+                        Ok(())
+                    };
+                    steps.push(mk(
                         StepKind::LoadSnapshot(n.clone()),
                         format!("Load the snapshot {n} (replaces the device's current state)"),
                         false,
                         true,
-                        Ok(()),
+                        enabled,
                         None,
-                    );
+                    ));
                 }
             }
         }
 
-        // (d) The CA, only where it was installed.
+        // (d) The CA, only where it was installed. The step names the
+        // identity it installs; installing the workspace's one depends on
+        // the Identity step, so the form without it is kept too.
         if m.ca_installed {
             let pem_dropped = m.identity.is_some()
                 && f.kept_pem_sha256.as_deref()
                     != m.identity.as_ref().map(|i| i.fingerprint_sha256.as_str());
-            let own = || {
-                chosen
-                    .and_then(|a| a.identity.as_deref())
-                    .and_then(|id| f.identities.iter().find(|i| i.id.as_str() == id))
-                    .filter(|i| i.status == IdentityStatus::Active)
+            let own = chosen
+                .and_then(|a| a.identity.as_deref())
+                .and_then(|id| f.identities.iter().find(|i| i.id.as_str() == id))
+                .filter(|i| i.status == IdentityStatus::Active);
+            let device_reason = match chosen {
+                None => need_device.clone().err(),
+                Some(a) if a.kind == DeviceKind::PlayStore => Some(PLAY_STORE_CA.to_owned()),
+                Some(_) => None,
             };
-            let (who, note, reason): (Option<String>, Option<String>, Result<(), String>) =
-                match &ws_identity {
-                    Some(Ok(i)) => (Some(display(&i.name)), None, Ok(())),
-                    Some(Err(reason)) if pem_dropped => (
-                        m.identity.as_ref().map(|i| display(&i.name)),
-                        None,
-                        Err(reason.clone()),
-                    ),
-                    Some(Err(_)) => match own() {
-                        Some(i) => (
-                            Some(display(&i.name)),
-                            Some(OTHER_CERTIFICATE.to_owned()),
-                            Ok(()),
-                        ),
-                        None => (None, Some(OTHER_CERTIFICATE.to_owned()), Err(no_identity())),
-                    },
-                    None => match own() {
-                        Some(i) => (Some(display(&i.name)), None, Ok(())),
-                        None => (None, None, Err(no_identity())),
-                    },
+            let ca = |who: Option<&Identity>,
+                      name: Option<String>,
+                      note: Option<&str>,
+                      reason: Result<(), String>,
+                      depends_on: Option<usize>| {
+                let enabled = match &device_reason {
+                    Some(r) => Err(r.clone()),
+                    None => reason,
                 };
-            let enabled = match chosen {
-                None => Err(CHOOSE_DEVICE.to_owned()),
-                Some(a) if a.kind == DeviceKind::PlayStore => Err(PLAY_STORE_CA.to_owned()),
-                Some(_) => reason,
+                let text = match name {
+                    Some(name) => format!("Install the certificate of {name} on this device"),
+                    None => "Install the certificate on this device".to_owned(),
+                };
+                let mut step = mk(
+                    StepKind::InstallCa {
+                        identity: who.map(|i| i.id.to_string()),
+                    },
+                    text,
+                    true,
+                    true,
+                    enabled,
+                    note.map(str::to_owned),
+                );
+                step.depends_on = depends_on;
+                step
             };
-            let text = match who {
-                Some(name) => format!("Install the certificate of {name} on this device"),
-                None => "Install the certificate on this device".to_owned(),
+            let own_step = |note: Option<&str>| match own {
+                Some(i) => ca(Some(i), Some(display(&i.name)), note, Ok(()), None),
+                None => ca(None, None, note, Err(no_identity()), None),
             };
-            push(StepKind::InstallCa, text, true, true, enabled, note);
+            let step = match &ws_identity {
+                Some(Ok(i)) => {
+                    let with = ca(Some(i), Some(display(&i.name)), None, Ok(()), identity_step);
+                    match identity_step.and_then(|at| steps.get(at)) {
+                        Some(assign) => {
+                            let without = own_step(Some(OTHER_CERTIFICATE));
+                            let shown = match assign.checked {
+                                true => with.clone(),
+                                false => without.clone(),
+                            };
+                            ca_variants = Some(Box::new(CaVariants {
+                                with_identity: with,
+                                without_identity: without,
+                            }));
+                            shown
+                        }
+                        // The device uses it already.
+                        None => with,
+                    }
+                }
+                Some(Err(reason)) if pem_dropped => ca(
+                    None,
+                    m.identity.as_ref().map(|i| display(&i.name)),
+                    None,
+                    Err(reason.clone()),
+                    None,
+                ),
+                Some(Err(_)) => own_step(Some(OTHER_CERTIFICATE)),
+                None => own_step(None),
+            };
+            steps.push(step);
         }
 
         // (e) The proxy, unless it is on already.
         if m.proxy.on && !chosen.is_some_and(|a| a.proxy_on) {
-            push(
+            steps.push(mk(
                 StepKind::ProxyOn,
                 "Turn the proxy on".to_owned(),
                 true,
                 true,
                 need_device.clone(),
                 None,
-            );
+            ));
         }
     }
 
@@ -505,7 +593,7 @@ pub fn build_plan(
         .map(|(_, p)| p);
     if let Some(part) = newest {
         let name = display(&part.name);
-        push(
+        steps.push(mk(
             StepKind::ShowTraffic(part.name.clone()),
             format!(
                 "Show the saved traffic ({name}, {})",
@@ -515,7 +603,7 @@ pub fn build_plan(
             false,
             Ok(()),
             None,
-        );
+        ));
     }
 
     ReopenPlan {
@@ -525,6 +613,7 @@ pub fn build_plan(
         device,
         candidates,
         steps,
+        ca_variants,
     }
 }
 
@@ -751,7 +840,7 @@ mod tests {
     }
 
     fn is_ca(k: &StepKind) -> bool {
-        matches!(k, StepKind::InstallCa)
+        matches!(k, StepKind::InstallCa { .. })
     }
 
     fn is_boot(k: &StepKind) -> bool {
@@ -889,7 +978,9 @@ mod tests {
                 StepKind::Boot {
                     snapshot: Some("clean_start".into())
                 },
-                StepKind::InstallCa,
+                StepKind::InstallCa {
+                    identity: Some(LAB.into())
+                },
                 StepKind::ShowTraffic("t-first".into()),
             ]
         );
@@ -934,6 +1025,7 @@ mod tests {
         let plan = build_plan(&m, &scripts(), &facts(), None);
         assert_eq!(plan.device, DeviceMatch::NoDevice);
         assert!(!has(&plan, is_boot) && !has(&plan, is_ca) && !has(&plan, is_identity));
+        assert_eq!(step(&plan, is_upstream).enabled, Err(NO_DEVICE.into()));
         assert!(
             plan.steps
                 .iter()
@@ -1026,10 +1118,30 @@ mod tests {
         );
         assert_eq!(boot.enabled, Ok(()));
         assert!(boot.checked);
-        // Gone on a running device: nothing to load.
+        // Gone on a running device: the load is shown, refused with why.
         f.avds[0].state = RunState::Running;
         let plan = build_plan(&manifest(), &scripts(), &f, None);
-        assert!(!has(&plan, is_load) && !has(&plan, is_boot));
+        assert!(!has(&plan, is_boot));
+        let load = step(&plan, is_load);
+        assert_eq!(
+            load.enabled,
+            Err("The snapshot clean_start is gone from this device".into())
+        );
+        assert!(!load.checked);
+        // On another running device: the snapshot is the recorded one's.
+        let mut f = facts();
+        let mut other = avd("research_2", "Pixel 7", DeviceKind::Research, "36");
+        other.state = RunState::Running;
+        f.avds = vec![other];
+        let plan = build_plan(&manifest(), &scripts(), &f, Some("research_2"));
+        let load = step(&plan, is_load);
+        assert!(
+            load.enabled
+                .as_ref()
+                .is_err_and(|r| r.contains("recorded device")),
+            "{load:?}"
+        );
+        assert!(!load.checked);
     }
 
     #[test]
@@ -1191,7 +1303,9 @@ mod tests {
                 StepKind::Boot {
                     snapshot: Some("clean_start".into())
                 },
-                StepKind::InstallCa,
+                StepKind::InstallCa {
+                    identity: Some(LAB.into())
+                },
                 StepKind::ProxyOn,
                 StepKind::ShowTraffic("t-first".into()),
             ]
@@ -1202,6 +1316,127 @@ mod tests {
         let k = kinds(&plan);
         let at = |want: fn(&StepKind) -> bool| k.iter().position(want).unwrap();
         assert!(at(is_identity) < at(is_load) && at(is_load) < at(is_ca));
+    }
+
+    fn identity_index(plan: &ReopenPlan) -> usize {
+        plan.steps
+            .iter()
+            .position(|s| is_identity(&s.kind))
+            .unwrap()
+    }
+
+    #[test]
+    fn imported_plan_with_identity_unticked_installs_the_devices_own() {
+        let plan = build_plan(&imported(manifest()), &scripts(), &facts(), None);
+        assert!(!plan.steps[identity_index(&plan)].checked);
+        let ca = step(&plan, is_ca);
+        assert_eq!(
+            ca.kind,
+            StepKind::InstallCa {
+                identity: Some(OTHER.into())
+            }
+        );
+        assert_eq!(
+            ca.text,
+            "Install the certificate of Other CA on this device"
+        );
+        assert_eq!(ca.note.as_deref(), Some(OTHER_CERTIFICATE));
+        assert_eq!(ca.depends_on, None);
+        assert!(!ca.checked && ca.enabled.is_ok());
+        assert_eq!(install_step_for(&plan, false).as_ref(), Some(ca));
+        // No identity of its own: refused with the reason.
+        let mut f = facts();
+        f.avds[0].identity = None;
+        let plan = build_plan(&imported(manifest()), &scripts(), &f, None);
+        let ca = step(&plan, is_ca);
+        assert_eq!(ca.kind, StepKind::InstallCa { identity: None });
+        assert!(ca.enabled.is_err() && !ca.checked);
+    }
+
+    #[test]
+    fn ticking_identity_names_the_workspaces_identity() {
+        for m in [manifest(), imported(manifest())] {
+            let plan = build_plan(&m, &scripts(), &facts(), None);
+            let at = identity_index(&plan);
+            let with = install_step_for(&plan, true).unwrap();
+            assert_eq!(
+                with.kind,
+                StepKind::InstallCa {
+                    identity: Some(LAB.into())
+                }
+            );
+            assert_eq!(
+                with.text,
+                "Install the certificate of Lab CA on this device"
+            );
+            assert_eq!(with.note, None);
+            assert_eq!(with.depends_on, Some(at));
+            let without = install_step_for(&plan, false).unwrap();
+            assert_eq!(
+                without.kind,
+                StepKind::InstallCa {
+                    identity: Some(OTHER.into())
+                }
+            );
+            assert_eq!(without.depends_on, None);
+        }
+        // A local plan shows the ticked form; the identity in use needs no
+        // Identity step and no variants.
+        let plan = build_plan(&manifest(), &scripts(), &facts(), None);
+        assert_eq!(step(&plan, is_ca).depends_on, Some(identity_index(&plan)));
+        let mut f = facts();
+        f.avds[0].identity = Some(LAB.into());
+        let plan = build_plan(&imported(manifest()), &scripts(), &f, None);
+        assert!(plan.ca_variants.is_none() && !has(&plan, is_identity));
+        assert_eq!(
+            install_step_for(&plan, false).unwrap().kind,
+            StepKind::InstallCa {
+                identity: Some(LAB.into())
+            }
+        );
+    }
+
+    #[test]
+    fn ca_step_identity_matches_its_text() {
+        let mut cases = Vec::new();
+        cases.push(facts());
+        let mut f = facts();
+        f.identities.retain(|i| i.id.as_str() != LAB);
+        cases.push(f);
+        let mut f = facts();
+        f.identities[0].status = IdentityStatus::Revoked;
+        cases.push(f);
+        let mut f = facts();
+        f.avds[0].identity = Some(LAB.into());
+        cases.push(f);
+        let mut f = facts();
+        f.avds[0].identity = None;
+        cases.push(f);
+        let mut f = facts();
+        f.kept_pem_sha256 = None;
+        cases.push(f);
+        for f in &cases {
+            for m in [manifest(), imported(manifest())] {
+                let plan = build_plan(&m, &scripts(), f, None);
+                for ticked in [true, false] {
+                    let ca = install_step_for(&plan, ticked).unwrap();
+                    let StepKind::InstallCa { identity } = &ca.kind else {
+                        panic!("{ca:?}");
+                    };
+                    match identity {
+                        Some(id) => {
+                            let named = f.identities.iter().find(|i| i.id.as_str() == id).unwrap();
+                            assert_eq!(named.status, IdentityStatus::Active);
+                            assert_eq!(
+                                ca.text,
+                                format!("Install the certificate of {} on this device", named.name)
+                            );
+                        }
+                        None => assert!(ca.enabled.is_err() && !ca.checked, "{ca:?}"),
+                    }
+                }
+            }
+        }
     }
 
     /// The plan for workspace `id` from the command, through the event.

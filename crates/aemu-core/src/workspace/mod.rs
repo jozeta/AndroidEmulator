@@ -25,7 +25,10 @@ pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
 pub(crate) use parts::flows_changed;
 pub use parts::{SaveReport, UnsavedCounts};
-pub use plan::{AvdFacts, DeviceMatch, ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan};
+pub use plan::{
+    AvdFacts, CaVariants, DeviceMatch, ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan,
+    install_step_for,
+};
 pub use store::*;
 
 /// A workspace as the library shows it.
