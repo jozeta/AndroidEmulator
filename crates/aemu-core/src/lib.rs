@@ -1077,7 +1077,7 @@ async fn run(
         match rx.recv().await {
             Some(Command::Quit) => {
                 // A reopen still running does nothing more.
-                core.open_workspaces.reopens.cancel_all();
+                workspace::quit(&core);
                 // Devices are switched off the proxy, and their Frida
                 // servers stopped, before they stop (each within 3 s).
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
@@ -1096,7 +1096,7 @@ async fn run(
             // The UI is gone without a Quit: follow the setting.
             None => {
                 // A reopen still running does nothing more.
-                core.open_workspaces.reopens.cancel_all();
+                workspace::quit(&core);
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;

@@ -529,6 +529,11 @@ fn unlink(core: &SharedCore, device: &str) -> bool {
     closed
 }
 
+/// Quit: every reopen stops, and none starts any more.
+pub(crate) fn quit(core: &Core) {
+    core.open_workspaces.reopens.quit();
+}
+
 /// The device's window closed or the device was deleted: the link of the
 /// workspace open on it ends (the workspace stays), and the list follows.
 pub(crate) fn device_closed(core: &SharedCore, device: &str) {

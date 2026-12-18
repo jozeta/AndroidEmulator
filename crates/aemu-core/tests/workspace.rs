@@ -72,3 +72,42 @@ fn reopen_starts_the_stopped_device_and_links_it() {
         matches!(e, Event::Workspaces(l) if l.iter().any(|w| w.id == id && w.open_on.is_none()))
     });
 }
+
+#[test]
+fn quit_right_after_a_reopen_starts_no_emulator() {
+    let mut h = Harness::new();
+    let dev = h.create_kind("Phone", DeviceKind::Research);
+    h.start(h.options_logging_argv());
+    h.send(Command::Workspace(WorkspaceCommand::Create {
+        name: "Bank app".into(),
+        device: Some(dev.clone()),
+        snapshot: None,
+    }));
+    let id = workspace_id(&mut h);
+    // The Reopen is still making its plan, or about to boot, when Quit
+    // arrives: through the app's own quit path, nothing may start.
+    h.send(Command::Workspace(WorkspaceCommand::Reopen {
+        id,
+        target: None,
+        choices: vec![StepKind::Boot { snapshot: None }],
+    }));
+    h.send(Command::Quit);
+    h.wait_for("QuitReady", |e| matches!(e, Event::QuitReady));
+    h.handle.take().unwrap().join();
+    assert!(
+        h.emulator_launches().is_empty(),
+        "{:?}",
+        h.emulator_launches()
+    );
+    assert!(
+        !h.seen.iter().any(|e| matches!(
+            e,
+            Event::WorkspaceStep {
+                state: StepState::Done,
+                ..
+            }
+        )),
+        "{:?}",
+        h.seen
+    );
+}
