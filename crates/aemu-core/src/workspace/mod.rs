@@ -34,6 +34,16 @@ pub(crate) use reopen::CancelReason;
 pub use reopen::{REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, StepState};
 pub use store::*;
 
+/// The title of an export that failed (`Event::Error`).
+pub const EXPORT_FAILED: &str = "Couldn't export the workspace";
+/// The title of an export preview that couldn't be made.
+pub const EXPORT_PREVIEW_FAILED: &str = "Couldn't prepare the export";
+/// The title of an import that failed.
+pub const IMPORT_FAILED: &str = "Couldn't import the workspace";
+/// An import refused because the file's workspace details look secret.
+pub const IMPORT_LOOKS_SECRET: &str =
+    "This file's workspace details look like they hold a secret, so it wasn't imported.";
+
 /// A workspace as the library shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceSummary {
@@ -463,7 +473,7 @@ async fn run_ticketed(
                 move |c| bundle::export_preview(&c.workspaces, &parse_id(&id)?, &c.paths.avd_home)
             })
             .await
-            .map_err(|e| werr("Couldn't prepare the export", &e))?;
+            .map_err(|e| werr(EXPORT_PREVIEW_FAILED, &e))?;
             core.emit(Event::WorkspaceExportPreview { id, preview });
             return Ok(());
         }
@@ -481,7 +491,7 @@ async fn run_ticketed(
                 bundle::export_workspace(&c.workspaces, &wid, &options, &dest, &progress)
             })
             .await
-            .map_err(|e| werr("Couldn't export the workspace", &e))?;
+            .map_err(|e| werr(EXPORT_FAILED, &e))?;
             core.emit(Event::Saved {
                 what: "Workspace".into(),
                 path,
@@ -493,7 +503,11 @@ async fn run_ticketed(
                 import::import_file(&c.workspaces, &src, &c.paths.tmp, aemu_platform::free_space)
             })
             .await
-            .map_err(|e| werr("Couldn't import the workspace", &e))?;
+            .map_err(|e| match e {
+                // Not the store's "so it was not saved": nothing was.
+                WorkspaceError::LooksSecret => uerr(IMPORT_FAILED, IMPORT_LOOKS_SECRET, ""),
+                e => werr(IMPORT_FAILED, &e),
+            })?;
             core.emit(Event::WorkspaceImported(report));
         }
         // A plan that can't be made is the reply too (with its number).

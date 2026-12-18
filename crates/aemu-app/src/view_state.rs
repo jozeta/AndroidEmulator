@@ -2,6 +2,7 @@
 //! rules (refresh result, quit, accel check, installs) are unit-tested.
 
 use crate::certs_settings::CertNote;
+use crate::export_dialog::{ExportDialog, ImportReportDialog};
 use crate::first_run::Progress;
 use crate::panels::certs::DeviceCertView;
 use crate::panels::traffic::ProxyStatus;
@@ -244,6 +245,11 @@ pub struct ViewState {
     /// The workspace and request number whose plan opens the reopen
     /// dialog when it comes.
     pub awaiting_plan: Option<(String, u64)>,
+    /// The export dialog, while there is one: the export's preview,
+    /// progress and outcome go to it (and are dropped once it is closed).
+    pub export: Option<ExportDialog>,
+    /// What the last import made and left out, until closed.
+    pub import_report: Option<ImportReportDialog>,
     /// The workspace open on each device (by device id).
     pub links: BTreeMap<String, WorkspaceLink>,
     /// Saves that ended since the app last looked (`WorkspaceSaved` and
@@ -284,6 +290,8 @@ impl ViewState {
             want_workspaces: false,
             reopen: None,
             awaiting_plan: None,
+            export: None,
+            import_report: None,
             links: BTreeMap::new(),
             workspace_saves: vec![],
         }
@@ -520,6 +528,9 @@ impl ViewState {
                 self.window_events.push(WindowEvent::Tool(id, update));
             }
             Event::Saved { what, path } => {
+                if let Some(d) = &mut self.export {
+                    d.on_saved(&path);
+                }
                 self.push_message(Message::info(crate::panels::saved_text(&what, &path)));
                 // The Traffic tab also says it by the control that saved.
                 if what == aemu_core::SAVED_HAR
@@ -541,6 +552,12 @@ impl ViewState {
                 return vec![Effect::CopySecret(text)];
             }
             Event::Error(e) => {
+                // The export dialog shows its own failures.
+                if let Some(d) = &mut self.export
+                    && d.on_error(&e)
+                {
+                    return vec![];
+                }
                 if e.title == aemu_core::SESSION_SAVE_FAILED
                     || e.title == aemu_core::SESSION_OPEN_FAILED
                     || e.title == aemu_core::FINDINGS_SAVE_FAILED
@@ -684,10 +701,10 @@ impl ViewState {
                     .push(WindowEvent::Workspace(Event::Workspaces(list.clone())));
                 self.workspaces = list;
             }
-            // The name comes from the imported file: plain text, cut.
+            // Its texts come from the imported file: the dialog draws them
+            // plain.
             Event::WorkspaceImported(report) => {
-                let name = crate::workspaces::plain(&report.name, aemu_core::MAX_WORKSPACE_NAME);
-                self.push_message(Message::info(format!("Imported the workspace {name}")));
+                self.import_report = Some(ImportReportDialog::new(report));
             }
             Event::WorkspacePlan { id, seq, plan } => self.on_reopen_plan(id, seq, plan),
             // The open dialog shows the end and its reason; without it, a
@@ -722,8 +739,17 @@ impl ViewState {
             | Event::WorkspaceDetails { .. } => {
                 self.window_events.push(WindowEvent::Workspace(event));
             }
-            // Shown by the workspace dialogs (a later task).
-            Event::WorkspaceExportPreview { .. } | Event::WorkspaceProgress { .. } => {}
+            // For the export dialog; after it closed, nobody waits for them.
+            Event::WorkspaceExportPreview { id, preview } => {
+                if let Some(d) = &mut self.export {
+                    d.on_preview(&id, preview);
+                }
+            }
+            Event::WorkspaceProgress { id, done, total } => {
+                if let Some(d) = &mut self.export {
+                    d.on_progress(&id, done, total);
+                }
+            }
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];
@@ -1365,10 +1391,78 @@ mod tests {
             certificate_dropped: false,
             from_session: false,
         }));
-        assert_eq!(
-            s.messages.last().map(|m| m.title.as_str()),
-            Some("Imported the workspace ab\u{240a}c")
-        );
+        // The report dialog says what the import did (no banner).
+        assert!(s.messages.is_empty());
+        let report = s.import_report.as_ref().expect("the report dialog");
+        assert_eq!(report.report.id, "0123456789abcdef");
+    }
+
+    #[test]
+    fn export_events_reach_the_open_dialog_only() {
+        use crate::export_dialog::ExportDialog;
+        const WS: &str = "0123456789abcdef";
+        let preview = aemu_core::ExportPreview {
+            traffic: vec![("t-one".into(), 10, 1)],
+            captures: vec![],
+            notes_bytes: 0,
+            notes_secret_kinds: vec![],
+            rules: 0,
+            secret_rules: 0,
+            has_certificate: false,
+            snapshot: None,
+            over_import_caps: vec![],
+            secret_pause_condition: false,
+        };
+        let mut s = ViewState::new();
+        // Without a dialog, the events change nothing and show nothing.
+        s.apply(Event::WorkspaceExportPreview {
+            id: WS.into(),
+            preview: preview.clone(),
+        });
+        s.apply(Event::WorkspaceProgress {
+            id: WS.into(),
+            done: 1,
+            total: 2,
+        });
+        assert!(s.export.is_none() && s.messages.is_empty());
+        s.export = Some(ExportDialog::new(WS, "Bank app"));
+        s.apply(Event::WorkspaceExportPreview {
+            id: WS.into(),
+            preview,
+        });
+        assert!(s.export.as_ref().unwrap().preview.is_some());
+        let dest = std::path::PathBuf::from("/tmp/x/out.aemuworkspace");
+        s.export.as_mut().unwrap().start(dest.clone()).unwrap();
+        s.apply(Event::WorkspaceProgress {
+            id: WS.into(),
+            done: 1,
+            total: 2,
+        });
+        assert_eq!(s.export.as_ref().unwrap().progress(), Some((1, 2)));
+        // A failed export goes to the dialog, not to a banner.
+        s.apply(Event::Error(UserError {
+            title: aemu_core::EXPORT_FAILED.into(),
+            next_step: "No".into(),
+            details: String::new(),
+        }));
+        assert!(s.messages.is_empty());
+        assert!(!s.export.as_ref().unwrap().exporting());
+        // Saved ends the progress (and says so in a banner too).
+        s.export.as_mut().unwrap().start(dest.clone()).unwrap();
+        s.apply(Event::Saved {
+            what: "Workspace".into(),
+            path: dest.clone(),
+        });
+        assert!(!s.export.as_ref().unwrap().exporting());
+        assert_eq!(s.messages.len(), 1);
+        // Closed: a later failure is a banner.
+        s.export = None;
+        s.apply(Event::Error(UserError {
+            title: aemu_core::EXPORT_FAILED.into(),
+            next_step: "No".into(),
+            details: String::new(),
+        }));
+        assert_eq!(s.messages.len(), 2);
     }
 
     #[test]

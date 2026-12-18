@@ -37,6 +37,18 @@ All notable changes to AndroidEmulator are listed here, newest first.
   streaming, traces still recording, captures still being written, or items that didn't fit) doesn't
   close or quit: the prompt lists what stays unsaved, per workspace, with **Close anyway** / **Quit
   anyway** and **Cancel**.
+- **Export…** in a workspace card's ⋯ menu: a dialog with a check box per traffic recording and
+  capture (with sizes, all ticked) and **Include notes**, and the total size. Parts larger than an
+  import accepts are shown unticked with the reason. Rules that look like they hold secrets, and such
+  an Intercept pause condition, are left out unless you tick **Include N rules that look like they
+  hold secrets**; secret-looking notes are named by kind, never quoted. It always says that traffic,
+  traces and captures are exported as recorded, that private keys are never exported, and that the
+  start snapshot stays with the device. The `.aemuworkspace` file is always new (an existing one is
+  refused), and the dialog shows the export's progress.
+- After **Import…**, a report says what the import made and left out (skipped entries, missing
+  recordings and captures, notes cut at 256 KiB, a certificate dropped for not matching its
+  fingerprint), with **Open…** (the reopen dialog) and **Close**. A file whose workspace details look
+  like a secret is refused with a message that says so.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,

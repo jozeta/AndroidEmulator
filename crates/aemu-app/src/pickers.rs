@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 pub const SESSION_EXISTS: &str =
     "A file with that name already exists, and a session never replaces one. Choose a new name.";
 
+/// Said by the export dialog when the chosen file exists: an export is
+/// always a new file.
+pub const EXPORT_EXISTS: &str =
+    "A file with that name already exists, and an export never replaces one. Choose a new name.";
+
 /// A file picker a device window asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -142,6 +147,39 @@ pub fn pick_workspace_import() -> Option<PathBuf> {
         .add_filter("Workspace", &[aemu_core::BUNDLE_EXT])
         .add_filter("Traffic recording", &["aemutraffic"])
         .pick_file()
+}
+
+/// Asks where to export a workspace, suggesting `file_name` (none if
+/// cancelled). Not unit-tested: it opens a native dialog.
+pub fn pick_workspace_export(file_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export workspace")
+        .add_filter("Workspace", &[aemu_core::BUNDLE_EXT])
+        .set_file_name(file_name)
+        .save_file()
+}
+
+/// The file an export chosen as `path` writes: with the bundle extension
+/// added when the dialog left it out, and refused when something is there
+/// already (the save dialog may have offered to replace it).
+pub fn export_dest(path: PathBuf) -> Result<PathBuf, &'static str> {
+    let has_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(aemu_core::BUNDLE_EXT));
+    let dest = match has_ext {
+        true => path,
+        false => {
+            let mut name = path.file_name().unwrap_or_default().to_os_string();
+            name.push(".");
+            name.push(aemu_core::BUNDLE_EXT);
+            path.with_file_name(name)
+        }
+    };
+    match exists(&dest) {
+        true => Err(EXPORT_EXISTS),
+        false => Ok(dest),
+    }
 }
 
 /// The import of the file `path`, if it is one Import… takes (the dialog's
@@ -337,6 +375,28 @@ mod tests {
         for name in ["a.zip", "aemuworkspace", "a.aemuworkspace.txt"] {
             assert!(import_command(PathBuf::from(name)).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn export_is_a_new_workspace_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The extension is added when the dialog dropped it.
+        assert_eq!(
+            export_dest(dir.path().join("Bank app")),
+            Ok(dir.path().join("Bank app.aemuworkspace"))
+        );
+        assert_eq!(
+            export_dest(dir.path().join("b.AEMUWORKSPACE")),
+            Ok(dir.path().join("b.AEMUWORKSPACE"))
+        );
+        // An existing file (or the one the added extension names) is refused.
+        std::fs::write(dir.path().join("c.aemuworkspace"), "x").unwrap();
+        assert_eq!(
+            export_dest(dir.path().join("c.aemuworkspace")),
+            Err(EXPORT_EXISTS)
+        );
+        assert_eq!(export_dest(dir.path().join("c")), Err(EXPORT_EXISTS));
+        assert!(EXPORT_EXISTS.contains("already exists"));
     }
 
     #[test]

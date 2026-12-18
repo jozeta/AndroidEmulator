@@ -10,6 +10,7 @@ mod certs_settings;
 mod components_view;
 mod device_window;
 mod dialogs;
+mod export_dialog;
 mod first_run;
 mod library;
 mod logging;

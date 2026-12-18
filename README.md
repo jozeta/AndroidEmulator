@@ -285,6 +285,34 @@ and which presets you traced. Under **Frida plan**, each app has **Run unpin** a
 (which starts the app). They are off on Play Store devices, on a stopped device and before Frida is
 downloaded, with the Frida tab's reason shown under them. Nothing runs until you click.
 
+**Export a workspace.** Choose **Export…** in a workspace card's **⋯** menu. The dialog lists every
+traffic recording (size and flows) and capture (size and the file it came from) with a check box, all
+ticked, and **Include notes** (ticked), with the total size of what you ticked. A recording or capture
+larger than an import accepts is shown unticked with the reason, and can't be exported. Match &
+Replace rules that look like they hold a secret (a token, a key, a password) are left out unless you
+tick **Include N rules that look like they hold secrets**; an Intercept pause condition that looks
+like a secret is left out the same way, and that box brings it back too. If your notes contain text
+that looks like a secret, the dialog names the kinds it found ("Your notes contain text that looks
+like: aws-key"), never the text. Two notes are always shown: traffic, traces and captures are
+exported as recorded and can contain passwords, tokens, cookies and personal data; private keys are
+never exported, and the certificate is included so the receiver can check its fingerprint. The start
+snapshot isn't included: it is part of the device, and the dialog names it and its size. **Export…**
+asks where to save the `.aemuworkspace` file, which is always a new file: an existing one is refused,
+never replaced. The dialog then shows the progress; you can close it and the export carries on, with
+a message when it is saved. The file is a zip; the traffic recordings inside are `.aemutraffic` files
+themselves, so an outside zip tool needs a second unzip to read them.
+
+**Import a workspace or a traffic session.** Choose **Import…** in the library's Workspaces section and
+pick a `.aemuworkspace` file, or a `.aemutraffic` traffic session saved from the Traffic tab (it
+becomes a new workspace without a device, with the session as its first recording). The file is
+treated as untrusted: only the names a workspace uses are read, each within a size limit, and
+everything is shown as plain text. A dialog then says what the import made and what it left out:
+entries that weren't part of a workspace ("3 entries weren't ours and were skipped"), recordings or
+captures the file named but didn't hold ("1 recording was missing: t-…"), notes cut at 256 KiB, and a
+certificate that didn't match its fingerprint (dropped). **Open…** goes on to the reopen dialog, where
+an imported workspace ticks nothing that changes this computer; **Close** leaves it in the library. A
+file whose workspace details look like they hold a secret isn't imported, and the error says so.
+
 **Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
 chip with the package name appears next to the tabs (the x clears it; hover shows what it scopes),
 and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store

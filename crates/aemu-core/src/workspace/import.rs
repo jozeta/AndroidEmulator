@@ -1804,4 +1804,35 @@ mod tests {
         let cmd = crate::WorkspaceCommand::Import("/Users/someone/Bank.aemuworkspace".into());
         assert!(!format!("{cmd:?}").contains("Bank"));
     }
+
+    #[tokio::test]
+    async fn secret_looking_details_are_named_on_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let (core, events) = crate::test_core(paths);
+        let mut v: serde_json::Value = serde_json::from_slice(&json(&manifest(&[], &[]))).unwrap();
+        v["name"] = AWS.into();
+        let src = dir.path().join("their.aemuworkspace");
+        zip_at(
+            &src,
+            &[("workspace.json", &serde_json::to_vec(&v).unwrap())],
+        );
+        crate::workspace::handle(&core, crate::WorkspaceCommand::Import(src));
+        let e = wait_for(&events, |e| match e {
+            crate::Event::Error(e) => Some(e),
+            crate::Event::WorkspaceImported(_) => panic!("imported"),
+            _ => None,
+        })
+        .await;
+        assert_eq!(e.title, crate::IMPORT_FAILED);
+        assert_eq!(e.next_step, crate::IMPORT_LOOKS_SECRET);
+        assert_eq!(
+            crate::IMPORT_LOOKS_SECRET,
+            "This file's workspace details look like they hold a secret, so it wasn't imported."
+        );
+        assert!(!format!("{e:?}").contains(AWS));
+        assert_eq!(crate::EXPORT_FAILED, "Couldn't export the workspace");
+        assert_eq!(crate::EXPORT_PREVIEW_FAILED, "Couldn't prepare the export");
+    }
 }

@@ -7,6 +7,7 @@ use crate::certs_settings::{
 use crate::components_view::ComponentsDialogView;
 use crate::device_window::{DeviceWindow, PendingOpens, hand_off_window_events};
 use crate::dialogs::{self, SettingsDraft};
+use crate::export_dialog::ExportDialog;
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
 use crate::model::is_active;
@@ -67,8 +68,10 @@ pub enum Action {
     ReopenWorkspace(String),
     /// Ask for a `.aemuworkspace` or `.aemutraffic` file, then import it.
     ImportWorkspace,
-    /// Open the export dialog of workspace `id`.
-    ExportWorkspace(#[allow(dead_code, reason = "read by the export dialog")] String),
+    /// Open the export dialog of workspace `id` (and ask for its preview).
+    ExportWorkspace(String),
+    /// Ask where to write the export dialog's file, then start the export.
+    ChooseExportFile,
     /// Show workspace `id`'s folder in Finder / Explorer.
     RevealWorkspace(String),
 }
@@ -752,8 +755,17 @@ impl App {
                     self.send(command);
                 }
             }
-            // The export dialog is drawn by its own module (not yet here).
-            Action::ExportWorkspace(_) => {}
+            Action::ExportWorkspace(id) => {
+                let name = self
+                    .state
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map_or("", |w| w.name.as_str());
+                self.state.export = Some(ExportDialog::new(&id, name));
+                self.send(Command::Workspace(WorkspaceCommand::ExportPreview(id)));
+            }
+            Action::ChooseExportFile => self.run_workspace_export(),
             Action::RevealWorkspace(id) => {
                 // Only a real workspace id names a folder (never a path).
                 if let Some(id) = aemu_core::WorkspaceId::parse(&id) {
@@ -782,6 +794,27 @@ impl App {
             return;
         }
         self.send(certs_settings::export_command(export, dest));
+    }
+
+    /// Asks where to write the export dialog's file (a native save dialog,
+    /// a new file only), then starts the export in the core.
+    fn run_workspace_export(&mut self) {
+        let Some(dialog) = &mut self.state.export else {
+            return;
+        };
+        let Some(path) = pickers::pick_workspace_export(&dialog.file_name()) else {
+            return;
+        };
+        let command = match pickers::export_dest(path) {
+            Ok(dest) => dialog.start(dest),
+            Err(refusal) => {
+                dialog.refuse(refusal);
+                None
+            }
+        };
+        if let Some(command) = command {
+            self.send(command);
+        }
     }
 
     fn show_messages(&mut self, ui: &mut Ui) {
@@ -899,6 +932,33 @@ impl App {
         });
         if dialog.is_closed() || (response.should_close() && dialog.may_close()) {
             self.state.reopen = None;
+        }
+    }
+
+    /// The export dialog, while there is one; Escape or a click outside
+    /// closes it (an export that runs goes on).
+    fn show_export(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dialog) = &mut self.state.export else {
+            return;
+        };
+        let response = Modal::new(Id::unique("export-workspace")).show(ctx, |ui| {
+            dialog.show(ui, actions);
+        });
+        if dialog.is_closed() || response.should_close() {
+            self.state.export = None;
+        }
+    }
+
+    /// What the last import made and left out, until closed.
+    fn show_import_report(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dialog) = &mut self.state.import_report else {
+            return;
+        };
+        let response = Modal::new(Id::unique("import-report")).show(ctx, |ui| {
+            dialog.show(ui, actions);
+        });
+        if dialog.is_closed() || response.should_close() {
+            self.state.import_report = None;
         }
     }
 
@@ -1137,6 +1197,8 @@ impl eframe::App for App {
 
         self.show_dialog(&ctx, &mut actions);
         self.show_reopen(&ctx, &mut actions);
+        self.show_export(&ctx, &mut actions);
+        self.show_import_report(&ctx, &mut actions);
         self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
         self.show_quit_prompt(&ctx);
