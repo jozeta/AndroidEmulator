@@ -5,7 +5,10 @@
 //! replaces or removes its own tokens (split with core's `query_tokens`,
 //! read with `flow_token`), and reads its state back from the query, so
 //! typing and clicking always agree. Tokens a control can't show (a bad
-//! value, a bare word, a `size:>` instead of `size:>=`) stay as typed.
+//! value, a bare word, a `size:>` instead of `size:>=`) stay as typed; the
+//! ones that filter what a Methods, Kind or Status row is about are named
+//! under it ([`typed_tokens`]). Every meaning and reason shows as small
+//! text, never only on hover.
 
 use aemu_core::{FlowToken, flow_token, query_tokens};
 
@@ -63,15 +66,188 @@ pub const SCHEMES: [(&str, Option<&str>); 4] = [
 ];
 
 /// The query a tab starts with, and Reset filters goes back to: every
-/// flow but the plain CONNECT tunnels (owner decision: the Methods row's
-/// CONNECT is unchecked by default, and it stands for `tunnel:plain`, so
-/// TLS-rejected, failed and refused CONNECT rows always stay visible). It
-/// counts as no filter: no banner, no count.
-pub const DEFAULT_QUERY: &str = "-tunnel:plain";
+/// flow but the CONNECT rows. The Methods row's CONNECT is unchecked by
+/// default, and like every method box it hides all of its rows, failed
+/// and TLS-rejected ones too (owner decision 2026-12-18; the TLS
+/// rejections view isn't narrowed by this filter, so pinning failures stay
+/// there). It counts as no filter: no banner, no count.
+pub const DEFAULT_QUERY: &str = "-method:connect";
 
-/// The CONNECT checkbox's hover.
+/// The default token of 1.3.0 builds before the owner decision, which a
+/// saved filter may still hold ([`migrate_query`]).
+const OLD_DEFAULT_TOKEN: &str = "-tunnel:plain";
+
+/// The CONNECT checkbox's hover (its meaning also shows as text).
 pub const CONNECT_HOVER: &str =
-    "Hide plain CONNECT tunnels (rejected and failed ones stay visible)";
+    "Show CONNECT rows (tunnels), failed and TLS-rejected ones included";
+
+/// Under the Methods row while CONNECT is unchecked.
+pub const CONNECT_OFF_NOTE: &str = "CONNECT is unchecked, so every CONNECT row is hidden, failed and TLS-rejected ones too. The TLS rejections view still lists pinning failures.";
+
+/// Under the Methods row, always.
+pub const METHODS_NOTE: &str = "Unchecked methods are hidden. Other: any method not listed here.";
+/// Under the Kind row.
+pub const KIND_NOTE: &str = "All shows every kind; pick kinds to show only those.";
+/// Under the Status row.
+pub const STATUS_NOTE: &str = "Unchecked statuses are hidden (No response also hides requests still waiting). Errors only: failed in the proxy or upstream. TLS rejected: the app refused the proxy's certificate.";
+/// Beside Reset filters while there is nothing to reset.
+pub const RESET_IDLE_NOTE: &str = "Nothing to reset: this is the filter a new tab starts with.";
+/// Beside Reset filters otherwise.
+pub const RESET_NOTE: &str =
+    "Back to the filter a new tab starts with: every flow but CONNECT rows.";
+
+/// Under the Quick row; `idle` while Clear filter has nothing to clear.
+pub fn quick_note(idle: bool) -> String {
+    let clear = if idle {
+        "Clear filter goes back to the default (nothing is filtered now)."
+    } else {
+        "Clear filter goes back to the default."
+    };
+    format!(
+        "Errors and TLS rejected are the Status row's filters. {clear} All devices shows every device's traffic, not only this one's."
+    )
+}
+
+/// The line naming typed tokens a row's controls can't show.
+pub fn typed_note(tokens: &[String]) -> String {
+    format!("Also filtered by the filter text: {}", tokens.join("  "))
+}
+
+/// The line naming tokens that can't match while CONNECT is unchecked.
+pub fn conflict_note(tokens: &[String]) -> String {
+    format!(
+        "CONNECT is unchecked, so {} can't show any row. Check CONNECT to see them.",
+        tokens.join(" and ")
+    )
+}
+
+/// `query` as saved by an earlier build: its bare `-tunnel:plain` (the old
+/// default, which the CONNECT box wrote) becomes `-method:connect`, unless
+/// CONNECT is unchecked already. Everything else stays as typed, and a
+/// typed `tunnel:plain` keeps working.
+pub fn migrate_query(query: &str) -> String {
+    let tokens = query_tokens(query);
+    if !tokens
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(OLD_DEFAULT_TOKEN))
+    {
+        return query.to_string();
+    }
+    let mut connect_off = read(query).methods_off.contains(&"connect");
+    let mut out = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        if t.eq_ignore_ascii_case(OLD_DEFAULT_TOKEN) {
+            if !connect_off {
+                out.push(DEFAULT_QUERY.to_string());
+                connect_off = true;
+            }
+        } else {
+            out.push(t);
+        }
+    }
+    out.join(" ")
+}
+
+/// Sets a dropdown's plain `key:` token (`None`: any). Picking the scheme
+/// `tunnel` checks CONNECT too: every tunnel row is a CONNECT, so it
+/// would show nothing otherwise.
+pub fn set_choice(query: &str, key: &str, value: Option<&str>) -> String {
+    let q = set_text(query, key, value.unwrap_or(""));
+    if key == "scheme" && value == Some("tunnel") {
+        set_method(&q, "connect", true)
+    } else {
+        q
+    }
+}
+
+/// Sets the Device dropdown's token to the whole name `device` (the exact
+/// form `device:=<name>`); empty removes it. Every plain `device:` token
+/// goes, typed ones too.
+pub fn set_device(query: &str, device: &str) -> String {
+    let device = device.replace('"', "");
+    let value = if device.trim().is_empty() {
+        String::new()
+    } else {
+        format!("={}", device.trim())
+    };
+    set_text(query, "device", &value)
+}
+
+/// A row of the Filters panel whose controls can't show every token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Methods,
+    Kind,
+    Status,
+}
+
+/// The tokens (as typed) that filter what `row` is about but that its
+/// controls don't show: a plain `method:` or `status:`, a negated value
+/// with no box (`-method:trace`, `-status:404`), `tunnel:`, a negated
+/// `kind:`, a second plain `kind:`, a negated `is:error` or
+/// `is:tls-rejected`.
+pub fn typed_tokens(query: &str, row: Row) -> Vec<String> {
+    let mut first_kind = true;
+    read_tokens(query)
+        .into_iter()
+        .filter(|(_, t)| {
+            let Some(t) = t else { return false };
+            let boxed = |values: &[&str]| items(&t.value).all(|v| values.contains(&v.as_str()));
+            match (row, t.key.as_str()) {
+                (Row::Methods, "method") => !t.negated || !boxed(&METHODS.map(|(_, v)| v)),
+                (Row::Methods, "tunnel") => true,
+                (Row::Status, "status") => !t.negated || !boxed(&STATUSES.map(|(_, v)| v)),
+                (Row::Status, "is") => t.negated && boxed(&["error", "tls-rejected"]),
+                (Row::Kind, "kind") => {
+                    let shown = !t.negated && first_kind;
+                    if !t.negated {
+                        first_kind = false;
+                    }
+                    !shown
+                }
+                _ => false,
+            }
+        })
+        .map(|(raw, _)| raw)
+        .collect()
+}
+
+/// While CONNECT is unchecked: the plain tokens (as typed) that name only
+/// CONNECT rows (`is:tunnel`, `scheme:tunnel`, `tunnel:plain`, a
+/// `method:` list with `connect`), which can then show nothing.
+pub fn connect_conflicts(query: &str) -> Vec<String> {
+    if !read(query).methods_off.contains(&"connect") {
+        return Vec::new();
+    }
+    read_tokens(query)
+        .into_iter()
+        .filter(|(_, t)| {
+            t.as_ref().is_some_and(|t| {
+                let has = |v: &str| items(&t.value).any(|x| x == v);
+                !t.negated
+                    && match t.key.as_str() {
+                        "is" | "scheme" => has("tunnel"),
+                        "tunnel" => has("plain"),
+                        "method" => has("connect"),
+                        _ => false,
+                    }
+            })
+        })
+        .map(|(raw, _)| raw)
+        .collect()
+}
+
+/// The Quick row's Errors or TLS rejected chip clicked: `is:<value>` off
+/// when the panel reads it as on (any case), else on. Other tokens keep
+/// their text, quoted spaces included.
+pub fn toggle_is(query: &str, value: &str) -> String {
+    let on = read_tokens(query).iter().any(|(_, t)| {
+        is(t, false, "is")
+            && t.as_ref()
+                .is_some_and(|t| t.value.eq_ignore_ascii_case(value))
+    });
+    set_is(query, value, !on)
+}
 
 /// The unit of a size field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,7 +324,10 @@ pub struct Filters {
     pub tls_rejected: bool,
     pub host: String,
     pub path: String,
+    /// The first plain `device:` token's name, and whether it is the
+    /// exact form (`device:=<name>`, what the Device dropdown writes).
     pub device: String,
+    pub device_exact: bool,
     /// The first plain `body:` token's text.
     pub body: String,
     /// `[min, max]` of the response size, request size and duration (ms).
@@ -233,14 +412,10 @@ pub fn read(query: &str) -> Filters {
             .filter_map(|(_, t)| t.as_ref())
             .any(|t| items(&t.value).any(|v| v == value))
     };
-    // CONNECT is off for `-tunnel:plain` (what the box writes) and for a
-    // typed `-method:connect`.
     f.methods_off = METHODS
         .iter()
         .map(|(_, v)| *v)
-        .filter(|v| {
-            listed(true, "method", v) || (*v == "connect" && listed(true, "tunnel", "plain"))
-        })
+        .filter(|v| listed(true, "method", v))
         .collect();
     f.status_off = STATUSES
         .iter()
@@ -254,7 +429,14 @@ pub fn read(query: &str) -> Filters {
     f.tls_rejected = listed(false, "is", "tls-rejected");
     f.host = first(false, "host").unwrap_or_default();
     f.path = first(false, "path").unwrap_or_default();
-    f.device = first(false, "device").unwrap_or_default();
+    let device = first(false, "device").unwrap_or_default();
+    match device.strip_prefix('=') {
+        Some(name) => {
+            f.device = name.to_string();
+            f.device_exact = true;
+        }
+        None => f.device = device,
+    }
     f.body = first(false, "body").unwrap_or_default();
     let bound = |key: &str, end: End| {
         tokens
@@ -436,21 +618,17 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
     tokens.join(" ")
 }
 
-/// Turns a method checkbox on (no `-method:` for it) or off.
-///
-/// CONNECT stands for the plain tunnels: unchecking it adds
-/// `-tunnel:plain` (rejected and failed CONNECT rows stay), checking it
-/// takes that out and any typed `-method:connect` too.
+/// Turns a method checkbox on (no `-method:` for it) or off: an unchecked
+/// method hides all of its rows (CONNECT too, failed and TLS-rejected
+/// ones included). Checking CONNECT also takes out a `-tunnel:plain`, the
+/// box's token in earlier builds.
 pub fn set_method(query: &str, value: &str, on: bool) -> String {
-    if value == "connect" {
-        let q = set_listed(query, "tunnel", true, "plain", !on);
-        return if on {
-            set_listed(&q, "method", true, value, false)
-        } else {
-            q
-        };
+    let q = set_listed(query, "method", true, value, !on);
+    if value == "connect" && on {
+        set_listed(&q, "tunnel", true, "plain", false)
+    } else {
+        q
     }
-    set_listed(query, "method", true, value, !on)
 }
 
 /// Turns a status checkbox on or off.
@@ -639,61 +817,158 @@ mod tests {
     }
 
     #[test]
-    fn connect_checkbox_maps_to_plain_tunnels() {
-        // Unchecking hides the plain tunnels only.
+    fn connect_checkbox_writes_method_connect() {
+        // Owner decision 2026-12-18: an unchecked method hides all of its
+        // rows, so CONNECT hides every CONNECT row (failed and TLS-rejected
+        // ones too).
         assert_eq!(
             set_method("host:a", "connect", false),
-            "host:a -tunnel:plain"
+            "host:a -method:connect"
         );
-        assert_eq!(read("host:a -tunnel:plain").methods_off, ["connect"]);
-        // Checking takes it out, and a typed -method:connect too.
+        assert_eq!(read("host:a -method:connect").methods_off, ["connect"]);
+        assert_eq!(
+            set_method("host:a -method:connect", "connect", true),
+            "host:a"
+        );
+        assert_eq!(
+            set_method("-method:connect,get", "connect", true),
+            "-method:get"
+        );
+        // A typed -tunnel:plain is not the box's: CONNECT shows checked,
+        // and checking it again takes the leftover out.
+        assert!(read("-tunnel:plain").methods_off.is_empty());
         assert_eq!(
             set_method("host:a -tunnel:plain", "connect", true),
             "host:a"
         );
         assert_eq!(
-            set_method("-method:connect,get -tunnel:plain", "connect", true),
-            "-method:get"
-        );
-        // A typed -method:connect shows as unchecked too.
-        assert_eq!(read("-method:connect").methods_off, ["connect"]);
-        // The other methods are unchanged.
-        assert_eq!(
             set_method(DEFAULT_QUERY, "get", false),
-            "-tunnel:plain -method:get"
+            "-method:connect -method:get"
         );
-        assert!(CONNECT_HOVER.contains("rejected and failed ones stay visible"));
+        assert!(CONNECT_HOVER.contains("failed and TLS-rejected"));
+        assert!(CONNECT_OFF_NOTE.contains("every CONNECT row is hidden"));
     }
 
     #[test]
     fn the_default_is_empty_and_every_token_counts() {
         // CONNECT starts unchecked, and that counts as no filter.
-        assert_eq!(DEFAULT_QUERY, "-tunnel:plain");
+        assert_eq!(DEFAULT_QUERY, "-method:connect");
         assert_eq!(read(DEFAULT_QUERY).methods_off, ["connect"]);
         assert!(is_default(DEFAULT_QUERY));
-        assert!(is_default("  -tunnel:PLAIN "));
+        assert!(is_default("  -method:CONNECT "));
         assert_eq!(active_count(DEFAULT_QUERY), 0);
         assert_eq!(active_count(""), 0);
-        assert_eq!(active_count("-tunnel:plain host:a"), 1);
+        assert_eq!(active_count("-method:connect host:a"), 1);
+        assert_eq!(active_count("-tunnel:plain"), 1, "no longer the default");
         assert_eq!(active_count("-is:tunnel host:a kind:css"), 3);
         // Showing CONNECT too is a change from the default (Reset filters
         // has something to do), though nothing is filtered.
         assert!(!is_default("  "));
-        assert!(!is_default("-tunnel:plain host:a"));
-        // An is: token the panel has no box for stays as typed.
+        assert!(!is_default("-method:connect host:a"));
+        assert!(!is_default("-tunnel:plain"));
         assert!(read("").methods_off.is_empty());
         assert_eq!(set_method(DEFAULT_QUERY, "connect", true), "");
-        assert_eq!(set_method("", "connect", false), "-tunnel:plain");
-        // Errors and TLS rejected need nothing more: their rows show.
+        assert_eq!(set_method("", "connect", false), "-method:connect");
         assert_eq!(
             set_is(DEFAULT_QUERY, "tls-rejected", true),
-            "-tunnel:plain is:tls-rejected"
-        );
-        assert_eq!(
-            set_is("-is:tunnel", "tls-rejected", true),
-            "-is:tunnel is:tls-rejected"
+            "-method:connect is:tls-rejected"
         );
         assert_eq!(set_is("-is:tunnel is:error", "error", false), "-is:tunnel");
+    }
+
+    #[test]
+    fn saved_tunnel_plain_becomes_method_connect() {
+        assert_eq!(migrate_query("-tunnel:plain"), "-method:connect");
+        assert_eq!(
+            migrate_query("host:a -TUNNEL:Plain b"),
+            "host:a -method:connect b"
+        );
+        // Not doubled when CONNECT is unchecked already.
+        assert_eq!(
+            migrate_query("-tunnel:plain -method:connect"),
+            "-method:connect"
+        );
+        assert_eq!(
+            migrate_query("-method:get,connect -tunnel:plain"),
+            "-method:get,connect"
+        );
+        // Other tunnel: tokens stay as typed, and so does the rest.
+        assert_eq!(migrate_query("tunnel:plain x"), "tunnel:plain x");
+        assert_eq!(migrate_query("body:\"a  b\""), "body:\"a  b\"");
+        assert_eq!(migrate_query(""), "");
+    }
+
+    #[test]
+    fn picking_scheme_tunnel_shows_connect() {
+        assert_eq!(
+            set_choice(DEFAULT_QUERY, "scheme", Some("tunnel")),
+            "scheme:tunnel"
+        );
+        assert_eq!(
+            set_choice("-method:connect,get", "scheme", Some("tunnel")),
+            "-method:get scheme:tunnel"
+        );
+        assert_eq!(
+            set_choice(DEFAULT_QUERY, "scheme", Some("https")),
+            "-method:connect scheme:https"
+        );
+        assert_eq!(set_choice("scheme:http", "scheme", None), "");
+        assert_eq!(set_choice("", "proto", Some("h2")), "proto:h2");
+    }
+
+    #[test]
+    fn device_reads_the_exact_form() {
+        let f = read("device:=Pixel");
+        assert_eq!(f.device, "Pixel");
+        assert!(f.device_exact);
+        let f = read("device:\"=Pixel 7\"");
+        assert_eq!(f.device, "Pixel 7");
+        assert!(f.device_exact);
+        let f = read("device:Pix");
+        assert_eq!(f.device, "Pix");
+        assert!(!f.device_exact);
+        assert_eq!(set_device("", "Pixel 7"), "device:\"=Pixel 7\"");
+        assert_eq!(set_device("device:Pix x", "a"), "device:=a x");
+        assert_eq!(set_device("device:=a x", ""), "x");
+    }
+
+    #[test]
+    fn typed_tokens_the_rows_cant_show_are_named() {
+        assert_eq!(
+            typed_tokens("method:post host:a", Row::Methods),
+            ["method:post"]
+        );
+        assert_eq!(
+            typed_tokens("-method:trace -method:get -tunnel:plain", Row::Methods),
+            ["-method:trace", "-tunnel:plain"]
+        );
+        assert!(typed_tokens(DEFAULT_QUERY, Row::Methods).is_empty());
+        assert_eq!(
+            typed_tokens("status:2xx -status:404 -status:4xx -is:error", Row::Status),
+            ["status:2xx", "-status:404", "-is:error"]
+        );
+        assert!(typed_tokens("is:error -status:none", Row::Status).is_empty());
+        assert_eq!(
+            typed_tokens("kind:css -kind:image kind:json", Row::Kind),
+            ["-kind:image", "kind:json"]
+        );
+        // CONNECT unchecked hides every row these name.
+        assert_eq!(
+            connect_conflicts("-method:connect is:tunnel scheme:TUNNEL method:connect,get"),
+            ["is:tunnel", "scheme:TUNNEL", "method:connect,get"]
+        );
+        assert!(connect_conflicts("is:tunnel scheme:tunnel").is_empty());
+        assert!(connect_conflicts("-method:connect scheme:https").is_empty());
+    }
+
+    #[test]
+    fn toggle_is_keeps_quoted_text_and_ignores_case() {
+        assert_eq!(toggle_is("IS:ERROR", "error"), "");
+        assert_eq!(
+            toggle_is("body:\"a  b\"", "error"),
+            "body:\"a  b\" is:error"
+        );
+        assert_eq!(toggle_is("is:error x", "error"), "x");
     }
 
     #[test]

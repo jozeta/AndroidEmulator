@@ -64,8 +64,8 @@ Screenshots of the new views follow after the owner's live run on macOS (see
 - **Traffic tab improvements:** a **⚑** Findings column with an explanation on hover and a count
   badge on the Findings tab; thirteen more passive checks and the **technologies** seen (servers,
   CDNs, frameworks, SDKs); an **✎** Edited column, with the changed text marked in red in the
-  inspector; each device window remembers its view settings, and plain CONNECT tunnels are hidden
-  by default; **Auto scroll** to the newest flow; **Forward all** and switching Intercept off now
+  inspector; each device window remembers its view settings, and CONNECT rows are hidden by
+  default; **Auto scroll** to the newest flow; **Forward all** and switching Intercept off now
   send your edits; a **Filters and tools** panel; the Flows filter also narrows Findings, Map and
   Timeline; clearer HTTP/2 and Map views.
 - **Changed:** a traffic session saved with Frida traces is format 3, which 1.1.0 can't open (it
@@ -648,9 +648,10 @@ move the selection once a row was clicked, and Escape gives the keyboard back to
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
 can't tell; on a Play Store device every row says `unknown` ("App names need root (Research
 devices)"). To see one app, pick it in the **App** list of the Filters panel (it lists the apps seen
-in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device) or type
-`package:com.example.app`; picking **All apps** takes the token out again and keeps the rest of the
-filter. The **ⓘ** at the end of the filter field explains every filter on hover (or a click). The filter takes
+in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device), which adds
+`package:=com.example.app` (that app only), or type `package:com.example` (any app whose name
+contains that text; the list then shows "contains com.example"); picking **All apps** takes the
+token out again and keeps the rest of the filter. The **ⓘ** at the end of the filter field explains every filter on hover (or a click). The filter takes
 `host:`, `path:`, `method:` (or a list, `method:get,post`; `method:other` is any method but GET, POST,
 PUT, PATCH, DELETE, HEAD, OPTIONS and CONNECT), `status:404`, `status:4xx` or `status:none` (no
 response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `xml`, `doc`,
@@ -658,12 +659,13 @@ response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `
 with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `duration:` in `ms` or
 `s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https`, `ws`, `wss` or
 `tunnel` (a tunnel passed on without being inspected), `proto:h1`, `h2`, `quic` or `ws` (a
-WebSocket), `device:`, `package:`, `type:`,
+WebSocket), `device:` and `package:` (text in the name; `device:=Pixel` and
+`package:=com.example.app` match the whole name, as the Device and App lists write them), `type:`,
 `after:"12-16 10:00:05"` and `before:"12-16 10:00:15.500"` (started at or after, or at or before, a
 time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `tunnel:plain` (a CONNECT row that neither failed
-nor was rejected; the default filter is `-tunnel:plain`), `is:edited` (a rule or you changed the request or
+nor was rejected), `is:edited` (a rule or you changed the request or
 response; `edited:hand` only your Intercept edits, `edited:rules` only Match & Replace rules (or Remove HSTS, which works as a rule),
 `edited:any` either), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
 opened or not), `is:finding` (a passive check found
@@ -688,11 +690,20 @@ or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. E
 changes or removes its own tokens in the filter field and reads its state back from it, so typing
 and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
 ("Filters and tools (3)"); whether it is open is remembered; **Reset filters** goes back to the
-filter a new tab starts with, `-tunnel:plain`: every flow but the plain CONNECT tunnels. CONNECT
-rows that were TLS-rejected, refused or failed always stay visible, so a pinning failure is never
-hidden. The Methods row's **CONNECT** box stands for those plain tunnels ("Hide plain CONNECT
-tunnels (rejected and failed ones stay visible)"); it starts unchecked, tick it to see them too. That
-default counts as no filter: the title shows no count and no "Filter on" banner appears. Under the filters, in the same
+filter a new tab starts with, `-method:connect`: every flow but the CONNECT rows. An unchecked
+method hides all of its rows, and **CONNECT** is no different: it starts unchecked and then hides
+every CONNECT row, failed and TLS-rejected ones too (tick it to see them). Pinning failures still
+show in the **TLS rejections** view, which the Flows filter doesn't narrow, and **Errors** or **TLS
+rejected** find such rows once CONNECT is ticked. That default counts as no filter: the title shows
+no count and no "Filter on" banner appears. A filter saved by an earlier build with `-tunnel:plain`
+(the old default) loads as `-method:connect`. Small text under the controls says what they do and
+why a button has nothing to do, so nothing depends on hovering; under the Methods, Kind and Status
+rows it also names filter text their boxes can't show ("Also filtered by the filter text:
+method:post"), and while CONNECT is unchecked it names `is:tunnel`, `scheme:tunnel` or
+`method:connect` that then can't show any row. Picking **tunnel** in the Scheme list ticks CONNECT
+for you. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
+**All devices** ticked or while a `device:` token is in the filter, and unticking **All devices**
+takes that token out. Under the filters, in the same
 column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear
 filter**, **All devices** and **Clear flows**), **Columns**, **Export** (**Export HAR…**, **Save
 session…**, **Open session…**) and **Proxy** (**Block QUIC** and **Remove HSTS**), then notes on how
@@ -701,8 +712,8 @@ the **Proxy** switch and its address, and the flow count ("135 of 150 flows") st
 with the section shut; warnings (such as host services not blocked) and what an export said stay in
 sight too. A CONNECT row is a connection the app rejected, one the proxy refused or couldn't
 connect, or a tunnel passed on without being inspected; a decrypted HTTPS connection shows only as
-its requests. **Errors** and **TLS rejected** add or remove their token, **Clear filter** goes back
-to the default. The tab shows this device's
+its requests. **Errors** and **TLS rejected** are the Status row's filters (they read the filter
+the same way, in any case), **Clear filter** goes back to the default. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency

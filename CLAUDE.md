@@ -141,6 +141,14 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
   captures (owner ruling 2026-12-18: any unsaved recording), and stop after a Save only for items
   still streaming, recording or being written; what can't fit a cap is information only. A new
   workspace made from a device's own menu opens on it at once (it records the device as it is).
+- Traffic Flows filters (owner decision 2026-12-18): **an unchecked method box hides every row of
+  that method**, CONNECT included (failed and TLS-rejected CONNECT rows too; it writes
+  `-method:connect`, never `-tunnel:plain`). CONNECT starts unchecked, so the default query is
+  `-method:connect` and counts as no filter; a saved `-tunnel:plain` (the earlier default) is
+  rewritten to it on load (`traffic_filters::migrate_query`), and `tunnel:plain` stays a typed key.
+  The TLS rejections view is never narrowed by the Flows filter. **Nothing in the Filters panel is
+  hover-only**: meanings and reasons are small text. The App and Device pickers write the exact
+  forms `package:=<app>` and `device:=<name>`; typed `package:`/`device:` stay substrings.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
   M3b traffic power tools (1.1) · M4 app analysis + Frida (1.2) · M5 assessment workspace (1.3).
 

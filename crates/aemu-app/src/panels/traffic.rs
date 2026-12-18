@@ -161,7 +161,8 @@ fn is_package_token(raw: &str) -> bool {
         .is_some_and(|k| k.eq_ignore_ascii_case("package:"))
 }
 
-/// The app a plain `package:` token of the query names (quotes taken off).
+/// The app a plain `package:` token of the query names (quotes taken off;
+/// `=<name>` is the exact form the app picker writes).
 pub fn package_in_query(text: &str) -> Option<String> {
     aemu_core::query_tokens(text)
         .iter()
@@ -170,9 +171,9 @@ pub fn package_in_query(text: &str) -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-/// The query with its plain `package:` tokens replaced by one for
-/// `package` (quoted when it holds spaces), or removed for `None`; the
-/// other tokens are kept as typed.
+/// The query with its plain `package:` tokens replaced by one for the
+/// whole name `package` (`package:=<name>`, quoted when it holds spaces),
+/// or removed for `None`; the other tokens are kept as typed.
 pub fn set_package_query(text: &str, package: Option<&str>) -> String {
     let mut parts: Vec<String> = aemu_core::query_tokens(text)
         .into_iter()
@@ -181,9 +182,9 @@ pub fn set_package_query(text: &str, package: Option<&str>) -> String {
     if let Some(p) = package {
         let p = p.replace('"', "");
         if p.is_empty() || p.chars().any(char::is_whitespace) {
-            parts.push(format!("package:\"{p}\""));
+            parts.push(format!("package:\"={p}\""));
         } else {
-            parts.push(format!("package:{p}"));
+            parts.push(format!("package:={p}"));
         }
     }
     parts.join(" ")
@@ -776,7 +777,7 @@ fn choice_combo(
         .show_ui(ui, |ui| {
             for (label, value) in choices {
                 if ui.selectable_label(*value == current, *label).clicked() {
-                    *q = filt::set_text(q, key, value.unwrap_or(""));
+                    *q = filt::set_choice(q, key, *value);
                 }
             }
         });
@@ -942,19 +943,24 @@ pub fn filters_title(active: usize) -> String {
     }
 }
 
-/// `query` with `token` added, or taken out when it is there.
-fn toggled(query: &str, token: &str) -> String {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    if words.contains(&token) {
-        words
-            .into_iter()
-            .filter(|w| *w != token)
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        let mut words = words;
-        words.push(token);
-        words.join(" ")
+/// Beside the app picker when it can be used.
+pub const APP_PICKER_NOTE: &str = "Adds package: to the filter; app names are a best guess.";
+
+/// A meaning or reason in the Filters panel, as small muted text (never
+/// only on hover).
+fn filter_note(ui: &mut Ui, text: &str) {
+    let color = crate::theme::palette_of(ui).muted;
+    ui.add(Label::new(RichText::new(text).small().color(color)).wrap());
+}
+
+/// Under a Filters row: the typed tokens its controls can't show, if any.
+fn typed_line(ui: &mut Ui, query: &str, row: filt::Row) {
+    let tokens: Vec<String> = filt::typed_tokens(query, row)
+        .iter()
+        .map(|t| sanitize_line(&truncate(t, 60), false))
+        .collect();
+    if !tokens.is_empty() {
+        filter_note(ui, &filt::typed_note(&tokens));
     }
 }
 
@@ -1912,7 +1918,8 @@ impl TrafficView {
             self.set_mode(m);
         }
         if let Some(q) = &s.query {
-            self.set_query(q);
+            // An earlier build's default (`-tunnel:plain`) is today's.
+            self.set_query(&filt::migrate_query(q));
         }
         if let Some(hidden) = &s.hidden_columns {
             // Stored as the settings store them: the hidden ones, known
@@ -2135,64 +2142,86 @@ impl TrafficView {
             .spacing(vec2(12.0, 6.0))
             .show(ui, |ui| {
                 ui.label("Methods");
-                ui.horizontal_wrapped(|ui| {
-                    for (label, value) in filt::METHODS {
-                        let mut on = !f.methods_off.contains(&value);
-                        let response = ui.checkbox(&mut on, label);
-                        let response = match value {
-                            "other" => response.on_hover_text("Any other method"),
-                            "connect" => response.on_hover_text(filt::CONNECT_HOVER),
-                            _ => response,
-                        };
-                        if response.changed() {
-                            *q = filt::set_method(q, value, on);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, value) in filt::METHODS {
+                            let mut on = !f.methods_off.contains(&value);
+                            let response = ui.checkbox(&mut on, label);
+                            let response = match value {
+                                "other" => response.on_hover_text("Any other method"),
+                                "connect" => response.on_hover_text(filt::CONNECT_HOVER),
+                                _ => response,
+                            };
+                            if response.changed() {
+                                *q = filt::set_method(q, value, on);
+                            }
                         }
+                    });
+                    filter_note(ui, filt::METHODS_NOTE);
+                    if f.methods_off.contains(&"connect") {
+                        filter_note(ui, filt::CONNECT_OFF_NOTE);
                     }
+                    let conflicts: Vec<String> = filt::connect_conflicts(q)
+                        .iter()
+                        .map(|t| sanitize_line(&truncate(t, 60), false))
+                        .collect();
+                    if !conflicts.is_empty() {
+                        filter_note(ui, &filt::conflict_note(&conflicts));
+                    }
+                    typed_line(ui, q, filt::Row::Methods);
                 });
                 ui.end_row();
 
                 ui.label("Kind");
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add(Button::selectable(f.kinds.is_empty(), "All"))
-                        .on_hover_text("Every kind of file")
-                        .clicked()
-                    {
-                        *q = filt::clear_key(q, "kind");
-                    }
-                    for (label, values) in filt::KIND_CHIPS {
-                        let on = filt::kind_chip_on(&f, values);
-                        if ui.add(Button::selectable(on, label)).clicked() {
-                            *q = filt::set_kind_chip(q, values, !on);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(Button::selectable(f.kinds.is_empty(), "All"))
+                            .on_hover_text("Every kind of file")
+                            .clicked()
+                        {
+                            *q = filt::clear_key(q, "kind");
                         }
-                    }
+                        for (label, values) in filt::KIND_CHIPS {
+                            let on = filt::kind_chip_on(&f, values);
+                            if ui.add(Button::selectable(on, label)).clicked() {
+                                *q = filt::set_kind_chip(q, values, !on);
+                            }
+                        }
+                    });
+                    filter_note(ui, filt::KIND_NOTE);
+                    typed_line(ui, q, filt::Row::Kind);
                 });
                 ui.end_row();
 
                 ui.label("Status");
-                ui.horizontal_wrapped(|ui| {
-                    for (label, value) in filt::STATUSES {
-                        let mut on = !f.status_off.contains(&value);
-                        if ui.checkbox(&mut on, label).changed() {
-                            *q = filt::set_status(q, value, on);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, value) in filt::STATUSES {
+                            let mut on = !f.status_off.contains(&value);
+                            if ui.checkbox(&mut on, label).changed() {
+                                *q = filt::set_status(q, value, on);
+                            }
                         }
-                    }
-                    let mut errors = f.errors;
-                    if ui
-                        .checkbox(&mut errors, "Errors only")
-                        .on_hover_text("Flows that failed in the proxy or upstream")
-                        .changed()
-                    {
-                        *q = filt::set_is(q, "error", errors);
-                    }
-                    let mut rejected = f.tls_rejected;
-                    if ui
-                        .checkbox(&mut rejected, "TLS rejected")
-                        .on_hover_text("Connections whose app refused the proxy's certificate")
-                        .changed()
-                    {
-                        *q = filt::set_is(q, "tls-rejected", rejected);
-                    }
+                        let mut errors = f.errors;
+                        if ui
+                            .checkbox(&mut errors, "Errors only")
+                            .on_hover_text("Flows that failed in the proxy or upstream")
+                            .changed()
+                        {
+                            *q = filt::set_is(q, "error", errors);
+                        }
+                        let mut rejected = f.tls_rejected;
+                        if ui
+                            .checkbox(&mut rejected, "TLS rejected")
+                            .on_hover_text("Connections whose app refused the proxy's certificate")
+                            .changed()
+                        {
+                            *q = filt::set_is(q, "tls-rejected", rejected);
+                        }
+                    });
+                    filter_note(ui, filt::STATUS_NOTE);
+                    typed_line(ui, q, filt::Row::Status);
                 });
                 ui.end_row();
 
@@ -2221,13 +2250,16 @@ impl TrafficView {
                 }
                 ui.end_row();
 
-                if self.all_devices {
+                // Shown while a device: token is in effect too, so it can
+                // always be cleared here.
+                if self.all_devices || !f.device.is_empty() {
                     ui.label("Device");
                     let devices = self.device_choices();
-                    let shown = if f.device.is_empty() {
-                        "Any device".to_string()
-                    } else {
-                        sanitize_line(&truncate(&f.device, 60), false)
+                    let name = sanitize_line(&truncate(&f.device, 60), false);
+                    let shown = match (f.device.is_empty(), f.device_exact) {
+                        (true, _) => "Any device".to_string(),
+                        (false, true) => name,
+                        (false, false) => format!("contains {name}"),
                     };
                     egui::ComboBox::from_id_salt(("traffic-device", id))
                         .selected_text(shown)
@@ -2237,11 +2269,12 @@ impl TrafficView {
                                 .selectable_label(f.device.is_empty(), "Any device")
                                 .clicked()
                             {
-                                *q = filt::set_text(q, "device", "");
+                                *q = filt::set_device(q, "");
                             }
                             for d in &devices {
-                                if ui.selectable_label(f.device == *d, d.as_str()).clicked() {
-                                    *q = filt::set_text(q, "device", d);
+                                let on = f.device_exact && f.device.eq_ignore_ascii_case(d);
+                                if ui.selectable_label(on, d.as_str()).clicked() {
+                                    *q = filt::set_device(q, d);
                                 }
                             }
                         });
@@ -2315,19 +2348,32 @@ impl TrafficView {
 
                 ui.label("");
                 let at_default = filt::is_default(q);
-                if ui
-                    .add_enabled(!at_default, Button::new("Reset filters"))
-                    .on_hover_text("Back to the filter a new tab starts with")
-                    .on_disabled_hover_text("Nothing is filtered")
-                    .clicked()
-                {
-                    *q = filt::DEFAULT_QUERY.to_string();
-                    self.editing = None;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!at_default, Button::new("Reset filters"))
+                        .on_hover_text("Back to the filter a new tab starts with")
+                        .on_disabled_hover_text("Nothing is filtered")
+                        .clicked()
+                    {
+                        *q = filt::DEFAULT_QUERY.to_string();
+                        self.editing = None;
+                    }
+                    filter_note(
+                        ui,
+                        if at_default {
+                            filt::RESET_IDLE_NOTE
+                        } else {
+                            filt::RESET_NOTE
+                        },
+                    );
+                });
                 ui.end_row();
 
                 ui.label("Quick");
-                ui.horizontal_wrapped(|ui| self.quick_row(ui, read_only, q));
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| self.quick_row(ui, read_only, q));
+                    filter_note(ui, &filt::quick_note(filt::active_count(q) == 0));
+                });
                 ui.end_row();
 
                 ui.label("Columns");
@@ -2356,25 +2402,28 @@ impl TrafficView {
     /// scope and Clear flows (which asks first). `q` is the query being
     /// edited.
     fn quick_row(&mut self, ui: &mut Ui, read_only: bool, q: &mut String) {
-        for (label, token, hover) in [
+        // The same filters as the Status row's boxes, read the same way.
+        let f = filt::read(q);
+        for (label, value, on, hover) in [
             (
                 "Errors",
-                "is:error",
+                "error",
+                f.errors,
                 "Flows that failed in the proxy or upstream",
             ),
             (
                 "TLS rejected",
-                "is:tls-rejected",
+                "tls-rejected",
+                f.tls_rejected,
                 "Connections whose app refused the proxy's certificate",
             ),
         ] {
-            let on = q.split_whitespace().any(|w| w == token);
             if ui
                 .add(Button::selectable(on, label))
                 .on_hover_text(hover)
                 .clicked()
             {
-                *q = toggled(q, token);
+                *q = filt::toggle_is(q, value);
             }
         }
         let clear = ui
@@ -2683,11 +2732,12 @@ impl TrafficView {
         ))
     }
 
-    /// Adds `token` to the query, or takes it out when it is there (as
-    /// the quick filters do).
+    /// Turns the `is:` filter `token` (`is:error`) on, or off when it is
+    /// on (as the quick filters do).
     #[cfg(test)]
     fn toggle_token(&mut self, token: &str) {
-        let text = toggled(&self.query_text, token);
+        let value = token.strip_prefix("is:").expect("an is: token");
+        let text = filt::toggle_is(&self.query_text, value);
         self.set_query(&text);
     }
 
@@ -2700,8 +2750,15 @@ impl TrafficView {
         };
     }
 
+    /// Every device's traffic, or only this one's. Back to this one's, a
+    /// `device:` filter (the Device dropdown's) goes: it could only hide
+    /// this device's rows.
     pub fn set_all_devices(&mut self, all: bool) {
         self.all_devices = all;
+        if !all {
+            let text = filt::set_device(&self.query_text, "");
+            self.set_query(&text);
+        }
     }
 
     /// Where the newest flow is with the sort in use.
@@ -2950,8 +3007,13 @@ impl TrafficView {
 
     /// What the app filter shows for the query as it is.
     pub fn app_shown(&self) -> String {
+        let plain = |p: &str| sanitize_line(&truncate(p, 60), false);
         match package_in_query(&self.query_text) {
-            Some(p) => format!("{} (inferred)", sanitize_line(&truncate(&p, 60), false)),
+            Some(p) => match p.strip_prefix('=') {
+                Some(name) => format!("{} (inferred)", plain(name)),
+                // Typed without `=`: text in the name.
+                None => format!("contains {} (inferred)", plain(&p)),
+            },
             None => ALL_APPS.to_string(),
         }
     }
@@ -2990,7 +3052,11 @@ impl TrafficView {
                                 .chain(std::iter::once(Some("unknown")))
                                 .chain(apps.iter().map(|a| Some(a.as_str())));
                             for (label, value) in app_labels(&apps).iter().zip(values) {
-                                let on = current.as_deref() == value;
+                                let on = match (current.as_deref(), value) {
+                                    (None, None) => true,
+                                    (Some(c), Some(v)) => c.strip_prefix('=') == Some(v),
+                                    _ => false,
+                                };
                                 if ui.selectable_label(on, label.as_str()).clicked() {
                                     picked = Some(value.map(str::to_string));
                                 }
@@ -3003,6 +3069,7 @@ impl TrafficView {
                     response.on_hover_text(
                         "Show one app's flows (adds package: to the filter); app names are a best guess",
                     );
+                    filter_note(ui, APP_PICKER_NOTE);
                 }
                 Err(why) => {
                     response.on_disabled_hover_text(why);
@@ -3627,7 +3694,9 @@ impl TrafficView {
             snap.as_ref().map_or(0, |s| s.pending),
             &mut every,
         );
-        self.all_devices = every;
+        if every != self.all_devices {
+            self.set_all_devices(every);
+        }
         match action {
             Some(FindingsAction::Filter(query)) => {
                 self.set_query(&query);
@@ -3684,7 +3753,9 @@ impl TrafficView {
         }
         let mut every = self.all_devices;
         let action = self.endpoints_view.ui(ui, id, &map, &mut every);
-        self.all_devices = every;
+        if every != self.all_devices {
+            self.set_all_devices(every);
+        }
         match action {
             Some(EndpointsAction::Filter(query)) => {
                 self.set_query(&query);
@@ -3757,7 +3828,9 @@ impl TrafficView {
         };
         let mut every = self.all_devices;
         let action = self.tls.ui(ui, cx, &mut every, out);
-        self.all_devices = every;
+        if every != self.all_devices {
+            self.set_all_devices(every);
+        }
         match action {
             Some(TlsAction::ShowFlows(query)) => {
                 self.set_query(&query);
@@ -6146,18 +6219,18 @@ mod tests {
     fn app_filter_sets_and_removes_the_package_token() {
         assert_eq!(
             set_package_query("host:a -package:y status:4xx", Some("com.b")),
-            "host:a -package:y status:4xx package:com.b"
+            "host:a -package:y status:4xx package:=com.b"
         );
         assert_eq!(
             set_package_query("package:old host:a", Some("com.b")),
-            "host:a package:com.b"
+            "host:a package:=com.b"
         );
-        assert_eq!(set_package_query("host:a package:com.b", None), "host:a");
+        assert_eq!(set_package_query("host:a package:=com.b", None), "host:a");
         assert_eq!(
             set_package_query("type:\"text/html\" PACKAGE:x", None),
             "type:\"text/html\""
         );
-        assert_eq!(set_package_query("", Some("a b")), "package:\"a b\"");
+        assert_eq!(set_package_query("", Some("a b")), "package:\"=a b\"");
         assert_eq!(
             package_in_query("host:a package:com.x").as_deref(),
             Some("com.x")
@@ -6168,13 +6241,15 @@ mod tests {
         let (_dir, mut v) = two_devices();
         v.set_query("host:three");
         v.pick_app(Some("unknown"));
-        assert_eq!(v.query_text, "host:three package:unknown");
+        assert_eq!(v.query_text, "host:three package:=unknown");
         assert_eq!(hosts(&v, "a"), ["three.test"]);
         v.pick_app(None);
         assert_eq!(v.query_text, "host:three");
-        // A typed token shows in the combo.
-        v.set_query("package:com.typed");
+        // A picked app is the whole name; a typed token is text in it.
+        v.pick_app(Some("com.typed"));
         assert_eq!(v.app_shown(), "com.typed (inferred)");
+        v.set_query("package:com.typed");
+        assert_eq!(v.app_shown(), "contains com.typed (inferred)");
         v.set_query("");
         assert_eq!(v.app_shown(), ALL_APPS);
         assert_eq!(
@@ -6437,9 +6512,9 @@ mod tests {
         assert_eq!(v.query_text, filt::DEFAULT_QUERY);
         v.set_source(Arc::clone(&s), 1);
         v.pull(&s, 1);
-        // CONNECT starts unchecked: the plain tunnels are hidden, the
-        // rejected and refused ones show.
-        assert_eq!(hosts(&v, "d"), ["rejected.test", "refused.test", "c.test"]);
+        // CONNECT starts unchecked: every CONNECT row is hidden, the
+        // rejected and refused ones too (owner decision 2026-12-18).
+        assert_eq!(hosts(&v, "d"), ["c.test"]);
         assert_eq!(filt::read(v.query_text()).methods_off, ["connect"]);
         v.prefs.filters_open = true;
         let texts = drawn(&mut v, DeviceKind::Research);
@@ -6465,29 +6540,148 @@ mod tests {
         assert_eq!(hosts(&v, "d").len(), 6);
         click_text(&mut v, DeviceKind::Research, "Reset filters");
         assert_eq!(v.query_text, filt::DEFAULT_QUERY);
-        assert_eq!(hosts(&v, "d"), ["rejected.test", "refused.test", "c.test"]);
+        assert_eq!(hosts(&v, "d"), ["c.test"]);
         // Another filter on top of the default counts one and shows the banner.
-        v.set_query("-tunnel:plain host:c.test");
+        v.set_query("-method:connect host:c.test");
         v.set_mode(TrafficMode::Map);
         assert!(has_banner(&drawn(&mut v, DeviceKind::Research)));
     }
 
     #[test]
-    fn tls_rejected_connect_shows_by_default() {
+    fn connect_unchecked_hides_rejected_and_failed_connect_rows() {
         let dir = tempfile::tempdir().expect("dir");
         let s = tunnel_store(&dir);
         let mut v = TrafficView::default();
         v.set_source(Arc::clone(&s), 1);
         v.pull(&s, 1);
-        assert!(hosts(&v, "d").contains(&"rejected.test".to_string()));
-        assert!(hosts(&v, "d").contains(&"refused.test".to_string()));
-        // TLS rejected and Errors find them without touching CONNECT.
+        assert!(!hosts(&v, "d").contains(&"rejected.test".to_string()));
+        assert!(!hosts(&v, "d").contains(&"refused.test".to_string()));
+        // The panel says so in text, without a hover.
+        v.prefs.filters_open = true;
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t == filt::CONNECT_OFF_NOTE),
+            "{texts:?}"
+        );
+        // TLS rejected and Errors find them once CONNECT is checked.
         v.toggle_token("is:tls-rejected");
-        assert_eq!(v.query_text, "-tunnel:plain is:tls-rejected");
+        assert_eq!(v.query_text, "-method:connect is:tls-rejected");
+        assert!(hosts(&v, "d").is_empty());
+        v.set_query("is:tls-rejected");
         assert_eq!(hosts(&v, "d"), ["rejected.test"]);
-        v.set_query(filt::DEFAULT_QUERY);
-        v.toggle_token("is:error");
+        v.set_query("is:error");
         assert_eq!(hosts(&v, "d"), ["refused.test"]);
+        // The TLS rejections view isn't narrowed by the Flows filter.
+        v.set_query(filt::DEFAULT_QUERY);
+        v.set_mode(TrafficMode::TlsRejections);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t.contains("rejected.test")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn saved_tunnel_plain_query_is_rewritten_on_load() {
+        let mut v = TrafficView::default();
+        v.restore_ui(&aemu_core::TrafficUi {
+            query: Some("-tunnel:plain host:x".into()),
+            ..Default::default()
+        });
+        assert_eq!(v.query_text, "-method:connect host:x");
+        let mut v = TrafficView::default();
+        v.restore_ui(&aemu_core::TrafficUi {
+            query: Some("-tunnel:plain".into()),
+            ..Default::default()
+        });
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        assert_eq!(filt::active_count(&v.query_text), 0);
+    }
+
+    #[test]
+    fn quick_chips_agree_with_the_checkboxes() {
+        let mut v = TrafficView::default();
+        v.prefs.filters_open = true;
+        // Upper case is the Errors filter too: the chip turns it off.
+        v.set_query("IS:ERROR");
+        click_text(&mut v, DeviceKind::Research, "Errors");
+        assert_eq!(v.query_text, "");
+        // Quoted text keeps its spaces.
+        v.set_query("body:\"a  b\"");
+        click_text(&mut v, DeviceKind::Research, "Errors");
+        assert_eq!(v.query_text, "body:\"a  b\" is:error");
+        click_text(&mut v, DeviceKind::Research, "TLS rejected");
+        assert_eq!(v.query_text, "body:\"a  b\" is:error is:tls-rejected");
+        click_text(&mut v, DeviceKind::Research, "Errors");
+        assert_eq!(v.query_text, "body:\"a  b\" is:tls-rejected");
+    }
+
+    #[test]
+    fn filter_explanations_are_text_not_hover() {
+        let mut v = TrafficView::default();
+        v.prefs.filters_open = true;
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for want in [
+            "Unchecked methods are hidden. Other: any method not listed here.",
+            "CONNECT is unchecked, so every CONNECT row is hidden, failed and TLS-rejected ones too. The TLS rejections view still lists pinning failures.",
+            "All shows every kind; pick kinds to show only those.",
+            "Unchecked statuses are hidden (No response also hides requests still waiting). Errors only: failed in the proxy or upstream. TLS rejected: the app refused the proxy's certificate.",
+            "Nothing to reset: this is the filter a new tab starts with.",
+            "Errors and TLS rejected are the Status row's filters. Clear filter goes back to the default (nothing is filtered now). All devices shows every device's traffic, not only this one's.",
+            "Adds package: to the filter; app names are a best guess.",
+        ] {
+            assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
+        }
+        v.set_query("host:a");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for want in [
+            "Back to the filter a new tab starts with: every flow but CONNECT rows.",
+            "Errors and TLS rejected are the Status row's filters. Clear filter goes back to the default. All devices shows every device's traffic, not only this one's.",
+        ] {
+            assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
+        }
+        assert!(
+            !texts.iter().any(|t| t.starts_with("CONNECT is unchecked")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn typed_tokens_the_boxes_cant_show_are_named_under_their_row() {
+        let mut v = TrafficView::default();
+        v.prefs.filters_open = true;
+        v.set_query("method:post -kind:image status:2xx");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for want in [
+            "Also filtered by the filter text: method:post",
+            "Also filtered by the filter text: -kind:image",
+            "Also filtered by the filter text: status:2xx",
+        ] {
+            assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
+        }
+        // CONNECT unchecked hides every row these name.
+        v.set_query("-method:connect is:tunnel");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let want =
+            "CONNECT is unchecked, so is:tunnel can't show any row. Check CONNECT to see them.";
+        assert!(texts.iter().any(|t| t == want), "{texts:?}");
+    }
+
+    #[test]
+    fn device_filter_is_exact_and_ends_with_all_devices() {
+        let (_dir, mut v) = two_devices();
+        v.set_all_devices(true);
+        v.set_query(&filt::set_device("host:o", "a"));
+        assert_eq!(v.query_text, "host:o device:=a");
+        assert_eq!(hosts(&v, "a"), ["one.test"]);
+        // Turning All devices off drops the device filter.
+        v.set_all_devices(false);
+        assert_eq!(v.query_text, "host:o");
+        // A device: token typed (or kept) keeps its row in sight.
+        v.prefs.filters_open = true;
+        v.set_query("device:b");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "Device"), "{texts:?}");
     }
 
     #[test]
@@ -6507,7 +6701,7 @@ mod tests {
         v.prefs.filters_open = true;
         click_text(&mut v, DeviceKind::Research, "CONNECT");
         assert_eq!(hosts(&v, "d").len(), 6);
-        assert!(filt::CONNECT_HOVER.starts_with("Hide plain CONNECT tunnels"));
+        assert!(filt::CONNECT_HOVER.starts_with("Show CONNECT rows"));
     }
 
     #[test]
@@ -6659,9 +6853,9 @@ mod tests {
         assert_eq!(saved_prefs(&out).map(|p| p.filters_open), Some(true));
         click_text(&mut v, DeviceKind::Research, "GET");
         assert_eq!(v.query_text, "host:a -method:get");
-        // CONNECT stands for the plain tunnels.
+        // CONNECT is a method like the others.
         let out = click_text(&mut v, DeviceKind::Research, "CONNECT");
-        assert_eq!(v.query_text, "host:a -method:get -tunnel:plain");
+        assert_eq!(v.query_text, "host:a -method:get -method:connect");
         assert_eq!(saved_prefs(&out), None);
         click_text(&mut v, DeviceKind::Research, "CONNECT");
         assert_eq!(v.query_text, "host:a -method:get");
@@ -7340,7 +7534,7 @@ mod tests {
         assert!(rect(APP_NAMES_GUESS)[0].center().y < note[0].center().y);
         // The Columns button opens its menu, the quick filters still work.
         click_text(&mut v, DeviceKind::Research, "Errors");
-        assert_eq!(v.query_text(), "-tunnel:plain is:error");
+        assert_eq!(v.query_text(), "-method:connect is:error");
         click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
         assert_eq!(v.query_text(), filt::DEFAULT_QUERY);
         let out = click_text(&mut v, DeviceKind::Research, "Block QUIC");

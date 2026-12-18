@@ -7,6 +7,8 @@
 //! - `word` matches the URL (`scheme://host/path?query`), ignoring case.
 //! - `host:x`, `device:x`, `package:x` (the inferred app, `unknown` when
 //!   not known), `type:x` (the content type): substring, ignoring case.
+//!   `device:=x` and `package:=x` ask for the whole name (what the Traffic
+//!   tab's Device and App pickers write).
 //! - `path:x`: substring of the path (with its query), ignoring case.
 //! - `method:get` (exact, ignoring case), or a list `method:get,post`
 //!   (any of them); `method:other` is any method but the eight common ones
@@ -292,6 +294,10 @@ enum Test {
     Host(String),
     Device(String),
     Package(String),
+    /// `device:=<name>`: the whole name, ignoring case.
+    DeviceIs(String),
+    /// `package:=<name>`: the whole app name (`unknown` when not known).
+    PackageIs(String),
     Type(String),
     Path(String),
     /// Any of these methods; `other` is any method not in
@@ -314,8 +320,7 @@ enum Test {
     Error,
     TlsRejected,
     Tunnel,
-    /// `tunnel:plain`: a CONNECT row that neither failed nor was rejected
-    /// (the Traffic tab hides these by default).
+    /// `tunnel:plain`: a CONNECT row that neither failed nor was rejected.
     PlainTunnel,
     Edited,
     /// `edited:hand`: the owner changed a side in Intercept.
@@ -623,10 +628,13 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                     "proto:h2".into(),
                     "h1 (HTTP/1.1), h2 (HTTP/2), quic or ws (a WebSocket)",
                 ),
-                "device" => ("device:Pixel".into(), "text in the device's name"),
+                "device" => (
+                    "device:Pixel  device:=Pixel".into(),
+                    "text in the device's name; with = the whole name",
+                ),
                 "package" => (
-                    "package:com.example.app".into(),
-                    "the app (inferred: a best guess; unknown when not known)",
+                    "package:com.example  package:=com.example.app".into(),
+                    "text in the app's name (inferred: a best guess; unknown when not known); with = the whole name",
                 ),
                 "type" => ("type:json".into(), "text in the response's content type"),
                 "is" => (
@@ -647,7 +655,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                 ),
                 "tunnel" => (
                     "-tunnel:plain".into(),
-                    "a CONNECT that neither failed nor was rejected (the Traffic tab hides these by default; rejected and failed ones stay)",
+                    "a CONNECT that neither failed nor was rejected (-method:connect, the Traffic tab's default, hides every CONNECT)",
                 ),
                 "finding" => (
                     "finding:token-in-url  finding:cleartext".into(),
@@ -722,7 +730,7 @@ impl FlowQuery {
     pub fn names_package(&self) -> bool {
         self.conditions
             .iter()
-            .any(|c| matches!(c.test, Test::Package(_)))
+            .any(|c| matches!(c.test, Test::Package(_) | Test::PackageIs(_)))
     }
 
     /// Whether a condition looks at the flow's findings (`is:finding`,
@@ -802,6 +810,8 @@ impl Test {
             Test::Host(v) => contains(&s.host, v),
             Test::Device(v) => contains(&s.device, v),
             Test::Package(v) => contains(s.package_label(), v),
+            Test::DeviceIs(v) => s.device.to_lowercase() == *v,
+            Test::PackageIs(v) => s.package_label().to_lowercase() == *v,
             Test::Type(v) => s.content_type.as_deref().is_some_and(|t| contains(t, v)),
             Test::Path(v) => contains(&s.path, v),
             Test::Methods(list) => {
@@ -961,8 +971,14 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
     Ok(match key {
         "host" => Test::Host(lower),
         "path" => Test::Path(lower),
-        "device" => Test::Device(lower),
-        "package" => Test::Package(lower),
+        "device" => match lower.strip_prefix('=') {
+            Some(name) => Test::DeviceIs(name.to_string()),
+            None => Test::Device(lower),
+        },
+        "package" => match lower.strip_prefix('=') {
+            Some(name) => Test::PackageIs(name.to_string()),
+            None => Test::Package(lower),
+        },
         "type" => Test::Type(lower),
         "body" | "header" | "req" | "res" => Test::Content(ContentTest {
             scope: match key {
@@ -1250,6 +1266,46 @@ mod tests {
             let (_, errors) = FlowQuery::parse(bad);
             assert_eq!(errors.len(), 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn device_and_package_match_exactly_with_an_equals_sign() {
+        let mut r = row(1, "a.test", "GET", Some(200));
+        r.device = "Pixel 7".into();
+        r.package = Some("com.example.app.debug".into());
+        // Plain values stay substrings.
+        assert!(q("device:Pixel").matches(&r));
+        assert!(q("package:com.example.app").matches(&r));
+        // `=` asks for the whole name, ignoring case.
+        assert!(!q("device:=Pixel").matches(&r));
+        assert!(q("device:\"=pixel 7\"").matches(&r));
+        assert!(!q("package:=com.example.app").matches(&r));
+        assert!(q("package:=COM.example.app.debug").matches(&r));
+        assert!(!q("-package:=com.example.app.debug").matches(&r));
+        // unknown: only flows without an app.
+        assert!(!q("package:=unknown").matches(&r));
+        r.package = None;
+        assert!(q("package:=unknown").matches(&r));
+        r.package = Some("com.unknown.app".into());
+        assert!(!q("package:=unknown").matches(&r));
+        assert!(q("package:unknown").matches(&r), "a substring");
+    }
+
+    #[test]
+    fn method_connect_hides_every_connect_row() {
+        for r in [
+            connect_row("https", FlowState::Complete),
+            connect_row("tunnel", FlowState::Complete),
+            connect_row("https", FlowState::Pending),
+            connect_row("https", FlowState::TlsRejected),
+            connect_row(
+                "tunnel",
+                FlowState::Error("Tunnel closed without data".into()),
+            ),
+        ] {
+            assert!(!q("-method:connect").matches(&r), "{:?}", r.state);
+        }
+        assert!(q("-method:connect").matches(&row(2, "a.test", "GET", Some(200))));
     }
 
     #[test]
