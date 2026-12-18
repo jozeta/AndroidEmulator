@@ -130,6 +130,50 @@ pub struct ReopenPlan {
     /// Research device): the ProxyOn step says so whenever the CA install
     /// won't run (see `proxy_step_for`).
     pub proxy_installs_ca: bool,
+    /// What the settings steps would set, for the dialog's Details.
+    pub details: ReopenDetails,
+}
+
+/// Rules named in [`ReopenDetails::rules`]; the rest are counted.
+pub const MAX_DETAIL_RULES: usize = 50;
+
+/// The settings steps in detail, each only when its step is listed. Every
+/// string is plain text, cut (it may come from someone else's file).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ReopenDetails {
+    /// The workspace's Match & Replace rules by name (at most
+    /// [`MAX_DETAIL_RULES`]), when the Rules step is listed.
+    pub rules: Vec<String>,
+    /// The workspace's rules not named in `rules`.
+    pub more_rules: usize,
+    /// The workspace's Intercept pause condition (empty: everything), when
+    /// the Intercept step is listed.
+    pub pause_when: Option<String>,
+    /// The upstream proxy now and after the step, when the Upstream step
+    /// is listed: `host:port` or "None", with the certificate choice.
+    pub upstream: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for ReopenDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReopenDetails")
+            .field("rules", &(self.rules.len() + self.more_rules))
+            .field("pause_when", &self.pause_when.as_ref().map(String::len))
+            .field("upstream", &self.upstream.is_some())
+            .finish()
+    }
+}
+
+/// An upstream proxy as the Details section shows it.
+fn upstream_label(upstream: Option<(&str, u16)>, accept_invalid: bool) -> String {
+    let mut text = match upstream {
+        Some((host, port)) => host_port(host, port),
+        None => "None".to_owned(),
+    };
+    if upstream.is_some() && accept_invalid {
+        text.push_str(", accepting any server certificate");
+    }
+    text
 }
 
 /// The ProxyOn step as it reads when the CA install runs (`install_runs`:
@@ -648,6 +692,38 @@ pub fn build_plan(
         ));
     }
 
+    let listed = |want: fn(&StepKind) -> bool| steps.iter().any(|s| want(&s.kind));
+    let rules_listed = listed(|k| matches!(k, StepKind::Rules));
+    let details = ReopenDetails {
+        rules: match rules_listed {
+            true => s
+                .rules
+                .iter()
+                .take(MAX_DETAIL_RULES)
+                .map(|r| display(&r.name))
+                .collect(),
+            false => Vec::new(),
+        },
+        more_rules: match rules_listed {
+            true => s.rules.len().saturating_sub(MAX_DETAIL_RULES),
+            false => 0,
+        },
+        pause_when: listed(|k| matches!(k, StepKind::Intercept))
+            .then(|| display(&s.intercept.pause_when)),
+        upstream: listed(|k| matches!(k, StepKind::Upstream)).then(|| {
+            (
+                upstream_label(
+                    f.proxy.upstream_host.as_deref().zip(f.proxy.upstream_port),
+                    f.proxy.accept_invalid_upstream,
+                ),
+                upstream_label(
+                    m.proxy.upstream.as_ref().map(|(h, p)| (h.as_str(), *p)),
+                    m.proxy.accept_invalid_upstream,
+                ),
+            )
+        }),
+    };
+
     ReopenPlan {
         workspace: m.id.to_string(),
         name: display(&m.name),
@@ -657,6 +733,7 @@ pub fn build_plan(
         steps,
         ca_variants,
         proxy_installs_ca,
+        details,
     }
 }
 
@@ -1593,6 +1670,69 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn details_name_rules_pause_and_upstream_of_listed_steps() {
+        let mut f = facts();
+        f.proxy.upstream_host = Some("proxy.example.com".into());
+        f.proxy.upstream_port = Some(3128);
+        let mut m = manifest();
+        m.proxy.accept_invalid_upstream = true;
+        let mut s = scripts();
+        s.rules[1].name = "Bearer\u{202e}rule\u{7}".into();
+        s.rules.extend((4..=60).map(rule));
+        let plan = build_plan(&m, &s, &f, None);
+        let d = &plan.details;
+        assert_eq!(d.rules.len(), MAX_DETAIL_RULES);
+        assert_eq!(d.rules[0], "rule 1");
+        assert!(
+            !d.rules[1].contains(['\u{202e}', '\u{7}']),
+            "{:?}",
+            d.rules[1]
+        );
+        assert_eq!(d.more_rules, 60 - MAX_DETAIL_RULES);
+        assert_eq!(d.pause_when.as_deref(), Some("host:bank.example"));
+        assert_eq!(
+            d.upstream,
+            Some((
+                "proxy.example.com:3128".to_owned(),
+                "127.0.0.1:8080, accepting any server certificate".to_owned()
+            ))
+        );
+        // Debug shows counts only.
+        let shown = format!("{d:?}");
+        assert!(
+            !shown.contains("rule 1") && !shown.contains("bank.example"),
+            "{shown}"
+        );
+        // Settings equal to the current ones: nothing to detail.
+        let mut f = facts();
+        f.proxy.upstream_host = Some("127.0.0.1".into());
+        f.proxy.upstream_port = Some(8080);
+        f.rules = scripts().rules;
+        f.intercept = scripts().intercept;
+        let plan = build_plan(&manifest(), &scripts(), &f, None);
+        assert_eq!(plan.details, ReopenDetails::default());
+        // No upstream on either side reads "None".
+        let mut m = manifest();
+        m.proxy.upstream = None;
+        let plan = build_plan(&m, &scripts(), &facts(), None);
+        assert_eq!(plan.details.upstream, None, "equal: not listed");
+        let mut f = facts();
+        f.proxy.upstream_host = Some("10.0.0.1".into());
+        f.proxy.upstream_port = Some(80);
+        let plan = build_plan(&m, &scripts(), &f, None);
+        assert_eq!(
+            plan.details.upstream,
+            Some(("10.0.0.1:80".to_owned(), "None".to_owned()))
+        );
+        // An empty pause condition pauses everything.
+        let mut s = scripts();
+        s.intercept.pause_when.clear();
+        s.intercept.responses = true;
+        let plan = build_plan(&manifest(), &s, &facts(), None);
+        assert_eq!(plan.details.pause_when.as_deref(), Some(""));
     }
 
     fn is_rules(k: &StepKind) -> bool {

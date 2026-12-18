@@ -216,6 +216,41 @@ device or its snapshots (it is off while the workspace is open on a device). A *
 `.aemutraffic` traffic recording, which becomes a new workspace without a device; an imported name is
 shown as plain text only.
 
+**Reopen a workspace.** Choose **Open…** on a workspace's card. A dialog lists what opening it would
+do, one check box per step, and nothing happens until you click **Open**: that click is your consent
+to the ticked steps, which run in this order.
+
+- **Upstream proxy** (only when it differs from yours): sends all proxied traffic through the
+  workspace's upstream proxy, and says so when that means accepting any server certificate. Your
+  upstream CA file stays as it is.
+- **Match & Replace rules** (only when they differ): replaces your rules with the workspace's.
+- **Intercept settings** (only when they differ): replaces the pause condition, sides, static skip
+  and auto-forward time.
+- **Certificate identity**: makes the device use the workspace's identity. A workspace from another
+  computer can't bring its identity along: the step is off and says so.
+- **Start from the snapshot** (a stopped device), or **Load the snapshot** on a running device, which
+  is never ticked for you because it throws away the device's current state. A snapshot that is gone
+  is noted, and the device starts normally.
+- **Install the certificate** on the device, only where the workspace had it installed. The step
+  names the identity it installs: unticking the identity step makes it install the device's own one.
+  Play Store devices install it in Android's settings instead.
+- **Turn the proxy on.** On a Research device this also installs the device's certificate, as the
+  proxy switch does; the step says so when the install step won't run.
+- **Show the saved traffic**: the newest traffic recording, read-only (its traces too). Live
+  recording carries on.
+
+**Match & Replace, Intercept and Remove HSTS stay off**, and Frida runs are never started: turn them
+on yourself. A workspace of your own ticks the steps it recorded; an **imported** workspace ticks only
+the start and the saved traffic, so nothing from someone else's file changes this computer unless you
+tick it. **Details** (collapsed) lists the workspace's rules by name, its Intercept pause condition
+and the upstream proxy before and after. If the device has changed (another API level, ABI or kind),
+the differences are listed and **Open** stays off until you tick **Use it anyway**. If the device is
+missing, pick another device of the same kind (each with its differences), **Create a matching
+device…** (the new-device wizard with its kind, profile, Android version and ABI filled in), or
+**Open without a device**, which shows only the saved traffic. A workspace made without a device
+opens only its saved traffic. While the steps run, each row shows how it went (a skipped step says
+why); the device's window opens once it has started, and **Close** appears when all are done.
+
 **Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
 chip with the package name appears next to the tabs (the x clears it; hover shows what it scopes),
 and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store

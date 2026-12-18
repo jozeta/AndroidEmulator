@@ -5,6 +5,7 @@ use crate::certs_settings::CertNote;
 use crate::first_run::Progress;
 use crate::panels::certs::DeviceCertView;
 use crate::panels::traffic::ProxyStatus;
+use crate::reopen_dialog::ReopenDialog;
 use crate::widgets::{Message, truncate};
 use aemu_core::{
     AccelStatus, CertStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, HostIsolation,
@@ -233,6 +234,10 @@ pub struct ViewState {
     /// Devices came or went: the app asks for the workspace list again
     /// (each card says whether its device is here).
     pub want_workspaces: bool,
+    /// The reopen dialog, once the plan a card's Open… asked for came.
+    pub reopen: Option<ReopenDialog>,
+    /// The workspace whose plan opens the reopen dialog when it comes.
+    pub awaiting_plan: Option<String>,
 }
 
 impl ViewState {
@@ -266,6 +271,29 @@ impl ViewState {
             asked_identities: BTreeSet::new(),
             workspaces: vec![],
             want_workspaces: false,
+            reopen: None,
+            awaiting_plan: None,
+        }
+    }
+
+    /// A reopen plan: it replaces the one in the open dialog (another
+    /// device was chosen, before Open), or opens the dialog a card's Open…
+    /// waits for.
+    fn on_reopen_plan(&mut self, plan: aemu_core::ReopenPlan) {
+        match &mut self.reopen {
+            Some(d) if d.is_for(&plan.workspace) && d.takes_plans() => {
+                d.set_plan(plan, &self.devices);
+            }
+            _ if self.awaiting_plan.as_deref() == Some(plan.workspace.as_str()) => {
+                self.awaiting_plan = None;
+                let recorded = self
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == plan.workspace)
+                    .and_then(|w| w.device.clone());
+                self.reopen = Some(ReopenDialog::new(plan, recorded, &self.devices));
+            }
+            _ => {}
         }
     }
 
@@ -495,6 +523,18 @@ impl ViewState {
                         .push(WindowEvent::Traffic(Event::Error(e.clone())));
                 }
                 self.last_error_details = Some(e.details.clone());
+                // A refused reopen, or a plan that couldn't be made, ends
+                // the dialog's wait with its reason.
+                if e.title == crate::reopen_dialog::PLAN_FAILED {
+                    self.awaiting_plan = None;
+                }
+                if let Some(d) = &mut self.reopen {
+                    let why = match e.next_step.is_empty() {
+                        true => &e.details,
+                        false => &e.next_step,
+                    };
+                    d.on_error(&e.title, why);
+                }
                 if self.accel == AccelState::Checking {
                     self.accel = AccelState::Unknown;
                 }
@@ -624,6 +664,12 @@ impl ViewState {
                 let name = crate::workspaces::plain(&report.name, aemu_core::MAX_WORKSPACE_NAME);
                 self.push_message(Message::info(format!("Imported the workspace {name}")));
             }
+            Event::WorkspacePlan(plan) => self.on_reopen_plan(plan),
+            Event::WorkspaceStep { id, step, state } => {
+                if let Some(d) = &mut self.reopen {
+                    d.on_step(&id, &step, state);
+                }
+            }
             // Shown by the Workspace tab and the workspace dialogs (later
             // tasks).
             Event::WorkspaceNotes { .. }
@@ -631,8 +677,6 @@ impl ViewState {
             | Event::WorkspaceUnsaved { .. }
             | Event::WorkspaceExportPreview { .. }
             | Event::WorkspaceProgress { .. }
-            | Event::WorkspacePlan(_)
-            | Event::WorkspaceStep { .. }
             | Event::WorkspaceOpened { .. }
             | Event::WorkspaceClosed { .. } => {}
             Event::QuitReady => {
@@ -1105,6 +1149,62 @@ mod tests {
             screen_on: None,
             chrome_fix: false,
         }
+    }
+
+    #[test]
+    fn reopen_plans_and_steps_reach_the_dialog() {
+        use aemu_core::{DeviceMatch, ReopenPlan, ReopenStep, StepKind, StepState};
+        const WS: &str = "0123456789abcdef";
+        let traffic = || StepKind::ShowTraffic("t-a".into());
+        let plan = |target: Option<&str>| ReopenPlan {
+            workspace: WS.into(),
+            name: "Bank app".into(),
+            target: target.map(Into::into),
+            device: DeviceMatch::NoDevice,
+            candidates: vec![],
+            steps: vec![ReopenStep {
+                kind: traffic(),
+                text: "Show the saved traffic (t-a, 1 flow)".into(),
+                checked: true,
+                enabled: Ok(()),
+                note: None,
+                depends_on: None,
+            }],
+            ca_variants: None,
+            proxy_installs_ca: false,
+            details: Default::default(),
+        };
+        let mut s = ViewState::new();
+        // A plan nobody asked for opens nothing.
+        s.apply(Event::WorkspacePlan(plan(None)));
+        assert!(s.reopen.is_none());
+        // The plan a card asked for opens the dialog.
+        s.awaiting_plan = Some(WS.into());
+        s.apply(Event::WorkspacePlan(plan(None)));
+        assert!(s.awaiting_plan.is_none());
+        assert!(s.reopen.as_ref().is_some_and(|d| d.is_for(WS)));
+        // Before Open, a new plan replaces it.
+        s.apply(Event::WorkspacePlan(plan(Some("other"))));
+        let target = |s: &ViewState| s.reopen.as_ref().and_then(|d| d.plan.target.clone());
+        assert_eq!(target(&s).as_deref(), Some("other"));
+        // Steps reach it once it runs; later plans don't.
+        s.reopen.as_mut().unwrap().running = true;
+        s.apply(Event::WorkspaceStep {
+            id: WS.into(),
+            step: traffic(),
+            state: StepState::Done,
+        });
+        assert_eq!(
+            s.reopen.as_ref().unwrap().progress,
+            [(traffic(), StepState::Done)]
+        );
+        s.apply(Event::WorkspacePlan(plan(None)));
+        assert_eq!(target(&s).as_deref(), Some("other"));
+        // A plan that couldn't be made ends the card's wait.
+        s.reopen = None;
+        s.awaiting_plan = Some(WS.into());
+        s.apply(Event::Error(err(crate::reopen_dialog::PLAN_FAILED)));
+        assert!(s.awaiting_plan.is_none());
     }
 
     #[test]

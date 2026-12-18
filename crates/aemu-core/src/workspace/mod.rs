@@ -27,8 +27,8 @@ pub use model::*;
 pub(crate) use parts::{CAPTURES_DIR, flows_changed};
 pub use parts::{SaveReport, UnsavedCounts};
 pub use plan::{
-    AvdFacts, CaVariants, DeviceMatch, IDENTITY_INSTALLS_CA, PROXY_INSTALLS_CA, ReopenFacts,
-    ReopenPlan, ReopenStep, StepKind, build_plan, install_step_for, proxy_step_for,
+    AvdFacts, CaVariants, DeviceMatch, IDENTITY_INSTALLS_CA, PROXY_INSTALLS_CA, ReopenDetails,
+    ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan, install_step_for, proxy_step_for,
 };
 pub(crate) use reopen::CancelReason;
 pub use reopen::{REOPEN_BOOT_LIMIT, StepState};

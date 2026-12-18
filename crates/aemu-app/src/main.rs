@@ -16,6 +16,7 @@ mod logging;
 mod model;
 mod panels;
 mod pickers;
+mod reopen_dialog;
 mod shortcuts;
 mod theme;
 mod toolbar;

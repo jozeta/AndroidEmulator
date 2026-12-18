@@ -11,6 +11,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
   **Rename…**, **Show in Finder / Explorer** and **Delete…** (asks first; the device and its
   snapshots stay) are in each card's ⋯ menu; **Import…** takes a `.aemuworkspace` or a
   `.aemutraffic` file.
+- **Open…** on a workspace card reopens it: a dialog lists each step it would take (upstream proxy,
+  Match & Replace rules, Intercept settings, certificate identity, start or load the snapshot, install
+  the certificate, proxy on, show the saved traffic), each with a check box, the reason when it can't
+  run and a collapsed **Details** section; nothing runs before **Open**. An imported workspace ticks
+  only the start and the saved traffic. A changed device needs **Use it anyway**; a missing one offers
+  another device of its kind, **Create a matching device…** or **Open without a device**. Each step
+  then shows how it went, and the device's window opens once it has started. Match & Replace,
+  Intercept and Remove HSTS stay off.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,

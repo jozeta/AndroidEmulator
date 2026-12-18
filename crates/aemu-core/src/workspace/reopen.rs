@@ -872,6 +872,7 @@ mod tests {
             .collect(),
             ca_variants: None,
             proxy_installs_ca: true,
+            details: Default::default(),
         }
     }
 

@@ -29,6 +29,8 @@ pub const NO_DEVICE: &str = "No device";
 pub const NORMAL_BOOT: &str = "None: normal boot";
 /// The device card's "⋯" entry.
 pub const NEW_FROM_DEVICE: &str = "New workspace from this device…";
+/// A card's button that opens the reopen dialog.
+pub const OPEN: &str = "Open…";
 const RENAME: &str = "Rename…";
 const EXPORT: &str = "Export…";
 const DELETE: &str = "Delete…";
@@ -231,6 +233,10 @@ fn workspace_card(ui: &mut Ui, w: &WorkspaceSummary, now_unix: i64, actions: &mu
                     actions.push(delete_dialog(w));
                 }
             } else {
+                // The reopen dialog, once the core says what it would do.
+                if ui.button(OPEN).clicked() {
+                    actions.push(Action::ReopenWorkspace(w.id.clone()));
+                }
                 ui.menu_button("⋯", |ui| card_menu(ui, w, actions))
                     .response
                     .on_hover_text("More actions");
@@ -693,7 +699,7 @@ mod tests {
         assert!(t.iter().any(|s| s == DAMAGED_TITLE));
         assert!(t.iter().any(|s| s == "· Damaged"));
         assert!(t.iter().any(|s| s == DELETE));
-        for absent in ["⋯", RENAME, EXPORT, REVEAL_LABEL] {
+        for absent in ["⋯", OPEN, RENAME, EXPORT, REVEAL_LABEL] {
             assert!(!t.iter().any(|s| s == absent), "{absent}");
         }
         let ctx = egui::Context::default();
@@ -706,6 +712,19 @@ mod tests {
             [Action::Dialog(d)] if matches!(&**d, Dialog::Confirm { command, .. }
                 if matches!(&**command, Command::Workspace(WorkspaceCommand::Delete(id)) if id == "0123456789abcdef"))
         ));
+    }
+
+    #[test]
+    fn open_asks_for_the_reopen_plan() {
+        let w = summary("0123456789abcdef", "Bank app");
+        let ctx = egui::Context::default();
+        let mut actions = vec![];
+        click(&ctx, OPEN, |ui| {
+            show_workspaces(ui, std::slice::from_ref(&w), 0, &mut actions)
+        });
+        assert!(
+            matches!(actions.as_slice(), [Action::ReopenWorkspace(id)] if id == "0123456789abcdef")
+        );
     }
 
     #[test]

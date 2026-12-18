@@ -60,11 +60,10 @@ pub enum Action {
     /// the Settings draft it was opened from, which comes back on close.
     OpenCertificates(Option<Box<crate::dialogs::SettingsDraft>>),
     /// Open the new-device wizard with a device's facts filled in.
-    #[allow(
-        dead_code,
-        reason = "sent by the reopen dialog's Create a matching device…"
-    )]
     OpenWizardWith(wizard::WizardPreset),
+    /// Ask what opening workspace `id` would do; its reopen dialog opens
+    /// when the plan comes.
+    ReopenWorkspace(String),
     /// Ask for a `.aemuworkspace` or `.aemutraffic` file, then import it.
     ImportWorkspace,
     /// Open the export dialog of workspace `id`.
@@ -581,6 +580,14 @@ impl App {
                 let images = self.state.view.as_ref().map_or(&[][..], |v| &v.images[..]);
                 self.wizard = Some(WizardState::from_preset(&preset, images));
             }
+            Action::ReopenWorkspace(id) => {
+                self.state.reopen = None;
+                self.state.awaiting_plan = Some(id.clone());
+                self.send(Command::Workspace(WorkspaceCommand::Plan {
+                    id,
+                    target: None,
+                }));
+            }
             Action::ImportWorkspace => {
                 if let Some(command) =
                     pickers::pick_workspace_import().and_then(pickers::import_command)
@@ -721,6 +728,20 @@ impl App {
             self.dialog = Some(dialog);
         } else {
             self.dialog = dialogs::after_close(dialog, self.state.settings.as_ref());
+        }
+    }
+
+    /// The reopen dialog, while there is one. Escape or a click outside
+    /// closes it, except while its steps run.
+    fn show_reopen(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(dialog) = &mut self.state.reopen else {
+            return;
+        };
+        let response = Modal::new(Id::unique("reopen-workspace")).show(ctx, |ui| {
+            dialog.show(ui, actions);
+        });
+        if dialog.is_closed() || (response.should_close() && dialog.may_close()) {
+            self.state.reopen = None;
         }
     }
 
@@ -957,6 +978,7 @@ impl eframe::App for App {
             });
 
         self.show_dialog(&ctx, &mut actions);
+        self.show_reopen(&ctx, &mut actions);
         self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
         for action in actions {
