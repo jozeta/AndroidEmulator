@@ -203,6 +203,8 @@ pub struct ProcessesUi {
     pub tree: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub this_app_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_root: Option<bool>,
 }
 
 /// The Files tab's choices.

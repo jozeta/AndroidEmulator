@@ -134,12 +134,20 @@ pub struct ProcessFilter {
     pub text: String,
     /// Only this app's processes and the ones they started.
     pub app: Option<String>,
+    /// Leave out the processes run by root.
+    pub hide_root: bool,
 }
 
 impl ProcessFilter {
     fn active(&self) -> bool {
-        !self.text.trim().is_empty() || self.app.is_some()
+        !self.text.trim().is_empty() || self.app.is_some() || self.hide_root
     }
+}
+
+/// Whether root runs the process: the `ps` user column says `root` (the
+/// rows carry no numeric uid, and uid 0 is always shown by that name).
+fn is_root(p: &ProcessInfo) -> bool {
+    p.user == "root"
 }
 
 /// One row of the table: a process, how deep in the tree it is, and whether
@@ -170,6 +178,10 @@ pub struct ProcessesView {
     pub tree: bool,
     /// Show only the app context's processes (when there is a context).
     pub this_app_only: bool,
+    /// Hide the processes run by root (uid 0).
+    pub hide_root: bool,
+    /// How many root processes the last rows left out (the box's note).
+    pub hidden_roots: usize,
     /// The package of the app context (set by the panel each pass).
     pub app_context: Option<String>,
     /// The processes whose children show in the tree (kept across refreshes).
@@ -729,8 +741,20 @@ pub fn build_tree(
     let keep = forest.keep(filter, true);
     let kept = |i: usize| keep.as_ref().is_none_or(|k| k.contains(&i));
     let open_all = filter.active();
+    // A kept process whose parent isn't kept is a top-level row only when no
+    // ancestor is kept either: otherwise it sits under the nearest kept one.
+    let kept_above = |i: usize| {
+        let mut at = forest.parent[i];
+        while let Some(p) = at {
+            if kept(p) {
+                return true;
+            }
+            at = forest.parent[p];
+        }
+        false
+    };
     let mut roots: Vec<usize> = (0..forest.list.len())
-        .filter(|&i| kept(i) && forest.parent[i].is_none_or(|p| !kept(p)))
+        .filter(|&i| kept(i) && !kept_above(i))
         .collect();
     forest.sort(&mut roots);
     let mut rows = Vec::new();
@@ -748,11 +772,18 @@ pub fn build_tree(
             break;
         }
         let pid = forest.list[i].pid;
-        let children: Vec<usize> = forest.children[i]
-            .iter()
-            .copied()
-            .filter(|&c| kept(c))
-            .collect();
+        // The kept children, with the kept ones below a hidden child
+        // lifted to its place.
+        let mut children: Vec<usize> = Vec::new();
+        let mut below: Vec<usize> = forest.children[i].iter().rev().copied().collect();
+        while let Some(c) = below.pop() {
+            if kept(c) {
+                children.push(c);
+            } else {
+                below.extend(forest.children[c].iter().rev().copied());
+            }
+        }
+        forest.sort(&mut children);
         let open = open_all || expanded.contains(&pid);
         rows.push(TreeRow {
             pid,
@@ -867,10 +898,18 @@ impl<'a> Forest<'a> {
             if !in_base(i) || !matches_text(self.list[i], &needle, pid) {
                 continue;
             }
+            if filter.hide_root && is_root(self.list[i]) {
+                continue;
+            }
             keep.insert(i);
             if ancestors {
                 let mut at = self.parent[i];
                 while let Some(p) = at.filter(|&p| in_base(p)) {
+                    if filter.hide_root && is_root(self.list[p]) {
+                        // Hidden: the way up goes on past it.
+                        at = self.parent[p];
+                        continue;
+                    }
                     if !keep.insert(p) {
                         break;
                     }
@@ -920,6 +959,7 @@ impl ProcessesView {
             descending: Some(self.descending),
             tree: Some(self.tree),
             this_app_only: Some(self.this_app_only),
+            hide_root: Some(self.hide_root),
         }
     }
 
@@ -941,6 +981,9 @@ impl ProcessesView {
         if let Some(only) = s.this_app_only {
             self.this_app_only = only;
         }
+        if let Some(hide) = s.hide_root {
+            self.hide_root = hide;
+        }
     }
 
     fn sort_key(&self) -> SortKey {
@@ -956,6 +999,7 @@ impl ProcessesView {
         ProcessFilter {
             text: self.filter.clone(),
             app: self.app_context.clone().filter(|_| self.this_app_only),
+            hide_root: self.hide_root,
         }
     }
 
@@ -1379,6 +1423,7 @@ impl ProcessesView {
             descending: self.descending,
             tree: self.tree,
             this_app_only: self.this_app_only,
+            hide_root: self.hide_root,
             // The matches stay: their processes show as gone.
             rows_hl: std::mem::take(&mut self.rows_hl),
             marks: std::mem::take(&mut self.marks),
@@ -1423,6 +1468,7 @@ impl ProcessesView {
         if !self.rows().iter().any(|r| r.pid == pid) {
             self.filter.clear();
             self.this_app_only = false;
+            self.hide_root = false;
         }
         let Some(row) = self.rows().iter().position(|r| r.pid == pid) else {
             return false;
@@ -1455,6 +1501,20 @@ impl ProcessesView {
             },
         };
         if self.shown_for.as_ref() != Some(&key) {
+            self.hidden_roots = if key.filter.hide_root {
+                let shown = ProcessFilter {
+                    hide_root: false,
+                    ..key.filter.clone()
+                };
+                let forest = Forest::new(&self.list, key.sort);
+                let keep = forest.keep(&shown, false);
+                (0..forest.list.len())
+                    .filter(|&i| keep.as_ref().is_none_or(|k| k.contains(&i)))
+                    .filter(|&i| is_root(forest.list[i]))
+                    .count()
+            } else {
+                0
+            };
             self.shown = self.make_rows();
             self.shown_for = Some(key);
         }
@@ -1596,6 +1656,7 @@ impl ProcessesView {
                     self.expanded.clear();
                 }
             }
+            ui.checkbox(&mut self.hide_root, "Hide root");
             let has_context = self.app_context.is_some();
             let mut only = self.this_app_only && has_context;
             let response =
@@ -1608,6 +1669,15 @@ impl ProcessesView {
                 response.on_disabled_hover_text(PICK_AN_APP);
             }
         });
+        let note = if self.hide_root {
+            format!(
+                "Hides processes run by root (uid 0): {} hidden",
+                self.hidden_roots
+            )
+        } else {
+            "Hide root leaves out the processes run by root (uid 0).".to_string()
+        };
+        ui.label(egui::RichText::new(note).small().weak());
         ui.add_space(4.0);
         let tool = |cmd| Command::Tool {
             id: id.to_string(),
@@ -3078,6 +3148,7 @@ mod tests {
         let filter = ProcessFilter {
             text: "helper".into(),
             app: None,
+            hide_root: false,
         };
         // Collapsed or not: the way to a match is open.
         let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
@@ -3092,6 +3163,7 @@ mod tests {
         let filter = ProcessFilter {
             text: String::new(),
             app: Some("com.example.notes".into()),
+            hide_root: false,
         };
         let flat = flat_rows(&list, key(ProcSort::Pid), &filter);
         assert_eq!(pids(&flat), [4021, 4100, 5000]);
@@ -3101,6 +3173,7 @@ mod tests {
         let filter = ProcessFilter {
             text: "sync".into(),
             app: Some("com.example.notes".into()),
+            hide_root: false,
         };
         assert_eq!(pids(&flat_rows(&list, key(ProcSort::Pid), &filter)), [4100]);
         // The view applies it only with a context and the box ticked.
@@ -3114,6 +3187,84 @@ mod tests {
         assert_eq!(v.visible().len(), 3);
         v.this_app_only = false;
         assert_eq!(v.visible().len(), 7);
+    }
+
+    #[test]
+    fn hide_root_drops_root_rows_and_lifts_their_children() {
+        let list = family();
+        let filter = ProcessFilter {
+            hide_root: true,
+            ..Default::default()
+        };
+        // Without the tree: only the non-root processes.
+        let flat = flat_rows(&list, key(ProcSort::Pid), &filter);
+        assert_eq!(pids(&flat), [1700, 4021, 4100, 5000]);
+        // In the tree: init and zygote64 are hidden, their children rise to
+        // the top level, each with its own children.
+        let rows = build_tree(&list, &all_open(&list), key(ProcSort::Pid), &filter);
+        assert_eq!(depths(&rows), [(1700, 0), (4021, 0), (5000, 1), (4100, 0)]);
+        // A lifted child sits under the nearest shown ancestor.
+        let mut list = family();
+        list.push(pp(6000, 300, "root", "root helper"));
+        list.push(pp(6001, 6000, "u0_a190", "com.example.notes:ui"));
+        list.push(pp(4200, 4021, "u0_a190", "com.example.notes:x"));
+        let filter = ProcessFilter {
+            hide_root: true,
+            ..Default::default()
+        };
+        let rows = build_tree(&list, &all_open(&list), key(ProcSort::Pid), &filter);
+        assert!(depths(&rows).contains(&(6001, 0)));
+        // With the text filter: a match under a root parent still shows.
+        let filter = ProcessFilter {
+            text: "helper".into(),
+            hide_root: true,
+            ..Default::default()
+        };
+        let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
+        assert_eq!(depths(&rows), [(4021, 0), (5000, 1)]);
+        // The view counts what it hides.
+        let mut v = ProcessesView {
+            list: family(),
+            ..Default::default()
+        };
+        assert_eq!(v.visible().len(), 7);
+        v.hide_root = true;
+        assert_eq!(v.visible().len(), 4);
+        v.rows();
+        assert_eq!(v.hidden_roots, 3);
+    }
+
+    #[test]
+    fn a_jump_to_a_root_process_clears_hide_root() {
+        let mut v = ProcessesView {
+            list: family(),
+            hide_root: true,
+            tree: true,
+            ..Default::default()
+        };
+        assert!(v.select_pid(612));
+        assert!(!v.hide_root, "the jump reveals the root process");
+        assert_eq!(v.selected_pid, Some(612));
+        // A jump to a process that shows leaves the box alone.
+        v.hide_root = true;
+        assert!(v.select_pid(4021));
+        assert!(v.hide_root);
+    }
+
+    #[test]
+    fn hide_root_is_kept_and_restored() {
+        let v = ProcessesView {
+            hide_root: true,
+            ..Default::default()
+        };
+        let ui = v.ui_state();
+        assert_eq!(ui.hide_root, Some(true));
+        let mut w = ProcessesView::default();
+        w.restore_ui(&ui);
+        assert!(w.hide_root);
+        let mut w = ProcessesView::default();
+        w.restore_ui(&aemu_core::ProcessesUi::default());
+        assert!(!w.hide_root, "off by default");
     }
 
     #[test]
@@ -4495,6 +4646,7 @@ mod tests {
         let filter = ProcessFilter {
             text: "helper".into(),
             app: None,
+            hide_root: false,
         };
         let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
         assert_eq!(

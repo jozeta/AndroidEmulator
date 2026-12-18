@@ -19,6 +19,7 @@ of words (text or regex) that are marked wherever the app shows text, with a Hig
 the matches. The live run of M5 and Highlights on macOS is still to be done, so the README shows
 "Screenshot pending" in place of its five screenshots.
 
+- **Processes: Hide root.** A check box next to **This app only** that hides the processes run by root (uid 0) from the list and the tree, with a note saying how many are hidden; in the tree their other children move up under the nearest shown parent. Kept per device (off by default); a jump to a root process turns it off so the process shows.
 - **Highlights.** One list of search words for the whole app, kept in `settings.toml` under
   `[highlights]` and shared by every device window. A word is plain text or a regex, with **Regex**
   and **Match case** toggles, one of eight colours (or a custom one), an on switch and a place in the
