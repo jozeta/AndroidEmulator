@@ -193,8 +193,31 @@ pub(super) fn candidate(name: &str, n: u32) -> String {
 /// Atomically claims an unused name in `dir` by creating an empty private
 /// placeholder (a folder if `is_dir`). Two callers can never get the same path.
 pub(super) fn reserve(dir: &Path, name: &str, is_dir: bool) -> std::io::Result<PathBuf> {
+    reserve_named(dir, name, is_dir, candidate)
+}
+
+/// The `n`th candidate for `name` in the style a person reads in a file
+/// manager: `name`, then `<stem> (2).<ext>`, `<stem> (3).<ext>`, ... (the
+/// names of a download to a place the user picked).
+pub(super) fn candidate_spaced(name: &str, n: u32) -> String {
+    if n <= 1 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// [`reserve`] with its own way of numbering a taken name.
+fn reserve_named(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    numbered: fn(&str, u32) -> String,
+) -> std::io::Result<PathBuf> {
     for n in 1.. {
-        let p = dir.join(candidate(name, n));
+        let p = dir.join(numbered(name, n));
         let made = if is_dir {
             create_private_dir(&p)
         } else {
@@ -219,8 +242,18 @@ pub(super) fn reserve(dir: &Path, name: &str, is_dir: bool) -> std::io::Result<P
 /// Moves `part` into `dir` under a name nobody else holds: the name is
 /// reserved first and only our own placeholder is replaced.
 pub(super) fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    publish_named(part, dir, name, candidate)
+}
+
+/// [`publish`] with its own way of numbering a taken name.
+fn publish_named(
+    part: &Path,
+    dir: &Path,
+    name: &str,
+    numbered: fn(&str, u32) -> String,
+) -> std::io::Result<PathBuf> {
     let is_dir = std::fs::symlink_metadata(part)?.is_dir();
-    let dest = reserve(dir, name, is_dir)?;
+    let dest = reserve_named(dir, name, is_dir, numbered)?;
     // Windows can't rename onto an existing entry.
     #[cfg(windows)]
     let _ = if is_dir {
@@ -327,6 +360,19 @@ pub(crate) async fn pull_private_with(
     limits: TransferLimits,
     on_error: &(dyn Fn(&AdbError) -> UserError + Sync),
 ) -> Result<PathBuf, UserError> {
+    pull_private_named(t, remote, dir, name, limits, on_error, candidate).await
+}
+
+/// [`pull_private_with`] with its own way of numbering a taken name.
+async fn pull_private_named(
+    t: &Target,
+    remote: &str,
+    dir: &Path,
+    name: &str,
+    limits: TransferLimits,
+    on_error: &(dyn Fn(&AdbError) -> UserError + Sync),
+    numbered: fn(&str, u32) -> String,
+) -> Result<PathBuf, UserError> {
     // Also covers paths that come from the device (`pm path`).
     if !remote.starts_with('/') {
         return Err(bad_path());
@@ -351,7 +397,7 @@ pub(crate) async fn pull_private_with(
         .map_err(|e| on_error(&e))?;
     strip_marker(&part, &marker)?;
     make_private(&part).map_err(|e| save_error(&e))?;
-    publish(&part, dir, name).map_err(|e| save_error(&e))
+    publish_named(&part, dir, name, numbered).map_err(|e| save_error(&e))
 }
 
 /// The most text `SaveText` writes.
@@ -694,9 +740,7 @@ fn folder_tar_args<'a>(parent: &'a str, operand: &'a str) -> [&'a str; 6] {
     ["sh", "-c", FOLDER_TAR_SCRIPT, "sh", parent, operand]
 }
 
-/// Pulls a folder as `tar` output through the capped exec-out path into a
-/// private temporary folder, extracts it with our own code (see `untar`) and
-/// publishes the result. Links and unsafe names are skipped and reported.
+/// Pulls a folder into the exports folder (see [`pull_folder_to`]).
 pub(crate) async fn pull_folder(
     core: &SharedCore,
     id: &str,
@@ -705,6 +749,39 @@ pub(crate) async fn pull_folder(
     validate_remote_path(remote).map_err(|_| bad_path())?;
     let t = target(core, id).await?;
     let exports = ensure_exports(core)?;
+    let cancel = super::cancel_signal();
+    Ok(
+        match pull_folder_to(&t, remote, &exports, &cancel, candidate).await? {
+            None => vec![],
+            Some((path, notes)) => {
+                let mut out = vec![ToolUpdate::Saved {
+                    what: "Folder".into(),
+                    path,
+                }];
+                out.extend(notes);
+                out
+            }
+        },
+    )
+}
+
+/// Pulls a folder as `tar` output through the capped exec-out path into a
+/// private temporary folder (inside `dest`), extracts it with our own code
+/// (see `untar`) and publishes the result in `dest` under a name nobody
+/// holds. Links and unsafe names are skipped and reported. The stream is
+/// hostile input; adb's `exec-out` carries no exit status and none is read:
+/// an unreadable folder shows as an empty or unreadable archive.
+///
+/// `None` when `cancel` was set (nothing is left behind); else the saved path
+/// and the notes to tell the user.
+pub(crate) async fn pull_folder_to(
+    t: &Target,
+    remote: &str,
+    dest: &Path,
+    cancel: &std::sync::Arc<super::Cancel>,
+    numbered: fn(&str, u32) -> String,
+) -> Result<Option<(PathBuf, Vec<ToolUpdate>)>, UserError> {
+    validate_remote_path(remote).map_err(|_| bad_path())?;
     let trimmed = remote.trim_end_matches('/');
     let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
     if name.is_empty() {
@@ -720,10 +797,9 @@ pub(crate) async fn pull_folder(
         return Err(bad_path());
     }
     let operand = format!("./{name}");
-    let tmp = new_private_dir(&exports, PULL_TEMP).map_err(|e| save_error(&e))?;
+    let tmp = new_private_dir(dest, PULL_TEMP).map_err(|e| save_error(&e))?;
     let cleanup = RemoveOnDrop::new(&tmp);
     let archive = tmp.join("folder.tar");
-    let cancel = super::cancel_signal();
     let tar_args = folder_tar_args(parent, &operand);
     let download = t.adb.exec_out_to_file_counted(
         &t.serial,
@@ -735,7 +811,7 @@ pub(crate) async fn pull_folder(
     tokio::select! {
         r = download => { r.map_err(|e| pull_error("the folder", &e))?; }
         // The cleanup guard removes the temporary folder as this returns.
-        () = cancel.cancelled() => return Ok(vec![]),
+        () = cancel.cancelled() => return Ok(None),
     }
     let item = tmp.join("item");
     create_private_dir(&item).map_err(|e| save_error(&e))?;
@@ -758,31 +834,29 @@ pub(crate) async fn pull_folder(
     .await
     .map_err(|e| save_error(&std::io::Error::other(e)))?;
     let extracted = match extracted {
-        Err(UntarError::Cancelled) => return Ok(vec![]),
+        Err(UntarError::Cancelled) => return Ok(None),
         r => r.map_err(|e| untar_error(&e))?,
     };
     if cancel.is_cancelled() {
-        return Ok(vec![]);
+        return Ok(None);
     }
     let _ = &mut cleanup;
-    let path = publish(&item, &exports, &safe_file_name(name)).map_err(|e| save_error(&e))?;
-    let mut out = vec![ToolUpdate::Saved {
-        what: "Folder".into(),
-        path,
-    }];
+    let path =
+        publish_named(&item, dest, &safe_file_name(name), numbered).map_err(|e| save_error(&e))?;
+    let mut notes = vec![];
     if extracted.stopped_early {
-        out.push(ToolUpdate::Done(format!(
+        notes.push(ToolUpdate::Done(format!(
             "The copy stopped early; {} files were saved",
             extracted.files
         )));
     }
     let (links, names) = (extracted.links_skipped, extracted.names_skipped);
     if links + names > 0 {
-        out.push(ToolUpdate::Done(format!(
+        notes.push(ToolUpdate::Done(format!(
             "{links} links skipped, {names} items skipped for unsafe or duplicate names"
         )));
     }
-    Ok(out)
+    Ok(Some((path, notes)))
 }
 
 fn untar_error(e: &UntarError) -> UserError {
@@ -820,6 +894,142 @@ fn untar_error(e: &UntarError) -> UserError {
         UntarError::Cancelled => ("The copy was cancelled.".to_owned(), String::new()),
     };
     uerr("Couldn't save the folder", next, details)
+}
+
+/// What `Download` needs from the folder the user chose: a plain existing
+/// folder, never a link (so nothing is written through one).
+fn plain_folder(dir: &Path) -> Result<(), UserError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(m) if m.file_type().is_symlink() => Err(uerr(
+            "Choose a different folder",
+            "That folder is a link. Choose the folder itself.",
+            dir.display().to_string(),
+        )),
+        Ok(_) => Err(uerr(
+            "Choose a folder",
+            "That place is not a folder.",
+            dir.display().to_string(),
+        )),
+        Err(e) => Err(uerr(
+            "Couldn't find that folder",
+            "Choose a folder that exists on this computer.",
+            format!("{}: {e}", dir.display()),
+        )),
+    }
+}
+
+/// `Download`: copies each item to the place the user chose. Names are never
+/// overwritten (a taken name gets ` (2)`, ` (3)`, ...); an item that fails is
+/// reported and the rest go on; a cancel removes what was being written and
+/// keeps the items that were already saved. Files are one marked `cat`
+/// stream (adb's `exec-out` carries no exit status), folders go through
+/// [`pull_folder_to`].
+pub(crate) async fn download(
+    core: &SharedCore,
+    id: &str,
+    items: &[super::DownloadItem],
+    dest: &super::DownloadDest,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    if items.is_empty() {
+        return Err(uerr(
+            "Nothing to download",
+            "Choose at least one file or folder.",
+            "",
+        ));
+    }
+    for i in items {
+        validate_remote_path(&i.path).map_err(|_| bad_path())?;
+    }
+    let (dir, chosen) = match dest {
+        super::DownloadDest::Folder(d) => (d.clone(), None),
+        super::DownloadDest::File(p) => {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+            let (Some(parent), Some(name)) = (p.parent(), name) else {
+                return Err(uerr(
+                    "Choose a file name",
+                    "The name to save the file under is missing.",
+                    p.display().to_string(),
+                ));
+            };
+            if items.len() != 1 || items.iter().any(|i| i.folder) {
+                return Err(uerr(
+                    "Choose a folder",
+                    "A name can only be chosen for one file.",
+                    "",
+                ));
+            }
+            if name.chars().any(char::is_control) {
+                return Err(uerr(
+                    "Choose a different name",
+                    "A file name can't hold control characters.",
+                    "",
+                ));
+            }
+            (parent.to_path_buf(), Some(name))
+        }
+    };
+    plain_folder(&dir)?;
+    let t = target(core, id).await?;
+    let cancel = super::cancel_signal();
+    let mut out = vec![];
+    let mut saved = 0usize;
+    for i in items {
+        let last = i
+            .path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let shown = safe_file_name(last);
+        let step = async {
+            if i.folder {
+                Ok(pull_folder_to(&t, &i.path, &dir, &cancel, candidate_spaced)
+                    .await?
+                    .map(|(path, notes)| (path, "Folder", notes)))
+            } else {
+                let name = chosen.clone().unwrap_or_else(|| shown.clone());
+                let path = pull_private_named(
+                    &t,
+                    &i.path,
+                    &dir,
+                    &name,
+                    TransferLimits::DEFAULT,
+                    &|e| pull_error("the file", e),
+                    candidate_spaced,
+                )
+                .await?;
+                Ok::<_, UserError>(Some((path, "File", vec![])))
+            }
+        };
+        let result = tokio::select! {
+            r = step => r,
+            // The dropped future removes its temporary folder.
+            () = cancel.cancelled() => return Ok(out),
+        };
+        match result {
+            Ok(Some((path, what, notes))) => {
+                saved += 1;
+                out.push(ToolUpdate::Saved {
+                    what: what.into(),
+                    path,
+                });
+                out.extend(notes);
+            }
+            Ok(None) => return Ok(out),
+            Err(e) => out.push(ToolUpdate::Failed(UserError {
+                title: format!("Couldn't download {shown}"),
+                ..e
+            })),
+        }
+    }
+    if saved > 0 {
+        out.push(ToolUpdate::Done(format!(
+            "Downloaded {saved} items to {}",
+            dir.display()
+        )));
+    }
+    Ok(out)
 }
 
 pub(crate) async fn push(

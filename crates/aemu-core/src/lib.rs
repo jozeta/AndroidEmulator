@@ -243,13 +243,14 @@ pub use tools::{
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
     CLEAR_LOG_KEY, CLIPBOARD_NOT_CONFIRMED, CLIPBOARD_TOO_LARGE, CLIPBOARD_UNAVAILABLE, ClipText,
-    ClipboardState, Credit, DB_COPY_CAP, DevicePath, DirListing, FIND_RECENT_KEY, FileEntry,
-    FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine, MAX_CLIPBOARD_SHOWN, MAX_FINDINGS,
-    MAX_ITEMS, MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT,
-    NOT_INCLUDED, OpenPort, PUSH_KEY, PackageInfo, PermKind, Permission, ProcessDetail,
-    ProcessInfo, ProcessProperties, RecentEntry, RecentListing, SAVE_LOG_KEY, SCRIPT_CAP,
-    SEARCH_KEY, SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime,
-    keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
+    ClipboardState, Credit, DB_COPY_CAP, DevicePath, DirListing, DownloadDest, DownloadItem,
+    FIND_RECENT_KEY, FileEntry, FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine,
+    MAX_CLIPBOARD_SHOWN, MAX_FINDINGS, MAX_ITEMS, MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES,
+    MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT, NOT_INCLUDED, OpenPort, PUSH_KEY, PackageInfo,
+    PermKind, Permission, ProcessDetail, ProcessInfo, ProcessProperties, RecentEntry,
+    RecentListing, SAVE_LOG_KEY, SCRIPT_CAP, SEARCH_KEY, SecretFinding, ShellId, ToolCommand,
+    ToolUpdate, backup_key, format_threadtime, keys, log_too_big, parse_grep_hits, protected_path,
+    same_place, valid_app_op, valid_entry_name,
 };
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,

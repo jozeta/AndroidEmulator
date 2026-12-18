@@ -216,6 +216,10 @@ pub mod keys {
     pub fn rejection_facts(package: &str) -> String {
         format!("rejection-facts:{package}")
     }
+    /// A download to a place the user picked (one at a time).
+    pub fn download() -> String {
+        "download".to_string()
+    }
     /// A pull of the file or folder `path`.
     pub fn pull(path: &str) -> String {
         format!("pull:{path}")
@@ -419,6 +423,16 @@ pub enum ToolCommand {
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
     PullFolder(String),
+    /// Copies the items to the place the user picked on this computer: a
+    /// plain existing folder, never a link. Nothing is overwritten (a taken
+    /// name gets ` (2)`); answers one `Saved` per item that came and a
+    /// `Failed` per item that didn't, then `Done("Downloaded N items to
+    /// <folder>")`. A transfer (`keys::download()`): progress and
+    /// `CancelTransfer`, which removes what was being written.
+    Download {
+        items: Vec<DownloadItem>,
+        dest: DownloadDest,
+    },
     Push {
         local: Vec<PathBuf>,
         remote_dir: String,
@@ -553,6 +567,7 @@ impl ToolCommand {
             ToolCommand::AnalyzeApkFile(..) => keys::analyze_file(),
             ToolCommand::RejectionFacts { package } => keys::rejection_facts(package),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
+            ToolCommand::Download { .. } => keys::download(),
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
             ToolCommand::SearchSecrets { .. } => SEARCH_KEY.to_string(),
@@ -584,7 +599,10 @@ impl ToolCommand {
     fn stops_itself(&self) -> bool {
         matches!(
             self,
-            ToolCommand::PullFolder(_) | ToolCommand::Push { .. } | ToolCommand::BackupApp(_)
+            ToolCommand::PullFolder(_)
+                | ToolCommand::Download { .. }
+                | ToolCommand::Push { .. }
+                | ToolCommand::BackupApp(_)
         )
     }
 
@@ -597,6 +615,7 @@ impl ToolCommand {
             self,
             ToolCommand::Pull(_)
                 | ToolCommand::PullFolder(_)
+                | ToolCommand::Download { .. }
                 | ToolCommand::Push { .. }
                 | ToolCommand::ExportApk(_)
                 | ToolCommand::ExportAppData(_)
@@ -608,6 +627,22 @@ impl ToolCommand {
                 | ToolCommand::BackupApp(_)
         )
     }
+}
+
+/// One thing to download: a device path and whether it is a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadItem {
+    pub path: String,
+    pub folder: bool,
+}
+
+/// Where a download goes on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadDest {
+    /// One file, saved under this name in its folder.
+    File(PathBuf),
+    /// A plain existing folder; every item keeps its own name.
+    Folder(PathBuf),
 }
 
 /// How a command of the adb tab ended.
@@ -1681,6 +1716,7 @@ async fn run(
         } => searchcmd::file_strings(core, id, &path, min_len, request).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
+        ToolCommand::Download { items, dest } => files::download(core, id, &items, &dest).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ClipboardGet => clipboard::get(core, id).await,
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
@@ -1757,6 +1793,26 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_is_one_transfer_key() {
+        let a = ToolCommand::Download {
+            items: vec![DownloadItem {
+                path: "/sdcard/a".into(),
+                folder: false,
+            }],
+            dest: DownloadDest::Folder("/tmp/x".into()),
+        };
+        let b = ToolCommand::Download {
+            items: vec![],
+            dest: DownloadDest::File("/tmp/y/z".into()),
+        };
+        assert_eq!(keys::download(), "download");
+        assert_eq!(a.action_key().as_deref(), Some("download"));
+        assert_eq!(a.action_key(), b.action_key());
+        assert!(a.is_transfer());
+        assert!(a.stops_itself());
+    }
 
     /// A permission or app-op change is an action like the others: its
     /// control shows busy and can't be used twice at once.
