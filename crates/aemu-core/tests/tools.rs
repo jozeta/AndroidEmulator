@@ -4558,7 +4558,7 @@ fn totals_capped_at_one_million() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("cd", "0 1000001"),
+        script_rule("[ -L", "0 1000001"),
     ]);
     let id = h.running(DeviceKind::Research);
     let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
@@ -4574,7 +4574,7 @@ fn totals_run_du_below_cap() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("cd", "0 42"),
+        script_rule("[ -L", "0 42"),
         script_rule("d=", "0 128\t.\n"),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -4591,7 +4591,7 @@ fn totals_keep_the_count_when_du_gives_nothing() {
     let mut h = Harness::new();
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
-        script_rule("cd", "0 7"),
+        script_rule("[ -L", "0 7"),
         script_rule("d=", "du: bad\n"),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -4705,7 +4705,7 @@ fn totals_partial_walk_is_marked() {
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
         // find said something on stderr: flag 1, count 17.
-        script_rule("cd", "1 17"),
+        script_rule("[ -L", "1 17"),
         script_rule("d=", "1 96\t.\n"),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -4724,13 +4724,48 @@ fn totals_unreadable_folder_is_an_error_not_zero() {
     h.with_adb(&[
         path_facts_rule("/sdcard/d", true),
         // `cd` failed: the script prints its message and no marker.
-        AdbRule::ok("*exec-out*\"'sh' '-c' 'cd\"*", "can't read the folder\n"),
+        AdbRule::ok("*exec-out*\"'sh' '-c' '[ -L\"*", "can't read the folder\n"),
     ]);
     let id = h.running(DeviceKind::Research);
     let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
     assert_eq!(p.totals, None, "not 0 items");
     let e = p.totals_error.expect("an error");
     assert!(e.contains("can't read the folder"), "{e}");
+    assert!(!log_text(&h).contains("du -sk"));
+    h.quit(true);
+}
+
+const LINK_NOTE: &str = "This is a link; totals count only real folders";
+
+#[test]
+fn totals_skip_links() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*exec-out*\"'sh' '-c' 'f=\"*",
+            "4096/symbolic link/777/root/root/1700000000\0u:object_r:x:s0\0/sdcard/real\0",
+        )
+        .then(PRINT_MARKER),
+        script_rule("[ -L", "0 9"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/link", false, true));
+    assert_eq!(p.totals, None);
+    assert_eq!(p.totals_error.as_deref(), Some(LINK_NOTE));
+    assert!(!log_text(&h).contains("find ."), "no count of a link");
+    h.quit(true);
+}
+
+#[test]
+fn totals_skip_a_link_the_device_finds() {
+    let mut h = Harness::new();
+    // The facts said folder; by the time of the count it is a link (the
+    // device script answers `L` before its marker).
+    h.with_adb(&[path_facts_rule("/sdcard/d", true), script_rule("[ -L", "L")]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    assert_eq!(p.totals, None);
+    assert_eq!(p.totals_error.as_deref(), Some(LINK_NOTE));
     assert!(!log_text(&h).contains("du -sk"));
     h.quit(true);
 }

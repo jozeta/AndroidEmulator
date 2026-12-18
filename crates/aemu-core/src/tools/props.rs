@@ -79,8 +79,10 @@ const HEAD_SCRIPT: &str = r#"[ -f "$1" ] && head -c "$2" -- "$1" && printf %s "$
 /// absolute). `find`'s stderr is kept apart from the count: any text on it
 /// means the walk was partial. It prints `<0|1> <count>` (1: partial) and
 /// then the marker `$2`. A folder that can't be entered prints a message and
-/// no marker.
-const COUNT_SCRIPT: &str = r#"cd "$1" 2>/dev/null || { echo "can't read the folder"; exit 1; }
+/// no marker. A link prints `L` and the marker: `cd` would follow it to a
+/// folder that may lie outside the chosen path.
+const COUNT_SCRIPT: &str = r#"[ -L "$1" ] && { printf L; printf %s "$2"; exit 0; }
+cd "$1" 2>/dev/null || { echo "can't read the folder"; exit 1; }
 r=$( { find . -mindepth 1 2>&3 | head -n 1000001 | wc -l; } 3>&1 )
 n=$(printf %s "$r" | tail -n 1)
 w=0
@@ -116,6 +118,9 @@ pub(crate) fn parse_number(out: &[u8]) -> Option<u64> {
     }
     std::str::from_utf8(token).ok()?.parse().ok()
 }
+
+/// Shown when totals are asked of a link (never followed).
+const LINK_NOTE: &str = "This is a link; totals count only real folders";
 
 /// The count script's answer: whether the walk was partial and the count.
 pub(crate) fn parse_count_answer(out: &[u8]) -> Option<(bool, u64)> {
@@ -198,6 +203,9 @@ async fn folder_totals(
         Ok(Err(out)) => return Err(format!("The count failed: {}", error_line(&out))),
         Err(_) => return Err("The count failed".to_owned()),
     };
+    if body == b"L" {
+        return Err(LINK_NOTE.to_owned());
+    }
     let (count_partial, n) =
         parse_count_answer(&body).ok_or_else(|| "The count gave no number".to_owned())?;
     let mut notes = Vec::new();
@@ -318,7 +326,9 @@ pub(crate) async fn file_properties(
         }
     }
     let (mut totals_out, mut totals_error) = (None, None);
-    if totals && !facts.regular {
+    if totals && facts.link_target.is_some() {
+        totals_error = Some(LINK_NOTE.to_owned());
+    } else if totals && !facts.regular {
         match folder_totals(&t, &access, path).await {
             Ok((tot, note)) => (totals_out, totals_error) = (Some(tot), note),
             Err(e) => totals_error = Some(e),
