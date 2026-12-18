@@ -15,18 +15,23 @@
 //! is not shown, so it is never kept). The History menu pastes a line; it
 //! never runs one.
 
+use super::highlights::{clock_now, list_text, word_keys};
 use super::keys::{key_bytes, paste_bytes, text_bytes};
 use super::lines::tool;
+use super::marks::{run_background, text_on};
 use super::terminal::{
-    ContentKey, DEFAULT_BG, FRAME_BYTES, Line, MAX_QUERY_CHARS, SearchState, Terminal,
+    ContentKey, DEFAULT_BG, FRAME_BYTES, Line, MAX_QUERY_CHARS, Run, SearchState, Terminal,
     search_budgeted, transcript_text,
 };
 use crate::theme;
 use crate::widgets::muted;
 use aemu_core::{
-    Command, DeviceKind, History, HistoryOp, MAX_SHELLS, ShellId, ToolCommand, UserError,
+    Command, DeviceKind, HighlightSource, Highlighter, History, HistoryOp, JumpTarget,
+    MAX_MATCH_TEXT, MAX_SHELLS, MatchList, ShellId, ToolCommand, UserError, WordKey,
 };
 use egui::{Event, EventFilter, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The terminal's font size.
 pub const FONT_SIZE: f32 = 12.5;
@@ -741,7 +746,91 @@ pub struct ShellView {
     focus_search: bool,
     /// Clear history was chosen and waits for the answer.
     confirm_clear: bool,
+    /// The highlight words the sessions are matched with.
+    hl: Option<Arc<Highlighter>>,
+    /// The Shell matches: the last listing of every session's lines.
+    pub matches: MatchList,
+    /// Matches new to a listing (not in the one before), for the badge.
+    pub added: u64,
+    /// When the sessions were last listed (window time), and what each
+    /// one's text was then; `None`: list again at once.
+    listed: Option<(f64, Vec<ContentKey>)>,
+    /// The marks of the rows in view, and what they were found in.
+    view_marks: Option<(ViewKey, ViewMarks)>,
 }
+
+/// How often at most the sessions are listed again while their text changes.
+const LIST_EVERY: f64 = 1.0;
+/// The most text listed per listing, newest lines first (a full scrollback
+/// of every session is less; this is a backstop).
+const MAX_LISTED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Entries of `new` that `old` didn't have (the same word and snippet, as
+/// often), for the badge: a listing that replaces another counts only what
+/// came since.
+fn new_matches(old: &MatchList, new: &MatchList, words: &[WordKey]) -> u64 {
+    let entries = |list: &MatchList, word: WordKey| -> Vec<String> {
+        list.bucket(word, HighlightSource::Shell)
+            .map(|b| {
+                b.entries
+                    .iter()
+                    .map(|e| e.snippet.shown(true).text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut count = 0u64;
+    for word in words {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for text in entries(old, *word) {
+            *seen.entry(text).or_default() += 1;
+        }
+        for text in entries(new, *word) {
+            match seen.get_mut(&text) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => count += 1,
+            }
+        }
+    }
+    count
+}
+
+/// The pieces of `run`'s text (byte ranges) with their text colour: on a
+/// highlight mark (`marks`: columns and background) the readable colour on
+/// it, else the run's own.
+fn run_sections(
+    run: &Run,
+    marks: &[(std::ops::Range<usize>, egui::Color32)],
+) -> Vec<(std::ops::Range<usize>, egui::Color32)> {
+    let color_at = |col: usize| {
+        marks
+            .iter()
+            .find(|(cols, _)| cols.contains(&col))
+            .map_or(run.fg, |(_, bg)| text_on(*bg))
+    };
+    let col = usize::from(run.col);
+    // A run of plain ASCII has one byte per cell; any other run is one cell.
+    let one_per_cell = run.text.len() == usize::from(run.cells) && run.text.is_ascii();
+    if !one_per_cell {
+        return vec![(0..run.text.len(), color_at(col))];
+    }
+    let mut out: Vec<(std::ops::Range<usize>, egui::Color32)> = Vec::new();
+    for i in 0..run.text.len() {
+        let color = color_at(col + i);
+        match out.last_mut() {
+            Some((r, c)) if *c == color => r.end = i + 1,
+            _ => out.push((i..i + 1, color)),
+        }
+    }
+    out
+}
+
+/// The highlight marks of each row in view (see [`Terminal::view_marks`]).
+type ViewMarks = Vec<Vec<(std::ops::Range<usize>, u16)>>;
+
+/// What the marks in view depend on: the session, its text, the line at
+/// the top of the view and the matcher.
+type ViewKey = (ShellId, ContentKey, usize, u64);
 
 impl Default for ShellView {
     fn default() -> Self {
@@ -755,11 +844,106 @@ impl Default for ShellView {
             scroll_rest: 0.0,
             focus_search: false,
             confirm_clear: false,
+            hl: None,
+            matches: MatchList::default(),
+            added: 0,
+            listed: None,
+            view_marks: None,
         }
     }
 }
 
 impl ShellView {
+    /// The highlight words changed: the sessions are listed again at once.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        if self
+            .hl
+            .as_ref()
+            .is_some_and(|old| old.generation() == hl.generation())
+        {
+            return;
+        }
+        self.hl = Some(Arc::clone(hl));
+        self.listed = None;
+    }
+
+    /// Lists every session's matches again when its text changed, at most
+    /// once a second (a word change lists at once). The listing replaces
+    /// the last one. True while a change waits for its turn.
+    pub fn refresh_highlights(&mut self, now: f64) -> bool {
+        let Some(hl) = self.hl.clone() else {
+            return false;
+        };
+        let keys: Vec<ContentKey> = self
+            .sessions
+            .iter()
+            .map(|t| t.terminal.content_key())
+            .collect();
+        if let Some((at, listed)) = &self.listed {
+            if *listed == keys {
+                return false;
+            }
+            if now - at < LIST_EVERY {
+                return true;
+            }
+        }
+        let mut list = MatchList::default();
+        if !hl.is_empty() {
+            let time = clock_now();
+            let mut budget = MAX_LISTED_BYTES;
+            for t in &self.sessions {
+                let lines = t.terminal.logical_lines();
+                // The newest lines while the budget lasts, listed oldest first.
+                let mut keep = 0;
+                for (text, _) in lines.iter().rev() {
+                    let cost = text.len().min(MAX_MATCH_TEXT);
+                    if cost > budget {
+                        break;
+                    }
+                    budget -= cost;
+                    keep += 1;
+                }
+                for (text, _) in lines.iter().skip(lines.len() - keep) {
+                    if !text.is_empty() {
+                        list_text(
+                            &mut list,
+                            &hl,
+                            (HighlightSource::Shell, &time),
+                            text,
+                            &[],
+                            || JumpTarget::Shell,
+                        );
+                    }
+                }
+            }
+        }
+        self.added = self
+            .added
+            .saturating_add(new_matches(&self.matches, &list, &word_keys(&hl)));
+        self.matches = list;
+        self.listed = Some((now, keys));
+        false
+    }
+
+    /// Finds the highlight marks of the rows in view when the view, its
+    /// text or the words changed.
+    fn update_view_marks(&mut self) {
+        let Some(hl) = self.hl.clone() else {
+            self.view_marks = None;
+            return;
+        };
+        let tab = self.active();
+        let key = (
+            tab.id,
+            tab.terminal.content_key(),
+            tab.terminal.top_line(),
+            hl.generation(),
+        );
+        if self.view_marks.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.view_marks = Some((key, tab.terminal.view_marks(&hl)));
+        }
+    }
+
     /// The tab that shows.
     pub fn active(&self) -> &TerminalTab {
         let last = self.sessions.len().saturating_sub(1);
@@ -1310,6 +1494,7 @@ impl ShellView {
             }
         }
         self.mouse(ui, &response, rect, cell, id, out);
+        self.update_view_marks();
         self.paint(ui, rect, cell, focused);
     }
 
@@ -1390,37 +1575,71 @@ impl ShellView {
         } else {
             &[]
         };
+        // The highlight marks in view, with their backgrounds.
+        let view_marks = match (&self.view_marks, self.hl.as_deref()) {
+            (Some((key, marks)), Some(hl)) if key.0 == tab.id => Some((marks, hl)),
+            _ => None,
+        };
         for row in 0..rows {
             let y = rect.min.y + f32::from(row) * cell.y;
-            for run in term.row_runs(row) {
-                let x = rect.min.x + f32::from(run.col) * cell.x;
-                let width = f32::from(run.cells) * cell.x;
+            let marks: Vec<(std::ops::Range<usize>, egui::Color32)> = view_marks
+                .and_then(|(marks, hl)| {
+                    let row = marks.get(usize::from(row))?;
+                    Some(
+                        row.iter()
+                            .filter_map(|(cols, word)| {
+                                Some((cols.clone(), run_background(hl, Some(*word))?))
+                            })
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            let runs = term.row_runs(row);
+            for run in &runs {
                 if let Some(bg) = run.bg {
+                    let x = rect.min.x + f32::from(run.col) * cell.x;
+                    let width = f32::from(run.cells) * cell.x;
                     painter.rect_filled(
                         Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, cell.y)),
                         0.0,
                         bg,
                     );
                 }
+            }
+            // Marks go over the cells' own background, under their text.
+            for (cols, bg) in &marks {
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.min.x + cols.start as f32 * cell.x, y),
+                    Vec2::new(cols.len() as f32 * cell.x, cell.y),
+                );
+                painter.rect_filled(r, 0.0, *bg);
+            }
+            for run in &runs {
                 if run.text.trim().is_empty() && !run.underline {
                     continue;
                 }
+                let x = rect.min.x + f32::from(run.col) * cell.x;
                 let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    &run.text,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: run.fg,
-                        italics: run.italic,
-                        underline: if run.underline {
-                            Stroke::new(1.0, run.fg)
-                        } else {
-                            Stroke::NONE
+                for (bytes, color) in run_sections(run, &marks) {
+                    let Some(piece) = run.text.get(bytes) else {
+                        continue;
+                    };
+                    job.append(
+                        piece,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font.clone(),
+                            color,
+                            italics: run.italic,
+                            underline: if run.underline {
+                                Stroke::new(1.0, color)
+                            } else {
+                                Stroke::NONE
+                            },
+                            ..Default::default()
                         },
-                        ..Default::default()
-                    },
-                );
+                    );
+                }
                 let galley = painter.layout_job(job);
                 painter.galley(Pos2::new(x, y), galley, run.fg);
             }
@@ -2005,6 +2224,114 @@ mod tests {
         run_ui(&mut v, &ctx, vec![], 1.5, &mut out);
         assert!(has_focus(&ctx), "after Restart");
         assert!(v.active().open);
+    }
+
+    fn hl(words: &[&str], generation: u64) -> Arc<Highlighter> {
+        let words: Vec<aemu_core::HighlightWord> = words
+            .iter()
+            .map(|w| aemu_core::HighlightWord {
+                pattern: (*w).into(),
+                regex: false,
+                match_case: false,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        Arc::new(Highlighter::compile(&words, generation).0)
+    }
+
+    fn listed(v: &ShellView, h: &Highlighter, word: u16) -> Vec<String> {
+        let key = h.key(word).expect("a word");
+        v.matches
+            .bucket(key, aemu_core::HighlightSource::Shell)
+            .map(|b| {
+                b.entries
+                    .iter()
+                    .inspect(|e| assert_eq!(e.target, aemu_core::JumpTarget::Shell))
+                    .map(|e| e.snippet.shown(true).text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn shell_entries_replaced_on_change_at_most_once_a_second() {
+        let mut v = ShellView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        v.active_mut().terminal.process(b"an apple\r\n");
+        assert!(!v.refresh_highlights(10.0));
+        assert_eq!(listed(&v, &h, 0), ["an apple"]);
+        assert_eq!(v.added, 1);
+        // New output within the second waits.
+        v.active_mut().terminal.process(b"apple pie\r\n");
+        assert!(v.refresh_highlights(10.5));
+        assert_eq!(listed(&v, &h, 0), ["an apple"]);
+        // Then the listing is replaced: the old match isn't listed twice,
+        // and only the new one counts for the badge.
+        assert!(!v.refresh_highlights(11.1));
+        assert_eq!(listed(&v, &h, 0), ["an apple", "apple pie"]);
+        assert_eq!(v.added, 2);
+        // Nothing changed: nothing is done.
+        assert!(!v.refresh_highlights(20.0));
+        assert_eq!(v.added, 2);
+        // A second session counts too, and a word change lists at once.
+        v.add_session().expect("a second session");
+        v.sessions[1].terminal.process(b"pie again\r\n");
+        let h2 = hl(&["pie"], 2);
+        v.set_highlighter(&h2);
+        assert!(!v.refresh_highlights(20.1));
+        assert_eq!(listed(&v, &h2, 0), ["apple pie", "pie again"]);
+        assert!(listed(&v, &h, 0).is_empty());
+    }
+
+    #[test]
+    fn shell_marks_are_painted_under_the_cells() {
+        let ctx = egui::Context::default();
+        let mut v = ShellView::default();
+        v.set_highlighter(&hl(&["apple"], 1));
+        let mut out = vec![];
+        run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
+        v.active_mut().push_data(b"an apple".to_vec());
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+            time: Some(1.1),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            v.ui(ui, "d", DeviceKind::Research, false, &mut |_| {}, &mut out);
+        });
+        output.textures_delta.clear();
+        let bg = super::super::marks::background(aemu_core::HighlightColor::Preset(
+            aemu_core::PresetColor::Yellow,
+        ));
+        fn walk(shape: &egui::Shape, f: &mut dyn FnMut(&egui::Shape)) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, f)),
+                s => f(s),
+            }
+        }
+        let mut fills = vec![];
+        let mut text_color = None;
+        for c in &output.shapes {
+            walk(&c.shape, &mut |s| match s {
+                egui::Shape::Rect(r) if r.fill == bg => fills.push(r.rect),
+                egui::Shape::Text(t) => {
+                    let job = &t.galley.job;
+                    if let Some(at) = job.text.find("apple") {
+                        text_color = job
+                            .sections
+                            .iter()
+                            .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
+                            .map(|s| s.format.color);
+                    }
+                }
+                _ => {}
+            });
+        }
+        assert_eq!(fills.len(), 1, "one mark under five cells: {fills:?}");
+        assert_eq!(text_color, Some(super::super::marks::text_on(bg)));
     }
 
     #[test]

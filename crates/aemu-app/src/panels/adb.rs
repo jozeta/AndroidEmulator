@@ -5,14 +5,19 @@
 
 use super::adb_complete::{PRESETS, Preset, common_prefix, complete, fill_preset};
 use super::clipboard::ClipboardView;
+use super::highlights::{clock_now, list_text, word_keys};
 use super::lines::{ONE_LINE, Row, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
 use crate::widgets::muted;
-use aemu_core::{AdbExit, Command, History, HistoryOp, PackageInfo, ToolCommand, UserError};
+use aemu_core::{
+    AdbExit, Command, HighlightSource, Highlighter, History, HistoryOp, JumpTarget, Mark,
+    MatchList, PackageInfo, ToolCommand, UserError, WordKey,
+};
 use egui::{Align, Id, Key, Layout, Modifiers, RichText, TextEdit, Ui};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The most output lines kept.
 pub const ADB_MAX_LINES: usize = 2_000;
@@ -26,6 +31,30 @@ pub const STILL_RUNNING: &str = "A command is still running. Press Stop, or wait
 /// The id of the input field of device `device`'s adb tab.
 pub fn input_id(device: &str) -> Id {
     Id::unique(("adb-input", device))
+}
+
+/// The marks of an output line, its matches listed in `matches` but for the
+/// words in `except`.
+fn mark_output(
+    text: &str,
+    hl: &Highlighter,
+    matches: &mut MatchList,
+    time: &str,
+    except: &[WordKey],
+) -> Option<Box<[Mark]>> {
+    if hl.is_empty() {
+        return None;
+    }
+    list_text(
+        matches,
+        hl,
+        (HighlightSource::Adb, time),
+        text,
+        except,
+        || JumpTarget::Adb,
+    );
+    let marks = hl.marks(text);
+    (!marks.is_empty()).then(|| marks.into_boxed_slice())
 }
 
 /// The candidates of the last Tab, so the next Tab can cycle through them.
@@ -66,6 +95,10 @@ pub struct AdbView {
     pub clipboard: ClipboardView,
     /// Clear history was pressed and waits for the answer.
     pub confirm_clear: bool,
+    /// The highlight words the output is marked with.
+    hl: Option<Arc<Highlighter>>,
+    /// The adb matches of the output.
+    pub matches: MatchList,
 }
 
 // Typed lines and the output may hold secrets: Debug shows sizes only.
@@ -262,9 +295,37 @@ impl AdbView {
         if !self.running {
             return;
         }
-        self.output
-            .extend(lines.into_iter().map(|l| Row::Out(sanitize(l))));
+        let time = clock_now();
+        for line in lines {
+            let text = sanitize(line);
+            let marks = match self.hl.as_deref() {
+                Some(hl) => mark_output(&text, hl, &mut self.matches, &time, &[]),
+                None => None,
+            };
+            self.output.push_back(Row::Out(text, marks));
+        }
         self.trim_output();
+    }
+
+    /// The highlight words changed: the output is marked again, and its
+    /// matches of the words the old ones didn't have are listed (the time
+    /// they show is now's).
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        if self
+            .hl
+            .as_ref()
+            .is_some_and(|old| old.generation() == hl.generation())
+        {
+            return;
+        }
+        let old = self.hl.as_deref().map(word_keys).unwrap_or_default();
+        let time = clock_now();
+        for row in &mut self.output {
+            if let Row::Out(text, marks) = row {
+                *marks = mark_output(text, hl, &mut self.matches, &time, &old);
+            }
+        }
+        self.hl = Some(Arc::clone(hl));
     }
 
     /// The command ended: says how, and where files were saved.
@@ -398,7 +459,14 @@ impl AdbView {
         }
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
-        output_ui(ui, ("adb-output", id), &self.output, list_height, None);
+        output_ui(
+            ui,
+            ("adb-output", id),
+            &self.output,
+            self.hl.as_deref(),
+            list_height,
+            None,
+        );
         self.input_row(ui, id, focus_input, context, apps, out);
     }
 
@@ -690,7 +758,7 @@ mod tests {
         );
         let rows: Vec<&Row> = v.output.iter().collect();
         assert_eq!(rows[0], &Row::Echo("adb pull /sdcard/x".into()));
-        assert_eq!(rows[1], &Row::Out("1 file pulled".into()));
+        assert_eq!(rows[1], &Row::Out("1 file pulled".into(), None));
         assert_eq!(rows[2], &Row::Note("exit 1".into()));
         assert_eq!(
             rows[3],
@@ -748,7 +816,7 @@ mod tests {
         assert!(v.output[2].text().chars().count() <= crate::panels::text::LINE_LIMIT + 1);
         v.push_output((0..2_500).map(|i| format!("l{i}")).collect());
         assert_eq!(v.output.len(), ADB_MAX_LINES);
-        assert_eq!(v.output.back(), Some(&Row::Out("l2499".into())));
+        assert_eq!(v.output.back(), Some(&Row::Out("l2499".into(), None)));
     }
 
     #[test]
@@ -757,7 +825,71 @@ mod tests {
         typed(&mut v, "shell id");
         v.push_output(vec!["adb pull /etc".into()]);
         assert!(matches!(v.output[0], Row::Echo(_)));
-        assert!(matches!(v.output[1], Row::Out(_)));
+        assert!(matches!(v.output[1], Row::Out(..)));
+    }
+
+    fn hl(words: &[&str], generation: u64) -> Arc<Highlighter> {
+        let words: Vec<aemu_core::HighlightWord> = words
+            .iter()
+            .map(|w| aemu_core::HighlightWord {
+                pattern: (*w).into(),
+                regex: false,
+                match_case: false,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        Arc::new(Highlighter::compile(&words, generation).0)
+    }
+
+    fn listed(v: &AdbView, h: &Highlighter, word: u16) -> Vec<String> {
+        let key = h.key(word).expect("a word");
+        v.matches
+            .bucket(key, aemu_core::HighlightSource::Adb)
+            .map(|b| {
+                b.entries
+                    .iter()
+                    .inspect(|e| assert_eq!(e.target, aemu_core::JumpTarget::Adb))
+                    .map(|e| e.snippet.shown(true).text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn adb_output_marked_and_listed() {
+        let mut v = AdbView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        typed(&mut v, "shell echo apple");
+        v.push_output(vec!["an apple".into(), "pear".into()]);
+        // The typed line is ours: never marked.
+        assert!(matches!(v.output[0], Row::Echo(_)));
+        let marks = |v: &AdbView, i: usize| match &v.output[i] {
+            Row::Out(_, m) => m.as_deref().map(<[Mark]>::to_vec),
+            _ => panic!("an output row"),
+        };
+        assert_eq!(
+            marks(&v, 1),
+            Some(vec![Mark {
+                range: 3..8,
+                word: 0
+            }])
+        );
+        assert_eq!(marks(&v, 2), None);
+        assert_eq!(listed(&v, &h, 0), ["an apple"]);
+        // Another word marks what is shown and lists it; the word kept
+        // isn't listed twice.
+        let h2 = hl(&["pear", "apple"], 2);
+        v.set_highlighter(&h2);
+        assert_eq!(marks(&v, 2).map(|m| m.len()), Some(1));
+        assert_eq!(marks(&v, 1).map(|m| m[0].word), Some(1));
+        assert_eq!(listed(&v, &h2, 0), ["pear"]);
+        assert_eq!(listed(&v, &h2, 1), ["an apple"]);
+        // The same matcher again does nothing.
+        v.set_highlighter(&h2);
+        assert_eq!(v.matches.added(), 2);
     }
 
     fn with_history(lines: &[&str]) -> AdbView {

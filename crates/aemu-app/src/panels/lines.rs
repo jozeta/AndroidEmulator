@@ -2,7 +2,7 @@
 //! adb tab): rows of untrusted text, drawn as plain single-line labels.
 
 use crate::theme;
-use aemu_core::{Command, ToolCommand};
+use aemu_core::{Command, Highlighter, Mark, ToolCommand};
 use egui::{Label, RichText, ScrollArea, Ui};
 use std::collections::VecDeque;
 
@@ -13,11 +13,12 @@ pub const SHELL_INPUT_MAX: usize = 4_096;
 pub const ONE_LINE: &str = "Enter one line; run several commands one after another.";
 
 /// A row of the output: a line you typed (kept apart, so device output
-/// can't pass as one) or a line from the device.
+/// can't pass as one) or a line from the device, with its highlight marks
+/// (see [`super::adb::AdbView::set_highlighter`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Echo(String),
-    Out(String),
+    Out(String, Option<Box<[Mark]>>),
     /// A line of ours (the adb tab's exit code, where files were saved).
     Note(String),
 }
@@ -26,18 +27,20 @@ impl Row {
     #[cfg(test)]
     pub fn text(&self) -> &str {
         match self {
-            Row::Echo(t) | Row::Out(t) | Row::Note(t) => t,
+            Row::Echo(t) | Row::Out(t, _) | Row::Note(t) => t,
         }
     }
 }
 
 /// The output rows: monospace, one line each, scrolling both ways (long lines
 /// are read by scrolling sideways) and sticking to the bottom. Only the rows
-/// on screen are built. `scroll_x` scrolls sideways to that offset (tests).
+/// on screen are built; device lines with marks are painted with `hl`.
+/// `scroll_x` scrolls sideways to that offset (tests).
 pub(super) fn output_ui(
     ui: &mut Ui,
     salt: (&str, &str),
     output: &VecDeque<Row>,
+    hl: Option<&Highlighter>,
     height: f32,
     scroll_x: Option<f32>,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
@@ -57,13 +60,21 @@ pub(super) fn output_ui(
         .stick_to_bottom(true)
         .show_rows(ui, row_height, output.len(), |ui, range| {
             for row in output.range(range) {
-                let text = match row {
+                let text: egui::WidgetText = match row {
                     Row::Echo(t) => RichText::new(t.as_str())
                         .monospace()
                         .strong()
-                        .color(p.accent),
-                    Row::Out(t) => RichText::new(t.as_str()).monospace(),
-                    Row::Note(t) => RichText::new(t.as_str()).monospace().italics().weak(),
+                        .color(p.accent)
+                        .into(),
+                    Row::Out(t, Some(marks)) if let Some(hl) = hl => {
+                        super::marks::marked_text(ui, t, marks, hl, true)
+                    }
+                    Row::Out(t, _) => RichText::new(t.as_str()).monospace().into(),
+                    Row::Note(t) => RichText::new(t.as_str())
+                        .monospace()
+                        .italics()
+                        .weak()
+                        .into(),
                 };
                 ui.add(Label::new(text).extend());
             }
@@ -142,7 +153,9 @@ mod tests {
 
     #[test]
     fn the_output_stuck_to_the_bottom_fills_the_view() {
-        let output: VecDeque<Row> = (0..500).map(|i| Row::Out(format!("out {i}"))).collect();
+        let output: VecDeque<Row> = (0..500)
+            .map(|i| Row::Out(format!("out {i}"), None))
+            .collect();
         let ctx = egui::Context::default();
         let height = 300.0;
         let (mut top, mut row) = (0.0, 0.0);
@@ -159,7 +172,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| {
                 top = ui.cursor().top();
                 row = ui.text_style_height(&egui::TextStyle::Monospace);
-                output_ui(ui, ("adb-output", "d"), &output, height, None);
+                output_ui(ui, ("adb-output", "d"), &output, None, height, None);
             });
             out.textures_delta.clear();
             last = text_rect(&out.shapes, |t| t == "out 499");
@@ -174,8 +187,61 @@ mod tests {
     }
 
     #[test]
+    fn marked_output_rows_are_painted() {
+        use aemu_core::{HighlightColor, HighlightWord, PresetColor};
+        let words = [HighlightWord {
+            pattern: "apple".into(),
+            regex: false,
+            match_case: false,
+            color: HighlightColor::Preset(PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        }];
+        let hl = Highlighter::compile(&words, 1).0;
+        let text = "an apple".to_string();
+        let marks = hl.marks(&text).into_boxed_slice();
+        let output = VecDeque::from([Row::Out(text, Some(marks))]);
+        let ctx = egui::Context::default();
+        let mut found = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                output_ui(ui, ("adb-output", "d"), &output, Some(&hl), 200.0, None);
+            });
+            out.textures_delta.clear();
+            fn walk(shape: &egui::Shape, found: &mut Option<Vec<egui::Color32>>) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == "an apple" => {
+                        *found = Some(
+                            t.galley
+                                .job
+                                .sections
+                                .iter()
+                                .map(|s| s.format.background)
+                                .collect(),
+                        );
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, found)),
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                walk(&c.shape, &mut found);
+            }
+        }
+        let bg = super::super::marks::background(HighlightColor::Preset(PresetColor::Yellow));
+        assert_eq!(found, Some(vec![egui::Color32::TRANSPARENT, bg]));
+    }
+
+    #[test]
     fn a_long_line_scrolls_sideways() {
-        let output: VecDeque<Row> = VecDeque::from([Row::Out("x".repeat(1_000))]);
+        let output: VecDeque<Row> = VecDeque::from([Row::Out("x".repeat(1_000), None)]);
         let ctx = egui::Context::default();
         let mut content = 0.0;
         let mut offset = 0.0;
@@ -191,7 +257,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let o = output_ui(ui, ("shell-output", "d"), &output, 200.0, scroll_x);
+                let o = output_ui(ui, ("shell-output", "d"), &output, None, 200.0, scroll_x);
                 content = o.content_size.x;
                 offset = o.state.clamped_offset().x;
             });

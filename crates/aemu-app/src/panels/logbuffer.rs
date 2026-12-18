@@ -5,15 +5,17 @@
 //! filter. Log lines are untrusted device text: their tags and messages are
 //! made plain when they arrive (see [`super::text::sanitize`]).
 
+use super::highlights::{list_text, word_keys};
 use super::logquery_bar::{ActiveFilter, FilterKey};
 use super::text::sanitize;
 use super::timeline::{LogMarker, MarkerKind};
 use crate::widgets::truncate;
 use aemu_core::{
-    Annotation, Annotator, IsKey, LineFacts, LineKind, LogLevel, LogLine, PidTracker,
-    format_threadtime, parse_log_time_ms,
+    Annotation, Annotator, HighlightSource, Highlighter, IsKey, JumpTarget, LineFacts, LineKind,
+    LogLevel, LogLine, Mark, MatchList, PidTracker, WordKey, format_threadtime, parse_log_time_ms,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// The tag of the lines the tab adds itself ("reconnected"); they always show.
 pub const MARKER_TAG: &str = "·";
@@ -99,6 +101,8 @@ pub(super) const REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_
 const GROUP_KINDS_MAX: usize = 256;
 /// Groups whose opening line matched, remembered while the view is cached.
 const VIEW_GROUPS_MAX: usize = 4_096;
+/// The most earlier listings a rematch remembers (see [`LogBuffer::rematch`]).
+const MAX_LISTED: usize = 8;
 
 /// What kind of stack a line belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +137,9 @@ struct Row {
     package: Option<Box<str>>,
     /// The message matches a secret rule (checked once, when it arrives).
     secret: Option<Box<SecretInfo>>,
+    /// The highlight marks inside the text a row shows ([`ROW_LIMIT`]
+    /// characters), from the buffer's matcher (see [`LogBuffer::rematch`]).
+    marks: Option<Box<[Mark]>>,
     /// Counts the lines that entered the live queue; the numbers of the lines
     /// in it are consecutive, so a selection can say which lines it means
     /// however many have fallen off the front since.
@@ -156,6 +163,7 @@ impl Row {
     ) -> Row {
         Row {
             secret: SecretInfo::of(&line.message),
+            marks: None,
             seq: 0,
             lower_tag: lowered(&line.tag),
             lower_message: lowered(&line.message),
@@ -400,6 +408,59 @@ pub struct LogBuffer {
     secret_lines: usize,
     /// The number the next line entering the live queue gets.
     next_seq: u64,
+    /// The highlight words the lines are matched with (`None`: none yet).
+    hl: Option<Arc<Highlighter>>,
+    /// Lines numbered below this are matched with `hl` (and listed for its
+    /// every word); the rest wait for [`rematch`](Self::rematch).
+    matched: u64,
+    /// What earlier matchers listed of the lines not yet matched with `hl`:
+    /// those numbered below each `end` (and not below an earlier one) were
+    /// listed for its words, which a rematch doesn't list again. Ascending.
+    listed: Vec<Listed>,
+    /// The Logcat matches of the lines (see [`rematch`](Self::rematch)).
+    pub matches: MatchList,
+}
+
+/// Lines listed by an earlier matcher (see [`LogBuffer::rematch`]).
+#[derive(Debug)]
+struct Listed {
+    end: u64,
+    words: Vec<WordKey>,
+}
+
+/// Marks `row` with `hl` (within what its row shows) and lists its matches
+/// in `matches`, but not those of the words in `except` (listed before). A
+/// match past what the row shows is listed all the same. The tab's own
+/// lines are never listed.
+fn match_row(row: &mut Row, hl: &Highlighter, matches: &mut MatchList, except: &[WordKey]) {
+    let message = &row.line.message;
+    let cut = message
+        .char_indices()
+        .nth(ROW_LIMIT)
+        .map_or(message.len(), |(i, _)| i);
+    let marks: Box<[Mark]> = hl
+        .marks(message)
+        .into_iter()
+        .filter(|m| m.range.start < cut)
+        .map(|m| Mark {
+            range: m.range.start..m.range.end.min(cut),
+            word: m.word,
+        })
+        .collect();
+    row.marks = (!marks.is_empty()).then_some(marks);
+    if row.line.tag == MARKER_TAG || hl.is_empty() {
+        return;
+    }
+    let seq = row.seq;
+    let time = super::logcat::clock(&row.line.time);
+    list_text(
+        matches,
+        hl,
+        (HighlightSource::Logcat, time),
+        message,
+        except,
+        || JumpTarget::LogLine { seq },
+    );
 }
 
 /// `l` with its tag and message made plain.
@@ -826,6 +887,88 @@ impl LogBuffer {
         text
     }
 
+    /// Matches the lines not yet matched with `hl`, oldest first, at most
+    /// `budget` of them: their rows get their marks and their matches are
+    /// listed. Lines are matched here, never as they arrive, so a flood
+    /// costs at most `budget` lines a frame and the list stays in line
+    /// order. A matcher of another generation starts over from the oldest
+    /// line kept; for the lines listed before, it lists only its new words
+    /// (a colour or order change lists nothing again). True while lines are
+    /// left.
+    pub fn rematch(&mut self, hl: &Arc<Highlighter>, budget: usize) -> bool {
+        let current = self.hl.as_ref().map_or(0, |h| h.generation());
+        if self.hl.is_none() || hl.generation() != current {
+            self.restart_matching(Arc::clone(hl));
+        }
+        let first = self.first_seq();
+        let start = self.matched.max(first);
+        let Some(hl) = self.hl.as_deref() else {
+            return false;
+        };
+        let from = usize::try_from(start - first).unwrap_or(usize::MAX);
+        let mut done = 0u64;
+        for row in self.live.iter_mut().skip(from).take(budget) {
+            let except = self
+                .listed
+                .iter()
+                .find(|l| row.seq < l.end)
+                .map_or(&[][..], |l| l.words.as_slice());
+            match_row(row, hl, &mut self.matches, except);
+            done += 1;
+        }
+        self.matched = start + done;
+        let matched = self.matched;
+        self.listed.retain(|l| l.end > matched);
+        self.matched < self.next_seq
+    }
+
+    /// `hl` replaces the matcher: every line kept is to be matched again,
+    /// and what was listed is remembered so it isn't listed twice. Matches
+    /// of words the old matcher didn't have are gone from the list (the tab
+    /// keeps only the words in use), so they don't count as listed.
+    fn restart_matching(&mut self, hl: Arc<Highlighter>) {
+        let old = self.hl.as_deref().map(word_keys).unwrap_or_default();
+        let mut listed = Vec::with_capacity(self.listed.len() + 1);
+        if self.matched > self.first_seq() {
+            listed.push(Listed {
+                end: self.matched,
+                words: old.clone(),
+            });
+        }
+        for l in std::mem::take(&mut self.listed) {
+            if l.end > self.matched {
+                listed.push(Listed {
+                    end: l.end,
+                    words: l.words.into_iter().filter(|w| old.contains(w)).collect(),
+                });
+            }
+        }
+        // Only a burst of word changes within a few frames gets here: the
+        // oldest listings are joined, keeping only their common words.
+        while listed.len() > MAX_LISTED {
+            let gone = listed.remove(0);
+            if let Some(next) = listed.first_mut() {
+                next.words.retain(|w| gone.words.contains(w));
+            }
+        }
+        self.listed = listed;
+        self.matched = self.first_seq();
+        self.hl = Some(hl);
+    }
+
+    /// The highlight marks of line `index` inside the text its row shows.
+    pub fn marks(&self, index: usize) -> &[Mark] {
+        self.live
+            .get(index)
+            .and_then(|r| r.marks.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The matcher the marks are from.
+    pub fn highlighter(&self) -> Option<&Highlighter> {
+        self.hl.as_deref()
+    }
+
     pub fn clear(&mut self) {
         self.live.clear();
         self.held.clear();
@@ -833,5 +976,234 @@ impl LogBuffer {
         self.dropped = 0;
         self.cache = None;
         self.skip = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_core::{
+        HighlightColor, HighlightSource, HighlightWord, JumpTarget, MAX_KEPT, PresetColor,
+    };
+
+    fn word(pattern: &str) -> HighlightWord {
+        HighlightWord {
+            pattern: pattern.to_string(),
+            regex: false,
+            match_case: false,
+            color: HighlightColor::Preset(PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        }
+    }
+
+    fn hl(words: &[&str], generation: u64) -> Arc<Highlighter> {
+        let words: Vec<HighlightWord> = words.iter().map(|w| word(w)).collect();
+        Arc::new(Highlighter::compile(&words, generation).0)
+    }
+
+    fn line(message: &str) -> LogLine {
+        LogLine {
+            time: "12-15 10:00:01.000".into(),
+            pid: 1,
+            tid: 1,
+            level: LogLevel::Info,
+            tag: "T".into(),
+            message: message.into(),
+            process: None,
+        }
+    }
+
+    fn entries(b: &LogBuffer, w: &str) -> Vec<(String, JumpTarget)> {
+        b.matches
+            .bucket(word(w).key(), HighlightSource::Logcat)
+            .map(|bucket| {
+                bucket
+                    .entries
+                    .iter()
+                    .map(|e| (e.snippet.shown(true).text, e.target.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn arriving_lines_are_marked_and_listed() {
+        let mut b = LogBuffer::default();
+        let h = hl(&["apple"], 1);
+        assert!(!b.rematch(&h, 5_000));
+        b.push(vec![
+            line("an apple a day"),
+            line("no fruit"),
+            line("apple"),
+        ]);
+        assert!(!b.rematch(&h, 5_000));
+        assert_eq!(
+            b.marks(0),
+            &[Mark {
+                range: 3..8,
+                word: 0
+            }]
+        );
+        assert!(b.marks(1).is_empty());
+        assert_eq!(b.marks(2).len(), 1);
+        let listed = entries(&b, "apple");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].1, JumpTarget::LogLine { seq: 0 });
+        assert_eq!(listed[1].1, JumpTarget::LogLine { seq: 2 });
+        let e = &b
+            .matches
+            .bucket(word("apple").key(), HighlightSource::Logcat)
+            .unwrap()
+            .entries[0];
+        assert_eq!(e.time, "10:00:01");
+        // Lines the tab adds itself are never listed.
+        b.reconnecting_with("apple reconnected");
+        b.rematch(&h, 5_000);
+        assert_eq!(entries(&b, "apple").len(), 2);
+    }
+
+    #[test]
+    fn marks_painted_only_within_row_limit_but_listed_beyond() {
+        let mut b = LogBuffer::default();
+        let h = hl(&["kiwi"], 1);
+        b.rematch(&h, 5_000);
+        let late = format!("{}kiwi", "x".repeat(ROW_LIMIT + 10));
+        let edge = format!("{}kiwi", "é".repeat(ROW_LIMIT - 2));
+        b.push(vec![line(&late), line(&edge)]);
+        b.rematch(&h, 5_000);
+        assert!(b.marks(0).is_empty(), "{:?}", b.marks(0));
+        // A match cut by the limit is marked up to it.
+        let start = "é".len() * (ROW_LIMIT - 2);
+        assert_eq!(
+            b.marks(1),
+            &[Mark {
+                range: start..start + 2,
+                word: 0
+            }]
+        );
+        assert_eq!(entries(&b, "kiwi").len(), 2);
+    }
+
+    #[test]
+    fn new_generation_rematches_buffer_in_budgeted_steps() {
+        let mut b = LogBuffer::default();
+        b.rematch(&hl(&["apple"], 1), 5_000);
+        b.push((0..10).map(|i| line(&format!("apple berry {i}"))).collect());
+        b.rematch(&hl(&["apple"], 1), 5_000);
+        assert_eq!(entries(&b, "apple").len(), 10);
+        // Another word: the old lines are matched again, four at a time;
+        // the word kept is not listed twice, the new one is listed.
+        let h = hl(&["berry", "apple"], 2);
+        assert!(b.rematch(&h, 4));
+        assert_eq!(entries(&b, "berry").len(), 4);
+        // Lines arriving meanwhile wait their turn, so the list stays in order.
+        b.push(vec![line("apple berry 10")]);
+        assert!(b.rematch(&h, 4));
+        assert!(!b.rematch(&h, 4));
+        let berries = entries(&b, "berry");
+        assert_eq!(berries.len(), 11);
+        assert!(
+            berries
+                .iter()
+                .enumerate()
+                .all(|(i, (_, t))| *t == JumpTarget::LogLine { seq: i as u64 }),
+            "{berries:?}"
+        );
+        assert_eq!(entries(&b, "apple").len(), 11);
+        // Marks follow the new list order: berry is word 0 now.
+        assert_eq!(
+            b.marks(0),
+            &[
+                Mark {
+                    range: 0..5,
+                    word: 1
+                },
+                Mark {
+                    range: 6..11,
+                    word: 0
+                }
+            ]
+        );
+        // A colour change lists nothing again.
+        let mut red = vec![word("berry"), word("apple")];
+        red[0].color = HighlightColor::Preset(PresetColor::Red);
+        let h = Arc::new(Highlighter::compile(&red, 3).0);
+        while b.rematch(&h, 4) {}
+        assert_eq!(entries(&b, "berry").len(), 11);
+        assert_eq!(entries(&b, "apple").len(), 11);
+    }
+
+    #[test]
+    fn a_second_change_during_a_rematch_lists_nothing_twice() {
+        let mut b = LogBuffer::default();
+        b.rematch(&hl(&["apple"], 1), 5_000);
+        b.push(
+            (0..10)
+                .map(|i| line(&format!("apple berry cherry {i}")))
+                .collect(),
+        );
+        b.rematch(&hl(&["apple"], 1), 5_000);
+        // Halfway through berry's rematch, cherry comes too.
+        assert!(b.rematch(&hl(&["apple", "berry"], 2), 4));
+        let h = hl(&["apple", "berry", "cherry"], 3);
+        while b.rematch(&h, 4) {}
+        for w in ["apple", "berry", "cherry"] {
+            assert_eq!(entries(&b, w).len(), 10, "{w}");
+        }
+        // A word removed (the tab drops its matches) and added back is
+        // listed again.
+        b.matches.retain_words(&[word("apple").key()]);
+        while b.rematch(&hl(&["apple"], 4), 4) {}
+        let h = hl(&["apple", "berry"], 5);
+        while b.rematch(&h, 4) {}
+        assert_eq!(entries(&b, "apple").len(), 10);
+        assert_eq!(entries(&b, "berry").len(), 10);
+    }
+
+    #[test]
+    fn matching_flood_stays_within_frame_budget() {
+        const FRAME: usize = 5_000;
+        let mut b = LogBuffer::default();
+        let h = hl(&["e"], 1);
+        b.rematch(&h, FRAME);
+        b.push(
+            (0..LOG_MAX_LINES)
+                .map(|i| line(&format!("line {i}")))
+                .collect(),
+        );
+        let mut frames = 0;
+        loop {
+            let before = b.matched;
+            let more = b.rematch(&h, FRAME);
+            frames += 1;
+            assert!(b.matched - before <= FRAME as u64);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(frames, LOG_MAX_LINES / FRAME);
+        let bucket = b
+            .matches
+            .bucket(word("e").key(), HighlightSource::Logcat)
+            .unwrap();
+        assert_eq!(bucket.entries.len(), MAX_KEPT);
+        assert_eq!(bucket.more, (LOG_MAX_LINES - MAX_KEPT) as u64);
+        assert!((0..LOG_MAX_LINES).all(|i| b.marks(i).len() == 1));
+    }
+
+    #[test]
+    fn lines_that_rotate_out_before_their_turn_are_skipped() {
+        let mut b = LogBuffer::default();
+        let h = hl(&["e"], 1);
+        b.rematch(&h, 10);
+        b.push(
+            (0..LOG_MAX_LINES + 100)
+                .map(|i| line(&format!("line {i}")))
+                .collect(),
+        );
+        b.rematch(&h, 10);
+        let listed = entries(&b, "e");
+        assert_eq!(listed.first().unwrap().1, JumpTarget::LogLine { seq: 100 });
     }
 }

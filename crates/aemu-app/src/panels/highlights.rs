@@ -12,9 +12,9 @@ use std::fmt;
 use std::ops::Range;
 
 use aemu_core::{
-    Command, HighlightColor, HighlightSource, HighlightWord, HighlightsState, JumpTarget,
-    MAX_WORDS, MatchEntry, MatchList, PresetColor, WordKey, copy_text, redact_secrets,
-    sanitize_line, word_problem,
+    Command, HighlightColor, HighlightSource, HighlightWord, Highlighter, HighlightsState,
+    JumpTarget, MAX_WORDS, MatchEntry, MatchList, PresetColor, Snippet, WordKey, copy_text,
+    redact_secrets, sanitize_line, word_problem,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Button, Color32, Label, Layout, RichText, TextEdit, TextStyle, Ui, vec2};
@@ -41,6 +41,57 @@ pub const CUSTOM: &str = "Custom";
 pub const HINT: &str = "Word or regex";
 /// Jump on a match whose source has no jump yet.
 pub const CANT_JUMP: &str = "Jump isn't available for this source yet";
+/// In place of Jump on a Logcat match whose line is no longer kept.
+pub const LINE_GONE: &str = "Gone: the line rotated out of the log";
+/// What the status line says of Logcat's matches (decision 6).
+pub const LOGCAT_WHEN: &str = "Logcat: matched while the panel is open";
+/// What the status line says of the Shell's matches (decision 6).
+pub const SHELL_WHEN: &str = "Shell: matched when the output last changed";
+
+/// The keys of the words `hl` matches.
+pub fn word_keys(hl: &Highlighter) -> Vec<WordKey> {
+    (0..=u16::MAX)
+        .take(MAX_WORDS)
+        .filter_map(|w| hl.key(w))
+        .collect()
+}
+
+/// Lists `text`'s matches in `matches` (one entry per word), leaving out
+/// the words in `except` (those it was listed for already).
+pub fn list_text(
+    matches: &mut MatchList,
+    hl: &Highlighter,
+    (source, time): (HighlightSource, &str),
+    text: &str,
+    except: &[WordKey],
+    target: impl Fn() -> JumpTarget,
+) {
+    if except.is_empty() {
+        matches.add_text(hl, source, time, text, target);
+        return;
+    }
+    for hit in hl.word_hits(text) {
+        if !except.contains(&hit.key) {
+            matches.push(MatchEntry {
+                word: hit.key,
+                source,
+                time: time.to_string(),
+                snippet: Snippet::of(text, hit.first),
+                hits: hit.hits,
+                capped: hit.capped,
+                target: target(),
+            });
+        }
+    }
+}
+
+/// This computer's time of day now, `HH:MM:SS` (the time of a match in
+/// output that has none of its own).
+pub fn clock_now() -> String {
+    let unix = aemu_core::OffsetDateTime::now_utc().unix_timestamp();
+    let t = (unix + i64::from(aemu_platform::local_offset_secs(unix))).rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60)
+}
 /// The core's word for a repeated word (shown before it answers).
 const DUPLICATE: &str = "Already in the list";
 /// Under a word whose text was cleared: the word is kept.

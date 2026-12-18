@@ -13,9 +13,11 @@
 //!   scrollback are all capped;
 //! - control and invisible characters never reach the drawn text.
 
+use aemu_core::Highlighter;
 use egui::Color32;
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
+use std::ops::Range;
 use vt100::{Callbacks, Color, Parser, Screen};
 
 /// The largest grid (see the spec: columns, rows).
@@ -348,6 +350,15 @@ impl Terminal {
     /// takes. Read from a copy of the screen, so the live grid (and its
     /// memory) is left as it was.
     pub fn all_lines(&self) -> Vec<Line> {
+        self.all_lines_wrapped()
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    /// [`all_lines`](Self::all_lines), each with whether the device
+    /// soft-wrapped it into the next.
+    fn all_lines_wrapped(&self) -> Vec<(Line, bool)> {
         let mut screen = self.screen().clone();
         let (rows, cols) = self.size();
         let len = screen.scrollback_len();
@@ -358,13 +369,65 @@ impl Terminal {
             screen.set_scrollback(s);
             for r in 0..rows {
                 if len - s + usize::from(r) == out.len() {
-                    out.push(line_of(&screen, r, cols));
+                    out.push((line_of(&screen, r, cols), screen.row_wrapped(r)));
                 }
             }
             if s == 0 {
                 break;
             }
             s = s.saturating_sub(usize::from(rows));
+        }
+        out
+    }
+
+    /// The lines as the device wrote them: rows it soft-wrapped (see
+    /// [`all_lines`](Self::all_lines)) joined into one text, trailing blanks
+    /// cut, each with its pieces: the number of a row and the bytes of the
+    /// text that row holds, in order.
+    pub fn logical_lines(&self) -> Vec<LogicalLine> {
+        join_wrapped(&self.all_lines_wrapped())
+    }
+
+    /// The highlight marks of each row of the view, as (columns, word):
+    /// matched on the view's lines with soft-wrapped rows joined, so a
+    /// match across a wrap is marked on both rows. A line wrapped from
+    /// above the view is matched from its first row in view.
+    pub fn view_marks(&self, hl: &Highlighter) -> Vec<Vec<(Range<usize>, u16)>> {
+        let screen = self.screen();
+        let (rows, cols) = self.size();
+        let lines: Vec<(Line, bool)> = (0..rows)
+            .map(|r| (line_of(screen, r, cols), screen.row_wrapped(r)))
+            .collect();
+        let mut out = vec![Vec::new(); lines.len()];
+        if hl.is_empty() {
+            return out;
+        }
+        for (text, parts) in join_wrapped(&lines) {
+            for mark in hl.marks(&text) {
+                for (row, bytes) in &parts {
+                    let (Some((line, _)), Some(marks)) = (lines.get(*row), out.get_mut(*row))
+                    else {
+                        continue;
+                    };
+                    let from = mark.range.start.max(bytes.start);
+                    let to = mark.range.end.min(bytes.end);
+                    if from >= to {
+                        continue;
+                    }
+                    let chars = |at: usize| {
+                        line.text
+                            .get(..at - bytes.start)
+                            .map_or(0, |s| s.chars().count())
+                    };
+                    let columns = line.columns(chars(from)..chars(to));
+                    if !columns.is_empty() {
+                        marks.push((columns, mark.word));
+                    }
+                }
+            }
+        }
+        for marks in &mut out {
+            marks.sort_by_key(|(c, w)| (c.start, *w));
         }
         out
     }
@@ -539,6 +602,43 @@ impl Line {
             .unwrap_or(start);
         start..end
     }
+}
+
+/// A line as the device wrote it (see [`Terminal::logical_lines`]): its
+/// text, and the rows it is on with the bytes of the text each holds.
+pub type LogicalLine = (String, Vec<(usize, Range<usize>)>);
+
+/// `lines` with the rows that wrap into the next joined (see
+/// [`Terminal::logical_lines`]); a row number is an index into `lines`.
+fn join_wrapped(lines: &[(Line, bool)]) -> Vec<LogicalLine> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    for (row, (line, wrapped)) in lines.iter().enumerate() {
+        let start = text.len();
+        text.push_str(&line.text);
+        parts.push((row, start..text.len()));
+        if !wrapped {
+            out.push(trimmed(
+                std::mem::take(&mut text),
+                std::mem::take(&mut parts),
+            ));
+        }
+    }
+    if !parts.is_empty() {
+        out.push(trimmed(text, parts));
+    }
+    out
+}
+
+/// A joined line without its trailing blanks (the cells after the text).
+fn trimmed(mut text: String, mut parts: Vec<(usize, Range<usize>)>) -> LogicalLine {
+    let len = text.trim_end_matches(' ').len();
+    text.truncate(len);
+    for (_, bytes) in &mut parts {
+        *bytes = bytes.start.min(len)..bytes.end.min(len);
+    }
+    (text, parts)
 }
 
 /// Viewport row `row` of `screen` as a [`Line`]: a blank cell is a space,
@@ -1140,6 +1240,60 @@ mod tests {
         assert_eq!(line.columns(wide[0].1.clone()), 2..4);
         let accent = search_rows(std::slice::from_ref(&line.text), "e\u{301}x");
         assert_eq!(line.columns(accent[0].1.clone()), 5..7);
+    }
+
+    fn highlighter(words: &[&str]) -> Highlighter {
+        let words: Vec<aemu_core::HighlightWord> = words
+            .iter()
+            .map(|w| aemu_core::HighlightWord {
+                pattern: (*w).into(),
+                regex: false,
+                match_case: false,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        Highlighter::compile(&words, 1).0
+    }
+
+    #[test]
+    fn shell_soft_wrapped_match_is_found_and_split() {
+        let mut t = Terminal::new(4, 20);
+        t.process(format!("{}apple-tail\r\nnext", "x".repeat(16)).as_bytes());
+        let lines = t.logical_lines();
+        let (text, parts) = &lines[0];
+        assert_eq!(*text, format!("{}apple-tail", "x".repeat(16)));
+        assert_eq!(*parts, vec![(0, 0..20), (1, 20..26)]);
+        assert_eq!(lines[1], ("next".to_string(), vec![(2, 0..4)]));
+        // Rows after the output are empty lines of their own.
+        assert_eq!(lines[2], (String::new(), vec![(3, 0..0)]));
+        // The match is one, across the wrap, and marked on both rows.
+        let hl = highlighter(&["apple", "next"]);
+        assert_eq!(hl.marks(text).len(), 1);
+        let marks = t.view_marks(&hl);
+        assert_eq!(marks.len(), 4);
+        assert_eq!(marks[0], vec![(16..20, 0)]);
+        assert_eq!(marks[1], vec![(0..1, 0)]);
+        assert_eq!(marks[2], vec![(0..4, 1)]);
+        assert!(marks[3].is_empty());
+    }
+
+    #[test]
+    fn marks_are_columns_after_wide_and_combining_characters() {
+        let t = term("日本 e\u{301}x apple".as_bytes());
+        let hl = highlighter(&["apple", "本"]);
+        // 日 0-1, 本 2-3, space 4, é 5, x 6, space 7, apple 8-12.
+        assert_eq!(t.view_marks(&hl)[0], vec![(2..4, 1), (8..13, 0)]);
+    }
+
+    #[test]
+    fn logical_lines_cover_the_scrollback() {
+        let t = numbered(30);
+        let lines = t.logical_lines();
+        assert_eq!(lines.len(), t.all_rows().len());
+        assert_eq!(lines[0].0, "Line 0 end");
+        assert_eq!(lines[29].1, vec![(29, 0..11)]);
     }
 
     #[test]

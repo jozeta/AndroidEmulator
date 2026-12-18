@@ -317,6 +317,9 @@ pub struct Tools {
     traffic_counted: (u64, u64),
 }
 
+/// The most Logcat lines matched with the highlight words per frame.
+const REMATCH_LINES: usize = 5_000;
+
 /// A jump between Traffic and Logcat that needs the device's clock.
 #[derive(Debug, Clone)]
 enum Jump {
@@ -636,6 +639,11 @@ impl Tools {
             .map(HighlightWord::key)
             .collect();
         self.matches.retain_words(&keys);
+        self.logcat.buffer.matches.retain_words(&keys);
+        self.adb.matches.retain_words(&keys);
+        self.adb.set_highlighter(&self.highlighter);
+        self.shell.matches.retain_words(&keys);
+        self.shell.set_highlighter(&self.highlighter);
     }
 
     /// The core's Traffic matches (after `Event::HighlightsChanged`); this
@@ -686,9 +694,28 @@ impl Tools {
         self.traffic_hl.by_device.get(id).map(|l| &**l)
     }
 
-    /// Matches added in this window so far, for the badge.
+    /// Matches added in this window so far, for the badge. The Shell's
+    /// listing is replaced as its text changes: only what is new to it
+    /// counts.
     fn highlights_added(&self) -> u64 {
-        self.matches.added().saturating_add(self.traffic_added)
+        [
+            &self.matches,
+            &self.logcat.buffer.matches,
+            &self.adb.matches,
+        ]
+        .iter()
+        .fold(self.traffic_added, |sum, l| sum.saturating_add(l.added()))
+        .saturating_add(self.shell.added)
+    }
+
+    /// This window's own match lists (every source but Traffic).
+    fn own_matches(&self) -> [&MatchList; 4] {
+        [
+            &self.matches,
+            &self.logcat.buffer.matches,
+            &self.adb.matches,
+            &self.shell.matches,
+        ]
     }
 
     /// A tab's label in the strip; the Highlights tab with its count of new
@@ -703,6 +730,10 @@ impl Tools {
     /// What the Highlights tab says is stale or left out.
     pub fn highlight_status(&self) -> Vec<String> {
         let mut status = Vec::new();
+        if !self.highlighter.is_empty() {
+            status.push(highlights::LOGCAT_WHEN.to_string());
+            status.push(highlights::SHELL_WHEN.to_string());
+        }
         if !self.traffic_hl_current() {
             return status;
         }
@@ -752,7 +783,11 @@ impl Tools {
         out: &mut Vec<Command>,
     ) -> Result<(), &'static str> {
         let _ = (id, out);
+        if let Some(why) = self.gone(target) {
+            return Err(why);
+        }
         match target {
+            JumpTarget::LogLine { seq } => self.show_line(*seq),
             JumpTarget::Shell => self.open(PanelKind::Shell),
             JumpTarget::Adb => self.open(PanelKind::Adb),
             _ => return Err(highlights::CANT_JUMP),
@@ -764,8 +799,13 @@ impl Tools {
     /// (Jump opens the tab); a source without a jump yet says so in place
     /// of the button.
     fn gone(&self, target: &JumpTarget) -> Option<&'static str> {
-        let _ = self;
         match target {
+            JumpTarget::LogLine { seq } => self
+                .logcat
+                .buffer
+                .index_of_seq(*seq)
+                .is_none()
+                .then_some(highlights::LINE_GONE),
             JumpTarget::Shell | JumpTarget::Adb => None,
             _ => Some(highlights::CANT_JUMP),
         }
@@ -776,7 +816,7 @@ impl Tools {
         let mut tab = std::mem::take(&mut self.highlights);
         let status = self.highlight_status();
         let jump = {
-            let mut lists: Vec<&MatchList> = vec![&self.matches];
+            let mut lists: Vec<&MatchList> = self.own_matches().to_vec();
             lists.extend(self.traffic_matches(id));
             tab.ui(ui, &lists, &status, &|t| self.gone(t), out)
         };
@@ -1258,8 +1298,18 @@ impl Tools {
             context_chip(ui, self);
         });
         ui.separator();
-        // The log streams while the panel is open, whatever the tab.
+        // The log streams while the panel is open, whatever the tab, and
+        // its new lines (or all, after a word change) are matched a frame's
+        // share at a time.
         self.logcat.ensure_started(id, out);
+        if self.logcat.buffer.rematch(&self.highlighter, REMATCH_LINES) {
+            ui.ctx().request_repaint();
+        }
+        // The Shell's text is listed again when it changed, at most once a
+        // second.
+        if self.shell.refresh_highlights(now) {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         let Some(kind) = self.panel else {
             return;
         };
@@ -3327,10 +3377,157 @@ mod tests {
             assert_eq!(t.gone(&JumpTarget::Shell), None);
             // A source without a jump yet shows its reason in place of Jump.
             assert_eq!(
-                t.gone(&JumpTarget::LogLine { seq: 1 }),
+                t.gone(&JumpTarget::App {
+                    package: "a.b".into()
+                }),
                 Some(highlights::CANT_JUMP)
             );
             assert!(out.is_empty());
+        }
+
+        fn log_line(n: usize) -> aemu_core::LogLine {
+            aemu_core::LogLine {
+                time: "12-15 10:00:00.000".into(),
+                pid: 1,
+                tid: 1,
+                level: aemu_core::LogLevel::Info,
+                tag: "T".into(),
+                message: format!("line {n}"),
+                process: None,
+            }
+        }
+
+        fn logcat_tools(lines: usize) -> Tools {
+            let mut t = Tools::default();
+            t.apply(ToolUpdate::Logcat((0..lines).map(log_line).collect()));
+            t
+        }
+
+        #[test]
+        fn jump_to_line_selects_and_reveals() {
+            let mut t = logcat_tools(5);
+            let mut out = vec![];
+            assert_eq!(t.gone(&JumpTarget::LogLine { seq: 3 }), None);
+            assert_eq!(
+                t.jump(&JumpTarget::LogLine { seq: 3 }, "d", &mut out),
+                Ok(())
+            );
+            assert_eq!(t.panel, Some(PanelKind::Logcat));
+            let row = t.logcat.nav.selected.expect("a row is selected");
+            assert_eq!(t.logcat.buffer.shown()[row].index, 3);
+            assert!(t.logcat.nav.reveal);
+            assert!(out.is_empty());
+        }
+
+        #[test]
+        fn jump_clears_hiding_query() {
+            let mut t = logcat_tools(5);
+            t.logcat.set_query("line 1");
+            let mut out = vec![];
+            assert_eq!(
+                t.jump(&JumpTarget::LogLine { seq: 3 }, "d", &mut out),
+                Ok(())
+            );
+            assert_eq!(t.logcat.active.filter.query_text, "");
+            let row = t.logcat.nav.selected.expect("a row is selected");
+            assert_eq!(t.logcat.buffer.shown()[row].index, 3);
+        }
+
+        #[test]
+        fn jump_to_rotated_line_shows_gone() {
+            const GONE: &str = "Gone: the line rotated out of the log";
+            let mut t = logcat_tools(logbuffer::LOG_MAX_LINES + 5);
+            let target = JumpTarget::LogLine { seq: 2 };
+            assert_eq!(t.gone(&target), Some(GONE));
+            t.logcat.set_query("line 9");
+            let mut out = vec![];
+            assert_eq!(t.jump(&target, "d", &mut out), Err(GONE));
+            // Nothing changed: no tab, and the filter stays.
+            assert_eq!(t.panel, None);
+            assert_eq!(t.logcat.active.filter.query_text, "line 9");
+            assert_eq!(t.gone(&JumpTarget::LogLine { seq: 5 }), None);
+        }
+
+        #[test]
+        fn logcat_lines_are_matched_each_frame_and_counted() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("line 1")], 1));
+            t.apply(ToolUpdate::Logcat((0..12).map(log_line).collect()));
+            t.open(PanelKind::Logcat);
+            let shown = texts(&mut t, "d");
+            // "line 1", "line 10", "line 11".
+            let key = word("line 1").key();
+            let listed = t
+                .logcat
+                .buffer
+                .matches
+                .bucket(key, HighlightSource::Logcat)
+                .map_or(0, |b| b.entries.len());
+            assert_eq!(listed, 3);
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 3");
+            assert!(shown.iter().any(|s| s == "Highlights 3"), "{shown:?}");
+            // A word removed drops its Logcat matches too.
+            t.set_highlights(&state(vec![word("other")], 2));
+            assert!(
+                t.logcat
+                    .buffer
+                    .matches
+                    .bucket(key, HighlightSource::Logcat)
+                    .is_none()
+            );
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == "Logcat: matched while the panel is open")
+            );
+        }
+
+        #[test]
+        fn shell_jump_opens_tab() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("apple")], 1));
+            t.shell.active_mut().terminal.process(b"an apple\r\n");
+            t.open(PanelKind::Logcat);
+            let shown = texts(&mut t, "d");
+            let key = word("apple").key();
+            let entries = &t
+                .shell
+                .matches
+                .bucket(key, HighlightSource::Shell)
+                .expect("listed")
+                .entries;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].target, JumpTarget::Shell);
+            assert!(shown.iter().any(|s| s == "Highlights 1"), "{shown:?}");
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == "Shell: matched when the output last changed")
+            );
+            let mut out = vec![];
+            assert_eq!(t.jump(&entries[0].target.clone(), "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Shell));
+            // Removing the word drops the Shell's matches at once.
+            t.set_highlights(&state(vec![], 2));
+            assert!(
+                t.shell
+                    .matches
+                    .bucket(key, HighlightSource::Shell)
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn adb_output_is_matched_through_the_window() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("apple")], 1));
+            t.adb.running = true;
+            t.apply(ToolUpdate::AdbOutput(vec!["an apple".to_string()].into()));
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            let key = word("apple").key();
+            assert!(t.adb.matches.bucket(key, HighlightSource::Adb).is_some());
+            t.set_highlights(&state(vec![word("pear")], 2));
+            assert!(t.adb.matches.bucket(key, HighlightSource::Adb).is_none());
         }
 
         #[test]

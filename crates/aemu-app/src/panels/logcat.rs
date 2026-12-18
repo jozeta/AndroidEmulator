@@ -756,7 +756,7 @@ pub fn column_widths(width: f32, char_width: f32) -> (f32, f32, f32, f32) {
 
 /// The time of day of a log time (`MM-DD HH:MM:SS.mmm`), to the second (the
 /// hover text has the whole line).
-fn clock(time: &str) -> &str {
+pub(super) fn clock(time: &str) -> &str {
     let t = time.split_once(' ').map_or(time, |(_, t)| t);
     t.split_once('.').map_or(t, |(secs, _)| secs)
 }
@@ -805,7 +805,8 @@ fn draw_row(
         keyboard,
         wrap,
     };
-    log_row(ui, l, buffer.look(s.index), secret, p, state)
+    let marked = (buffer.marks(s.index), buffer.highlighter());
+    log_row(ui, l, buffer.look(s.index), secret, marked, p, state)
 }
 
 /// The row that says a process started or ended: text of ours, not the log's.
@@ -854,6 +855,7 @@ fn log_row(
     l: &LogLine,
     look: RowLook,
     secret: Option<&SecretInfo>,
+    (marks, hl): (&[aemu_core::Mark], Option<&aemu_core::Highlighter>),
     p: &theme::Palette,
     state: RowState,
 ) -> RowHit {
@@ -906,9 +908,9 @@ fn log_row(
             );
         }
         let message = truncate(&l.message, ROW_LIMIT);
-        if wrap || secret.is_some() {
+        if wrap || secret.is_some() || !marks.is_empty() {
             let hits = secret.map_or(&[][..], |s| &s.hits);
-            let mut job = message_job(&message, hits, &font, message_color, p);
+            let mut job = row_job(&message, hits, marks, hl, &font, message_color, p);
             if wrap {
                 job.wrap.max_width = message_w.max(char_width * 8.0);
                 job.wrap.max_rows = WRAP_LINES;
@@ -990,6 +992,26 @@ fn log_row(
 
 /// The message as one text, the parts that look like secrets (`hits`, inside
 /// `message`) on a warning background.
+/// A row's message as a job: the secret look first, then the highlight
+/// marks (when there is a matcher), else the plain colour. `marks` lie
+/// within the row's text ([`ROW_LIMIT`] characters).
+fn row_job(
+    message: &str,
+    hits: &[Hit],
+    marks: &[aemu_core::Mark],
+    hl: Option<&aemu_core::Highlighter>,
+    font: &egui::FontId,
+    color: egui::Color32,
+    p: &theme::Palette,
+) -> egui::text::LayoutJob {
+    match hl {
+        Some(hl) if !marks.is_empty() => {
+            super::highlight::line_job(message, &[], hits, marks, hl, font, color, p)
+        }
+        _ => message_job(message, hits, font, color, p),
+    }
+}
+
 pub(super) fn message_job(
     message: &str,
     hits: &[Hit],
@@ -1841,6 +1863,58 @@ mod tests {
             from(300, "Auth", PASSWORD_LINE),
         ]);
         b
+    }
+
+    #[test]
+    fn secret_hit_wins_over_highlight_in_row() {
+        use aemu_core::{HighlightColor, HighlightWord, Highlighter, PresetColor};
+        let words = [HighlightWord {
+            pattern: "hunter2".into(),
+            regex: false,
+            match_case: true,
+            color: HighlightColor::Preset(PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        }];
+        let hl = std::sync::Arc::new(Highlighter::compile(&words, 1).0);
+        let mut b = LogBuffer::default();
+        b.push(vec![
+            from(300, "Auth", PASSWORD_LINE),
+            from(300, "Auth", "user hunter2 logged in"),
+        ]);
+        b.rematch(&hl, 5_000);
+        let p = theme::DARK;
+        let font = egui::FontId::monospace(12.0);
+        let piece = |index: usize, text: &str| {
+            let message = &b.line(index).unwrap().message;
+            let hits = b.secret_info(index).map_or(&[][..], |s| &s.hits);
+            let job = row_job(
+                message,
+                hits,
+                b.marks(index),
+                b.highlighter(),
+                &font,
+                p.text,
+                &p,
+            );
+            assert_eq!(job.text, *message);
+            // The section that draws the first character of `text`.
+            let at = message.find(text).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
+                .unwrap();
+            (section.format.background, section.format.color)
+        };
+        // Inside the secret: the secret look, though the word matches there.
+        assert!(!b.marks(0).is_empty());
+        assert_eq!(piece(0, "hunter2"), (p.warn, p.on_accent));
+        // Elsewhere: the word's colour.
+        let bg = super::super::marks::background(HighlightColor::Preset(PresetColor::Yellow));
+        assert_eq!(piece(1, "hunter2"), (bg, super::super::marks::text_on(bg)));
+        // No marks: the plain message.
+        assert_eq!(piece(1, "user ").0, egui::Color32::TRANSPARENT);
     }
 
     #[test]

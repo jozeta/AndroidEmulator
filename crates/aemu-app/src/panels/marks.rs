@@ -70,13 +70,6 @@ fn floor_boundary(text: &str, at: usize) -> usize {
 /// `text` as a job: each run painted by a word gets that word's background
 /// and a readable text colour; the rest keeps `color`. Marks that don't sit
 /// on character boundaries are snapped down, so the text is never cut.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by marked_text, which the source tabs call from Task 7"
-    )
-)]
 pub fn marked_job(
     text: &str,
     marks: &[Mark],
@@ -118,10 +111,6 @@ pub fn marked_job(
 
 /// `text` for a label: plain rich text when there are no marks, so unmarked
 /// rows cost nothing extra, else a marked job in the body or monospace font.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the source tabs call it from Task 7")
-)]
 pub fn marked_text(
     ui: &Ui,
     text: &str,
