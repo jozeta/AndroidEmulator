@@ -71,8 +71,13 @@ const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08;
 pub(crate) enum Final {
     /// `TYPE_NULL` (`@null`, or a null resource): no value, unset.
     Null,
-    /// A value that is not a reference.
+    /// A value that is not a reference (never a string read from the
+    /// table: that is `Text`).
     Value(AttrValue),
+    /// A string from the table, shared: the states that merge it hold the
+    /// same text, so a copy is a count bump; only `Reader::read` copies it
+    /// out, after `outcomes` charged it.
+    Text(Rc<str>),
     /// A reference the device can't follow (an entry it doesn't find, a
     /// map entry, a cycle, or the lookups ran out); the value stays this
     /// reference.
@@ -235,7 +240,16 @@ impl<'a> Resolver<'a> {
     fn text_of(f: &Final) -> usize {
         match f {
             Final::Value(AttrValue::Str(s)) => s.len(),
+            Final::Text(s) => s.len(),
             _ => 0,
+        }
+    }
+
+    /// A typed table value as a final; strings become shared `Text`.
+    fn final_of(v: AttrValue) -> Final {
+        match v {
+            AttrValue::Str(s) => Final::Text(Rc::from(s)),
+            v => Final::Value(v),
         }
     }
 
@@ -262,7 +276,7 @@ impl<'a> Resolver<'a> {
         if state.capped {
             self.capped.set(true);
         }
-        let default = self.default_final(start);
+        let (default, hops) = self.default_final(start);
         let mut seen: HashSet<&Final> = HashSet::new();
         let unique: Vec<&Final> = default
             .iter()
@@ -271,7 +285,7 @@ impl<'a> Resolver<'a> {
             .collect();
         // Every call is charged, memo hits included: the finals it hands
         // out (work) and their text, before anything is copied.
-        let n = unique.len();
+        let n = unique.len() + hops;
         let text: usize = unique.iter().map(|f| Self::text_of(f)).sum();
         let total = self.work.get();
         if !self.charge(n, total.saturating_add(n)) || !self.charge_text(text) {
@@ -338,14 +352,21 @@ impl<'a> Resolver<'a> {
                     s.complete &= next.complete;
                     s.capped |= next.capped;
                     s.changing |= next.changing;
+                    // Shared text: the clone is a count bump, but each
+                    // merge is charged, so the states' text (and the
+                    // hashing in `push`) stays within the budget.
                     for f in &next.finals {
+                        if !self.charge_text(Self::text_of(f)) {
+                            s.cut();
+                            return;
+                        }
                         s.push(f.clone());
                     }
                 }
                 TYPE_NULL => s.push(Final::Null),
                 TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => s.complete = false,
                 _ => {
-                    let v = Final::Value(self.typed((kind, data)));
+                    let v = Self::final_of(self.typed((kind, data)));
                     if !self.charge_text(Self::text_of(&v)) {
                         s.cut();
                         return;
@@ -358,28 +379,36 @@ impl<'a> Resolver<'a> {
 
     /// The outcome on a device that matches only default configurations
     /// (each entry's default value, else its first), which display values
-    /// show first; `None` when it can't be known.
-    fn default_final(&self, start: u32) -> Option<Final> {
+    /// show first; `None` when it can't be known. Also the lookups it made,
+    /// which `outcomes` charges as work.
+    fn default_final(&self, start: u32) -> (Option<Final>, usize) {
         let mut id = start;
         for hop in 0..=MAX_REF_HOPS {
-            let e = self.entry(id)?;
+            let lookups = hop + 1;
+            let Some(e) = self.entry(id) else {
+                return (None, lookups);
+            };
             if e.foreign {
-                return None;
+                return (None, lookups);
             }
             let Some((kind, data)) = e.default else {
-                return Some(Final::Unresolved(id));
+                return (Some(Final::Unresolved(id)), lookups);
             };
-            match kind {
-                TYPE_REFERENCE if data == 0 => return Some(Final::Null),
-                TYPE_REFERENCE if data == id => return Some(Final::Unresolved(id)),
-                TYPE_REFERENCE if hop == MAX_REF_HOPS => return Some(Final::Unresolved(data)),
-                TYPE_REFERENCE => id = data,
-                TYPE_NULL => return Some(Final::Null),
-                TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => return None,
-                _ => return Some(Final::Value(self.typed((kind, data)))),
-            }
+            let f = match kind {
+                TYPE_REFERENCE if data == 0 => Final::Null,
+                TYPE_REFERENCE if data == id => Final::Unresolved(id),
+                TYPE_REFERENCE if hop == MAX_REF_HOPS => Final::Unresolved(data),
+                TYPE_REFERENCE => {
+                    id = data;
+                    continue;
+                }
+                TYPE_NULL => Final::Null,
+                TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => return (None, lookups),
+                _ => Self::final_of(self.typed((kind, data))),
+            };
+            return (Some(f), lookups);
         }
-        None
+        (None, MAX_REF_HOPS + 1)
     }
 }
 
@@ -554,5 +583,106 @@ mod tests {
             single(&r, &AttrValue::Ref(0x7f01_0000)),
             Final::Value(AttrValue::Bool(true))
         );
+    }
+
+    /// Bytes of string text the memoized states hold, every occurrence
+    /// counted (what they would cost if each final were its own copy).
+    fn held_text(r: &Resolver<'_>) -> usize {
+        r.states
+            .borrow()
+            .values()
+            .map(|s| s.finals.iter().map(Resolver::text_of).sum::<usize>())
+            .sum()
+    }
+
+    const STR: u8 = 0x03;
+    const LEAF_BYTES: usize = 8_192;
+
+    /// A "fan" entry (0) of 64 long strings, one per configuration; 300
+    /// intermediates (1..=300), one configuration each, referencing the
+    /// fan; 5 mids (301..=305) of 60 configurations referencing them; and
+    /// a root (306) referencing the mids. One read of the root reaches
+    /// every intermediate.
+    fn fan_table() -> ResourceTable {
+        let strings: Vec<String> = (0..64)
+            .map(|i| format!("{i:02}{}", "s".repeat(LEAF_BYTES)))
+            .collect();
+        let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let configs: Vec<crate::arsc::tests::SdkConfig> = (0..64u16)
+            .map(|row| {
+                let mut entries: Vec<Option<(u8, u32)>> = vec![None; 307];
+                entries[0] = Some((STR, u32::from(row)));
+                if row == 0 {
+                    for e in entries.iter_mut().take(301).skip(1) {
+                        *e = Some((REF, 0x7f02_0000));
+                    }
+                }
+                if row < 60 {
+                    for k in 0..5u32 {
+                        let target = 1 + k * 60 + u32::from(row);
+                        entries[301 + k as usize] = Some((REF, 0x7f02_0000 | target));
+                    }
+                }
+                if row < 5 {
+                    entries[306] = Some((REF, 0x7f02_0000 | (301 + u32::from(row))));
+                }
+                (row, entries)
+            })
+            .collect();
+        parse_arsc(&config_table_flags(0x02, &refs, &configs, 0)).unwrap()
+    }
+
+    #[test]
+    fn merged_finals_in_memoized_states_are_charged_and_bounded() {
+        // N-1: every intermediate state merges the fan's 64 strings; the
+        // copies held in the memo stay within the text budget.
+        let t = fan_table();
+        let r = Resolver::new(Some(&t));
+        let o = r.outcomes(&AttrValue::Ref(0x7f02_0000 | 306));
+        let slack = 64 * (LEAF_BYTES + 2);
+        let held = held_text(&r);
+        assert!(held <= MAX_RESOLVED_TEXT + slack, "{held}");
+        assert!(
+            r.text.get() <= MAX_RESOLVED_TEXT + slack,
+            "{}",
+            r.text.get()
+        );
+        assert!(r.work.get() <= MAX_READ_WORK + slack, "{}", r.work.get());
+        assert!(!o.complete);
+        assert!(r.spent.get());
+        // Spent: a later read resolves nothing and costs nothing.
+        let (work, text) = (r.work.get(), r.text.get());
+        assert!(!r.outcomes(&AttrValue::Ref(0x7f02_0000 | 5)).complete);
+        assert_eq!((r.work.get(), r.text.get()), (work, text));
+    }
+
+    #[test]
+    fn memo_hits_are_charged_until_the_budget_is_spent() {
+        // N-3: the work and text counters, not the clock, bound repeated
+        // reads of one memoized entry of 64 long strings.
+        let t = fan_table();
+        let r = Resolver::new(Some(&t));
+        let fan = AttrValue::Ref(0x7f02_0000);
+        let one = r.outcomes(&fan);
+        assert_eq!(one.finals.len(), 64);
+        // The first read also pays for filling the state; a memo hit pays
+        // for what it hands out.
+        let first = r.text.get();
+        assert_eq!(r.outcomes(&fan).finals.len(), 64);
+        let per_read = r.text.get() - first;
+        assert!(per_read >= 64 * LEAF_BYTES);
+        let mut reads = 2;
+        while !r.spent.get() {
+            r.outcomes(&fan);
+            reads += 1;
+            assert!(reads < 1_000, "never spent");
+        }
+        // Spent after about MAX_RESOLVED_TEXT / per_read reads.
+        assert!(reads <= MAX_RESOLVED_TEXT / per_read + 2, "{reads}");
+        let (work, text) = (r.work.get(), r.text.get());
+        for _ in 0..1_000 {
+            assert!(r.outcomes(&fan).finals.is_empty());
+        }
+        assert_eq!((r.work.get(), r.text.get()), (work, text));
     }
 }

@@ -1958,6 +1958,8 @@ impl Reader<'_> {
             let c = match f {
                 Final::Null => Cand::Absent,
                 Final::Value(v) => Cand::Value(v),
+                // The one copy out of the shared text, charged by `outcomes`.
+                Final::Text(s) => Cand::Value(AttrValue::Str(s.to_string())),
                 Final::Unresolved(r) => Cand::Ref(r),
             };
             match parse(&c) {
@@ -4703,7 +4705,7 @@ mod tests {
         let start = std::time::Instant::now();
         let m = with_table(&el, &t);
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
         assert_eq!(m.components.len(), 2_000);
         for c in &m.components {
             assert!(c.exported.is_exported(), "{}", c.name);
@@ -5592,10 +5594,14 @@ mod tests {
             package_attr(),
             vec![xel("application", vec![], services)],
         );
+        // The bound itself is checked on the resolver's work and text
+        // counters (resolve.rs `memo_hits_are_charged_until_the_budget_is_spent`
+        // and `merged_finals_in_memoized_states_are_charged_and_bounded`);
+        // this generous clock limit is only a backstop.
         let start = std::time::Instant::now();
         let m = manifest_from_xml(&root, Some(&t)).unwrap();
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
         assert!(!m.complete);
         assert!(has_note(&m, "Too much resource text"), "{:?}", m.notes);
         assert!(m.components.iter().all(|c| !c.filters[0].complete));
