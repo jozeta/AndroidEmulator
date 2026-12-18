@@ -6,15 +6,44 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 1.2.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
-(researcher tools), M3a (traffic and certificates), M3b (traffic power tools) and M4 (app analysis
-and Frida) are implemented; the assessment workspace (M5) comes in a later milestone. Started
-2026-12-14.
+**Version:** 1.3.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+(researcher tools), M3a (traffic and certificates), M3b (traffic power tools), M4 (app analysis
+and Frida) and M5 (assessment workspace) are implemented; Highlights and the app-testing toolkit (M6)
+are planned next. Started 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b, M3a, M3b and M4 on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b, M3a, M3b, M4 and M5 on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
+
+### 1.3.0 (2026-12-18, milestone M5: assessment workspace)
+
+- **Workspaces:** one assessment kept together in the library: a device and its start snapshot, the
+  certificate identity, the proxy settings, Match & Replace rules, Intercept settings and a Frida
+  plan, the traffic you saved, Frida traces, captures and your notes. **Open…** puts it back as it
+  was, one step at a time, each with a check box (nothing runs before you click **Open**; Match &
+  Replace, Intercept and Remove HSTS always stay off). See "Create a workspace", "Reopen a workspace"
+  and "Save traffic to a workspace" under How to.
+- **Workspace tab** in the device window, with **Save** (new flows, traces and finished captures, only
+  on your click), plain-text **Notes**, the workspace's recordings and captures, and a prompt before a
+  close or quit would lose unsaved flows.
+- **Export and import:** **Export…** writes a `.aemuworkspace` file you choose the parts of; private
+  keys are never in it. **Import…** takes a `.aemuworkspace` file or an older `.aemutraffic` session
+  (which becomes a workspace); both are treated as untrusted. See "Export a workspace" and "Import a
+  workspace or a traffic session".
+- **Processes:** a right-click menu (**Properties…**, **Go to ▸**, **Copy ▸**, **Show in Logcat**,
+  **Show details**, **Stop app…**, **Kill…**), a **Properties** window, and a redesigned tree with
+  guide lines, chevrons, child counts, **Expand all** and **Collapse all**, and ← and → keys.
+- **Frida tab:** a **How to use Frida** guide at the top; Unpin's hooks and a trace's calls show while
+  the run runs, and a stopped run keeps its last lines.
+- **Fixed:** a dropdown with a text field (Logcat's app picker, the **Saved** menu, the library's
+  **Snapshots** menu) no longer closes when you click in the field and type.
+- **Changed:** `.aemuworkspace` is new (format 1); 1.2.0 can't open it. Traffic session files are
+  unchanged.
+
+Screenshots of the new views follow after the owner's live run on macOS (see
+[Screenshots](#screenshots)). Known limits of this version are listed under
+[Known limits](#known-limits). Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ### 1.2.0 (2026-12-17, milestone M4: app analysis and Frida)
 
@@ -66,7 +95,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
 | **M3b Traffic power tools** | 1.1.0 (done) | Intercept, Match & Replace, Repeater and Intruder-lite, body search, findings, endpoint map, timeline, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2.0 (done) | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
-| **M5 Assessment workspace** | 1.3 | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
+| **M5 Assessment workspace** | 1.3.0 (done) | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
 
 ### Two kinds of device
 
@@ -144,6 +173,9 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Frida's server | off | Not saved: **Run the server** in the Frida tab starts it for that device run only, on a random port of the device's own 127.0.0.1 with a fresh token. It stops with the switch, the window, the device or the app, and never starts by itself. Its health is checked every 10 seconds while it runs and the tab shows. |
 | Frida runs and traces | at most 4 runs per device, one per app | Not settings. A trace keeps at most 20,000 calls and 16 MiB; each device keeps its last 8 traces until the app quits (the oldest ended one goes first). Arguments are cut to 256 characters, at most 8 per call. Lines over the rate (500 a second from the device) or too long are dropped and counted. **Save session…** can include them (all attachments together at most 256 MiB). |
 | Unpinning outcome window (TLS rejections) | 60 seconds | Not a setting: after **Unpin and restart this app**, the card waits up to 60 seconds for the app's next connection before saying "No new connection yet. Use the app to make one."; "Unpinning didn't start" shows when no run appears within 10 seconds. |
+| Workspaces (`workspaces/` in the data folder) | none | Not a setting: one owner-only folder per workspace (`workspace.json`, `scripts.json`, `notes.md`, the public `identity.pem`, `traffic/`, `captures/`). At most 500 workspaces, 32 traffic recordings and 64 captures in one, notes up to 256 KiB, a name up to 80 characters. |
+| Workspace import limits | fixed | Not settings: a `.aemuworkspace` file may hold at most 128 entries, 32 GiB in all and 2 GiB per capture; a workspace's own folder is never read from the file's names. |
+| Reopen wait for a device | 180 seconds | Not a setting: how long **Open…** waits for the device to finish starting before a step is marked as failed. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -152,7 +184,7 @@ another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `
 `keys/` (the identities' private keys, one owner-only file each), `captures/` (pcap files), `tmp/` (traffic bodies too big
 for memory, database copies, removed when no longer needed), `proxy/` (a note of the proxy value the
 app set on each device, so a crash can be cleaned up), `history/` (only with Remember command
-history on), `ui/` (each device window's view settings, one `<device>.json` each) and `settings.toml`. Folders and files the app creates there are owner-only. The app never reads or writes an
+history on), `ui/` (each device window's view settings, one `<device>.json` each), `workspaces/` (one folder per assessment workspace, owner-only) and `settings.toml`. Folders and files the app creates there are owner-only. The app never reads or writes an
 existing Android SDK or `~/.android`.
 
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
@@ -382,7 +414,9 @@ other native TLS). Its row under **Runs** shows the
 state, the number of hits (pinning checks that were bypassed) and, when you open it with the
 triangle or the app's name, which hooks were placed and which weren't found. With the proxy on and
 the CA installed, the app's HTTPS traffic then shows in the Traffic tab. **Stop** ends the run; at most
-four runs (Unpin or Trace) can be active per device, and Unpin replaces an earlier run of the same app.
+four runs (Unpin or Trace) can be active per device, and Unpin replaces an earlier run of the same app. The hooked list, the hits and a trace's calls
+show while the run runs (frida-inject writes under a terminal on the device, so nothing waits for a
+buffer to fill), and **Stop** keeps the last lines it wrote while stopping.
 
 **Trace an app's API calls.** Choose the app, click **Trace…**, tick the presets (Crypto, File,
 Network, Intents, Prefs, WebView) and choose **Start the app** (force-stops it and traces it from its
@@ -498,7 +532,9 @@ matching lines out; quotes keep a value together. A bad token turns into a red h
 and the rest of the query still applies; a query is at most 500 characters. **Saved** lists your saved
 queries (click one to use it, `x` deletes it after a confirmation), has a name field with **Save
 query** for the current query; the **ⓘ** at the end of the query field explains every key on hover (or a click); saved queries are kept
-for all devices. Process starts and ends that `system_server` logged show as a row of their own
+for all devices. The **Saved** menu's name field, like Logcat's **Search apps** field and the
+library's **Snapshots** menu, keeps its dropdown open while you click in it and type; a choice, a
+click outside it or Escape closes it. Process starts and ends that `system_server` logged show as a row of their own
 (`PROCESS STARTED com.example.notes (4021)`) above the log line; these rows are not log text and
 are not in a saved file. Crashes and ANRs get a coloured bar on the left and a **Crash** or **ANR**
 badge on their first row, with the stack lines dimmer; **Previous crash** and **Next crash** jump
@@ -1739,6 +1775,19 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Not yet checked live:** Frida's server, unpinning and traces on a real device (only the pinned
   download has been tried), and whether Frida's server and an injected script can run at the same
   time.
+- **A workspace never holds the start snapshot.** It names the snapshot; the snapshot stays with the
+  device (a snapshot folder has no disk state to copy), so an exported workspace opened on another
+  computer boots normally unless that device has the same snapshot.
+- **Not saved in a workspace:** Repeater tabs and Intruder plans (memory only), the Match & Replace
+  switch, Intercept and Remove HSTS (always off at reopen), the Frida server's token and the upstream
+  CA file's path.
+- **An imported identity can't sign.** Only the public certificate travels (no key ever does), so the
+  workspace shows it, but the device can use that identity only where its key is on this computer.
+- **Traffic parts are zips inside the workspace file** (each recording is its own `.aemutraffic`).
+- **One workspace per device** at a time; opening a recording replaces the session shown in every
+  window of that device.
+- **Not yet checked live:** workspaces on a real device (create, Save, reopen, export and import), and
+  whether loading a snapshot taken with the proxy on leaves Android's proxy setting on an old port.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development
@@ -1777,9 +1826,20 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb) and
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
-run of 0.2.0, 0.3.0, 1.0.0, 1.1.0 and 1.2.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare
+run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare
 and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS rejections). The
-live run of 1.2.0 hasn't happened yet, so none of its screenshots are here.
+live run of 1.2.0 and 1.3.0 hasn't happened yet, so none of those screenshots are here (the four below, for 1.3.0, are still to be taken and their image files don't exist yet).
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/workspaces.png" alt="Workspaces section" width="360"><br>Library: the Workspaces section with a card per workspace</td>
+    <td align="center"><img src="docs/screenshots/reopen-dialog.png" alt="Reopen dialog" width="360"><br>Reopen dialog: one check box per step, nothing runs before Open</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/workspace-tab.png" alt="Workspace tab" width="360"><br>Workspace tab: Save, notes, recordings and captures</td>
+    <td align="center"><img src="docs/screenshots/export-dialog.png" alt="Export dialog" width="360"><br>Export dialog: choose the parts; private keys are never included</td>
+  </tr>
+</table>
 
 ## Security
 

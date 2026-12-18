@@ -1206,7 +1206,7 @@ mod tests {
         assert_eq!(e.title, crate::EXPORT_FAILED);
         assert!(
             e.next_step
-                .contains("Rename the workspace or remove the secret from its notes or rules"),
+                .contains("Rename the workspace or remove the secret from its rules"),
             "{e:?}"
         );
         let other = crate::workspace::export_error(&WorkspaceError::NotFound);

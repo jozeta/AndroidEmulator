@@ -4,6 +4,19 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+Nothing yet.
+
+## 1.3.0 (2026-12-18), milestone M5: assessment workspace
+
+Assessment workspaces: one folder per assessment that keeps a device, its start snapshot, the
+certificate identity, proxy settings, Match & Replace rules, Intercept settings, a Frida plan, saved
+traffic, Frida traces, captures and notes together, reopens them step by step with your consent, and
+moves between computers as a `.aemuworkspace` file (private keys never included). Traffic session
+files (`.aemutraffic`) are unchanged: formats 2 and 3 as before. `.aemuworkspace` is new (format 1);
+1.2.0 can't open it. The Processes tab also got a right-click menu, a Properties window and a
+redesigned tree, and the Frida tab a How to guide and live output. The live run of M5 on macOS is
+still to be done, so its screenshots are not in the README yet.
+
 - **Workspaces** in the library, below the devices: one card per workspace with its device, its
   traffic recordings and captures, size and last change, and the marks **Device missing**,
   **Imported**, **Damaged** and **Open on <device>**. **New workspace** (also **New workspace from
@@ -62,6 +75,10 @@ All notable changes to AndroidEmulator are listed here, newest first.
   levels, a ▸/▾ chevron with a bigger target, a child count on a collapsed process, **Expand all**
   and **Collapse all**, ← and → to collapse, expand and move between parent and child, and the row
   under the pointer lights up its parent and its children's guide line.
+- **How to use Frida** at the top of the Frida tab: a short, closed-by-default guide to downloading Frida, unpinning, tracing, the server and "Use with my tools", runs and what to do when something doesn't work (also on Play Store devices, where it says why Frida needs a Research device).
+- Unpin's hooked and not-found list, its hits and a trace's calls now show while the run runs, not only when it is stopped: frida-inject runs under a terminal on the device, so it no longer holds its output back in 4 KiB blocks.
+- Stopping a Frida run keeps its last lines (up to 2 seconds of what frida-inject writes as it stops), so an Unpin report or a trace's last calls are no longer lost at the stop.
+- Logcat's app picker no longer closes when you start typing in its **Search apps** field, and the rest of what you type no longer goes to the device. The same holds for the name field of the **Saved** menu and the library's **Snapshots** menu: a click in a dropdown's text field no longer closes the dropdown; a choice, a click outside it or Escape does.
 
 ## 1.2.0 (2026-12-17), milestone M4: app analysis and Frida
 
@@ -122,12 +139,8 @@ done, so screenshots of the new views are not in the README yet.
 - **Auto scroll** also follows a flow that starts matching the filter when its response arrives (with a filter such as `status:>=400`), not only a flow that arrives already matching.
 - A device's view settings never keep a filter, find text, query or folder that holds a secret (anything the secret rules match, such as a pasted token): that text just isn't remembered, and the rest of the view still is.
 - The HTTP/2 tab's connection timeline always includes the selected stream, also on a connection with more than 500 streams.
-- **How to use Frida** at the top of the Frida tab: a short, closed-by-default guide to downloading Frida, unpinning, tracing, the server and "Use with my tools", runs and what to do when something doesn't work (also on Play Store devices, where it says why Frida needs a Research device).
 - A refused Unpin now names its app, so only that app's TLS rejections card says "Unpinning didn't start"; other errors on the device no longer end a card's wait.
-- Unpin's hooked and not-found list, its hits and a trace's calls now show while the run runs, not only when it is stopped: frida-inject runs under a terminal on the device, so it no longer holds its output back in 4 KiB blocks.
-- Stopping a Frida run keeps its last lines (up to 2 seconds of what frida-inject writes as it stops), so an Unpin report or a trace's last calls are no longer lost at the stop.
 - Java `long` values in traces now show as numbers: the Crypto and Network presets show their decimal value instead of nothing, and the Prefs preset shows a `long` default or result as "number" instead of "object".
-- Logcat's app picker no longer closes when you start typing in its **Search apps** field, and the rest of what you type no longer goes to the device. The same holds for the name field of the **Saved** menu and the library's **Snapshots** menu: a click in a dropdown's text field no longer closes the dropdown; a choice, a click outside it or Escape does.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 

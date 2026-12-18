@@ -538,6 +538,58 @@ merged, most exposed network security config with Android's targetSdk defaults, 
 report counts as trusting user certificates and pinning nothing. Unpinning changes the app on the
 device only while its run lasts.
 
+### Assessment workspaces (1.3.0)
+
+Assets. A workspace is one folder, `<data>/workspaces/<id>/` (0700; files 0600), holding the
+manifest (`workspace.json`: device, start snapshot name, certificate identity reference, proxy
+settings), `scripts.json` (Match & Replace rules, Intercept settings, Frida plan), `notes.md`, the
+public certificate `identity.pem`, `traffic/*.aemutraffic` and `captures/*.pcap`. It can hold
+everything a traffic session or a capture can: credentials in recorded requests, session cookies,
+personal data in traces and captures, and whatever the user wrote in the notes. Nothing is encrypted
+at rest; the protection is the owner-only folder, like `captures/`. Every file is written atomically
+under a new owner-only name and never through a link; a link where a folder or file of ours should
+be is refused, on read and delete too.
+
+Hostile import. A `.aemuworkspace` file (and a `.aemutraffic` file imported as a workspace) comes
+from someone else. It must be a plain file; the zip's central directory is read within a budget
+before anything else (at most 128 entries, 1 MiB of directory, 32 GiB in all, 2 GiB per capture).
+Entries are matched by their exact names (`workspace.json`, `scripts.json`, `notes.md`,
+`identity.pem`, `traffic/t-<stamp>.aemutraffic`, `captures/c-<stamp>.pcap`) and never used as paths;
+anything else is skipped and counted. Every read is capped (`take(cap + 1)`); the manifest must be
+format 1 (a newer version is refused by number), within 256 KiB and must not look like it holds a
+secret. Everything is staged under `<data>/tmp/wsimport-<hex>/`, free disk space is checked before
+and while writing, and the result is moved into the store under a new id with `origin: Imported`,
+set by us and never read from the file. The names on disk are ours. Traffic parts are checked
+lazily: a recording is read through the session loader (version and size limits) when it is opened,
+not at import. On any error the staging folder is removed. Names and counts from the file reach the
+screen only as plain, cut text without control or bidi characters.
+
+Export. An export holds only the parts the user ticked, under the exact names above. No private key
+is in it by construction: a workspace never stores one (it keeps the public certificate and a
+fingerprint), and export never reads `keys/`. Rules and an Intercept pause condition that match the
+secret rules are left out unless the user ticks the box that says how many there are. Notes are
+included only when ticked, and secret-looking notes are named by kind, never quoted. A workspace
+whose details look like they hold a secret is refused, with a hint to rename it or fix its rules.
+Traffic, traces and captures go out as recorded (they can hold credentials); the dialog always says
+so, and that the start snapshot stays with the device. The file is always new (an existing one is
+refused).
+
+Reopen is a trust boundary. A workspace can ask the app to change things on this computer and
+device: the upstream proxy (where every recorded request goes next, so a workspace from someone else
+could point it at their server; the step shows the host and port and says so when it would accept
+any server certificate), Match & Replace rules, Intercept settings, the certificate identity,
+loading a snapshot, installing the CA and turning the proxy on. The plan shows one check box per
+step and nothing runs before the user clicks Open; an imported workspace ticks nothing that changes
+state (only the start and the saved traffic). On Open a fresh plan is made from the current facts and
+only the ticked steps it still allows run, in order; a failed step makes the later device steps
+skip. The identity is matched by the public certificate the workspace keeps, not by a name or
+fingerprint in the manifest. Match & Replace, Intercept and Remove HSTS stay off after a reopen.
+
+What never enters a workspace: private keys, the Frida server token, the upstream CA file's path,
+Repeater tabs, Intruder plans, and the states of the Match & Replace switch, Intercept and Remove
+HSTS. Traffic, traces and captures are written only on an explicit Save; the Workspace tab's notes
+autosave a second after the last edit.
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):

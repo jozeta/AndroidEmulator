@@ -353,7 +353,7 @@ fn werr(title: &str, e: &WorkspaceError) -> UserError {
 /// scripts left in it look like they hold a secret.
 pub const EXPORT_LOOKS_SECRET: &str = "Something in this workspace's details or scripts looks \
      like a secret, so it wasn't exported. Rename the workspace or remove the secret from its \
-     notes or rules.";
+     rules.";
 
 /// A failed export as the user sees it (titled `EXPORT_FAILED`).
 pub(crate) fn export_error(e: &WorkspaceError) -> UserError {
