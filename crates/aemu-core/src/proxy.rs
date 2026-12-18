@@ -2223,6 +2223,10 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
         Ok((t.generation, sockets, complete))
     }
 
+    fn device_side_open(&self, conn: u64) -> bool {
+        self.core.proxy.engine.device_side_open(conn)
+    }
+
     async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {
         let (adb, serial, _) = crate::tools::plain_target(self.core, self.device)
             .await

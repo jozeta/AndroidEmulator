@@ -1232,3 +1232,50 @@ async fn server_connections_beyond_the_limit_get_503_until_one_ends() {
     let res = client_for(&rig, port).get(&url).send().await.unwrap();
     assert_eq!(res.status(), 200);
 }
+
+#[tokio::test]
+async fn device_side_open_follows_the_client_socket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut rig = rig().await;
+    let open = |conn| rig.engine.device_side_open(conn);
+    assert!(!open(9999), "no such connection");
+
+    // An idle client: open, also once the relay has taken its bytes.
+    let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let a = rig.accepts.recv().await.unwrap();
+    assert!(open(a.conn));
+    idle.write_all(b"GET /").await.unwrap();
+    eventually(5, || open(a.conn).then_some(())).await;
+
+    // A client that closed its side: not open.
+    let mut closing = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let b = rig.accepts.recv().await.unwrap();
+    assert!(open(b.conn));
+    closing.shutdown().await.unwrap();
+    eventually(5, || (!open(b.conn)).then_some(())).await;
+
+    // A client that reset: not open.
+    let reset = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let c = rig.accepts.recv().await.unwrap();
+    assert!(open(c.conn));
+    reset.set_zero_linger().unwrap();
+    drop(reset);
+    eventually(5, || (!open(c.conn)).then_some(())).await;
+
+    // The listener stops: the relay ends and the client sees the close (the
+    // probe's handle keeps nothing open).
+    assert!(open(a.conn));
+    rig.engine.stop_listener(DEVICE).await;
+    eventually(5, || (!open(a.conn)).then_some(())).await;
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut buf))
+        .await
+        .expect("the proxy closed the client's connection");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}

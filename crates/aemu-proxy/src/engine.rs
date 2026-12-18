@@ -182,6 +182,9 @@ struct EngineInner {
     listeners: Mutex<HashMap<String, Running>>,
     /// Per device: see [`BlindSince`].
     blind: Mutex<HashMap<String, BlindSince>>,
+    /// A second handle to each relayed connection's device-side socket,
+    /// for [`ProxyEngine::device_side_open`].
+    clients: ClientHandles,
     /// Client connections open over all listeners, and the budgets.
     active_total: Arc<AtomicUsize>,
     limit_total: AtomicUsize,
@@ -328,6 +331,7 @@ impl ProxyEngine {
                 rules: SharedRules::default(),
                 listeners: Mutex::new(HashMap::new()),
                 blind: Mutex::new(HashMap::new()),
+                clients: ClientHandles::default(),
                 active_total: Arc::new(AtomicUsize::new(0)),
                 limit_total: AtomicUsize::new(MAX_CONNECTIONS_TOTAL),
                 limit_listener: AtomicUsize::new(MAX_CONNECTIONS_PER_LISTENER),
@@ -536,6 +540,14 @@ impl ProxyEngine {
             .entry(device.to_string())
             .or_default()
             .clone()
+    }
+
+    /// Whether the device's side of connection `conn` is still open with
+    /// nothing from it waiting: no byte, no close and no reset has reached
+    /// the proxy's socket, and the relay still holds it. `false` for a
+    /// connection that ended or isn't known (or when it can't be told).
+    pub fn device_side_open(&self, conn: u64) -> bool {
+        self.inner.clients.quiet(conn)
     }
 
     /// Turns Remove HSTS on or off for `device`: while on, every
@@ -889,6 +901,10 @@ async fn accept_loop(l: AcceptLoop) {
         active.fetch_add(1, Ordering::SeqCst);
         total.fetch_add(1, Ordering::SeqCst);
         let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
+        let client = DeviceSide {
+            _handle: engine.clients.add(conn, &client),
+            io: client,
+        };
         tokio::spawn(relay(
             client,
             l.inner_addr,
@@ -910,10 +926,102 @@ impl Drop for ActiveGuard {
     }
 }
 
+/// A second handle to each relayed connection's device-side socket, by
+/// connection (see [`ProxyEngine::device_side_open`]).
+#[derive(Default)]
+struct ClientHandles(Arc<Mutex<HashMap<u64, std::net::TcpStream>>>);
+
+impl ClientHandles {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, std::net::TcpStream>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a handle to `client`'s socket until the returned entry drops
+    /// (none when it can't be made: that connection is never open).
+    fn add(&self, conn: u64, client: &TcpStream) -> Option<HandleEntry> {
+        let handle = aemu_platform::net::tcp_handle(client).ok()?;
+        self.lock().insert(conn, handle);
+        Some(HandleEntry {
+            conn,
+            handles: Arc::clone(&self.0),
+        })
+    }
+
+    /// A peek that would block: the socket is open and nothing from the
+    /// device waits in it (a byte, a close or a reset would be seen).
+    fn quiet(&self, conn: u64) -> bool {
+        self.lock().get(&conn).is_some_and(
+            |h| matches!(h.peek(&mut [0u8; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        )
+    }
+}
+
+/// Drops a connection's handle (so it holds the socket open no longer).
+struct HandleEntry {
+    conn: u64,
+    handles: Arc<Mutex<HashMap<u64, std::net::TcpStream>>>,
+}
+
+impl Drop for HandleEntry {
+    fn drop(&mut self) {
+        self.handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.conn);
+    }
+}
+
+/// The device's side of a relayed connection. Fields drop in order: the
+/// second handle goes first, so the socket closes when the relay drops it.
+struct DeviceSide {
+    _handle: Option<HandleEntry>,
+    io: TcpStream,
+}
+
+impl AsyncRead for DeviceSide {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DeviceSide {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
 /// Copies one client connection to hudsucker and back until either side
 /// closes, it idles out, or the listener stops.
 async fn relay(
-    mut client: TcpStream,
+    mut client: DeviceSide,
     inner_addr: SocketAddr,
     conn: u64,
     ctx: Arc<ListenerCtx>,
@@ -932,7 +1040,7 @@ async fn relay(
         ctx.closed(relay_addr, conn);
         return;
     };
-    let _ = client.set_nodelay(true);
+    let _ = client.io.set_nodelay(true);
     let _ = inner.set_nodelay(true);
     let activity = Arc::new(AtomicU64::new(0));
     let start = tokio::time::Instant::now();

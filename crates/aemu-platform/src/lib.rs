@@ -7,6 +7,7 @@ pub mod host;
 pub mod instance;
 pub mod keystore;
 pub mod limits;
+pub mod net;
 pub mod paths;
 pub mod process;
 pub mod time;
