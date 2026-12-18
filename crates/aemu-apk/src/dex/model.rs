@@ -48,7 +48,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::mutf8::decode_mutf8;
 use super::{
@@ -299,6 +299,27 @@ struct Shared {
     interfaces: HashMap<u32, Part<Arc<[u32]>>>,
     class_data: HashMap<u32, Part<Arc<ClassData>>>,
     static_values: HashMap<u32, Part<Arc<[EncodedValue]>>>,
+    /// Strings of tables not decoded ahead, read on request.
+    lazy: Mutex<Lazy>,
+}
+
+/// Strings read on request, kept by offset, and the bytes such reads may
+/// still spend (scanned, kept and their memo entries). Once a read doesn't
+/// fit, no more are made.
+#[derive(Default)]
+struct Lazy {
+    strings: HashMap<u32, Arc<str>>,
+    left: u64,
+}
+
+/// What strings read on request may spend in all: one file's strings at
+/// their cap, and the input's size for their text.
+fn lazy_budget(len: usize) -> u64 {
+    let len = len as u64;
+    (STRING_OVERHEAD as u64)
+        .saturating_mul(len.min(MAX_DEX_STRINGS as u64))
+        .saturating_add(len)
+        .saturating_add(STRING_SLACK)
 }
 
 fn interfaces_memo(s: &mut Shared) -> &mut HashMap<u32, Part<Arc<[u32]>>> {
@@ -447,12 +468,37 @@ impl Dex {
         if let Some(s) = self.shared.strings.get(&off) {
             return Some(Arc::clone(s));
         }
-        // A table past the container's string limit: read on request.
+        // A table past the container's string limit: read on request,
+        // once each, within the container's budget for such reads.
+        let mut lazy = self
+            .shared
+            .lazy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = lazy.strings.get(&off) {
+            return Some(Arc::clone(s));
+        }
         let tail = self.data().get(off as usize..)?;
-        let mut sr = Reader::new(tail, STRINGS);
+        let window = tail.get(
+            ..tail
+                .len()
+                .min(usize::try_from(lazy.left).unwrap_or(usize::MAX)),
+        )?;
+        let mut sr = Reader::new(window, STRINGS);
         sr.uleb128().ok()?;
-        let decoded = decode_mutf8(tail.get(sr.pos()..)?, MAX_STRING_CHARS);
-        Some(Arc::from(decoded.text))
+        let decoded = decode_mutf8(window.get(sr.pos()..)?, MAX_STRING_CHARS);
+        let cost = (sr.pos() as u64)
+            .saturating_add(decoded.scanned as u64)
+            .saturating_add(decoded.text.len() as u64)
+            .saturating_add(STRING_OVERHEAD as u64);
+        if cost > lazy.left {
+            lazy.left = 0;
+            return None;
+        }
+        lazy.left -= cost;
+        let s: Arc<str> = Arc::from(decoded.text);
+        lazy.strings.insert(off, Arc::clone(&s));
+        Some(s)
     }
 
     /// The descriptor of type `i` (such as `Lcom/example/Foo;` or `I`).
@@ -793,6 +839,9 @@ struct Budget {
     exhausted: bool,
     work: u64,
     shared: Shared,
+    /// Class parts whose read kept nothing, by kind and offset, so each is
+    /// tried (and charged) once.
+    failed: HashMap<(u8, u32), Cut>,
     /// String tables already read, by `(count, offset)`, and whether one of
     /// their strings was cut.
     string_tables: HashMap<TableRef, bool>,
@@ -818,6 +867,7 @@ impl Budget {
             exhausted: false,
             work: 0,
             shared: Shared::default(),
+            failed: HashMap::new(),
             string_tables: HashMap::new(),
         }
     }
@@ -895,7 +945,12 @@ pub fn parse_dex(bytes: Arc<[u8]>) -> Result<Vec<Dex>, ApkError> {
     }
     let mut budget = Budget::new(bytes.len());
     let mut out = parse_files(&bytes, &mut budget)?;
-    let shared = Arc::new(std::mem::take(&mut budget.shared));
+    let mut shared = std::mem::take(&mut budget.shared);
+    shared.lazy = Mutex::new(Lazy {
+        strings: HashMap::new(),
+        left: lazy_budget(bytes.len()),
+    });
+    let shared = Arc::new(shared);
     for dex in &mut out {
         dex.shared = Arc::clone(&shared);
     }
@@ -1364,13 +1419,13 @@ fn read_classes(
         let static_values_off = r.u32()?;
         budget.charge(1);
         if interfaces_off != 0 {
-            let cut = read_part(budget, interfaces_memo, interfaces_off, |b| {
+            let cut = read_part(budget, interfaces_memo, 0, data, interfaces_off, |b| {
                 read_interfaces(data, interfaces_off, b)
             });
             note_cut(notes, cut, NOTE_CLASS_DATA_DAMAGED);
         }
         if class_data_off != 0 {
-            let cut = read_part(budget, class_data_memo, class_data_off, |b| {
+            let cut = read_part(budget, class_data_memo, 1, data, class_data_off, |b| {
                 if b.items_left == 0 {
                     return Err(Cut::Items);
                 }
@@ -1387,18 +1442,25 @@ fn read_classes(
             note_cut(notes, cut, NOTE_CLASS_DATA_DAMAGED);
         }
         if static_values_off != 0 {
-            let cut = read_part(budget, static_values_memo, static_values_off, |b| {
-                Ok(match read_static_values(data, static_values_off, b) {
-                    Ok(values) => Part {
-                        value: Arc::from(values),
-                        cut: None,
-                    },
-                    Err(why) => Part {
-                        value: Arc::from([]),
-                        cut: Some(why),
-                    },
-                })
-            });
+            let cut = read_part(
+                budget,
+                static_values_memo,
+                2,
+                data,
+                static_values_off,
+                |b| {
+                    Ok(match read_static_values(data, static_values_off, b) {
+                        Ok(values) => Part {
+                            value: Arc::from(values),
+                            cut: None,
+                        },
+                        Err(why) => Part {
+                            value: Arc::from([]),
+                            cut: Some(why),
+                        },
+                    })
+                },
+            );
             note_cut(notes, cut, NOTE_STATIC_VALUES);
         }
     }
@@ -1421,16 +1483,26 @@ fn note_cut(notes: &mut Vec<&'static str>, cut: Option<Cut>, damaged: &'static s
 
 /// The class part at `off`, read once per container: a part already read
 /// is shared and answers its cut again; past the memory budget nothing more
-/// is read. `read` answers `Err` when it kept nothing (then nothing is
-/// memoized and classes pointing there are incomplete).
+/// is read. `read` answers `Err` when it kept nothing: that is memoized too
+/// (by kind and offset), and classes pointing there are incomplete. An
+/// offset past the bytes is refused before anything is charged.
 fn read_part<T>(
     budget: &mut Budget,
     memo: fn(&mut Shared) -> &mut HashMap<u32, Part<T>>,
+    kind: u8,
+    data: &[u8],
     off: u32,
     read: impl FnOnce(&mut Budget) -> Result<Part<T>, Cut>,
 ) -> Option<Cut> {
     if let Some(part) = memo(&mut budget.shared).get(&off) {
         return part.cut;
+    }
+    let key = (kind, off);
+    if let Some(&why) = budget.failed.get(&key) {
+        return Some(why);
+    }
+    if off as usize >= data.len() {
+        return Some(Cut::Damaged);
     }
     if budget.exhausted || !budget.keep(PART_ENTRY) {
         return Some(Cut::Memory);
@@ -1441,7 +1513,11 @@ fn read_part<T>(
             memo(&mut budget.shared).insert(off, part);
             cut
         }
-        Err(why) => Some(why),
+        // Its memo entry is smaller than the `PART_ENTRY` just charged.
+        Err(why) => {
+            budget.failed.insert(key, why);
+            Some(why)
+        }
     }
 }
 
@@ -2734,6 +2810,79 @@ mod tests {
             && c.data.as_ref().is_some_and(|data| Arc::ptr_eq(data, first))));
         assert!(d.model_bytes() < 2 << 20, "{}", d.model_bytes());
         assert!(d.work_used() < 200_000, "{}", d.work_used());
+    }
+
+    #[test]
+    fn strings_read_on_request_are_bounded() {
+        // A table not decoded ahead (as past the container's limit) with
+        // 20 000 ids pointing inside one 60 000-character string: 1.2 G
+        // characters if each request decoded in full.
+        let mut spec = DexSpec::default();
+        spec.strings.push("q".repeat(60_000));
+        let mut v = spec.write();
+        let table = get32(&v, 0x3C);
+        let first = get32(&v, table as usize);
+        let n = 20_000u32;
+        let new_table = v.len() as u32;
+        for i in 0..n {
+            v.extend((first + 3 + i).to_le_bytes());
+        }
+        let len = v.len() as u32;
+        put32(&mut v, 0x20, len);
+        let mut d = one(v);
+        d.tables.strings = (n, new_table);
+        Arc::get_mut(&mut d.shared).unwrap().strings.clear();
+        let total: usize = (0..n).filter_map(|i| d.string(i)).map(|s| s.len()).sum();
+        assert!(total < 32 << 20, "{total}");
+        // A string read on request is kept and shared.
+        let again = d.string(0).unwrap();
+        assert!(Arc::ptr_eq(&again, &d.string(0).unwrap()));
+    }
+
+    #[test]
+    fn a_bad_part_offset_is_charged_once() {
+        // 20 000 classes point their interfaces at one damaged list (its
+        // count past the file); the class after them keeps its methods.
+        let bad = 20_000;
+        let mut spec = many_classes(bad + 1);
+        spec.strings.push("V".into());
+        spec.strings.push("m".into());
+        let v_str = spec.strings.len() as u32 - 2;
+        spec.types.push(v_str);
+        spec.protos.push(ProtoSpec {
+            shorty: v_str,
+            ret: spec.types.len() as u32 - 1,
+            params: vec![],
+        });
+        spec.methods.push((bad as _, 0, v_str + 1));
+        spec.classes[bad].direct_methods = vec![MethodSpec {
+            method: 0,
+            access: 1,
+            code: None,
+        }];
+        let mut v = spec.write();
+        let list = v.len() as u32;
+        v.extend(u32::MAX.to_le_bytes());
+        let len = v.len() as u32;
+        put32(&mut v, 0x20, len);
+        let classes = get32(&v, 0x64) as usize;
+        for i in 0..bad {
+            put32(&mut v, classes + 32 * i + 12, list);
+        }
+        let bytes: Arc<[u8]> = v.into();
+        let header = read_header(&bytes, 0).unwrap();
+        let mut budget = Budget::new(bytes.len());
+        // No room granted per class: 1 MiB for every part.
+        budget.granted.2 = budget.len;
+        budget.parts.left = 1 << 20;
+        let mut d = Dex::parse_one(&bytes, &header, 0, header.file_size, &mut budget).unwrap();
+        d.shared = Arc::new(std::mem::take(&mut budget.shared));
+        assert!(budget.parts.used < 4_096, "{}", budget.parts.used);
+        assert_eq!(d.notes(), [NOTE_CLASS_DATA_DAMAGED]);
+        let defs = d.class_defs();
+        assert!(defs[..bad].iter().all(|c| !c.complete));
+        assert!(defs[bad].complete);
+        assert_eq!(defs[bad].data.as_ref().unwrap().direct_methods.len(), 1);
     }
 
     #[test]
