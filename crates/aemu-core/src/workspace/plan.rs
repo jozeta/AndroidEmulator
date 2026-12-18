@@ -31,6 +31,9 @@ pub struct AvdFacts {
     pub identity: Option<String>,
     /// Whether its proxy is on.
     pub proxy_on: bool,
+    /// Whether the user had its certificate installed (`aemu.toml`'s
+    /// `ca_installed`): an identity change then installs the new one too.
+    pub ca_installed: bool,
 }
 
 /// This computer's current state, as far as a reopen can change it.
@@ -46,6 +49,9 @@ pub struct ReopenFacts {
     /// workspace keeps none (an import drops one that doesn't match) or it
     /// can't be read.
     pub kept_pem_sha256: Option<String>,
+    /// Whether the Match & Replace switch is on now (new rules then apply
+    /// at once).
+    pub rules_on: bool,
 }
 
 /// How the recorded device compares with the devices on this computer.
@@ -120,6 +126,23 @@ pub struct ReopenPlan {
     /// The CA install with and without the Identity step, when it depends
     /// on it (see `install_step_for`).
     pub ca_variants: Option<Box<CaVariants>>,
+    /// Turning the proxy on installs the target's own certificate (a
+    /// Research device): the ProxyOn step says so whenever the CA install
+    /// won't run (see `proxy_step_for`).
+    pub proxy_installs_ca: bool,
+}
+
+/// The ProxyOn step as it reads when the CA install runs (`install_runs`:
+/// ticked and enabled) or not: on a Research device it then carries
+/// [`PROXY_INSTALLS_CA`]. `None` when the plan has no ProxyOn step. Pure.
+pub fn proxy_step_for(plan: &ReopenPlan, install_runs: bool) -> Option<ReopenStep> {
+    let mut step = plan
+        .steps
+        .iter()
+        .find(|s| s.kind == StepKind::ProxyOn)?
+        .clone();
+    step.note = (plan.proxy_installs_ca && !install_runs).then(|| PROXY_INSTALLS_CA.to_owned());
+    Some(step)
 }
 
 /// The two forms of the CA install step when it depends on the Identity
@@ -156,6 +179,12 @@ pub const PLAY_STORE_CA: &str =
 /// The note on a CA install with this device's own identity.
 pub const OTHER_CERTIFICATE: &str =
     "Traffic in this workspace was intercepted with another certificate";
+/// The note on ProxyOn for a Research device when the CA install won't run.
+pub const PROXY_INSTALLS_CA: &str =
+    "Turning the proxy on also installs this device's certificate, as the proxy switch does.";
+/// The note on the Identity step for a device that trusts its certificate.
+pub const IDENTITY_INSTALLS_CA: &str =
+    "This device trusts its certificate, so the new one is installed on it too";
 
 /// The facts of `avd` that differ from the recorded device `d`.
 fn differences(d: &super::DeviceRef, avd: &AvdFacts) -> Vec<String> {
@@ -220,13 +249,17 @@ fn upstream_text(m: &WorkspaceManifest, current: &ProxySettings) -> String {
     text
 }
 
-fn rules_text(workspace: usize, current: usize) -> String {
+fn rules_text(workspace: usize, current: usize, switch_on: bool) -> String {
     let current = match current {
         0 => "you have none now".to_owned(),
         n => format!("replaces your {}", count(n as u64, "rule")),
     };
+    let switch = match switch_on {
+        true => "Match & Replace is on, so they apply at once",
+        false => "Match & Replace stays off",
+    };
     format!(
-        "Use the workspace's {} ({current}; Match & Replace stays off)",
+        "Use the workspace's {} ({current}; {switch})",
         count(workspace as u64, "Match & Replace rule")
     )
 }
@@ -305,6 +338,8 @@ pub fn build_plan(
         (None, Some(_)) => Err(CHOOSE_DEVICE.to_owned()),
         (None, None) => Err(NO_DEVICE.to_owned()),
     };
+    // Turning the proxy on installs a Research device's own certificate.
+    let proxy_installs_ca = chosen.is_some_and(|a| a.kind == DeviceKind::Research);
 
     let mut steps = Vec::new();
     let mut ca_variants = None;
@@ -344,7 +379,7 @@ pub fn build_plan(
     if s.rules != f.rules {
         steps.push(mk(
             StepKind::Rules,
-            rules_text(s.rules.len(), f.rules.len()),
+            rules_text(s.rules.len(), f.rules.len(), f.rules_on),
             true,
             true,
             need_device.clone(),
@@ -386,13 +421,17 @@ pub fn build_plan(
                 if result.is_ok() {
                     identity_step = Some(steps.len());
                 }
+                // A device that trusts its certificate gets the new one
+                // installed by the assignment itself (AssignDevice).
+                let trusting = result.is_ok()
+                    && chosen.is_some_and(|a| a.kind == DeviceKind::Research && a.ca_installed);
                 steps.push(mk(
                     StepKind::Identity,
                     format!("Use the certificate identity {name}"),
                     true,
                     true,
                     enabled,
-                    None,
+                    trusting.then(|| IDENTITY_INSTALLS_CA.to_owned()),
                 ));
             }
         }
@@ -573,13 +612,16 @@ pub fn build_plan(
 
         // (e) The proxy, unless it is on already.
         if m.proxy.on && !chosen.is_some_and(|a| a.proxy_on) {
+            let install_runs = steps.iter().any(|s| {
+                matches!(s.kind, StepKind::InstallCa { .. }) && s.checked && s.enabled.is_ok()
+            });
             steps.push(mk(
                 StepKind::ProxyOn,
                 "Turn the proxy on".to_owned(),
                 true,
                 true,
                 need_device.clone(),
-                None,
+                (proxy_installs_ca && !install_runs).then(|| PROXY_INSTALLS_CA.to_owned()),
             ));
         }
     }
@@ -614,6 +656,7 @@ pub fn build_plan(
         candidates,
         steps,
         ca_variants,
+        proxy_installs_ca,
     }
 }
 
@@ -663,6 +706,7 @@ pub(crate) fn gather_facts(
                 .collect(),
             identity: crate::certs::identity_for(settings, &a.id).map(str::to_owned),
             proxy_on: proxy_on(&a.id),
+            ca_installed: a.meta.ca_installed,
             kind: a.meta.kind,
             api_level: a.api_level(),
             abi: a.abi(),
@@ -677,6 +721,7 @@ pub(crate) fn gather_facts(
         rules: settings.match_replace.rules.clone(),
         intercept: settings.intercept.clone(),
         kept_pem_sha256,
+        rules_on: core.proxy.rules.is_on(),
     }
 }
 
@@ -796,6 +841,7 @@ mod tests {
             snapshots: vec!["clean_start".into()],
             identity: Some(OTHER.into()),
             proxy_on: false,
+            ca_installed: false,
         }
     }
 
@@ -817,6 +863,7 @@ mod tests {
             rules: (1..=5).map(|i| rule(i + 10)).collect(),
             intercept: InterceptSettings::default(),
             kept_pem_sha256: Some(lab_fp()),
+            rules_on: false,
         }
     }
 
@@ -1546,5 +1593,106 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    fn is_rules(k: &StepKind) -> bool {
+        matches!(k, StepKind::Rules)
+    }
+
+    fn is_proxy(k: &StepKind) -> bool {
+        matches!(k, StepKind::ProxyOn)
+    }
+
+    #[test]
+    fn rules_step_says_whether_the_switch_is_on() {
+        let off = build_plan(&manifest(), &scripts(), &facts(), None);
+        assert!(
+            step(&off, is_rules)
+                .text
+                .ends_with("; Match & Replace stays off)"),
+            "{}",
+            step(&off, is_rules).text
+        );
+        let mut f = facts();
+        f.rules_on = true;
+        let on = build_plan(&manifest(), &scripts(), &f, None);
+        assert_eq!(
+            step(&on, is_rules).text,
+            "Use the workspace's 3 Match & Replace rules (replaces your 5 rules; Match & \
+             Replace is on, so they apply at once)"
+        );
+    }
+
+    #[test]
+    fn proxy_step_on_research_notes_the_certificate_install() {
+        // The CA install is ticked and runs: no note.
+        let plan = build_plan(&manifest(), &scripts(), &facts(), None);
+        assert_eq!(step(&plan, is_proxy).note, None);
+        assert_eq!(proxy_step_for(&plan, true).unwrap().note, None);
+        // Unticked in the dialog: the note.
+        assert_eq!(
+            proxy_step_for(&plan, false).unwrap().note.as_deref(),
+            Some(PROXY_INSTALLS_CA)
+        );
+        // No CA install in the plan: the note by default.
+        let mut m = manifest();
+        m.ca_installed = false;
+        let plan = build_plan(&m, &scripts(), &facts(), None);
+        assert!(!has(&plan, is_ca));
+        assert_eq!(
+            step(&plan, is_proxy).note.as_deref(),
+            Some(PROXY_INSTALLS_CA)
+        );
+        // An install that can't run (another computer's identity, its own
+        // unusable) is no install either.
+        let mut f = facts();
+        f.avds[0].identity = None;
+        f.kept_pem_sha256 = None;
+        let plan = build_plan(&manifest(), &scripts(), &f, None);
+        assert!(step(&plan, is_ca).enabled.is_err());
+        assert_eq!(
+            step(&plan, is_proxy).note.as_deref(),
+            Some(PROXY_INSTALLS_CA)
+        );
+        // Play Store devices get no system certificate from the proxy.
+        let mut m = manifest();
+        m.ca_installed = false;
+        m.device.as_mut().unwrap().kind = DeviceKind::PlayStore;
+        let mut f = facts();
+        f.avds[0].kind = DeviceKind::PlayStore;
+        let plan = build_plan(&m, &scripts(), &f, None);
+        assert_eq!(step(&plan, is_proxy).note, None);
+        assert_eq!(proxy_step_for(&plan, false).unwrap().note, None);
+    }
+
+    #[test]
+    fn identity_step_notes_the_install_on_a_trusting_device() {
+        let plan = build_plan(&manifest(), &scripts(), &facts(), None);
+        assert_eq!(step(&plan, is_identity).note, None);
+        let mut f = facts();
+        f.avds[0].ca_installed = true;
+        let plan = build_plan(&manifest(), &scripts(), &f, None);
+        let identity = step(&plan, is_identity);
+        assert_eq!(identity.note.as_deref(), Some(IDENTITY_INSTALLS_CA));
+        assert!(identity.checked);
+        // The install it brings is the workspace's identity, as the CA step
+        // with Identity ticked names it.
+        assert_eq!(
+            install_step_for(&plan, true).unwrap().kind,
+            StepKind::InstallCa {
+                identity: Some(LAB.into())
+            }
+        );
+        // Never ticked for an imported workspace.
+        let plan = build_plan(&imported(manifest()), &scripts(), &f, None);
+        let identity = step(&plan, is_identity);
+        assert_eq!(identity.note.as_deref(), Some(IDENTITY_INSTALLS_CA));
+        assert!(!identity.checked);
+        // A Play Store device has no such install.
+        let mut m = manifest();
+        m.device.as_mut().unwrap().kind = DeviceKind::PlayStore;
+        f.avds[0].kind = DeviceKind::PlayStore;
+        let plan = build_plan(&m, &scripts(), &f, None);
+        assert_eq!(step(&plan, is_identity).note, None);
     }
 }

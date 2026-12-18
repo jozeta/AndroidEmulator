@@ -7,6 +7,9 @@
 //! Save works at once). Nothing here turns on the Match & Replace switch,
 //! Intercept or Remove HSTS.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aemu_sdk::UserError;
@@ -45,6 +48,79 @@ pub(crate) const CA_CHANGED: &str =
 pub(crate) const NOT_RUNNING: &str = "The device isn't running";
 /// The start of the reason device steps skip after a failure.
 pub(crate) const EARLIER_FAILED: &str = "Not run because an earlier step failed";
+/// The steps left when the workspace was closed (or its device stopped,
+/// deleted or the app quit) during the run.
+pub(crate) const WORKSPACE_CLOSED: &str = "The workspace was closed";
+/// A second reopen on a device while one runs.
+pub(crate) const REOPEN_RUNNING: &str =
+    "A workspace is being opened on this device; wait until it has finished";
+
+/// The reopens running: at most one per device, each with its cancel flag.
+#[derive(Debug, Default)]
+pub(crate) struct Reopens {
+    running: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+/// A device's reopen slot, held for the whole run; freed when dropped.
+pub(crate) struct ReopenSlot<'a> {
+    reopens: &'a Reopens,
+    device: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Reopens {
+    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes `device`'s slot; `Busy` while another reopen runs on it.
+    pub(crate) fn begin(&self, device: &str) -> Result<ReopenSlot<'_>, WorkspaceError> {
+        let mut running = self.running();
+        if running.contains_key(device) {
+            return Err(WorkspaceError::Busy(REOPEN_RUNNING.into()));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        running.insert(device.to_owned(), cancel.clone());
+        Ok(ReopenSlot {
+            reopens: self,
+            device: device.to_owned(),
+            cancel,
+        })
+    }
+
+    /// Stops the reopen running on `device`, if any (its link ended, it
+    /// stopped or was deleted): it does nothing more.
+    pub(crate) fn cancel(&self, device: &str) {
+        if let Some(c) = self.running().get(device) {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Stops every reopen (quit).
+    pub(crate) fn cancel_all(&self) {
+        for c in self.running().values() {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl ReopenSlot<'_> {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ReopenSlot<'_> {
+    fn drop(&mut self) {
+        let mut running = self.reopens.running();
+        if running
+            .get(&self.device)
+            .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+        {
+            running.remove(&self.device);
+        }
+    }
+}
 
 /// What running a step does: the core in the app, a fake in tests.
 pub(crate) trait StepRunner {
@@ -56,6 +132,8 @@ pub(crate) trait StepRunner {
     async fn run(&self, step: &StepKind, device: Option<&str>) -> Result<(), String>;
     /// Says how a step went.
     fn report(&self, step: &StepKind, state: StepState);
+    /// Whether the run was cancelled (see [`Reopens::cancel`]).
+    fn closed(&self) -> bool;
 }
 
 /// What happens to one step of the fresh plan.
@@ -131,6 +209,7 @@ fn picks(plan: &ReopenPlan, choices: &[StepKind]) -> Vec<(StepKind, Pick)> {
         })
         .collect();
     for c in choices {
+        // The second test only drops a choice ticked twice.
         if !plan.steps.iter().any(|s| same_step(&s.kind, c)) && !out.iter().any(|(k, _)| k == c) {
             out.push((
                 c.clone(),
@@ -162,6 +241,9 @@ async fn boot<R: StepRunner>(
     }
     let deadline = tokio::time::Instant::now() + limit;
     loop {
+        if r.closed() {
+            return Err(WORKSPACE_CLOSED.to_owned());
+        }
         match r.state(device) {
             RunState::Running => return Ok(()),
             RunState::Stopped | RunState::Stopping => {
@@ -181,9 +263,12 @@ async fn boot<R: StepRunner>(
 }
 
 /// Runs the steps of `plan` (made from fresh facts) that `choices` tick and
-/// it allows, in its order, saying how each went. A failure makes the
-/// device steps after it skip, with its reason; the traffic step still
-/// runs. The Boot step waits at most `limit` for the device to run.
+/// it allows, in its order, saying how each went. A failure (a refused CA
+/// change too) makes the device steps after it skip, with its reason; the
+/// traffic step still runs. The Boot step waits at most `limit` for the
+/// device to run. Once the run is closed (checked before every step and
+/// during the Boot wait), every step left is skipped and nothing more is
+/// done.
 pub(crate) async fn run_steps<R: StepRunner>(
     r: &R,
     plan: &ReopenPlan,
@@ -193,9 +278,19 @@ pub(crate) async fn run_steps<R: StepRunner>(
     let device = plan.target.as_deref();
     let mut halted: Option<String> = None;
     for (kind, pick) in picks(plan, choices) {
+        if pick == Pick::NotChosen {
+            continue;
+        }
+        if r.closed() {
+            r.report(&kind, StepState::Skipped(WORKSPACE_CLOSED.to_owned()));
+            continue;
+        }
         match pick {
             Pick::NotChosen => continue,
             Pick::Refused(state) => {
+                if let StepState::Failed(why) = &state {
+                    halted = Some(format!("{EARLIER_FAILED}: {why}"));
+                }
                 r.report(&kind, state);
                 continue;
             }
@@ -220,6 +315,10 @@ pub(crate) async fn run_steps<R: StepRunner>(
             (StepKind::Boot { snapshot }, Some(d)) => boot(r, d, snapshot.clone(), limit).await,
             _ => r.run(&kind, device).await,
         };
+        if matches!(kind, StepKind::Boot { .. }) && r.closed() {
+            r.report(&kind, StepState::Skipped(WORKSPACE_CLOSED.to_owned()));
+            continue;
+        }
         match result {
             Ok(()) => r.report(&kind, StepState::Done),
             Err(why) => {
@@ -247,6 +346,8 @@ struct CoreRunner<'a> {
     scripts: WorkspaceScripts,
     /// The workspace's identity (its id) when it may be used here.
     identity: Option<String>,
+    /// The device's reopen slot (`None` without a device).
+    slot: Option<&'a ReopenSlot<'a>>,
 }
 
 impl CoreRunner<'_> {
@@ -326,6 +427,10 @@ impl StepRunner for CoreRunner<'_> {
         self.run_step(step, device).await.map_err(|e| reason(&e))
     }
 
+    fn closed(&self) -> bool {
+        self.slot.is_some_and(ReopenSlot::is_cancelled)
+    }
+
     fn report(&self, step: &StepKind, state: StepState) {
         self.core.emit(Event::WorkspaceStep {
             id: self.workspace.to_string(),
@@ -353,6 +458,17 @@ pub(crate) async fn reopen(
         scripts,
         facts,
     } = fresh_plan(core, id.clone(), target, title).await?;
+    // Held for the whole run: one reopen per device at a time. A run
+    // without a device changes nothing on one and has no slot.
+    let slot = match plan.target.as_deref() {
+        Some(device) => Some(
+            core.open_workspaces
+                .reopens
+                .begin(device)
+                .map_err(|e| werr(title, &e))?,
+        ),
+        None => None,
+    };
     match plan.target.clone() {
         Some(device) => {
             // No mark: every flow of the device counts as not saved yet.
@@ -365,11 +481,17 @@ pub(crate) async fn reopen(
             })
             .await
             .map_err(|e| werr(title, &e))?;
-            core.emit(Event::WorkspaceOpened {
-                device,
-                id: id.clone(),
-                name: plan.name.clone(),
-            });
+            if slot.as_ref().is_some_and(ReopenSlot::is_cancelled) {
+                // Closed (or stopped) before the link was made: no link
+                // stays, and every step is skipped below.
+                core.open_workspaces.close(&device);
+            } else {
+                core.emit(Event::WorkspaceOpened {
+                    device,
+                    id: id.clone(),
+                    name: plan.name.clone(),
+                });
+            }
             emit_list(core).await;
         }
         None if core.open_workspaces.device_of(&wid).is_some() => {
@@ -389,6 +511,7 @@ pub(crate) async fn reopen(
         manifest,
         scripts,
         identity,
+        slot: slot.as_ref(),
     };
     run_steps(&runner, &plan, choices, limit).await;
     Ok(())
@@ -417,6 +540,9 @@ mod tests {
         fail: Vec<StepKind>,
         calls: Mutex<Vec<String>>,
         reports: Mutex<Vec<(StepKind, StepState)>>,
+        /// Looks at the state until the workspace is closed.
+        close_after: Mutex<Option<u32>>,
+        closed: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -428,6 +554,8 @@ mod tests {
                 fail: Vec::new(),
                 calls: Mutex::default(),
                 reports: Mutex::default(),
+                close_after: Mutex::new(None),
+                closed: Default::default(),
             }
         }
 
@@ -451,6 +579,13 @@ mod tests {
 
     impl StepRunner for Fake {
         fn state(&self, _device: &str) -> RunState {
+            if let Some(n) = self.close_after.lock().unwrap().as_mut() {
+                if *n == 0 {
+                    self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    *n -= 1;
+                }
+            }
             let mut pending = self.pending.lock().unwrap();
             if let Some((to, polls)) = pending.as_mut() {
                 if *polls == 0 {
@@ -486,6 +621,10 @@ mod tests {
 
         fn report(&self, step: &StepKind, state: StepState) {
             self.reports.lock().unwrap().push((step.clone(), state));
+        }
+
+        fn closed(&self) -> bool {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -534,6 +673,7 @@ mod tests {
             .map(|k| step(k, Ok(())))
             .collect(),
             ca_variants: None,
+            proxy_installs_ca: true,
         }
     }
 
@@ -798,6 +938,64 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_workspace_stops_its_reopen_during_the_boot_wait() {
+        // The device never runs; the workspace is closed on the 5th look.
+        let fake = Fake::new(RunState::Stopped, RunState::Starting);
+        *fake.close_after.lock().unwrap() = Some(5);
+        run_steps(&fake, &full_plan(), &all_choices(), REOPEN_BOOT_LIMIT).await;
+        // Started, then nothing more ran.
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[4], format!("start {DEV} None"));
+        for k in [
+            StepKind::Boot { snapshot: None },
+            ca("lab"),
+            StepKind::ProxyOn,
+            traffic(),
+        ] {
+            assert_eq!(
+                fake.last(&k),
+                Some(StepState::Skipped(WORKSPACE_CLOSED.into())),
+                "{k:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ca_change_halts_the_device_steps_after_it() {
+        let mut plan = full_plan();
+        plan.ca_variants = Some(Box::new(crate::workspace::CaVariants {
+            with_identity: step(ca("lab"), Ok(())),
+            without_identity: step(ca("own"), Ok(())),
+        }));
+        // A stale "lab" tick without the Identity step, then ProxyOn.
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(
+            &fake,
+            &plan,
+            &[ca("lab"), StepKind::ProxyOn, traffic()],
+            REOPEN_BOOT_LIMIT,
+        )
+        .await;
+        assert_eq!(
+            fake.last(&ca("own")),
+            Some(StepState::Failed(CA_CHANGED.into()))
+        );
+        let Some(StepState::Skipped(why)) = fake.last(&StepKind::ProxyOn) else {
+            panic!("{:?}", fake.reports());
+        };
+        assert!(
+            why.starts_with(EARLIER_FAILED) && why.contains(CA_CHANGED),
+            "{why}"
+        );
+        // No certificate and no proxy: only the traffic was shown.
+        assert_eq!(
+            fake.calls(),
+            vec![format!("{:?} {:?}", traffic(), Some(DEV))]
+        );
+    }
+
     // ---- With the core ----
 
     struct Fx {
@@ -1002,7 +1200,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.next_step.contains("open on another device"), "{e:?}");
-        // ... or without one.
+        // ... or on a device it can't use (no target: still refused).
         let e = f.reopen(&a, Some("gone"), Vec::new()).await.unwrap_err();
         assert!(e.next_step.contains("open on another device"), "{e:?}");
         assert_eq!(
@@ -1059,5 +1257,116 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::WorkspaceClosed { device } if device == DEV))
         );
+    }
+
+    impl Fx {
+        /// `DEV` is starting (and stays so until the test says otherwise).
+        fn starting(&self) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            std::mem::forget(rx);
+            let live = crate::state::Live::new(RunState::Starting, "Phone".into(), tx);
+            self.core.live().insert(DEV.into(), live);
+        }
+
+        /// A reopen of `id` on `DEV` with every step of its plan ticked,
+        /// running in the background, once its Boot wait has begun.
+        async fn reopen_waiting_for_boot(
+            &self,
+            id: &str,
+        ) -> tokio::task::JoinHandle<Result<(), UserError>> {
+            let fresh = fresh_plan(&self.core, id.into(), None, "plan")
+                .await
+                .unwrap();
+            let choices: Vec<StepKind> = fresh.plan.steps.iter().map(|s| s.kind.clone()).collect();
+            assert!(choices.contains(&StepKind::ProxyOn), "{choices:?}");
+            let (core, id) = (self.core.clone(), id.to_owned());
+            let task =
+                tokio::spawn(
+                    async move { reopen(&core, id, None, &choices, REOPEN_BOOT_LIMIT).await },
+                );
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting = self.events().into_iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::WorkspaceStep {
+                            step: StepKind::Boot { .. },
+                            state: StepState::Running,
+                            ..
+                        }
+                    )
+                });
+                if waiting {
+                    return task;
+                }
+                assert!(std::time::Instant::now() < deadline, "no boot wait");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn closing_the_window_during_the_boot_wait_skips_the_rest() {
+        let f = fx();
+        f.starting();
+        let a = f.workspace("A", |w| w.proxy.on = true);
+        let task = f.reopen_waiting_for_boot(&a).await;
+        crate::commands::handle(&f.core, crate::Command::CloseStream(DEV.into()));
+        // It ends long before the boot limit, the device still starting.
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the reopen ends")
+            .unwrap()
+            .unwrap();
+        let steps = steps_of(&f.events());
+        for k in [StepKind::Boot { snapshot: None }, StepKind::ProxyOn] {
+            assert!(
+                steps.contains(&(k.clone(), StepState::Skipped(WORKSPACE_CLOSED.into()))),
+                "{k:?}: {steps:?}"
+            );
+        }
+        assert!(
+            !steps.iter().any(|(_, s)| *s == StepState::Done),
+            "{steps:?}"
+        );
+        assert!(!crate::proxy::is_on(&f.core, DEV));
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+        // The slot is free again.
+        assert!(f.core.open_workspaces.reopens.begin(DEV).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_reopen_on_the_device_during_a_run_is_busy() {
+        let f = fx();
+        f.starting();
+        let a = f.workspace("A", |w| w.proxy.on = true);
+        let b = f.workspace("B", |_| {});
+        let task = f.reopen_waiting_for_boot(&a).await;
+        // Even once A's link is gone, its run holds the device.
+        f.core.open_workspaces.close(DEV);
+        let e = f.reopen(&b, Some(DEV), Vec::new()).await.unwrap_err();
+        assert!(e.next_step.contains(REOPEN_RUNNING), "{e:?}");
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+        // A stop of the device ends A's run.
+        f.core.open_workspaces.reopens.cancel(DEV);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the reopen ends")
+            .unwrap()
+            .unwrap();
+        f.reopen(&b, Some(DEV), Vec::new()).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_and_quit_cancel_a_running_reopen() {
+        let f = fx();
+        let slot = f.core.open_workspaces.reopens.begin(DEV).unwrap();
+        // A Stop of the device.
+        crate::commands::handle(&f.core, crate::Command::StopDevice(DEV.into()));
+        assert!(slot.is_cancelled());
+        drop(slot);
+        let slot = f.core.open_workspaces.reopens.begin("research_2").unwrap();
+        f.core.open_workspaces.reopens.cancel_all();
+        assert!(slot.is_cancelled());
     }
 }

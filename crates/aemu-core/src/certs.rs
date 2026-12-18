@@ -753,7 +753,8 @@ pub(crate) async fn install_for_reopen(
         }
         Some(_) => {}
     }
-    install_identity(core, device).await?;
+    // No `install_identity`: it could make a default identity. The device
+    // task refuses Play Store devices itself (`Apply::Always`).
     // Recorded only once that identity is installed: a refusal leaves no
     // record that would install another one after the next boot.
     device_task_noted(core, device, Apply::Always, None, Some(identity)).await?;

@@ -27,8 +27,8 @@ pub use model::*;
 pub(crate) use parts::{CAPTURES_DIR, flows_changed};
 pub use parts::{SaveReport, UnsavedCounts};
 pub use plan::{
-    AvdFacts, CaVariants, DeviceMatch, ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan,
-    install_step_for,
+    AvdFacts, CaVariants, DeviceMatch, IDENTITY_INSTALLS_CA, PROXY_INSTALLS_CA, ReopenFacts,
+    ReopenPlan, ReopenStep, StepKind, build_plan, install_step_for, proxy_step_for,
 };
 pub use reopen::{REOPEN_BOOT_LIMIT, StepState};
 pub use store::*;
@@ -518,6 +518,8 @@ pub(crate) async fn show_traffic(
 /// Ends the link of the workspace open on `device`, if any, and says so
 /// (`Event::WorkspaceClosed`). Whether there was one.
 fn unlink(core: &SharedCore, device: &str) -> bool {
+    // A reopen still running on the device does nothing more.
+    core.open_workspaces.reopens.cancel(device);
     let closed = core.open_workspaces.close(device).is_some();
     if closed {
         core.emit(Event::WorkspaceClosed {

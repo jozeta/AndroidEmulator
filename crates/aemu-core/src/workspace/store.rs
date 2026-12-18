@@ -98,6 +98,8 @@ pub(crate) struct OpenWorkspaces {
     links: Mutex<HashMap<String, OpenLink>>,
     /// The saves running and the unsaved counts sent (see `parts`).
     pub(crate) parts: super::parts::PartsState,
+    /// The reopens running, one per device (see `reopen`).
+    pub(crate) reopens: super::reopen::Reopens,
 }
 
 impl OpenWorkspaces {

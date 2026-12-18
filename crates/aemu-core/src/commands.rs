@@ -188,6 +188,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             capture,
         } => supervisor::start_device(core, &id, cold_boot, snapshot, capture)?,
         Command::StopDevice(id) => {
+            // A reopen running on it does nothing more (its link stays).
+            core.open_workspaces.reopens.cancel(&id);
             // Held items are released before the device stops.
             crate::intercept::off(core, &id);
             crate::hsts::off(core, &id);
