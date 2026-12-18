@@ -26,6 +26,10 @@ pub(crate) const DEBUGGABLE: u32 = 0x0101_000f;
 pub(crate) const EXPORTED: u32 = 0x0101_0010;
 pub(crate) const AUTHORITIES: u32 = 0x0101_0018;
 pub(crate) const GRANT_URI_PERMISSIONS: u32 = 0x0101_001b;
+pub(crate) const MIME_TYPE: u32 = 0x0101_0026;
+pub(crate) const SCHEME: u32 = 0x0101_0027;
+pub(crate) const HOST: u32 = 0x0101_0028;
+pub(crate) const PORT: u32 = 0x0101_0029;
 pub(crate) const PATH: u32 = 0x0101_002a;
 pub(crate) const PATH_PREFIX: u32 = 0x0101_002b;
 pub(crate) const PATH_PATTERN: u32 = 0x0101_002c;
@@ -58,6 +62,10 @@ pub(crate) const KNOWN: &[(u32, &str)] = &[
     (EXPORTED, "exported"),
     (AUTHORITIES, "authorities"),
     (GRANT_URI_PERMISSIONS, "grantUriPermissions"),
+    (MIME_TYPE, "mimeType"),
+    (SCHEME, "scheme"),
+    (HOST, "host"),
+    (PORT, "port"),
     (PATH, "path"),
     (PATH_PREFIX, "pathPrefix"),
     (PATH_PATTERN, "pathPattern"),

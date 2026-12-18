@@ -1293,6 +1293,7 @@ pub(crate) mod tests {
                 differs_by_config: false,
                 path_permissions: vec![],
                 path_permissions_complete: true,
+                filters: vec![],
             },
             unprotected,
         }

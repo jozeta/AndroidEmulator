@@ -70,6 +70,19 @@ pub const MAX_ACTIONS: usize = 16;
 pub const MAX_NOTES: usize = 100;
 /// Most `<path-permission>`s kept per provider.
 pub const MAX_PATH_PERMISSIONS: usize = 64;
+/// Most intent-filters kept per component with their actions, categories
+/// and data (`Component::filters`); more are counted, not kept.
+pub const MAX_FILTERS_KEPT: usize = 16;
+/// Most categories kept per intent-filter.
+pub const MAX_FILTER_CATEGORIES: usize = 16;
+/// Most `DataSpec`s kept per intent-filter.
+pub const MAX_FILTER_DATA: usize = 32;
+/// Most links `link_examples` gives for one filter.
+pub const MAX_LINK_EXAMPLES: usize = 16;
+/// Most bytes of `<data>` text kept over the whole manifest. A value can be
+/// a reference to one long resource string, which costs the XML a few
+/// bytes however often it is used, so the copies are bounded here.
+const MAX_FILTER_TEXT: usize = 8 << 20;
 /// Most element visits over all parse loops; past it the walk stops with a
 /// note. Every element is visited a few times at most (once per kind of
 /// loop it can be reached from), so real manifests stay far below.
@@ -104,6 +117,10 @@ pub const NOTE_CAPPED: &str =
 /// Shown (here and by T4) when `AppFlags::nsc_complete` is false or a
 /// candidate file can't be read.
 pub const NOTE_NSC_INCOMPLETE: &str = "Couldn't check every network security config";
+/// After "<component>: <data> android:<name>": the value is left out of the
+/// filter, which is marked incomplete.
+const NOTE_DATA_LEFT_OUT: &str =
+    "differs by device configuration or can't be read (left out; the filter is incomplete)";
 /// Most conditional `<application>` elements merged.
 const MAX_APPLICATIONS: usize = 8;
 
@@ -309,6 +326,143 @@ pub struct Component {
     /// False when `MAX_PATH_PERMISSIONS` left some out (then both sides
     /// count as open; the manifest is incomplete too).
     pub path_permissions_complete: bool,
+    /// The intent-filters Android keeps for it, in manifest order, at most
+    /// `MAX_FILTERS_KEPT` (past that the manifest is incomplete).
+    pub filters: Vec<IntentFilterInfo>,
+}
+
+/// One intent-filter as `ParsedIntentInfoUtils.parseIntentInfo` builds it.
+/// Android adds every `<data>`'s values to the filter's lists (schemes,
+/// authorities, paths, types), so the `data` entries together, not each one
+/// alone, say what the filter matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentFilterInfo {
+    /// Its distinct actions, at most `MAX_ACTIONS`.
+    pub actions: Vec<String>,
+    /// Its distinct categories (read like actions), at most
+    /// `MAX_FILTER_CATEGORIES`.
+    pub categories: Vec<String>,
+    /// Its `<data>` values, at most `MAX_FILTER_DATA`: one entry per path
+    /// attribute of a `<data>` (one without a path when it has none).
+    pub data: Vec<DataSpec>,
+    /// Every value was read. False when a cap cut its actions, categories
+    /// or data, or when a `<data>` value differs by device configuration or
+    /// can't be read: such a value is left out, never guessed, and a note
+    /// names it.
+    pub complete: bool,
+}
+
+impl IntentFilterInfo {
+    /// A link a browser can open: action VIEW with category BROWSABLE.
+    pub fn is_browsable_view(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a == "android.intent.action.VIEW")
+            && self
+                .categories
+                .iter()
+                .any(|c| c == "android.intent.category.BROWSABLE")
+    }
+}
+
+/// One `<data>`'s values as `ParsedIntentInfoUtils.parseData` reads them
+/// (`getNonConfigurationString`). `port` is kept only with a `host`
+/// (`addDataAuthority(host, port)`); the scheme-specific-part and mimeGroup
+/// attributes are not modelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataSpec {
+    pub scheme: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<String>,
+    pub path: Option<PathSpec>,
+    pub mime_type: Option<String>,
+}
+
+/// A data path and how Android matches it (`PatternMatcher`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSpec {
+    pub kind: PathKind,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// `android:path` (`PATTERN_LITERAL`).
+    Exact,
+    /// `android:pathPrefix` (`PATTERN_PREFIX`).
+    Prefix,
+    /// `android:pathPattern` (`PATTERN_SIMPLE_GLOB`).
+    Pattern,
+    /// `android:pathAdvancedPattern` (`PATTERN_ADVANCED_GLOB`).
+    AdvancedPattern,
+    /// `android:pathSuffix` (`PATTERN_SUFFIX`).
+    Suffix,
+}
+
+/// Example links the filter accepts, at most `MAX_LINK_EXAMPLES`, without
+/// duplicates: every scheme × every authority × every exact or prefix path,
+/// as `IntentFilter.matchData` combines the filter's lists. A filter with
+/// schemes and no authority gives `scheme:` (any authority and path
+/// match); paths count only with an authority. Wildcard hosts (`*…`) and
+/// pattern, advanced-pattern and suffix paths are patterns, never turned
+/// into examples; when an authority has paths but none is exact or
+/// prefix, it gives none. No scheme, no example.
+pub fn link_examples(f: &IntentFilterInfo) -> Vec<String> {
+    fn add<T: PartialEq>(list: &mut Vec<T>, v: T) {
+        if list.len() < MAX_FILTER_DATA && !list.contains(&v) {
+            list.push(v);
+        }
+    }
+    let mut schemes: Vec<&str> = Vec::new();
+    let mut authorities: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut paths: Vec<&PathSpec> = Vec::new();
+    for d in &f.data {
+        if let Some(s) = d.scheme.as_deref().filter(|s| !s.is_empty()) {
+            add(&mut schemes, s);
+        }
+        if let Some(h) = d.host.as_deref() {
+            add(&mut authorities, (h, d.port.as_deref()));
+        }
+        if let Some(p) = &d.path {
+            add(&mut paths, p);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |link: String| {
+        if out.len() < MAX_LINK_EXAMPLES && !out.contains(&link) {
+            out.push(link);
+        }
+    };
+    for scheme in &schemes {
+        if authorities.is_empty() {
+            push(format!("{scheme}:"));
+            continue;
+        }
+        for (host, port) in &authorities {
+            if host.is_empty() || host.starts_with('*') {
+                continue;
+            }
+            let base = match port {
+                Some(p) => format!("{scheme}://{host}:{p}"),
+                None => format!("{scheme}://{host}"),
+            };
+            if paths.is_empty() {
+                push(base);
+                continue;
+            }
+            for p in &paths {
+                match p.kind {
+                    PathKind::Exact | PathKind::Prefix if p.value.starts_with('/') => {
+                        push(format!("{base}{}", p.value));
+                    }
+                    // An empty prefix matches every path.
+                    PathKind::Prefix if p.value.is_empty() => push(base.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One `<path-permission>` (ParsedProviderUtils.parsePathPermission): a
@@ -360,7 +514,9 @@ pub struct Manifest {
     pub notes: Vec<String>,
     /// Every element that can matter was read. False when a list cap
     /// (`MAX_COMPONENTS`, `MAX_USES_PERMISSIONS`, `MAX_DEFINED_PERMISSIONS`,
-    /// `MAX_INTENT_FILTERS`, `MAX_ACTIONS`, the flag-gated `<application>`
+    /// `MAX_INTENT_FILTERS`, `MAX_ACTIONS`, `MAX_FILTERS_KEPT`,
+    /// `MAX_FILTER_CATEGORIES`, `MAX_FILTER_DATA`, the `<data>` text budget,
+    /// the flag-gated `<application>`
     /// cap), the walk limit, or a `resources.arsc` with several package
     /// chunks of one id left something unchecked; a kept note says which.
     /// T4 shows the report as incomplete.
@@ -412,6 +568,7 @@ pub fn manifest_from_xml(
         seen_uses: HashSet::new(),
         visits: 0,
         missing_exported: Vec::new(),
+        filter_text: 0,
     };
     for id in res.map(ResourceTable::shared_packages).unwrap_or_default() {
         b.incomplete(format!(
@@ -531,6 +688,8 @@ struct Builder<'a> {
     visits: usize,
     /// Indexes of components that defer the missing-exported error.
     missing_exported: Vec<usize>,
+    /// Bytes of `<data>` text kept so far (`MAX_FILTER_TEXT`).
+    filter_text: usize,
 }
 
 impl Builder<'_> {
@@ -1015,11 +1174,12 @@ impl Builder<'_> {
         let mut filters = Filters {
             count: 0,
             actions: Vec::new(),
+            kept: Vec::new(),
             paths: Vec::new(),
             paths_cut: false,
         };
         self.walk(el, cond, |b, child, parent, own| {
-            b.component_child(child, parent, own, kind, &mut filters)
+            b.component_child(child, parent, own, kind, &context, &mut filters)
         });
 
         let (exported, exported_differs) = self.r.exported(el, kind, filters.count, target);
@@ -1101,6 +1261,7 @@ impl Builder<'_> {
             differs_by_config,
             path_permissions: filters.paths,
             path_permissions_complete: !filters.paths_cut,
+            filters: filters.kept,
         };
         if self.r.res.take_capped() {
             self.note(format!("{context}: {NOTE_CAPPED}"));
@@ -1117,12 +1278,13 @@ impl Builder<'_> {
         parent: &Cond,
         own: &Cond,
         kind: ComponentKind,
+        context: &str,
         filters: &mut Filters,
     ) -> Next {
         let activity = kind == ComponentKind::Activity;
         match el.name.as_str() {
             "intent-filter" => {
-                self.intent_filter(el, own, kind, filters);
+                self.intent_filter(el, own, kind, context, filters);
                 None
             }
             "meta-data" | "property" => Some(parent.clone()),
@@ -1204,12 +1366,15 @@ impl Builder<'_> {
     }
 
     /// `parseIntentInfo`'s loop; `action`, `category` and `data` don't
-    /// consume their children.
+    /// consume their children. Actions and categories are read by name
+    /// (`getAttributeValue(ANDROID_RES_NAMESPACE, "name")`), `<data>` by
+    /// resource id (`data`).
     fn intent_filter(
         &mut self,
         f: &XmlElement,
         cond: &Cond,
         kind: ComponentKind,
+        context: &str,
         out: &mut Filters,
     ) {
         if out.count >= MAX_INTENT_FILTERS {
@@ -1219,26 +1384,36 @@ impl Builder<'_> {
             ));
             return;
         }
-        let mut actions = Vec::new();
+        let mut info = IntentFilterInfo {
+            actions: Vec::new(),
+            categories: Vec::new(),
+            data: Vec::new(),
+            complete: true,
+        };
         let mut has_action = false;
         let mut actions_cut = false;
-        self.walk(f, cond, |_, el, parent, _| match el.name.as_str() {
+        let mut categories_cut = false;
+        let mut data = DataRead::default();
+        self.walk(f, cond, |b, el, parent, _| match el.name.as_str() {
             "action" => {
-                // getAttributeValue(ANDROID_RES_NAMESPACE, "name"); without
-                // one Android refuses the app.
+                // Without a name Android refuses the app.
                 if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
                     has_action = true;
-                    if !actions.contains(&name) {
-                        if actions.len() < MAX_ACTIONS {
-                            actions.push(name);
-                        } else {
-                            actions_cut = true;
-                        }
-                    }
+                    actions_cut |= !add_capped(&mut info.actions, name, MAX_ACTIONS);
                 }
                 Some(parent.clone())
             }
-            "category" | "data" => Some(parent.clone()),
+            "category" => {
+                if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
+                    categories_cut |=
+                        !add_capped(&mut info.categories, name, MAX_FILTER_CATEGORIES);
+                }
+                Some(parent.clone())
+            }
+            "data" => {
+                b.data(el, context, &mut info.data, &mut data);
+                Some(parent.clone())
+            }
             _ => None,
         });
         // ParsedMainComponentUtils.parseIntentFilter: activities, aliases
@@ -1251,22 +1426,149 @@ impl Builder<'_> {
             return;
         }
         out.count += 1;
+        info.complete = !(actions_cut
+            || categories_cut
+            || data.cut
+            || data.over_budget
+            || !data.left_out.is_empty());
         // The component's distinct actions, at most MAX_ACTIONS.
-        for a in actions {
-            if out.actions.contains(&a) {
-                continue;
-            }
-            if out.actions.len() < MAX_ACTIONS {
-                out.actions.push(a);
-            } else {
-                actions_cut = true;
-            }
+        let mut union_cut = false;
+        for a in &info.actions {
+            union_cut |= !add_capped(&mut out.actions, a.clone(), MAX_ACTIONS);
         }
-        if actions_cut {
+        if actions_cut || union_cut {
             self.incomplete(format!(
                 "Not every intent-filter action is listed (a component has more than \
                  {MAX_ACTIONS})"
             ));
+        }
+        if categories_cut {
+            self.incomplete(format!(
+                "Not every intent-filter category is listed (a filter has more than \
+                 {MAX_FILTER_CATEGORIES})"
+            ));
+        }
+        if data.cut {
+            self.incomplete(format!(
+                "Not every intent-filter data element is listed (a filter has more than \
+                 {MAX_FILTER_DATA})"
+            ));
+        }
+        if data.over_budget {
+            self.incomplete(
+                "Not every intent-filter data element is listed (too much intent-filter data \
+                 text)"
+                    .to_string(),
+            );
+        }
+        for id in data.left_out {
+            let name = attrs::name_of(id);
+            self.note(format!(
+                "{context}: <data> android:{name} {NOTE_DATA_LEFT_OUT}"
+            ));
+        }
+        if out.kept.len() < MAX_FILTERS_KEPT {
+            out.kept.push(info);
+        } else {
+            self.incomplete(format!(
+                "Not every intent-filter is listed (a component has more than \
+                 {MAX_FILTERS_KEPT})"
+            ));
+        }
+    }
+
+    /// `ParsedIntentInfoUtils.parseData`: each value through
+    /// `getNonConfigurationString` (`Reader::non_config`), in Android's
+    /// order. A value that isn't the same on every device, or can't be
+    /// read, is left out and recorded in `read.left_out`. One `DataSpec`
+    /// per path attribute (Android adds each to the filter's path list), or
+    /// one without a path; empty ones are dropped, duplicates merged, at
+    /// most `MAX_FILTER_DATA` (`read.cut` past that).
+    fn data(
+        &mut self,
+        el: &XmlElement,
+        context: &str,
+        out: &mut Vec<DataSpec>,
+        read: &mut DataRead,
+    ) {
+        const PATHS: [(u32, PathKind); 5] = [
+            (attrs::PATH, PathKind::Exact),
+            (attrs::PATH_PREFIX, PathKind::Prefix),
+            (attrs::PATH_PATTERN, PathKind::Pattern),
+            (attrs::PATH_ADVANCED_PATTERN, PathKind::AdvancedPattern),
+            (attrs::PATH_SUFFIX, PathKind::Suffix),
+        ];
+        let mut ids = vec![attrs::MIME_TYPE, attrs::SCHEME, attrs::HOST, attrs::PORT];
+        ids.extend(PATHS.iter().map(|(id, _)| *id));
+        self.check_attrs(el, &ids, &format!("{context} <data>"));
+        let mut value = |id: u32| match self.r.non_config(el, id) {
+            Some(v) => v,
+            None => {
+                if !read.left_out.contains(&id) {
+                    read.left_out.push(id);
+                }
+                None
+            }
+        };
+        let mime_type = value(attrs::MIME_TYPE);
+        let scheme = value(attrs::SCHEME);
+        let host = value(attrs::HOST);
+        // addDataAuthority(host, port) only when there is a host.
+        let port = if host.is_some() {
+            value(attrs::PORT)
+        } else {
+            None
+        };
+        let paths: Vec<PathSpec> = PATHS
+            .iter()
+            .filter_map(|(id, kind)| {
+                value(*id).map(|v| PathSpec {
+                    kind: *kind,
+                    value: v,
+                })
+            })
+            .collect();
+        let base = DataSpec {
+            scheme,
+            host,
+            port,
+            path: None,
+            mime_type,
+        };
+        let specs: Vec<DataSpec> = if paths.is_empty() {
+            vec![base]
+        } else {
+            paths
+                .into_iter()
+                .map(|p| DataSpec {
+                    path: Some(p),
+                    ..base.clone()
+                })
+                .collect()
+        };
+        for spec in specs {
+            let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+            let cost = len(&spec.scheme)
+                + len(&spec.host)
+                + len(&spec.port)
+                + len(&spec.mime_type)
+                + spec.path.as_ref().map_or(0, |p| p.value.len());
+            let empty = spec.scheme.is_none()
+                && spec.host.is_none()
+                && spec.path.is_none()
+                && spec.mime_type.is_none();
+            if empty || out.contains(&spec) {
+                continue;
+            }
+            if self.filter_text.saturating_add(cost) > MAX_FILTER_TEXT {
+                read.over_budget = true;
+                continue;
+            }
+            if add_capped(out, spec, MAX_FILTER_DATA) {
+                self.filter_text += cost;
+            } else {
+                read.cut = true;
+            }
         }
     }
 
@@ -1300,9 +1602,35 @@ impl Builder<'_> {
     }
 }
 
+/// Adds `v` to `list` unless it is there; false when the cap `max` kept a
+/// new value out.
+fn add_capped<T: PartialEq>(list: &mut Vec<T>, v: T, max: usize) -> bool {
+    if list.contains(&v) {
+        true
+    } else if list.len() < max {
+        list.push(v);
+        true
+    } else {
+        false
+    }
+}
+
+/// What reading one filter's `<data>` elements left out.
+#[derive(Default)]
+struct DataRead {
+    /// `MAX_FILTER_DATA` cut some.
+    cut: bool,
+    /// `MAX_FILTER_TEXT` cut some.
+    over_budget: bool,
+    /// Ids of values that differ by device configuration or can't be read.
+    left_out: Vec<u32>,
+}
+
 struct Filters {
     count: u32,
     actions: Vec<String>,
+    /// The filters kept, at most `MAX_FILTERS_KEPT`.
+    kept: Vec<IntentFilterInfo>,
     /// Providers' `<path-permission>`s, and whether the cap cut some.
     paths: Vec<PathPermission>,
     paths_cut: bool,
@@ -1451,6 +1779,9 @@ impl Perm {
 /// - `permission`: `Perm::Sure` only for one complete value that can't
 ///   become null by changing configurations; else `Uncertain` (shown as
 ///   none, never as the fallback).
+/// - `non_config` (intent-filter `<data>` values): the value only when
+///   every device reads the same one; else the caller leaves it out and
+///   marks the filter incomplete, never guessing.
 /// - `protection`: the weakest level among the candidates (unset: normal);
 ///   normal when incomplete.
 /// - `skips_children` (`<permission maxSdkVersion>`): the device may skip
@@ -1571,16 +1902,23 @@ impl Reader<'_> {
         c.sure() == Some(&true)
     }
 
-    /// A permission (`getNonConfigurationString`, which gives null when the
-    /// changing configurations are non-zero, TypedArray.java).
-    fn permission(&self, el: &XmlElement, id: u32) -> Perm {
+    /// `getNonConfigurationString(id, 0)`, which gives null when the
+    /// changing configurations are non-zero (TypedArray.java): `Some` with
+    /// the value every device reads (`Some(None)`: surely none), `None` when
+    /// devices may read different values or it can't be read.
+    fn non_config(&self, el: &XmlElement, id: u32) -> Option<Option<String>> {
         let mut c = self.read(el, id, |c| Some(non_config_string(c)));
         if c.changing && !c.values.contains(&None) {
             // Some device may read null; others may read the value.
             c.values.push(None);
         }
-        match c.sure() {
-            Some(v) => Perm::Sure(v.clone()),
+        c.sure().cloned()
+    }
+
+    /// A permission (`non_config`).
+    fn permission(&self, el: &XmlElement, id: u32) -> Perm {
+        match self.non_config(el, id) {
+            Some(v) => Perm::Sure(v),
             None => Perm::Uncertain,
         }
     }
@@ -2589,6 +2927,8 @@ mod tests {
         "provider",
         "intent-filter",
         "action",
+        "category",
+        "data",
         "uses-sdk",
         "uses-permission",
         "uses-permission-sdk-23",
@@ -2627,6 +2967,15 @@ mod tests {
         attrs::USES_CLEARTEXT,
         attrs::NETWORK_SECURITY_CONFIG,
         attrs::COMPILE_SDK,
+        attrs::MIME_TYPE,
+        attrs::SCHEME,
+        attrs::HOST,
+        attrs::PORT,
+        attrs::PATH,
+        attrs::PATH_PREFIX,
+        attrs::PATH_PATTERN,
+        attrs::PATH_SUFFIX,
+        attrs::PATH_ADVANCED_PATTERN,
         0x7f01_0000,
     ];
     const PLAIN: &[&str] = &[
@@ -2653,6 +3002,10 @@ mod tests {
         " Ex.COM ",
         "\u{0}\u{202e}",
         "@0x7f010000",
+        "*.example.com",
+        "/p",
+        "android.intent.action.VIEW",
+        "android.intent.category.BROWSABLE",
     ];
 
     fn random_value(rng: &mut Rng) -> AttrValue {
@@ -2731,23 +3084,94 @@ mod tests {
             ],
         ))
         .unwrap();
+        // Filters with data and categories were read, so those paths ran.
+        let (mut data_seen, mut categories_seen) = (0, 0);
+        let mut check = |m: &Manifest| {
+            assert!(!m.package.is_empty());
+            assert!(m.components.len() <= MAX_COMPONENTS);
+            for c in &m.components {
+                assert!(!c.name.is_empty());
+                assert!(c.actions.len() <= MAX_ACTIONS);
+                assert!(c.intent_filters <= MAX_INTENT_FILTERS);
+                assert!(c.filters.len() <= MAX_FILTERS_KEPT);
+                assert!(c.filters.len() <= c.intent_filters as usize);
+                for f in &c.filters {
+                    assert!(f.actions.len() <= MAX_ACTIONS);
+                    assert!(f.categories.len() <= MAX_FILTER_CATEGORIES);
+                    assert!(f.data.len() <= MAX_FILTER_DATA);
+                    assert!(link_examples(f).len() <= MAX_LINK_EXAMPLES);
+                    data_seen += f.data.len();
+                    categories_seen += f.categories.len();
+                }
+            }
+        };
         for round in 0..3_000 {
             let nodes = 1 + rng.below(60);
-            let tree = random_tree(&mut rng, nodes);
+            let mut tree = random_tree(&mut rng, nodes);
             let res = if round % 2 == 0 { Some(&table) } else { None };
             if let Ok(m) = manifest_from_xml(&tree, res) {
-                assert!(!m.package.is_empty());
-                assert!(m.components.len() <= MAX_COMPONENTS);
-                for c in &m.components {
-                    assert!(!c.name.is_empty());
-                    assert!(c.actions.len() <= MAX_ACTIONS);
-                    assert!(c.intent_filters <= MAX_INTENT_FILTERS);
-                }
+                check(&m);
             }
             let n = parse_nsc(&tree);
             for host in ["example.com", "a.example.com", ".", "", "A.", "x"] {
                 let _ = n.rules_for(host);
             }
+            // The same tree as the children of a service's intent-filter.
+            tree.name = TAGS[rng.below(TAGS.len())].to_string();
+            let filter = xel("intent-filter", vec![], vec![tree]);
+            let svc = xel("service", name_attr(".S".into()), vec![filter]);
+            let app = xel("application", vec![], vec![svc]);
+            let root = xel("manifest", package_attr(), vec![app]);
+            if let Ok(m) = manifest_from_xml(&root, res) {
+                check(&m);
+            }
+        }
+        assert!(
+            data_seen > 0 && categories_seen > 0,
+            "{data_seen} {categories_seen}"
+        );
+    }
+
+    #[test]
+    fn mutated_deep_link_manifests_never_panic() {
+        // Seeded byte flips and truncations of a binary manifest with
+        // filters, categories and data.
+        let el = root().child(app(vec![
+            with(named("activity", ".D"), exported(true)).child(
+                filter(&[VIEW]).child(category(BROWSABLE)).child(data(&[
+                    scheme("allsafe"),
+                    host("infosecadventures"),
+                    ("port", attrs::PORT, s("8")),
+                    ("path", attrs::PATH, s("/a")),
+                    ("pathPrefix", attrs::PATH_PREFIX, s("/congrats")),
+                    ("mimeType", attrs::MIME_TYPE, s("text/plain")),
+                ])),
+            ),
+        ]));
+        let bytes = axml(&el);
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let run = |b: &[u8]| {
+            if let Ok(x) = parse_axml(b)
+                && let Ok(m) = manifest_from_xml(&x, None)
+            {
+                for c in &m.components {
+                    for f in &c.filters {
+                        assert!(f.data.len() <= MAX_FILTER_DATA);
+                        assert!(link_examples(f).len() <= MAX_LINK_EXAMPLES);
+                    }
+                }
+            }
+        };
+        for _ in 0..2_000 {
+            let mut b = bytes.clone();
+            for _ in 0..1 + rng.below(4) {
+                let i = rng.below(b.len());
+                b[i] = rng.next() as u8;
+            }
+            run(&b);
+        }
+        for len in 0..bytes.len() {
+            run(&bytes[..len]);
         }
     }
 
@@ -4337,10 +4761,63 @@ mod tests {
                 }),
                 MAX_ACTIONS,
             ),
+            (
+                "Not every intent-filter is listed (a component has more than 16)",
+                Box::new(|n| {
+                    let filters = (0..n)
+                        .map(|i| {
+                            let action = xel("action", name_attr(format!("a.B{i}")), vec![]);
+                            xel("intent-filter", vec![], vec![action])
+                        })
+                        .collect();
+                    let svc = xel("service", name_attr(".S".into()), filters);
+                    vec![xel("application", vec![], vec![svc])]
+                }),
+                MAX_FILTERS_KEPT,
+            ),
+            (
+                "Not every intent-filter category is listed (a filter has more than 16)",
+                Box::new(|n| {
+                    let categories = (0..n)
+                        .map(|i| xel("category", name_attr(format!("c.C{i}")), vec![]))
+                        .collect();
+                    let filter = xel("intent-filter", vec![], categories);
+                    let svc = xel("service", name_attr(".S".into()), vec![filter]);
+                    vec![xel("application", vec![], vec![svc])]
+                }),
+                MAX_FILTER_CATEGORIES,
+            ),
+            (
+                "Not every intent-filter data element is listed (a filter has more than 32)",
+                Box::new(|n| {
+                    let data = (0..n)
+                        .map(|i| {
+                            let scheme = format!("s{i}");
+                            let a = XmlAttr {
+                                name: "android:scheme".into(),
+                                namespace: Some(ANDROID_NS.into()),
+                                res_id: Some(attrs::SCHEME),
+                                raw: Some(scheme.clone()),
+                                value: AttrValue::Str(scheme),
+                            };
+                            xel("data", vec![a], vec![])
+                        })
+                        .collect();
+                    let filter = xel("intent-filter", vec![], data);
+                    let svc = xel("service", name_attr(".S".into()), vec![filter]);
+                    vec![xel("application", vec![], vec![svc])]
+                }),
+                MAX_FILTER_DATA,
+            ),
         ];
         for (note, build, cap) in &cases {
             let at = big(build(*cap));
-            assert!(at.complete, "{note}: {:?}", at.notes);
+            if *cap == MAX_INTENT_FILTERS as usize {
+                // 64 filters are counted, but only 16 are kept.
+                assert!(has_note(&at, "Not every intent-filter is listed"));
+            } else {
+                assert!(at.complete, "{note}: {:?}", at.notes);
+            }
             assert!(!has_note(&at, note), "{note}");
             let past = big(build(cap + 1));
             assert!(!past.complete, "{note}");
@@ -4476,5 +4953,444 @@ mod tests {
         let p = m.defined_permissions[0].protection;
         assert_eq!(p.base, ProtectionBase::Signature);
         assert_eq!(p.flags, 0x30);
+    }
+
+    // ---- intent-filter data and categories (M6 T1) ----
+
+    const VIEW: &str = "android.intent.action.VIEW";
+    const DEFAULT: &str = "android.intent.category.DEFAULT";
+    const BROWSABLE: &str = "android.intent.category.BROWSABLE";
+
+    /// A `<data>` element with framework attributes (name, id, value).
+    fn data(attrs_v: &[(&str, u32, TestVal)]) -> TestEl {
+        attrs_v.iter().fold(TestEl::new("data"), |d, (n, id, v)| {
+            d.android(n, *id, v.clone())
+        })
+    }
+
+    fn scheme(v: &str) -> (&'static str, u32, TestVal) {
+        ("scheme", attrs::SCHEME, s(v))
+    }
+
+    fn host(v: &str) -> (&'static str, u32, TestVal) {
+        ("host", attrs::HOST, s(v))
+    }
+
+    fn category(name: &str) -> TestEl {
+        named("category", name)
+    }
+
+    fn spec(
+        scheme: Option<&str>,
+        host: Option<&str>,
+        port: Option<&str>,
+        path: Option<(PathKind, &str)>,
+    ) -> DataSpec {
+        DataSpec {
+            scheme: scheme.map(str::to_string),
+            host: host.map(str::to_string),
+            port: port.map(str::to_string),
+            path: path.map(|(kind, v)| PathSpec {
+                kind,
+                value: v.to_string(),
+            }),
+            mime_type: None,
+        }
+    }
+
+    fn info(actions: &[&str], categories: &[&str], data: Vec<DataSpec>) -> IntentFilterInfo {
+        IntentFilterInfo {
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            categories: categories.iter().map(|c| c.to_string()).collect(),
+            data,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn deep_link_filter_reads_scheme_host_prefix() {
+        // Allsafe's DeepLinkTask (A-5).
+        let deep = filter(&[VIEW])
+            .child(category(DEFAULT))
+            .child(category(BROWSABLE))
+            .child(data(&[
+                scheme("allsafe"),
+                host("infosecadventures"),
+                ("pathPrefix", attrs::PATH_PREFIX, s("/congrats")),
+            ]));
+        let bare = filter(&[VIEW])
+            .child(category(DEFAULT))
+            .child(category(BROWSABLE))
+            .child(data(&[scheme("https")]));
+        let el = root().child(sdk(Some(23), Some(30))).child(app(vec![
+            with(
+                named("activity", ".challenges.DeepLinkTask"),
+                exported(true),
+            )
+            .child(deep)
+            .child(bare),
+        ]));
+        let m = manifest(el);
+        let c = component(&m, "com.example.app.challenges.DeepLinkTask");
+        assert_eq!(c.filters.len(), 2);
+        let f = &c.filters[0];
+        assert_eq!(f.actions, vec![VIEW.to_string()]);
+        assert_eq!(
+            f.categories,
+            vec![DEFAULT.to_string(), BROWSABLE.to_string()]
+        );
+        assert_eq!(
+            f.data,
+            vec![spec(
+                Some("allsafe"),
+                Some("infosecadventures"),
+                None,
+                Some((PathKind::Prefix, "/congrats"))
+            )]
+        );
+        assert!(f.complete);
+        assert_eq!(
+            link_examples(f),
+            vec!["allsafe://infosecadventures/congrats".to_string()]
+        );
+        let f = &c.filters[1];
+        assert_eq!(f.data, vec![spec(Some("https"), None, None, None)]);
+        assert_eq!(link_examples(f), vec!["https:".to_string()]);
+        assert!(m.complete);
+    }
+
+    #[test]
+    fn categories_are_kept_per_filter() {
+        let el = root().child(app(vec![
+            named("receiver", ".R")
+                .child(
+                    filter(&["a.ONE"])
+                        .child(category("c.A"))
+                        .child(category("c.A")),
+                )
+                .child(filter(&["a.TWO", "a.ONE"]).child(category("c.B"))),
+        ]));
+        let m = manifest(el);
+        let c = component(&m, "com.example.app.R");
+        assert_eq!(
+            c.filters,
+            vec![
+                info(&["a.ONE"], &["c.A"], vec![]),
+                info(&["a.TWO", "a.ONE"], &["c.B"], vec![]),
+            ]
+        );
+        // The component's action union is unchanged.
+        assert_eq!(c.actions, vec!["a.ONE".to_string(), "a.TWO".to_string()]);
+        // A filter without actions is still dropped from an activity.
+        let el = root().child(app(vec![
+            named("activity", ".A").child(TestEl::new("intent-filter").child(category("c.A"))),
+        ]));
+        let m = manifest(el);
+        let c = component(&m, "com.example.app.A");
+        assert!(c.filters.is_empty());
+        assert_eq!(c.intent_filters, 0);
+        // Categories are capped per filter, noted, and the filter and the
+        // manifest are incomplete.
+        let mut busy = filter(&["a.X"]);
+        for i in 0..MAX_FILTER_CATEGORIES + 4 {
+            busy = busy.child(category(&format!("c.C{i}")));
+        }
+        let m = manifest(root().child(app(vec![named("service", ".S").child(busy)])));
+        let f = &component(&m, "com.example.app.S").filters[0];
+        assert_eq!(f.categories.len(), MAX_FILTER_CATEGORIES);
+        assert!(!f.complete);
+        assert!(!m.complete);
+        assert!(has_note(&m, "Not every intent-filter category is listed"));
+    }
+
+    #[test]
+    fn browsable_view_detected() {
+        assert!(info(&[VIEW], &[DEFAULT, BROWSABLE], vec![]).is_browsable_view());
+        assert!(!info(&[VIEW], &[DEFAULT], vec![]).is_browsable_view());
+        assert!(!info(&["a.SEND"], &[BROWSABLE], vec![]).is_browsable_view());
+        let el = root().child(app(vec![
+            with(named("activity", ".L"), exported(true)).child(
+                filter(&["a.OTHER", VIEW])
+                    .child(category(BROWSABLE))
+                    .child(data(&[scheme("x")])),
+            ),
+        ]));
+        let m = manifest(el);
+        assert!(component(&m, "com.example.app.L").filters[0].is_browsable_view());
+    }
+
+    #[test]
+    fn cross_product_of_schemes_and_hosts() {
+        // Android adds every <data>'s values to the filter's lists:
+        // schemes × authorities × paths.
+        let f = filter(&[VIEW])
+            .child(data(&[scheme("http")]))
+            .child(data(&[scheme("https")]))
+            .child(data(&[host("a.com")]))
+            .child(data(&[host("b.com"), ("port", attrs::PORT, s("8080"))]))
+            // A wildcard host is a pattern, not an example.
+            .child(data(&[host("*.c.com")]))
+            // A port without a host is ignored, as Android does.
+            .child(data(&[("port", attrs::PORT, s("1"))]))
+            .child(data(&[("path", attrs::PATH, s("/x"))]));
+        let m = manifest(root().child(app(vec![named("activity", ".D").child(f)])));
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(
+            f.data[3],
+            spec(None, Some("b.com"), Some("8080"), None),
+            "{:?}",
+            f.data
+        );
+        assert!(!f.data.iter().any(|d| d.port.as_deref() == Some("1")));
+        assert_eq!(
+            link_examples(f),
+            vec![
+                "http://a.com/x".to_string(),
+                "http://b.com:8080/x".to_string(),
+                "https://a.com/x".to_string(),
+                "https://b.com:8080/x".to_string(),
+            ]
+        );
+        // Capped at MAX_LINK_EXAMPLES, without duplicates.
+        let mut d = Vec::new();
+        for i in 0..6 {
+            d.push(spec(Some(&format!("s{i}")), None, None, None));
+            d.push(spec(None, Some(&format!("h{i}.com")), None, None));
+            d.push(spec(Some("s0"), None, None, None));
+        }
+        let ex = link_examples(&info(&[VIEW], &[], d));
+        assert_eq!(ex.len(), MAX_LINK_EXAMPLES);
+        let unique: HashSet<&String> = ex.iter().collect();
+        assert_eq!(unique.len(), ex.len());
+        // No scheme: nothing to open.
+        let no_scheme = info(&[VIEW], &[], vec![spec(None, Some("h"), None, None)]);
+        assert!(link_examples(&no_scheme).is_empty());
+    }
+
+    #[test]
+    fn pattern_paths_are_not_examples() {
+        let patterns = data(&[
+            scheme("s"),
+            host("h"),
+            ("pathPattern", attrs::PATH_PATTERN, s("/a.*")),
+            ("pathSuffix", attrs::PATH_SUFFIX, s(".pdf")),
+            (
+                "pathAdvancedPattern",
+                attrs::PATH_ADVANCED_PATTERN,
+                s("/[a-z]+"),
+            ),
+        ]);
+        let m = manifest(root().child(app(vec![
+            named("activity", ".P").child(filter(&[VIEW]).child(patterns.clone())),
+            named("activity", ".Q").child(filter(&[VIEW]).child(patterns).child(data(&[(
+                "path",
+                attrs::PATH,
+                s("/exact"),
+            )]))),
+        ])));
+        let f = &component(&m, "com.example.app.P").filters[0];
+        // One spec per path attribute, in Android's order.
+        let kinds: Vec<(PathKind, &str)> = f
+            .data
+            .iter()
+            .filter_map(|d| d.path.as_ref().map(|p| (p.kind, p.value.as_str())))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (PathKind::Pattern, "/a.*"),
+                (PathKind::AdvancedPattern, "/[a-z]+"),
+                (PathKind::Suffix, ".pdf"),
+            ]
+        );
+        assert!(f.data.iter().all(|d| d.scheme.as_deref() == Some("s")));
+        assert!(link_examples(f).is_empty());
+        let f = &component(&m, "com.example.app.Q").filters[0];
+        assert_eq!(link_examples(f), vec!["s://h/exact".to_string()]);
+    }
+
+    #[test]
+    fn data_value_that_changes_by_config_is_absent() {
+        let el = root().child(app(vec![named("activity", ".D").child(
+            filter(&[VIEW]).child(data(&[
+                scheme("app"),
+                ("host", attrs::HOST, TestVal::Ref(0x7f02_0000)),
+            ])),
+        )]));
+        let x = parse_axml(&axml(&el)).unwrap();
+        // Configuration bits on the entry: getNonConfigurationString gives
+        // null. Left out, the filter incomplete, noted.
+        let one = [(0, vec![Some((0x03, 0))])];
+        let t = parse_arsc(&config_table_flags(0x02, &["h.example"], &one, 0x0004)).unwrap();
+        let m = manifest_from_xml(&x, Some(&t)).unwrap();
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(f.data, vec![spec(Some("app"), None, None, None)]);
+        assert!(!f.complete);
+        assert!(has_note(
+            &m,
+            "<activity com.example.app.D>: <data> android:host"
+        ));
+        // Configurations that disagree: the same.
+        let two = [(0, vec![Some((0x03, 0))]), (23, vec![Some((0x03, 1))])];
+        let t = parse_arsc(&config_table_flags(
+            0x02,
+            &["h.example", "g.example"],
+            &two,
+            0,
+        ))
+        .unwrap();
+        let m = manifest_from_xml(&x, Some(&t)).unwrap();
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(f.data, vec![spec(Some("app"), None, None, None)]);
+        assert!(!f.complete);
+        // One value everywhere, no configuration bits: read.
+        let t = parse_arsc(&config_table_flags(0x02, &["h.example"], &one, 0)).unwrap();
+        let m = manifest_from_xml(&x, Some(&t)).unwrap();
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(
+            f.data,
+            vec![spec(Some("app"), Some("h.example"), None, None)]
+        );
+        assert!(f.complete);
+        assert_eq!(link_examples(f), vec!["app://h.example".to_string()]);
+        // No resources.arsc: the reference can't be read.
+        let m = manifest_from_xml(&x, None).unwrap();
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(f.data, vec![spec(Some("app"), None, None, None)]);
+        assert!(!f.complete);
+    }
+
+    #[test]
+    fn obfuscated_data_names_read_by_id() {
+        // A service keeps a filter without actions (action names are read
+        // by name, and every name is empty here).
+        let mut decoy = TestEl::new("data").android("scheme", attrs::SCHEME, s("obf"));
+        decoy
+            .attrs
+            .push(TestAttr::new("scheme", true, Some(attrs::HOST), s("h.obf")));
+        let el = root().child(app(vec![
+            named("service", ".S").child(
+                TestEl::new("intent-filter")
+                    .child(category(BROWSABLE))
+                    .child(decoy)
+                    .child(data(&[("mimeType", attrs::MIME_TYPE, s("text/plain"))])),
+            ),
+        ]));
+        let bytes = axml_with(
+            &el,
+            Opts {
+                empty_names: true,
+                ..Opts::default()
+            },
+        );
+        let m = manifest_from_xml(&parse_axml(&bytes).unwrap(), None).unwrap();
+        let c = component(&m, "com.example.app.S");
+        let f = &c.filters[0];
+        // Categories are read by name, like actions: none here.
+        assert!(f.categories.is_empty());
+        assert_eq!(f.data[0], spec(Some("obf"), Some("h.obf"), None, None));
+        assert_eq!(f.data[1].mime_type.as_deref(), Some("text/plain"));
+        // A name without a resource id isn't the attribute.
+        let mut fake = TestEl::new("data");
+        fake.attrs
+            .push(TestAttr::new("scheme", true, None, s("fake")));
+        let m = manifest(root().child(app(vec![
+            named("service", ".T").child(TestEl::new("intent-filter").child(fake)),
+        ])));
+        assert!(
+            component(&m, "com.example.app.T").filters[0]
+                .data
+                .is_empty()
+        );
+        assert!(has_note(&m, "android:scheme has no resource id"));
+    }
+
+    #[test]
+    fn data_text_is_bounded_across_the_manifest() {
+        // One long resource string referenced by many <data> hosts costs
+        // the XML four bytes each; the kept copies are bounded.
+        let long = "h".repeat(30_000);
+        let one = [(0, vec![Some((0x03, 0))])];
+        let t = parse_arsc(&config_table_flags(0x02, &[long.as_str()], &one, 0)).unwrap();
+        let data_el = |i: usize| {
+            let scheme = format!("s{i}");
+            let a = |id: u32, name: &str, raw: Option<String>, value: AttrValue| XmlAttr {
+                name: format!("android:{name}"),
+                namespace: Some(ANDROID_NS.into()),
+                res_id: Some(id),
+                raw,
+                value,
+            };
+            xel(
+                "data",
+                vec![
+                    a(
+                        attrs::SCHEME,
+                        "scheme",
+                        Some(scheme.clone()),
+                        AttrValue::Str(scheme),
+                    ),
+                    a(attrs::HOST, "host", None, AttrValue::Ref(0x7f02_0000)),
+                ],
+                vec![],
+            )
+        };
+        let services = (0..40)
+            .map(|i| {
+                let filter = xel("intent-filter", vec![], (0..16).map(data_el).collect());
+                xel("service", name_attr(format!(".S{i}")), vec![filter])
+            })
+            .collect();
+        let root = xel(
+            "manifest",
+            package_attr(),
+            vec![xel("application", vec![], services)],
+        );
+        let m = manifest_from_xml(&root, Some(&t)).unwrap();
+        let kept: usize = m
+            .components
+            .iter()
+            .flat_map(|c| &c.filters)
+            .flat_map(|f| &f.data)
+            .map(|d| d.host.as_ref().map_or(0, String::len))
+            .sum();
+        assert!(kept > 0 && kept <= MAX_FILTER_TEXT, "{kept}");
+        assert!(!m.complete);
+        assert!(has_note(&m, "too much intent-filter data text"));
+        let last = m.components.last().unwrap();
+        assert!(!last.filters[0].complete);
+    }
+
+    #[test]
+    fn filters_over_16_noted_incomplete() {
+        let mut busy = named("activity", ".Busy");
+        for i in 0..MAX_FILTERS_KEPT + 4 {
+            busy = busy.child(filter(&[&format!("a{i}")]));
+        }
+        let m = manifest(root().child(app(vec![busy])));
+        let c = component(&m, "com.example.app.Busy");
+        assert_eq!(c.filters.len(), MAX_FILTERS_KEPT);
+        assert_eq!(c.intent_filters as usize, MAX_FILTERS_KEPT + 4);
+        assert_eq!(c.actions.len(), MAX_ACTIONS);
+        assert!(!m.complete);
+        assert!(has_note(&m, "Not every intent-filter is listed"));
+    }
+
+    #[test]
+    fn data_over_32_noted_incomplete() {
+        let mut f = filter(&[VIEW]);
+        for i in 0..MAX_FILTER_DATA + 8 {
+            f = f.child(data(&[scheme(&format!("s{i}"))]));
+        }
+        let m = manifest(root().child(app(vec![named("activity", ".D").child(f)])));
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert_eq!(f.data.len(), MAX_FILTER_DATA);
+        assert!(!f.complete);
+        assert!(!m.complete);
+        assert!(has_note(
+            &m,
+            "Not every intent-filter data element is listed"
+        ));
+        assert!(link_examples(f).len() <= MAX_LINK_EXAMPLES);
     }
 }

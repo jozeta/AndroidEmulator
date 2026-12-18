@@ -29,10 +29,12 @@ pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_fac
 pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use manifest::{
-    AppFlags, Component, ComponentKind, DefinedPermission, Exported, MAX_ACTIONS, MAX_COMPONENTS,
-    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_NOTES, MAX_PATH_PERMISSIONS,
+    AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
+    MAX_ACTIONS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_FILTER_CATEGORIES, MAX_FILTER_DATA,
+    MAX_FILTERS_KEPT, MAX_INTENT_FILTERS, MAX_LINK_EXAMPLES, MAX_NOTES, MAX_PATH_PERMISSIONS,
     MAX_USES_PERMISSIONS, Manifest, NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_NSC_INCOMPLETE,
-    NOTE_ORDER, PathPermission, Protection, ProtectionBase, UsesPermission, manifest_from_xml,
+    NOTE_ORDER, PathKind, PathPermission, PathSpec, Protection, ProtectionBase, UsesPermission,
+    link_examples, manifest_from_xml,
 };
 pub use nsc::{
     DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
