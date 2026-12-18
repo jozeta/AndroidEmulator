@@ -5,8 +5,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::import::ImportCaps;
 use super::model::*;
-use super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT, turn};
+use super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT, size_text, turn};
 use super::store::*;
 use crate::Rule;
 use crate::secrets::rule_ids_in;
@@ -27,6 +28,12 @@ pub struct ExportPreview {
     pub has_certificate: bool,
     /// The start snapshot's name and size: never exported.
     pub snapshot: Option<(String, u64)>,
+    /// Parts larger than an import accepts (`ImportCaps`): exporting one
+    /// is refused, naming it.
+    pub over_import_caps: Vec<String>,
+    /// The Intercept pause condition looks like it holds a secret, so it
+    /// is left out (blanked) unless the secret rules are included.
+    pub secret_pause_condition: bool,
 }
 
 /// What to export.
@@ -73,6 +80,23 @@ pub fn export_preview(
     let folder = store.folder(id)?;
     let has_certificate =
         std::fs::symlink_metadata(folder.join(IDENTITY_FILE)).is_ok_and(|meta| meta.is_file());
+    let caps = ImportCaps::default();
+    let on_disk = |sub: &str, name: &str, ext: &str| {
+        std::fs::symlink_metadata(folder.join(sub).join(format!("{name}.{ext}")))
+            .map_or(0, |meta| meta.len())
+    };
+    let over_import_caps = m
+        .traffic
+        .iter()
+        .filter(|t| on_disk(TRAFFIC_DIR, &t.name, TRAFFIC_EXT) > caps.traffic)
+        .map(|t| t.name.clone())
+        .chain(
+            m.captures
+                .iter()
+                .filter(|c| on_disk(CAPTURES_DIR, &c.name, CAPTURE_EXT) > caps.capture)
+                .map(|c| c.name.clone()),
+        )
+        .collect();
     let mut notes_secret_kinds = Vec::new();
     for kind in rule_ids_in(&notes) {
         if !notes_secret_kinds.contains(&kind) {
@@ -117,6 +141,8 @@ pub fn export_preview(
             .count(),
         has_certificate,
         snapshot,
+        over_import_caps,
+        secret_pause_condition: looks_secret(&scripts.intercept.pause_when),
     })
 }
 
@@ -143,7 +169,15 @@ pub fn export_workspace(
     dest: &Path,
     progress: &dyn Fn(u64, u64),
 ) -> Result<u64, WorkspaceError> {
-    export_with(store, id, opts, dest, progress, PROGRESS_EVERY)
+    export_with(
+        store,
+        id,
+        opts,
+        dest,
+        progress,
+        PROGRESS_EVERY,
+        &ImportCaps::default(),
+    )
 }
 
 fn exists(path: &Path) -> bool {
@@ -176,6 +210,7 @@ fn snapshot(
     store: &WorkspaceStore,
     id: &WorkspaceId,
     opts: &ExportOptions,
+    caps: &ImportCaps,
 ) -> Result<Snapshot, WorkspaceError> {
     let _turn = turn(store, id)?;
     let folder = store.folder(id)?;
@@ -232,17 +267,37 @@ fn snapshot(
     let traffic = m
         .traffic
         .iter()
-        .map(|t| (&t.name, TRAFFIC_DIR, TRAFFIC_EXT, true));
+        .map(|t| (&t.name, TRAFFIC_DIR, TRAFFIC_EXT, true, caps.traffic));
     let captures = m
         .captures
         .iter()
-        .map(|c| (&c.name, CAPTURES_DIR, CAPTURE_EXT, false));
+        .map(|c| (&c.name, CAPTURES_DIR, CAPTURE_EXT, false, caps.capture));
+    // Only what an import takes: the small files, then each part.
+    let mut total = [&manifest, &scripts]
+        .into_iter()
+        .chain(notes.as_ref())
+        .chain(pem.as_ref())
+        .map(|b| b.len() as u64)
+        .fold(0u64, u64::saturating_add);
     let mut parts = Vec::new();
-    for (name, sub, ext, stored) in traffic.chain(captures) {
+    for (name, sub, ext, stored, cap) in traffic.chain(captures) {
         let failed = || WorkspaceError::Refused(format!("{name} {PART_UNREADABLE}"));
         let file =
             open_plain(&folder.join(sub).join(format!("{name}.{ext}"))).map_err(|_| failed())?;
         let len = file.metadata().map_err(|_| failed())?.len();
+        if len > cap {
+            return Err(WorkspaceError::Refused(format!(
+                "{name} is larger than an import accepts ({}); leave it out of the export",
+                size_text(cap)
+            )));
+        }
+        total = total.saturating_add(len);
+        if total > caps.total {
+            return Err(WorkspaceError::Refused(format!(
+                "The export would be larger than an import accepts ({}); leave some parts out",
+                size_text(caps.total)
+            )));
+        }
         parts.push(OpenPart {
             entry: format!("{sub}/{name}.{ext}"),
             name: name.clone(),
@@ -353,12 +408,13 @@ fn export_with(
     dest: &Path,
     progress: &dyn Fn(u64, u64),
     every: u64,
+    caps: &ImportCaps,
 ) -> Result<u64, WorkspaceError> {
     if exists(dest) {
         return Err(dest_taken());
     }
     let tmp = temp_beside(dest)?;
-    let snap = snapshot(store, id, opts)?;
+    let snap = snapshot(store, id, opts, caps)?;
 
     let small = [
         (MANIFEST_FILE, Some(&snap.manifest)),
@@ -966,6 +1022,77 @@ mod tests {
     }
 
     #[test]
+    fn export_refuses_part_over_import_cap_and_preview_marks_it() {
+        let f = fx();
+        with_parts(&f);
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert!(p.over_import_caps.is_empty());
+        // A capture one byte over what an import takes (a sparse file).
+        let cap = ImportCaps::default().capture;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(f.folder().join("captures").join("c-one.pcap"))
+            .unwrap()
+            .set_len(cap + 1)
+            .unwrap();
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert_eq!(p.over_import_caps, ["c-one"]);
+        let e = f.export(&full()).unwrap_err();
+        assert!(e.to_string().contains("c-one"), "{e}");
+        assert_eq!(f.out_files(), Vec::<String>::new());
+        // Left out, the rest exports.
+        let mut opts = full();
+        opts.captures.clear();
+        f.export(&opts).unwrap();
+        // A traffic part over its cap, with small caps.
+        std::fs::remove_file(f.dest()).unwrap();
+        let caps = ImportCaps {
+            traffic: 100,
+            ..ImportCaps::default()
+        };
+        let e =
+            export_with(&f.store, &f.id, &opts, &f.dest(), &|_, _| {}, 1024, &caps).unwrap_err();
+        assert!(e.to_string().contains("t-two"), "{e}");
+        assert_eq!(f.out_files(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn export_over_the_import_total_is_refused() {
+        let f = fx();
+        with_parts(&f);
+        let caps = ImportCaps {
+            total: 9000,
+            ..ImportCaps::default()
+        };
+        let e =
+            export_with(&f.store, &f.id, &full(), &f.dest(), &|_, _| {}, 1024, &caps).unwrap_err();
+        assert!(matches!(e, WorkspaceError::Refused(_)), "{e:?}");
+        assert_eq!(f.out_files(), Vec::<String>::new());
+        let opts = ExportOptions {
+            traffic: vec!["t-two".into()],
+            ..ExportOptions::default()
+        };
+        export_with(&f.store, &f.id, &opts, &f.dest(), &|_, _| {}, 1024, &caps).unwrap();
+    }
+
+    #[test]
+    fn preview_says_a_secret_pause_condition_is_blanked() {
+        let f = fx();
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert!(!p.secret_pause_condition);
+        let mut s = f.store.scripts(&f.id).unwrap();
+        s.intercept.pause_when = "host:example.com".into();
+        f.store.set_scripts(&f.id, &s).unwrap();
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert!(!p.secret_pause_condition);
+        s.intercept.pause_when = format!("host:{AWS}.example");
+        f.store.set_scripts(&f.id, &s).unwrap();
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert!(p.secret_pause_condition);
+        assert!(!format!("{p:?}").contains(AWS));
+    }
+
+    #[test]
     fn progress_reaches_total() {
         let f = fx();
         with_parts(&f);
@@ -979,6 +1106,7 @@ mod tests {
                 calls.lock().unwrap().push((d, t));
             },
             1024,
+            &ImportCaps::default(),
         )
         .unwrap();
         let calls = calls.into_inner().unwrap();

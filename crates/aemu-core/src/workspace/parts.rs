@@ -289,7 +289,7 @@ pub(crate) fn send_unsaved(core: &SharedCore, device: String) {
 }
 
 /// `bytes` for a person: GiB or MiB with one decimal, or bytes.
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= 1024.0 * MIB {
@@ -302,7 +302,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// `t-` or `c-` and the local time, `<prefix>-<yyyymmdd-hhmmss>`.
-fn stamp(prefix: char) -> String {
+pub(super) fn stamp(prefix: char) -> String {
     let now = crate::capture::local_now();
     format!(
         "{prefix}-{:04}{:02}{:02}-{:02}{:02}{:02}",
@@ -749,15 +749,7 @@ pub(crate) fn add_traffic_file(
             return Err(not_session());
         }
     };
-    let mut traces: Vec<String> = Vec::new();
-    for a in &report.attachments {
-        if is_attachment_name(&a.name)
-            && !traces.contains(&a.name)
-            && traces.len() < MAX_ATTACHMENTS
-        {
-            traces.push(a.name.clone());
-        }
-    }
+    let traces = trace_names(&report);
     let _turn = turn(store, id)?;
     let mut m = store.load(id)?;
     check_traffic_cap(&m, true)?;
@@ -778,6 +770,21 @@ pub(crate) fn add_traffic_file(
     store.write_manifest(&m)?;
     made.keep();
     Ok(name)
+}
+
+/// The names of a loaded session's traces, as a `TrafficPart` lists them
+/// (valid, once each, at most `MAX_ATTACHMENTS`).
+pub(super) fn trace_names(report: &aemu_proxy::LoadReport) -> Vec<String> {
+    let mut traces: Vec<String> = Vec::new();
+    for a in &report.attachments {
+        if is_attachment_name(&a.name)
+            && !traces.contains(&a.name)
+            && traces.len() < MAX_ATTACHMENTS
+        {
+            traces.push(a.name.clone());
+        }
+    }
+    traces
 }
 
 /// Removes part `part` (a traffic part `t-…` or a capture `c-…`) from

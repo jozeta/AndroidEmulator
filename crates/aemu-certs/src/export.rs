@@ -89,6 +89,22 @@ pub fn export_public(
     write_new_private(dest, &bytes)
 }
 
+/// The SHA-256 (64 lower-hex digits) of the DER of the one certificate in
+/// `pem`, as an identity's `fingerprint_sha256` is. Refuses (`Parse`) text
+/// that is not exactly one PEM `CERTIFICATE` block holding an X.509
+/// certificate (only whitespace may follow it). For untrusted input.
+pub fn pem_fingerprint(pem: &str) -> Result<String, CertError> {
+    let not_one = || CertError::Parse("This is not one certificate".into());
+    let (rest, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|_| not_one())?;
+    if block.label != "CERTIFICATE" || !rest.iter().all(u8::is_ascii_whitespace) {
+        return Err(not_one());
+    }
+    block.parse_x509().map_err(|_| not_one())?;
+    Ok(hex::encode(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &block.contents).as_ref(),
+    ))
+}
+
 /// Writes the identity's private key and certificate to `dest` (a new
 /// file) as PKCS#12: both bags PBES2 (PBKDF2-HMAC-SHA256, AES-256-CBC,
 /// [`ITERATIONS`]) and an HMAC-SHA-256 MAC, all under `password`. Only for
@@ -238,6 +254,31 @@ mod tests {
             store,
             id,
         }
+    }
+
+    #[test]
+    fn pem_fingerprint_is_the_identitys() {
+        let f = fixture();
+        let pem = f.store.cert_pem(&f.id).unwrap();
+        let fp = f
+            .store
+            .list()
+            .iter()
+            .find(|i| i.id == f.id)
+            .unwrap()
+            .fingerprint_sha256
+            .clone();
+        assert_eq!(pem_fingerprint(&pem).unwrap(), fp);
+        assert_eq!(pem_fingerprint(&format!("{pem}\n  \n")).unwrap(), fp);
+        // Two certificates, other text after it, another label, garbage.
+        assert!(pem_fingerprint(&format!("{pem}{pem}")).is_err());
+        assert!(pem_fingerprint(&format!("{pem}x")).is_err());
+        assert!(pem_fingerprint(&pem.replace("CERTIFICATE", "PUBLIC KEY")).is_err());
+        assert!(
+            pem_fingerprint("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
+        assert!(pem_fingerprint("").is_err());
     }
 
     impl Fixture {

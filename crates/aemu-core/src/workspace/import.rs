@@ -1,0 +1,1807 @@
+//! Importing a workspace bundle (`.aemuworkspace`) or a traffic recording
+//! (`.aemutraffic`) as a new workspace. Both are hostile input (decision
+//! 10): the file must be a plain file; the zip's end records are checked
+//! and its central directory read within a budget before anything else;
+//! entries are matched by their exact names and never used as paths
+//! (anything else is skipped and counted, never extracted); every read is
+//! capped (`take(cap + 1)`), and all of them together; the free disk space
+//! is checked before writing and every 64 MiB written. Everything is
+//! written under our own names into `<data>/tmp/wsimport-<hex>/`, then
+//! moved into the store (through `.creating-<id>`) with a new id and
+//! `origin: Imported`, set here and never read from the file. On any error
+//! the staging folder is removed. No recursion over input; no indexing.
+#![deny(clippy::indexing_slicing)]
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use aemu_platform::{MIN_FREE_DISK, create_private_file, ensure_private_dir};
+use aemu_proxy::MAX_SESSION_FILE;
+use time::OffsetDateTime;
+
+use super::model::*;
+use super::parts::{
+    CAPTURE_EXT, CAPTURES_DIR, FreeSpace, TRAFFIC_DIR, TRAFFIC_EXT, stamp, trace_names,
+};
+use super::store::*;
+
+/// The most entries a bundle may hold.
+pub(crate) const MAX_IMPORT_ENTRIES: usize = 128;
+/// Bytes read while parsing a bundle's central directory.
+pub(crate) const MAX_IMPORT_DIRECTORY: u64 = 1 << 20;
+/// The largest capture part imported (or exported), in bytes.
+pub const MAX_CAPTURE_BYTES: u64 = 2 << 30;
+/// Every entry's bytes together, in one import.
+pub(crate) const MAX_IMPORT_TOTAL: u64 = 32 << 30;
+/// Free space is checked again after this many bytes written.
+const FREE_EVERY: u64 = 64 << 20;
+/// What a bundle may hold besides its entries' bytes (headers, the central
+/// directory, compression overhead).
+const BUNDLE_SLACK: u64 = 64 << 20;
+/// The copy buffer for a part.
+const CHUNK: usize = 64 * 1024;
+/// A session file's workspace name when its file name can't be one.
+const SESSION_NAME: &str = "Imported traffic";
+
+/// The caps on an import. `Default` is decision 10's values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImportCaps {
+    pub entries: usize,
+    pub directory: u64,
+    pub manifest: u64,
+    pub scripts: u64,
+    pub notes: u64,
+    pub pem: u64,
+    pub traffic: u64,
+    pub capture: u64,
+    pub total: u64,
+}
+
+impl Default for ImportCaps {
+    fn default() -> Self {
+        ImportCaps {
+            entries: MAX_IMPORT_ENTRIES,
+            directory: MAX_IMPORT_DIRECTORY,
+            manifest: MAX_MANIFEST_BYTES,
+            scripts: MAX_SCRIPTS_BYTES,
+            notes: MAX_NOTES_BYTES as u64,
+            pem: MAX_PEM_BYTES,
+            traffic: MAX_SESSION_FILE,
+            capture: MAX_CAPTURE_BYTES,
+            total: MAX_IMPORT_TOTAL,
+        }
+    }
+}
+
+/// What an import made and what it left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    /// The new workspace's id.
+    pub id: String,
+    pub name: String,
+    /// Entries that are not ours, or parts the manifest does not list:
+    /// never extracted.
+    pub skipped_entries: usize,
+    /// Parts the manifest lists that the bundle does not hold (dropped).
+    pub missing_parts: Vec<String>,
+    /// The notes were cut at `MAX_NOTES_BYTES`.
+    pub notes_cut: bool,
+    /// `identity.pem` was left out: not one certificate, or not the one
+    /// the manifest names.
+    pub certificate_dropped: bool,
+    /// Made from a traffic recording, not a bundle.
+    pub from_session: bool,
+}
+
+/// Imports `src` by its extension (any case): a bundle (`.aemuworkspace`)
+/// or a traffic recording (`.aemutraffic`); anything else is refused.
+pub(crate) fn import_file(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+) -> Result<ImportReport, WorkspaceError> {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some(BUNDLE_EXT) => import_bundle(store, src, tmp, free),
+        Some(TRAFFIC_EXT) => import_session_file(store, src, tmp, free),
+        _ => Err(WorkspaceError::Refused(
+            "Choose a workspace (.aemuworkspace) or a traffic recording (.aemutraffic)".into(),
+        )),
+    }
+}
+
+/// A reader that fails once `left` bytes were read (the zip's central
+/// directory is parsed through it; afterwards it is lifted).
+struct Metered<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 {
+            return Err(std::io::Error::other("read budget spent"));
+        }
+        let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = self.inner.read(buf.get_mut(..want).unwrap_or_default())?;
+        self.left.set(left.saturating_sub(n as u64));
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// The staging folder `<tmp>/wsimport-<hex>/`: removed on drop unless it
+/// was moved into the store.
+struct Staging {
+    dir: PathBuf,
+    done: bool,
+}
+
+impl Staging {
+    fn new(tmp: &Path) -> Result<Staging, WorkspaceError> {
+        ensure_private_dir(tmp).map_err(|e| io(&e))?;
+        plain_dir(tmp)?;
+        let dir = tmp.join(format!("{IMPORT_PREFIX}{}", crate::proxy::random_hex()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        // A new folder: never one that was there already (or a link).
+        b.create(&dir).map_err(|e| io(&e))?;
+        let staging = Staging { dir, done: false };
+        ensure_private_dir(&staging.dir).map_err(|e| io(&e))?;
+        Ok(staging)
+    }
+
+    /// The owner-only folder `sub` in it.
+    fn sub(&self, sub: &str) -> Result<PathBuf, WorkspaceError> {
+        let dir = self.dir.join(sub);
+        ensure_private_dir(&dir).map_err(|e| io(&e))?;
+        plain_dir(&dir)?;
+        Ok(dir)
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.done && plain_dir(&self.dir).is_ok() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Counts what an import reads against the total cap, and checks the free
+/// disk space as it writes.
+struct Meter {
+    free: FreeSpace,
+    at: PathBuf,
+    left: u64,
+    every: u64,
+    unchecked: u64,
+}
+
+impl Meter {
+    fn new(free: FreeSpace, at: &Path, caps: &ImportCaps, every: u64) -> Meter {
+        Meter {
+            free,
+            at: at.to_path_buf(),
+            left: caps.total,
+            every: every.max(1),
+            unchecked: 0,
+        }
+    }
+
+    /// Refuses unless `needed` bytes and `MIN_FREE_DISK` are free.
+    fn ensure_free(&self, needed: u64) -> Result<(), WorkspaceError> {
+        let available = (self.free)(&self.at)
+            .map_err(|_| WorkspaceError::Refused("The free disk space couldn't be read".into()))?;
+        if available < needed.saturating_add(MIN_FREE_DISK) {
+            return Err(WorkspaceError::Refused(
+                "Not enough free disk space to import this; free some space and try again".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `n` more bytes read; `TooLarge` past the total cap.
+    fn read(&mut self, n: u64) -> Result<(), WorkspaceError> {
+        self.left = self
+            .left
+            .checked_sub(n)
+            .ok_or(WorkspaceError::TooLarge("workspace"))?;
+        Ok(())
+    }
+
+    /// `n` more bytes written; the free space is checked every `every`.
+    fn wrote(&mut self, n: u64) -> Result<(), WorkspaceError> {
+        self.unchecked = self.unchecked.saturating_add(n);
+        if self.unchecked >= self.every {
+            self.unchecked = 0;
+            self.ensure_free(0)?;
+        }
+        Ok(())
+    }
+}
+
+fn unreadable(what: &str) -> WorkspaceError {
+    WorkspaceError::Damaged(format!("{} could not be read", display(what)))
+}
+
+/// At most `cap` bytes of `from`, and whether it held more.
+fn read_capped_entry(
+    from: impl Read,
+    cap: u64,
+    meter: &mut Meter,
+    what: &str,
+) -> Result<(Vec<u8>, bool), WorkspaceError> {
+    let mut bytes = Vec::new();
+    from.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable(what))?;
+    meter.read(bytes.len() as u64)?;
+    let over = bytes.len() as u64 > cap;
+    bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+    Ok((bytes, over))
+}
+
+/// Copies `from` into the new owner-only file `dest`: at most `cap` bytes
+/// (refused, naming `what`, beyond). Its size.
+fn copy_capped(
+    from: &mut dyn Read,
+    dest: &Path,
+    cap: u64,
+    meter: &mut Meter,
+    what: &str,
+) -> Result<u64, WorkspaceError> {
+    let mut to = create_private_file(dest).map_err(|e| io(&e))?;
+    let mut from = from.take(cap.saturating_add(1));
+    let mut buf = vec![0u8; CHUNK];
+    let mut copied = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(unreadable(what)),
+        };
+        let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+            break;
+        };
+        copied = copied.saturating_add(n as u64);
+        if copied > cap {
+            return Err(WorkspaceError::Refused(format!(
+                "{} is too large to import",
+                display(what)
+            )));
+        }
+        meter.read(n as u64)?;
+        to.write_all(chunk).map_err(|e| io(&e))?;
+        meter.wrote(n as u64)?;
+    }
+    to.sync_all().map_err(|e| io(&e))?;
+    Ok(copied)
+}
+
+/// A plain file to import (not a folder, a link or a FIFO).
+fn open_source(src: &Path) -> Result<std::fs::File, WorkspaceError> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| io(&e))?;
+    if !meta.is_file() {
+        return Err(WorkspaceError::Refused(
+            "Choose a file (not a folder or a link)".into(),
+        ));
+    }
+    open_plain(src).map_err(|e| io(&e))
+}
+
+/// What a bundle entry is, by its exact name.
+enum Kind {
+    Manifest,
+    Scripts,
+    Notes,
+    Pem,
+    Traffic(String),
+    Capture(String),
+}
+
+/// The part name in `<dir>/<name>.<ext>` when it is one with `prefix`.
+fn part_of(entry: &str, dir: &str, ext: &str, prefix: char) -> Option<String> {
+    let name = entry
+        .strip_prefix(dir)?
+        .strip_prefix('/')?
+        .strip_suffix(ext)?
+        .strip_suffix('.')?;
+    is_part_name(name, prefix).then(|| name.to_owned())
+}
+
+fn kind_of(entry: &str) -> Option<Kind> {
+    match entry {
+        MANIFEST_FILE => Some(Kind::Manifest),
+        SCRIPTS_FILE => Some(Kind::Scripts),
+        NOTES_FILE => Some(Kind::Notes),
+        IDENTITY_FILE => Some(Kind::Pem),
+        _ => part_of(entry, TRAFFIC_DIR, TRAFFIC_EXT, 't')
+            .map(Kind::Traffic)
+            .or_else(|| part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').map(Kind::Capture)),
+    }
+}
+
+/// The bundle's entries we may read, by index; the others counted.
+#[derive(Default)]
+struct Found {
+    manifest: Option<usize>,
+    scripts: Option<usize>,
+    notes: Option<usize>,
+    pem: Option<usize>,
+    traffic: HashMap<String, usize>,
+    captures: HashMap<String, usize>,
+    skipped: usize,
+}
+
+/// Sorts every entry by its exact name (from the central directory only).
+/// An encrypted entry, or one compressed other than stored or deflated,
+/// makes the bundle damaged; a folder, a link or a name that is none of
+/// ours is skipped and counted.
+fn scan<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Result<Found, WorkspaceError> {
+    let mut found = Found::default();
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_data(index)
+            .map_err(|_| WorkspaceError::Damaged("an entry could not be read".into()))?;
+        if entry.encrypted() {
+            return Err(WorkspaceError::Damaged("an entry is encrypted".into()));
+        }
+        if !matches!(
+            entry.compression(),
+            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+        ) {
+            return Err(WorkspaceError::Damaged(
+                "an entry uses a compression this app doesn't read".into(),
+            ));
+        }
+        let kind = if entry.is_dir() || entry.is_symlink() {
+            None
+        } else {
+            std::str::from_utf8(entry.name_raw()).ok().and_then(kind_of)
+        };
+        match kind {
+            None => found.skipped += 1,
+            Some(Kind::Manifest) => found.manifest = Some(index),
+            Some(Kind::Scripts) => found.scripts = Some(index),
+            Some(Kind::Notes) => found.notes = Some(index),
+            Some(Kind::Pem) => found.pem = Some(index),
+            Some(Kind::Traffic(name)) => {
+                found.traffic.insert(name, index);
+            }
+            Some(Kind::Capture(name)) => {
+                found.captures.insert(name, index);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Entry `index`'s bytes (at most `cap`), and whether it held more.
+fn read_index<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+    cap: u64,
+    meter: &mut Meter,
+    what: &str,
+) -> Result<(Vec<u8>, bool), WorkspaceError> {
+    let entry = archive.by_index(index).map_err(|_| unreadable(what))?;
+    read_capped_entry(entry, cap, meter, what)
+}
+
+/// The end-record check's refusal as a workspace error.
+fn end_error(e: aemu_proxy::SessionError) -> WorkspaceError {
+    use aemu_proxy::SessionError;
+    match e {
+        SessionError::TooLarge("the file") => WorkspaceError::TooLarge("file"),
+        SessionError::TooLarge("the number of entries") => {
+            WorkspaceError::TooLarge("number of entries")
+        }
+        SessionError::TooLarge(_) => WorkspaceError::TooLarge("list of entries"),
+        SessionError::Io(e) => WorkspaceError::Io(e),
+        _ => WorkspaceError::NotAWorkspace,
+    }
+}
+
+/// The manifest, read with `from_json`'s checks. `removed_captures` names
+/// the other computer's captures, so any value of it is dropped first.
+fn manifest_from(bytes: &[u8]) -> Result<WorkspaceManifest, WorkspaceError> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| WorkspaceError::NotAWorkspace)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("removed_captures");
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|_| WorkspaceError::NotAWorkspace)?;
+    WorkspaceManifest::from_json(&bytes)
+}
+
+/// Notes as decision 9 keeps them: decoded lossily, made plain by
+/// `sanitize_text` (line breaks and tabs kept), cut at `cap` bytes. The
+/// text and whether it was cut.
+fn clean_notes(bytes: &[u8], cap: u64) -> (String, bool) {
+    let text = crate::sanitize_text(&String::from_utf8_lossy(bytes));
+    let (kept, cut) = cut_at(&text, usize::try_from(cap).unwrap_or(usize::MAX));
+    (kept.to_owned(), cut)
+}
+
+/// Whether `pem` is the public certificate `identity` names: one
+/// certificate and nothing else, whose SHA-256 is its fingerprint.
+fn is_identity_pem(pem: &str, identity: Option<&IdentityRef>) -> bool {
+    identity.is_some_and(|i| {
+        pem.starts_with("-----BEGIN CERTIFICATE-----")
+            && !pem.contains("PRIVATE KEY")
+            && aemu_certs::pem_fingerprint(pem).is_ok_and(|fp| fp == i.fingerprint_sha256)
+    })
+}
+
+/// Imports the bundle `src` as a new workspace (see the module docs).
+/// Blocking.
+pub fn import_bundle(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+) -> Result<ImportReport, WorkspaceError> {
+    import_bundle_with(store, src, tmp, free, &ImportCaps::default(), FREE_EVERY)
+}
+
+/// A part to copy: its entry, folder, extension, name and cap.
+type PlannedPart = (usize, &'static str, &'static str, String, u64);
+
+fn import_bundle_with(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+    caps: &ImportCaps,
+    every: u64,
+) -> Result<ImportReport, WorkspaceError> {
+    let mut file = open_source(src)?;
+    aemu_proxy::check_zip_end_records(
+        &mut file,
+        caps.total.saturating_add(BUNDLE_SLACK),
+        caps.entries,
+        caps.directory,
+    )
+    .map_err(end_error)?;
+    let budget = Rc::new(Cell::new(caps.directory));
+    let metered = Metered {
+        inner: file,
+        left: Rc::clone(&budget),
+    };
+    let mut archive = match zip::ZipArchive::new(std::io::BufReader::new(metered)) {
+        Ok(archive) => archive,
+        Err(_) if budget.get() == 0 => return Err(WorkspaceError::TooLarge("list of entries")),
+        Err(_) => return Err(WorkspaceError::NotAWorkspace),
+    };
+    budget.set(u64::MAX);
+    if archive.len() > caps.entries {
+        return Err(WorkspaceError::TooLarge("number of entries"));
+    }
+    // Two entries of one name: zip tools could disagree on which is meant.
+    if archive.has_duplicate_names() {
+        return Err(WorkspaceError::Damaged(
+            "an entry name is used twice".into(),
+        ));
+    }
+    let mut found = scan(&archive)?;
+    let mut meter = Meter::new(free, tmp, caps, every);
+
+    // The manifest first: it says whether this is a workspace at all.
+    let index = found.manifest.ok_or(WorkspaceError::NotAWorkspace)?;
+    let (bytes, over) = read_index(
+        &mut archive,
+        index,
+        caps.manifest,
+        &mut meter,
+        MANIFEST_FILE,
+    )?;
+    if over {
+        return Err(WorkspaceError::TooLarge("manifest"));
+    }
+    let mut m = manifest_from(&bytes)?;
+
+    let scripts = match found.scripts {
+        Some(index) => {
+            let (bytes, over) =
+                read_index(&mut archive, index, caps.scripts, &mut meter, SCRIPTS_FILE)?;
+            if over {
+                return Err(WorkspaceError::TooLarge("scripts file"));
+            }
+            WorkspaceScripts::from_json(&bytes)?
+        }
+        None => default_scripts(),
+    };
+    let (notes, notes_cut) = match found.notes {
+        Some(index) => {
+            let (bytes, over) =
+                read_index(&mut archive, index, caps.notes, &mut meter, NOTES_FILE)?;
+            let (text, cut) = clean_notes(&bytes, caps.notes);
+            (text, over || cut)
+        }
+        None => (String::new(), false),
+    };
+    let mut certificate_dropped = false;
+    let pem = match found.pem {
+        Some(index) => {
+            let (bytes, over) =
+                read_index(&mut archive, index, caps.pem, &mut meter, IDENTITY_FILE)?;
+            let kept = String::from_utf8(bytes)
+                .ok()
+                .filter(|pem| !over && is_identity_pem(pem, m.identity.as_ref()));
+            certificate_dropped = kept.is_none();
+            kept
+        }
+        None => None,
+    };
+
+    // The parts the manifest lists and the bundle holds. The other listed
+    // ones are dropped and named; unlisted ones are skipped and counted.
+    let mut missing_parts = Vec::new();
+    m.traffic.retain(|t| {
+        let held = found.traffic.contains_key(&t.name);
+        if !held {
+            missing_parts.push(t.name.clone());
+        }
+        held
+    });
+    m.captures.retain(|c| {
+        let held = found.captures.contains_key(&c.name);
+        if !held {
+            missing_parts.push(c.name.clone());
+        }
+        held
+    });
+    let mut plan: Vec<PlannedPart> = Vec::new();
+    for t in &m.traffic {
+        if let Some(index) = found.traffic.remove(&t.name) {
+            plan.push((
+                index,
+                TRAFFIC_DIR,
+                TRAFFIC_EXT,
+                t.name.clone(),
+                caps.traffic,
+            ));
+        }
+    }
+    for c in &m.captures {
+        if let Some(index) = found.captures.remove(&c.name) {
+            plan.push((
+                index,
+                CAPTURES_DIR,
+                CAPTURE_EXT,
+                c.name.clone(),
+                caps.capture,
+            ));
+        }
+    }
+    found.skipped += found.traffic.len() + found.captures.len();
+
+    // What the parts say they hold (each within its cap), against the
+    // total and the free space, before anything is written.
+    let declared = plan
+        .iter()
+        .map(|(index, _, _, _, cap)| {
+            archive
+                .by_index_data(*index)
+                .map_or(*cap, |e| e.size().min(*cap))
+        })
+        .fold(0u64, u64::saturating_add);
+    if declared > meter.left {
+        return Err(WorkspaceError::TooLarge("workspace"));
+    }
+    meter.ensure_free(declared)?;
+
+    let staging = Staging::new(tmp)?;
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    for (index, sub, ext, name, cap) in plan {
+        let dir = staging.sub(sub)?;
+        let mut entry = archive.by_index(index).map_err(|_| unreadable(&name))?;
+        let size = copy_capped(
+            &mut entry,
+            &dir.join(format!("{name}.{ext}")),
+            cap,
+            &mut meter,
+            &name,
+        )?;
+        sizes.insert(name, size);
+    }
+    // The sizes are what was written, not what the manifest said.
+    for t in &mut m.traffic {
+        t.bytes = sizes.get(&t.name).copied().unwrap_or(0);
+    }
+    for c in &mut m.captures {
+        c.size = sizes.get(&c.name).copied().unwrap_or(0);
+    }
+
+    let scripts = scripts.to_json()?;
+    let m = finish(store, staging, m, src, &scripts, &notes, pem.as_deref())?;
+    Ok(ImportReport {
+        id: m.id.to_string(),
+        name: m.name,
+        skipped_entries: found.skipped,
+        missing_parts,
+        notes_cut,
+        certificate_dropped,
+        from_session: false,
+    })
+}
+
+/// Writes the small files into `staging` (the manifest last, with a new
+/// id, `origin: Imported` naming `src`'s file name, `updated` now and no
+/// removed captures) and moves it into the store. The manifest as saved.
+fn finish(
+    store: &WorkspaceStore,
+    mut staging: Staging,
+    mut m: WorkspaceManifest,
+    src: &Path,
+    scripts: &[u8],
+    notes: &str,
+    pem: Option<&str>,
+) -> Result<WorkspaceManifest, WorkspaceError> {
+    let now = OffsetDateTime::now_utc();
+    // A file name that looks like a secret is not kept.
+    let file = src
+        .file_name()
+        .map(|n| display(&n.to_string_lossy()))
+        .filter(|n| crate::secrets::rule_ids_in(n).is_empty())
+        .unwrap_or_default();
+    m.id = store.fresh_id()?;
+    m.origin = WorkspaceOrigin::Imported { file, at: now };
+    m.updated = now;
+    m.removed_captures.clear();
+    let manifest = m.to_json()?;
+    write_atomic(&staging.dir, SCRIPTS_FILE, scripts)?;
+    write_atomic(&staging.dir, NOTES_FILE, notes.as_bytes())?;
+    if let Some(pem) = pem {
+        write_atomic(&staging.dir, IDENTITY_FILE, pem.as_bytes())?;
+    }
+    write_atomic(&staging.dir, MANIFEST_FILE, &manifest)?;
+    store.adopt(&staging.dir, &m.id)?;
+    staging.done = true;
+    WorkspaceManifest::from_json(&manifest)
+}
+
+/// Imports the traffic recording `src` as a new workspace with no device:
+/// named after the file (when `check_name` takes its stem; "Imported
+/// traffic" otherwise), the file as its one traffic part. The copy is
+/// checked with `load_session` (spilling into a throwaway `wsimport-`
+/// folder), so what is checked is what is kept. Blocking.
+pub fn import_session_file(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+) -> Result<ImportReport, WorkspaceError> {
+    import_session_with(store, src, tmp, free, &ImportCaps::default(), FREE_EVERY)
+}
+
+fn import_session_with(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+    caps: &ImportCaps,
+    every: u64,
+) -> Result<ImportReport, WorkspaceError> {
+    let mut file = open_source(src)?;
+    let len = file.metadata().map_err(|e| io(&e))?.len();
+    if len > caps.traffic {
+        return Err(WorkspaceError::TooLarge("traffic recording"));
+    }
+    let mut meter = Meter::new(free, tmp, caps, every);
+    meter.ensure_free(len)?;
+    let staging = Staging::new(tmp)?;
+    let part = stamp('t');
+    let copy = staging
+        .sub(TRAFFIC_DIR)?
+        .join(format!("{part}.{TRAFFIC_EXT}"));
+    let bytes = copy_capped(
+        &mut file,
+        &copy,
+        caps.traffic,
+        &mut meter,
+        "The traffic recording",
+    )?;
+    let spill = tmp.join(format!("{IMPORT_PREFIX}{}", crate::proxy::random_hex()));
+    let report = match aemu_proxy::load_session(&copy, spill.clone()) {
+        Ok((loaded, report)) => {
+            // Its spill folder goes with it.
+            drop(loaded);
+            report
+        }
+        Err(e) => {
+            if plain_dir(&spill).is_ok() {
+                let _ = std::fs::remove_dir_all(&spill);
+            }
+            return Err(WorkspaceError::Refused(format!(
+                "This file is not a traffic recording that can be read: {e}"
+            )));
+        }
+    };
+    let name = src
+        .file_stem()
+        .and_then(|s| check_name(&s.to_string_lossy()).ok())
+        .unwrap_or_else(|| SESSION_NAME.to_owned());
+    let now = OffsetDateTime::now_utc();
+    let m = WorkspaceManifest {
+        format: WORKSPACE_FORMAT.into(),
+        version: WORKSPACE_VERSION,
+        app: format!("AndroidEmulator {}", aemu_platform::app_version()),
+        // `finish` sets the id and the origin.
+        id: store.fresh_id()?,
+        name,
+        created: now,
+        updated: now,
+        origin: WorkspaceOrigin::Local,
+        device: None,
+        start_snapshot: None,
+        identity: None,
+        ca_installed: false,
+        proxy: WorkspaceProxy {
+            on: false,
+            upstream: None,
+            accept_invalid_upstream: false,
+            block_quic: true,
+        },
+        traffic: vec![TrafficPart {
+            name: part,
+            saved: now,
+            flows: report.flows as u64,
+            traces: trace_names(&report),
+            bytes,
+        }],
+        captures: Vec::new(),
+        removed_captures: Vec::new(),
+    };
+    let scripts = default_scripts().to_json()?;
+    let m = finish(store, staging, m, src, &scripts, "", None)?;
+    Ok(ImportReport {
+        id: m.id.to_string(),
+        name: m.name,
+        skipped_entries: 0,
+        missing_parts: Vec::new(),
+        notes_cut: false,
+        certificate_dropped: false,
+        from_session: true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::super::bundle::{ExportOptions, export_workspace};
+    use super::super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT};
+    use super::*;
+    use crate::{MatchMode, Rule, RuleSide, RuleTarget};
+    use aemu_platform::AppPaths;
+    use aemu_proxy::{FlowState, NewFlow, Origin, Protocol, Transport};
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use time::OffsetDateTime;
+
+    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+
+    struct Fx {
+        dir: tempfile::TempDir,
+        paths: AppPaths,
+        store: WorkspaceStore,
+    }
+
+    fn fx() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let store = WorkspaceStore::new(&paths);
+        Fx { dir, paths, store }
+    }
+
+    fn plenty(_: &Path) -> std::io::Result<u64> {
+        Ok(1 << 50)
+    }
+
+    fn none_free(_: &Path) -> std::io::Result<u64> {
+        Ok(1024)
+    }
+
+    thread_local! {
+        static FREE_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// Plenty at the first check, then too little.
+    fn runs_out(_: &Path) -> std::io::Result<u64> {
+        let n = FREE_CALLS.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        Ok(if n == 1 { 1 << 50 } else { 1024 })
+    }
+
+    impl Fx {
+        fn path(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn import(&self, src: &Path) -> Result<ImportReport, WorkspaceError> {
+            import_bundle(&self.store, src, &self.paths.tmp, plenty)
+        }
+
+        fn import_capped(
+            &self,
+            src: &Path,
+            caps: &ImportCaps,
+        ) -> Result<ImportReport, WorkspaceError> {
+            import_bundle_with(&self.store, src, &self.paths.tmp, plenty, caps, FREE_EVERY)
+        }
+
+        /// Staging and spill folders in tmp, and half-made workspaces.
+        fn leftovers(&self) -> Vec<String> {
+            let mut v = Vec::new();
+            for dir in [&self.paths.tmp, &self.paths.workspaces] {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if n.starts_with(IMPORT_PREFIX) || n.starts_with('.') {
+                            v.push(n);
+                        }
+                    }
+                }
+            }
+            v
+        }
+
+        fn count(&self) -> usize {
+            self.store.list().len()
+        }
+
+        fn opened(&self, r: &ImportReport) -> (WorkspaceManifest, PathBuf) {
+            let id = WorkspaceId::parse(&r.id).unwrap();
+            (self.store.load(&id).unwrap(), self.store.dir_of(&id))
+        }
+    }
+
+    fn manifest(traffic: &[&str], captures: &[&str]) -> WorkspaceManifest {
+        let now = OffsetDateTime::now_utc();
+        WorkspaceManifest {
+            format: WORKSPACE_FORMAT.into(),
+            version: WORKSPACE_VERSION,
+            app: "AndroidEmulator 1.3.0".into(),
+            id: WorkspaceId::parse("0123456789abcdef").unwrap(),
+            name: "Their assessment".into(),
+            created: now,
+            updated: now,
+            origin: WorkspaceOrigin::Local,
+            device: None,
+            start_snapshot: None,
+            identity: None,
+            ca_installed: false,
+            proxy: WorkspaceProxy {
+                on: true,
+                upstream: None,
+                accept_invalid_upstream: false,
+                block_quic: true,
+            },
+            traffic: traffic
+                .iter()
+                .map(|n| TrafficPart {
+                    name: (*n).into(),
+                    saved: now,
+                    flows: 1,
+                    traces: Vec::new(),
+                    bytes: 999,
+                })
+                .collect(),
+            captures: captures
+                .iter()
+                .map(|n| CapturePart {
+                    name: (*n).into(),
+                    from: "emulator-5554.pcap".into(),
+                    size: 999,
+                    added: now,
+                })
+                .collect(),
+            removed_captures: Vec::new(),
+        }
+    }
+
+    fn json(m: &WorkspaceManifest) -> Vec<u8> {
+        m.to_json().unwrap()
+    }
+
+    /// Writes a zip of `entries` (deflated) at `path`.
+    fn zip_at(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            z.start_file(*name, opts).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    fn traffic_entry(name: &str) -> String {
+        format!("{TRAFFIC_DIR}/{name}.{TRAFFIC_EXT}")
+    }
+
+    fn capture_entry(name: &str) -> String {
+        format!("{CAPTURES_DIR}/{name}.{CAPTURE_EXT}")
+    }
+
+    /// Every file name under `root`, recursively.
+    fn all_names(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let meta = std::fs::symlink_metadata(e.path()).unwrap();
+                if meta.is_dir() {
+                    stack.push(e.path());
+                }
+                out.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        out
+    }
+
+    fn rule(name: &str, find: &str) -> Rule {
+        Rule {
+            name: name.into(),
+            enabled: true,
+            side: RuleSide::Request,
+            target: RuleTarget::HeaderLine,
+            mode: MatchMode::Literal,
+            find: find.into(),
+            replace: "x".into(),
+            scope: String::new(),
+        }
+    }
+
+    /// A session file with `flows` flows at `path`.
+    fn session_file(path: &Path, flows: usize) {
+        let spill = tempfile::tempdir().unwrap();
+        let store =
+            aemu_proxy::FlowStore::new(spill.path().join("s"), aemu_proxy::StoreLimits::default());
+        for i in 0..flows {
+            let id = store.begin(
+                NewFlow {
+                    started: OffsetDateTime::now_utc(),
+                    device: "research_1".into(),
+                    conn: 1,
+                    method: "GET".into(),
+                    scheme: "https".into(),
+                    host: "example.com".into(),
+                    path: format!("/{i}"),
+                    protocol: Some(Protocol::Http1),
+                    transport: Transport::Tcp,
+                    origin: Origin::Device,
+                },
+                vec![],
+            );
+            store.respond(id, 200, vec![]);
+            store.finish(id, FlowState::Complete);
+        }
+        aemu_proxy::save_session(&store, &store.ids(), path, "test").unwrap();
+    }
+
+    /// A local workspace with an identity, rules, notes and parts, exported
+    /// in full to `out.aemuworkspace`.
+    fn exported(f: &Fx) -> (WorkspaceId, PathBuf) {
+        let keys = Arc::new(aemu_platform::MemoryKeyStore::new());
+        let mut certs =
+            aemu_certs::CertStore::open(&f.dir.path().join("certs-store"), keys).unwrap();
+        let ident = certs.create("Lab CA").unwrap();
+        let identity = identity_of(&certs, &ident.to_string()).unwrap();
+        let init = NewWorkspace {
+            device: None,
+            start_snapshot: None,
+            identity,
+            ca_installed: false,
+            proxy: WorkspaceProxy {
+                on: false,
+                upstream: None,
+                accept_invalid_upstream: false,
+                block_quic: true,
+            },
+            scripts: WorkspaceScripts {
+                rules: vec![rule("plain", "a"), rule("aws", AWS)],
+                intercept: crate::InterceptSettings::default(),
+                frida: Vec::new(),
+            },
+        };
+        let m = f.store.create("Assessment", init).unwrap();
+        let folder = f.store.dir_of(&m.id);
+        let session = f.path("s.aemutraffic");
+        session_file(&session, 2);
+        let mut m = f.store.load(&m.id).unwrap();
+        for (name, sub, ext, bytes) in [
+            (
+                "t-one",
+                TRAFFIC_DIR,
+                TRAFFIC_EXT,
+                std::fs::read(&session).unwrap(),
+            ),
+            ("c-one", CAPTURES_DIR, CAPTURE_EXT, vec![1u8; 3000]),
+        ] {
+            let dir = folder.join(sub);
+            aemu_platform::ensure_private_dir(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.{ext}")), &bytes).unwrap();
+            let now = OffsetDateTime::now_utc();
+            if sub == TRAFFIC_DIR {
+                m.traffic.push(TrafficPart {
+                    name: name.into(),
+                    saved: now,
+                    flows: 2,
+                    traces: Vec::new(),
+                    bytes: bytes.len() as u64,
+                });
+            } else {
+                m.captures.push(CapturePart {
+                    name: name.into(),
+                    from: "emulator-5554.pcap".into(),
+                    size: bytes.len() as u64,
+                    added: now,
+                });
+            }
+        }
+        f.store.save_manifest(&m).unwrap();
+        f.store
+            .set_notes(&m.id, "Login flow checked.\n\tTabbed line.")
+            .unwrap();
+        let dest = f.path("out.aemuworkspace");
+        let opts = ExportOptions {
+            traffic: vec!["t-one".into()],
+            captures: vec!["c-one".into()],
+            notes: true,
+            secret_rules: true,
+        };
+        export_workspace(&f.store, &m.id, &opts, &dest, &|_, _| {}).unwrap();
+        (m.id, dest)
+    }
+
+    #[test]
+    fn roundtrip_export_import() {
+        let f = fx();
+        let (old, dest) = exported(&f);
+        let r = f.import(&dest).unwrap();
+        assert_eq!(r.name, "Assessment");
+        assert_eq!(r.skipped_entries, 0);
+        assert!(r.missing_parts.is_empty());
+        assert!(!r.notes_cut && !r.certificate_dropped && !r.from_session);
+        assert_ne!(r.id, old.to_string());
+        let new = WorkspaceId::parse(&r.id).unwrap();
+        let (m, folder) = f.opened(&r);
+        let before = f.store.load(&old).unwrap();
+        assert_eq!(m.traffic, before.traffic);
+        assert_eq!(m.captures, before.captures);
+        assert_eq!(m.identity, before.identity);
+        assert_eq!(m.name, before.name);
+        assert_eq!(m.created, before.created);
+        let old_folder = f.store.dir_of(&old);
+        for rel in [
+            PathBuf::from(TRAFFIC_DIR).join("t-one.aemutraffic"),
+            PathBuf::from(CAPTURES_DIR).join("c-one.pcap"),
+            PathBuf::from("identity.pem"),
+        ] {
+            assert_eq!(
+                std::fs::read(folder.join(&rel)).unwrap(),
+                std::fs::read(old_folder.join(&rel)).unwrap(),
+                "{rel:?}"
+            );
+        }
+        assert_eq!(
+            f.store.scripts(&new).unwrap(),
+            f.store.scripts(&old).unwrap()
+        );
+        assert_eq!(f.store.notes(&new).unwrap(), f.store.notes(&old).unwrap());
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&folder), 0o700);
+            assert_eq!(mode(&folder.join(TRAFFIC_DIR)), 0o700);
+            assert_eq!(mode(&folder.join(CAPTURES_DIR)), 0o700);
+            for name in ["workspace.json", "scripts.json", "notes.md", "identity.pem"] {
+                assert_eq!(mode(&folder.join(name)), 0o600, "{name}");
+            }
+            assert_eq!(
+                mode(&folder.join(TRAFFIC_DIR).join("t-one.aemutraffic")),
+                0o600
+            );
+        }
+        // The imported traffic part opens as a session.
+        let spill = f.paths.tmp.join("check");
+        let (_, loaded) =
+            aemu_proxy::load_session(&folder.join(TRAFFIC_DIR).join("t-one.aemutraffic"), spill)
+                .unwrap();
+        assert_eq!(loaded.flows, 2);
+    }
+
+    #[test]
+    fn newer_version_refused_naming_it() {
+        let f = fx();
+        let mut v: serde_json::Value = serde_json::from_slice(&json(&manifest(&[], &[]))).unwrap();
+        v["version"] = 2.into();
+        let p = f.path("new.aemuworkspace");
+        zip_at(&p, &[("workspace.json", &serde_json::to_vec(&v).unwrap())]);
+        let e = f.import(&p).unwrap_err();
+        assert_eq!(e, WorkspaceError::NewerVersion(2));
+        assert!(e.to_string().contains("newer version"), "{e}");
+        assert!(e.to_string().contains('2'), "{e}");
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn not_a_zip_is_not_a_workspace() {
+        let f = fx();
+        let p = f.path("text.aemuworkspace");
+        std::fs::write(&p, "just some text, not a zip").unwrap();
+        assert_eq!(f.import(&p).unwrap_err(), WorkspaceError::NotAWorkspace);
+        // A zip without a manifest, and one of another format.
+        zip_at(&p, &[("notes.md", b"hello")]);
+        assert_eq!(f.import(&p).unwrap_err(), WorkspaceError::NotAWorkspace);
+        let mut v: serde_json::Value = serde_json::from_slice(&json(&manifest(&[], &[]))).unwrap();
+        v["format"] = "aemu-traffic".into();
+        zip_at(&p, &[("workspace.json", &serde_json::to_vec(&v).unwrap())]);
+        assert_eq!(f.import(&p).unwrap_err(), WorkspaceError::NotAWorkspace);
+        // An empty file, a folder and (on Unix) a link and a FIFO.
+        std::fs::write(&p, b"").unwrap();
+        assert!(f.import(&p).is_err());
+        assert!(f.import(f.dir.path()).is_err());
+        #[cfg(unix)]
+        {
+            let real = f.path("real.aemuworkspace");
+            let (_, dest) = exported(&f);
+            std::fs::rename(&dest, &real).unwrap();
+            let link = f.path("link.aemuworkspace");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(f.import(&link).is_err());
+            let fifo = f.path("fifo.aemuworkspace");
+            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(f.import(&fifo).is_err());
+        }
+        assert_eq!(f.count(), 1, "only the exported workspace");
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn traversal_and_absolute_names_are_skipped() {
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let p = f.path("evil.aemuworkspace");
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                ("../x", b"up"),
+                ("/etc/x", b"abs"),
+                ("C:\\x", b"drive"),
+                ("traffic/t-a/../../x.aemutraffic", b"dots"),
+                ("traffic/../workspace.json", b"{}"),
+            ],
+        );
+        let r = f.import(&p).unwrap();
+        assert_eq!(r.skipped_entries, 5);
+        let names = all_names(f.dir.path());
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "x" || n.contains("x.aemutraffic")),
+            "{names:?}"
+        );
+        let (_, folder) = f.opened(&r);
+        let mut inside = all_names(&folder);
+        inside.sort();
+        assert_eq!(
+            inside,
+            ["notes.md", "scripts.json", "workspace.json"],
+            "only our own files"
+        );
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn unlisted_entry_skipped_and_counted() {
+        let f = fx();
+        let m = json(&manifest(&["t-one"], &[]));
+        let p = f.path("extra.aemuworkspace");
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                (&traffic_entry("t-one"), b"one"),
+                (&traffic_entry("t-two"), b"two"),
+                (&capture_entry("c-one"), b"cap"),
+                ("readme.txt", b"hi"),
+                ("traffic/", b""),
+            ],
+        );
+        let r = f.import(&p).unwrap();
+        assert_eq!(r.skipped_entries, 4);
+        let (m, folder) = f.opened(&r);
+        assert_eq!(m.traffic.len(), 1);
+        assert_eq!(m.traffic[0].bytes, 3, "the size is what was written");
+        assert!(m.captures.is_empty());
+        assert_eq!(all_names(&folder.join(TRAFFIC_DIR)), ["t-one.aemutraffic"]);
+        assert!(!folder.join(CAPTURES_DIR).exists());
+    }
+
+    #[test]
+    fn listed_part_missing_is_dropped_with_note() {
+        let f = fx();
+        let m = json(&manifest(&["t-one", "t-two"], &["c-one"]));
+        let p = f.path("partial.aemuworkspace");
+        zip_at(
+            &p,
+            &[("workspace.json", &m), (&traffic_entry("t-two"), b"two")],
+        );
+        let r = f.import(&p).unwrap();
+        assert_eq!(r.missing_parts, ["t-one", "c-one"]);
+        let (m, _) = f.opened(&r);
+        assert_eq!(
+            m.traffic
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["t-two"]
+        );
+        assert!(m.captures.is_empty());
+    }
+
+    #[test]
+    fn duplicate_entry_names_are_damaged() {
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let p = f.path("dup.aemuworkspace");
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                ("notes.md", b"a"),
+                ("notes.mX", b"b"),
+            ],
+        );
+        let mut bytes = std::fs::read(&p).unwrap();
+        let mut n = 0;
+        for i in 0..bytes.len() - 8 {
+            if &bytes[i..i + 8] == b"notes.mX" {
+                bytes[i + 7] = b'd';
+                n += 1;
+            }
+        }
+        assert_eq!(n, 2, "the local and the central header");
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(
+            matches!(f.import(&p), Err(WorkspaceError::Damaged(_))),
+            "{:?}",
+            f.import(&p)
+        );
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn encrypted_or_unsupported_entries_are_damaged() {
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let p = f.path("odd.aemuworkspace");
+        zip_at(&p, &[("workspace.json", &m), ("notes.md", b"a")]);
+        let clean = std::fs::read(&p).unwrap();
+        // The general purpose flag's encryption bit, and the compression
+        // method (bzip2), in both headers of the second entry.
+        for (field, value) in [(6usize, 0x01u8), (8, 12)] {
+            let mut bytes = clean.clone();
+            let mut patched = 0;
+            for (sig, off) in [(b"PK\x03\x04", 0usize), (b"PK\x01\x02", 2)] {
+                let at: Vec<usize> = (0..bytes.len() - 4)
+                    .filter(|&i| &bytes[i..i + 4] == sig)
+                    .collect();
+                let i = at[1];
+                bytes[i + field + off] |= value;
+                patched += 1;
+            }
+            assert_eq!(patched, 2);
+            std::fs::write(&p, &bytes).unwrap();
+            let e = f.import(&p).unwrap_err();
+            assert!(matches!(e, WorkspaceError::Damaged(_)), "{e:?}");
+        }
+        assert_eq!(f.count(), 0);
+    }
+
+    #[test]
+    fn entry_count_over_cap_refused() {
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let names: Vec<String> = (0..200).map(|i| format!("junk-{i}")).collect();
+        let mut entries: Vec<(&str, &[u8])> = vec![("workspace.json", &m)];
+        entries.extend(names.iter().map(|n| (n.as_str(), &b"x"[..])));
+        let p = f.path("many.aemuworkspace");
+        zip_at(&p, &entries);
+        let e = f.import(&p).unwrap_err();
+        assert!(matches!(e, WorkspaceError::TooLarge(_)), "{e:?}");
+        // Small caps: ten entries over a cap of five.
+        zip_at(&p, &entries[..10]);
+        let caps = ImportCaps {
+            entries: 5,
+            ..ImportCaps::default()
+        };
+        assert!(matches!(
+            f.import_capped(&p, &caps),
+            Err(WorkspaceError::TooLarge(_))
+        ));
+        assert!(f.import(&p).is_ok(), "ten are fine by default");
+    }
+
+    #[test]
+    fn capture_bomb_stops_at_cap() {
+        let f = fx();
+        let m = json(&manifest(&[], &["c-bomb"]));
+        let p = f.path("bomb.aemuworkspace");
+        let zeros = vec![0u8; 8 << 20];
+        zip_at(
+            &p,
+            &[("workspace.json", &m), (&capture_entry("c-bomb"), &zeros)],
+        );
+        assert!(std::fs::metadata(&p).unwrap().len() < 64 * 1024);
+        let caps = ImportCaps {
+            capture: 64 * 1024,
+            ..ImportCaps::default()
+        };
+        let e = f.import_capped(&p, &caps).unwrap_err();
+        assert!(e.to_string().contains("c-bomb"), "{e}");
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+        // A traffic part the same.
+        let m = json(&manifest(&["t-bomb"], &[]));
+        zip_at(
+            &p,
+            &[("workspace.json", &m), (&traffic_entry("t-bomb"), &zeros)],
+        );
+        let caps = ImportCaps {
+            traffic: 64 * 1024,
+            ..ImportCaps::default()
+        };
+        let e = f.import_capped(&p, &caps).unwrap_err();
+        assert!(e.to_string().contains("t-bomb"), "{e}");
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn manifest_over_cap_refused() {
+        let f = fx();
+        let mut m = json(&manifest(&[], &[]));
+        // Valid JSON, 300 KiB of white space.
+        m.extend(std::iter::repeat_n(b' ', 300 * 1024));
+        let p = f.path("big.aemuworkspace");
+        zip_at(&p, &[("workspace.json", &m)]);
+        assert_eq!(
+            f.import(&p).unwrap_err(),
+            WorkspaceError::TooLarge("manifest")
+        );
+        // Scripts over their cap likewise.
+        let mut s = b"{}".to_vec();
+        s.extend(std::iter::repeat_n(b' ', (1 << 20) + 10));
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &json(&manifest(&[], &[]))),
+                ("scripts.json", &s),
+            ],
+        );
+        assert_eq!(
+            f.import(&p).unwrap_err(),
+            WorkspaceError::TooLarge("scripts file")
+        );
+        assert_eq!(f.count(), 0);
+    }
+
+    #[test]
+    fn total_over_cap_refused() {
+        let f = fx();
+        let m = json(&manifest(&["t-one", "t-two"], &[]));
+        let p = f.path("total.aemuworkspace");
+        let part = vec![5u8; 8 * 1024];
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                (&traffic_entry("t-one"), &part),
+                (&traffic_entry("t-two"), &part),
+            ],
+        );
+        let caps = ImportCaps {
+            total: 12 * 1024,
+            ..ImportCaps::default()
+        };
+        assert!(matches!(
+            f.import_capped(&p, &caps),
+            Err(WorkspaceError::TooLarge(_))
+        ));
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn low_disk_stops_and_cleans_staging() {
+        let f = fx();
+        let m = json(&manifest(&[], &["c-one"]));
+        let p = f.path("disk.aemuworkspace");
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                (&capture_entry("c-one"), &[3u8; 5000]),
+            ],
+        );
+        // Too little before anything is written.
+        let e = import_bundle(&f.store, &p, &f.paths.tmp, none_free).unwrap_err();
+        assert!(e.to_string().contains("free"), "{e}");
+        // Enough at first, then running out while the capture is written.
+        FREE_CALLS.with(|c| c.set(0));
+        let e = import_bundle_with(
+            &f.store,
+            &p,
+            &f.paths.tmp,
+            runs_out,
+            &ImportCaps::default(),
+            1024,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("free"), "{e}");
+        assert!(FREE_CALLS.with(Cell::get) >= 2);
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+        // A session file the same.
+        let s = f.path("s.aemutraffic");
+        session_file(&s, 1);
+        assert!(import_session_file(&f.store, &s, &f.paths.tmp, none_free).is_err());
+        assert_eq!(f.count(), 0);
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn identity_pem_mismatch_dropped() {
+        let f = fx();
+        let keys = Arc::new(aemu_platform::MemoryKeyStore::new());
+        let mut certs =
+            aemu_certs::CertStore::open(&f.dir.path().join("certs-store"), keys).unwrap();
+        let a = certs.create("A").unwrap();
+        let b = certs.create("B").unwrap();
+        let (ref_a, pem_a) = identity_of(&certs, &a.to_string()).unwrap().unwrap();
+        let (_, pem_b) = identity_of(&certs, &b.to_string()).unwrap().unwrap();
+        let mut m = manifest(&[], &[]);
+        m.identity = Some(ref_a.clone());
+        let mj = json(&m);
+        let p = f.path("pem.aemuworkspace");
+        // The matching certificate is kept.
+        zip_at(
+            &p,
+            &[("workspace.json", &mj), ("identity.pem", pem_a.as_bytes())],
+        );
+        let r = f.import(&p).unwrap();
+        assert!(!r.certificate_dropped);
+        let (got, folder) = f.opened(&r);
+        assert_eq!(got.identity, Some(ref_a.clone()));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("identity.pem")).unwrap(),
+            pem_a
+        );
+        // Another certificate, two, garbage, one with a key: dropped.
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"; // secret-scan:allow
+        for bad in [
+            pem_b.clone(),
+            format!("{pem_a}{pem_a}"),
+            "not a certificate".to_owned(),
+            format!("{pem_a}{key}"),
+        ] {
+            zip_at(
+                &p,
+                &[("workspace.json", &mj), ("identity.pem", bad.as_bytes())],
+            );
+            let r = f.import(&p).unwrap();
+            assert!(r.certificate_dropped);
+            let (got, folder) = f.opened(&r);
+            assert!(!folder.join("identity.pem").exists());
+            assert_eq!(got.identity, Some(ref_a.clone()), "the reference stays");
+        }
+        // A certificate without an identity in the manifest: dropped.
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &json(&manifest(&[], &[]))),
+                ("identity.pem", pem_a.as_bytes()),
+            ],
+        );
+        let r = f.import(&p).unwrap();
+        assert!(r.certificate_dropped);
+        assert!(!f.opened(&r).1.join("identity.pem").exists());
+    }
+
+    #[test]
+    fn imported_origin_is_ours_not_the_files() {
+        let f = fx();
+        let mut m = manifest(&[], &[]);
+        m.origin = WorkspaceOrigin::Imported {
+            file: "theirs.aemuworkspace".into(),
+            at: OffsetDateTime::UNIX_EPOCH,
+        };
+        m.updated = OffsetDateTime::UNIX_EPOCH;
+        let mut v: serde_json::Value = serde_json::from_slice(&json(&m)).unwrap();
+        // Any value of `removed_captures` is ignored, even an oversize one.
+        v["removed_captures"] = (0..400)
+            .map(|i| serde_json::Value::from(format!("cap-{i}.pcap")))
+            .collect();
+        let p = f.path("Mine.aemuworkspace");
+        zip_at(&p, &[("workspace.json", &serde_json::to_vec(&v).unwrap())]);
+        let start = OffsetDateTime::now_utc();
+        let r = f.import(&p).unwrap();
+        let (got, _) = f.opened(&r);
+        assert_ne!(got.id.as_str(), "0123456789abcdef");
+        assert_eq!(got.id.as_str(), r.id);
+        match got.origin {
+            WorkspaceOrigin::Imported { file, at } => {
+                assert_eq!(file, "Mine.aemuworkspace");
+                assert!(at >= start);
+            }
+            WorkspaceOrigin::Local => panic!("not marked imported"),
+        }
+        assert!(got.updated >= start);
+        assert!(got.removed_captures.is_empty());
+        // A second import of the same file is another workspace.
+        let r2 = f.import(&p).unwrap();
+        assert_ne!(r2.id, r.id);
+        assert_eq!(f.count(), 2);
+    }
+
+    #[test]
+    fn notes_are_cleaned_and_cut() {
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let p = f.path("notes.aemuworkspace");
+        let notes = "Step 1\tok\r\nevil \u{202e}txt.exe\nred \u{1b}[31m\n\u{7f}end";
+        zip_at(
+            &p,
+            &[("workspace.json", &m), ("notes.md", notes.as_bytes())],
+        );
+        let r = f.import(&p).unwrap();
+        assert!(!r.notes_cut);
+        let id = WorkspaceId::parse(&r.id).unwrap();
+        let got = f.store.notes(&id).unwrap();
+        assert_eq!(got, crate::sanitize_text(notes));
+        assert!(got.contains("Step 1\tok\n"), "{got:?}");
+        assert!(!got.contains('\u{202e}') && !got.contains('\u{1b}') && !got.contains('\r'));
+        // Invalid UTF-8 is decoded lossily; long notes are cut at the cap.
+        let mut bytes = b"caf\xff ".to_vec();
+        bytes.extend("é".repeat(400).as_bytes());
+        zip_at(&p, &[("workspace.json", &m), ("notes.md", &bytes)]);
+        let caps = ImportCaps {
+            notes: 101,
+            ..ImportCaps::default()
+        };
+        let r = f.import_capped(&p, &caps).unwrap();
+        assert!(r.notes_cut);
+        let got = f.store.notes(&WorkspaceId::parse(&r.id).unwrap()).unwrap();
+        assert!(got.len() <= 101, "{}", got.len());
+        assert!(got.starts_with("caf\u{fffd} é"), "{got:?}");
+        // Over the default cap.
+        let big = "abcdefghi\n".repeat(MAX_NOTES_BYTES / 10 + 500);
+        zip_at(&p, &[("workspace.json", &m), ("notes.md", big.as_bytes())]);
+        let r = f.import(&p).unwrap();
+        assert!(r.notes_cut);
+        let got = f.store.notes(&WorkspaceId::parse(&r.id).unwrap()).unwrap();
+        assert_eq!(got.len(), MAX_NOTES_BYTES);
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let f = fx();
+        let p = f.path("random.aemuworkspace");
+        let mut seed = 0x5eed_1234_abcd_ef01u64;
+        for i in 0..2000 {
+            let len = (xorshift(&mut seed) % 8193) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| xorshift(&mut seed) as u8).collect();
+            // Some start like a zip, some end like one.
+            if i % 3 == 0 && bytes.len() > 4 {
+                bytes[..4].copy_from_slice(b"PK\x03\x04");
+            }
+            if i % 5 == 0 && bytes.len() > 22 {
+                let at = bytes.len() - 22;
+                bytes[at..at + 4].copy_from_slice(b"PK\x05\x06");
+            }
+            std::fs::write(&p, &bytes).unwrap();
+            let _ = f.import(&p);
+        }
+        // Byte mutations of a valid bundle.
+        let m = json(&manifest(&["t-one"], &["c-one"]));
+        zip_at(
+            &p,
+            &[
+                ("workspace.json", &m),
+                ("scripts.json", b"{\"rules\":[]}"),
+                ("notes.md", b"notes"),
+                (&traffic_entry("t-one"), &[7u8; 700]),
+                (&capture_entry("c-one"), &[9u8; 900]),
+            ],
+        );
+        let valid = std::fs::read(&p).unwrap();
+        assert!(f.import(&p).is_ok());
+        for _ in 0..400 {
+            let mut bytes = valid.clone();
+            let flips = 1 + xorshift(&mut seed) % 8;
+            for _ in 0..flips {
+                let at = (xorshift(&mut seed) % bytes.len() as u64) as usize;
+                bytes[at] = xorshift(&mut seed) as u8;
+            }
+            std::fs::write(&p, &bytes).unwrap();
+            let _ = f.import(&p);
+        }
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+    }
+
+    #[test]
+    fn session_file_becomes_unlinked_workspace() {
+        let f = fx();
+        let src = f.path("Bank app.aemutraffic");
+        session_file(&src, 2);
+        let r = import_session_file(&f.store, &src, &f.paths.tmp, plenty).unwrap();
+        assert!(r.from_session);
+        assert_eq!(r.name, "Bank app");
+        assert_eq!(r.skipped_entries, 0);
+        let (m, folder) = f.opened(&r);
+        assert!(m.device.is_none() && m.identity.is_none() && m.start_snapshot.is_none());
+        assert!(!m.proxy.on);
+        assert!(matches!(
+            m.origin,
+            WorkspaceOrigin::Imported { ref file, .. } if file == "Bank app.aemutraffic"
+        ));
+        assert_eq!(m.traffic.len(), 1);
+        let part = &m.traffic[0];
+        assert!(is_part_name(&part.name, 't'));
+        assert_eq!(part.flows, 2);
+        let copy = folder
+            .join(TRAFFIC_DIR)
+            .join(format!("{}.{TRAFFIC_EXT}", part.name));
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&src).unwrap());
+        assert_eq!(part.bytes, std::fs::metadata(&src).unwrap().len());
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+        // A name that looks like a secret is not used.
+        let src = f.path(&format!("{AWS}.aemutraffic"));
+        session_file(&src, 1);
+        let r = import_session_file(&f.store, &src, &f.paths.tmp, plenty).unwrap();
+        assert_eq!(r.name, "Imported traffic");
+        let (m, _) = f.opened(&r);
+        assert!(matches!(
+            m.origin,
+            WorkspaceOrigin::Imported { ref file, .. } if file.is_empty()
+        ));
+    }
+
+    #[test]
+    fn damaged_session_file_refused() {
+        let f = fx();
+        let src = f.path("broken.aemutraffic");
+        std::fs::write(&src, "not a session").unwrap();
+        assert!(import_session_file(&f.store, &src, &f.paths.tmp, plenty).is_err());
+        // A workspace bundle under a traffic name is not a session either.
+        let (_, bundle) = exported(&f);
+        std::fs::copy(&bundle, &src).unwrap();
+        assert!(import_session_file(&f.store, &src, &f.paths.tmp, plenty).is_err());
+        assert_eq!(f.count(), 1, "only the exported workspace");
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+    }
+
+    #[test]
+    fn other_extension_refused() {
+        let f = fx();
+        let (_, bundle) = exported(&f);
+        for name in ["w.zip", "w", "w.aemuworkspace.txt"] {
+            let p = f.path(name);
+            std::fs::copy(&bundle, &p).unwrap();
+            let e = import_file(&f.store, &p, &f.paths.tmp, plenty).unwrap_err();
+            assert!(matches!(e, WorkspaceError::Refused(_)), "{e:?}");
+        }
+        assert_eq!(f.count(), 1);
+        // By extension, in any case.
+        let p = f.path("W.AemuWorkspace");
+        std::fs::copy(&bundle, &p).unwrap();
+        assert!(
+            !import_file(&f.store, &p, &f.paths.tmp, plenty)
+                .unwrap()
+                .from_session
+        );
+        let s = f.path("Upper.AEMUTRAFFIC");
+        session_file(&s, 1);
+        assert!(
+            import_file(&f.store, &s, &f.paths.tmp, plenty)
+                .unwrap()
+                .from_session
+        );
+    }
+
+    /// Waits up to 10 s for an event `pick` accepts.
+    async fn wait_for<T>(
+        events: &std::sync::mpsc::Receiver<crate::Event>,
+        mut pick: impl FnMut(crate::Event) -> Option<T>,
+    ) -> T {
+        for _ in 0..1000 {
+            while let Ok(e) = events.try_recv() {
+                if let Some(t) = pick(e) {
+                    return t;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no such event");
+    }
+
+    #[tokio::test]
+    async fn import_command_answers_with_report_and_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let (core, events) = crate::test_core(paths);
+        let src = dir.path().join("Bank app.aemutraffic");
+        session_file(&src, 1);
+        crate::workspace::handle(&core, crate::WorkspaceCommand::Import(src));
+        let report = wait_for(&events, |e| match e {
+            crate::Event::WorkspaceImported(r) => Some(r),
+            crate::Event::Error(e) => panic!("{e:?}"),
+            _ => None,
+        })
+        .await;
+        assert!(report.from_session);
+        assert_eq!(report.name, "Bank app");
+        let list = wait_for(&events, |e| match e {
+            crate::Event::Workspaces(list) => Some(list),
+            _ => None,
+        })
+        .await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, report.id);
+        assert!(list[0].imported);
+        // Another kind of file is refused with an error.
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, "x").unwrap();
+        crate::workspace::handle(&core, crate::WorkspaceCommand::Import(other));
+        let e = wait_for(&events, |e| match e {
+            crate::Event::Error(e) => Some(e),
+            _ => None,
+        })
+        .await;
+        assert_eq!(e.title, "Couldn't import the workspace");
+        // `Debug` names no path.
+        let cmd = crate::WorkspaceCommand::Import("/Users/someone/Bank.aemuworkspace".into());
+        assert!(!format!("{cmd:?}").contains("Bank"));
+    }
+}

@@ -25,6 +25,7 @@ pub use device::{
 };
 pub use export::{
     ExportPassword, PASSWORD_MIN_CHARS, PKCS12_WARNING, PublicFormat, export_pkcs12, export_public,
+    pem_fingerprint,
 };
 pub use hash::subject_hash_old;
 pub use identity::{CaKey, Identity, IdentityId, IdentityStatus, NAME_MAX_CHARS, check_name};

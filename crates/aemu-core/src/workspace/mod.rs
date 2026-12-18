@@ -4,6 +4,7 @@
 //! folders; this module answers the UI's workspace commands.
 
 mod bundle;
+mod import;
 mod model;
 mod parts;
 mod store;
@@ -19,6 +20,7 @@ use crate::Event;
 use crate::state::{Core, SharedCore, uerr};
 
 pub use bundle::{ExportOptions, ExportPreview};
+pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
 pub(crate) use parts::flows_changed;
 pub use parts::{SaveReport, UnsavedCounts};
@@ -102,6 +104,10 @@ pub enum WorkspaceCommand {
         options: ExportOptions,
         dest: PathBuf,
     },
+    /// Import the file `src` as a new workspace, by its extension: a
+    /// bundle (`.aemuworkspace`) or a traffic recording (`.aemutraffic`)
+    /// (answered with `Event::WorkspaceImported`, then `Event::Workspaces`).
+    Import(PathBuf),
 }
 
 /// Notes text in an event: `Debug` shows its length only.
@@ -191,6 +197,10 @@ impl fmt::Debug for WorkspaceCommand {
                 .field("notes", &options.notes)
                 .field("secret_rules", &options.secret_rules)
                 .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
+                .finish(),
+            WorkspaceCommand::Import(src) => f
+                .debug_tuple("Import")
+                .field(&format!("<{} bytes>", src.as_os_str().len()))
                 .finish(),
         }
     }
@@ -366,6 +376,14 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
                 path,
             });
             return Ok(());
+        }
+        WorkspaceCommand::Import(src) => {
+            let report = blocking(core, move |c| {
+                import::import_file(&c.workspaces, &src, &c.paths.tmp, aemu_platform::free_space)
+            })
+            .await
+            .map_err(|e| werr("Couldn't import the workspace", &e))?;
+            core.emit(Event::WorkspaceImported(report));
         }
     }
     emit_list(core).await;

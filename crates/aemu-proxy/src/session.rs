@@ -886,6 +886,27 @@ fn check_end_records<R: Read + Seek>(r: &mut R, caps: &Caps) -> Result<(), Sessi
     Ok(())
 }
 
+/// The end-record check `load_session` runs before the zip crate sees a
+/// file, for other readers of hostile zips: refuses (`TooLarge`) a file
+/// over `file` bytes, an end record declaring more than `entries` entries
+/// or a central directory over `directory` bytes, and (`NotASession`) a
+/// zip64 locator that does not point at a plain zip64 record right before
+/// it. Bounded reads only; leaves `r` at the start.
+pub fn check_zip_end_records<R: Read + Seek>(
+    r: &mut R,
+    file: u64,
+    entries: usize,
+    directory: u64,
+) -> Result<(), SessionError> {
+    let caps = Caps {
+        entries,
+        directory,
+        file,
+        ..Caps::default()
+    };
+    check_end_records(r, &caps)
+}
+
 fn load_from<R: Read + Seek>(
     reader: R,
     spill_dir: PathBuf,

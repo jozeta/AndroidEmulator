@@ -284,7 +284,7 @@ pub(super) fn read_capped(
 /// Writes `dir/name` atomically: a new owner-only temporary file, synced,
 /// then renamed over the name. A link (or anything but a file) under the
 /// name is refused; a link under the temporary name makes the create fail.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), WorkspaceError> {
+pub(super) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), WorkspaceError> {
     plain_dir(dir)?;
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {
@@ -317,7 +317,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), WorkspaceErr
 
 /// The longest prefix of `text` of at most `max` bytes ending on a
 /// character boundary, and whether anything was cut.
-fn cut_at(text: &str, max: usize) -> (&str, bool) {
+pub(super) fn cut_at(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
         return (text, false);
     }
@@ -328,7 +328,7 @@ fn cut_at(text: &str, max: usize) -> (&str, bool) {
     (text.get(..end).unwrap_or_default(), true)
 }
 
-fn default_scripts() -> WorkspaceScripts {
+pub(super) fn default_scripts() -> WorkspaceScripts {
     WorkspaceScripts {
         rules: Vec::new(),
         intercept: crate::InterceptSettings::default(),
@@ -440,6 +440,57 @@ impl WorkspaceStore {
         write_atomic(&folder, MANIFEST_FILE, &bytes)
     }
 
+    /// Whether `id` is used here, by a workspace or one being made.
+    fn id_taken(&self, id: &WorkspaceId) -> bool {
+        std::fs::symlink_metadata(self.dir_of(id)).is_ok()
+            || std::fs::symlink_metadata(self.creating_dir(id)).is_ok()
+    }
+
+    fn creating_dir(&self, id: &WorkspaceId) -> PathBuf {
+        self.dir.join(format!("{CREATING_PREFIX}{id}"))
+    }
+
+    /// A new random id no workspace here uses; makes the store folder
+    /// (owner-only) when it is missing.
+    pub(super) fn fresh_id(&self) -> Result<WorkspaceId, WorkspaceError> {
+        ensure_private_dir(&self.dir).map_err(|e| io(&e))?;
+        plain_dir(&self.dir)?;
+        let mut id = WorkspaceId::random()?;
+        for _ in 0..4 {
+            if !self.id_taken(&id) {
+                break;
+            }
+            id = WorkspaceId::random()?;
+        }
+        Ok(id)
+    }
+
+    /// Moves `staged`, a complete workspace folder made elsewhere in the
+    /// data folder (an import's, holding the manifest of `id`), into the
+    /// store: renamed to `.creating-<id>`, then into place, as `create`
+    /// does. On an error `.creating-<id>` is removed; `staged` is the
+    /// caller's to remove when it is still there.
+    pub(super) fn adopt(&self, staged: &Path, id: &WorkspaceId) -> Result<(), WorkspaceError> {
+        plain_dir(&self.dir)?;
+        plain_dir(staged)?;
+        let _turn = self.lock(id)?;
+        let exists = || WorkspaceError::Busy("That workspace already exists".into());
+        if self.id_taken(id) {
+            return Err(exists());
+        }
+        let creating = self.creating_dir(id);
+        std::fs::rename(staged, &creating).map_err(|e| io(&e))?;
+        let placed = if std::fs::symlink_metadata(self.dir_of(id)).is_ok() {
+            Err(exists())
+        } else {
+            std::fs::rename(&creating, self.dir_of(id)).map_err(|e| io(&e))
+        };
+        if placed.is_err() && plain_dir(&creating).is_ok() {
+            let _ = std::fs::remove_dir_all(&creating);
+        }
+        placed
+    }
+
     /// Makes a workspace named `name` (checked by `check_name`). It is
     /// built in `.creating-<id>` and renamed into place when complete, so
     /// the list never sees half of one.
@@ -463,20 +514,7 @@ impl WorkspaceStore {
             }
             None => None,
         };
-        ensure_private_dir(&self.dir).map_err(|e| io(&e))?;
-        plain_dir(&self.dir)?;
-        let mut id = WorkspaceId::random()?;
-        for _ in 0..4 {
-            let taken = |id: &WorkspaceId| {
-                std::fs::symlink_metadata(self.dir_of(id)).is_ok()
-                    || std::fs::symlink_metadata(self.dir.join(format!("{CREATING_PREFIX}{id}")))
-                        .is_ok()
-            };
-            if !taken(&id) {
-                break;
-            }
-            id = WorkspaceId::random()?;
-        }
+        let id = self.fresh_id()?;
         let now = OffsetDateTime::now_utc();
         let manifest = WorkspaceManifest {
             format: WORKSPACE_FORMAT.into(),
@@ -500,7 +538,7 @@ impl WorkspaceStore {
         let manifest_bytes = manifest.to_json()?;
         let scripts_bytes = init.scripts.to_json()?;
         let _turn = self.lock(&id)?;
-        let stage = self.dir.join(format!("{CREATING_PREFIX}{id}"));
+        let stage = self.creating_dir(&id);
         let made = (|| {
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
