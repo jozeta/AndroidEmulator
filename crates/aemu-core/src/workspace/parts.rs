@@ -368,7 +368,10 @@ impl Drop for Made {
 
 /// Takes workspace `id`'s turn, waiting up to [`TURN_WAIT`] for a short
 /// change (a notes save, a rename) to end.
-fn turn<'a>(store: &'a WorkspaceStore, id: &WorkspaceId) -> Result<BusyGuard<'a>, WorkspaceError> {
+pub(super) fn turn<'a>(
+    store: &'a WorkspaceStore,
+    id: &WorkspaceId,
+) -> Result<BusyGuard<'a>, WorkspaceError> {
     let until = Instant::now() + TURN_WAIT;
     loop {
         match store.lock(id) {

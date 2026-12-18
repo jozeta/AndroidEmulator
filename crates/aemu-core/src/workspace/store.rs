@@ -269,7 +269,7 @@ fn read_prefix(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, WorkspaceError>
 }
 
 /// A whole plain file of at most `cap` bytes (`TooLarge(what)` beyond).
-fn read_capped(
+pub(super) fn read_capped(
     path: &Path,
     cap: u64,
     what: &'static str,

@@ -38,6 +38,8 @@ toml = { workspace = true }
 tracing = { workspace = true }
 # Wipes `SecretText` (already in the graph through aemu-frida).
 zeroize = { workspace = true }
+# Workspace bundles; already in the graph through aemu-proxy.
+zip = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -45,8 +47,6 @@ libc = { workspace = true }
 [dev-dependencies]
 aemu-testkit = { path = "../aemu-testkit" }
 reqwest = { workspace = true }
-# Test APKs are built with `zip::ZipWriter`.
-zip = { workspace = true }
 # Paused time for the coalescing test (a tokio feature, no new crate).
 tokio = { workspace = true, features = ["test-util"] }
 

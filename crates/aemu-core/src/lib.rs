@@ -223,13 +223,13 @@ pub use ui_state::{
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
 pub use workspace::{
-    BUNDLE_EXT, CapturePart, DeviceRef, FridaPlanEntry, IdentityRef, MAX_CAPTURE_PARTS,
-    MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
-    MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace,
-    NotesText, SaveReport, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT,
-    WORKSPACE_VERSION, WorkspaceCommand, WorkspaceError, WorkspaceId, WorkspaceManifest,
-    WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary,
-    check_name as check_workspace_name, is_part_name, is_snapshot_name,
+    BUNDLE_EXT, CapturePart, DeviceRef, ExportOptions, ExportPreview, FridaPlanEntry, IdentityRef,
+    MAX_CAPTURE_PARTS, MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES,
+    MAX_NOTES_BYTES, MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES,
+    NewWorkspace, NotesText, SaveReport, StoredWorkspace, TrafficPart, UnsavedCounts,
+    WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand, WorkspaceError, WorkspaceId,
+    WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore,
+    WorkspaceSummary, check_name as check_workspace_name, is_part_name, is_snapshot_name,
 };
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
@@ -594,6 +594,19 @@ pub enum Event {
     WorkspaceUnsaved {
         device: String,
         counts: UnsavedCounts,
+    },
+    /// What an export of workspace `id` would hold (after
+    /// `WorkspaceCommand::ExportPreview`).
+    WorkspaceExportPreview {
+        id: String,
+        preview: ExportPreview,
+    },
+    /// How far an export of workspace `id` has got, in bytes (every 64 MiB
+    /// and at the end).
+    WorkspaceProgress {
+        id: String,
+        done: u64,
+        total: u64,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.

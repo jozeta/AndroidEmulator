@@ -3,6 +3,7 @@
 //! move one between machines. `model` is the data model, `store` keeps the
 //! folders; this module answers the UI's workspace commands.
 
+mod bundle;
 mod model;
 mod parts;
 mod store;
@@ -17,6 +18,7 @@ use time::OffsetDateTime;
 use crate::Event;
 use crate::state::{Core, SharedCore, uerr};
 
+pub use bundle::{ExportOptions, ExportPreview};
 pub use model::*;
 pub(crate) use parts::flows_changed;
 pub use parts::{SaveReport, UnsavedCounts};
@@ -89,6 +91,16 @@ pub enum WorkspaceCommand {
     OpenTraffic {
         id: String,
         part: String,
+    },
+    /// What an export of workspace `id` would hold (answered with
+    /// `Event::WorkspaceExportPreview`).
+    ExportPreview(String),
+    /// Export workspace `id` to the new file `dest` (answered with
+    /// `Event::WorkspaceProgress`, then `Event::Saved`).
+    Export {
+        id: String,
+        options: ExportOptions,
+        dest: PathBuf,
     },
 }
 
@@ -167,6 +179,18 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("OpenTraffic")
                 .field("id", &len(id))
                 .field("part", &len(part))
+                .finish(),
+            WorkspaceCommand::ExportPreview(id) => {
+                f.debug_tuple("ExportPreview").field(&len(id)).finish()
+            }
+            WorkspaceCommand::Export { id, options, dest } => f
+                .debug_struct("Export")
+                .field("id", &len(id))
+                .field("traffic", &options.traffic.len())
+                .field("captures", &options.captures.len())
+                .field("notes", &options.notes)
+                .field("secret_rules", &options.secret_rules)
+                .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
                 .finish(),
         }
     }
@@ -309,6 +333,37 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
                 skipped: report.skipped + traces.left_out,
                 traces: traces.traces,
                 trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
+            });
+            return Ok(());
+        }
+        WorkspaceCommand::ExportPreview(id) => {
+            let preview = blocking(core, {
+                let id = id.clone();
+                move |c| bundle::export_preview(&c.workspaces, &parse_id(&id)?, &c.paths.avd_home)
+            })
+            .await
+            .map_err(|e| werr("Couldn't prepare the export", &e))?;
+            core.emit(Event::WorkspaceExportPreview { id, preview });
+            return Ok(());
+        }
+        WorkspaceCommand::Export { id, options, dest } => {
+            let path = dest.clone();
+            blocking(core, move |c| {
+                let wid = parse_id(&id)?;
+                let progress = |done, total| {
+                    c.emit(Event::WorkspaceProgress {
+                        id: id.clone(),
+                        done,
+                        total,
+                    });
+                };
+                bundle::export_workspace(&c.workspaces, &wid, &options, &dest, &progress)
+            })
+            .await
+            .map_err(|e| werr("Couldn't export the workspace", &e))?;
+            core.emit(Event::Saved {
+                what: "Workspace".into(),
+                path,
             });
             return Ok(());
         }
