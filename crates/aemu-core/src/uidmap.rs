@@ -73,7 +73,11 @@
 //! a device socket there. Ownerless sockets don't block it. A read of a new
 //! run (a snapshot load or a reboot) proves nothing for an accept from an
 //! earlier run, neither the first read of that run nor any later one: each
-//! accept keeps the run it was taken in. Reads that disagree (or
+//! accept keeps the run it was taken in (the device's generation as the
+//! accept arrived, even when no read has succeeded yet). The generation
+//! moves only once the snapshot load has returned, so an accept or a read
+//! in the moment between the restore and that bump still carries the old
+//! run; that gap is not closed here. Reads that disagree (or
 //! show no such socket) make it `unknown`, as does a window rule naming
 //! another uid. A connection that ended first is never proven: a socket
 //! already closed shows no owner, and another app's short connection looks
@@ -514,6 +518,9 @@ pub(crate) trait Guest {
     /// Whether the device's side of accepted connection `conn` is open with
     /// nothing from it waiting at the proxy now (no byte, close or reset).
     fn device_side_open(&self, conn: u64) -> bool;
+    /// The device's run when accepted connection `conn` was taken (its
+    /// generation as the accept arrived), if known.
+    fn accept_run(&self, conn: u64) -> Option<u64>;
     /// For each accept: whether its other end (`client` to `local`) is a
     /// socket of the device's emulator process now (`None`: can't tell).
     /// Never on the proxy's path: the mapper waits for it.
@@ -544,11 +551,10 @@ struct Pending {
     /// with when that read completed (at most [`MAX_CLUES`]).
     clues: Vec<(Instant, Clue)>,
     tie: Tie,
-    /// The device's run read last when it was accepted (`None`: before the
-    /// first read, which sets it). Only reads of that run give it clues: a
-    /// later run's tables can't hold its socket. An accept taken just after
-    /// a load, before its new run was read, gets no proof (never a wrong
-    /// one).
+    /// The device's run when it was accepted ([`Guest::accept_run`]; when
+    /// that isn't known, the run read last, and before any read the first
+    /// read's). Only reads of that run give it clues: a later run's tables
+    /// can't hold its socket.
     run: Option<u64>,
 }
 
@@ -643,7 +649,7 @@ impl DeviceMapper {
                 at: e.at,
                 clues: Vec::new(),
                 tie,
-                run: self.run,
+                run: guest.accept_run(e.conn).or(self.run),
             });
         }
         if !events.is_empty() {
@@ -1121,6 +1127,10 @@ mod tests {
         fn device_side_open(&self, conn: u64) -> bool {
             self.open.contains(&conn)
         }
+        /// The fake's run when the accept is taken.
+        fn accept_run(&self, _conn: u64) -> Option<u64> {
+            Some(self.run)
+        }
         async fn owned_by_device(&mut self, events: &[AcceptEvent]) -> Vec<Option<bool>> {
             events
                 .iter()
@@ -1502,6 +1512,9 @@ mod tests {
         fn device_side_open(&self, conn: u64) -> bool {
             !self.ended.contains(&conn)
         }
+        fn accept_run(&self, _conn: u64) -> Option<u64> {
+            Some(3)
+        }
         async fn owned_by_device(&mut self, events: &[AcceptEvent]) -> Vec<Option<bool>> {
             vec![self.tied.then_some(true); events.len()]
         }
@@ -1818,6 +1831,31 @@ mod tests {
         g.owned = [(1, true)].into();
         let mut m = mapper(t);
         let mut out = rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
+        g.run = 2;
+        g.sockets = vec![to_proxy(50001, 10191)];
+        for (conn, at) in [(2, ms(t, 300)), (3, ms(t, 600))] {
+            g.clock = at;
+            out.extend(rt.block_on(m.accept(&mut g, &[accept(conn, at)], at)));
+        }
+        out.extend(rt.block_on(m.settle(&mut g, t + WINDOW)));
+        assert_eq!(g.socket_reads, 3);
+        assert_eq!(out, [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn an_accept_keeps_its_run_when_the_first_read_fails_across_a_load() {
+        // Re-review: the mapper's very first read fails, a snapshot load
+        // completes, and only then is the device read. Notes' connection
+        // (1, tied, open) is of the run before the load: the restored
+        // tables (chat's burst, 2 and 3) must give it no clue.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[1, 2, 3]);
+        g.owned = [(1, true)].into();
+        g.fail = true;
+        let mut m = DeviceMapper::new();
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
+        g.fail = false;
         g.run = 2;
         g.sockets = vec![to_proxy(50001, 10191)];
         for (conn, at) in [(2, ms(t, 300)), (3, ms(t, 600))] {

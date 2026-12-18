@@ -2092,9 +2092,14 @@ pub(crate) async fn accept_worker(core: SharedCore) {
     let Some(mut rx) = rx else { return };
     let weak = Arc::downgrade(&core);
     drop(core);
-    let mut mappers: HashMap<String, (tokio::sync::mpsc::Sender<AcceptEvent>, BlindSince)> =
+    let mut mappers: HashMap<String, (tokio::sync::mpsc::Sender<Stamped>, BlindSince)> =
         HashMap::new();
     while let Some(event) = rx.recv().await {
+        // The device's run as the accept arrives, before any wait: a
+        // snapshot load after it is another run (see `uidmap`).
+        let run = weak
+            .upgrade()
+            .and_then(|c| c.live().get(&event.device).map(|l| l.generation));
         let (tx, blind) = mappers.entry(event.device.clone()).or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(ACCEPTS_PER_DEVICE);
             // The engine's slot for the device: its listeners and this
@@ -2113,7 +2118,7 @@ pub(crate) async fn accept_worker(core: SharedCore) {
             (tx, blind)
         });
         let at = event.at;
-        if tx.try_send(event).is_err() {
+        if tx.try_send((event, run)).is_err() {
             // Its device socket has no accept to be counted against: the
             // mapper sees the mark before its next decision.
             blind.mark(at);
@@ -2122,13 +2127,16 @@ pub(crate) async fn accept_worker(core: SharedCore) {
     }
 }
 
+/// An accept with the device's run when it arrived.
+type Stamped = (AcceptEvent, Option<u64>);
+
 /// Maps one device's accepts in batches: one read of the device (when the
 /// gate allows) for everything waiting; each accept is decided once its
 /// window has passed.
 async fn map_device(
     core: std::sync::Weak<crate::state::Core>,
     device: String,
-    mut rx: tokio::sync::mpsc::Receiver<AcceptEvent>,
+    mut rx: tokio::sync::mpsc::Receiver<Stamped>,
     blind: BlindSince,
 ) {
     let mut mapper = crate::uidmap::DeviceMapper::new();
@@ -2160,15 +2168,21 @@ async fn map_device(
                 .ok()
                 .map(|a| a.meta.kind == DeviceKind::Research);
         }
+        let runs: HashMap<u64, u64> = batch
+            .iter()
+            .filter_map(|(e, run)| Some((e.conn, (*run)?)))
+            .collect();
+        let events: Vec<AcceptEvent> = batch.into_iter().map(|(e, _)| e).collect();
         let mut guest = DeviceGuest {
             core: &core,
             device: &device,
             research: research.unwrap_or(false),
             blind: &blind,
+            runs: &runs,
         };
         let store = Arc::clone(&core.proxy.live);
         let now = std::time::Instant::now();
-        crate::uidmap::map_accepts(&mut mapper, &mut guest, &store, &device, &batch, now).await;
+        crate::uidmap::map_accepts(&mut mapper, &mut guest, &store, &device, &events, now).await;
     }
 }
 
@@ -2179,6 +2193,8 @@ struct DeviceGuest<'a> {
     research: bool,
     /// The device's slot of connections the mapper was never told about.
     blind: &'a BlindSince,
+    /// The device's run as each accept of this batch arrived.
+    runs: &'a HashMap<u64, u64>,
 }
 
 impl crate::uidmap::Guest for DeviceGuest<'_> {
@@ -2225,6 +2241,10 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
 
     fn device_side_open(&self, conn: u64) -> bool {
         self.core.proxy.engine.device_side_open(conn)
+    }
+
+    fn accept_run(&self, conn: u64) -> Option<u64> {
+        self.runs.get(&conn).copied()
     }
 
     /// Looked up among the sockets of the emulator process the device runs
