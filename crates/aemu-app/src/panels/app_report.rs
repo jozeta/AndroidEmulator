@@ -105,8 +105,11 @@ pub struct ReportView {
     hl: Arc<Highlighter>,
     marks: TextMarks,
     /// A jump's section, opened (with the header over it) in the next pass
-    /// that draws the report.
+    /// that draws the report; dropped if the report fails.
     pub pending_section: Option<ReportSection>,
+    /// A jump opens the header once (the user can fold it again while the
+    /// report loads).
+    open_header: bool,
 }
 
 impl ReportView {
@@ -120,6 +123,7 @@ impl ReportView {
     pub fn open_section(&mut self, section: ReportSection) {
         self.manifest = None;
         self.pending_section = Some(section);
+        self.open_header = true;
     }
 
     /// The report, once it has arrived.
@@ -155,6 +159,7 @@ impl ReportView {
             hl: Arc::new(Highlighter::empty()),
             marks: TextMarks::default(),
             pending_section: None,
+            open_header: false,
         }
     }
 
@@ -201,6 +206,7 @@ impl ReportView {
     pub fn failed(&mut self, id: u64, error: UserError) {
         if self.loading() && id == self.request {
             self.state = ReportState::Failed(error);
+            self.pending_section = None;
         }
     }
 }
@@ -541,7 +547,7 @@ fn package_rows(r: &AppReport) -> Vec<(&'static str, String)> {
 /// The report's text per section for the highlight words: every line the
 /// section shows, cleaned as it is shown, one text per section (at most
 /// the matcher's 1 MiB).
-pub fn section_texts(r: &AppReport) -> Vec<(ReportSection, String)> {
+pub fn section_texts(r: &AppReport) -> [(ReportSection, String); REPORT_SECTIONS] {
     let mut manifest: Vec<String> = manifest_rows(r)
         .into_iter()
         .map(|(label, value)| format!("{label}: {value}"))
@@ -566,13 +572,17 @@ pub fn section_texts(r: &AppReport) -> Vec<(ReportSection, String)> {
         .collect();
     package.extend(p.oddities.iter().map(|o| clean(o, NOTE_LIMIT)));
     package.extend(p.largest.iter().map(|e| clean(&e.name, NAME_LIMIT)));
-    vec![
+    [
         (ReportSection::Manifest, joined(manifest)),
         (ReportSection::Permissions, joined(permissions)),
         (ReportSection::Exported, joined(exported)),
         (ReportSection::Package, joined(package)),
     ]
 }
+
+/// Sections [`section_texts`] gives: an app's list has at most one entry
+/// per section and word.
+pub const REPORT_SECTIONS: usize = 4;
 
 /// A note as shown: "Warning: …" or "Note: …".
 fn note_text(n: &Note) -> String {
@@ -609,16 +619,22 @@ fn marked(
 // ---- Drawing ------------------------------------------------------------
 
 /// The sections under one header "App analysis": asks for the analysis the
-/// first time the header is open.
-pub fn show_report_sections(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Command>) {
+/// first time the header is open. Gives the header's id.
+pub fn show_report_sections(
+    ui: &mut Ui,
+    view: &mut ReportView,
+    out: &mut Vec<Command>,
+) -> egui::Id {
     let salt = format!("{:?}", view.source);
-    // A jump opens the header (and then its section).
-    let jump = view.pending_section.is_some().then_some(true);
+    // A jump opens the header once (and its section when the report shows).
+    let jump = std::mem::take(&mut view.open_header).then_some(true);
     CollapsingHeader::new("App analysis")
         .id_salt(("app-report", salt))
         .default_open(view.default_open)
         .open(jump)
-        .show(ui, |ui| show_report_body(ui, view, out));
+        .show(ui, |ui| show_report_body(ui, view, out))
+        .header_response
+        .id
 }
 
 /// The sections themselves, without the header (a file's own window).
@@ -1348,7 +1364,9 @@ pub(crate) mod tests {
         let ctx = egui::Context::default();
         let mut shown = vec![];
         for _ in 0..3 {
-            shown = run(&ctx, |ui| show_report_sections(ui, view, out));
+            shown = run(&ctx, |ui| {
+                show_report_sections(ui, view, out);
+            });
         }
         shown
     }
@@ -1744,7 +1762,9 @@ pub(crate) mod tests {
         let mut out = vec![];
         let (mut texts, mut marked) = (vec![], vec![]);
         for _ in 0..3 {
-            let mut o = ctx.run_ui(screen(), |ui| show_report_sections(ui, &mut view, &mut out));
+            let mut o = ctx.run_ui(screen(), |ui| {
+                show_report_sections(ui, &mut view, &mut out);
+            });
             o.textures_delta.clear();
             texts = texts_in(&o.shapes);
             marked = marked_in(&o.shapes);
@@ -1773,17 +1793,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn jump_opens_the_header_once_even_when_the_report_fails() {
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.state = ReportState::Loading;
+        view.open_section(ReportSection::Permissions);
+        use egui::collapsing_header::CollapsingState;
+        let ctx = egui::Context::default();
+        let mut id = egui::Id::NULL;
+        // One frame; `close` folds the header first, as a click would.
+        let mut frame = |view: &mut ReportView, close: bool| {
+            if close && let Some(mut s) = CollapsingState::load(&ctx, id) {
+                s.set_open(false);
+                s.store(&ctx);
+            }
+            let mut o = ctx.run_ui(screen(), |ui| {
+                id = show_report_sections(ui, view, &mut vec![]);
+            });
+            o.textures_delta.clear();
+            CollapsingState::load(&ctx, id).is_some_and(|s| s.is_open())
+        };
+        assert!(frame(&mut view, false), "the jump opens the header");
+        // The user folds it while the report loads: it stays folded.
+        assert!(!frame(&mut view, true));
+        assert!(!frame(&mut view, false));
+        // The report fails: the header isn't forced open again, and the
+        // section's jump is dropped.
+        let id = view.request;
+        view.failed(
+            id,
+            UserError {
+                title: "Couldn't read the APK".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        assert!(!frame(&mut view, false));
+        assert!(
+            view.pending_section.is_none(),
+            "a failed load drops the jump"
+        );
+    }
+
+    #[test]
     fn report_text_stays_plain() {
         let mut r = report();
         r.permissions[0].name = "evil\u{202e}needle\x1b[31m".into();
         r.manifest_text = "<a b=\"needle\u{200f}\x07\"/>".into();
-        for (_, text) in section_texts(&r) {
-            assert!(
-                !text
-                    .chars()
-                    .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}' || c == '\u{200f}'),
-                "{text:?}"
+        let hostile = |text: &str| {
+            text.chars()
+                .any(|c| (c.is_control() && c != '\n') || c == '\u{202e}' || c == '\u{200f}')
+        };
+        let texts = section_texts(&r);
+        for (_, text) in &texts {
+            assert!(!hostile(text), "{text:?}");
+        }
+        // The hostile lines are there, as plain text, and listed.
+        let hl = highlighter(&["needle"]);
+        let key = hl.keys()[0];
+        for section in [ReportSection::Permissions, ReportSection::Manifest] {
+            let (_, text) = texts.iter().find(|(s, _)| *s == section).expect("section");
+            assert!(text.contains("needle"), "{section:?}: {text:?}");
+            let mut list = aemu_core::MatchList::default();
+            list.add_text(
+                &hl,
+                aemu_core::HighlightSource::AppAnalysis,
+                "t",
+                text,
+                || aemu_core::JumpTarget::AppReport {
+                    package: "p".into(),
+                    section,
+                },
             );
+            let entry = list
+                .bucket(key, aemu_core::HighlightSource::AppAnalysis)
+                .and_then(|b| b.entries.front())
+                .expect("listed");
+            let shown = entry.snippet.shown(true).text;
+            assert!(shown.contains("needle") && !hostile(&shown), "{shown:?}");
         }
     }
 }

@@ -10,7 +10,7 @@
 //! texts (package names, hooked and missing lists, script errors, end
 //! texts) come from the device: plain text, cut, never markup.
 
-use super::highlights::{Relisted, clock_at};
+use super::highlights::{Relisted, clock_now};
 use super::marks::TextMarks;
 use super::traces::{TraceSource, TraceView, plain, preset_names};
 use crate::model::Availability;
@@ -27,6 +27,9 @@ use std::sync::Arc;
 
 /// The license dialog's accept button.
 pub const ACCEPT_LABEL: &str = "Accept and download";
+/// Runs whose highlight matches are kept: every run the tab lists (at most
+/// 12) and the newest that are gone.
+pub const MAX_RUN_LISTS: usize = 16;
 /// The server switch's label.
 pub const SERVER_LABEL: &str = "Run the server";
 pub const TOOLS_LABEL: &str = "Use with my tools…";
@@ -99,10 +102,12 @@ pub struct FridaTab {
     hit_hosts: HashMap<u64, Vec<String>>,
     /// The highlight words the run rows are marked and listed with.
     hl: Option<Arc<Highlighter>>,
-    /// The runs' highlight matches (the Highlights tab's Frida source).
+    /// The runs' highlight matches (the Highlights tab's Frida source),
+    /// kept after a run is gone (shown as gone), at most [`MAX_RUN_LISTS`].
     pub matches: Relisted<u64>,
-    /// The text each run was last listed with.
-    listed_texts: HashMap<u64, String>,
+    /// The text and time each listed run was last listed with (a word
+    /// change lists the gone ones again from it).
+    listed_texts: HashMap<u64, (String, String)>,
     marks: TextMarks,
     /// A jump's run, scrolled to in the next pass.
     scroll_to_run: Option<u64>,
@@ -223,7 +228,7 @@ impl Default for FridaTab {
             open_runs: BTreeSet::new(),
             hit_hosts: HashMap::new(),
             hl: None,
-            matches: Relisted::default(),
+            matches: Relisted::with_cap(MAX_RUN_LISTS),
             listed_texts: HashMap::new(),
             marks: TextMarks::default(),
             scroll_to_run: None,
@@ -371,7 +376,13 @@ impl FridaTab {
             return;
         }
         self.hl = Some(Arc::clone(hl));
-        self.listed_texts.clear();
+        // Every kept run, gone ones too, is listed again from its text
+        // (oldest first, so the oldest stay the first to go).
+        let mut kept: Vec<(u64, (String, String))> = self.listed_texts.drain().collect();
+        kept.sort_by_key(|(run, _)| *run);
+        for (run, (text, time)) in kept {
+            self.list_run(hl, run, text, time);
+        }
         self.relist();
     }
 
@@ -415,7 +426,10 @@ impl FridaTab {
     }
 
     /// Lists the runs whose texts changed (each run's matches replace its
-    /// last ones); the runs no longer listed take theirs with them.
+    /// last ones, new matches at the time they were listed). A run no
+    /// longer listed keeps its matches (shown as gone) until newer runs
+    /// need the room; the runs the tab lists are the most recent, so they
+    /// always stay.
     fn relist(&mut self) {
         let Some(hl) = self.hl.clone() else {
             return;
@@ -425,29 +439,33 @@ impl FridaTab {
             .as_ref()
             .map(|v| v.runs.clone())
             .unwrap_or_default();
-        self.matches
-            .retain(|run| runs.iter().any(|r| r.run.0 == *run));
-        self.listed_texts
-            .retain(|run, _| runs.iter().any(|r| r.run.0 == *run));
-        let keys = hl.keys();
+        for r in &runs {
+            self.matches.touch(&r.run.0);
+        }
         for r in &runs {
             let text = self.run_lines(r).join("\n");
-            if self.listed_texts.get(&r.run.0) == Some(&text) {
+            if self
+                .listed_texts
+                .get(&r.run.0)
+                .is_some_and(|(t, _)| *t == text)
+            {
                 continue;
             }
-            let mut fresh = MatchList::default();
-            let run = r.run;
-            fresh.add_text(
-                &hl,
-                HighlightSource::Frida,
-                &clock_at(r.started.unix_timestamp()),
-                &text,
-                || JumpTarget::FridaRun { run },
-            );
-            self.matches
-                .replace(run.0, HighlightSource::Frida, &keys, fresh);
-            self.listed_texts.insert(run.0, text);
+            self.list_run(&hl, r.run.0, text, clock_now());
         }
+        let matches = &self.matches;
+        self.listed_texts.retain(|run, _| matches.contains(run));
+    }
+
+    /// Run `run`'s matches in `text`, replacing its last ones.
+    fn list_run(&mut self, hl: &Highlighter, run: u64, text: String, time: String) {
+        let mut fresh = MatchList::default();
+        fresh.add_text(hl, HighlightSource::Frida, &time, &text, || {
+            JumpTarget::FridaRun { run: RunId(run) }
+        });
+        self.matches
+            .replace(run, HighlightSource::Frida, &hl.keys(), fresh);
+        self.listed_texts.insert(run, (text, time));
     }
 
     /// The Frida download's progress (`None`: none runs) and how many

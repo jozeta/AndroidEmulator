@@ -3,10 +3,16 @@
 //! value). The Findings column's hover (on its mark) and the inspector's
 //! Overview show the same explanations.
 
-use super::marks::{TextMarks, marked_job};
+use super::highlights::clock_now;
+use super::marks::{TextKey, TextMarks, marked_job, text_key};
 use crate::widgets::truncate;
-use aemu_core::{Finding, FindingKind, Highlighter, Side, Where, sanitize_line};
+use aemu_core::{
+    Finding, FindingKind, FindingsSnapshot, FlowId, FlowStore, HighlightSource, Highlighter,
+    JumpTarget, MAX_KEPT, MAX_WORDS, MatchEntry, MatchList, Side, Where, WordKey, sanitize_line,
+};
 use egui::{Label, RichText, Ui};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 /// Why each kind of finding matters: the risk, in one plain sentence (the
 /// kind's advice says what to do). By kind id, so a kind added later is
@@ -281,5 +287,175 @@ pub fn show_explained(
     if more > 0 {
         ui.add_space(4.0);
         ui.add(Label::new(RichText::new(more_line(more)).color(p.muted)).wrap());
+    }
+}
+
+/// Flows whose findings one frame lists (the UI thread matches in frame
+/// budgets, as Logcat and the Shell do).
+pub const FINDINGS_PER_FRAME: usize = 200;
+/// Entries kept from earlier passes so an unchanged flow isn't matched
+/// again: at most what the words' lists can hold. Over it, the oldest
+/// flows' entries go, and those flows are matched again in their turn.
+const MAX_CACHED_ENTRIES: usize = MAX_KEPT * MAX_WORDS;
+
+/// A flow's text as last matched (its [`TextKey`]) and the entries it gave.
+struct Cached {
+    text: TextKey,
+    entries: Vec<MatchEntry>,
+}
+
+/// One walk over a device's flows with findings, a frame's share at a time;
+/// its list replaces the last one when it ends.
+struct Pass {
+    snap: Arc<FindingsSnapshot>,
+    /// The word generation it lists for.
+    generation: u64,
+    flows: Vec<FlowId>,
+    next: usize,
+    fresh: MatchList,
+}
+
+/// Lists one device's Findings for the highlight words: a pass starts when
+/// the findings or the words change (a running pass ends first, so a busy
+/// capture can't starve it), walks the flows with findings in id order a
+/// frame's share at a time, and matches only a flow whose text changed
+/// since it was last matched with the same words.
+#[derive(Default)]
+pub struct FindingsMatcher {
+    /// (store epoch, findings version, word generation) of the last pass.
+    started: Option<(u64, u64, u64)>,
+    /// The store epoch and the words the cache was matched with.
+    cache_of: Option<(u64, Vec<WordKey>)>,
+    cache: BTreeMap<FlowId, Cached>,
+    pass: Option<Pass>,
+    progress: (usize, usize),
+    /// Flows matched (not taken from the cache), for the tests.
+    pub matched: usize,
+}
+
+impl std::fmt::Debug for FindingsMatcher {
+    /// Counts only: entries hold untrusted text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FindingsMatcher")
+            .field("cached", &self.cache.len())
+            .field("progress", &self.progress)
+            .finish()
+    }
+}
+
+impl FindingsMatcher {
+    /// Whether a pass is part way.
+    pub fn busy(&self) -> bool {
+        self.pass.is_some()
+    }
+
+    /// Flows checked and to check in the running (or last) pass.
+    pub fn progress(&self) -> (usize, usize) {
+        self.progress
+    }
+
+    /// One frame's share: `snap` and `store` (with its epoch) are what the
+    /// Traffic tab shows. Gives the finished pass's list when one ends.
+    pub fn step(
+        &mut self,
+        snap: Option<Arc<FindingsSnapshot>>,
+        store: Option<(&FlowStore, u64)>,
+        device: &str,
+        hl: &Highlighter,
+    ) -> Option<MatchList> {
+        // Another store or other words: the running pass is of no use.
+        if let Some(p) = &self.pass
+            && (p.generation != hl.generation()
+                || snap.as_ref().is_none_or(|s| s.epoch != p.snap.epoch))
+        {
+            self.pass = None;
+        }
+        if self.pass.is_none() {
+            let snap = snap?;
+            let (store, epoch) = store.filter(|(_, e)| *e == snap.epoch)?;
+            let made = (snap.epoch, snap.version, hl.generation());
+            if self.started == Some(made) {
+                return None;
+            }
+            self.started = Some(made);
+            let words = (epoch, hl.keys());
+            if self.cache_of.as_ref() != Some(&words) {
+                self.cache.clear();
+                self.cache_of = Some(words);
+            }
+            let flows: Vec<FlowId> = if hl.is_empty() {
+                Vec::new()
+            } else {
+                store
+                    .ids_of_device(device)
+                    .into_iter()
+                    .filter(|f| snap.by_flow.contains_key(f) || snap.tech.contains_key(f))
+                    .collect()
+            };
+            self.progress = (0, flows.len());
+            self.pass = Some(Pass {
+                snap,
+                generation: hl.generation(),
+                flows,
+                next: 0,
+                fresh: MatchList::default(),
+            });
+        }
+        let pass = self.pass.as_mut()?;
+        let epoch = pass.snap.epoch;
+        let keys = hl.keys();
+        let time = clock_now();
+        let end = pass
+            .flows
+            .len()
+            .min(pass.next.saturating_add(FINDINGS_PER_FRAME));
+        for &flow in pass.flows.get(pass.next..end).unwrap_or_default() {
+            let findings = pass.snap.by_flow.get(&flow).map_or(&[][..], Vec::as_slice);
+            let tech = pass.snap.tech.get(&flow).map_or(&[][..], Vec::as_slice);
+            let text = flow_text(findings, tech);
+            let key = text_key(&text);
+            let entries = match self.cache.get(&flow).filter(|c| c.text == key) {
+                Some(c) => c.entries.clone(),
+                None => {
+                    self.matched = self.matched.saturating_add(1);
+                    let mut one = MatchList::default();
+                    one.add_text(hl, HighlightSource::Findings, &time, &text, || {
+                        JumpTarget::Finding { epoch, flow }
+                    });
+                    let entries: Vec<MatchEntry> = keys
+                        .iter()
+                        .filter_map(|k| one.bucket(*k, HighlightSource::Findings))
+                        .flat_map(|b| b.entries.iter().cloned())
+                        .collect();
+                    self.cache.insert(
+                        flow,
+                        Cached {
+                            text: key,
+                            entries: entries.clone(),
+                        },
+                    );
+                    entries
+                }
+            };
+            for e in entries {
+                pass.fresh.push(e);
+            }
+        }
+        pass.next = end;
+        self.progress = (end, pass.flows.len());
+        if end < pass.flows.len() {
+            return None;
+        }
+        let pass = self.pass.take()?;
+        let listed: HashSet<FlowId> = pass.flows.iter().copied().collect();
+        self.cache.retain(|f, _| listed.contains(f));
+        let mut kept: usize = self.cache.values().map(|c| c.entries.len()).sum();
+        while kept > MAX_CACHED_ENTRIES {
+            let Some((_, c)) = self.cache.pop_first() else {
+                break;
+            };
+            kept = kept.saturating_sub(c.entries.len());
+        }
+        Some(pass.fresh)
     }
 }

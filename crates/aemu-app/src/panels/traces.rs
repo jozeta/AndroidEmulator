@@ -126,6 +126,9 @@ struct Scan {
 const MATCH_WORK: usize = 1 << 20;
 /// Most records of earlier word lists kept per trace (see [`TraceMatcher`]).
 const MAX_LISTED: usize = 8;
+/// Empty reads in a row before a trace that says it has more calls counts
+/// as checked (a busy store gives nothing for a moment).
+const MAX_EMPTY_READS: usize = 8;
 
 /// A call as the highlight words see it, as `trace_query` reads it: the
 /// API, the arguments and the return value, each made plain and cut as the
@@ -155,6 +158,8 @@ struct TraceProgress {
     checked: usize,
     /// What earlier word lists listed past `checked`, ascending by `end`.
     listed: Vec<Listed>,
+    /// Empty reads in a row (see [`MAX_EMPTY_READS`]).
+    empty_reads: usize,
 }
 
 /// Lists the highlight words' matches in a device's traces (the Highlights
@@ -242,8 +247,14 @@ impl TraceMatcher {
                 let from = p.checked;
                 let chunk = src.page(device, &m.name, from, calls.min(n - from));
                 if chunk.is_empty() {
-                    // Gone or smaller than it said: counts as checked.
-                    p.checked = n;
+                    // Tried again in the next frames; smaller than it says
+                    // after that: counts as checked.
+                    p.empty_reads += 1;
+                    if p.empty_reads >= MAX_EMPTY_READS {
+                        p.checked = n;
+                    }
+                } else {
+                    p.empty_reads = 0;
                 }
                 for (i, e) in chunk.iter().enumerate() {
                     if calls == 0 || work == 0 {
@@ -1472,5 +1483,30 @@ mod tests {
         let (checked, total) = m.step(&src, "d", &hl, &mut MatchList::default());
         assert_eq!(total, 2_000);
         assert!(checked < 2_000 && checked > 0, "{checked}");
+    }
+
+    #[test]
+    fn trace_matcher_retries_an_empty_read() {
+        let calls: Vec<TraceEvent> = (0..10).map(|_| call("a.Needle.x", &[], None)).collect();
+        let src = FakeTraces::with_device("t1", calls.clone());
+        let hl = words(&["needle"], 1);
+        let mut m = TraceMatcher::default();
+        let mut list = MatchList::default();
+        // The store gave nothing this time (busy): not counted as checked.
+        src.device.lock().unwrap()[0].1.clear();
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (0, 10));
+        // The calls are there again: matched.
+        src.device.lock().unwrap()[0].1 = calls;
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (10, 10));
+        assert_eq!(listed(&list, &hl, 0).len(), 10);
+        // A trace that stays smaller than it says counts as checked after
+        // a few tries.
+        let src = FakeTraces::with_device("t2", vec![]);
+        src.device.lock().unwrap()[0].0.events = 5;
+        let mut m = TraceMatcher::default();
+        let tries = (0..100)
+            .take_while(|_| m.step(&src, "d", &hl, &mut list).0 < 5)
+            .count();
+        assert_eq!(tries, MAX_EMPTY_READS - 1);
     }
 }

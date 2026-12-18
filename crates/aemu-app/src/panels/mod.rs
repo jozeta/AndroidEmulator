@@ -316,18 +316,19 @@ pub struct Tools {
     /// the (epoch, added) of the list they were counted from.
     traffic_added: u64,
     traffic_counted: (u64, u64),
-    /// The Findings matches of this device's flows, and the findings
-    /// (epoch, version) and words they were made for.
+    /// The Findings matches of this device's flows, and the matcher that
+    /// lists them a frame's share at a time.
     findings_hl: highlights::Relisted<()>,
-    findings_made: Option<(u64, u64, u64)>,
+    findings_matcher: finding_explain::FindingsMatcher,
     /// Matches the device's traces (into `matches`), and how far: calls
     /// checked and in all.
     trace_matcher: traces::TraceMatcher,
     trace_progress: (usize, usize),
-    /// The App analysis matches, per package, and the report and words
+    /// The App analysis matches, per package (at most `MAX_REPORT_APPS`,
+    /// the least recently viewed going first), and the report request and words
     /// the shown app's were made for.
     reports_hl: highlights::Relisted<String>,
-    report_made: Option<(String, usize, u64)>,
+    report_made: Option<(String, u64, u64)>,
 }
 
 /// The most Logcat lines matched with the highlight words per frame.
@@ -380,10 +381,10 @@ impl Default for Tools {
             traffic_added: 0,
             traffic_counted: (0, 0),
             findings_hl: highlights::Relisted::default(),
-            findings_made: None,
+            findings_matcher: finding_explain::FindingsMatcher::default(),
             trace_matcher: traces::TraceMatcher::default(),
             trace_progress: (0, 0),
-            reports_hl: highlights::Relisted::default(),
+            reports_hl: highlights::Relisted::with_cap(highlights::MAX_REPORT_APPS),
             report_made: None,
         }
     }
@@ -674,59 +675,39 @@ impl Tools {
         self.reports_hl.retain_words(&keys);
     }
 
-    /// Lists the Findings of this device's flows again when the findings
-    /// or the words changed: each flow's titles and details, one entry per
-    /// flow and word, the whole source replaced.
+    /// Lists the Findings of this device's flows when the findings or the
+    /// words changed, a frame's share at a time (`FindingsMatcher`): each
+    /// flow's titles and details, one entry per flow and word; the source
+    /// is replaced when a pass ends.
     fn relist_findings(&mut self, id: &str) {
-        let Some(snap) = self.traffic.findings_snapshot() else {
-            return;
-        };
-        let made = (snap.epoch, snap.version, self.highlighter.generation());
-        if self.findings_made == Some(made) {
-            return;
-        }
-        let Some((store, epoch)) = self
-            .traffic
-            .source()
-            .filter(|(_, e)| *e == snap.epoch)
-            .map(|(s, e)| (Arc::clone(s), e))
-        else {
-            return;
-        };
-        self.findings_made = Some(made);
+        let snap = self.traffic.findings_snapshot();
+        let store = self.traffic.source().map(|(s, e)| (Arc::clone(s), e));
         let hl = Arc::clone(&self.highlighter);
-        let mut fresh = MatchList::default();
-        if !hl.is_empty() {
-            let time = highlights::clock_now();
-            for flow in store.ids_of_device(id) {
-                let findings = snap.by_flow.get(&flow).map_or(&[][..], Vec::as_slice);
-                let tech = snap.tech.get(&flow).map_or(&[][..], Vec::as_slice);
-                if findings.is_empty() && tech.is_empty() {
-                    continue;
-                }
-                let text = finding_explain::flow_text(findings, tech);
-                fresh.add_text(&hl, HighlightSource::Findings, &time, &text, || {
-                    JumpTarget::Finding { epoch, flow }
-                });
-            }
+        let fresh =
+            self.findings_matcher
+                .step(snap, store.as_ref().map(|(s, e)| (&**s, *e)), id, &hl);
+        if let Some(fresh) = fresh {
+            self.findings_hl
+                .replace((), HighlightSource::Findings, &hl.keys(), fresh);
         }
-        self.findings_hl
-            .replace((), HighlightSource::Findings, &hl.keys(), fresh);
     }
 
     /// Lists the App analysis of the app whose detail shows when its report
     /// arrived or the words changed: one entry per section and word, that
-    /// package's entries replaced.
+    /// package's entries replaced. The apps whose detail was viewed least
+    /// recently go first (at most `MAX_REPORT_APPS`).
     fn relist_report(&mut self) {
         let Some(d) = &self.apps.detail else {
             return;
         };
+        self.reports_hl.touch(&d.package);
         let Some(report) = d.report.report() else {
             return;
         };
+        // The request is new for every report asked for (`next_id`).
         let made = (
             d.package.clone(),
-            Arc::as_ptr(report) as usize,
+            d.report.request,
             self.highlighter.generation(),
         );
         if self.report_made.as_ref() == Some(&made) {
@@ -850,6 +831,13 @@ impl Tools {
                 || self.shell.lists().iter().any(|l| l.added() > 0)
             {
                 status.push(highlights::SHELL_WHEN.to_string());
+            }
+            if self.findings_matcher.busy() {
+                let (checked, total) = self.findings_matcher.progress();
+                status.push(format!(
+                    "Findings: checking {checked} of {total} {}…",
+                    if total == 1 { "flow" } else { "flows" }
+                ));
             }
             let (checked, total) = self.trace_progress;
             if total > 0 {
@@ -1504,9 +1492,12 @@ impl Tools {
                 .ctx()
                 .request_repaint_after(Duration::from_secs_f64(seconds.max(0.0))),
         }
-        // The Findings and the shown app's report are listed when they (or
-        // the words) change; the traces a frame's share at a time.
+        // The shown app's report is listed when it (or the words) change;
+        // the Findings and the traces a frame's share at a time.
         self.relist_findings(id);
+        if self.findings_matcher.busy() {
+            ui.ctx().request_repaint();
+        }
         self.relist_report();
         if let Some(t) = self.traces.clone() {
             self.trace_progress =
@@ -4058,7 +4049,7 @@ mod tests {
         }
 
         #[test]
-        fn finding_detail_marked_and_listed_per_device() {
+        fn findings_detail_marked_and_listed_per_device() {
             let dir = tempfile::tempdir().expect("dir");
             let s = store(&dir);
             let mine = flow_of(&s, "d", "a.test");
@@ -4100,8 +4091,70 @@ mod tests {
             assert_eq!(marked, ["Cleartext"], "{marked:?}");
         }
 
+        /// Lists the Findings until the pass that one call starts ends.
+        fn finish_findings(t: &mut Tools) {
+            t.relist_findings("d");
+            for _ in 0..100 {
+                if !t.findings_matcher.busy() {
+                    return;
+                }
+                t.relist_findings("d");
+            }
+            panic!("the pass never ends");
+        }
+
         #[test]
-        fn jump_to_finding_shows_flow_overview() {
+        fn findings_listed_a_frame_at_a_time_and_only_changed_flows_again() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            let budget = finding_explain::FINDINGS_PER_FRAME;
+            let n = budget * 2 + 10;
+            let mut flows: Vec<_> = (0..n)
+                .map(|i| flow_of(&s, "d", &format!("h{i}.test")))
+                .collect();
+            let mut t = findings_tools(&s, &flows);
+            // One call does one frame's share, and lists nothing until the
+            // pass ends.
+            t.relist_findings("d");
+            assert_eq!(t.findings_matcher.progress(), (budget, n));
+            assert_eq!(t.findings_matcher.matched, budget);
+            assert!(listed_targets(&t, HighlightSource::Findings).is_empty());
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|l| l.starts_with("Findings: checking"))
+            );
+            finish_findings(&mut t);
+            assert_eq!(t.findings_matcher.progress(), (n, n));
+            // Every flow listed exactly once.
+            let listed = listed_targets(&t, HighlightSource::Findings);
+            let unique: std::collections::HashSet<_> = listed.iter().collect();
+            assert_eq!((listed.len(), unique.len()), (n, n));
+            assert_eq!(t.highlights_added(), n as u64);
+            assert_eq!(t.findings_matcher.matched, n);
+            // A new snapshot with one new flow: only that one is matched.
+            flows.push(flow_of(&s, "d", "new.test"));
+            t.traffic.set_findings(Arc::new(FindingsSnapshot {
+                epoch: 3,
+                version: 2,
+                by_flow: flows.iter().map(|f| (*f, vec![cleartext()])).collect(),
+                tech: std::collections::HashMap::new(),
+                pending: 0,
+            }));
+            finish_findings(&mut t);
+            assert_eq!(t.findings_matcher.matched, n + 1);
+            assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), n + 1);
+            assert_eq!(t.highlights_added(), n as u64 + 1);
+            // A word change matches everything again.
+            t.set_highlights(&state(vec![word("cleartext"), word("zzz-unseen")], 2));
+            finish_findings(&mut t);
+            assert_eq!(t.findings_matcher.matched, 2 * (n + 1));
+            assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), n + 1);
+            assert_eq!(t.highlights_added(), n as u64 + 1);
+        }
+
+        #[test]
+        fn findings_jump_shows_flow_overview() {
             let dir = tempfile::tempdir().expect("dir");
             let s = store(&dir);
             let id = flow_of(&s, "d", "a.test");
@@ -4205,10 +4258,120 @@ mod tests {
                 marked = app_report::tests::marked_in(&o.shapes);
             }
             assert!(marked.len() >= 2, "{marked:?}");
-            // A run no longer listed: gone, and its matches go.
+            // A run no longer listed: its matches stay, shown as gone.
             t.frida.on_view(frida_view(vec![]));
             assert_eq!(t.gone(&to), Some(highlights::RUN_GONE));
+            assert_eq!(
+                listed_targets(&t, HighlightSource::Frida),
+                std::slice::from_ref(&to)
+            );
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+        }
+
+        #[test]
+        fn frida_run_matches_stay_gone_after_a_stop_and_the_oldest_go() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            let run = |id| run_view(id, "com.cleartext.app");
+            t.frida.on_view(frida_view(vec![run(5)]));
+            let first = JumpTarget::FridaRun { run: RunId(5) };
+            assert_eq!(
+                listed_targets(&t, HighlightSource::Frida),
+                std::slice::from_ref(&first)
+            );
+            // The device stops: the entry stays and its jump says gone.
+            t.device_stopped();
+            assert_eq!(
+                listed_targets(&t, HighlightSource::Frida),
+                std::slice::from_ref(&first)
+            );
+            assert_eq!(t.gone(&first), Some(highlights::RUN_GONE));
+            assert_eq!(t.jump(&first, "d", &mut vec![]), Err(highlights::RUN_GONE));
+            // Runs that are gone make room for new ones, oldest first; the
+            // runs the tab lists always stay.
+            let cap = frida::MAX_RUN_LISTS;
+            let many: Vec<u64> = (100..100 + cap as u64).collect();
+            for &id in &many {
+                t.frida.on_view(frida_view(vec![run(id)]));
+            }
+            t.frida.on_view(frida_view(vec![run(100), run(500)]));
+            let listed = listed_targets(&t, HighlightSource::Frida);
+            assert_eq!(listed.len(), cap);
+            assert!(!listed.contains(&first), "the oldest went");
+            assert!(!listed.contains(&JumpTarget::FridaRun { run: RunId(101) }));
+            for id in [100, 500] {
+                assert!(listed.contains(&JumpTarget::FridaRun { run: RunId(id) }));
+            }
+            // The badge counted each once.
+            assert_eq!(t.highlights_added(), cap as u64 + 2);
+            // Other words: the gone runs are listed again from their text.
+            t.set_highlights(&state(vec![word("app")], 2));
             assert!(listed_targets(&t, HighlightSource::Frida).is_empty());
+            let key = word("app").key();
+            let runs: usize = t
+                .own_matches()
+                .iter()
+                .filter_map(|l| l.bucket(key, HighlightSource::Frida))
+                .map(|b| b.entries.len())
+                .sum();
+            assert_eq!(runs, cap);
+        }
+
+        #[test]
+        fn app_report_lists_keep_the_recently_viewed_apps() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("cleartext")], 1));
+            let show = |t: &mut Tools, package: &str| {
+                t.apps.open_detail("d", package, &mut vec![]);
+                let d = t.apps.detail.as_mut().expect("detail");
+                d.report.state = app_report::ReportState::Idle;
+                d.report.request(&mut vec![]);
+                let id = d.report.request;
+                t.apply(ToolUpdate::AppReport {
+                    id,
+                    package: Some(package.into()),
+                    report: Arc::new(app_report::tests::report()),
+                });
+                t.relist_report();
+            };
+            let cap = highlights::MAX_REPORT_APPS;
+            for i in 0..cap {
+                show(&mut t, &format!("com.app{i}"));
+            }
+            // com.app0 is viewed again (its report still loading).
+            t.apps.open_detail("d", "com.app0", &mut vec![]);
+            t.relist_report();
+            show(&mut t, "com.extra");
+            let packages: std::collections::HashSet<String> =
+                listed_targets(&t, HighlightSource::AppAnalysis)
+                    .into_iter()
+                    .filter_map(|t| match t {
+                        JumpTarget::AppReport { package, .. } => Some(package),
+                        _ => None,
+                    })
+                    .collect();
+            assert_eq!(packages.len(), cap);
+            assert!(packages.contains("com.app0"), "viewed again: kept");
+            assert!(packages.contains("com.extra"));
+            assert!(
+                !packages.contains("com.app1"),
+                "least recently viewed: gone"
+            );
+            // Every app's entries together stay within one list's cap.
+            let key = word("cleartext").key();
+            let total: u64 = t
+                .own_matches()
+                .iter()
+                .filter_map(|l| l.bucket(key, HighlightSource::AppAnalysis))
+                .map(|b| b.entries.len() as u64 + b.more)
+                .sum();
+            assert!(total <= aemu_core::MAX_KEPT as u64, "{total}");
+            const {
+                assert!(
+                    highlights::MAX_REPORT_APPS * app_report::REPORT_SECTIONS
+                        <= aemu_core::MAX_KEPT
+                );
+            }
         }
 
         fn traced(calls: usize) -> (Arc<FakeTraces>, Tools) {
@@ -4224,7 +4387,7 @@ mod tests {
         }
 
         #[test]
-        fn jump_to_trace_call_pages_and_selects() {
+        fn traces_jump_to_a_call_pages_and_selects() {
             let (fake, mut t) = traced(1_200);
             // A filter that hides the call is cleared by the jump.
             t.frida.traces.filter = "nothing like it".into();
@@ -4249,7 +4412,7 @@ mod tests {
         }
 
         #[test]
-        fn jump_to_dropped_trace_shows_gone() {
+        fn traces_jump_to_a_dropped_trace_shows_gone() {
             let (_fake, mut t) = traced(10);
             let dropped = JumpTarget::TraceCall {
                 trace: "t0".into(),
@@ -4302,7 +4465,7 @@ mod tests {
         }
 
         #[test]
-        fn new_report_replaces_its_package_entries() {
+        fn app_report_new_report_replaces_its_package_entries() {
             let mut t = Tools::default();
             t.set_highlights(&state(vec![word("cleartext")], 1));
             let mut out = vec![];
@@ -4368,7 +4531,7 @@ mod tests {
         }
 
         #[test]
-        fn trace_and_report_text_stays_plain() {
+        fn traces_text_stays_plain() {
             let e = call(
                 "a.\u{202e}B\x1b[31m",
                 &["cleartext\u{200f}\x07"],

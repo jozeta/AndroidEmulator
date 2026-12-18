@@ -7,7 +7,7 @@
 //! start, never saved). Pattern text and snippets never reach a log:
 //! `Debug` shows counts only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 
@@ -61,6 +61,9 @@ pub const TRACE_GONE: &str = "Gone: the trace was dropped";
 pub const APP_NOT_OPENED: &str = "That app's details couldn't be opened";
 /// What the status line says of App analysis's matches (decision 6).
 pub const APP_ANALYSIS_WHEN: &str = "App analysis: matched when the report was made";
+/// Apps whose App analysis matches are kept, the least recently viewed
+/// going first.
+pub const MAX_REPORT_APPS: usize = 32;
 
 /// This computer's time of day now, `HH:MM:SS` (the time of a match in
 /// output that has none of its own).
@@ -77,25 +80,39 @@ pub fn clock_at(unix: i64) -> String {
 /// A source's matches listed again whenever its data changes (a run's
 /// texts, an app's report, the findings): one list per part (`K`: a run, a
 /// package), each replaced whole. A match listed before (same word and
-/// place) keeps its time and doesn't count again for the badge.
+/// place) keeps its time and doesn't count again for the badge. At most
+/// `cap` parts are kept: the one least recently replaced or touched goes.
 #[derive(Debug)]
 pub struct Relisted<K> {
     lists: HashMap<K, MatchList>,
+    /// The parts, least recently replaced or touched first.
+    order: VecDeque<K>,
+    cap: usize,
     /// Matches new to their list so far, for the badge.
     pub added: u64,
 }
 
 impl<K> Default for Relisted<K> {
     fn default() -> Self {
+        Relisted::with_cap(usize::MAX)
+    }
+}
+
+impl<K> Relisted<K> {
+    /// Keeps at most `cap` parts (at least one).
+    pub fn with_cap(cap: usize) -> Self {
         Relisted {
             lists: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
             added: 0,
         }
     }
 }
 
-impl<K: std::hash::Hash + Eq> Relisted<K> {
-    /// `fresh` (matched with `words`, in `source`) becomes part `part`'s list.
+impl<K: std::hash::Hash + Eq + Clone> Relisted<K> {
+    /// `fresh` (matched with `words`, in `source`) becomes part `part`'s
+    /// list, the most recent one.
     pub fn replace(
         &mut self,
         part: K,
@@ -125,12 +142,28 @@ impl<K: std::hash::Hash + Eq> Relisted<K> {
             new = new.saturating_add(more(&fresh).saturating_sub(more(&old)));
         }
         self.added = self.added.saturating_add(new);
-        self.lists.insert(part, fresh);
+        self.lists.insert(part.clone(), fresh);
+        self.touch(&part);
+        while self.lists.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.lists.remove(&oldest);
+        }
     }
 
-    /// Keeps only the parts `keep` takes (the others' data is gone).
-    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.lists.retain(|k, _| keep(k));
+    /// Part `part` (if listed) becomes the most recent one.
+    pub fn touch(&mut self, part: &K) {
+        if !self.lists.contains_key(part) || self.order.back() == Some(part) {
+            return;
+        }
+        self.order.retain(|k| k != part);
+        self.order.push_back(part.clone());
+    }
+
+    /// Whether part `part` is listed.
+    pub fn contains(&self, part: &K) -> bool {
+        self.lists.contains_key(part)
     }
 
     /// Keeps only the words in `keys`.
