@@ -264,6 +264,24 @@ mod tests {
     }
 
     #[test]
+    fn redaction_ranges_are_sorted_merged_and_keep_touching_apart() {
+        assert!(redaction_ranges("nothing here").is_empty());
+        // A key inside a longer PEM block merges into the block.
+        let pem = "-----BEGIN PRIVATE KEY-----\nAKIAABCDEFGHIJKLMNOP\n-----END PRIVATE KEY-----"; // secret-scan:allow
+        assert_eq!(redaction_ranges(pem), vec![(0, pem.len())]);
+        // Two separate keys stay two ranges, in order.
+        let two = "AKIAABCDEFGHIJKLMNOP x AKIAQRSTUVWXYZABCDEF"; // secret-scan:allow
+        let ranges = redaction_ranges(two);
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges[0].1 <= ranges[1].0);
+        // Touching ranges are not joined.
+        let touching = "AKIAABCDEFGHIJKLMNOPAKIAQRSTUVWXYZABCDEF"; // secret-scan:allow
+        for w in redaction_ranges(touching).windows(2) {
+            assert!(w[0].1 <= w[1].0);
+        }
+    }
+
+    #[test]
     fn jwt_is_found() {
         let t = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow
         assert!(rules_of(t).contains(&"jwt"));

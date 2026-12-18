@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use aemu_proxy::FlowId;
 
-use super::{HighlightWord, Highlighter, WordKey};
+use super::{HighlightWord, Highlighter, MAX_MATCH_TEXT, WordKey};
 use crate::RunId;
 use crate::sanitize_line;
 use crate::secrets::{REDACTED, redact_secrets, redaction_ranges};
@@ -162,7 +162,7 @@ pub struct Snippet {
 }
 
 /// A snippet as drawn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShownSnippet {
     pub text: String,
     /// The match, `None` when it lies inside a redacted part.
@@ -170,9 +170,26 @@ pub struct ShownSnippet {
     pub inside_secret: bool,
 }
 
+impl fmt::Debug for ShownSnippet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShownSnippet")
+            .field("chars", &self.text.chars().count())
+            .field("marked", &self.mark.is_some())
+            .field("inside_secret", &self.inside_secret)
+            .finish()
+    }
+}
+
 impl Snippet {
     /// The snippet around `first` (a byte range of `text`).
     pub fn of(text: &str, first: Range<usize>) -> Snippet {
+        Snippet::of_with(text, first, &redaction_ranges(text))
+    }
+
+    /// As [`Snippet::of`], with the secrets of the whole `text` already
+    /// found (`redaction_ranges(text)`), so one scan serves every match in
+    /// it and a secret that starts outside the snippet's window is hidden.
+    pub fn of_with(text: &str, first: Range<usize>, secrets: &[(usize, usize)]) -> Snippet {
         let mut start = first.start.min(text.len());
         while !text.is_char_boundary(start) {
             start -= 1;
@@ -200,13 +217,13 @@ impl Snippet {
             .nth(SNIPPET_CHARS)
             .map_or(after.len(), |(i, _)| i);
         let match_cut = mid_to < matched.len();
-        let pre = plain_chars(before.get(pre_from..).unwrap_or_default());
-        let mid = plain_chars(matched.get(..mid_to).unwrap_or_default());
+        let pre = plain_chars(before.get(pre_from..).unwrap_or_default(), pre_from);
+        let mid = plain_chars(matched.get(..mid_to).unwrap_or_default(), start);
         // After a cut match the text that follows is not next to it.
         let post = if match_cut {
             Vec::new()
         } else {
-            plain_chars(after.get(..post_to).unwrap_or_default())
+            plain_chars(after.get(..post_to).unwrap_or_default(), end)
         };
 
         // What is left of 120 characters goes half before, half after, and
@@ -219,9 +236,9 @@ impl Snippet {
         let cut_start = pre_from > 0 || skipped > 0;
         let cut_end = match_cut || post_to < after.len() || take_after < post.len();
 
-        let bytes = |chars: &[char]| chars.iter().map(|c| c.len_utf8()).sum::<usize>();
+        let bytes = |chars: &[PChar]| chars.iter().map(|p| p.c.len_utf8()).sum::<usize>();
         // The region the secrets are looked for in, and the window's part of it.
-        let region: String = pre.iter().chain(&mid).chain(&post).collect();
+        let region: String = pre.iter().chain(&mid).chain(&post).map(|p| p.c).collect();
         let window_from = bytes(pre.get(..skipped).unwrap_or_default());
         let window_to =
             bytes(&pre) + bytes(&mid) + bytes(post.get(..take_after).unwrap_or_default());
@@ -231,22 +248,51 @@ impl Snippet {
         if cut_start {
             text.push(CUT);
         }
-        text.extend(pre.get(skipped..).unwrap_or_default());
-        text.extend(&mid);
-        text.extend(post.get(..take_after).unwrap_or_default());
+        let window: Vec<&PChar> = pre
+            .get(skipped..)
+            .unwrap_or_default()
+            .iter()
+            .chain(&mid)
+            .chain(post.get(..take_after).unwrap_or_default())
+            .collect();
+        // The window's characters inside a secret of the whole text, as
+        // ranges of the snippet.
+        let mut hidden: Vec<Range<usize>> = Vec::new();
+        let mut at = lead;
+        for p in &window {
+            let i = secrets.partition_point(|r| r.1 <= p.from);
+            if secrets.get(i).is_some_and(|r| r.0 < p.to) {
+                match hidden.last_mut() {
+                    Some(last) if last.end == at => last.end = at + p.c.len_utf8(),
+                    _ => hidden.push(at..at + p.c.len_utf8()),
+                }
+            }
+            text.push(p.c);
+            at += p.c.len_utf8();
+        }
         if cut_end {
             text.push(CUT);
         }
         let mark_start = lead + bytes(&pre) - window_from;
         let mark = mark_start..mark_start + bytes(&mid);
-        let hidden = redaction_ranges(&region)
-            .into_iter()
-            .filter_map(|(s, e)| {
-                let (s, e) = (s.max(window_from), e.min(window_to));
-                (s < e).then(|| s - window_from + lead..e - window_from + lead)
-            })
-            .collect();
-        Snippet { text, mark, hidden }
+        // Plus the secrets that only show once the text is plain.
+        hidden.extend(redaction_ranges(&region).into_iter().filter_map(|(s, e)| {
+            let (s, e) = (s.max(window_from), e.min(window_to));
+            (s < e).then(|| s - window_from + lead..e - window_from + lead)
+        }));
+        hidden.sort_by_key(|h| (h.start, h.end));
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for h in hidden {
+            match merged.last_mut() {
+                Some(last) if h.start <= last.end => last.end = last.end.max(h.end),
+                _ => merged.push(h),
+            }
+        }
+        Snippet {
+            text,
+            mark,
+            hidden: merged,
+        }
     }
 
     /// The snippet to draw: secrets replaced by `[redacted]` unless `reveal`.
@@ -358,12 +404,22 @@ impl MatchList {
         text: &str,
         target: impl Fn() -> JumpTarget,
     ) {
-        for hit in hl.word_hits(text) {
+        let hits = hl.word_hits(text);
+        if hits.is_empty() {
+            return;
+        }
+        // One scan for the secrets of the text serves every word's snippet.
+        let mut limit = text.len().min(MAX_MATCH_TEXT);
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let secrets = redaction_ranges(text.get(..limit).unwrap_or_default());
+        for hit in hits {
             self.push(MatchEntry {
                 word: hit.key,
                 source,
                 time: time.to_string(),
-                snippet: Snippet::of(text, hit.first),
+                snippet: Snippet::of_with(text, hit.first, &secrets),
                 hits: hit.hits,
                 capped: hit.capped,
                 target: target(),
@@ -462,11 +518,27 @@ fn cut(mut text: String, max: usize) -> String {
 
 /// The plain characters of `text`: one character at most per input one
 /// (control characters as pictures, invisible ones gone), by `sanitize_line`.
-fn plain_chars(text: &str) -> Vec<char> {
+fn plain_chars(text: &str, base: usize) -> Vec<PChar> {
     let mut buf = [0u8; 4];
-    text.chars()
-        .filter_map(|c| sanitize_line(c.encode_utf8(&mut buf), false).chars().next())
+    text.char_indices()
+        .filter_map(|(i, c)| {
+            let plain = sanitize_line(c.encode_utf8(&mut buf), false)
+                .chars()
+                .next()?;
+            Some(PChar {
+                c: plain,
+                from: base + i,
+                to: base + i + c.len_utf8(),
+            })
+        })
         .collect()
+}
+
+/// A plain character and the bytes of the original text it came from.
+struct PChar {
+    c: char,
+    from: usize,
+    to: usize,
 }
 
 impl JumpTarget {
@@ -730,6 +802,95 @@ mod tests {
         assert_eq!(shown.text.get(shown.mark.unwrap()), Some("NEEDLE"));
     }
 
+    /// The text found for `pattern`, as the list holds it, shown redacted
+    /// and copied redacted.
+    fn found(pattern: &str, regex: bool, text: &str) -> (ShownSnippet, String) {
+        let mut w = word(pattern);
+        w.regex = regex;
+        let (hl, problems) = Highlighter::compile(std::slice::from_ref(&w), 1);
+        assert_eq!(problems, vec![None]);
+        let mut list = MatchList::default();
+        list.add_text(&hl, HighlightSource::Traffic, "t", text, || {
+            JumpTarget::Shell
+        });
+        let b = list.bucket(w.key(), HighlightSource::Traffic).unwrap();
+        let shown = b.entries[0].snippet.shown(false);
+        let (copied, n, _) = copy_text(&[&list], std::slice::from_ref(&w), false);
+        assert_eq!(n, 1);
+        (shown, copied)
+    }
+
+    #[test]
+    fn pem_block_starting_before_the_window_is_hidden() {
+        let body = "MIIEvQIBADANBgkq".repeat(25);
+        let text = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{body}NEEDLE{body}\n-----END RSA PRIVATE KEY-----" // secret-scan:allow
+        );
+        let (shown, copied) = found("NEEDLE", false, &text);
+        assert!(!shown.text.contains("MIIE"), "{}", shown.text);
+        assert!(!copied.contains("MIIE"), "{copied}");
+        assert!(shown.inside_secret);
+        assert_eq!(shown.mark, None);
+    }
+
+    #[test]
+    fn long_jwt_cut_on_both_sides_is_hidden() {
+        let jwt = format!(
+            "eyJhbGciOiJIUzI1NiJ9.eyJ{}NEEDLE{}.{}",
+            "x".repeat(300),
+            "y".repeat(300),
+            "z".repeat(300)
+        );
+        let text = format!("auth {jwt} end");
+        let (shown, copied) = found("NEEDLE", false, &text);
+        for part in ["xxxxxxxxxx", "yyyyyyyyyy"] {
+            assert!(!shown.text.contains(part), "{}", shown.text);
+            assert!(!copied.contains(part), "{copied}");
+        }
+        assert!(shown.inside_secret);
+        // And one that starts far before a match after it.
+        let text = format!("{} NEEDLE", jwt.replace("NEEDLE", "yyyyyy"));
+        let (shown, copied) = found("NEEDLE", false, &text);
+        assert!(!shown.text.contains("zzzzzzzzzz"), "{}", shown.text);
+        assert!(!copied.contains("zzzzzzzzzz"), "{copied}");
+        assert!(!shown.inside_secret);
+        assert_eq!(shown.text.get(shown.mark.unwrap()), Some("NEEDLE"));
+    }
+
+    #[test]
+    fn opaque_token_value_starting_before_the_window_is_hidden() {
+        let token = "q1w2e3r4".repeat(40);
+        let text = format!("{{\"access_token\":\"{token}\",\"session\":1}}");
+        let (shown, copied) = found("session", false, &text);
+        assert!(!shown.text.contains("q1w2e3r4"), "{}", shown.text);
+        assert!(!copied.contains("q1w2e3r4"), "{copied}");
+        assert_eq!(shown.text.get(shown.mark.unwrap()), Some("session"));
+    }
+
+    #[test]
+    fn match_longer_than_the_window_ending_in_a_secret_is_hidden() {
+        // The key starts 5 characters before the snippet is cut.
+        let text = format!("start{}{SECRET} tail", "a".repeat(110));
+        let (shown, copied) = found("start\\S+", true, &text);
+        assert!(!shown.text.contains("AKIA"), "{}", shown.text);
+        assert!(!copied.contains("AKIA"), "{copied}");
+        assert!(shown.inside_secret || shown.mark.is_some());
+    }
+
+    #[test]
+    fn secrets_are_scanned_once_per_text_not_per_match() {
+        let words: Vec<HighlightWord> = (0..8).map(|i| word(&format!("w{i}"))).collect();
+        let (hl, _) = Highlighter::compile(&words, 1);
+        let text = "w0 w1 w2 w3 w4 w5 w6 w7 ".repeat(40_000);
+        let mut list = MatchList::default();
+        let t = std::time::Instant::now();
+        list.add_text(&hl, HighlightSource::Traffic, "t", &text, || {
+            JumpTarget::Shell
+        });
+        assert_eq!(list.total(words[0].key()), 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     #[test]
     fn match_inside_secret_has_no_mark_and_says_so() {
         let text = format!("key {SECRET} end");
@@ -755,10 +916,6 @@ mod tests {
         let mut list = MatchList::default();
         for n in 0..MAX_KEPT as u64 {
             list.push(entry(&w, HighlightSource::Logcat, n));
-        }
-        let mut other = MatchList::default();
-        for n in 0..MAX_KEPT as u64 {
-            other.push(entry(&w, HighlightSource::Traffic, n));
         }
         // Few entries: all copied, newest first, one tab-separated line each.
         let mut few = MatchList::default();
@@ -802,7 +959,6 @@ mod tests {
         assert_eq!(copied, MAX_COPY_LINES);
         assert_eq!(text.lines().count(), MAX_COPY_LINES);
         assert_eq!(total, 11 * MAX_KEPT);
-        let _ = other;
     }
 
     #[test]
@@ -841,6 +997,10 @@ mod tests {
         };
         assert!(!format!("{:?}", bucket.entries).contains("hunter2"));
         assert!(!format!("{:?}", e.snippet).contains("hunter2"));
+        for reveal in [true, false] {
+            let shown = e.snippet.shown(reveal);
+            assert!(!format!("{shown:?}").contains("hunter2"), "{shown:?}");
+        }
     }
 
     #[test]
