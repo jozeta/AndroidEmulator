@@ -390,6 +390,7 @@ pub(crate) async fn load_snapshot(
     crate::proxy::on_device_up(core, id);
     // ... and Frida processes of its own time.
     crate::frida::on_device_up(core, id);
+    crate::tools::save_on_device_up(core, id);
     crate::chrome_fix::on_device_up(core, id);
     crate::timeline::on_device_change(core, id);
     Ok(())

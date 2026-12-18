@@ -4769,3 +4769,137 @@ fn totals_skip_a_link_the_device_finds() {
     assert!(!log_text(&h).contains("du -sk"));
     h.quit(true);
 }
+
+/// The viewer's Save through the core: answered with `FileSaved`, its
+/// action ends, the backup lands in the data folder's backups under the
+/// device's id, and the first save of the run sweeps leftover staging
+/// folders before anything else; the second doesn't.
+#[test]
+fn save_file_runs_through_the_core_with_a_backup_and_one_sweep() {
+    let mut h = Harness::new();
+    let state = h.bin().join("device-state");
+    std::fs::create_dir(&state).unwrap();
+    let s = state.display().to_string();
+    let old: &[u8] = b"a=1\n";
+    let new: &[u8] = b"a=2\n";
+    let (old_sha, new_sha) = (sha256_hex(old), sha256_hex(new));
+    std::fs::write(state.join("current"), old).unwrap();
+    std::fs::write(state.join("new"), new).unwrap();
+    let last = r#"eval "m=\${$#}""#;
+    h.with_adb(&[
+        AdbRule::ok("*exec-in*", "").then(&format!("cat > '{s}/staged'")),
+        AdbRule::ok("*r=70*", "").then(&format!(
+            r#"{last}; cp '{s}/staged' '{s}/current'; printf '0 %s' "$m""#
+        )),
+        AdbRule::ok("*readlink*", "").then(&format!(
+            r#"{last}; printf '%s\0%s\0%s\0%s' '4/regular file/660/u/g/1700000000' '' '' "$m""#
+        )),
+        AdbRule::ok("*sha256sum*", "").then(&format!(
+            r#"{last}; eval "p=\${{$(($# - 1))}}"
+case "$p" in *aemu-edit-*) f='{s}/staged';; *) f='{s}/current';; esac
+if cmp -s "$f" '{s}/new'; then h={new_sha}; else h={old_sha}; fi
+printf '%s  %s\n%s' "$h" "$p" "$m""#
+        )),
+        AdbRule::ok("*\"head -c\"*", "")
+            .then(&format!(r#"cat '{s}/current'; {last}; printf %s "$m""#)),
+        AdbRule::ok("*\"rm -rf\"*", "").then(&format!(r#"{last}; printf %s "$m""#)),
+        AdbRule::ok("*mkdir*", "").then(&format!(r#"{last}; printf %s "$m""#)),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let save = |h: &Harness, opened: &str, backup: bool, request: u64| {
+        tool(
+            h,
+            &id,
+            ToolCommand::SaveFile(SaveRequest {
+                path: "/sdcard/a.conf".into(),
+                bytes: new.to_vec().into(),
+                opened_sha256: opened.to_owned(),
+                overwrite_changed: false,
+                backup,
+                pinned: vec!["/sdcard/a.conf".into()],
+                request,
+            }),
+        );
+    };
+    save(&h, &old_sha, true, 1);
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileSaved {
+            path,
+            request,
+            sha256,
+            backup,
+            ..
+        } => {
+            assert_eq!(path, "/sdcard/a.conf");
+            assert_eq!(request, 1);
+            assert_eq!(sha256, new_sha);
+            assert_eq!(backup.expect("backed up").sha256, old_sha);
+        }
+        other => panic!("expected FileSaved, got {other:?}"),
+    }
+    let ended = h.wait_tool(&id, |u| matches!(u, ToolUpdate::ActionEnded(_)));
+    assert!(
+        matches!(&ended, ToolUpdate::ActionEnded(k) if *k == keys::save("/sdcard/a.conf")),
+        "{ended:?}"
+    );
+    assert_eq!(std::fs::read(state.join("current")).unwrap(), new);
+    let backups = h.paths.backups.join("files").join(&id);
+    let baks = std::fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+        .count();
+    assert_eq!(baks, 1);
+    // The list and the bytes of that backup.
+    tool(
+        &h,
+        &id,
+        ToolCommand::ListBackups {
+            path: "/sdcard/a.conf".into(),
+        },
+    );
+    let list = match h.wait_tool(&id, any_update) {
+        ToolUpdate::Backups { path, list } => {
+            assert_eq!(path, "/sdcard/a.conf");
+            list
+        }
+        other => panic!("expected Backups, got {other:?}"),
+    };
+    assert_eq!(list.len(), 1);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadBackup {
+            path: "/sdcard/a.conf".into(),
+            id: list[0].id.clone(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::BackupContent { bytes, .. } => assert_eq!(bytes.as_slice(), old),
+        other => panic!("expected BackupContent, got {other:?}"),
+    }
+    // A second save: no backup asked, no second sweep.
+    save(&h, &new_sha, false, 2);
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileSaved {
+            request, backup, ..
+        } => {
+            assert_eq!(request, 2);
+            assert!(backup.is_none());
+        }
+        other => panic!("expected FileSaved, got {other:?}"),
+    }
+    let log = std::fs::read_to_string(&h.adb_log).unwrap();
+    assert_eq!(
+        log.matches("/data/local/tmp/aemu-edit-*").count(),
+        1,
+        "{log}"
+    );
+    let sweep = log.find("/data/local/tmp/aemu-edit-*").unwrap();
+    let facts = log.find("readlink").unwrap();
+    assert!(
+        sweep < facts,
+        "the sweep runs before the first save's steps"
+    );
+    h.quit(true);
+}

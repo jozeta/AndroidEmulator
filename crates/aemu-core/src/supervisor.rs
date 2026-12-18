@@ -461,6 +461,7 @@ async fn run_spawned(
     crate::certs::on_device_up(&core, &id);
     crate::proxy::on_device_up(&core, &id);
     crate::frida::on_device_up(&core, &id);
+    crate::tools::save_on_device_up(&core, &id);
     crate::chrome_fix::on_device_up(&core, &id);
     crate::timeline::on_device_change(&core, &id);
     start_screen_poll(&core, &id, console_port, adb);
@@ -690,6 +691,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         crate::certs::on_device_up(core, &avd.id);
         crate::proxy::on_device_up(core, &avd.id);
         crate::frida::on_device_up(core, &avd.id);
+        crate::tools::save_on_device_up(core, &avd.id);
         crate::chrome_fix::on_device_up(core, &avd.id);
         crate::timeline::on_device_change(core, &avd.id);
         if let Some(port) = info.console_port {

@@ -1127,6 +1127,12 @@ impl Tools {
             // Nothing asks for pages yet: the paged viewer takes them.
             ToolUpdate::FilePages { .. } => {}
             ToolUpdate::FileProperties(_) | ToolUpdate::FilePropertiesFailed { .. } => {}
+            // The viewer's Save and Restore backup take these (a later task).
+            ToolUpdate::FileSaved { .. }
+            | ToolUpdate::SaveConflict { .. }
+            | ToolUpdate::SaveFailed { .. }
+            | ToolUpdate::Backups { .. }
+            | ToolUpdate::BackupContent { .. } => {}
             ToolUpdate::Recent {
                 dir,
                 minutes,

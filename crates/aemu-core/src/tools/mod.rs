@@ -40,6 +40,9 @@ pub(crate) use files::{
 pub use flow::Credit;
 mod logcat;
 mod processes;
+mod save;
+pub(crate) use save::on_device_up as save_on_device_up;
+pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest};
 mod search;
 pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
@@ -218,6 +221,10 @@ pub mod keys {
         format!("kill:{pid}")
     }
     /// A delete, rename or new folder at `path`.
+    /// A save or restore of the viewer's file `path` (one at a time).
+    pub fn save(path: &str) -> String {
+        format!("save:{path}")
+    }
     pub fn file_op(path: &str) -> String {
         format!("file-op:{path}")
     }
@@ -466,6 +473,29 @@ pub enum ToolCommand {
     /// Stops the running command with this action key (see
     /// `ToolCommand::action_key`), for now the secret search (`find-secrets`).
     CancelAction(String),
+    /// Writes the viewer's edited file back to the device through a
+    /// verified staging copy, after a conflict check and (on the first
+    /// write) a host backup; answers `FileSaved`, `SaveConflict` or
+    /// `SaveFailed`.
+    SaveFile(SaveRequest),
+    /// The host backups of `path` on this device, newest first; answers
+    /// `Backups`.
+    ListBackups {
+        path: String,
+    },
+    /// Writes backup `id` of `path` back to the device, after backing up
+    /// what is there now; answers like `SaveFile` (with `request`).
+    RestoreBackup {
+        path: String,
+        id: crate::BackupId,
+        request: u64,
+    },
+    /// The bytes of backup `id` of `path` (for Compare); answers
+    /// `BackupContent`, or `Failed`.
+    ReadBackup {
+        path: String,
+        id: crate::BackupId,
+    },
 }
 
 impl ToolCommand {
@@ -503,6 +533,8 @@ impl ToolCommand {
             ToolCommand::SaveText { .. } => "save-text".to_string(),
             ToolCommand::PullDatabase(path) => keys::db_copy(path),
             ToolCommand::ClearLogcat => CLEAR_LOG_KEY.to_string(),
+            ToolCommand::SaveFile(req) => keys::save(&req.path),
+            ToolCommand::RestoreBackup { path, .. } => keys::save(path),
             _ => return None,
         })
     }
@@ -784,6 +816,43 @@ pub enum ToolUpdate {
     FilesFailed {
         path: String,
         error: UserError,
+    },
+    /// `SaveFile` (or `RestoreBackup`) `request` wrote `path`, and the
+    /// device's file now has the SHA-256 `sha256`. `backup` is the backup
+    /// made first, if one was; `pruned` older backups were removed to stay
+    /// within the caps.
+    FileSaved {
+        path: String,
+        request: u64,
+        sha256: String,
+        backup: Option<crate::BackupInfo>,
+        pruned: u32,
+    },
+    /// `SaveFile` `request` wasn't written: the file changed on the device
+    /// since it was opened (`CHANGED_ON_DEVICE`).
+    SaveConflict {
+        path: String,
+        request: u64,
+    },
+    /// `SaveFile` or `RestoreBackup` `request` failed. `touched`: the
+    /// in-place write started (or may have), so Restore backup is offered;
+    /// the edits stay open either way.
+    SaveFailed {
+        path: String,
+        request: u64,
+        error: UserError,
+        touched: bool,
+    },
+    /// The answer of `ListBackups`.
+    Backups {
+        path: String,
+        list: Vec<crate::BackupInfo>,
+    },
+    /// The answer of `ReadBackup`.
+    BackupContent {
+        path: String,
+        id: crate::BackupId,
+        bytes: crate::Content<Vec<u8>>,
     },
 }
 
@@ -1587,6 +1656,16 @@ async fn run(
             one(files::save_text(core, id, &stem, &ext, text).await)
         }
         ToolCommand::PullDatabase(remote) => dbcopy::pull_database(core, id, &remote).await,
+        ToolCommand::SaveFile(req) => Ok(vec![save::save_file(core, id, req).await]),
+        ToolCommand::RestoreBackup {
+            path,
+            id: backup,
+            request,
+        } => Ok(vec![save::restore(core, id, path, backup, request).await]),
+        ToolCommand::ListBackups { path } => Ok(vec![save::list_backups(core, id, path).await]),
+        ToolCommand::ReadBackup { path, id: backup } => {
+            one(save::read_backup(core, id, path, backup).await)
+        }
         // Done in `handle`.
         ToolCommand::ShellInput { .. }
         | ToolCommand::ShellResize { .. }
