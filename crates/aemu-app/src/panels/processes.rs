@@ -453,20 +453,6 @@ pub enum MenuAction {
 /// now belongs to another process).
 pub const PROCESS_ENDED: &str = "Process ended";
 
-/// Where a Name cell's guide lines may be drawn: the cell's clip, grown by
-/// the cell margin above and below where the clip is the cell's own edge
-/// (so one row's guides meet the next row's), never past the view's edge.
-pub fn guide_clip(cell: egui::Rect, clip: egui::Rect, margin: f32) -> egui::Rect {
-    let mut grown = clip;
-    if (clip.top() - cell.top()).abs() < 0.5 {
-        grown.min.y -= margin;
-    }
-    if (clip.bottom() - cell.bottom()).abs() < 0.5 {
-        grown.max.y += margin;
-    }
-    grown
-}
-
 /// What a row's menu needs to know about its process.
 struct MenuFacts {
     /// The process is gone, or its pid now belongs to another one: every
@@ -995,6 +981,7 @@ impl ProcessesView {
     pub fn refresh_now(&mut self) {
         // The pids of a pane belong to the device before the snapshot.
         self.close_detail();
+        self.menu_for = None;
         self.props_window = None;
         self.pending_goto = None;
         self.pending_copy = None;
@@ -2717,8 +2704,9 @@ fn process_cell(
                 egui::pos2(cell.left(), cell.top() - margin),
                 egui::pos2(cell.right(), cell.bottom() + margin),
             );
-            let clip = guide_clip(cell, ui.clip_rect(), margin);
-            let painter = ui.painter().with_clip_rect(clip);
+            // The cell's clip already spans its margins (the table's cells
+            // are clipped with them), so the guides reach the row's edges.
+            let painter = ui.painter().clone();
             if tree && look.focus_parent == Some(p.pid) {
                 painter.rect_filled(row, 2.0, palette.accent.gamma_multiply(0.10));
             }
@@ -2728,15 +2716,20 @@ fn process_cell(
                 let strong = palette.accent.gamma_multiply(0.8);
                 for (level, a, b) in guide_lines(r, cell.left(), row.top(), row.bottom()) {
                     let color = if accent == Some(level) { strong } else { weak };
-                    // 1-pixel lines on pixel centres stay crisp.
-                    let a = egui::pos2(
-                        painter.round_to_pixel_center(a.x),
-                        painter.round_to_pixel_center(a.y),
-                    );
-                    let b = egui::pos2(
-                        painter.round_to_pixel_center(b.x),
-                        painter.round_to_pixel_center(b.y),
-                    );
+                    // 1-pixel lines on pixel centres stay crisp. A vertical
+                    // line keeps its exact ends, so it meets the next row's.
+                    let horizontal = a.y == b.y;
+                    let snap = |p: egui::Pos2| {
+                        egui::pos2(
+                            painter.round_to_pixel_center(p.x),
+                            if horizontal {
+                                painter.round_to_pixel_center(p.y)
+                            } else {
+                                p.y
+                            },
+                        )
+                    };
+                    let (a, b) = (snap(a), snap(b));
                     let width = 1.0 / ui.ctx().pixels_per_point();
                     painter.line_segment([a, b], egui::Stroke::new(width, color));
                 }
@@ -4624,15 +4617,93 @@ mod tests {
         assert!(v.nav.offset < 1.0, "scrolled up to init: {}", v.nav.offset);
     }
 
+    // ---- Fix round 2 ----
+
+    /// The vertical guide lines painted in a pass, as (x, visible top,
+    /// visible bottom): each segment cut to the clip it was painted with.
+    fn painted_guides(output: &egui::FullOutput) -> Vec<(f32, f32, f32)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::LineSegment { points: [a, b], .. } if a.x == b.x && a.y != b.y => {
+                    let top = a.y.min(b.y).max(c.clip_rect.top());
+                    let bottom = a.y.max(b.y).min(c.clip_rect.bottom());
+                    (bottom > top).then_some((a.x, top, bottom))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn guides_reach_into_the_cell_margins_only_inside_the_view() {
-        let cell = egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 30.0));
-        // A whole cell: the clip grows by the margin above and below.
-        let clip = guide_clip(cell, cell, 2.0);
-        assert_eq!((clip.top(), clip.bottom()), (8.0, 32.0));
-        // A cell cut by the view's edge keeps that edge.
-        let cut = egui::Rect::from_min_max(egui::pos2(0.0, 15.0), egui::pos2(100.0, 30.0));
-        let clip = guide_clip(cell, cut, 2.0);
-        assert_eq!((clip.top(), clip.bottom()), (15.0, 32.0));
+    fn guide_lines_meet_from_row_to_row() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        v.set_tree(true);
+        let mut output = None;
+        for _ in 0..3 {
+            let mut out = vec![];
+            let mut full = ctx.run_ui(input((600.0, 500.0), vec![]), |ui| {
+                v.ui(
+                    ui,
+                    "d",
+                    DeviceKind::Research,
+                    1.0,
+                    &Busy::default(),
+                    &mut out,
+                );
+            });
+            full.textures_delta.clear();
+            output = Some(full);
+        }
+        let guides = painted_guides(&output.expect("a pass"));
+        // zygote64's children (1700, 4021, 4100) hang on one guide column:
+        // the pieces painted in their rows join without a gap.
+        let mut xs: Vec<f32> = guides.iter().map(|g| g.0).collect();
+        xs.sort_by(f32::total_cmp);
+        xs.dedup();
+        let mut joined = false;
+        for x in xs {
+            let mut pieces: Vec<(f32, f32)> = guides
+                .iter()
+                .filter(|g| g.0 == x)
+                .map(|g| (g.1, g.2))
+                .collect();
+            pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for w in pieces.windows(2) {
+                assert!(
+                    (w[1].0 - w[0].1).abs() < 0.01,
+                    "a gap between rows at x {x}: {pieces:?}"
+                );
+                joined = true;
+            }
+        }
+        assert!(joined, "some guide spans several rows: {guides:?}");
+        // The rows' stride is covered whole by a piece.
+        let stride = {
+            let t = v.last_table.as_ref().unwrap();
+            let tops: Vec<f32> = t
+                .cells
+                .iter()
+                .filter(|(_, c, _)| *c == 0)
+                .map(|(_, _, r)| r.top())
+                .collect();
+            tops[1] - tops[0]
+        };
+        assert!(
+            guides.iter().any(|g| g.2 - g.1 >= stride - 0.5),
+            "a full row: stride {stride}, {guides:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_forgets_the_open_menu() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        assert!(v.menu_for.is_some());
+        v.refresh_now();
+        assert!(v.menu_for.is_none());
     }
 }
