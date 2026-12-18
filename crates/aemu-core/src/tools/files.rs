@@ -3,11 +3,14 @@
 //! by the owner only (unix), because it can contain an app's private data.
 
 use super::access::DataAccess;
+use super::access::access_kind;
 use super::untar::{self, UntarError};
 use super::{FileOpRequest, Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
 use crate::state::{SharedCore, uerr};
-use aemu_adb::{AdbError, FsOp, TransferLimits, valid_entry_name, validate_remote_path};
+use aemu_adb::{
+    AdbError, FsOp, PasteMode, TransferLimits, same_place, valid_entry_name, validate_remote_path,
+};
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
@@ -706,6 +709,171 @@ pub(crate) async fn file_op(
             e.to_string(),
         )),
     }
+}
+
+/// The most items one Paste (or its plan) takes.
+pub const MAX_PASTE_ITEMS: usize = 1000;
+
+/// Shown when the items and the destination are reached differently.
+const TWO_APPS: &str = "Copying between two apps' folders needs root";
+
+/// Why `error` of a paste's checks means "can't paste", in plain words; `None`
+/// when it is a real failure to report as one.
+fn paste_refusal(error: &AdbError) -> Option<String> {
+    let capital = |s: &str| {
+        let mut c = s.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or_default()
+    };
+    match error {
+        AdbError::ProtectedPath => Some("That folder is outside app and user storage".into()),
+        AdbError::InvalidName => Some("An item has a name that can't be used".into()),
+        AdbError::InvalidPath => Some("That isn't a device path".into()),
+        AdbError::DeviceRefused { reason } if reason.contains("Paste into another folder") => {
+            Some("Paste into another folder".into())
+        }
+        AdbError::DeviceRefused { reason } if reason.contains("pasted into itself") => {
+            Some("You can't paste a folder into itself".into())
+        }
+        AdbError::DeviceRefused { reason } if reason.contains("same name") => Some(capital(reason)),
+        _ => None,
+    }
+}
+
+/// The refusal for a paste that doesn't depend on the device, if any: no
+/// items, too many, or items reached differently from `dest`.
+fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
+    if items.is_empty() {
+        return Some("Nothing to paste".into());
+    }
+    if items.len() > MAX_PASTE_ITEMS {
+        return Some(format!("Paste at most {MAX_PASTE_ITEMS} items at a time"));
+    }
+    let want = access_kind(t.root, dest);
+    items
+        .iter()
+        .any(|i| access_kind(t.root, i) != want)
+        .then(|| TWO_APPS.to_owned())
+}
+
+/// Answers `PastePlan`: the names that already exist in `dest`, or why the
+/// paste can't be done. Nothing is changed.
+pub(crate) async fn paste_plan(
+    core: &SharedCore,
+    id: &str,
+    items: Vec<String>,
+    dest: String,
+    mode: PasteMode,
+) -> Result<ToolUpdate, UserError> {
+    let t = target(core, id).await?;
+    let plan = |existing: Vec<String>, refusal: Option<String>| ToolUpdate::PastePlan {
+        dest: dest.clone(),
+        mode,
+        items: items.clone(),
+        existing,
+        refusal,
+    };
+    if let Some(reason) = paste_precheck(&t, &items, &dest) {
+        return Ok(plan(Vec::new(), Some(reason)));
+    }
+    let prefix = DataAccess::for_path(&t, &dest).prefix();
+    match t
+        .adb
+        .paste_conflicts(&t.serial, &prefix, &items, &dest)
+        .await
+    {
+        Ok(existing) => Ok(plan(existing, None)),
+        Err(e) => match paste_refusal(&e) {
+            Some(reason) => Ok(plan(Vec::new(), Some(reason))),
+            None => Err(uerr(
+                "Couldn't check the folder",
+                "Try again in a moment.",
+                e.to_string(),
+            )),
+        },
+    }
+}
+
+/// Copies or moves `items` into `dest`, one at a time, stopping at the first
+/// failure. Answers a `FileOpDone` for `dest` (and, on a move, for each
+/// folder the items left) when anything was done, then the failure.
+pub(crate) async fn paste(
+    core: &SharedCore,
+    id: &str,
+    items: Vec<String>,
+    dest: String,
+    mode: PasteMode,
+    replace: bool,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    let t = target(core, id).await?;
+    if let Some(reason) = paste_precheck(&t, &items, &dest) {
+        return Err(uerr("Couldn't paste", reason, ""));
+    }
+    let prefix = DataAccess::for_path(&t, &dest).prefix();
+    let total = items.len();
+    let (done, failure) = match t
+        .adb
+        .paste_items(&t.serial, &prefix, &items, &dest, mode, replace)
+        .await
+    {
+        Ok(n) => (n, None),
+        Err(stop) => (stop.done, Some(stop)),
+    };
+    let mut out = Vec::new();
+    if done > 0 {
+        let noun = if done == 1 { "item" } else { "items" };
+        let verb = match mode {
+            PasteMode::Copy => "Copied",
+            PasteMode::Move => "Moved",
+        };
+        out.push(ToolUpdate::FileOpDone {
+            parent: dest.clone(),
+            summary: format!("{verb} {done} {noun} to {}", name_for_text(&dest)),
+        });
+        if mode == PasteMode::Move {
+            let mut seen: Vec<String> = Vec::new();
+            for item in items.iter().take(done) {
+                let from = parent_of(item);
+                if !same_place(&from, &dest) && !seen.contains(&from) {
+                    seen.push(from.clone());
+                    out.push(ToolUpdate::FileOpDone {
+                        parent: from,
+                        summary: format!("Moved items out of {}", name_for_text(item)),
+                    });
+                }
+            }
+        }
+    }
+    let Some(stop) = failure else {
+        return Ok(out);
+    };
+    let error = match (&stop.item, &stop.error) {
+        (None, AdbError::ProtectedPath) => outside_user_storage(),
+        (None, e) => match paste_refusal(e) {
+            Some(reason) => uerr("Couldn't paste", reason, ""),
+            None => uerr("Couldn't paste", "Try again in a moment.", e.to_string()),
+        },
+        (Some(item), e) => {
+            let details = match e {
+                AdbError::DeviceRefused { reason } => reason.clone(),
+                other => other.to_string(),
+            };
+            uerr(
+                format!("Couldn't paste {}", name_for_text(item)),
+                format!(
+                    "{} of {total} items were pasted; the rest were not.",
+                    stop.done
+                ),
+                details,
+            )
+        }
+    };
+    if out.is_empty() {
+        return Err(error);
+    }
+    out.push(ToolUpdate::Failed(error));
+    Ok(out)
 }
 
 pub(crate) async fn pull(

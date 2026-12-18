@@ -256,6 +256,15 @@ pub enum PasteMode {
     Move,
 }
 
+/// Why a paste stopped: `done` items were pasted, `item` (an absolute path;
+/// `None` when the checks refused the whole paste) is the one that failed.
+#[derive(Debug)]
+pub struct PasteStop {
+    pub done: usize,
+    pub item: Option<String>,
+    pub error: AdbError,
+}
+
 impl PasteMode {
     fn as_arg(self) -> &'static str {
         match self {
@@ -1268,9 +1277,57 @@ impl Adb {
         mode: PasteMode,
         replace: bool,
     ) -> Result<(), AdbError> {
-        let (dest, checked) = checked_paste(items, dest)?;
+        self.paste_run(serial, prefix, items, dest, mode, replace)
+            .await
+            .map(|_| ())
+            .map_err(|stop| stop.error)
+    }
+
+    /// [`FsOp::Paste`] that says how far it got: the number of items done,
+    /// or a [`PasteStop`] naming the item that failed and how many were done
+    /// before it (`item` is `None` when the checks refused the whole paste:
+    /// nothing ran).
+    pub async fn paste_items(
+        &self,
+        serial: &str,
+        prefix: &[String],
+        items: &[String],
+        dest: &str,
+        mode: PasteMode,
+        replace: bool,
+    ) -> Result<usize, PasteStop> {
+        let refused = |error| PasteStop {
+            done: 0,
+            item: None,
+            error,
+        };
+        validate_serial(serial).map_err(refused)?;
+        let prefix = checked_prefix(prefix).map_err(refused)?;
+        self.paste_run(serial, &prefix, items, dest, mode, replace)
+            .await
+    }
+
+    async fn paste_run(
+        &self,
+        serial: &str,
+        prefix: &[&str],
+        items: &[String],
+        dest: &str,
+        mode: PasteMode,
+        replace: bool,
+    ) -> Result<usize, PasteStop> {
+        let (dest, checked) = checked_paste(items, dest).map_err(|error| PasteStop {
+            done: 0,
+            item: None,
+            error,
+        })?;
         let replace = if replace { "1" } else { "0" };
-        for (dir, name) in &checked {
+        for (done, (dir, name)) in checked.iter().enumerate() {
+            let stop = |error| PasteStop {
+                done,
+                item: Some(format!("{}/{name}", dir.trim_end_matches('/'))),
+                error,
+            };
             let exec = self
                 .shell_with(
                     serial,
@@ -1287,12 +1344,13 @@ impl Adb {
                         replace,
                     ],
                 )
-                .await?;
+                .await
+                .map_err(stop)?;
             if !exec.success {
-                return Err(script_refusal(&exec, "the copy or move failed"));
+                return Err(stop(script_refusal(&exec, "the copy or move failed")));
             }
         }
-        Ok(())
+        Ok(checked.len())
     }
 
     /// The names of `items` (absolute paths, checked as [`FsOp::Paste`]

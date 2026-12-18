@@ -32,7 +32,7 @@ pub use fileread::{
 pub use props::{FileProperties, FolderTotals, Hashes, MAX_TOTAL_ITEMS};
 mod files;
 mod flow;
-pub use files::MAX_SAVED_TEXT_BYTES;
+pub use files::{MAX_PASTE_ITEMS, MAX_SAVED_TEXT_BYTES};
 pub(crate) use files::{
     PULL_TEMP, RemoveOnDrop, STALE_PULL_AGE, create_private_dir, fresh_marker, make_private,
     new_private_dir, pull_error, pull_private_with, read_marked,
@@ -111,10 +111,10 @@ impl<T> Batch<T> {
 
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DevicePath, DirListing, FileEntry, FileKind, LogLevel, LogLine,
-    MAX_ITEMS, MAX_RECENT_MINUTES, OpenPort, PackageInfo, PermKind, Permission, ProcessDetail,
-    ProcessInfo, ProcessProperties, RecentEntry, RecentListing, SCRIPT_CAP, format_threadtime,
-    protected_path, same_place, valid_app_op, valid_entry_name, valid_package_name,
-    valid_permission,
+    MAX_ITEMS, MAX_RECENT_MINUTES, OpenPort, PackageInfo, PasteMode, PermKind, Permission,
+    ProcessDetail, ProcessInfo, ProcessProperties, RecentEntry, RecentListing, SCRIPT_CAP,
+    format_threadtime, protected_path, same_place, valid_app_op, valid_entry_name,
+    valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -234,6 +234,10 @@ pub mod keys {
     }
     pub fn file_op(path: &str) -> String {
         format!("file-op:{path}")
+    }
+    /// A paste into the folder `dest`.
+    pub fn paste(dest: &str) -> String {
+        format!("paste:{dest}")
     }
     /// The private copy of the database at `path`.
     pub fn db_copy(path: &str) -> String {
@@ -364,6 +368,25 @@ pub enum ToolCommand {
     /// Deletes, renames or creates a file or folder, then answers
     /// `FileOpDone` (the Files tab reloads the folder).
     FileOp(FileOpRequest),
+    /// Asks which of `items` (absolute paths) already exist in the folder
+    /// `dest` and whether the paste is allowed at all, before the user
+    /// confirms; answers `PastePlan`. Changes nothing.
+    PastePlan {
+        items: Vec<String>,
+        dest: String,
+        mode: PasteMode,
+    },
+    /// Copies or moves each of `items` into the folder `dest`, in order,
+    /// stopping at the first that fails; `replace` removes an item of the
+    /// same name in `dest` first. Answers `FileOpDone` for `dest` (and on a
+    /// move for each folder the items left), then `Failed` naming the item
+    /// that stopped it, if any.
+    Paste {
+        items: Vec<String>,
+        dest: String,
+        mode: PasteMode,
+        replace: bool,
+    },
     /// Asks where an item of the file browser really is (its folder resolved
     /// on the device); answers `ItemResolved`, or a failure when the place is
     /// outside the app and user storage.
@@ -583,6 +606,7 @@ impl ToolCommand {
                     keys::file_op(&format!("{}/{name}", parent.trim_end_matches('/')))
                 }
             },
+            ToolCommand::Paste { dest, .. } => keys::paste(dest),
             ToolCommand::InstallApk(_) => "install".to_string(),
             ToolCommand::SaveLog(_) => SAVE_LOG_KEY.to_string(),
             ToolCommand::SaveText { .. } => "save-text".to_string(),
@@ -709,6 +733,15 @@ pub enum ToolUpdate {
     FileOpDone {
         parent: String,
         summary: String,
+    },
+    /// The answer of `PastePlan`: `existing` are the names already in
+    /// `dest`; `refusal` (plain text) says why the paste can't be done.
+    PastePlan {
+        dest: String,
+        mode: PasteMode,
+        items: Vec<String>,
+        existing: Vec<String>,
+        refusal: Option<String>,
     },
     /// The answer of `ReadFile`: the file's facts and its first bytes (at
     /// most 4 MiB); `truncated` says the file is longer. `sha256` (lower-case
@@ -1692,6 +1725,15 @@ async fn run(
         ToolCommand::BackupApp(pkg) => backup::backup_app(core, id, &pkg).await,
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
+        ToolCommand::PastePlan { items, dest, mode } => {
+            one(files::paste_plan(core, id, items, dest, mode).await)
+        }
+        ToolCommand::Paste {
+            items,
+            dest,
+            mode,
+            replace,
+        } => files::paste(core, id, items, dest, mode, replace).await,
         ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,
         ToolCommand::ReadFile { path } => fileread::read_file(core, id, &path).await,
         ToolCommand::ReadPages { path, first, count } => {

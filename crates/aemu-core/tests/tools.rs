@@ -4903,3 +4903,266 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
     );
     h.quit(true);
 }
+
+fn paste_plan(
+    h: &mut Harness,
+    id: &str,
+    items: &[&str],
+    dest: &str,
+) -> (Vec<String>, Option<String>) {
+    tool(
+        h,
+        id,
+        ToolCommand::PastePlan {
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+            dest: dest.into(),
+            mode: PasteMode::Copy,
+        },
+    );
+    let u = h.wait_tool(id, any_update);
+    let ToolUpdate::PastePlan {
+        dest: d,
+        mode,
+        items: i,
+        existing,
+        refusal,
+    } = u
+    else {
+        panic!("expected PastePlan, got {u:?}");
+    };
+    assert_eq!(d, dest);
+    assert_eq!(mode, PasteMode::Copy);
+    assert_eq!(i.len(), items.len());
+    (existing, refusal)
+}
+
+fn paste_cmd(items: &[&str], dest: &str, mode: PasteMode) -> ToolCommand {
+    ToolCommand::Paste {
+        items: items.iter().map(|s| (*s).to_owned()).collect(),
+        dest: dest.into(),
+        mode,
+        replace: false,
+    }
+}
+
+#[test]
+fn plan_lists_existing_names() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'sh' '/sdcard/b' 'a' 'c'\"*", "c\u{0}")]);
+    let id = h.running(DeviceKind::Research);
+    let (existing, refusal) = paste_plan(&mut h, &id, &["/sdcard/x/a", "/sdcard/x/c"], "/sdcard/b");
+    assert_eq!(existing, ["c"]);
+    assert_eq!(refusal, None);
+    h.quit(true);
+}
+
+#[test]
+fn plan_refuses_into_itself() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    let (existing, refusal) = paste_plan(&mut h, &id, &["/sdcard/a"], "/sdcard/a/sub");
+    assert!(existing.is_empty());
+    assert_eq!(
+        refusal.as_deref(),
+        Some("You can't paste a folder into itself")
+    );
+    h.quit(true);
+}
+
+#[test]
+fn plan_refuses_same_folder() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for dest in ["/sdcard/a", "/storage/emulated/0/a"] {
+        let (_, refusal) = paste_plan(&mut h, &id, &["/sdcard/a/x"], dest);
+        assert_eq!(
+            refusal.as_deref(),
+            Some("Paste into another folder"),
+            "{dest}"
+        );
+    }
+    h.quit(true);
+}
+
+#[test]
+fn plan_refuses_two_apps() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::PlayStore);
+    for (item, dest) in [
+        ("/data/data/com.a/files/x", "/data/data/com.b/files"),
+        ("/sdcard/x", "/data/data/com.b/files"),
+        ("/data/data/com.a/files/x", "/sdcard/d"),
+    ] {
+        let (_, refusal) = paste_plan(&mut h, &id, &[item], dest);
+        assert_eq!(
+            refusal.as_deref(),
+            Some("Copying between two apps' folders needs root"),
+            "{item} {dest}"
+        );
+    }
+    assert!(!log_text(&h).contains("'run-as' 'com.b'"));
+    h.quit(true);
+}
+
+#[test]
+fn plan_refuses_too_many_items() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    let many: Vec<String> = (0..1001).map(|n| format!("/sdcard/a/f{n}")).collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let (_, refusal) = paste_plan(&mut h, &id, &refs, "/sdcard/b");
+    assert!(refusal.is_some_and(|r| r.contains("1000")));
+    h.quit(true);
+}
+
+#[test]
+fn paste_copy_then_refresh_dest() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        paste_cmd(
+            &["/sdcard/a/one", "/sdcard/a/two"],
+            "/sdcard/b",
+            PasteMode::Copy,
+        ),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, summary }
+            if parent == "/sdcard/b" && summary == "Copied 2 items to b"),
+        "{u:?}"
+    );
+    let text = log_text(&h);
+    assert!(
+        text.contains("'sh' '/sdcard/a' 'one' '/sdcard/b' 'copy' '0'"),
+        "{text}"
+    );
+    assert!(
+        text.contains("'sh' '/sdcard/a' 'two' '/sdcard/b' 'copy' '0'"),
+        "{text}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn paste_move_refreshes_both() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        paste_cmd(&["/sdcard/a/one"], "/sdcard/b", PasteMode::Move),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, summary }
+            if parent == "/sdcard/b" && summary == "Moved 1 item to b"),
+        "{u:?}"
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, .. } if parent == "/sdcard/a"),
+        "{u:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn paste_stops_at_first_failure_and_names_it() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'sh' '/sdcard/a' 'two' '/sdcard/b'\"*", "").exit(72)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        paste_cmd(
+            &["/sdcard/a/one", "/sdcard/a/two", "/sdcard/a/three"],
+            "/sdcard/b",
+            PasteMode::Copy,
+        ),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, .. } if parent == "/sdcard/b"),
+        "the done item is shown: {u:?}"
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert_eq!(e.title, "Couldn't paste two");
+    assert!(e.next_step.contains("1 of 3"), "{e:?}");
+    assert!(!log_text(&h).contains("'sh' '/sdcard/a' 'three'"));
+    h.quit(true);
+}
+
+#[test]
+fn a_paste_that_fails_first_says_none_were_done() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'sh' '/sdcard/a' 'one' '/sdcard/b'\"*", "").exit(72)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        paste_cmd(&["/sdcard/a/one"], "/sdcard/b", PasteMode::Move),
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert_eq!(e.title, "Couldn't paste one");
+    assert!(e.next_step.contains("0 of 1"), "{e:?}");
+    h.quit(true);
+}
+
+#[test]
+fn new_file_answers_file_op_done() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'taken' 'newfile'\"*", "").exit(68)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::NewFile {
+            parent: "/sdcard".into(),
+            name: "n.txt".into(),
+        }),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, summary }
+            if parent == "/sdcard" && summary == "Created the file n.txt"),
+        "{u:?}"
+    );
+    assert_eq!(script_args(&h), ["'/sdcard'", "'n.txt'", "'newfile'", "''"]);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::NewFile {
+            parent: "/sdcard".into(),
+            name: "taken".into(),
+        }),
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert!(e.details.contains("already exists"), "{e:?}");
+    h.quit(true);
+}
+
+#[test]
+fn protected_destination_refused() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for dest in ["/system/bin", "/data/data", "/data/local"] {
+        tool(&h, &id, paste_cmd(&["/sdcard/a/x"], dest, PasteMode::Copy));
+        let e = file_op_failure(h.wait_tool(&id, any_update));
+        assert_eq!(
+            e.title, "That item is outside app and user storage",
+            "{dest}"
+        );
+    }
+    assert!(!log_text(&h).contains("'copy'"));
+    h.quit(true);
+}
