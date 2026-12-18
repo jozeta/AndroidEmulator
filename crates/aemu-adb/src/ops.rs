@@ -320,6 +320,14 @@ fn canonical_alias(p: &str) -> String {
             return format!("{real}{rest}");
         }
     }
+    // `/data/media/<n>` is what `/storage/emulated/<n>` shows (a FUSE view,
+    // not a link, so the device's `pwd -P` doesn't join them either).
+    if let Some(rest) = p.strip_prefix("/data/media/") {
+        let user = rest.split('/').next().unwrap_or("");
+        if !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("/storage/emulated/{rest}");
+        }
+    }
     p.to_owned()
 }
 
@@ -400,11 +408,18 @@ fn checked_paste(
     }
     let dest = checked_folder(dest)?;
     let mut checked = Vec::with_capacity(items.len());
+    let mut names = std::collections::HashSet::new();
     for item in items {
         let item = checked_target(item)?;
         let (dir, name) = split_path(&item);
         if !safe_existing_name(name) {
             return Err(AdbError::InvalidName);
+        }
+        // A second item of the same name would replace the first in `dest`.
+        if !names.insert(name.to_owned()) {
+            return Err(AdbError::DeviceRefused {
+                reason: "two of the items have the same name".to_owned(),
+            });
         }
         let target = checked_target(&format!("{}/{name}", dest.trim_end_matches('/')))?;
         if same_place(dir, &dest) {
@@ -523,7 +538,10 @@ esac"#
 /// as separate arguments. Both folders are entered with `cd -P` and taken
 /// from `pwd -P`; the item's place in each must be below a user area's root.
 /// It refuses the item's own folder as the destination, a destination that
-/// is the item or below it, and replacing a folder the item is in; then it
+/// is the item or below it, and replacing a folder the item is in, both by
+/// path (with `/data/media/<n>` read as `/storage/emulated/<n>`, a FUSE view
+/// that `pwd -P` doesn't join) and by file identity (`-ef`, before the
+/// `rm`: a source reached by another name is never removed); then it
 /// works in the destination on `./<name>` (the item is reached through its
 /// resolved folder). A replace removes the existing item first (`rm -rf`),
 /// then `cp -a` or `mv` runs. Exit codes: 64 bad argument, 66 a folder can't
@@ -542,11 +560,16 @@ area "$s/$2" || exit 67
 cd -P -- "$3" 2>/dev/null || exit 66
 t=$(pwd -P) || exit 66
 area "$t/$2" || exit 67
-if [ "$s" = "$t" ]; then exit 69; fi
-case "$t/" in "$s/$2/"*) exit 69;; esac
-case "$s/" in "$t/$2/"*) exit 69;; esac
+view() { case "$1" in /data/media/[0-9]*) echo "/storage/emulated/${1#/data/media/}";; *) echo "$1";; esac; }
+under() { d=$1; while :; do [ "$d" -ef "$2" ] && return 0; case "$d" in /*/*) d=${d%/*};; *) return 1;; esac; done; }
+sv=$(view "$s"); tv=$(view "$t")
+if [ "$sv" = "$tv" ] || [ "$s" -ef "$t" ]; then exit 69; fi
+case "$tv/" in "$sv/$2/"*) exit 69;; esac
+case "$sv/" in "$tv/$2/"*) exit 69;; esac
+if [ ! -L "$s/$2" ] && under "$t" "$s/$2"; then exit 69; fi
 if [ -e "./$2" ] || [ -L "./$2" ]; then
   [ "$5" = 1 ] || exit 68
+  if [ ! -L "./$2" ] && { [ "$s/$2" -ef "./$2" ] || under "$s" "./$2"; }; then exit 69; fi
   rm -rf -- "./$2" || exit 72
 fi
 if [ "$4" = move ]; then
@@ -4325,5 +4348,108 @@ mod new_file_and_paste_tests {
             .is_err()
         );
         assert!(argv(&log).is_empty(), "{:?}", argv(&log));
+    }
+
+    #[tokio::test]
+    async fn paste_duplicate_names_refused_before_sending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for mode in [PasteMode::Move, PasteMode::Copy] {
+            let err = adb
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&["/sdcard/a/f", "/sdcard/b/f"], "/sdcard/c", mode, true),
+                )
+                .await
+                .expect_err("duplicate");
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("same name")),
+                "{err:?}"
+            );
+        }
+        let items = vec!["/sdcard/a/f".to_owned(), "/sdcard/b/f".to_owned()];
+        assert!(
+            adb.paste_conflicts(S, &[], &items, "/sdcard/c")
+                .await
+                .is_err()
+        );
+        assert!(argv(&log).is_empty(), "nothing spawned: {:?}", argv(&log));
+    }
+
+    #[tokio::test]
+    async fn paste_same_folder_through_data_media_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for (item, dest) in [
+            ("/storage/emulated/0/a/x", "/data/media/0/a"),
+            ("/data/media/0/a/x", "/sdcard/a"),
+            ("/data/media/10/a/x", "/storage/emulated/10/a/"),
+        ] {
+            let err = adb
+                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .await
+                .expect_err(dest);
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("another folder")),
+                "{item} -> {dest}: {err:?}"
+            );
+        }
+        assert!(same_place("/data/media/0/a", "/sdcard/a"));
+        assert!(!same_place("/data/media/0/a", "/storage/emulated/10/a"));
+        assert!(!same_place("/data/media/obb/a", "/storage/emulated/obb/a"));
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn paste_into_itself_through_data_media_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for (item, dest) in [
+            ("/storage/emulated/0/a", "/data/media/0/a/b"),
+            ("/data/media/0/a", "/sdcard/a"),
+            // Replacing `/data/media/0/a/x` would delete the item's folder.
+            ("/storage/emulated/0/a/x/x", "/data/media/0/a"),
+        ] {
+            let err = adb
+                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .await
+                .expect_err(dest);
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("into itself")),
+                "{item} -> {dest}: {err:?}"
+            );
+        }
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn paste_script_refuses_the_same_file_before_rm() {
+        // Two names for one file in two folders (on a device: the
+        // `/data/media` and `/storage/emulated` views): a replace must not
+        // remove the source. A hard link stands in for the FUSE view here.
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("v1")).expect("dir");
+        std::fs::create_dir_all(root.join("v2")).expect("dir");
+        std::fs::write(root.join("v1/f"), "data").expect("file");
+        std::fs::hard_link(root.join("v1/f"), root.join("v2/f")).expect("link");
+        let (v1, v2) = (root.join("v1"), root.join("v2"));
+        for mode in ["move", "copy"] {
+            assert_eq!(run(&script, &[s(&v1), "f", s(&v2), mode, "1"]).0, Some(69));
+            assert_eq!(
+                std::fs::read_to_string(root.join("v1/f")).expect("v1"),
+                "data"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("v2/f")).expect("v2"),
+                "data"
+            );
+        }
+        // The `-ef` checks come before the only `rm`.
+        let ef = PASTE_SCRIPT.find("-ef").expect("an -ef check");
+        let rm = PASTE_SCRIPT.find("rm -rf").expect("rm");
+        assert!(ef < rm);
+        assert_eq!(PASTE_SCRIPT.matches("rm -rf").count(), 1);
     }
 }
