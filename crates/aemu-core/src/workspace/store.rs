@@ -1531,6 +1531,7 @@ mod tests {
             name: "Bank secret".into(),
             device: Some("research_1".into()),
             snapshot: Some("clean_boot".into()),
+            open: false,
         };
         let shown = format!("{cmd:?}");
         assert!(!shown.contains("Bank"), "{shown}");

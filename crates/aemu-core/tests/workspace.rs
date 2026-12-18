@@ -25,6 +25,7 @@ fn reopen_starts_the_stopped_device_and_links_it() {
         name: "Bank app".into(),
         device: Some(dev.clone()),
         snapshot: None,
+        open: false,
     }));
     let id = workspace_id(&mut h);
     h.send(Command::Workspace(WorkspaceCommand::Plan {
@@ -83,6 +84,7 @@ fn quit_right_after_a_reopen_starts_no_emulator() {
         name: "Bank app".into(),
         device: Some(dev.clone()),
         snapshot: None,
+        open: false,
     }));
     let id = workspace_id(&mut h);
     // The Reopen is still making its plan, or about to boot, when Quit

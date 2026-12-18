@@ -667,6 +667,9 @@ pub enum Event {
     WorkspaceClosed {
         device: String,
     },
+    /// Something about a workspace command the user should know that is
+    /// not an error (plain text).
+    WorkspaceNotice(String),
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,

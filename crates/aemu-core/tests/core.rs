@@ -138,6 +138,7 @@ mod unix {
             name: "Bank app".into(),
             device: Some(id.clone()),
             snapshot: Some("clean_start".into()),
+            open: false,
         }));
         let list = workspaces(&mut h, "the list after create", 1);
         let ws = &list[0];

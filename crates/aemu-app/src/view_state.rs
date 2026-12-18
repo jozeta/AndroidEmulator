@@ -297,6 +297,22 @@ impl ViewState {
         }
     }
 
+    /// Open… of workspace `id` (a card or an import report): asks for its
+    /// plan, and returns the request's number. Refused, with a notice,
+    /// while another reopen's steps run (its dialog stays).
+    pub fn begin_reopen(&mut self, id: String) -> Option<u64> {
+        if self.reopen.as_ref().is_some_and(|d| !d.may_close()) {
+            self.push_message(Message::info(
+                "A workspace is being opened. Open this one when that has finished.",
+            ));
+            return None;
+        }
+        let seq = crate::reopen_dialog::next_plan_seq();
+        self.reopen = None;
+        self.awaiting_plan = Some((id, seq));
+        Some(seq)
+    }
+
     /// A reply to a reopen plan request: the one a card's Open… waits for
     /// opens the dialog (or says why it can't); others go to the dialog,
     /// which takes only the reply to its latest request.
@@ -725,6 +741,7 @@ impl ViewState {
             Event::WorkspaceOpened { device, id, name } => {
                 self.links.insert(device, WorkspaceLink { id, name });
             }
+            Event::WorkspaceNotice(text) => self.push_message(Message::info(text)),
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
             }
@@ -1316,6 +1333,42 @@ mod tests {
     }
 
     #[test]
+    fn open_never_discards_a_reopen_that_runs() {
+        use aemu_core::{DeviceMatch, ReopenPlan};
+        const WS: &str = "0123456789abcdef";
+        let plan = ReopenPlan {
+            workspace: WS.into(),
+            name: "Bank app".into(),
+            target: None,
+            device: DeviceMatch::NoDevice,
+            candidates: vec![],
+            steps: vec![],
+            ca_variants: None,
+            proxy_installs_ca: false,
+            details: Default::default(),
+        };
+        let mut s = ViewState::new();
+        s.reopen = Some(ReopenDialog::new(plan, None, &[]));
+        s.reopen
+            .as_mut()
+            .unwrap()
+            .set_running(vec![aemu_core::StepKind::ProxyOn]);
+        // Open… from an import report while it runs: refused, said.
+        assert_eq!(s.begin_reopen("fedcba9876543210".into()), None);
+        assert!(s.reopen.as_ref().is_some_and(|d| d.is_for(WS)));
+        assert!(s.awaiting_plan.is_none());
+        assert_eq!(s.messages.len(), 1);
+        // Once it has ended, a new Open… replaces it.
+        s.apply(Event::WorkspaceReopenEnded {
+            id: WS.into(),
+            error: None,
+        });
+        let seq = s.begin_reopen("fedcba9876543210".into()).expect("asked");
+        assert!(s.reopen.is_none());
+        assert_eq!(s.awaiting_plan, Some(("fedcba9876543210".into(), seq)));
+    }
+
+    #[test]
     fn workspace_links_and_saves_reach_the_windows_and_the_quit_prompt() {
         let mut s = ViewState::new();
         s.apply(Event::WorkspaceOpened {
@@ -1367,6 +1420,20 @@ mod tests {
         ));
         s.apply(Event::WorkspaceClosed { device: "d".into() });
         assert!(s.links.is_empty());
+    }
+
+    #[test]
+    fn workspace_notice_is_an_info_banner() {
+        let mut s = ViewState::new();
+        s.apply(Event::WorkspaceNotice("Created Bank app.".into()));
+        assert!(
+            s.messages
+                .iter()
+                .any(|m| m.title == "Created Bank app."
+                    && m.kind == crate::widgets::MessageKind::Info),
+            "{:?}",
+            s.messages
+        );
     }
 
     #[test]

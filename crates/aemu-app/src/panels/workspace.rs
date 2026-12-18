@@ -95,6 +95,8 @@ pub enum TabRequest {
     Summarize(PathBuf),
     /// A traffic file to add to workspace `id`.
     PickTrafficFile(String),
+    /// Close workspace: the window asks about unsaved items first.
+    CloseWorkspace,
 }
 
 /// Saves the notes [`NOTES_SAVE_DELAY`] after the last edit, and at once on
@@ -325,6 +327,12 @@ fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// Whether `c` holds anything a close or quit would leave unsaved: flows,
+/// traces or captures.
+pub fn anything_unsaved(c: &UnsavedCounts) -> bool {
+    c.flows + c.traces + c.captures > 0
+}
+
 /// "120 flows not saved" (traces and captures too, when there are some).
 pub fn unsaved_text(c: &UnsavedCounts) -> String {
     let mut parts = vec![count(c.flows, "flow", "flows")];
@@ -351,10 +359,7 @@ pub fn header_text(tab: &WorkspaceTab) -> Option<String> {
     let link = tab.link.as_ref()?;
     let name = plain(&link.name, NAME_CHARS);
     Some(match &tab.unsaved {
-        Some(c) => format!(
-            "Workspace: {name} · {} not saved",
-            count(c.flows, "flow", "flows")
-        ),
+        Some(c) => format!("Workspace: {name} · {}", unsaved_text(c)),
         None => format!("Workspace: {name}"),
     })
 }
@@ -850,9 +855,7 @@ fn advanced_section(
                     tab.requests.push(TabRequest::PickTrafficFile(id.clone()));
                 }
                 if ui.button(CLOSE_WORKSPACE).clicked() {
-                    out.push(Command::Workspace(WorkspaceCommand::Close {
-                        device: tab.device.clone(),
-                    }));
+                    tab.requests.push(TabRequest::CloseWorkspace);
                 }
             });
             muted(
@@ -864,13 +867,14 @@ fn advanced_section(
         });
 }
 
-/// What closing a device window with unsaved flows waits for.
+/// What closing a device window with unsaved flows, traces or captures
+/// waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosePrompt {
     /// The workspace's name (untrusted).
     pub name: String,
-    /// `None`: the count failed (the prompt asks anyway).
-    pub flows: Option<usize>,
+    /// What is unsaved; `None`: the count failed (the prompt asks anyway).
+    pub counts: Option<UnsavedCounts>,
     /// What the Save left unsaved (its result lines); the window stays
     /// until "Close anyway" or Cancel.
     pub left: Vec<String>,
@@ -878,6 +882,9 @@ pub struct ClosePrompt {
     pub saving: bool,
     /// Why the Save failed (plain text); the window stays.
     pub error: Option<String>,
+    /// It asks before Close workspace (the window stays), not before the
+    /// window closes.
+    pub workspace_only: bool,
 }
 
 /// A choice in the close and quit prompts.
@@ -903,17 +910,19 @@ pub enum PromptStep {
 
 impl ClosePrompt {
     /// The prompt for a close with `counts` unsaved (counted now), or none
-    /// when no flow would be lost. A count that failed (`None`) asks.
+    /// when no flow, trace or capture is unsaved. A count that failed (`None`) asks.
     pub fn for_counts(link: Option<&WorkspaceLink>, counts: Option<UnsavedCounts>) -> Option<Self> {
         let link = link?;
-        let flows = counts.map(|c| c.flows);
-        (flows != Some(0)).then(|| ClosePrompt {
-            name: link.name.clone(),
-            flows,
-            left: vec![],
-            saving: false,
-            error: None,
-        })
+        counts
+            .is_none_or(|c| anything_unsaved(&c))
+            .then(|| ClosePrompt {
+                name: link.name.clone(),
+                counts,
+                left: vec![],
+                saving: false,
+                error: None,
+                workspace_only: false,
+            })
     }
 
     pub fn choose(
@@ -963,16 +972,12 @@ impl ClosePrompt {
     }
 }
 
-/// Whether a Save left anything unsaved: flows still streaming, traces
-/// still recording or captures still being written (for the next Save),
-/// and traces or captures that didn't fit.
+/// Whether a Save left anything that a close or quit should stop for:
+/// flows still streaming, traces still recording or captures still being
+/// written (for the next Save). Traces or captures that didn't fit (the
+/// caps) are information only: another Save couldn't add them either.
 pub fn left_unsaved(r: &SaveReport) -> bool {
-    r.flows_streaming
-        + r.traces_recording
-        + r.captures_busy
-        + r.captures_left_out
-        + r.traces_left_out
-        > 0
+    r.flows_streaming + r.traces_recording + r.captures_busy > 0
 }
 
 /// A failed Save's text: its title, then its next step when it has one.
@@ -989,12 +994,14 @@ pub fn close_prompt_body(ui: &mut Ui, p: &ClosePrompt) -> Option<PromptChoice> {
     let mut choice = None;
     ui.set_max_width(380.0);
     let name = plain(&p.name, NAME_CHARS);
+    let ends = if p.workspace_only {
+        "Closing the workspace ends its link to this device"
+    } else {
+        "Closing the window ends the workspace's link to this device"
+    };
     if !p.left.is_empty() {
         ui.heading("Not everything was saved");
-        ui.label(format!(
-            "{name}: closing the window ends the workspace's link to this device, \
-             and these stay unsaved."
-        ));
+        ui.label(format!("{name}: {ends}, and these stay unsaved."));
         for line in &p.left {
             ui.label(line.as_str());
         }
@@ -1010,13 +1017,11 @@ pub fn close_prompt_body(ui: &mut Ui, p: &ClosePrompt) -> Option<PromptChoice> {
         return choice;
     }
     ui.heading("Save the workspace first?");
-    let what = match p.flows {
-        Some(n) => format!("{} not saved", count(n, "flow", "flows")),
+    let what = match &p.counts {
+        Some(c) => unsaved_text(c),
         None => COULDNT_COUNT.to_owned(),
     };
-    ui.label(format!(
-        "{name}: {what}. Closing the window ends the workspace's link to this device."
-    ));
+    ui.label(format!("{name}: {what}. {ends}."));
     if let Some(e) = &p.error {
         let color = crate::theme::palette_of(ui).bad_text;
         ui.add(egui::Label::new(RichText::new(e.as_str()).color(color)).wrap());
@@ -1052,17 +1057,17 @@ pub fn close_prompt_ui(ctx: &egui::Context, id: &str, p: &ClosePrompt) -> Option
     choice
 }
 
-/// One workspace with unsaved flows at quit.
+/// One workspace with unsaved flows, traces or captures at quit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuitRow {
     pub device: String,
     /// The workspace's name (untrusted).
     pub name: String,
-    /// `None`: the count failed (the prompt asks anyway).
-    pub flows: Option<usize>,
+    /// What is unsaved; `None`: the count failed (the prompt asks anyway).
+    pub counts: Option<UnsavedCounts>,
 }
 
-/// The quit prompt: the workspaces with unsaved flows, and the saves that
+/// The quit prompt: the workspaces with anything unsaved, and the saves that
 /// run after "Save and quit".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuitPrompt {
@@ -1080,7 +1085,10 @@ impl QuitPrompt {
     /// The prompt for `rows`, or none when nothing would be lost. A row
     /// whose count failed (`None`) is asked about.
     pub fn new(rows: Vec<QuitRow>) -> Option<QuitPrompt> {
-        let rows: Vec<QuitRow> = rows.into_iter().filter(|r| r.flows != Some(0)).collect();
+        let rows: Vec<QuitRow> = rows
+            .into_iter()
+            .filter(|r| r.counts.is_none_or(|c| anything_unsaved(&c)))
+            .collect();
         (!rows.is_empty()).then_some(QuitPrompt {
             rows,
             waiting: BTreeSet::new(),
@@ -1148,8 +1156,8 @@ impl QuitPrompt {
 /// A quit row's line: "Bank app: 120 flows not saved".
 pub fn quit_line(r: &QuitRow) -> String {
     let name = plain(&r.name, NAME_CHARS);
-    match r.flows {
-        Some(n) => format!("{name}: {} not saved", count(n, "flow", "flows")),
+    match &r.counts {
+        Some(c) => format!("{name}: {}", unsaved_text(c)),
         None => format!("{name}: {COULDNT_COUNT}"),
     }
 }
@@ -1373,14 +1381,14 @@ pub mod tests {
         });
         assert_eq!(
             header_text(&tab).unwrap(),
-            "Workspace: Bank app · 120 flows not saved"
+            "Workspace: Bank app · 120 flows and 1 trace not saved"
         );
         let ctx = egui::Context::default();
         let mut out = vec![];
         let t = texts(&ctx, |ui| workspace_header(ui, &mut tab, &mut out));
         assert!(
             t.iter()
-                .any(|s| s == "Workspace: Bank app · 120 flows not saved")
+                .any(|s| s == "Workspace: Bank app · 120 flows and 1 trace not saved")
         );
         click(&ctx, SAVE, |ui| workspace_header(ui, &mut tab, &mut out));
         assert!(matches!(
@@ -1702,16 +1710,18 @@ pub mod tests {
         assert!(
             matches!(
                 out.as_slice(),
-                [
-                    Command::Workspace(WorkspaceCommand::UpdateScripts { id, device }),
-                    Command::Workspace(WorkspaceCommand::Close { device: closed }),
-                ] if id == ID && device == DEV && closed == DEV
+                [Command::Workspace(WorkspaceCommand::UpdateScripts { id, device })]
+                    if id == ID && device == DEV
             ),
             "{out:?}"
         );
+        // Close workspace goes through the window's unsaved-items prompt.
         assert_eq!(
             tab.take_requests(),
-            [TabRequest::PickTrafficFile(ID.into())]
+            [
+                TabRequest::PickTrafficFile(ID.into()),
+                TabRequest::CloseWorkspace
+            ]
         );
     }
 
@@ -1733,7 +1743,7 @@ pub mod tests {
     #[test]
     fn close_with_unsaved_asks() {
         assert_eq!(
-            ClosePrompt::for_counts(Some(&link()), None).map(|p| p.flows),
+            ClosePrompt::for_counts(Some(&link()), None).map(|p| p.counts),
             Some(None),
             "a failed count asks"
         );
@@ -1748,7 +1758,7 @@ pub mod tests {
         };
         assert_eq!(ClosePrompt::for_counts(None, Some(counts)), None);
         let mut p = ClosePrompt::for_counts(Some(&link()), Some(counts)).unwrap();
-        assert_eq!(p.flows, Some(3));
+        assert_eq!(p.counts, Some(counts));
         let mut out = vec![];
         assert_eq!(
             p.choose(PromptChoice::Discard, DEV, &mut out),
@@ -1759,6 +1769,40 @@ pub mod tests {
             PromptStep::Cancelled
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn an_unsaved_trace_alone_asks() {
+        let trace = UnsavedCounts {
+            traces: 1,
+            ..UnsavedCounts::default()
+        };
+        let p = ClosePrompt::for_counts(Some(&link()), Some(trace)).expect("a trace would be lost");
+        let ctx = egui::Context::default();
+        let t = texts(&ctx, |ui| {
+            close_prompt_body(ui, &p);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s.starts_with("Bank app: 0 flows and 1 trace not saved")),
+            "{t:?}"
+        );
+        let q = QuitPrompt::new(vec![QuitRow {
+            device: "a".into(),
+            name: "Bank app".into(),
+            counts: Some(trace),
+        }])
+        .expect("a trace with 0 flows asks at quit");
+        assert_eq!(
+            quit_line(&q.rows[0]),
+            "Bank app: 0 flows and 1 trace not saved"
+        );
+        // A capture not saved yet is asked about too.
+        let capture = UnsavedCounts {
+            captures: 1,
+            ..UnsavedCounts::default()
+        };
+        assert!(ClosePrompt::for_counts(Some(&link()), Some(capture)).is_some());
     }
 
     #[test]
@@ -1804,22 +1848,29 @@ pub mod tests {
         assert_eq!(p.on_event(DEV, &saved(DEV)), PromptStep::Proceed);
     }
 
+    fn flows(n: usize) -> UnsavedCounts {
+        UnsavedCounts {
+            flows: n,
+            ..UnsavedCounts::default()
+        }
+    }
+
     fn rows() -> Vec<QuitRow> {
         vec![
             QuitRow {
                 device: "a".into(),
                 name: "Bank app".into(),
-                flows: Some(120),
+                counts: Some(flows(120)),
             },
             QuitRow {
                 device: "b".into(),
                 name: "Shop app".into(),
-                flows: Some(1),
+                counts: Some(flows(1)),
             },
             QuitRow {
                 device: "c".into(),
                 name: "Saved app".into(),
-                flows: Some(0),
+                counts: Some(flows(0)),
             },
         ]
     }
@@ -1899,6 +1950,13 @@ pub mod tests {
                 captures_busy: 1,
                 ..one()
             },
+        ]
+    }
+
+    /// Saves that left only what can't fit: information, never blocking.
+    fn cap_only() -> Vec<SaveReport> {
+        let one = SaveReport::default;
+        vec![
             SaveReport {
                 captures_left_out: 1,
                 ..one()
@@ -1965,6 +2023,15 @@ pub mod tests {
             assert_eq!(p.on_event(DEV, &saved), PromptStep::Stay, "{report:?}");
             assert_eq!(p.left, save_result_lines(&report));
         }
+        // What can't fit (the caps) never keeps the window.
+        for report in cap_only() {
+            let mut p = saving_close_prompt();
+            let saved = Event::WorkspaceSaved {
+                device: DEV.into(),
+                report: report.clone(),
+            };
+            assert_eq!(p.on_event(DEV, &saved), PromptStep::Proceed, "{report:?}");
+        }
         // A clean Save closes.
         let mut p = saving_close_prompt();
         let clean = Event::WorkspaceSaved {
@@ -1983,7 +2050,7 @@ pub mod tests {
     #[test]
     fn close_prompt_asks_when_it_couldnt_count() {
         let p = ClosePrompt::for_counts(Some(&link()), None).expect("fails closed");
-        assert_eq!(p.flows, None);
+        assert_eq!(p.counts, None);
         let ctx = egui::Context::default();
         let t = texts(&ctx, |ui| {
             close_prompt_body(ui, &p);
@@ -2055,6 +2122,17 @@ pub mod tests {
                 "{report:?}"
             );
         }
+        // What can't fit (the caps) never stops the quit.
+        for report in cap_only() {
+            let mut p = QuitPrompt::new(rows()).unwrap();
+            p.choose(PromptChoice::Save, &mut vec![]);
+            assert_eq!(p.on_event(&saved("b", report.clone())), PromptStep::Stay);
+            assert_eq!(
+                p.on_event(&saved("a", SaveReport::default())),
+                PromptStep::Proceed,
+                "{report:?}"
+            );
+        }
         // Clean saves quit.
         let mut p = QuitPrompt::new(rows()).unwrap();
         p.choose(PromptChoice::Save, &mut vec![]);
@@ -2073,7 +2151,7 @@ pub mod tests {
         let p = QuitPrompt::new(vec![QuitRow {
             device: "a".into(),
             name: "Bank app".into(),
-            flows: None,
+            counts: None,
         }])
         .expect("fails closed");
         assert_eq!(quit_line(&p.rows[0]), format!("Bank app: {COULDNT_COUNT}"));

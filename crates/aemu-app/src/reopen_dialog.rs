@@ -266,6 +266,13 @@ impl ReopenDialog {
         })
     }
 
+    /// As after Open with `sent` (tests elsewhere).
+    #[cfg(test)]
+    pub fn set_running(&mut self, sent: Vec<StepKind>) {
+        self.sent = sent;
+        self.running = true;
+    }
+
     /// The steps Open sends: ticked and enabled, as they read now.
     pub fn choices(&self) -> Vec<StepKind> {
         (0..self.plan.steps.len())

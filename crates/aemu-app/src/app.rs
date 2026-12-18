@@ -216,7 +216,7 @@ fn unsaved_rows(
         .map(|(device, link)| QuitRow {
             device: device.clone(),
             name: link.name.clone(),
-            flows: counts(device).map(|c| c.flows),
+            counts: counts(device),
         })
         .collect()
 }
@@ -739,14 +739,13 @@ impl App {
                 self.wizard = Some(WizardState::from_preset(&preset, images));
             }
             Action::ReopenWorkspace(id) => {
-                let seq = crate::reopen_dialog::next_plan_seq();
-                self.state.reopen = None;
-                self.state.awaiting_plan = Some((id.clone(), seq));
-                self.send(Command::Workspace(WorkspaceCommand::Plan {
-                    id,
-                    target: None,
-                    seq,
-                }));
+                if let Some(seq) = self.state.begin_reopen(id.clone()) {
+                    self.send(Command::Workspace(WorkspaceCommand::Plan {
+                        id,
+                        target: None,
+                        seq,
+                    }));
+                }
             }
             Action::ImportWorkspace => {
                 if let Some(command) =
@@ -1253,10 +1252,23 @@ mod tests {
     fn quit_rows_fail_closed_when_a_count_fails() {
         let rows = unsaved_rows(|d| if d == "a" { None } else { unsaved(0) }, &links());
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].flows, None, "a's count failed");
-        assert_eq!(rows[1].flows, Some(0));
+        assert_eq!(rows[0].counts, None, "a's count failed");
+        assert_eq!(rows[1].counts, unsaved(0));
         let p = QuitPrompt::new(rows).expect("a is asked about");
         assert_eq!(p.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_trace_with_no_flows_asks_at_quit() {
+        let trace = || {
+            Some(aemu_core::UnsavedCounts {
+                traces: 1,
+                ..Default::default()
+            })
+        };
+        let mut gate = QuitGate::default();
+        assert!(!gate.allows(false, || unsaved_rows(|_| trace(), &links())));
+        assert!(gate.prompt.is_some());
     }
 
     #[test]

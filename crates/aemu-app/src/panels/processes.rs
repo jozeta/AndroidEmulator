@@ -476,7 +476,7 @@ pub struct MenuItem {
 }
 
 /// Draws one menu item; returns whether it was clicked (and closes the
-/// menu then). A disabled item says why on hover.
+/// menu then). A disabled item says why in small text under it.
 fn menu_item(
     ui: &mut Ui,
     label: &'static str,
@@ -494,6 +494,8 @@ fn menu_item(
     let clicked = match allowed {
         Err(reason) => {
             b.on_disabled_hover_text(reason);
+            // Shown, not only on hover.
+            small_note(ui, reason);
             false
         }
         Ok(()) => b.clicked(),
@@ -502,6 +504,12 @@ fn menu_item(
         ui.close();
     }
     clicked
+}
+
+/// A reason in small muted text, under what it explains.
+fn small_note(ui: &mut Ui, text: &str) {
+    let color = crate::theme::palette_of(ui).muted;
+    ui.add(Label::new(RichText::new(text).small().color(color)).wrap());
 }
 
 /// A row's context menu; returns the item picked.
@@ -2291,6 +2299,13 @@ fn props_body(
     let p = w.props.as_ref();
     let d = w.detail.as_ref();
     let mut go = None;
+    // A group with a "—" says why under it, in text.
+    let missing = std::cell::Cell::new(false);
+    let why = |ui: &mut Ui| {
+        if missing.replace(false) {
+            small_note(ui, &format!("—: {reason}"));
+        }
+    };
     // One labelled row: the value as selectable text, or "—" with why.
     let row = |ui: &mut Ui, label: &str, value: Option<String>| {
         muted(ui, label);
@@ -2304,6 +2319,7 @@ fn props_body(
             }
             None => {
                 ui.label("—").on_hover_text(reason);
+                missing.set(true);
             }
         }
         ui.end_row();
@@ -2324,7 +2340,9 @@ fn props_body(
                     let b = ui.add_enabled(path.exact.is_some(), Button::new("Go to").small());
                     sink(label, b.rect);
                     if path.exact.is_none() {
-                        b.on_disabled_hover_text("Its path isn't a plain absolute path.");
+                        let why = "Its path isn't a plain absolute path.";
+                        b.on_disabled_hover_text(why);
+                        small_note(ui, why);
                     } else if b.on_hover_text("Open it in the Files tab").clicked() {
                         go = Some(target);
                     }
@@ -2332,6 +2350,7 @@ fn props_body(
             }
             None => {
                 ui.label("—").on_hover_text(reason);
+                missing.set(true);
             }
         }
         ui.end_row();
@@ -2417,6 +2436,7 @@ fn props_body(
                 d.map(|d| d.cmdline.clone()).filter(|c| !c.is_empty()),
             );
         });
+    why(ui);
     heading(ui, "Executable");
     let exe = p.and_then(|p| p.exe_facts.as_ref());
     egui::Grid::new("process-props-exe")
@@ -2452,6 +2472,7 @@ fn props_body(
             row(ui, "Modified", exe.and_then(|f| f.modified.clone()));
             row(ui, "SELinux label", exe.and_then(|f| f.label.clone()));
         });
+    why(ui);
     heading(ui, "Locations");
     egui::Grid::new("process-props-places")
         .num_columns(2)
@@ -2469,6 +2490,7 @@ fn props_body(
                 p.and_then(|p| p.fds).map(|n| n.to_string()),
             );
         });
+    why(ui);
     if let Some(d) = d {
         egui::CollapsingHeader::new(format!(
             "Open files ({} of {}) and ports ({} of {})",
@@ -4294,6 +4316,34 @@ mod tests {
             &mut out,
         );
         assert_eq!((v.detail_for, v.selected_pid), (Some(612), Some(612)));
+    }
+
+    #[test]
+    fn a_disabled_menu_item_shows_its_reason_as_text() {
+        let ctx = egui::Context::default();
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            super::menu_item(ui, "Stop app…", Err("Not an app's process."), &mut vec![]);
+            super::menu_item(ui, "Copy", Ok(()), &mut vec![]);
+        });
+        assert!(t.iter().any(|s| s == "Not an app's process."), "{t:?}");
+    }
+
+    #[test]
+    fn properties_say_why_a_field_is_missing_as_text() {
+        let w = PropsWindow {
+            pid: 612,
+            name: "com.example".into(),
+            props: None,
+            props_failed: false,
+            detail: None,
+            detail_failed: false,
+        };
+        let ctx = egui::Context::default();
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            props_body(ui, &w, DeviceKind::PlayStore, &|_| None, &mut |_, _| {});
+        });
+        let reason = missing_reason(DeviceKind::PlayStore, false);
+        assert!(t.iter().any(|s| s.contains(reason)), "{t:?}");
     }
 
     #[test]

@@ -76,11 +76,17 @@ pub enum WorkspaceCommand {
     List,
     /// Make a workspace; with a device, it records the device's facts, its
     /// certificate identity, whether the CA is installed and its proxy is
-    /// on, and the current proxy, rules and Intercept settings.
+    /// on, and the current proxy, rules and Intercept settings. With
+    /// `open` (made from a device's own menu), it is then opened on that
+    /// device straight away, with no reopen steps (it records the device
+    /// as it is): only while the device's window is open and no other
+    /// workspace is open there; otherwise it is only made, and
+    /// `Event::WorkspaceNotice` says why.
     Create {
         name: String,
         device: Option<String>,
         snapshot: Option<String>,
+        open: bool,
     },
     Rename {
         id: String,
@@ -232,11 +238,13 @@ impl fmt::Debug for WorkspaceCommand {
                 name,
                 device,
                 snapshot,
+                open,
             } => f
                 .debug_struct("Create")
                 .field("name", &len(name))
                 .field("device", &device.as_deref().map(len))
                 .field("snapshot", &snapshot.as_deref().map(len))
+                .field("open", open)
                 .finish(),
             WorkspaceCommand::Rename { id, name } => f
                 .debug_struct("Rename")
@@ -394,6 +402,7 @@ async fn run_ticketed(
             name,
             device,
             snapshot,
+            open,
         } => {
             let title = "Couldn't create the workspace";
             let settings = core.settings();
@@ -418,7 +427,8 @@ async fn run_ticketed(
                     .map_err(|e| werr(title, &e))?,
                 None => None,
             };
-            blocking(core, move |c| {
+            let on = device.clone().filter(|_| open);
+            let made = blocking(core, move |c| {
                 let avds = match device {
                     Some(_) => aemu_avd::list_avds(&c.paths.avd_home),
                     None => Vec::new(),
@@ -431,10 +441,13 @@ async fn run_ticketed(
                     proxy_on,
                     identity,
                 )?;
-                c.workspaces.create(&name, init).map(drop)
+                c.workspaces.create(&name, init)
             })
             .await
             .map_err(|e| werr(title, &e))?;
+            if let Some(device) = on {
+                open_created(core, &device, &made).await;
+            }
         }
         WorkspaceCommand::Rename { id, name } => {
             blocking(core, move |c| c.workspaces.rename(&parse_id(&id)?, &name))
@@ -731,6 +744,42 @@ pub(crate) async fn show_traffic(
         trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
     });
     Ok(())
+}
+
+/// Opens the workspace `m`, just made from device `device`'s own menu, on
+/// that device: no reopen steps, since it records the device as it is.
+/// Only while the device's window is open and no other workspace (or
+/// reopen) is there; otherwise it stays only made, and a notice says why.
+async fn open_created(core: &SharedCore, device: &str, m: &WorkspaceManifest) {
+    let name = display(&m.name);
+    let has_window = core.live().get(device).is_some_and(|l| l.stream.is_some());
+    if !has_window {
+        core.emit(Event::WorkspaceNotice(format!(
+            "Created {name}. It isn't open on the device because the device's window is \
+             closed; open it from its card in the library."
+        )));
+        return;
+    }
+    let epoch = core.proxy.live_store().version().0;
+    let (id, d) = (m.id.clone(), device.to_owned());
+    let opened = blocking(core, move |c| {
+        if c.open_workspaces.link(&d).is_some() {
+            return Err(WorkspaceError::Busy(String::new()));
+        }
+        c.open_workspaces.open(&c.workspaces, &d, &id, epoch)
+    })
+    .await;
+    match opened {
+        Ok(_) => core.emit(Event::WorkspaceOpened {
+            device: device.to_owned(),
+            id: m.id.to_string(),
+            name: m.name.clone(),
+        }),
+        Err(_) => core.emit(Event::WorkspaceNotice(format!(
+            "Created {name}. It isn't open on the device because another workspace is open \
+             there; close that one, then open {name} from its card."
+        ))),
+    }
 }
 
 /// Ends the link of the workspace open on `device`, if any, and says so

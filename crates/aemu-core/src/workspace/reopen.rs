@@ -2032,6 +2032,91 @@ mod tests {
         );
     }
 
+    /// `DEV` running, with its window open.
+    fn window(f: &Fx) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let mut live = crate::state::Live::new(RunState::Running, "Phone".into(), tx);
+        live.stream = Some(tokio::spawn(async {}).abort_handle());
+        f.core.live().insert(DEV.into(), live);
+    }
+
+    async fn create_from_device(f: &Fx, name: &str) {
+        super::super::run(
+            &f.core,
+            WorkspaceCommand::Create {
+                name: name.into(),
+                device: Some(DEV.into()),
+                snapshot: None,
+                open: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn notices(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::WorkspaceNotice(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_from_a_device_with_its_window_open_opens_on_it() {
+        let f = fx();
+        window(&f);
+        create_from_device(&f, "Bank").await;
+        let link = f.core.open_workspaces.link(DEV).expect("linked");
+        let m = f.core.workspaces.load(&link.id).unwrap();
+        assert_eq!(m.name, "Bank");
+        let events = f.events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::WorkspaceOpened { device, name, .. } if device == DEV && name == "Bank"
+        )));
+        assert!(steps_of(&events).is_empty(), "no reopen steps");
+        assert!(notices(&events).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_from_a_device_without_a_window_only_creates_and_says_so() {
+        let f = fx();
+        create_from_device(&f, "Bank").await;
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+        assert_eq!(f.core.workspaces.list().len(), 1);
+        let events = f.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::WorkspaceOpened { .. }))
+        );
+        let said = notices(&events);
+        assert!(
+            matches!(said.as_slice(), [m] if m.contains("Bank") && m.contains("window")),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn create_from_a_device_with_another_workspace_open_only_creates() {
+        let f = fx();
+        window(&f);
+        let a = f.workspace("A", |_| {});
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        f.events();
+        create_from_device(&f, "Bank").await;
+        assert_eq!(f.core.open_workspaces.link(DEV).unwrap().id.as_str(), a);
+        let said = notices(&f.events());
+        assert!(
+            matches!(said.as_slice(), [m] if m.contains("Bank") && m.contains("another workspace")),
+            "{said:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn quit_stops_a_running_reopen() {
         let f = fx();

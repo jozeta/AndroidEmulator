@@ -1006,7 +1006,8 @@ impl Tools {
                     self.pick = Some(Pick::WorkspaceTrafficFile { id });
                 }
                 other @ (workspace::TabRequest::NewFromDevice
-                | workspace::TabRequest::OpenLibrary) => self.window_requests.push(other),
+                | workspace::TabRequest::OpenLibrary
+                | workspace::TabRequest::CloseWorkspace) => self.window_requests.push(other),
             }
         }
     }
@@ -1397,6 +1398,7 @@ mod tests {
             .push_request(TabRequest::PickTrafficFile("0123456789abcdef".into()));
         t.workspace.push_request(TabRequest::NewFromDevice);
         t.workspace.push_request(TabRequest::ShowTraffic);
+        t.workspace.push_request(TabRequest::CloseWorkspace);
         t.workspace_requests(&mut out);
         assert_eq!(
             t.pick,
@@ -1404,7 +1406,10 @@ mod tests {
                 id: "0123456789abcdef".into()
             })
         );
-        assert_eq!(t.take_window_requests(), [TabRequest::NewFromDevice]);
+        assert_eq!(
+            t.take_window_requests(),
+            [TabRequest::NewFromDevice, TabRequest::CloseWorkspace]
+        );
         assert!(t.take_window_requests().is_empty());
     }
 

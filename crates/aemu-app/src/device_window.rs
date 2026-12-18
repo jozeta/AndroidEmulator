@@ -644,6 +644,9 @@ pub struct WindowState {
     /// The workspace's Save of a "Save and close" ended: the close goes on
     /// in the next pass.
     close_after_workspace: bool,
+    /// The Save before Close workspace ended clean: the link ends in the
+    /// next pass (the window stays).
+    unlink_after_save: bool,
     /// The Workspace tab asked for the New workspace dialog for this
     /// device (the app opens it).
     new_workspace_requested: bool,
@@ -764,6 +767,7 @@ impl DeviceWindow {
                 unsaved_probe: None,
                 close_prompt: None,
                 close_after_workspace: false,
+                unlink_after_save: false,
                 new_workspace_requested: false,
             })),
         }
@@ -814,6 +818,11 @@ impl DeviceWindow {
         let id = st.device.id.clone();
         if let Some(p) = &mut st.close_prompt {
             match p.on_event(&id, event) {
+                PromptStep::Proceed if p.workspace_only => {
+                    st.close_prompt = None;
+                    st.asking_close = false;
+                    st.unlink_after_save = true;
+                }
                 PromptStep::Proceed => {
                     st.close_prompt = None;
                     st.close_after_workspace = true;
@@ -1247,6 +1256,9 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     if std::mem::take(&mut st.close_after_workspace) {
         continue_close(&ctx, st);
     }
+    if std::mem::take(&mut st.unlink_after_save) {
+        end_workspace_link(id, out);
+    }
     if ctx.input(|i| i.viewport().close_requested()) {
         if st.asking_close {
             // A prompt shows already.
@@ -1445,10 +1457,33 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
                 show_library(&ctx, st);
             }
             TabRequest::OpenLibrary => show_library(&ctx, st),
+            TabRequest::CloseWorkspace => close_workspace(id, st, out),
             _ => {}
         }
     }
     out.extend(st.tools.workspace.saver.take_commands());
+}
+
+/// Close workspace (the Workspace tab): ends the link, after asking about
+/// unsaved items as closing the window does.
+fn close_workspace(id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    if st.asking_close {
+        return;
+    }
+    match workspace_close_prompt(id, st) {
+        Some(mut prompt) => {
+            prompt.workspace_only = true;
+            st.close_prompt = Some(prompt);
+            st.asking_close = true;
+        }
+        None => end_workspace_link(id, out),
+    }
+}
+
+fn end_workspace_link(id: &str, out: &mut Vec<Command>) {
+    out.push(Command::Workspace(aemu_core::WorkspaceCommand::Close {
+        device: id.to_owned(),
+    }));
 }
 
 /// The prompt a close needs when the workspace open on the device would
@@ -2648,8 +2683,14 @@ fn close_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Com
         let Some(choice) = workspace::close_prompt_ui(ctx, id, prompt) else {
             return;
         };
+        let workspace_only = prompt.workspace_only;
         match prompt.choose(choice, id, out) {
             PromptStep::Stay => {}
+            PromptStep::Proceed if workspace_only => {
+                st.close_prompt = None;
+                st.asking_close = false;
+                end_workspace_link(id, out);
+            }
             PromptStep::Proceed => {
                 st.close_prompt = None;
                 continue_close(ctx, st);
@@ -3050,7 +3091,13 @@ mod tests {
         {
             let st = lock(&w.state);
             assert!(st.asking_close);
-            assert_eq!(st.close_prompt.as_ref().map(|p| p.flows), Some(Some(3)));
+            assert_eq!(
+                st.close_prompt
+                    .as_ref()
+                    .and_then(|p| p.counts)
+                    .map(|c| c.flows),
+                Some(3)
+            );
         }
         assert!(
             !out.iter()
@@ -3081,6 +3128,62 @@ mod tests {
         assert!(lock(&w.state).close_prompt.is_none());
         close_pass(&ctx, &w);
         assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    fn close_workspace_sent(out: &[Command]) -> bool {
+        out.iter().any(
+            |c| matches!(c, Command::Workspace(WorkspaceCommand::Close { device }) if device == "d"),
+        )
+    }
+
+    #[test]
+    fn close_workspace_asks_about_unsaved_and_keeps_the_window() {
+        // Nothing unsaved: it closes at once.
+        let (w, _) = linked_window(0);
+        let mut out = vec![];
+        close_workspace("d", &mut lock(&w.state), &mut out);
+        assert!(close_workspace_sent(&out));
+        assert!(lock(&w.state).close_prompt.is_none());
+        // Unsaved flows: asked first, nothing sent yet.
+        let ctx = Context::default();
+        let (w, _) = linked_window(3);
+        let mut out = vec![];
+        close_workspace("d", &mut lock(&w.state), &mut out);
+        assert!(out.is_empty());
+        assert!(lock(&w.state).close_prompt.is_some());
+        pass(&ctx, &w, vec![]);
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s.contains("Closing the workspace ends its link")),
+            "{t:?}"
+        );
+        // Close without saving: the link ends, the window stays.
+        let mut sent = vec![];
+        crate::workspaces::testing::click(&ctx, workspace::CLOSE_WITHOUT_SAVING, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut sent);
+        });
+        assert!(close_workspace_sent(&sent), "{sent:?}");
+        assert!(!w.is_closed());
+        assert!(!lock(&w.state).asking_close);
+        // Save and close workspace: the link ends once the Save is clean.
+        let ctx = Context::default();
+        let (w, _) = linked_window(3);
+        close_workspace("d", &mut lock(&w.state), &mut vec![]);
+        let mut sent = vec![];
+        crate::workspaces::testing::click(&ctx, workspace::SAVE_AND_CLOSE, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut sent);
+        });
+        assert!(!close_workspace_sent(&sent));
+        w.workspace_event(&aemu_core::Event::WorkspaceSaved {
+            device: "d".into(),
+            report: aemu_core::SaveReport::default(),
+        });
+        let sent = pass(&ctx, &w, vec![]);
+        assert!(close_workspace_sent(&sent), "{sent:?}");
+        assert!(!w.is_closed());
     }
 
     #[test]

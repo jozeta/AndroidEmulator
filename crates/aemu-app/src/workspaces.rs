@@ -51,6 +51,9 @@ pub struct NewWorkspaceDraft {
     pub device: Option<String>,
     /// The device's start snapshot (none: a normal boot).
     pub snapshot: Option<String>,
+    /// Made from a device's own menu: opened on the chosen device straight
+    /// away when its window is open.
+    pub from_device: bool,
 }
 
 impl NewWorkspaceDraft {
@@ -58,6 +61,7 @@ impl NewWorkspaceDraft {
     pub fn for_device(id: &str) -> NewWorkspaceDraft {
         NewWorkspaceDraft {
             device: Some(id.to_owned()),
+            from_device: true,
             ..NewWorkspaceDraft::default()
         }
     }
@@ -69,6 +73,7 @@ impl NewWorkspaceDraft {
             name,
             device: self.device.clone(),
             snapshot: self.device.as_ref().and(self.snapshot.clone()),
+            open: self.from_device && self.device.is_some(),
         }))
     }
 }
@@ -649,8 +654,28 @@ mod tests {
         });
         assert!(matches!(
             actions.as_slice(),
-            [Action::Send(Command::Workspace(WorkspaceCommand::Create { name, device, snapshot }))]
+            [Action::Send(Command::Workspace(WorkspaceCommand::Create { name, device, snapshot, open: false }))]
                 if name == "Bank app" && device.as_deref() == Some("a") && snapshot.as_deref() == Some("clean")
+        ));
+    }
+
+    #[test]
+    fn a_draft_from_a_device_asks_to_open_it_there() {
+        let mut draft = NewWorkspaceDraft::for_device("a");
+        draft.name = "Bank app".into();
+        assert!(matches!(
+            draft.command(),
+            Ok(Command::Workspace(WorkspaceCommand::Create { device, open: true, .. }))
+                if device.as_deref() == Some("a")
+        ));
+        // Without a device there is nothing to open it on.
+        draft.device = None;
+        assert!(matches!(
+            draft.command(),
+            Ok(Command::Workspace(WorkspaceCommand::Create {
+                open: false,
+                ..
+            }))
         ));
     }
 
