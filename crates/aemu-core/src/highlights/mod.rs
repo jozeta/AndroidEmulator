@@ -16,8 +16,11 @@ use crate::state::{SharedCore, uerr};
 use crate::{Event, UserError};
 
 mod matcher;
-
 pub use matcher::{Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, Mark, WordHit, paint_runs};
+pub use matches::{
+    FlowPart, HighlightSource, JumpTarget, MAX_COPY_BYTES, MAX_COPY_LINES, MAX_KEPT, MatchBucket,
+    MatchEntry, MatchList, ReportSection, SNIPPET_CHARS, ShownSnippet, Snippet, copy_text,
+};
 
 /// At most this many words in the list.
 pub const MAX_WORDS: usize = 32;
@@ -193,9 +196,21 @@ impl HighlightSettings {
         }
     }
 
-    /// The words the file gets: those that look like secrets stay out.
+    /// The words the file gets: those that look like secrets, fail the shape
+    /// check (empty, too long, control characters) or repeat an earlier word
+    /// stay out, so the file never holds what a load would drop.
     pub fn words_to_save(&self) -> Vec<&HighlightWord> {
-        self.words.iter().filter(|w| !w.session_only).collect()
+        let mut kept: Vec<&HighlightWord> = Vec::new();
+        for w in &self.words {
+            if w.session_only
+                || shape_problem(w).is_some()
+                || kept.iter().any(|k| k.key_parts() == w.key_parts())
+            {
+                continue;
+            }
+            kept.push(w);
+        }
+        kept
     }
 
     /// Is a table from a newer version kept (and not shown)?
@@ -387,6 +402,8 @@ impl fmt::Debug for HighlightsState {
 pub(crate) struct Live {
     matcher: Arc<Highlighter>,
     ticket: u64,
+    /// The last save failed, so the same list is written again when sent again.
+    unsaved: bool,
 }
 
 impl Default for Live {
@@ -394,6 +411,7 @@ impl Default for Live {
         Live {
             matcher: Arc::new(Highlighter::empty()),
             ticket: 0,
+            unsaved: false,
         }
     }
 }
@@ -510,7 +528,12 @@ pub(crate) async fn set_highlights(
     }
     let mut settings = core.settings();
     settings.highlights = HighlightSettings::with_words(words.clone());
-    let changed = settings != core.settings();
+    let changed = settings != core.settings()
+        || core
+            .highlights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unsaved;
     *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     let saved = if changed {
         let path = core.paths.settings_file.clone();
@@ -521,6 +544,10 @@ pub(crate) async fn set_highlights(
     } else {
         Ok(())
     };
+    core.highlights
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unsaved = saved.is_err();
     publish(&core, ticket, words, matcher, problems, None);
     // The words stay in use for this run; the user is told they weren't kept.
     saved.map_err(|details| {
@@ -828,6 +855,57 @@ mod tests {
             state.warning.as_deref(),
             Some("Highlights from a newer version are kept but not shown")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_list_sent_again_retries_a_failed_save() {
+        let (_tmp, core, events) = core_with(None);
+        // A folder where the file belongs makes the save fail.
+        std::fs::create_dir_all(&core.paths.settings_file).unwrap();
+        let list = vec![word("retry-me", false, false)];
+        crate::commands::handle(&core, Command::SetHighlights(list.clone()));
+        let (events, error) = next(events, |e| match e {
+            Event::Error(e) => Some(e),
+            _ => None,
+        })
+        .await;
+        assert_eq!(error.title, "Couldn't save the highlight words");
+        std::fs::remove_dir_all(&core.paths.settings_file).unwrap();
+        crate::commands::handle(&core, Command::SetHighlights(list));
+        let (_events, _state) = next(events, state_of).await;
+        // The save is done before the state is sent, so the file is there.
+        assert!(saved_text(&core).contains("retry-me"), "not saved again");
+    }
+
+    #[test]
+    fn unusable_and_repeated_words_are_not_written() {
+        let good = word("good", false, false);
+        let mut dup = good.clone();
+        dup.color = HighlightColor::Custom([1, 2, 3]);
+        let words = vec![
+            good,
+            word("", false, false),
+            word(&"a".repeat(501), false, false),
+            word("a\u{7}b", false, false),
+            word("a\u{202e}b", false, false),
+            dup,
+            word("good", true, false),
+        ];
+        let table = HighlightSettings::with_words(words)
+            .to_file()
+            .unwrap()
+            .unwrap();
+        let written = table.get("words").unwrap().as_array().unwrap();
+        let patterns: Vec<(&str, bool)> = written
+            .iter()
+            .map(|w| {
+                (
+                    w.get("pattern").unwrap().as_str().unwrap(),
+                    w.get("regex").unwrap().as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(patterns, vec![("good", false), ("good", true)]);
     }
 
     #[test]
