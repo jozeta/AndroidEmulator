@@ -3503,8 +3503,8 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(
-            lock(&w.state).tools.tab_label(PanelKind::Highlights),
-            "Highlights 1",
+            lock(&w.state).tools.highlights_count("d"),
+            1,
             "this window's device's matches count"
         );
     }

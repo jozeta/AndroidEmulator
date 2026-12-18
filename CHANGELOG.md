@@ -33,7 +33,7 @@ the matches. The live run of M5 and Highlights on macOS is still to be done, so 
   Query, Cookies and form views of the inspector aren't marked. The **Highlights** tab (last in the
   strip, also while the device is off) lists this device's matches by word and then by source, newest
   first, with the time the entry was listed (not the flow's or the run's start time), a snippet and
-  **Jump**; its title shows a badge with the matches added while another tab was open. Snippets are
+  **Jump**; a pill after its title shows how many matches are listed in the window right now ("999+" past 999, none when there are no matches; it never clears on viewing, and screen readers hear "Highlights, 348 matches"). Snippets are
   redacted unless **Show secret text** is on (off at every start, never saved), and **Copy matches**
   copies the listed entries as plain text (at most 1 MiB or 5 000 lines).
   - Limits: at most 256 marks per word in one text; one entry per word and text, with its number of

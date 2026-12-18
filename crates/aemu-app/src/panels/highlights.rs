@@ -411,7 +411,8 @@ impl<K: std::hash::Hash + Eq + Clone, S> RowLister<K, S> {
             .sum()
     }
 
-    /// Matches new to their list so far, for the badge.
+    /// Matches new to their list so far (tests: a relist adds nothing new).
+    #[cfg(test)]
     pub fn added(&self) -> u64 {
         self.listed.added
     }
@@ -549,8 +550,6 @@ pub struct HighlightsTab {
     pub problems: Vec<Option<String>>,
     /// Show snippets as they are (off at every start, never saved).
     pub reveal: bool,
-    /// The match count when the tab was last shown (the badge counts from it).
-    pub seen_added: u64,
     /// What the last Copy matches did.
     pub copied: Option<String>,
     /// The core's note about the list (a newer version's table kept).
@@ -573,10 +572,38 @@ impl fmt::Debug for HighlightsTab {
             .field("words", &self.words.len())
             .field("problems", &self.problems.iter().flatten().count())
             .field("reveal", &self.reveal)
-            .field("seen_added", &self.seen_added)
             .field("draft", &self.draft.is_some())
             .finish()
     }
+}
+
+/// The pill's text on the tab: the count, "999+" past 999, nothing for none.
+pub fn pill_text(n: u64) -> Option<String> {
+    match n {
+        0 => None,
+        1..=999 => Some(n.to_string()),
+        _ => Some("999+".to_string()),
+    }
+}
+
+/// The pill after the Highlights tab: a small rounded pill on the accent
+/// colour holding the count, its text the one of the two inks that reads
+/// on it. It only shows; the tab itself is the control.
+pub fn count_pill(ui: &mut Ui, text: &str) -> egui::Response {
+    let p = crate::theme::palette_of(ui);
+    let ink = text_on(p.accent);
+    let font = TextStyle::Small.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, ink);
+    let size = vec2(
+        (galley.size().x + 10.0).max(galley.size().y + 4.0),
+        galley.size().y + 4.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(u8::MAX), p.accent);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, ink);
+    response
 }
 
 /// What a click in a word's row asks for.
@@ -807,19 +834,19 @@ impl HighlightsTab {
         }
     }
 
-    /// The tab strip's count: matches added since the tab was last shown,
-    /// "99+" past 99; `None` when there are none.
-    pub fn badge(&self, added_now: u64) -> Option<String> {
-        match added_now.saturating_sub(self.seen_added) {
-            0 => None,
-            n @ 1..=99 => Some(n.to_string()),
-            _ => Some("99+".to_string()),
-        }
-    }
-
-    /// The tab was shown with `added_now` matches: the badge clears.
-    pub fn shown(&mut self, added_now: u64) {
-        self.seen_added = added_now;
+    /// How many matches the tab lists over `lists`: every applied word's
+    /// entries and those that fell off, as the groups count them.
+    pub fn listed_total(&self, lists: &[&MatchList]) -> u64 {
+        let keys: Vec<WordKey> = (0..self.words.len())
+            .filter(|i| self.is_applied(*i))
+            .filter_map(|i| self.words.get(i))
+            .map(HighlightWord::key)
+            .collect();
+        keys.iter().fold(0u64, |sum, &key| {
+            lists
+                .iter()
+                .fold(sum, |sum, l| sum.saturating_add(l.total(key)))
+        })
     }
 
     fn is_applied(&self, i: usize) -> bool {
@@ -1862,23 +1889,38 @@ mod tests {
     }
 
     #[test]
-    fn badge_counts_new_and_clears_when_shown() {
-        let mut t = tab(vec![word("a")]);
-        assert_eq!(t.badge(0), None);
-        assert_eq!(t.badge(12).as_deref(), Some("12"));
-        t.shown(12);
-        assert_eq!(t.badge(12), None);
-        assert_eq!(t.badge(13).as_deref(), Some("1"));
-        // A list that starts over never shows a negative count.
-        assert_eq!(t.badge(3), None);
+    fn pill_text_is_none_for_zero_and_caps_at_999_plus() {
+        assert_eq!(pill_text(0), None);
+        assert_eq!(pill_text(1).as_deref(), Some("1"));
+        assert_eq!(pill_text(999).as_deref(), Some("999"));
+        assert_eq!(pill_text(1000).as_deref(), Some("999+"));
+        assert_eq!(pill_text(u64::MAX).as_deref(), Some("999+"));
     }
 
     #[test]
-    fn badge_caps_at_99_plus() {
-        let t = tab(vec![word("a")]);
-        assert_eq!(t.badge(99).as_deref(), Some("99"));
-        assert_eq!(t.badge(100).as_deref(), Some("99+"));
-        assert_eq!(t.badge(u64::MAX).as_deref(), Some("99+"));
+    fn listed_total_counts_applied_words_entries_and_fallen_off_once() {
+        let (a, b) = (word("a"), word("b"));
+        let mut off = b.clone();
+        off.on = false;
+        let t = tab(vec![a.clone(), off]);
+        let mut one = MatchList::default();
+        let mut two = MatchList::default();
+        for i in 0..3 {
+            one.push(entry(&a, HighlightSource::Adb, "", "a", i));
+        }
+        for i in 0..2 {
+            two.push(entry(&a, HighlightSource::Shell, "", "a", i));
+        }
+        // A word that is off isn't listed, so it isn't counted.
+        one.push(entry(&b, HighlightSource::Adb, "", "b", 9));
+        assert_eq!(t.listed_total(&[&one, &two]), 5);
+        assert_eq!(t.listed_total(&[]), 0);
+        // Entries that fell off the list still count, as the group's head does.
+        let mut big = MatchList::default();
+        for i in 0..(aemu_core::MAX_KEPT as u64 + 7) {
+            big.push(entry(&a, HighlightSource::Adb, "", "a", i));
+        }
+        assert_eq!(t.listed_total(&[&big]), aemu_core::MAX_KEPT as u64 + 7);
     }
 
     #[test]

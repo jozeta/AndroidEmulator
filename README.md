@@ -38,7 +38,7 @@ is planned next. Started 2026-12-14.
   on or off) that the app marks wherever it shows text: Logcat, adb and Shell output, Traffic (URL,
   headers and bodies), Findings, Frida runs and traces, App analysis, Apps, Processes and Files. The
   new **Highlights** tab lists this device's matches by word and source, with a time, a snippet and
-  **Jump**, and a badge for new ones. See "Highlight words everywhere" under How to.
+  **Jump**, and a count pill on the tab. See "Highlight words everywhere" under How to.
 - **Traffic:** the App (inferred) column ties each connection to this device's emulator process before
   it names an app, so a host program or another emulator is never named after one of its apps and
   unproven connections stay `unknown` (macOS; see Known limits). The **CONNECT** box now hides every
@@ -1787,8 +1787,10 @@ store dropped, an ended process, a dropped trace) the row says "Gone: …" in pl
 are shown with secrets replaced unless **Show secret text** is on (per window, off at every start, never
 saved); a match inside a secret shows `[redacted]`. **Copy matches** copies the listed entries as
 plain text, one per line (word, source, time and snippet, tab-separated, redacted unless Show secret
-text is on), at most 1 MiB or 5 000 lines. The tab's title shows how many matches arrived while another
-tab was open ("Highlights 12", "99+" past 99); showing the tab clears it. Highlight words are never
+text is on), at most 1 MiB or 5 000 lines. A small pill after the tab's title shows how many
+matches are listed in this window right now (the entries kept and those that fell off, "999+" past 999;
+no pill when there are none); it never clears on viewing, only changes as matches come and go, and
+screen readers hear "Highlights, 348 matches". Highlight words are never
 written to a log, and the matches are kept in memory only.
 
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and

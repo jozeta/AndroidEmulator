@@ -312,10 +312,6 @@ pub struct Tools {
     traffic_hl: Arc<TrafficHighlights>,
     /// `Event::HighlightsChanged` came (or the window is new): pull them.
     traffic_hl_stale: bool,
-    /// Traffic matches of this device counted for the badge so far, and
-    /// the (epoch, added) of the list they were counted from.
-    traffic_added: u64,
-    traffic_counted: (u64, u64),
     /// The Findings matches of this device's flows, and the matcher that
     /// lists them a frame's share at a time.
     findings_hl: highlights::Relisted<()>,
@@ -378,8 +374,6 @@ impl Default for Tools {
             matches: MatchList::default(),
             traffic_hl: Arc::default(),
             traffic_hl_stale: true,
-            traffic_added: 0,
-            traffic_counted: (0, 0),
             findings_hl: highlights::Relisted::default(),
             findings_matcher: finding_explain::FindingsMatcher::default(),
             trace_matcher: traces::TraceMatcher::default(),
@@ -743,25 +737,10 @@ impl Tools {
     }
 
     /// The core's Traffic matches (after `Event::HighlightsChanged`); this
-    /// window shows device `id`'s. Matches new since the last snapshot of
-    /// the same store count for the badge; a list that started over (other
-    /// words, another store) counts again. Matches of a store not shown
-    /// aren't listed, so they don't count.
-    pub fn set_traffic_highlights(&mut self, id: &str, snap: Arc<TrafficHighlights>) {
+    /// window shows device `id`'s, and only those of the store its Traffic
+    /// tab shows are listed (and counted).
+    pub fn set_traffic_highlights(&mut self, _id: &str, snap: Arc<TrafficHighlights>) {
         self.traffic_hl = snap;
-        if !self.traffic_hl_current() {
-            return;
-        }
-        let snap = &self.traffic_hl;
-        let added = snap.by_device.get(id).map_or(0, |l| l.added());
-        let (epoch, last) = self.traffic_counted;
-        let new = if snap.epoch == epoch && added >= last {
-            added - last
-        } else {
-            added
-        };
-        self.traffic_added = self.traffic_added.saturating_add(new);
-        self.traffic_counted = (snap.epoch, added);
     }
 
     /// Whether the Traffic matches are to be pulled again (once per
@@ -790,24 +769,14 @@ impl Tools {
         self.traffic_hl.by_device.get(id).map(|l| &**l)
     }
 
-    /// Matches added in this window so far, for the badge. The Shell's
-    /// listing is replaced as its text changes: only what is new to it
-    /// counts.
-    fn highlights_added(&self) -> u64 {
-        [
-            &self.matches,
-            &self.logcat.buffer.matches,
-            &self.adb.matches,
-        ]
-        .iter()
-        .fold(self.traffic_added, |sum, l| sum.saturating_add(l.added()))
-        .saturating_add(self.shell.added)
-        .saturating_add(self.findings_hl.added)
-        .saturating_add(self.frida.matches.added)
-        .saturating_add(self.reports_hl.added)
-        .saturating_add(self.apps.rows_hl.added())
-        .saturating_add(self.processes.rows_hl.added())
-        .saturating_add(self.files.rows_hl.added())
+    /// Matches listed on the Highlights tab for device `id`, for the pill.
+    /// Every list's entries and those that fell off, over the applied
+    /// words (Gone entries count while they are listed). Walks each list's
+    /// buckets, never its entries.
+    pub fn highlights_count(&self, id: &str) -> u64 {
+        let mut lists = self.own_matches();
+        lists.extend(self.traffic_matches(id));
+        self.highlights.listed_total(&lists)
     }
 
     /// This window's own match lists (every source but Traffic).
@@ -827,13 +796,9 @@ impl Tools {
         lists
     }
 
-    /// A tab's label in the strip; the Highlights tab with its count of new
-    /// matches ("Highlights 12", "Highlights 99+").
+    /// A tab's label in the strip.
     pub fn tab_label(&self, kind: PanelKind) -> String {
-        match (kind, self.highlights.badge(self.highlights_added())) {
-            (PanelKind::Highlights, Some(count)) => format!("{} {count}", kind.label()),
-            _ => kind.label().to_string(),
-        }
+        kind.label().to_string()
     }
 
     /// What the Highlights tab says is stale or left out.
@@ -1042,7 +1007,6 @@ impl Tools {
             lists.extend(self.traffic_matches(id));
             tab.ui(ui, &lists, &status, &|t| self.gone_in(id, t), out)
         };
-        tab.shown(self.highlights_added());
         self.highlights = tab;
         if let Some(target) = jump
             && let Err(why) = self.jump(&target, id, out)
@@ -1495,17 +1459,25 @@ impl Tools {
     ) {
         // Whatever the tab: the workspace open on the device and its Save.
         workspace::workspace_header(ui, &mut self.workspace, out);
-        // Matches seen while the Highlights tab shows don't count as new.
-        if self.panel == Some(PanelKind::Highlights) {
-            self.highlights.shown(self.highlights_added());
-        }
+        let pill = highlights::pill_text(self.highlights_count(id));
         ui.horizontal_wrapped(|ui| {
             for kind in PanelKind::ALL {
                 let available = panel_availability(kind, device);
+                let selected = self.panel == Some(kind);
                 let response = ui.add_enabled(
                     available.is_ok(),
-                    Button::selectable(self.panel == Some(kind), self.tab_label(kind)),
+                    Button::selectable(selected, self.tab_label(kind)),
                 );
+                let counted = pill.as_deref().filter(|_| kind == PanelKind::Highlights);
+                if let Some(count) = counted {
+                    // The count is part of the tab's name, not only a colour.
+                    let name = format!("{}, {} matches", kind.label(), count);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
+                    });
+                    // The tab itself is the control; the pill only shows.
+                    highlights::count_pill(ui, count);
+                }
                 match available {
                     Err(reason) => {
                         response.on_disabled_hover_text(reason);
@@ -3529,28 +3501,70 @@ mod tests {
         }
 
         #[test]
-        fn badge_in_tab_label_counts_new_and_clears_when_shown() {
+        fn highlights_count_is_the_listed_total_and_never_clears_on_viewing() {
             let w = word("e");
             let mut t = Tools::default();
             t.set_highlights(&state(vec![w.clone()], 1));
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights");
+            assert_eq!(t.highlights_count("d"), 0);
             for _ in 0..3 {
                 t.matches.push(entry(&w, HighlightSource::Shell, "e"));
             }
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 3");
+            assert_eq!(t.highlights_count("d"), 3);
+            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights");
             assert_eq!(t.tab_label(PanelKind::Logcat), "Logcat");
-            for _ in 0..100 {
-                t.matches.push(entry(&w, HighlightSource::Shell, "e"));
-            }
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 99+");
             t.open(PanelKind::Highlights);
             let shown = texts(&mut t, "d");
             assert!(shown.iter().any(|s| s == "Highlights"), "{shown:?}");
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights");
+            assert_eq!(t.highlights_count("d"), 3, "viewing the tab keeps it");
+            t.matches.push(entry(&w, HighlightSource::Shell, "e"));
+            assert_eq!(t.highlights_count("d"), 4);
         }
 
         #[test]
-        fn traffic_matches_count_toward_the_badge_once() {
+        fn the_pill_follows_the_tab_with_an_accessible_name_with_the_count() {
+            let w = word("e");
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![w.clone()], 1));
+            let run = |t: &mut Tools| {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let mut names = vec![];
+                for _ in 0..2 {
+                    let input = crate::panels::table::testing::input((900.0, 600.0), vec![]);
+                    let mut output = ctx.run_ui(input, |ui| {
+                        t.ui(ui, "d", DeviceKind::Research, 1.0, &mut vec![]);
+                    });
+                    output.textures_delta.clear();
+                    if let Some(update) = output.platform_output.accesskit_update {
+                        names = update
+                            .nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label().map(str::to_owned))
+                            .collect();
+                    }
+                }
+                names
+            };
+            let names = run(&mut t);
+            assert!(names.iter().any(|n| n == "Highlights"), "{names:?}");
+            for _ in 0..348 {
+                t.matches.push(entry(&w, HighlightSource::Shell, "e"));
+            }
+            let names = run(&mut t);
+            assert!(
+                names.iter().any(|n| n == "Highlights, 348 matches"),
+                "{names:?}"
+            );
+            for _ in 0..700 {
+                t.matches.push(entry(&w, HighlightSource::Shell, "e"));
+            }
+            let shown = texts(&mut t, "d");
+            let at = shown.iter().position(|s| s == "Highlights").expect("tab");
+            assert_eq!(shown.get(at + 1).map(String::as_str), Some("999+"));
+        }
+
+        #[test]
+        fn traffic_matches_count_toward_the_pill_as_listed() {
             let dir = tempfile::tempdir().expect("dir");
             let w = word("e");
             let mut t = Tools::default();
@@ -3570,17 +3584,17 @@ mod tests {
             };
             t.set_traffic_highlights("d", snap(2, 1));
             t.set_traffic_highlights("d", snap(5, 1));
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
-            // A colour change republishes the same list: nothing new.
+            assert_eq!(t.highlights_count("d"), 5);
+            // A colour change republishes the same list: still 5, not 10.
             t.set_traffic_highlights("d", snap(5, 2));
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
-            // Another store's matches aren't shown, so they don't count.
+            assert_eq!(t.highlights_count("d"), 5);
+            // Another store's matches aren't listed, so they don't count.
             let other = Arc::new(TrafficHighlights {
                 epoch: 9,
                 ..(*snap(7, 2)).clone()
             });
             t.set_traffic_highlights("d", other);
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 5");
+            assert_eq!(t.highlights_count("d"), 0);
         }
 
         #[test]
@@ -3957,8 +3971,9 @@ mod tests {
                 .bucket(key, HighlightSource::Logcat)
                 .map_or(0, |b| b.entries.len());
             assert_eq!(listed, 3);
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 3");
-            assert!(shown.iter().any(|s| s == "Highlights 3"), "{shown:?}");
+            assert_eq!(t.highlights_count("d"), 3);
+            assert!(shown.iter().any(|s| s == "Highlights"), "{shown:?}");
+            assert!(shown.iter().any(|s| s == "3"), "the pill: {shown:?}");
             // A word removed drops its Logcat matches too.
             t.set_highlights(&state(vec![word("other")], 2));
             assert!(
@@ -4021,7 +4036,8 @@ mod tests {
                 .entries;
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].target, JumpTarget::Shell);
-            assert!(shown.iter().any(|s| s == "Highlights 1"), "{shown:?}");
+            assert!(shown.iter().any(|s| s == "Highlights"), "{shown:?}");
+            assert!(shown.iter().any(|s| s == "1"), "the pill: {shown:?}");
             assert!(
                 t.highlight_status()
                     .iter()
@@ -4074,7 +4090,7 @@ mod tests {
             t.set_highlights(&state(vec![word("apple")], 1));
             t.adb.running = true;
             t.apply(ToolUpdate::AdbOutput(vec!["an apple".to_string()].into()));
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             let key = word("apple").key();
             assert!(t.adb.matches.bucket(key, HighlightSource::Adb).is_some());
             t.set_highlights(&state(vec![word("pear")], 2));
@@ -4360,7 +4376,7 @@ mod tests {
                 }],
                 "only this device's flows"
             );
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             // Drawn again, and a new snapshot of the same findings: listed
             // once, counted once.
             texts(&mut t, "d");
@@ -4373,7 +4389,7 @@ mod tests {
             }));
             texts(&mut t, "d");
             assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), 1);
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             // The Overview's finding title is marked.
             let (shown, more) = finding_explain::explain(&[cleartext()]);
             let hl = Arc::clone(&t.highlighter);
@@ -4426,7 +4442,7 @@ mod tests {
             let listed = listed_targets(&t, HighlightSource::Findings);
             let unique: std::collections::HashSet<_> = listed.iter().collect();
             assert_eq!((listed.len(), unique.len()), (n, n));
-            assert_eq!(t.highlights_added(), n as u64);
+            assert_eq!(t.highlights_count("d"), n as u64);
             assert_eq!(t.findings_matcher.matched, n);
             // A new snapshot with one new flow: only that one is matched.
             flows.push(flow_of(&s, "d", "new.test"));
@@ -4440,13 +4456,13 @@ mod tests {
             finish_findings(&mut t);
             assert_eq!(t.findings_matcher.matched, n + 1);
             assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), n + 1);
-            assert_eq!(t.highlights_added(), n as u64 + 1);
+            assert_eq!(t.highlights_count("d"), n as u64 + 1);
             // A word change matches everything again.
             t.set_highlights(&state(vec![word("cleartext"), word("zzz-unseen")], 2));
             finish_findings(&mut t);
             assert_eq!(t.findings_matcher.matched, 2 * (n + 1));
             assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), n + 1);
-            assert_eq!(t.highlights_added(), n as u64 + 1);
+            assert_eq!(t.highlights_count("d"), n as u64 + 1);
         }
 
         #[test]
@@ -4523,10 +4539,10 @@ mod tests {
                 [JumpTarget::FridaRun { run: RunId(5) }],
                 "one entry per run and word"
             );
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             // A trace batch changes no text: nothing listed again.
             t.frida.on_run(RunId(5), RunUpdate::Trace(vec![]));
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             // The snippet is plain.
             let key = word("cleartext").key();
             let lists = t.own_matches();
@@ -4561,7 +4577,7 @@ mod tests {
                 listed_targets(&t, HighlightSource::Frida),
                 std::slice::from_ref(&to)
             );
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
         }
 
         #[test]
@@ -4598,8 +4614,8 @@ mod tests {
             for id in [100, 500] {
                 assert!(listed.contains(&JumpTarget::FridaRun { run: RunId(id) }));
             }
-            // The badge counted each once.
-            assert_eq!(t.highlights_added(), cap as u64 + 2);
+            // The pill counts what is listed.
+            assert_eq!(t.highlights_count("d"), cap as u64);
             // Other words: the gone runs are listed again from their text.
             t.set_highlights(&state(vec![word("app")], 2));
             assert!(listed_targets(&t, HighlightSource::Frida).is_empty());
@@ -4788,7 +4804,7 @@ mod tests {
                 listed_targets(&t, HighlightSource::AppAnalysis),
                 std::slice::from_ref(&manifest)
             );
-            assert_eq!(t.tab_label(PanelKind::Highlights), "Highlights 1");
+            assert_eq!(t.highlights_count("d"), 1);
             assert!(
                 t.highlight_status()
                     .iter()
@@ -4811,11 +4827,7 @@ mod tests {
                 section: aemu_core::ReportSection::Permissions,
             };
             assert_eq!(listed, [manifest.clone(), permissions]);
-            assert_eq!(
-                t.tab_label(PanelKind::Highlights),
-                "Highlights 2",
-                "only the new one counts"
-            );
+            assert_eq!(t.highlights_count("d"), 2);
             // Jump opens Apps, the app's detail and the section.
             assert_eq!(t.gone(&manifest), None);
             assert_eq!(t.jump(&manifest, "d", &mut out), Ok(()));
