@@ -1,8 +1,9 @@
 //! A bounded walk over a tar stream that never writes anything, and the
 //! name-header reading it shares with `tools::untar`.
 //!
-//! Every header field is untrusted: an entry's size is charged to a
-//! [`ByteBudget`] before any of its data is read, GNU long-name and PAX
+//! Every header field is untrusted: an entry's size is charged to one of a
+//! [`ByteBudget`]'s two allowances (searched data, or data only read
+//! through) before any of its data is read, GNU long-name and PAX
 //! records are read only up to [`MAX_EXTENSION`], the entry count is capped,
 //! and a cancel is seen between entries and between reads.
 #![deny(clippy::indexing_slicing)]
@@ -56,27 +57,34 @@ pub(crate) enum WalkError {
     Cut,
     /// More entries than the walk allows.
     TooMany,
-    /// The next entry's data is more than the budget has left; nothing of it
-    /// was read.
-    OverBudget {
-        kind: EntryKind,
-        size: u64,
-    },
+    /// The pool's allowance was read to its end (all of it) and the entry
+    /// had more; the walk stops there.
+    Exhausted(Pool),
     Cancelled,
     /// The caller's own stop, with its note.
     Stop(&'static str),
 }
 
-/// The entry data a walk may read, charged before reading.
+/// Which allowance an entry's data is read against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pool {
+    /// Data that is searched.
+    Search,
+    /// Data only read through to get past it (skipped files, name headers,
+    /// folders, links and special entries).
+    Skip,
+}
+
+/// One allowance: charged before reading, and what was really read.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ByteBudget {
+struct Allowance {
     limit: u64,
     charged: u64,
     read: u64,
 }
 
-impl ByteBudget {
-    pub(crate) fn new(limit: u64) -> Self {
+impl Allowance {
+    fn new(limit: u64) -> Self {
         Self {
             limit,
             charged: 0,
@@ -84,20 +92,45 @@ impl ByteBudget {
         }
     }
 
-    /// Charges `n` bytes; false (and nothing charged) when they don't fit.
-    fn take(&mut self, n: u64) -> bool {
-        match self.charged.checked_add(n) {
-            Some(total) if total <= self.limit => {
-                self.charged = total;
-                true
-            }
-            _ => false,
+    /// Charges as much of `n` as is left and returns it.
+    fn take_up_to(&mut self, n: u64) -> u64 {
+        let got = n.min(self.limit.saturating_sub(self.charged));
+        self.charged += got;
+        got
+    }
+}
+
+/// The entry data a walk may read: a search allowance and a separate one
+/// for data it only reads through. Both are charged before reading.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ByteBudget {
+    search: Allowance,
+    skip: Allowance,
+}
+
+impl ByteBudget {
+    pub(crate) fn new(search: u64, skip: u64) -> Self {
+        Self {
+            search: Allowance::new(search),
+            skip: Allowance::new(skip),
         }
     }
 
-    /// Entry data actually read so far.
+    fn pool(&mut self, p: Pool) -> &mut Allowance {
+        match p {
+            Pool::Search => &mut self.search,
+            Pool::Skip => &mut self.skip,
+        }
+    }
+
+    /// Searched data actually read so far.
     pub(crate) fn read(&self) -> u64 {
-        self.read
+        self.search.read
+    }
+
+    /// Read-through data actually read so far.
+    pub(crate) fn skipped(&self) -> u64 {
+        self.skip.read
     }
 }
 
@@ -263,15 +296,20 @@ fn drain(r: &mut dyn Read, cancel: &AtomicBool) -> Result<u64, WalkError> {
 }
 
 /// Walks the tar stream `r`, handing each entry that isn't a name header to
-/// `f` with a reader over its data (at most `size` bytes). Each entry's size
-/// is charged to `budget` before `f` sees it; what `f` leaves unread is read
-/// here, and an entry that ends early is [`WalkError::Cut`]. At most
-/// `max_entries` entries, name headers included.
+/// `f` with a reader over its data. `classify` says which allowance of
+/// `budget` an entry's data is read against; it is charged before `f` sees
+/// the entry, and the reader stops at what the allowance had left. What `f`
+/// leaves unread is read here; an entry that ends early is
+/// [`WalkError::Cut`], and one the allowance couldn't hold stops the walk
+/// with [`WalkError::Exhausted`] once the allowance was read to its end. At
+/// most `max_entries` entries, name headers included (they and every entry
+/// that isn't a regular file are read through against [`Pool::Skip`]).
 pub(crate) fn walk_entries<R: Read>(
     r: R,
     max_entries: u64,
     budget: &mut ByteBudget,
     cancel: &AtomicBool,
+    mut classify: impl FnMut(&EntryHead) -> Pool,
     mut f: impl FnMut(EntryHead, &mut dyn Read) -> Result<(), WalkError>,
 ) -> Result<WalkStats, WalkError> {
     let unreadable = |e: io::Error| WalkError::Unreadable(e.to_string());
@@ -291,33 +329,46 @@ pub(crate) fn walk_entries<R: Read>(
         let size = entry.size();
         if is_name_header(t) {
             // An oversized one is refused by `absorb` without being read.
-            if size <= MAX_EXTENSION && !budget.take(size) {
-                return Err(WalkError::OverBudget {
-                    kind: EntryKind::Special,
-                    size,
-                });
+            if size <= MAX_EXTENSION {
+                let skip = budget.pool(Pool::Skip);
+                if skip.take_up_to(size) < size {
+                    return Err(WalkError::Exhausted(Pool::Skip));
+                }
             }
             names.absorb(&mut entry)?;
-            budget.read = budget.read.saturating_add(size);
+            let skip = budget.pool(Pool::Skip);
+            skip.read = skip.read.saturating_add(size);
             continue;
         }
-        let name = names.take_name(&entry);
-        let kind = kind_of(t);
-        if !budget.take(size) {
-            return Err(WalkError::OverBudget { kind, size });
-        }
+        let head = EntryHead {
+            name: names.take_name(&entry),
+            size,
+            kind: kind_of(t),
+        };
+        let pool = if head.kind == EntryKind::File {
+            classify(&head)
+        } else {
+            Pool::Skip
+        };
+        let allowed = budget.pool(pool).take_up_to(size);
+        let mut limited = (&mut entry).take(allowed);
         let mut counted = Counted {
-            inner: &mut entry,
+            inner: &mut limited,
             n: 0,
         };
-        let outcome = f(EntryHead { name, size, kind }, &mut counted);
+        let outcome = f(head, &mut counted);
         let given = counted.n;
-        budget.read = budget.read.saturating_add(given);
+        let read = &mut budget.pool(pool).read;
+        *read = read.saturating_add(given);
         outcome?;
-        let rest = drain(&mut entry, cancel)?;
-        budget.read = budget.read.saturating_add(rest);
-        if given.saturating_add(rest) < size {
+        let rest = drain(&mut limited, cancel)?;
+        let read = &mut budget.pool(pool).read;
+        *read = read.saturating_add(rest);
+        if given.saturating_add(rest) < allowed {
             return Err(WalkError::Cut);
+        }
+        if allowed < size {
+            return Err(WalkError::Exhausted(pool));
         }
     }
     Ok(stats)
@@ -353,12 +404,13 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_refuses_what_does_not_fit() {
-        let mut b = ByteBudget::new(10);
-        assert!(b.take(6));
-        assert!(!b.take(5));
-        assert!(b.take(4));
-        assert!(!b.take(u64::MAX));
+    fn the_budget_gives_what_is_left() {
+        let mut b = ByteBudget::new(10, 3);
+        assert_eq!(b.pool(Pool::Search).take_up_to(6), 6);
+        assert_eq!(b.pool(Pool::Search).take_up_to(5), 4);
+        assert_eq!(b.pool(Pool::Search).take_up_to(u64::MAX), 0);
+        // The skip allowance is separate.
+        assert_eq!(b.pool(Pool::Skip).take_up_to(u64::MAX), 3);
     }
 
     #[test]
@@ -371,13 +423,14 @@ mod tests {
         let long = format!("top/{}", "n".repeat(150));
         b.append_data(&mut h, &long, &b"abc"[..]).unwrap();
         let tar = b.into_inner().unwrap();
-        let mut budget = ByteBudget::new(1 << 20);
+        let mut budget = ByteBudget::new(1 << 20, 1 << 20);
         let mut seen = Vec::new();
         let st = walk_entries(
             &tar[..],
             10,
             &mut budget,
             &AtomicBool::new(false),
+            |_| Pool::Search,
             |head, _| {
                 seen.push((head.name.clone(), head.size, head.kind));
                 Ok(())
@@ -386,6 +439,6 @@ mod tests {
         .unwrap();
         assert_eq!(seen, [(long.into_bytes(), 3, EntryKind::File)]);
         assert_eq!(st.entries, 2);
-        assert_eq!(budget.read(), 3 + 155);
+        assert_eq!((budget.read(), budget.skipped()), (3, 155));
     }
 }

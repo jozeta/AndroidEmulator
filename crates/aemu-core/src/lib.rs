@@ -146,7 +146,7 @@ pub use filebackup::{
 };
 pub use filesearch::{
     DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_GLOB_CHARS, MAX_GLOBS, MAX_SEARCH_DEPTH,
-    SearchEncoding, SearchKind, SearchLimits, SearchStats, scan_tar,
+    SKIP_CEILING, SearchEncoding, SearchKind, SearchLimits, SearchStats, scan_tar,
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,

@@ -13,7 +13,7 @@ mod glob;
 pub(crate) mod tarwalk;
 
 pub use engine::{
-    DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_SEARCH_DEPTH, SearchEncoding, SearchKind,
-    SearchLimits, SearchStats, scan_tar,
+    DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_SEARCH_DEPTH, SKIP_CEILING, SearchEncoding,
+    SearchKind, SearchLimits, SearchStats, scan_tar,
 };
 pub use glob::{MAX_GLOB_CHARS, MAX_GLOBS};

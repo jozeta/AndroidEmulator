@@ -24,7 +24,7 @@ use regex::Regex;
 use regex::bytes::Regex as BytesRegex;
 
 use super::glob::NameFilter;
-use super::tarwalk::{ByteBudget, EntryHead, EntryKind, WalkError, walk_entries};
+use super::tarwalk::{ByteBudget, EntryHead, EntryKind, Pool, WalkError, walk_entries};
 use crate::hexdata::{HexNeedle, MAX_HEX_HITS, MAX_NEEDLE, NeedleScan, needle_problem};
 use crate::secrets;
 use crate::textfind::{ENGINE_LIMIT, FindQuery, MAX_FIND_PATTERN, regex_source};
@@ -71,6 +71,13 @@ fn bytes_note(limit: u64) -> &'static str {
     }
 }
 
+fn skip_note(allowance: u64) -> &'static str {
+    match allowance {
+        SKIP_CEILING => "16 GiB of skipped files read through",
+        _ => "the skipped-file limit read through",
+    }
+}
+
 fn files_note(limit: u64) -> &'static str {
     match limit {
         50_000 => "50 000 files",
@@ -107,13 +114,17 @@ pub enum SearchEncoding {
 /// The encodings a new search uses.
 pub const DEFAULT_ENCODINGS: [SearchEncoding; 2] = [SearchEncoding::Utf8, SearchEncoding::Utf16Le];
 
+/// Bytes of skipped files a search reads through before it stops.
+pub const SKIP_CEILING: u64 = 16 * 1024 * 1024 * 1024;
+
 /// The deepest folder level searched ("unlimited" means this).
 pub const MAX_SEARCH_DEPTH: u32 = 64;
 
 /// The caps of one search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchLimits {
-    /// Bytes read from the stream, skipped files included.
+    /// Bytes of searched files read. Skipped files (too large, filtered)
+    /// are read through against [`SKIP_CEILING`] instead.
     pub max_bytes: u64,
     /// Regular files seen.
     pub max_files: u64,
@@ -234,6 +245,9 @@ pub struct FileMatch {
     pub offset: u64,
     /// 1-based, for text and regex searches.
     pub line: Option<u32>,
+    /// The encoding the match was read in. A hex search matches bytes, not
+    /// text, and reports `Latin1` (one byte per character): its rows have
+    /// `line: None`, which is how a caller tells them apart and hides this.
     pub encoding: SearchEncoding,
     /// At most 120 characters, plain.
     pub excerpt: String,
@@ -263,8 +277,14 @@ impl fmt::Debug for FileMatch {
 pub struct SearchStats {
     /// Regular files seen.
     pub files: u64,
-    /// File bytes read, skipped files included.
+    /// Bytes of searched files read (they count toward `max_bytes`).
     pub bytes: u64,
+    /// Bytes of skipped files and other entries read through to get past
+    /// them (they count toward [`SKIP_CEILING`], not `max_bytes`).
+    pub bytes_skipped: u64,
+    /// Files that had more matches than `max_per_file`; only that many of
+    /// their matches are listed.
+    pub files_capped: u64,
     pub skipped_large: u64,
     pub skipped_binary: u64,
     /// Left out by a name filter or the depth limit.
@@ -499,6 +519,28 @@ impl Prepared {
             openable,
             depth,
             name,
+        }
+    }
+}
+
+/// What happens to a regular file.
+enum Verdict {
+    /// Left out by a name filter or the depth limit.
+    Filtered,
+    /// Larger than the largest-file limit.
+    Large,
+    Search(Located),
+}
+
+impl Prepared {
+    fn verdict(&self, head: &EntryHead) -> Verdict {
+        let loc = self.locate(&head.name);
+        if loc.depth > self.max_depth as usize || !self.filter.allows(&loc.name) {
+            Verdict::Filtered
+        } else if head.size > self.limits.largest_file {
+            Verdict::Large
+        } else {
+            Verdict::Search(loc)
         }
     }
 }
@@ -924,16 +966,12 @@ impl<F: FnMut(Vec<FileMatch>)> Run<'_, F> {
             return Err(WalkError::Stop(files_note(self.p.limits.max_files)));
         }
         self.stats.files += 1;
-        let loc = self.p.locate(&head.name);
-        if loc.depth > self.p.max_depth as usize || !self.p.filter.allows(&loc.name) {
-            self.stats.skipped_filtered += 1;
-            return Ok(());
+        match self.p.verdict(&head) {
+            Verdict::Filtered => self.stats.skipped_filtered += 1,
+            Verdict::Large => self.stats.skipped_large += 1,
+            Verdict::Search(loc) => return self.scan_file(rd, head.size, &loc),
         }
-        if head.size > self.p.limits.largest_file {
-            self.stats.skipped_large += 1;
-            return Ok(());
-        }
-        self.scan_file(rd, head.size, &loc)
+        Ok(())
     }
 
     /// Searches one file in windows; the walk reads whatever is left.
@@ -989,7 +1027,8 @@ impl<F: FnMut(Vec<FileMatch>)> Run<'_, F> {
             };
             let total_left = limits.max_matches.saturating_sub(self.total);
             let file_left = limits.max_per_file.saturating_sub(found);
-            let cap = file_left.min(total_left.saturating_add(1));
+            // One more than may be kept, to see that a cap cut.
+            let cap = file_left.min(total_left).saturating_add(1);
             let mut hits = Vec::new();
             match (&self.p.matcher, hex.as_mut()) {
                 (Matcher::Hex(_), Some((scan, len))) => {
@@ -1019,7 +1058,13 @@ impl<F: FnMut(Vec<FileMatch>)> Run<'_, F> {
                 (Matcher::Hex(_), None) => {}
             }
             hits.sort_by_key(|h| (h.offset, h.encoding));
-            let over = hits.len() > total_left;
+            // Matches past the per-file cap are never listed, so they don't
+            // count toward the total.
+            let over_file = hits.len() > file_left;
+            let over = hits.len().min(file_left) > total_left;
+            if over_file {
+                self.stats.files_capped += 1;
+            }
             hits.truncate(file_left.min(total_left));
             found += hits.len();
             for h in hits {
@@ -1037,7 +1082,7 @@ impl<F: FnMut(Vec<FileMatch>)> Run<'_, F> {
             if over {
                 return Err(WalkError::Stop(matches_note(limits.max_matches)));
             }
-            if last || found >= limits.max_per_file {
+            if last || over_file {
                 return Ok(());
             }
             let drop = buf.len() - 2 * OVERLAP;
@@ -1075,6 +1120,17 @@ pub fn scan_tar<R: Read>(
     cancel: &AtomicBool,
     emit: impl FnMut(Vec<FileMatch>),
 ) -> SearchStats {
+    scan_tar_with_skip(r, spec, cancel, emit, SKIP_CEILING)
+}
+
+/// [`scan_tar`] with the skipped bytes allowed given (tests use a small one).
+pub(crate) fn scan_tar_with_skip<R: Read>(
+    r: R,
+    spec: &FileSearchSpec,
+    cancel: &AtomicBool,
+    emit: impl FnMut(Vec<FileMatch>),
+    skip_allowance: u64,
+) -> SearchStats {
     let p = match Prepared::new(spec) {
         Ok(p) => p,
         Err(why) => {
@@ -1084,7 +1140,7 @@ pub fn scan_tar<R: Read>(
             };
         }
     };
-    let mut budget = ByteBudget::new(p.limits.max_bytes);
+    let mut budget = ByteBudget::new(p.limits.max_bytes, skip_allowance);
     let mut run = Run {
         p: &p,
         cancel,
@@ -1094,7 +1150,13 @@ pub fn scan_tar<R: Read>(
         emit,
     };
     let max_entries = p.limits.max_files.saturating_mul(ENTRIES_PER_FILE);
-    let walked = walk_entries(r, max_entries, &mut budget, cancel, |head, rd| {
+    // Only files that will be searched spend the search's byte budget; the
+    // rest are read through against the skip allowance.
+    let classify = |head: &EntryHead| match p.verdict(head) {
+        Verdict::Search(_) => Pool::Search,
+        Verdict::Filtered | Verdict::Large => Pool::Skip,
+    };
+    let walked = walk_entries(r, max_entries, &mut budget, cancel, classify, |head, rd| {
         run.entry(head, rd)
     });
     if let Err(e) = walked {
@@ -1102,18 +1164,16 @@ pub fn scan_tar<R: Read>(
             WalkError::Unreadable(_) => STOP_DAMAGED,
             WalkError::Cut => STOP_CUT,
             WalkError::TooMany => STOP_ENTRIES,
-            WalkError::OverBudget { kind, size } => {
-                if kind == EntryKind::File && size > p.limits.largest_file {
-                    run.stats.skipped_large += 1;
-                }
-                bytes_note(p.limits.max_bytes)
-            }
+            // Given only once the allowance was read to its end.
+            WalkError::Exhausted(Pool::Search) => bytes_note(p.limits.max_bytes),
+            WalkError::Exhausted(Pool::Skip) => skip_note(skip_allowance),
             WalkError::Cancelled => STOP_CANCELLED,
             WalkError::Stop(note) => note,
         });
     }
     run.flush();
     run.stats.bytes = budget.read();
+    run.stats.bytes_skipped = budget.skipped();
     run.stats
 }
 
@@ -1488,8 +1548,9 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(st.skipped_large, 1);
         assert_eq!(st.files, 2);
-        // The skipped file was still read from the stream.
-        assert_eq!(st.bytes, 26);
+        // The skipped file was read through, but not as searched bytes.
+        assert_eq!(st.bytes, 6);
+        assert_eq!(st.bytes_skipped, 20);
     }
 
     #[test]
@@ -1571,6 +1632,7 @@ mod tests {
         let (m, st) = run(&tar, &spec("needle"));
         assert_eq!(m.len(), 50);
         assert_eq!(st.stopped, None);
+        assert_eq!(st.files_capped, 1);
 
         // 2 000 in all.
         let names: Vec<String> = (0..41).map(|i| format!("top/f{i}")).collect();
@@ -1597,8 +1659,9 @@ mod tests {
         assert_eq!(st.files, 50_000);
         assert_eq!(st.stopped, Some("50 000 files"));
 
-        // 1 GiB read, skipped files included, checked with a counting reader.
-        let size = d.largest_file + 1;
+        // 1 GiB of searched bytes read, checked with a counting reader:
+        // files of exactly the largest size are searched.
+        let size = d.largest_file;
         let mut stream: Box<dyn Read> = Box::new(std::io::empty());
         for i in 0..70 {
             let mut h = tar::Header::new_gnu();
@@ -1614,13 +1677,16 @@ mod tests {
             );
         }
         let (r, n) = counting(stream);
-        let (m, st) = run_with(r, &spec("needle"), &AtomicBool::new(false));
+        let s = FileSearchSpec {
+            encodings: vec![SearchEncoding::Utf8],
+            ..spec("needle")
+        };
+        let (m, st) = run_with(r, &s, &AtomicBool::new(false));
         assert!(m.is_empty());
         assert_eq!(st.stopped, Some("1 GiB read"));
-        assert!(st.bytes <= 1 << 30, "{}", st.bytes);
+        assert_eq!(st.bytes, 1 << 30);
+        assert_eq!(st.skipped_large, 0);
         assert!(n.get() <= (1 << 30) + 70 * 1024, "{}", n.get());
-        assert!(n.get() >= (1 << 30) - 2 * size, "{}", n.get());
-        assert!(st.skipped_large >= 60, "{st:?}");
     }
 
     /// A file of `len` dots with `needle` at each of `at`.
@@ -1825,9 +1891,109 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].path, "/sdcard/top/a.txt");
         assert_eq!(st.skipped_large, 1);
-        assert_eq!(st.stopped, Some("1 GiB read"));
+        // Skipped, not a budget stop: the stream simply ends inside it.
+        assert_eq!(st.stopped, Some("the stream ended early"));
         assert_eq!(st.bytes, 6);
+        assert!(st.bytes_skipped < 1024, "{st:?}");
         assert!(n.get() < 1 << 20, "{}", n.get());
+    }
+
+    #[test]
+    fn per_file_cap_is_counted() {
+        let sixty = "needle ".repeat(60);
+        let fifty = "needle ".repeat(50);
+        let tar = built(&[("top/sixty", sixty.as_bytes())]);
+        let (m, st) = run(&tar, &spec("needle"));
+        assert_eq!(m.len(), 50);
+        assert_eq!(st.files_capped, 1);
+        assert_eq!(st.stopped, None);
+        let tar = built(&[("top/fifty", fifty.as_bytes())]);
+        let (m, st) = run(&tar, &spec("needle"));
+        assert_eq!(m.len(), 50);
+        assert_eq!(st.files_capped, 0);
+        // The 51st match in a later 4 MiB part still counts the file.
+        let mut big = "needle ".repeat(50).into_bytes();
+        big.resize(5 << 20, b'.');
+        big.extend_from_slice(b"needle");
+        let tar = built(&[("top/later", &big)]);
+        let s = FileSearchSpec {
+            limits: SearchLimits {
+                largest_file: 64 << 20,
+                ..SearchLimits::DEFAULT
+            },
+            ..spec("needle")
+        };
+        let (m, st) = run(&tar, &s);
+        assert_eq!((m.len(), st.files_capped), (50, 1));
+    }
+
+    #[test]
+    fn large_file_is_skipped_not_stopping() {
+        let tar = built(&[
+            ("top/video.mp4", &vec![b'n'; 2 << 20]),
+            ("top/notes.txt", b"a needle"),
+        ]);
+        let s = FileSearchSpec {
+            limits: SearchLimits {
+                largest_file: 1 << 20,
+                max_bytes: 1 << 20,
+                ..SearchLimits::DEFAULT
+            },
+            ..spec("needle")
+        };
+        let (m, st) = run(&tar, &s);
+        assert_eq!(m.len(), 1, "{st:?}");
+        assert_eq!(m[0].path, "/sdcard/top/notes.txt");
+        assert_eq!(st.skipped_large, 1);
+        assert_eq!(st.stopped, None);
+        assert_eq!(st.bytes, 8);
+        assert_eq!(st.bytes_skipped, 2 << 20);
+        // Filtered files don't spend the budget either.
+        let s = FileSearchSpec {
+            exclude: vec!["*.mp4".into()],
+            limits: SearchLimits {
+                max_bytes: 1 << 20,
+                largest_file: 4 << 20,
+                ..SearchLimits::DEFAULT
+            },
+            ..spec("needle")
+        };
+        let (m, st) = run(&tar, &s);
+        assert_eq!((m.len(), st.skipped_filtered, st.stopped), (1, 1, None));
+    }
+
+    #[test]
+    fn skip_allowance_stop_note_is_true() {
+        assert_eq!(
+            skip_note(SKIP_CEILING),
+            "16 GiB of skipped files read through"
+        );
+        // A small allowance: two 600-byte skipped files, 1000 bytes allowed.
+        let tar = built(&[
+            ("top/a.bin", &[0u8; 600]),
+            ("top/b.bin", &[0u8; 600]),
+            ("top/c.txt", b"needle"),
+        ]);
+        let s = FileSearchSpec {
+            exclude: vec!["*.bin".into()],
+            ..spec("needle")
+        };
+        let mut found = Vec::new();
+        let st = scan_tar_with_skip(
+            Cursor::new(&tar),
+            &s,
+            &AtomicBool::new(false),
+            |b| found.extend(b),
+            1000,
+        );
+        assert!(found.is_empty());
+        assert_eq!(st.stopped, Some(skip_note(1000)));
+        // The note is only given once the allowance was really read through.
+        assert_eq!(st.bytes_skipped, 1000);
+        assert_eq!(st.bytes, 0);
+        // The default allowance doesn't stop it.
+        let (m, st) = run(&tar, &s);
+        assert_eq!((m.len(), st.stopped, st.bytes_skipped), (1, None, 1200));
     }
 
     #[test]
