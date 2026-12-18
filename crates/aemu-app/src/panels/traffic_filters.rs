@@ -255,10 +255,34 @@ pub fn connect_conflicts(query: &str) -> Vec<String> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectAuto(bool);
 
+/// Whether the CONNECT box is unchecked in `query`.
+fn connect_unchecked(query: &str) -> bool {
+    read(query).methods_off.contains(&"connect")
+}
+
 impl ConnectAuto {
+    /// For a query the app put in place (Show flows, a restored filter):
+    /// CONNECT checked beside a CONNECT-only token counts as checked by that
+    /// token's control, so turning it off gives back the default.
+    pub fn installed(query: &str) -> ConnectAuto {
+        ConnectAuto(!connect_unchecked(query) && !connect_only_tokens(query).is_empty())
+    }
+
+    /// A typed edit from `before` to `after`: only noted, never rewritten
+    /// (the text is being typed). CONNECT checked in it together with a new
+    /// CONNECT-only token counts as that token's doing.
+    pub fn typed(&mut self, before: &str, after: &str) {
+        if connect_unchecked(after) {
+            self.0 = false;
+        } else if connect_unchecked(before) {
+            let had = connect_only_tokens(before);
+            self.0 = connect_only_tokens(after).iter().any(|t| !had.contains(t));
+        }
+    }
+
     /// The query after one edit of the panel from `before` to `after`.
     pub fn follow(&mut self, before: &str, after: &str) -> String {
-        let unchecked = |q: &str| read(q).methods_off.contains(&"connect");
+        let unchecked = connect_unchecked;
         if unchecked(after) {
             self.0 = false;
             return after.to_string();

@@ -717,7 +717,9 @@ rows it also names filter text their boxes can't show ("Also filtered by the fil
 method:post"), and while CONNECT is unchecked it names typed `is:tunnel`, `is:tls-rejected`, `scheme:tunnel`
 or `method:connect`, which then can't show any row. Picking **tunnel** in the Scheme list, or turning on
 **TLS rejected**, ticks CONNECT for you; turning it off again (or picking another scheme) unticks it
-once no such control is left, so the default comes back. A CONNECT you ticked yourself stays ticked. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
+once no such control is left, so the default comes back (also after **Show flows** in TLS rejections, a
+typed `is:tls-rejected` or a filter kept from the last session). A CONNECT you ticked yourself stays
+ticked. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
 **All devices** ticked or while a `device:` token is in the filter, and unticking **All devices**
 takes that token out. Under the filters, in the same
 column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear

@@ -1698,8 +1698,13 @@ impl TrafficView {
         if let Some((store, epoch)) = self.source.clone() {
             self.pull(&store, epoch);
         }
-        // A jump that fails leaves the filter as it was.
+        // A jump that fails leaves the window as it was: the filter, the
+        // view and the chosen rows.
         let query = self.query_text.clone();
+        let connect_auto = self.connect_auto;
+        let mode = self.mode;
+        let chosen = (self.selected.clone(), self.focus, self.anchor);
+        let reveal = self.nav.reveal;
         self.show_flow(device, id);
         let listed = self
             .visible(device)
@@ -1707,6 +1712,10 @@ impl TrafficView {
             .any(|&i| self.rows.get(i).is_some_and(|r| r.id == id));
         if !listed {
             self.set_query(&query);
+            self.connect_auto = connect_auto;
+            self.mode = mode;
+            (self.selected, self.focus, self.anchor) = chosen;
+            self.nav.reveal = reveal;
             return Err(super::highlights::FLOW_NOT_LISTED);
         }
         let (tab, side) = match part {
@@ -1981,7 +1990,9 @@ impl TrafficView {
         }
         if let Some(q) = &s.query {
             // An earlier build's default (`-tunnel:plain`) is today's.
-            self.set_query(&filt::migrate_query(q));
+            let q = filt::migrate_query(q);
+            self.set_query(&q);
+            self.connect_auto = filt::ConnectAuto::installed(&q);
         }
         if let Some(hidden) = &s.hidden_columns {
             // Stored as the settings store them: the hidden ones, known
@@ -2588,6 +2599,21 @@ impl TrafficView {
             self.units[unit_at] = unit;
             *q = filt::set_size(q, key, end, Some(&b));
         }
+    }
+
+    /// The TLS rejections view's Show flows: its query in Flows. CONNECT
+    /// is checked there for TLS rejected, so turning that off unchecks it.
+    fn show_tls_flows(&mut self, query: &str) {
+        self.set_query(query);
+        self.connect_auto = filt::ConnectAuto::installed(query);
+        self.set_mode(TrafficMode::Flows);
+    }
+
+    /// The filter field was typed in.
+    fn type_query(&mut self, text: &str) {
+        let before = self.query_text.clone();
+        self.connect_auto.typed(&before, text);
+        self.set_query(text);
     }
 
     pub fn set_query(&mut self, text: &str) {
@@ -3910,10 +3936,7 @@ impl TrafficView {
             self.set_all_devices(every);
         }
         match action {
-            Some(TlsAction::ShowFlows(query)) => {
-                self.set_query(&query);
-                self.set_mode(TrafficMode::Flows);
-            }
+            Some(TlsAction::ShowFlows(query)) => self.show_tls_flows(&query),
             Some(TlsAction::OpenFrida) => self.open_frida = true,
             None => {}
         }
@@ -4435,7 +4458,7 @@ impl TrafficView {
                 )
                 .changed();
             if edited {
-                self.set_query(&text);
+                self.type_query(&text);
             }
             super::logquery_bar::info_icon(ui, &traffic_help_text());
         });
@@ -6779,6 +6802,83 @@ mod tests {
         assert_eq!(got, Err(super::super::highlights::FLOW_NOT_LISTED));
         assert_eq!(v.query_text, "host:a.test");
         assert_eq!(hosts(&v, "d"), ["a.test"]);
+    }
+
+    #[test]
+    fn a_failed_jump_keeps_the_view_and_the_selection() {
+        // Re-review: nothing of the window changes when the flow can't be
+        // listed, the view and the chosen rows included.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        let mine = begin(&s, "d", "a.test", 1);
+        let elsewhere = begin(&s, "other", "b.test", 2);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        v.selected = BTreeSet::from([mine]);
+        v.focus = Some(mine);
+        v.anchor = Some(mine);
+        v.set_mode(TrafficMode::Map);
+        let reveal = v.nav.reveal;
+        let got = v.show_flow_part("d", elsewhere, FlowPart::Url);
+        assert_eq!(got, Err(super::super::highlights::FLOW_NOT_LISTED));
+        assert_eq!(v.mode(), TrafficMode::Map);
+        assert_eq!(v.selected, BTreeSet::from([mine]));
+        assert_eq!(v.focus, Some(mine));
+        assert_eq!(v.anchor, Some(mine));
+        assert_eq!(v.nav.reveal, reveal);
+    }
+
+    #[test]
+    fn tls_show_flows_then_tls_rejected_off_gives_back_the_default() {
+        // Re-review B-I1: Show flows checked CONNECT for its rows, not the
+        // user, so turning TLS rejected off unchecks it again.
+        let mut v = TrafficView::default();
+        v.show_tls_flows(&super::super::tlsreject::show_flows_query(
+            Some("com.example.app"),
+            &[],
+        ));
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert_eq!(v.query_text, "is:tls-rejected package:=com.example.app");
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, "package:=com.example.app -method:connect");
+    }
+
+    #[test]
+    fn a_restored_tls_rejected_filter_turned_off_gives_back_the_default() {
+        let mut v = TrafficView::default();
+        v.restore_ui(&aemu_core::TrafficUi {
+            query: Some("is:tls-rejected".into()),
+            ..Default::default()
+        });
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        // A restored filter with CONNECT checked by hand (no CONNECT-only
+        // token) stays as it is.
+        let mut v = TrafficView::default();
+        v.restore_ui(&aemu_core::TrafficUi {
+            query: Some(String::new()),
+            ..Default::default()
+        });
+        v.toggle_token("is:tls-rejected");
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, "");
+    }
+
+    #[test]
+    fn a_typed_tls_rejected_turned_off_gives_back_the_default() {
+        // Typed over the default: CONNECT is checked by the typing only
+        // because the token came with it.
+        let mut v = TrafficView::default();
+        v.type_query("is:tls-rejected");
+        assert_eq!(v.query_text, "is:tls-rejected");
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        // Typing never rewrites the text being typed.
+        let mut v = TrafficView::default();
+        v.type_query("is:tls-rejected");
+        v.type_query("is:tls-reject");
+        assert_eq!(v.query_text, "is:tls-reject");
     }
 
     #[test]
