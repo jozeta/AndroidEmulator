@@ -50,6 +50,7 @@
 //! times, and resource lookups are memoized and budgeted (`resolve`).
 
 use std::collections::HashSet;
+use std::hash::Hash;
 
 use crate::attrs::{self, attr, coerce, hidden_by_order, ignored_names, xml_attr, xml_value};
 use crate::axml::ANDROID_NS;
@@ -121,6 +122,9 @@ pub const NOTE_NSC_INCOMPLETE: &str = "Couldn't check every network security con
 /// filter, which is marked incomplete.
 const NOTE_DATA_LEFT_OUT: &str =
     "differs by device configuration or can't be read (left out; the filter is incomplete)";
+/// After "<component>: <data> android:<name>" for `ssp*` and `mimeGroup`.
+const NOTE_DATA_UNMODELLED: &str =
+    "isn't read here (the filter is incomplete and may match more than shown)";
 /// Most conditional `<application>` elements merged.
 const MAX_APPLICATIONS: usize = 8;
 
@@ -277,7 +281,7 @@ impl ComponentKind {
 
 /// Whether a component is exported, and whether the manifest said so or
 /// the default rule decided it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Exported {
     Explicit(bool),
     Implicit(bool),
@@ -327,8 +331,14 @@ pub struct Component {
     /// count as open; the manifest is incomplete too).
     pub path_permissions_complete: bool,
     /// The intent-filters Android keeps for it, in manifest order, at most
-    /// `MAX_FILTERS_KEPT` (past that the manifest is incomplete).
+    /// `MAX_FILTERS_KEPT`; browsable VIEW filters are kept before others,
+    /// so junk filters can't push a deep link out.
     pub filters: Vec<IntentFilterInfo>,
+    /// Every filter Android keeps is in `filters`. False when
+    /// `MAX_FILTERS_KEPT` or `MAX_INTENT_FILTERS` left one out (the
+    /// manifest is incomplete too): consumers must then assume a dropped
+    /// filter may be a deep link.
+    pub filters_complete: bool,
 }
 
 /// One intent-filter as `ParsedIntentInfoUtils.parseIntentInfo` builds it.
@@ -337,18 +347,23 @@ pub struct Component {
 /// alone, say what the filter matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntentFilterInfo {
-    /// Its distinct actions, at most `MAX_ACTIONS`.
+    /// Its distinct actions, at most `MAX_ACTIONS`. VIEW is never the one
+    /// a cap pushes out.
     pub actions: Vec<String>,
     /// Its distinct categories (read like actions), at most
-    /// `MAX_FILTER_CATEGORIES`.
+    /// `MAX_FILTER_CATEGORIES`. BROWSABLE and DEFAULT are never the ones a
+    /// cap pushes out.
     pub categories: Vec<String>,
     /// Its `<data>` values, at most `MAX_FILTER_DATA`: one entry per path
     /// attribute of a `<data>` (one without a path when it has none).
     pub data: Vec<DataSpec>,
     /// Every value was read. False when a cap cut its actions, categories
-    /// or data, or when a `<data>` value differs by device configuration or
-    /// can't be read: such a value is left out, never guessed, and a note
-    /// names it.
+    /// or data, when a `<data>` value differs by device configuration or
+    /// can't be read (left out, never guessed, and named in a note), or
+    /// when a `<data>` has `ssp*` or `mimeGroup`, which aren't kept.
+    /// **Consumers:** an incomplete filter may accept any scheme, host, path
+    /// or type; a left-out scheme or type narrows what it seems to match,
+    /// so never treat its lists as the whole truth.
     pub complete: bool,
 }
 
@@ -376,6 +391,18 @@ pub struct DataSpec {
     pub port: Option<String>,
     pub path: Option<PathSpec>,
     pub mime_type: Option<String>,
+}
+
+impl DataSpec {
+    /// Bytes of text it holds (for `MAX_FILTER_TEXT`).
+    fn text_len(&self) -> usize {
+        let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        len(&self.scheme)
+            + len(&self.host)
+            + len(&self.port)
+            + len(&self.mime_type)
+            + self.path.as_ref().map_or(0, |p| p.value.len())
+    }
 }
 
 /// A data path and how Android matches it (`PatternMatcher`).
@@ -407,6 +434,10 @@ pub enum PathKind {
 /// pattern, advanced-pattern and suffix paths are patterns, never turned
 /// into examples; when an authority has paths but none is exact or
 /// prefix, it gives none. No scheme, no example.
+///
+/// The links are the APK's text as written: untrusted, unchecked (a port
+/// may not be a number, a host may hold spaces or control characters).
+/// Show them through the sanitizers and validate them before use.
 pub fn link_examples(f: &IntentFilterInfo) -> Vec<String> {
     fn add<T: PartialEq>(list: &mut Vec<T>, v: T) {
         if list.len() < MAX_FILTER_DATA && !list.contains(&v) {
@@ -1174,13 +1205,16 @@ impl Builder<'_> {
         let mut filters = Filters {
             count: 0,
             actions: Vec::new(),
-            kept: Vec::new(),
+            all: Vec::new(),
+            unread: false,
             paths: Vec::new(),
             paths_cut: false,
         };
         self.walk(el, cond, |b, child, parent, own| {
             b.component_child(child, parent, own, kind, &context, &mut filters)
         });
+        let (kept_filters, filters_complete) =
+            self.keep_filters(std::mem::take(&mut filters.all), filters.unread);
 
         let (exported, exported_differs) = self.r.exported(el, kind, filters.count, target);
         let (enabled, enabled_differs) = self.r.flag(el, attrs::ENABLED, true);
@@ -1261,7 +1295,8 @@ impl Builder<'_> {
             differs_by_config,
             path_permissions: filters.paths,
             path_permissions_complete: !filters.paths_cut,
-            filters: filters.kept,
+            filters: kept_filters,
+            filters_complete,
         };
         if self.r.res.take_capped() {
             self.note(format!("{context}: {NOTE_CAPPED}"));
@@ -1368,7 +1403,8 @@ impl Builder<'_> {
     /// `parseIntentInfo`'s loop; `action`, `category` and `data` don't
     /// consume their children. Actions and categories are read by name
     /// (`getAttributeValue(ANDROID_RES_NAMESPACE, "name")`), `<data>` by
-    /// resource id (`data`).
+    /// resource id (`data`). The filter goes into `out.all`; the component
+    /// picks the ones it keeps (`keep_filters`).
     fn intent_filter(
         &mut self,
         f: &XmlElement,
@@ -1378,6 +1414,7 @@ impl Builder<'_> {
         out: &mut Filters,
     ) {
         if out.count >= MAX_INTENT_FILTERS {
+            out.unread = true;
             self.incomplete(format!(
                 "Not every intent-filter was counted (a component has more than \
                  {MAX_INTENT_FILTERS})"
@@ -1399,14 +1436,18 @@ impl Builder<'_> {
                 // Without a name Android refuses the app.
                 if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
                     has_action = true;
-                    actions_cut |= !add_capped(&mut info.actions, name, MAX_ACTIONS);
+                    actions_cut |= !add_keeping(&mut info.actions, name, MAX_ACTIONS, KEY_ACTIONS);
                 }
                 Some(parent.clone())
             }
             "category" => {
                 if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
-                    categories_cut |=
-                        !add_capped(&mut info.categories, name, MAX_FILTER_CATEGORIES);
+                    categories_cut |= !add_keeping(
+                        &mut info.categories,
+                        name,
+                        MAX_FILTER_CATEGORIES,
+                        KEY_CATEGORIES,
+                    );
                 }
                 Some(parent.clone())
             }
@@ -1429,12 +1470,12 @@ impl Builder<'_> {
         info.complete = !(actions_cut
             || categories_cut
             || data.cut
-            || data.over_budget
-            || !data.left_out.is_empty());
-        // The component's distinct actions, at most MAX_ACTIONS.
+            || !data.left_out.is_empty()
+            || !data.unmodelled.is_empty());
+        // The component's distinct actions, at most MAX_ACTIONS (VIEW kept).
         let mut union_cut = false;
         for a in &info.actions {
-            union_cut |= !add_capped(&mut out.actions, a.clone(), MAX_ACTIONS);
+            union_cut |= !add_keeping(&mut out.actions, a.clone(), MAX_ACTIONS, KEY_ACTIONS);
         }
         if actions_cut || union_cut {
             self.incomplete(format!(
@@ -1454,36 +1495,97 @@ impl Builder<'_> {
                  {MAX_FILTER_DATA})"
             ));
         }
-        if data.over_budget {
-            self.incomplete(
-                "Not every intent-filter data element is listed (too much intent-filter data \
-                 text)"
-                    .to_string(),
-            );
-        }
         for id in data.left_out {
             let name = attrs::name_of(id);
             self.note(format!(
                 "{context}: <data> android:{name} {NOTE_DATA_LEFT_OUT}"
             ));
         }
-        if out.kept.len() < MAX_FILTERS_KEPT {
-            out.kept.push(info);
-        } else {
+        for id in data.unmodelled {
+            let name = attrs::name_of(id);
+            self.note(format!(
+                "{context}: <data> android:{name} {NOTE_DATA_UNMODELLED}"
+            ));
+        }
+        out.all.push(info);
+    }
+
+    /// The filters a component keeps, in manifest order: browsable VIEW
+    /// filters first, then the others, at most `MAX_FILTERS_KEPT`, so a deep
+    /// link can't be pushed out by junk filters. Their `<data>` text is
+    /// charged to `MAX_FILTER_TEXT` here, so only kept text counts; past it
+    /// a filter's remaining data is left out and the filter marked
+    /// incomplete. Also whether every filter Android keeps is in the list.
+    fn keep_filters(
+        &mut self,
+        all: Vec<IntentFilterInfo>,
+        unread: bool,
+    ) -> (Vec<IntentFilterInfo>, bool) {
+        let total = all.len();
+        let mut chosen: HashSet<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_browsable_view())
+            .map(|(i, _)| i)
+            .take(MAX_FILTERS_KEPT)
+            .collect();
+        for i in 0..total {
+            if chosen.len() >= MAX_FILTERS_KEPT {
+                break;
+            }
+            chosen.insert(i);
+        }
+        let dropped = total - chosen.len();
+        let mut kept: Vec<IntentFilterInfo> = all
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| chosen.contains(i))
+            .map(|(_, f)| f)
+            .collect();
+        let mut over = false;
+        for f in &mut kept {
+            let mut text = self.filter_text;
+            let before = f.data.len();
+            f.data.retain(|d| {
+                let cost = d.text_len();
+                if over || text.saturating_add(cost) > MAX_FILTER_TEXT {
+                    over = true;
+                    false
+                } else {
+                    text += cost;
+                    true
+                }
+            });
+            self.filter_text = text;
+            if f.data.len() < before {
+                f.complete = false;
+            }
+        }
+        if over {
+            self.incomplete(
+                "Not every intent-filter data element is listed (too much intent-filter data \
+                 text)"
+                    .to_string(),
+            );
+        }
+        if dropped > 0 {
             self.incomplete(format!(
                 "Not every intent-filter is listed (a component has more than \
                  {MAX_FILTERS_KEPT})"
             ));
         }
+        (kept, dropped == 0 && !unread)
     }
 
     /// `ParsedIntentInfoUtils.parseData`: each value through
     /// `getNonConfigurationString` (`Reader::non_config`), in Android's
     /// order. A value that isn't the same on every device, or can't be
-    /// read, is left out and recorded in `read.left_out`. One `DataSpec`
-    /// per path attribute (Android adds each to the filter's path list), or
-    /// one without a path; empty ones are dropped, duplicates merged, at
-    /// most `MAX_FILTER_DATA` (`read.cut` past that).
+    /// read (the resolver's budget included), is left out and recorded in
+    /// `read.left_out`; attributes the model doesn't keep (`ssp*`,
+    /// `mimeGroup`) in `read.unmodelled`. One `DataSpec` per path attribute
+    /// (Android adds each to the filter's path list), or one without a
+    /// path; empty ones are dropped, duplicates merged, at most
+    /// `MAX_FILTER_DATA` (`read.cut` past that).
     fn data(
         &mut self,
         el: &XmlElement,
@@ -1498,9 +1600,24 @@ impl Builder<'_> {
             (attrs::PATH_ADVANCED_PATTERN, PathKind::AdvancedPattern),
             (attrs::PATH_SUFFIX, PathKind::Suffix),
         ];
+        const UNMODELLED: [u32; 6] = [
+            attrs::MIME_GROUP,
+            attrs::SSP,
+            attrs::SSP_PREFIX,
+            attrs::SSP_PATTERN,
+            attrs::SSP_ADVANCED_PATTERN,
+            attrs::SSP_SUFFIX,
+        ];
         let mut ids = vec![attrs::MIME_TYPE, attrs::SCHEME, attrs::HOST, attrs::PORT];
         ids.extend(PATHS.iter().map(|(id, _)| *id));
         self.check_attrs(el, &ids, &format!("{context} <data>"));
+        // Any attribute with one of these ids, wherever it sits: the filter
+        // may match more than the model says.
+        for id in UNMODELLED {
+            if el.attrs.iter().any(|a| a.res_id == Some(id)) && !read.unmodelled.contains(&id) {
+                read.unmodelled.push(id);
+            }
+        }
         let mut value = |id: u32| match self.r.non_config(el, id) {
             Some(v) => v,
             None => {
@@ -1547,27 +1664,12 @@ impl Builder<'_> {
                 .collect()
         };
         for spec in specs {
-            let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-            let cost = len(&spec.scheme)
-                + len(&spec.host)
-                + len(&spec.port)
-                + len(&spec.mime_type)
-                + spec.path.as_ref().map_or(0, |p| p.value.len());
             let empty = spec.scheme.is_none()
                 && spec.host.is_none()
                 && spec.path.is_none()
                 && spec.mime_type.is_none();
-            if empty || out.contains(&spec) {
-                continue;
-            }
-            if self.filter_text.saturating_add(cost) > MAX_FILTER_TEXT {
-                read.over_budget = true;
-                continue;
-            }
-            if add_capped(out, spec, MAX_FILTER_DATA) {
-                self.filter_text += cost;
-            } else {
-                read.cut = true;
+            if !empty {
+                read.cut |= !add_capped(out, spec, MAX_FILTER_DATA);
             }
         }
     }
@@ -1584,6 +1686,13 @@ impl Builder<'_> {
                     c.missing_exported_on_31 = true;
                 }
             }
+        }
+        if self.r.res.spent.get() {
+            self.incomplete(
+                "Too much resource text or work to read every value; the rest were left \
+                 unread (shown as unknown)"
+                    .to_string(),
+            );
         }
         if self.r.res.over_budget.get() {
             self.note_kept(
@@ -1615,13 +1724,37 @@ fn add_capped<T: PartialEq>(list: &mut Vec<T>, v: T, max: usize) -> bool {
     }
 }
 
+/// The actions and categories a cap never pushes out: what makes a filter
+/// a browsable VIEW (a deep link) or reachable by implicit intents.
+const KEY_ACTIONS: &[&str] = &["android.intent.action.VIEW"];
+const KEY_CATEGORIES: &[&str] = &[
+    "android.intent.category.BROWSABLE",
+    "android.intent.category.DEFAULT",
+];
+
+/// `add_capped` for names, where a key name past the cap takes the place of
+/// the last other name, so the cap can't hide it. False when anything was
+/// cut.
+fn add_keeping(list: &mut Vec<String>, v: String, max: usize, keys: &[&str]) -> bool {
+    if add_capped(list, v.clone(), max) {
+        return true;
+    }
+    if keys.contains(&v.as_str())
+        && let Some(i) = list.iter().rposition(|x| !keys.contains(&x.as_str()))
+    {
+        list.remove(i);
+        list.push(v);
+    }
+    false
+}
+
 /// What reading one filter's `<data>` elements left out.
 #[derive(Default)]
 struct DataRead {
     /// `MAX_FILTER_DATA` cut some.
     cut: bool,
-    /// `MAX_FILTER_TEXT` cut some.
-    over_budget: bool,
+    /// Ids of attributes the model doesn't keep (`ssp*`, `mimeGroup`).
+    unmodelled: Vec<u32>,
     /// Ids of values that differ by device configuration or can't be read.
     left_out: Vec<u32>,
 }
@@ -1629,8 +1762,11 @@ struct DataRead {
 struct Filters {
     count: u32,
     actions: Vec<String>,
-    /// The filters kept, at most `MAX_FILTERS_KEPT`.
-    kept: Vec<IntentFilterInfo>,
+    /// Every filter Android keeps, at most `MAX_INTENT_FILTERS`
+    /// (`keep_filters` picks the kept ones).
+    all: Vec<IntentFilterInfo>,
+    /// Filters past `MAX_INTENT_FILTERS` weren't read.
+    unread: bool,
     /// Providers' `<path-permission>`s, and whether the cap cut some.
     paths: Vec<PathPermission>,
     paths_cut: bool,
@@ -1656,7 +1792,7 @@ fn valid_package(name: &str) -> bool {
     separator && name.len() <= 255
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash, Clone)]
 enum Sdk {
     Num(i32),
     Code,
@@ -1799,8 +1935,9 @@ struct Reader<'a> {
 impl Reader<'_> {
     /// Every value of the framework attribute `id` on `el`, parsed by
     /// `parse` (`None`: Java would not parse it, which makes the read
-    /// incomplete).
-    fn read<V: PartialEq>(
+    /// incomplete). Duplicates are dropped through a hash set, so a read
+    /// never compares every candidate with every other.
+    fn read<V: Eq + Hash + Clone>(
         &self,
         el: &XmlElement,
         id: u32,
@@ -1816,6 +1953,7 @@ impl Reader<'_> {
             complete,
             changing,
         };
+        let mut seen: HashSet<V> = HashSet::new();
         for f in finals {
             let c = match f {
                 Final::Null => Cand::Absent,
@@ -1823,8 +1961,11 @@ impl Reader<'_> {
                 Final::Unresolved(r) => Cand::Ref(r),
             };
             match parse(&c) {
-                Some(v) if !out.values.contains(&v) => out.values.push(v),
-                Some(_) => {}
+                Some(v) => {
+                    if seen.insert(v.clone()) {
+                        out.values.push(v);
+                    }
+                }
                 None => out.complete = false,
             }
         }
@@ -4122,7 +4263,7 @@ mod tests {
         for gone in ["resolve", "candidates", "varies"] {
             assert_eq!(code.matches(&format!("self.res.{gone}(")).count(), 0);
         }
-        let read = code.find("    fn read<V: PartialEq>(").unwrap();
+        let read = code.find("    fn read<V: Eq + Hash + Clone>(").unwrap();
         let end = read + code[read..].find("\n    }\n").unwrap();
         // Only `outcomes` exists, and only `read` calls it.
         let needle = "self.res.outcomes(";
@@ -4562,7 +4703,7 @@ mod tests {
         let start = std::time::Instant::now();
         let m = with_table(&el, &t);
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         assert_eq!(m.components.len(), 2_000);
         for c in &m.components {
             assert!(c.exported.is_exported(), "{}", c.name);
@@ -4813,7 +4954,9 @@ mod tests {
         for (note, build, cap) in &cases {
             let at = big(build(*cap));
             if *cap == MAX_INTENT_FILTERS as usize {
-                // 64 filters are counted, but only 16 are kept.
+                // 64 filters are counted, but only 16 are kept: that cap
+                // (not the counting one) makes the manifest incomplete.
+                assert!(!at.complete);
                 assert!(has_note(&at, "Not every intent-filter is listed"));
             } else {
                 assert!(at.complete, "{note}: {:?}", at.notes);
@@ -5392,5 +5535,237 @@ mod tests {
             "Not every intent-filter data element is listed"
         ));
         assert!(link_examples(f).len() <= MAX_LINK_EXAMPLES);
+    }
+
+    // ---- fix round 1 ----
+
+    /// An `android:<name>` attribute with resource id `id` and value `v`.
+    fn ref_attr(id: u32, name: &str, v: AttrValue) -> XmlAttr {
+        XmlAttr {
+            name: format!("android:{name}"),
+            namespace: Some(ANDROID_NS.into()),
+            res_id: Some(id),
+            raw: None,
+            value: v,
+        }
+    }
+
+    #[test]
+    fn data_reads_stop_when_the_resolver_budget_is_spent() {
+        // I-1: one entry with 64 configurations of long strings that share
+        // a prefix, referenced by every value of many <data> elements. Memo
+        // hits cost the XML nothing; the work is still bounded.
+        let prefix = "p".repeat(20_000);
+        let strings: Vec<String> = (0..64).map(|i| format!("{prefix}{i:02}")).collect();
+        let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let configs: Vec<crate::arsc::tests::SdkConfig> = (0..64u16)
+            .map(|i| (i + 1, vec![Some((0x03, u32::from(i)))]))
+            .collect();
+        let t = parse_arsc(&config_table_flags(0x02, &refs, &configs, 0)).unwrap();
+        let r = AttrValue::Ref(0x7f02_0000);
+        let ids = [
+            (attrs::MIME_TYPE, "mimeType"),
+            (attrs::SCHEME, "scheme"),
+            (attrs::HOST, "host"),
+            (attrs::PORT, "port"),
+            (attrs::PATH, "path"),
+            (attrs::PATH_PREFIX, "pathPrefix"),
+            (attrs::PATH_PATTERN, "pathPattern"),
+            (attrs::PATH_SUFFIX, "pathSuffix"),
+            (attrs::PATH_ADVANCED_PATTERN, "pathAdvancedPattern"),
+        ];
+        let data_el = || {
+            let a = ids
+                .iter()
+                .map(|(id, n)| ref_attr(*id, n, r.clone()))
+                .collect();
+            xel("data", a, vec![])
+        };
+        let services = (0..400)
+            .map(|i| {
+                let filter = xel("intent-filter", vec![], vec![data_el()]);
+                xel("service", name_attr(format!(".S{i}")), vec![filter])
+            })
+            .collect();
+        let root = xel(
+            "manifest",
+            package_attr(),
+            vec![xel("application", vec![], services)],
+        );
+        let start = std::time::Instant::now();
+        let m = manifest_from_xml(&root, Some(&t)).unwrap();
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(!m.complete);
+        assert!(has_note(&m, "Too much resource text"), "{:?}", m.notes);
+        assert!(m.components.iter().all(|c| !c.filters[0].complete));
+    }
+
+    #[test]
+    fn resolved_text_is_bounded_across_the_manifest() {
+        // M-1: names and permissions resolved through resources.arsc share
+        // one manifest-wide budget.
+        let long = "n".repeat(30_000);
+        let one = [(0, vec![Some((0x03, 0))])];
+        let t = parse_arsc(&config_table_flags(0x02, &[long.as_str()], &one, 0)).unwrap();
+        let r = AttrValue::Ref(0x7f02_0000);
+        let services = (0..3_000)
+            .map(|_| {
+                let a = vec![
+                    ref_attr(attrs::NAME, "name", r.clone()),
+                    ref_attr(attrs::PERMISSION, "permission", r.clone()),
+                ];
+                xel("service", a, vec![])
+            })
+            .collect();
+        let root = xel(
+            "manifest",
+            package_attr(),
+            vec![xel("application", vec![], services)],
+        );
+        let m = manifest_from_xml(&root, Some(&t)).unwrap();
+        let kept: usize = m
+            .components
+            .iter()
+            .map(|c| c.name.len() + c.permission.as_ref().map_or(0, String::len))
+            .sum();
+        assert!(kept <= 2 * crate::resolve::MAX_RESOLVED_TEXT, "{kept}");
+        assert!(!m.complete);
+        assert!(has_note(&m, "Too much resource text"));
+    }
+
+    /// `n` junk entries of `tag` (`<tag android:name="j.N">`).
+    fn junk(tag: &str, n: usize) -> Vec<TestEl> {
+        (0..n).map(|i| named(tag, &format!("j.J{i}"))).collect()
+    }
+
+    #[test]
+    fn browsable_as_17th_category_still_reads_as_a_link() {
+        let f = junk("category", MAX_FILTER_CATEGORIES)
+            .into_iter()
+            .fold(filter(&[VIEW]), TestEl::child)
+            .child(category(BROWSABLE));
+        let m = manifest(root().child(app(vec![named("activity", ".D").child(f)])));
+        let f = &component(&m, "com.example.app.D").filters[0];
+        assert!(f.is_browsable_view());
+        assert!(!f.complete);
+        assert!(f.categories.len() <= MAX_FILTER_CATEGORIES);
+    }
+
+    #[test]
+    fn view_as_17th_action_still_reads_as_a_link() {
+        let f = junk("action", MAX_ACTIONS)
+            .into_iter()
+            .fold(TestEl::new("intent-filter"), TestEl::child)
+            .child(named("action", VIEW))
+            .child(category(BROWSABLE));
+        let m = manifest(root().child(app(vec![named("activity", ".D").child(f)])));
+        let c = component(&m, "com.example.app.D");
+        let f = &c.filters[0];
+        assert!(f.is_browsable_view());
+        assert!(!f.complete);
+        assert!(f.actions.len() <= MAX_ACTIONS);
+        assert!(c.actions.iter().any(|a| a == VIEW));
+    }
+
+    #[test]
+    fn deep_link_as_17th_filter_is_kept_and_flagged() {
+        let mut a = named("activity", ".D");
+        for i in 0..MAX_FILTERS_KEPT {
+            a = a.child(filter(&[&format!("a.J{i}")]));
+        }
+        let deep = filter(&[VIEW])
+            .child(category(BROWSABLE))
+            .child(data(&[scheme("app"), host("h")]));
+        let m = manifest(root().child(app(vec![a.child(deep)])));
+        let c = component(&m, "com.example.app.D");
+        assert_eq!(c.filters.len(), MAX_FILTERS_KEPT);
+        assert!(!c.filters_complete);
+        let links: Vec<&IntentFilterInfo> =
+            c.filters.iter().filter(|f| f.is_browsable_view()).collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!(link_examples(links[0]), vec!["app://h".to_string()]);
+        // Kept in manifest order: the link is last.
+        assert!(c.filters.last().unwrap().is_browsable_view());
+        // A component with every filter kept says so.
+        let m = manifest(root().child(app(vec![named("activity", ".E").child(filter(&[VIEW]))])));
+        assert!(component(&m, "com.example.app.E").filters_complete);
+        // Filters past MAX_INTENT_FILTERS aren't read at all: flagged too.
+        let mut b = named("service", ".S");
+        for i in 0..MAX_INTENT_FILTERS + 1 {
+            b = b.child(filter(&[&format!("a.K{i}")]));
+        }
+        let m = manifest(root().child(app(vec![b])));
+        assert!(!component(&m, "com.example.app.S").filters_complete);
+    }
+
+    #[test]
+    fn ssp_and_mime_group_mark_the_filter_incomplete() {
+        // M-3: attributes the model doesn't keep can widen what the filter
+        // matches.
+        for (id, name) in [
+            (attrs::SSP, "ssp"),
+            (attrs::SSP_PREFIX, "sspPrefix"),
+            (attrs::SSP_PATTERN, "sspPattern"),
+            (attrs::SSP_SUFFIX, "sspSuffix"),
+            (attrs::SSP_ADVANCED_PATTERN, "sspAdvancedPattern"),
+            (attrs::MIME_GROUP, "mimeGroup"),
+        ] {
+            let f = filter(&[VIEW]).child(data(&[scheme("s"), (name, id, s("x"))]));
+            let m = manifest(root().child(app(vec![named("activity", ".D").child(f)])));
+            let f = &component(&m, "com.example.app.D").filters[0];
+            assert!(!f.complete, "{name}");
+            assert!(
+                has_note(&m, &format!("<data> android:{name} isn't read here")),
+                "{name}: {:?}",
+                m.notes
+            );
+        }
+    }
+
+    #[test]
+    fn data_text_of_dropped_filters_is_not_charged() {
+        // M-4: an activity's filter without actions is dropped; its data
+        // text doesn't use up the budget of the filters that are kept.
+        // 10 activities × 30 data × 30 000 bytes: more than MAX_FILTER_TEXT.
+        let mut components: Vec<XmlElement> = (0..10)
+            .map(|a| {
+                let big = (0..30).map(|i| {
+                    let v = format!("{a}.{i:02}{}", "x".repeat(30_000));
+                    xel(
+                        "data",
+                        vec![ref_attr(attrs::SCHEME, "scheme", AttrValue::Str(v))],
+                        vec![],
+                    )
+                });
+                let dropped = xel("intent-filter", vec![], big.collect());
+                xel("activity", name_attr(format!(".A{a}")), vec![dropped])
+            })
+            .collect();
+        let action = xel("action", name_attr(VIEW.into()), vec![]);
+        let small = xel(
+            "data",
+            // Longer than any gap the dropped filters could leave.
+            vec![ref_attr(
+                attrs::SCHEME,
+                "scheme",
+                AttrValue::Str("y".repeat(40_000)),
+            )],
+            vec![],
+        );
+        let b = xel(
+            "activity",
+            name_attr(".B".into()),
+            vec![xel("intent-filter", vec![], vec![action, small])],
+        );
+        components.push(b);
+        let m = big_manifest(components);
+        let f = &component(&m, "com.example.app.B").filters[0];
+        assert!(f.complete, "{:?}", m.notes);
+        assert_eq!(f.data.len(), 1);
+    }
+
+    fn big_manifest(components: Vec<XmlElement>) -> Manifest {
+        big(vec![xel("application", vec![], components)])
     }
 }

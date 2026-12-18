@@ -37,7 +37,7 @@
 //! (`ResourceTable::entry_info`, one pass over its type's configurations).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::arsc::{EntryInfo, MAX_REF_HOPS};
@@ -51,6 +51,12 @@ pub(crate) const MAX_FINALS: usize = 64;
 const MAX_READ_WORK: usize = 20_000;
 /// Work the whole manifest may spend.
 const MAX_TOTAL_WORK: usize = 1_000_000;
+/// Most bytes of resolved string values handed out over one manifest
+/// (memo hits included) and copied out of `resources.arsc` while filling
+/// states. A reference costs the XML four bytes however long its string
+/// is, so without this the copies (names, permissions, `<data>` values)
+/// and the comparisons over them could grow without bound.
+pub(crate) const MAX_RESOLVED_TEXT: usize = 16 << 20;
 
 const TYPE_NULL: u8 = 0x00;
 const TYPE_REFERENCE: u8 = 0x01;
@@ -61,7 +67,7 @@ const TYPE_DYNAMIC_REFERENCE: u8 = 0x07;
 const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08;
 
 /// Where an attribute value ends up on some device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Final {
     /// `TYPE_NULL` (`@null`, or a null resource): no value, unset.
     Null,
@@ -108,6 +114,8 @@ impl Outcomes {
 #[derive(Debug, Default)]
 struct State {
     finals: Vec<Final>,
+    /// `finals` as a set, so a push doesn't compare with every final.
+    seen: HashSet<Final>,
     complete: bool,
     changing: bool,
     /// A cap or a budget (not plain unknowability) made it incomplete.
@@ -116,10 +124,11 @@ struct State {
 
 impl State {
     fn push(&mut self, f: Final) {
-        if self.finals.contains(&f) {
+        if self.seen.contains(&f) {
             return;
         }
         if self.finals.len() < MAX_FINALS {
+            self.seen.insert(f.clone());
             self.finals.push(f);
         } else {
             self.cut();
@@ -139,8 +148,13 @@ pub(crate) struct Resolver<'a> {
     states: RefCell<HashMap<(u32, usize), Rc<State>>>,
     /// Work spent so far, against `MAX_TOTAL_WORK`.
     work: Cell<usize>,
+    /// Bytes of string text handed out or copied (`MAX_RESOLVED_TEXT`).
+    text: Cell<usize>,
     /// Set once a value couldn't be read because a budget was spent.
     pub(crate) over_budget: Cell<bool>,
+    /// The manifest-wide work or text budget is spent: every later
+    /// reference reads as unknown, without being resolved.
+    pub(crate) spent: Cell<bool>,
     /// Set when a cap or a budget left an outcome out since the last
     /// `take_capped`.
     capped: Cell<bool>,
@@ -153,7 +167,9 @@ impl<'a> Resolver<'a> {
             memo: RefCell::new(HashMap::new()),
             states: RefCell::new(HashMap::new()),
             work: Cell::new(0),
+            text: Cell::new(0),
             over_budget: Cell::new(false),
+            spent: Cell::new(false),
             capped: Cell::new(false),
         }
     }
@@ -194,9 +210,33 @@ impl<'a> Resolver<'a> {
         self.work.set(w);
         if w > limit || w > MAX_TOTAL_WORK {
             self.over_budget.set(true);
+            if w > MAX_TOTAL_WORK {
+                self.spent.set(true);
+            }
             return false;
         }
         true
+    }
+
+    /// Charges `n` bytes of string text; false (and spent) past
+    /// `MAX_RESOLVED_TEXT`.
+    fn charge_text(&self, n: usize) -> bool {
+        let t = self.text.get().saturating_add(n);
+        self.text.set(t);
+        if t > MAX_RESOLVED_TEXT {
+            self.over_budget.set(true);
+            self.spent.set(true);
+            return false;
+        }
+        true
+    }
+
+    /// String bytes in a final.
+    fn text_of(f: &Final) -> usize {
+        match f {
+            Final::Value(AttrValue::Str(s)) => s.len(),
+            _ => 0,
+        }
     }
 
     /// Every outcome `v` (an attribute value from the XML) can have on some
@@ -214,7 +254,7 @@ impl<'a> Resolver<'a> {
             } => return Outcomes::unknown(),
             v => return Outcomes::sure(Final::Value(v.clone())),
         };
-        if self.table.is_none() {
+        if self.table.is_none() || self.spent.get() {
             return Outcomes::unknown();
         }
         let limit = self.work.get().saturating_add(MAX_READ_WORK);
@@ -222,12 +262,22 @@ impl<'a> Resolver<'a> {
         if state.capped {
             self.capped.set(true);
         }
-        let mut finals: Vec<Final> = self.default_final(start).into_iter().collect();
-        for f in &state.finals {
-            if !finals.contains(f) {
-                finals.push(f.clone());
-            }
+        let default = self.default_final(start);
+        let mut seen: HashSet<&Final> = HashSet::new();
+        let unique: Vec<&Final> = default
+            .iter()
+            .chain(state.finals.iter())
+            .filter(|f| seen.insert(*f))
+            .collect();
+        // Every call is charged, memo hits included: the finals it hands
+        // out (work) and their text, before anything is copied.
+        let n = unique.len();
+        let text: usize = unique.iter().map(|f| Self::text_of(f)).sum();
+        let total = self.work.get();
+        if !self.charge(n, total.saturating_add(n)) || !self.charge_text(text) {
+            return Outcomes::unknown();
         }
+        let finals: Vec<Final> = unique.into_iter().cloned().collect();
         Outcomes {
             finals,
             complete: state.complete,
@@ -294,7 +344,14 @@ impl<'a> Resolver<'a> {
                 }
                 TYPE_NULL => s.push(Final::Null),
                 TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => s.complete = false,
-                _ => s.push(Final::Value(self.typed((kind, data)))),
+                _ => {
+                    let v = Final::Value(self.typed((kind, data)));
+                    if !self.charge_text(Self::text_of(&v)) {
+                        s.cut();
+                        return;
+                    }
+                    s.push(v);
+                }
             }
         }
     }

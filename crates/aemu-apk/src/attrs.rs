@@ -35,6 +35,12 @@ pub(crate) const PATH_PREFIX: u32 = 0x0101_002b;
 pub(crate) const PATH_PATTERN: u32 = 0x0101_002c;
 pub(crate) const PATH_SUFFIX: u32 = 0x0101_061e;
 pub(crate) const PATH_ADVANCED_PATTERN: u32 = 0x0101_0620;
+pub(crate) const SSP: u32 = 0x0101_03e3;
+pub(crate) const SSP_PREFIX: u32 = 0x0101_03e4;
+pub(crate) const SSP_PATTERN: u32 = 0x0101_03e5;
+pub(crate) const MIME_GROUP: u32 = 0x0101_0615;
+pub(crate) const SSP_SUFFIX: u32 = 0x0101_061f;
+pub(crate) const SSP_ADVANCED_PATTERN: u32 = 0x0101_0621;
 pub(crate) const TARGET_ACTIVITY: u32 = 0x0101_0202;
 pub(crate) const MIN_SDK: u32 = 0x0101_020c;
 pub(crate) const VERSION_CODE: u32 = 0x0101_021b;
@@ -71,6 +77,12 @@ pub(crate) const KNOWN: &[(u32, &str)] = &[
     (PATH_PATTERN, "pathPattern"),
     (PATH_SUFFIX, "pathSuffix"),
     (PATH_ADVANCED_PATTERN, "pathAdvancedPattern"),
+    (SSP, "ssp"),
+    (SSP_PREFIX, "sspPrefix"),
+    (SSP_PATTERN, "sspPattern"),
+    (MIME_GROUP, "mimeGroup"),
+    (SSP_SUFFIX, "sspSuffix"),
+    (SSP_ADVANCED_PATTERN, "sspAdvancedPattern"),
     (TARGET_ACTIVITY, "targetActivity"),
     (MIN_SDK, "minSdkVersion"),
     (VERSION_CODE, "versionCode"),
