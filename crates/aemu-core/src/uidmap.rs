@@ -47,11 +47,19 @@
 //! accept. When every such socket in such a read has one uid (and no row
 //! left out as older has another: a key can pass to a new socket between
 //! reads), the socket's uid is that one. All of this holds only for an
-//! accept that came from this device's guest, which the proxy can't tell
-//! (a host process or another emulator can use the listener too), so the
-//! proof also needs the window's count and no blind span: every accept in
-//! the window must have a device socket there. Ownerless sockets don't
-//! block it. A read of a new run proves nothing; reads that disagree (or
+//! accept that came from this device's guest. A host process or another
+//! emulator can use the listener too, so each accept is tied to the device
+//! when it is taken: the connection's other end (`client` to `local`) is
+//! looked up among the sockets of the device's emulator process
+//! (`aemu_platform::net::loopback_peer_owned_by`; slirp's host side belongs
+//! to that process, and the guest has no other way to the host's
+//! loopback). Found: the accept is the guest's, and the proof stands on its
+//! own. Not found while the proxy's side is still open (so the connection
+//! was there for the whole look): it came from somewhere else, and it is
+//! `unknown` whatever the rules say. When that can't be told (no pid, an
+//! error, or a connection that ended first), the proof also needs the
+//! window's count and no blind span: every accept in the window must have
+//! a device socket there. Ownerless sockets don't block it. A read of a new run proves nothing; reads that disagree (or
 //! show no such socket) make it `unknown`, as does a window rule naming
 //! another uid. A connection that ended first is never proven: a socket
 //! already closed shows no owner, and another app's short connection looks
@@ -368,7 +376,14 @@ impl UidCorrelator {
     }
 
     pub fn decide(&mut self, port: u16, at: Instant) -> Assignment {
-        if !self.accounted(port, at) {
+        let accounted = self.accounted(port, at);
+        self.decide_with(port, at, accounted)
+    }
+
+    /// [`decide`](Self::decide), with [`accounted`](Self::accounted)
+    /// already known.
+    fn decide_with(&mut self, port: u16, at: Instant, accounted: bool) -> Assignment {
+        if !accounted {
             return Assignment::Unknown;
         }
         let window: Vec<&mut Seen> = self
@@ -478,6 +493,24 @@ pub(crate) trait Guest {
     /// Whether the device's side of accepted connection `conn` is open with
     /// nothing from it waiting at the proxy now (no byte, close or reset).
     fn device_side_open(&self, conn: u64) -> bool;
+    /// For each accept: whether its other end (`client` to `local`) is a
+    /// socket of the device's emulator process now (`None`: can't tell).
+    /// Never on the proxy's path: the mapper waits for it.
+    fn owned_by_device(
+        &mut self,
+        events: &[AcceptEvent],
+    ) -> impl Future<Output = Vec<Option<bool>>> + Send;
+}
+
+/// Whether an accept came from the device's guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tie {
+    /// Its other end was the device's emulator's.
+    Device,
+    /// Not the emulator's, looked up while the connection was open.
+    Foreign,
+    /// Can't tell.
+    Unsure,
 }
 
 /// An accept waiting to be decided.
@@ -489,6 +522,7 @@ struct Pending {
     /// What each complete read since the accept said about its socket,
     /// with when that read completed (at most [`MAX_CLUES`]).
     clues: Vec<(Instant, Clue)>,
+    tie: Tie,
 }
 
 /// What the proof says about one accept.
@@ -561,19 +595,27 @@ impl DeviceMapper {
         if !guest.research() {
             return events.iter().map(unknown).collect();
         }
+        let owned = guest.owned_by_device(events).await;
         let mut out = Vec::new();
-        for e in events {
+        for (i, e) in events.iter().enumerate() {
             self.corr.accept(e.port, e.at);
             if self.pending.len() >= MAX_PENDING {
                 self.corr.blind_from(e.at);
                 out.push(unknown(e));
                 continue;
             }
+            // Asked after the look: still open now, it was open throughout.
+            let tie = match owned.get(i).copied().flatten() {
+                Some(true) => Tie::Device,
+                Some(false) if guest.device_side_open(e.conn) => Tie::Foreign,
+                _ => Tie::Unsure,
+            };
             self.pending.push(Pending {
                 conn: e.conn,
                 port: e.port,
                 at: e.at,
                 clues: Vec::new(),
+                tie,
             });
         }
         if !events.is_empty() {
@@ -691,21 +733,22 @@ impl DeviceMapper {
         for p in due {
             // Decided late, reads may have come and gone unseen.
             let late = now > p.at + WINDOW + SETTLE_SLACK;
-            // The proof needs the window's count too: it can't tell an
-            // accept that never came from the device.
+            // Without the tie, the proof needs the window's count too: it
+            // can't tell an accept that never came from the device.
             let accounted = self.corr.accounted(p.port, p.at);
-            // The window rules always run, so what they give out stays as
-            // it was; the proof names what they can't, never against them.
-            let window = match self.corr.decide(p.port, p.at) {
+            // The window rules always run (a foreign accept's included), so
+            // what they give out stays as it was; the proof names what they
+            // can't, never against them.
+            let window = match self.corr.decide_with(p.port, p.at, accounted) {
                 Assignment::Uid(uid) if !late => Some(uid),
                 _ => None,
             };
-            let uid = match (Self::proof(guest, &p, now), window) {
-                (Proof::Broken, _) => None,
-                (Proof::Uid(u), Some(w)) if u != w => None,
-                (Proof::Uid(u), _) if accounted => Some(u),
-                (Proof::Uid(_), w) => w,
-                (Proof::None, w) => w,
+            let uid = match (p.tie, Self::proof(guest, &p, now), window) {
+                (Tie::Foreign, _, _) | (_, Proof::Broken, _) => None,
+                (_, Proof::Uid(u), Some(w)) if u != w => None,
+                (Tie::Device, Proof::Uid(u), _) => Some(u),
+                (Tie::Unsure, Proof::Uid(u), _) if accounted => Some(u),
+                (_, Proof::Uid(_) | Proof::None, w) => w,
             };
             let pkg = match uid {
                 Some(uid) => self.package(guest, uid, now).await,
@@ -986,6 +1029,9 @@ mod tests {
         complete: bool,
         /// Connections whose device side is open now (none by default).
         open: HashSet<u64>,
+        /// What the emulator's sockets say of each connection (can't tell
+        /// by default).
+        owned: HashMap<u64, bool>,
     }
 
     impl FakeGuest {
@@ -1004,6 +1050,7 @@ mod tests {
                 fail: false,
                 complete: true,
                 open: HashSet::new(),
+                owned: HashMap::new(),
             }
         }
     }
@@ -1038,6 +1085,12 @@ mod tests {
         fn device_side_open(&self, conn: u64) -> bool {
             self.open.contains(&conn)
         }
+        async fn owned_by_device(&mut self, events: &[AcceptEvent]) -> Vec<Option<bool>> {
+            events
+                .iter()
+                .map(|e| self.owned.get(&e.conn).copied())
+                .collect()
+        }
     }
 
     fn accept(conn: u64, at: Instant) -> AcceptEvent {
@@ -1046,6 +1099,7 @@ mod tests {
             conn,
             client: SocketAddr::from(([127, 0, 0, 1], 50000)),
             port: PORT,
+            local: SocketAddr::from(([127, 0, 0, 1], PORT)),
             at,
         }
     }
@@ -1384,6 +1438,8 @@ mod tests {
         table: Vec<(String, u32)>,
         /// Connections that ended before they settled.
         ended: Vec<u64>,
+        /// Every accept was found among the emulator's sockets.
+        tied: bool,
     }
 
     impl Guest for ReplayGuest {
@@ -1410,6 +1466,9 @@ mod tests {
         fn device_side_open(&self, conn: u64) -> bool {
             !self.ended.contains(&conn)
         }
+        async fn owned_by_device(&mut self, events: &[AcceptEvent]) -> Vec<Option<bool>> {
+            vec![self.tied.then_some(true); events.len()]
+        }
     }
 
     /// The recorded run (2026-12-18, Chrome on a Research device, the
@@ -1418,7 +1477,7 @@ mod tests {
     /// its deadline. Times are ms from the mapper's start. `ended` are the
     /// connections whose device side had closed by the time they settled.
     /// Returns each connection's label.
-    fn replay_recorded_run(ended: &[u64]) -> std::collections::BTreeMap<u64, String> {
+    fn replay_recorded_run(ended: &[u64], tied: bool) -> std::collections::BTreeMap<u64, String> {
         let t = Instant::now();
         let at = |n: u64| ms(t, n);
         // Rows of each read, as logged (`st=06 uid=0` is TIME_WAIT).
@@ -1472,6 +1531,7 @@ mod tests {
             reads: reads.into(),
             table: vec![("com.android.chrome".into(), CHROME)],
             ended: ended.to_vec(),
+            tied,
         };
         let mut steps: Vec<(u64, Option<Batch>)> =
             batches.iter().map(|&(now, b)| (now, Some(b))).collect();
@@ -1533,7 +1593,7 @@ mod tests {
         // conns 1 to 11 overlap the first read's blind span, and the two
         // that ended unseen leave 12 and 13 two sockets short. Only 14, an
         // open connection beside 15's TIME_WAIT socket, is named.
-        let out = replay_recorded_run(&[3, 6, 7, 15, 16, 17]);
+        let out = replay_recorded_run(&[3, 6, 7, 15, 16, 17], false);
         assert_eq!(named(&out), [14]);
     }
 
@@ -1541,8 +1601,9 @@ mod tests {
     fn the_recorded_run_names_nothing_that_ended() {
         // Every connection ended before it settled: no proof, and the old
         // rules give unknown, as before.
-        let out = replay_recorded_run(&(1..=17).collect::<Vec<_>>());
-        assert_eq!(named(&out), Vec::<u64>::new());
+        let all: Vec<u64> = (1..=17).collect();
+        assert_eq!(named(&replay_recorded_run(&all, false)), Vec::<u64>::new());
+        assert_eq!(named(&replay_recorded_run(&all, true)), Vec::<u64>::new());
     }
 
     /// A device with notes (10190) and chat (10191), connections `open`.
@@ -1764,6 +1825,135 @@ mod tests {
         g.sockets = vec![rebound, to_proxy(50001, 10190)];
         let out = run(&rt, &mut m, &mut g, &[accept(2, at), accept(3, at)], at);
         assert_eq!(sorted(out), [(2, "unknown".into()), (3, "unknown".into())]);
+    }
+
+    #[test]
+    fn the_recorded_run_tied_to_the_emulator_names_its_open_connections() {
+        // The same guessed history, with every accept found among the
+        // emulator's sockets: a tied accept's proof needs no window count
+        // and no blind span, so the first read's blind span and the two
+        // accepts that ended unseen no longer block the open connections.
+        // What ended (3, 6, 7, 15, 16, 17) is still unknown.
+        let out = replay_recorded_run(&[3, 6, 7, 15, 16, 17], true);
+        assert_eq!(named(&out), [1, 2, 4, 5, 8, 9, 10, 11, 12, 13, 14]);
+    }
+
+    #[test]
+    fn a_foreign_accept_found_nowhere_on_the_emulator_stays_unknown() {
+        // Review C1 with the tie: notes' accept (0) is one of the emulator's
+        // connections; the host process's (1) is not, and stays open and
+        // quiet. Notes is proven without the count; the other is unknown.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[0, 1]);
+        g.owned = [(0, true), (1, false)].into();
+        let mut m = mapper(t);
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(0, t)], t));
+        let at = ms(t, 300);
+        g.clock = at;
+        out.extend(rt.block_on(m.accept(&mut g, &[accept(1, at)], at)));
+        out.extend(rt.block_on(m.settle(&mut g, at + WINDOW)));
+        assert_eq!(
+            sorted(out),
+            [(0, "com.example.notes".into()), (1, "unknown".into())]
+        );
+    }
+
+    #[test]
+    fn an_accept_not_from_the_emulator_is_unknown_whatever_the_window_says() {
+        // One socket, one accept: the window rules alone would name notes.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        g.open = [1].into();
+        g.owned = [(1, false)].into();
+        let mut m = mapper(t);
+        let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_connection_not_found_after_it_ended_keeps_the_window_rules() {
+        // Not found, but the connection had ended (its socket may have gone
+        // before the look): can't tell, so the window rules decide.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        g.owned = [(1, false)].into();
+        let mut m = mapper(t);
+        let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "com.example.notes".into())]);
+    }
+
+    #[test]
+    fn two_apps_open_at_once_name_neither_even_when_tied() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sockets = vec![to_proxy(50000, 10190), to_proxy(50001, 10191)];
+        let mut g = two_apps(sockets, t, &[1, 2]);
+        g.owned = [(1, true), (2, true)].into();
+        let mut m = mapper(t);
+        let out = run(
+            &rt,
+            &mut m,
+            &mut g,
+            &[accept(1, t), accept(2, ms(t, 5))],
+            ms(t, 5),
+        );
+        assert_eq!(sorted(out), [(1, "unknown".into()), (2, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_tied_connection_that_ended_is_not_proven() {
+        // Tied while open, ended before it was decided: no proof, and the
+        // window (an ownerless socket beside it) blocks it.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190), time_wait(50001)], t);
+        g.owned = [(1, true), (2, true)].into();
+        let mut m = mapper(t);
+        let out = run(
+            &rt,
+            &mut m,
+            &mut g,
+            &[accept(1, t), accept(2, ms(t, 5))],
+            ms(t, 5),
+        );
+        assert_eq!(sorted(out), [(1, "unknown".into()), (2, "unknown".into())]);
+    }
+
+    /// The re-review's slow read: notes' connection (0) is accepted at t,
+    /// and the read waits 3 s for the device's lock, so notes' socket is
+    /// first seen at t + 3 s. A host `curl -x 127.0.0.1:L` (1) arrives at
+    /// t + 2.5 s and stays open: its window has one accept and one socket
+    /// (notes', dated late). `curl` is what the emulator's sockets say of
+    /// it. Returns the label of `curl`'s connection.
+    fn slow_read(curl: Option<bool>) -> String {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        g.open = [0, 1].into();
+        g.owned.insert(0, true);
+        if let Some(c) = curl {
+            g.owned.insert(1, c);
+        }
+        g.read_takes = Duration::from_secs(3);
+        let mut m = mapper(t);
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(0, t)], t));
+        g.read_takes = Duration::ZERO;
+        let at = ms(t, 2500);
+        out.extend(rt.block_on(m.accept(&mut g, &[accept(1, at)], ms(t, 3000))));
+        out.extend(rt.block_on(m.settle(&mut g, at + WINDOW)));
+        let curl = out.iter().find(|(c, _)| *c == 1).expect("curl was decided");
+        curl.1.clone()
+    }
+
+    #[test]
+    fn a_slow_read_lets_no_foreign_accept_take_an_apps_socket() {
+        assert_eq!(slow_read(Some(false)), "unknown");
+        // When the owner can't be told, the count rule stays as it was,
+        // and this hole with it (the re-review's Out-of-Scope 1).
+        assert_eq!(slow_read(None), "com.example.notes");
     }
 
     #[test]

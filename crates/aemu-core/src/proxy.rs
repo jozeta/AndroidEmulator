@@ -2227,6 +2227,30 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
         self.core.proxy.engine.device_side_open(conn)
     }
 
+    /// Looked up among the sockets of the emulator process the device runs
+    /// in (the pid of its discovery file), on a blocking worker.
+    async fn owned_by_device(&mut self, events: &[AcceptEvent]) -> Vec<Option<bool>> {
+        let unsure = vec![None; events.len()];
+        let pid = self
+            .core
+            .live()
+            .get(self.device)
+            .and_then(|l| l.emulator_pid);
+        let Some(pid) = pid else { return unsure };
+        let ends: Vec<_> = events.iter().map(|e| (e.client, e.local)).collect();
+        let looked = tokio::task::spawn_blocking(move || {
+            ends.into_iter()
+                .map(|(peer, local)| {
+                    aemu_platform::net::loopback_peer_owned_by(pid, peer, local)
+                        .inspect_err(|e| tracing::debug!("connection owner not looked up: {e}"))
+                        .ok()
+                })
+                .collect()
+        })
+        .await;
+        looked.unwrap_or(unsure)
+    }
+
     async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {
         let (adb, serial, _) = crate::tools::plain_target(self.core, self.device)
             .await

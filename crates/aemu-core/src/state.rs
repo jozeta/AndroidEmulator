@@ -96,6 +96,10 @@ pub(crate) struct Live {
     pub input: Option<UnboundedSender<Input>>,
     pub console_port: Option<u16>,
     pub grpc_port: Option<u16>,
+    /// The emulator process the device runs in (its discovery file's
+    /// pid, the process that holds slirp's host sockets); set once it
+    /// is found, cleared when the device is let go.
+    pub emulator_pid: Option<u32>,
     pub stream: Option<AbortHandle>,
     pub recording: Option<Recording>,
     /// Polls whether the screen is on while the device runs.
@@ -216,6 +220,7 @@ impl Live {
             input: None,
             console_port: None,
             grpc_port: None,
+            emulator_pid: None,
             stream: None,
             recording: None,
             screen_poll: None,
@@ -340,6 +345,7 @@ impl Live {
         self.input = None;
         self.console_port = None;
         self.grpc_port = None;
+        self.emulator_pid = None;
         self.recording = None;
         self.screen_on = None;
         self.rooted = false;

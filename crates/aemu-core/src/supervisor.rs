@@ -402,6 +402,9 @@ async fn run_spawned(
         return;
     };
 
+    if let Some(l) = core.live().get_mut(&id) {
+        l.emulator_pid = Some(info.pid);
+    }
     // Booting: connect gRPC and wait for Android.
     core.set_state(&id, RunState::Booting);
     let client = if core.knobs.skip_grpc {
@@ -676,6 +679,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         let mut live = Live::new(RunState::Running, avd.display_name.clone(), tx);
         live.console_port = info.console_port;
         live.grpc_port = info.grpc_port;
+        live.emulator_pid = Some(info.pid);
         core.live().insert(avd.id.clone(), live);
         if let Some(c) = &client {
             let serial = info.console_port.map(serial_for_console_port);

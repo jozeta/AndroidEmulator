@@ -87,6 +87,9 @@ pub struct AcceptEvent {
     pub client: SocketAddr,
     /// The listener's port that accepted it (where the device connected).
     pub port: u16,
+    /// The proxy's own end of the connection (the listener's address), so
+    /// `client` to `local` names the connection as its owner holds it.
+    pub local: SocketAddr,
     pub at: Instant,
 }
 
@@ -893,6 +896,10 @@ async fn accept_loop(l: AcceptLoop) {
             conn,
             client: peer,
             port: l.port,
+            // (Only looked up: a wrong address finds nothing.)
+            local: client
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], l.port))),
             at,
         });
         if sent.is_err() {

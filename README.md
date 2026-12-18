@@ -646,7 +646,7 @@ it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove 
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
 **App (inferred)** column is a best guess: on a Research device the app reads the device's connection
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
-can't tell (a connection that closed within moments, or two apps connecting at once); on a Play Store device every row says `unknown` ("App names need root (Research
+can't tell (a connection that closed within moments, two apps connecting at once, or a connection that didn't come from the device's emulator); on a Play Store device every row says `unknown` ("App names need root (Research
 devices)"). To see one app, pick it in the **App** list of the Filters panel (it lists the apps seen
 in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device), which adds
 `package:=com.example.app` (that app only), or type `package:com.example` (any app whose name
