@@ -461,6 +461,13 @@ pub(crate) struct Core {
     pub(crate) frida: crate::frida::Frida,
     /// The Frida trace runs' recorded calls (shared with the UI's handle).
     pub(crate) traces: Arc<crate::TraceStore>,
+    /// The compiled highlight words in use, and the ticket of the change
+    /// that made them (a change that compiled for longer than a newer one
+    /// is dropped).
+    pub(crate) highlights: Mutex<crate::highlights::Live>,
+    /// Runs inside the highlight compile, on its worker (tests make it slow).
+    #[cfg(test)]
+    pub(crate) highlight_compile_hook: Mutex<Option<crate::highlights::CompileHook>>,
     /// The workspace folders (one change at a time per workspace).
     pub workspaces: crate::WorkspaceStore,
     /// Which workspace is open on which device (in memory only).

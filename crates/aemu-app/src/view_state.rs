@@ -782,6 +782,8 @@ impl ViewState {
                     self.push_error(error);
                 }
             }
+            // The Highlights tab takes it (a later task).
+            Event::Highlights(_) | Event::HighlightsChanged => {}
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];

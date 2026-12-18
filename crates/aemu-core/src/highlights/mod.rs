@@ -8,6 +8,12 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::state::{SharedCore, uerr};
+use crate::{Event, UserError};
 
 mod matcher;
 
@@ -111,6 +117,12 @@ pub struct HighlightWord {
 }
 
 impl HighlightWord {
+    /// What makes two words the same word: the exact text and the two
+    /// switches (the hash in [`HighlightWord::key`] is only a name for it).
+    fn key_parts(&self) -> (bool, bool, &str) {
+        (self.regex, self.match_case, self.pattern.as_str())
+    }
+
     /// FNV-1a 64 over `[regex, match_case]` and the pattern bytes.
     pub fn key(&self) -> WordKey {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -159,6 +171,384 @@ fn shape_problem(w: &HighlightWord) -> Option<String> {
 pub fn word_problem(w: &HighlightWord) -> Option<String> {
     shape_problem(w).or_else(|| matcher::build_word(w).err())
 }
+
+/// Version of the `[highlights]` table this build reads and writes.
+pub const HIGHLIGHTS_VERSION: u32 = 1;
+
+/// The saved highlight words. A table from a newer version is kept as it
+/// was read (`preserved`), written back unchanged and not shown, until the
+/// user edits the list.
+#[derive(Clone, Default)]
+pub struct HighlightSettings {
+    pub words: Vec<HighlightWord>,
+    preserved: Option<toml::Value>,
+}
+
+impl HighlightSettings {
+    /// The list after an edit: nothing from a newer version is kept.
+    pub fn with_words(words: Vec<HighlightWord>) -> HighlightSettings {
+        HighlightSettings {
+            words,
+            preserved: None,
+        }
+    }
+
+    /// The words the file gets: those that look like secrets stay out.
+    pub fn words_to_save(&self) -> Vec<&HighlightWord> {
+        self.words.iter().filter(|w| !w.session_only).collect()
+    }
+
+    /// Is a table from a newer version kept (and not shown)?
+    pub fn newer_version_kept(&self) -> bool {
+        self.preserved.is_some()
+    }
+
+    /// Reads the `[highlights]` table; what can't be used is dropped with a
+    /// warning (never the pattern text), not the file.
+    pub(crate) fn from_file(
+        value: Option<toml::Value>,
+        warnings: &mut Vec<String>,
+    ) -> HighlightSettings {
+        let Some(value) = value else {
+            return HighlightSettings::default();
+        };
+        let Some(table) = value.as_table() else {
+            warnings.push("ignored the highlight words: not a table".to_string());
+            return HighlightSettings::default();
+        };
+        match table.get("version") {
+            None => {}
+            Some(toml::Value::Integer(v)) if *v == i64::from(HIGHLIGHTS_VERSION) => {}
+            Some(toml::Value::Integer(v)) if *v > i64::from(HIGHLIGHTS_VERSION) => {
+                return HighlightSettings {
+                    words: Vec::new(),
+                    preserved: Some(value),
+                };
+            }
+            Some(_) => {
+                warnings.push("ignored the highlight words: unknown version".to_string());
+                return HighlightSettings::default();
+            }
+        }
+        let entries = match table.get("words") {
+            None => Vec::new(),
+            Some(toml::Value::Array(list)) => list.clone(),
+            Some(_) => {
+                warnings.push("ignored the highlight words: not a list".to_string());
+                Vec::new()
+            }
+        };
+        let mut words: Vec<HighlightWord> = Vec::new();
+        let (mut unusable, mut secrets, mut repeated, mut over) = (0, 0, 0, 0);
+        let mut bad_colours = 0;
+        for entry in entries {
+            let Ok(entry) = entry.try_into::<WordInFile>() else {
+                unusable += 1;
+                continue;
+            };
+            let color = match entry.color.as_deref().map(HighlightColor::from_text) {
+                None => HighlightColor::Preset(PresetColor::Yellow),
+                Some(Some(c)) => c,
+                Some(None) => {
+                    bad_colours += 1;
+                    HighlightColor::Preset(PresetColor::Yellow)
+                }
+            };
+            let word = HighlightWord {
+                pattern: entry.pattern,
+                regex: entry.regex.unwrap_or(false),
+                match_case: entry.case.unwrap_or(false),
+                color,
+                on: entry.on.unwrap_or(true),
+                session_only: false,
+            };
+            if shape_problem(&word).is_some() {
+                unusable += 1;
+            } else if looks_secret(&word.pattern) {
+                // A hand edit can't put a secret in the file's list.
+                secrets += 1;
+            } else if words.iter().any(|w| w.key_parts() == word.key_parts()) {
+                repeated += 1;
+            } else if words.len() >= MAX_WORDS {
+                over += 1;
+            } else {
+                words.push(word);
+            }
+        }
+        let mut say = |count: usize, what: &str| {
+            if count > 0 {
+                warnings.push(format!("ignored {count} highlight word(s): {what}"));
+            }
+        };
+        say(unusable, "not usable");
+        say(secrets, "looks like a secret");
+        say(repeated, "already in the list");
+        say(over, &format!("more than {MAX_WORDS}"));
+        say(bad_colours, "unknown colour, yellow is used");
+        HighlightSettings {
+            words,
+            preserved: None,
+        }
+    }
+
+    /// The table to write, or `None` when there is nothing to write.
+    pub(crate) fn to_file(&self) -> Result<Option<toml::Value>, toml::ser::Error> {
+        if let Some(kept) = &self.preserved {
+            return Ok(Some(kept.clone()));
+        }
+        let words: Vec<WordOutFile> = self
+            .words_to_save()
+            .into_iter()
+            .map(|w| WordOutFile {
+                pattern: &w.pattern,
+                regex: w.regex,
+                case: w.match_case,
+                color: w.color.to_text(),
+                on: w.on,
+            })
+            .collect();
+        if words.is_empty() {
+            return Ok(None);
+        }
+        toml::Value::try_from(TableOutFile {
+            version: HIGHLIGHTS_VERSION,
+            words,
+        })
+        .map(Some)
+    }
+}
+
+/// One `[[highlights.words]]` entry as read; unknown keys are ignored and
+/// a `session_only` key is never read.
+#[derive(Deserialize)]
+struct WordInFile {
+    pattern: String,
+    regex: Option<bool>,
+    case: Option<bool>,
+    color: Option<String>,
+    on: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct WordOutFile<'a> {
+    pattern: &'a str,
+    regex: bool,
+    case: bool,
+    color: String,
+    on: bool,
+}
+
+#[derive(Serialize)]
+struct TableOutFile<'a> {
+    version: u32,
+    words: Vec<WordOutFile<'a>>,
+}
+
+impl PartialEq for HighlightSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.words == other.words && self.preserved == other.preserved
+    }
+}
+
+/// `toml::Value` has no `Eq` only because of NaN; the kept table is only
+/// ever compared as a whole.
+impl Eq for HighlightSettings {}
+
+impl fmt::Debug for HighlightSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HighlightSettings")
+            .field("words", &self.words.len())
+            .field("newer_version_kept", &self.preserved.is_some())
+            .finish()
+    }
+}
+
+/// What the app gets after a change, and once at start.
+#[derive(Clone)]
+pub struct HighlightsState {
+    pub words: Vec<HighlightWord>,
+    /// One per word: why it isn't applied.
+    pub problems: Vec<Option<String>>,
+    pub matcher: Arc<Highlighter>,
+    pub warning: Option<String>,
+}
+
+impl fmt::Debug for HighlightsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HighlightsState")
+            .field("words", &self.words.len())
+            .field("problems", &self.problems.iter().flatten().count())
+            .field("warning", &self.warning.is_some())
+            .finish()
+    }
+}
+
+/// The compiled words in use, and the ticket of the change that made them.
+pub(crate) struct Live {
+    matcher: Arc<Highlighter>,
+    ticket: u64,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Live {
+            matcher: Arc::new(Highlighter::empty()),
+            ticket: 0,
+        }
+    }
+}
+
+pub(crate) type CompileHook = Arc<dyn Fn() + Send + Sync>;
+
+/// What a test runs inside the compile (to make it slow); never set in the app.
+#[cfg(test)]
+fn compile_hook(core: &SharedCore) -> Option<CompileHook> {
+    core.highlight_compile_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(not(test))]
+fn compile_hook(_core: &SharedCore) -> Option<CompileHook> {
+    None
+}
+
+/// The matcher in use. The Traffic worker reads it (task 4).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn current(core: &SharedCore) -> Arc<Highlighter> {
+    core.highlights
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .matcher
+        .clone()
+}
+
+/// Compiles `words` on a blocking worker, never on the command loop.
+async fn compile_off_the_loop(
+    core: &SharedCore,
+    words: Vec<HighlightWord>,
+    generation: u64,
+) -> Result<(Vec<HighlightWord>, Highlighter, Vec<Option<String>>), UserError> {
+    let hook = compile_hook(core);
+    tokio::task::spawn_blocking(move || {
+        if let Some(hook) = hook {
+            hook();
+        }
+        let (matcher, problems) = Highlighter::compile(&words, generation);
+        (words, matcher, problems)
+    })
+    .await
+    .map_err(|e| {
+        uerr(
+            "Couldn't check the highlight words",
+            "Try again.",
+            e.to_string(),
+        )
+    })
+}
+
+/// Makes `matcher` the one in use, unless a newer change already did, and
+/// tells the UI. Returns whether it was used.
+fn publish(
+    core: &SharedCore,
+    ticket: u64,
+    words: Vec<HighlightWord>,
+    matcher: Highlighter,
+    problems: Vec<Option<String>>,
+    warning: Option<String>,
+) -> bool {
+    let matcher = Arc::new(matcher);
+    {
+        let mut live = core.highlights.lock().unwrap_or_else(|e| e.into_inner());
+        if ticket < live.ticket {
+            return false;
+        }
+        live.ticket = ticket;
+        live.matcher = matcher.clone();
+    }
+    core.emit(Event::Highlights(HighlightsState {
+        words,
+        problems,
+        matcher,
+        warning,
+    }));
+    true
+}
+
+/// `Command::SetHighlights`: marks the words that look like secrets, checks
+/// and compiles them on a worker, saves the list (those that look like
+/// secrets stay out of the file) and sends the new state. An invalid word is
+/// saved and reported, not applied.
+pub(crate) async fn set_highlights(
+    core: SharedCore,
+    mut words: Vec<HighlightWord>,
+) -> Result<(), UserError> {
+    if words.len() > MAX_WORDS {
+        return Err(uerr(
+            format!("At most {MAX_WORDS} words"),
+            "Remove a word and try again.",
+            format!("{} words were sent", words.len()),
+        ));
+    }
+    // The core decides what counts as a secret, not the sender.
+    for w in &mut words {
+        w.session_only = looks_secret(&w.pattern);
+    }
+    let ticket = crate::state::next_epoch();
+    let (words, matcher, problems) = compile_off_the_loop(&core, words, ticket).await?;
+    // One settings write at a time; the newest change is written last.
+    let _writing = core.settings_write.lock().await;
+    if ticket
+        < core
+            .highlights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ticket
+    {
+        return Ok(());
+    }
+    let mut settings = core.settings();
+    settings.highlights = HighlightSettings::with_words(words.clone());
+    let changed = settings != core.settings();
+    *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    let saved = if changed {
+        let path = core.paths.settings_file.clone();
+        tokio::task::spawn_blocking(move || settings.save(&path))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+    } else {
+        Ok(())
+    };
+    publish(&core, ticket, words, matcher, problems, None);
+    // The words stay in use for this run; the user is told they weren't kept.
+    saved.map_err(|details| {
+        uerr(
+            "Couldn't save the highlight words",
+            "Check that the app's data folder is writable.",
+            details,
+        )
+    })
+}
+
+/// The state at start, from the saved words.
+pub(crate) async fn publish_initial(core: &SharedCore) {
+    let settings = core.settings().highlights;
+    let warning = settings
+        .newer_version_kept()
+        .then(|| NEWER_VERSION_KEPT.to_string());
+    let ticket = crate::state::next_epoch();
+    match compile_off_the_loop(core, settings.words, ticket).await {
+        Ok((words, matcher, problems)) => {
+            publish(core, ticket, words, matcher, problems, warning);
+        }
+        Err(e) => core.error(e),
+    }
+}
+
+/// Shown when a table from a newer version is kept as it was.
+pub const NEWER_VERSION_KEPT: &str = "Highlights from a newer version are kept but not shown";
 
 /// Does the pattern look like a secret (so it must stay out of the file)?
 pub fn looks_secret(pattern: &str) -> bool {
@@ -260,5 +650,199 @@ mod tests {
             word_problem(&word("a*", true, false)).as_deref(),
             Some("This regex matches empty text, so it would mark everything")
         );
+    }
+
+    // ---- the core's side: command, state and the settings dialog ----
+
+    use crate::{AppPaths, Command, Settings};
+    use std::time::Duration;
+
+    type Events = std::sync::mpsc::Receiver<Event>;
+
+    fn core_with(settings_text: Option<&str>) -> (tempfile::TempDir, SharedCore, Events) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        if let Some(text) = settings_text {
+            std::fs::write(&paths.settings_file, text).unwrap();
+        }
+        let (core, events) = crate::test_core(paths);
+        (tmp, core, events)
+    }
+
+    /// The first later event `pick` takes, waited for off the async workers.
+    async fn next<T: Send + 'static>(
+        events: Events,
+        pick: impl Fn(Event) -> Option<T> + Send + 'static,
+    ) -> (Events, T) {
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let e = events.recv_timeout(Duration::from_secs(10)).unwrap();
+                if let Some(t) = pick(e) {
+                    return (events, t);
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn state_of(e: Event) -> Option<HighlightsState> {
+        match e {
+            Event::Highlights(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn saved_text(core: &SharedCore) -> String {
+        std::fs::read_to_string(&core.paths.settings_file).unwrap_or_default()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_highlights_marks_session_only_and_emits_state() {
+        let (_tmp, core, events) = core_with(None);
+        let secret = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+        let mut stale_flag = word("plain", false, false);
+        stale_flag.session_only = true; // the core decides, not the sender
+        crate::commands::handle(
+            &core,
+            Command::SetHighlights(vec![word(secret, false, false), stale_flag]),
+        );
+        let (_events, state) = next(events, state_of).await;
+        assert_eq!(state.words.len(), 2);
+        assert!(state.words[0].session_only);
+        assert!(!state.words[1].session_only);
+        assert_eq!(state.problems, vec![None, None]);
+        assert!(!state.matcher.is_empty());
+        assert_eq!(current(&core).generation(), state.matcher.generation());
+        assert_eq!(core.settings().highlights.words, state.words);
+        let text = saved_text(&core);
+        assert!(!text.contains("AKIA"), "{text}");
+        assert!(text.contains("plain"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_highlights_compiles_off_the_command_loop() {
+        let (_tmp, core, events) = core_with(None);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *core.highlight_compile_hook.lock().unwrap() = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }));
+        crate::commands::handle(&core, Command::SetHighlights(vec![word("a", false, false)]));
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap();
+        // The compile is stuck on its worker; the command loop still answers.
+        crate::commands::handle(
+            &core,
+            Command::SetTrafficPrefs(crate::TrafficPrefs::default()),
+        );
+        let (events, ()) = next(events, |e| {
+            matches!(e, Event::TrafficPrefs(_)).then_some(())
+        })
+        .await;
+        assert!(current(&core).is_empty(), "not applied before it is done");
+        release_tx.send(()).unwrap();
+        let (_events, state) = next(events, state_of).await;
+        assert!(!state.matcher.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_word_is_saved_and_reported_not_applied() {
+        let (_tmp, core, events) = core_with(None);
+        crate::commands::handle(
+            &core,
+            Command::SetHighlights(vec![word("(", true, false), word("ok", false, false)]),
+        );
+        let (_events, state) = next(events, state_of).await;
+        assert!(
+            state.problems[0]
+                .as_deref()
+                .unwrap()
+                .starts_with("This regex isn't valid")
+        );
+        assert_eq!(state.problems[1], None);
+        assert_eq!(state.matcher.marks("x ( ok").len(), 1, "only the valid one");
+        assert!(saved_text(&core).contains("pattern = \"(\""));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn over_32_words_refused() {
+        let (_tmp, core, events) = core_with(None);
+        let many = |n: usize| -> Vec<HighlightWord> {
+            (0..n)
+                .map(|i| word(&format!("w{i}"), false, false))
+                .collect()
+        };
+        crate::commands::handle(&core, Command::SetHighlights(many(33)));
+        let (events, error) = next(events, |e| match e {
+            Event::Error(e) => Some(e),
+            _ => None,
+        })
+        .await;
+        assert_eq!(error.title, "At most 32 words");
+        assert!(core.settings().highlights.words.is_empty());
+        assert!(current(&core).is_empty());
+        // 32 are fine.
+        crate::commands::handle(&core, Command::SetHighlights(many(32)));
+        let (_events, state) = next(events, state_of).await;
+        assert_eq!(state.words.len(), 32);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_settings_keeps_live_highlights() {
+        let (_tmp, core, events) = core_with(None);
+        crate::commands::handle(
+            &core,
+            Command::SetHighlights(vec![word("keep", false, false)]),
+        );
+        let (_events, _) = next(events, state_of).await;
+        // The settings dialog sends its own copy, without the words.
+        crate::components::update_settings(core.clone(), Settings::default())
+            .await
+            .unwrap();
+        assert_eq!(core.settings().highlights.words.len(), 1);
+        assert!(saved_text(&core).contains("keep"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_state_has_the_saved_words_and_a_newer_version_warning() {
+        let (_tmp, core, events) = core_with(Some("[[highlights.words]]\npattern = \"saved\"\n"));
+        publish_initial(&core).await;
+        let (_events, state) = next(events, state_of).await;
+        assert_eq!(state.words.len(), 1);
+        assert!(!state.matcher.is_empty());
+        assert_eq!(state.warning, None);
+        let (_tmp, core, events) = core_with(Some("[highlights]\nversion = 9\n"));
+        publish_initial(&core).await;
+        let (_events, state) = next(events, state_of).await;
+        assert!(state.words.is_empty());
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("Highlights from a newer version are kept but not shown")
+        );
+    }
+
+    #[test]
+    fn state_debug_has_no_pattern_text() {
+        let state = HighlightsState {
+            words: vec![word("hunter2-unique-text", false, false)],
+            problems: vec![Some(
+                "This regex isn't valid: hunter2-unique-text".to_string(),
+            )],
+            matcher: Arc::new(Highlighter::empty()),
+            warning: Some("hunter2-unique-text".to_string()),
+        };
+        let shown = format!("{state:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let settings = HighlightSettings::with_words(state.words.clone());
+        assert!(!format!("{settings:?}").contains("hunter2"));
     }
 }

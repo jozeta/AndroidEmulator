@@ -270,6 +270,8 @@ impl SettingsDraft {
             traffic: self.traffic.clone(),
             intercept: self.intercept.clone(),
             match_replace: self.match_replace.clone(),
+            // Not edited here: the core keeps the live list.
+            highlights: aemu_core::HighlightSettings::default(),
         }
     }
 }

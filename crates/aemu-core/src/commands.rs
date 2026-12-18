@@ -118,6 +118,11 @@ pub enum Command {
     /// Delete the saved log query with this name (ignoring case); answered
     /// with `Event::SavedFilters` when there was one.
     DeleteFilter(String),
+    /// Replace the highlight words (at most 32, else refused with an
+    /// `Event::Error`). Words that look like secrets are kept for this run
+    /// only; an invalid one is saved but not applied. Answered with
+    /// `Event::Highlights`.
+    SetHighlights(Vec<crate::HighlightWord>),
     /// A developer tool command for a running device; answered with
     /// `Event::Tool` (see [`crate::ToolCommand`]).
     Tool {
@@ -318,6 +323,9 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         }
         Command::DeleteFilter(name) => {
             background(core, components::delete_filter(core.clone(), name));
+        }
+        Command::SetHighlights(words) => {
+            background(core, crate::highlights::set_highlights(core.clone(), words));
         }
         Command::SetPanelWidth(width) => {
             tokio::spawn(components::set_panel_width(core.clone(), width));

@@ -154,8 +154,9 @@ pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
 };
 pub use highlights::{
-    HighlightColor, HighlightWord, Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS,
-    MAX_WORDS, Mark, PresetColor, WordHit, WordKey, looks_secret, paint_runs, word_problem,
+    HIGHLIGHTS_VERSION, HighlightColor, HighlightSettings, HighlightWord, Highlighter,
+    HighlightsState, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS, MAX_WORDS, Mark,
+    NEWER_VERSION_KEPT, PresetColor, WordHit, WordKey, looks_secret, paint_runs, word_problem,
 };
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
@@ -332,6 +333,13 @@ pub enum Event {
     },
     /// The saved log filters after a `SaveFilter` or `DeleteFilter`.
     SavedFilters(Vec<SavedFilter>),
+    /// The highlight words, their problems and the compiled matcher: sent at
+    /// start and after every `SetHighlights`.
+    Highlights(HighlightsState),
+    /// The Traffic snapshot moved since the last time (at most every 500 ms);
+    /// the app pulls the new matches. Not sent yet: the Traffic matcher
+    /// (a later task) sends it.
+    HighlightsChanged,
     /// The Traffic tab's choices after a `SetTrafficPrefs` was saved.
     TrafficPrefs(TrafficPrefs),
     ComponentProgress(ComponentEvent),
@@ -994,6 +1002,9 @@ fn build_core(
         capture_moving: capture_record::CaptureMoves::default(),
         frida: frida::Frida::default(),
         traces,
+        highlights: Mutex::default(),
+        #[cfg(test)]
+        highlight_compile_hook: Mutex::default(),
         workspaces,
         open_workspaces: workspace::OpenWorkspaces::default(),
     });
@@ -1114,6 +1125,7 @@ async fn run(
         settings: core.settings(),
         restart_required: false,
     });
+    highlights::publish_initial(&core).await;
     // The upstream (its CA file read off the runtime) before any listener.
     proxy::apply_upstream(&core).await;
     supervisor::rediscover(&core).await;

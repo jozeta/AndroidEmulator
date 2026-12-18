@@ -355,6 +355,10 @@ pub struct Settings {
     pub intercept: InterceptSettings,
     /// The Match & Replace rules (default none; at most 100).
     pub match_replace: crate::rules::MatchReplaceSettings,
+    /// The highlight words (default none; at most 32). Edited from the
+    /// Highlights tab, so the settings dialog carries them through. Words
+    /// that look like secrets live in memory only.
+    pub highlights: crate::HighlightSettings,
 }
 
 impl Default for Settings {
@@ -372,6 +376,7 @@ impl Default for Settings {
             traffic: TrafficPrefs::default(),
             intercept: InterceptSettings::default(),
             match_replace: crate::rules::MatchReplaceSettings::default(),
+            highlights: crate::HighlightSettings::default(),
         }
     }
 }
@@ -392,6 +397,8 @@ struct SettingsFile {
     traffic: Option<TrafficFile>,
     intercept: Option<InterceptFile>,
     match_replace: Option<MatchReplaceFile>,
+    /// Read by `HighlightSettings::from_file`, which keeps a newer table.
+    highlights: Option<toml::Value>,
 }
 
 /// On-disk form of [`MatchReplaceSettings`](crate::rules::MatchReplaceSettings)
@@ -609,7 +616,9 @@ impl Settings {
             traffic: TrafficPrefs::default(),
             intercept: InterceptSettings::default(),
             match_replace: crate::rules::MatchReplaceSettings::default(),
+            highlights: crate::HighlightSettings::default(),
         };
+        settings.highlights = crate::HighlightSettings::from_file(file.highlights, &mut warnings);
         if let Some(m) = file.match_replace {
             settings.match_replace.rules =
                 crate::rules::loaded(m.rules.unwrap_or_default(), &mut warnings);
@@ -740,6 +749,7 @@ impl Settings {
                         .map_err(io::Error::other)?,
                 ),
             }),
+            highlights: self.highlights.to_file().map_err(io::Error::other)?,
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -1261,5 +1271,172 @@ mod tests {
         s.save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+    use crate::{HighlightColor, HighlightSettings, HighlightWord, PresetColor};
+
+    fn word(pattern: &str) -> HighlightWord {
+        HighlightWord {
+            pattern: pattern.to_string(),
+            regex: false,
+            match_case: false,
+            color: HighlightColor::Preset(PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        }
+    }
+
+    fn load_text(text: &str) -> (Settings, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, text).unwrap();
+        Settings::load(&path)
+    }
+
+    #[test]
+    fn highlights_roundtrip_through_the_settings_file() {
+        let mut regex_word = word("a.+b");
+        regex_word.regex = true;
+        regex_word.match_case = true;
+        regex_word.color = HighlightColor::Custom([0x12, 0xab, 0xef]);
+        regex_word.on = false;
+        let mut orange = word("token");
+        orange.color = HighlightColor::Preset(PresetColor::Orange);
+        let s = Settings {
+            highlights: HighlightSettings::with_words(vec![regex_word, orange]),
+            ..Settings::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[highlights]"), "{text}");
+        assert!(text.contains("version = 1"), "{text}");
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(back, s);
+        // No words, no table.
+        let empty = dir.path().join("empty.toml");
+        Settings::default().save(&empty).unwrap();
+        assert!(
+            !std::fs::read_to_string(&empty)
+                .unwrap()
+                .contains("highlights")
+        );
+    }
+
+    #[test]
+    fn session_only_word_is_never_written() {
+        let mut secret = word("sk-live-unique-pattern");
+        secret.session_only = true;
+        let s = Settings {
+            highlights: HighlightSettings::with_words(vec![secret.clone(), word("plain")]),
+            ..Settings::default()
+        };
+        assert_eq!(s.highlights.words_to_save().len(), 1);
+        assert_eq!(s.highlights.words.len(), 2, "the live list keeps it");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-live-unique-pattern"), "{text}");
+        assert!(text.contains("plain"), "{text}");
+        let (back, _) = Settings::load(&path);
+        assert_eq!(back.highlights.words, vec![word("plain")]);
+    }
+
+    #[test]
+    fn secret_looking_word_in_a_hand_edited_file_is_dropped_with_warning() {
+        // A hand edit can't sneak a secret in, even marked as a plain word.
+        let (s, warning) = load_text(
+            "[highlights]\nversion = 1\n[[highlights.words]]\npattern = \"AKIAABCDEFGHIJKLMNOP\"\nsession_only = false\n[[highlights.words]]\npattern = \"fine\"\n", // secret-scan:allow
+        );
+        assert_eq!(s.highlights.words, vec![word("fine")]);
+        let warning = warning.expect("a warning");
+        assert!(warning.contains("secret"), "{warning}");
+        assert!(!warning.contains("AKIA"), "{warning}");
+    }
+
+    #[test]
+    fn load_caps_words_and_length_with_warning() {
+        let mut text = String::from("[highlights]\nversion = 1\n");
+        for i in 0..33 {
+            text.push_str(&format!("[[highlights.words]]\npattern = \"w{i}\"\n"));
+        }
+        let (s, warning) = load_text(&text);
+        assert_eq!(s.highlights.words.len(), crate::MAX_WORDS);
+        assert!(warning.is_some());
+        // An over-long one is dropped even when there is room.
+        let (s, warning) = load_text(&format!(
+            "[[highlights.words]]\npattern = \"{}\"\n[[highlights.words]]\npattern = \"ok\"\n",
+            "x".repeat(501)
+        ));
+        assert_eq!(s.highlights.words, vec![word("ok")]);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn duplicate_words_on_load_are_dropped() {
+        let (s, warning) = load_text(
+            "[[highlights.words]]\npattern = \"a\"\n[[highlights.words]]\npattern = \"a\"\n[[highlights.words]]\npattern = \"a\"\ncase = true\n[[highlights.words]]\npattern = \"a\"\nregex = true\n",
+        );
+        assert_eq!(s.highlights.words.len(), 3, "case and regex make new words");
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn bad_colour_falls_back_to_yellow_with_warning() {
+        let (s, warning) = load_text(
+            "[[highlights.words]]\npattern = \"a\"\ncolor = \"#12345\"\n[[highlights.words]]\npattern = \"b\"\ncolor = \"mauve\"\n[[highlights.words]]\npattern = \"c\"\ncolor = \"#00ff7f\"\n",
+        );
+        assert_eq!(s.highlights.words.len(), 3);
+        let yellow = HighlightColor::Preset(PresetColor::Yellow);
+        assert_eq!(s.highlights.words[0].color, yellow);
+        assert_eq!(s.highlights.words[1].color, yellow);
+        assert_eq!(
+            s.highlights.words[2].color,
+            HighlightColor::Custom([0, 0xff, 0x7f])
+        );
+        assert!(warning.is_some());
+    }
+
+    const NEWER: &str = "[highlights]\nversion = 2\nfuture = \"x\"\n[[highlights.words]]\npattern = \"newer-word\"\nshape = \"new\"\n";
+
+    #[test]
+    fn newer_version_table_is_kept_verbatim_and_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, NEWER).unwrap();
+        let (s, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert!(s.highlights.words.is_empty());
+        assert!(s.highlights.newer_version_kept());
+        s.save(&path).unwrap();
+        let written: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let expected: toml::Value = toml::from_str(NEWER).unwrap();
+        assert_eq!(written.get("highlights"), expected.get("highlights"));
+    }
+
+    #[test]
+    fn newer_version_table_is_replaced_after_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, NEWER).unwrap();
+        let (mut s, _) = Settings::load(&path);
+        s.highlights = HighlightSettings::with_words(vec![word("mine")]);
+        assert!(!s.highlights.newer_version_kept());
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("newer-word"), "{text}");
+        assert!(!text.contains("future"), "{text}");
+        assert!(text.contains("version = 1"), "{text}");
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(back.highlights.words, vec![word("mine")]);
     }
 }
