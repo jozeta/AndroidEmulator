@@ -1036,6 +1036,7 @@ fn build_core(
         devices_tx,
         busy: Mutex::default(),
         root_lock: tokio::sync::Mutex::new(()),
+        edit_sweeps: Default::default(),
         keys,
         certs: Mutex::new(None),
         certs_tx,

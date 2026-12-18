@@ -10,7 +10,9 @@
 //! `run-as`), which is checked by SHA-256 since `exec-in` reports neither
 //! the device's exit status nor its output; then one script checks again
 //! that the path is a regular file and no link and copies the staging copy
-//! into it in place (`cat > file`, so its owner, mode and label stay); then
+//! into it in place (`cat > file`, so its owner, mode and label stay; as
+//! root, run as the owner of the file's folder, see [`ROOT_WRITE_SCRIPT`]);
+//! then
 //! the file's SHA-256 is compared with the new bytes'. The staging folder
 //! is removed on every way out (a guard spawns the removal when the save
 //! itself is dropped); leftovers in `/data/local/tmp` are swept before the
@@ -38,7 +40,7 @@ use aemu_adb::{Adb, validate_remote_path};
 use aemu_sdk::UserError;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// What the conflict dialog says when the file changed since it was opened.
@@ -69,20 +71,60 @@ pub(crate) const SHA_SCRIPT: &str =
 pub(crate) const MKDIR_SCRIPT: &str = r#"umask 077; mkdir -- "$1" && printf %s "$2""#;
 /// Writes stdin to the staging copy `$1` (run through `exec-in`).
 pub(crate) const STAGE_SCRIPT: &str = r#"umask 077; cat > "$1""#;
-/// Copies the staging copy `$2` into the file `$1` in place, checking again
-/// first that `$1` is no link (70) and a regular file (71). The staging copy
-/// is opened before the file is truncated: 73 when it couldn't be (the file
-/// is untouched), 72 when the write itself failed (the file may be cut).
-/// Prints `<code> <marker $3>`.
-pub(crate) const WRITE_SCRIPT: &str = r#"t=
-if [ -L "$1" ]; then r=70
+/// The in-place write, run by [`WRITE_SCRIPT`] or [`ROOT_WRITE_SCRIPT`] with
+/// the staging copy already open on its stdin: checks again that `$1` is no
+/// link (70) and a regular file (71), then copies stdin into it in place
+/// (72 when that failed: the file may be cut). Prints `<code> <marker $2>`.
+pub(crate) const INPLACE_SCRIPT: &str = r#"if [ -L "$1" ]; then r=70
 elif [ ! -f "$1" ]; then r=71
-elif [ ! -r "$2" ]; then r=73
-elif { t=1; cat > "$1"; } < "$2"; then r=0
-elif [ -n "$t" ]; then r=72
-else r=73
+elif cat > "$1"; then r=0
+else r=72
 fi
-printf '%s %s' "$r" "$3""#;
+printf '%s %s' "$r" "$2""#;
+/// The write as the user it already runs as (`run-as`, the shell user):
+/// `$1` the file, `$2` the staging copy, `$3` [`INPLACE_SCRIPT`], `$4` the
+/// marker. The staging copy is opened before the file is touched: 73 when
+/// it can't be read (the file is untouched).
+pub(crate) const WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
+sh -c "$3" sh "$1" "$4" < "$2""#;
+/// The write as root (Research devices), with the arguments of
+/// [`WRITE_SCRIPT`]. Between the checks and the write, whoever may change
+/// any folder on the way to the file could swap it (or the file) for a
+/// link, so:
+/// - the path is pinned: it must be canonical (`readlink -f` gives it back
+///   unchanged), else 74;
+/// - every folder from `/` down to the parent is read (`stat -c '%u %a'`)
+///   here, on the device, at write time. The write runs as the owner of the
+///   deepest folder not owned by root (`su <uid>`, the staging copy opened
+///   by root on its stdin), so a link leads only where that owner could
+///   write anyway. Root writes only when root owns every folder and none
+///   may be changed by its group or others. A root folder that may be
+///   changed with no other owner below it, or an owner or mode that can't
+///   be read, is 74 and nothing is written.
+pub(crate) const ROOT_WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
+k=$4
+no() { printf '74 %s' "$k"; exit 0; }
+r=$(readlink -f -- "$1") || no
+[ "$r" = "$1" ] || no
+u=0; w=0; a=/; rest=${1#/}
+while :; do
+s=$(stat -c '%u %a' -- "$a") || no
+o=${s%% *}; m=${s#* }
+case $o in ''|*[!0-9]*) no;; esac
+case $m in ''|*[!0-7]*) no;; esac
+if [ "$o" != 0 ]; then u=$o; w=0
+else case $m in *[2367]|*[2367]?) w=1;; esac
+fi
+case $rest in */*) ;; *) break;; esac
+n=${rest%%/*}; rest=${rest#*/}
+if [ "$a" = / ]; then a=/$n; else a=$a/$n; fi
+done
+[ "$w" = 0 ] || no
+if [ "$u" = 0 ]; then
+sh -c "$3" sh "$1" "$4" < "$2"
+else
+su "$u" sh -c "$3" sh "$1" "$4" < "$2"
+fi"#;
 /// Removes the staging folder `$1`, then prints the marker `$2`.
 pub(crate) const RM_SCRIPT: &str = r#"rm -rf -- "$1"; printf %s "$2""#;
 /// Removes an app's leftover staging folders in its cache folder `$1`
@@ -552,13 +594,19 @@ async fn stage_and_write(
     }
 
     let marker = fresh_marker();
+    // As root, the write runs as the folder's owner (see the script).
+    let script = match access {
+        DataAccess::Root => ROOT_WRITE_SCRIPT,
+        DataAccess::Shell | DataAccess::RunAs(_) => WRITE_SCRIPT,
+    };
     let words = [
         "sh",
         "-c",
-        WRITE_SCRIPT,
+        script,
         "sh",
         path,
         staged.as_str(),
+        INPLACE_SCRIPT,
         marker.as_str(),
     ];
     let code = match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, IO_TIMEOUT).await {
@@ -582,6 +630,12 @@ async fn stage_and_write(
         "73" => {
             return Err(a.refused_boxed(
                 "The copy on the device couldn't be read back. Nothing was changed; try again.",
+                "",
+            ));
+        }
+        "74" => {
+            return Err(a.refused_boxed(
+                "The folder can be changed by other apps; saving as root here isn't safe",
                 "",
             ));
         }
@@ -712,7 +766,7 @@ pub(crate) async fn save_file(core: &SharedCore, id: &str, req: SaveRequest) -> 
     };
     match target(core, id).await {
         Ok(t) => {
-            SWEEPS.ensure_swept(&t, id).await;
+            core.edit_sweeps.ensure_swept(&t, id).await;
             save_on(&t, &store_of(core), id, req).await
         }
         Err(error) => ToolUpdate::SaveFailed {
@@ -737,7 +791,7 @@ pub(crate) async fn restore(
     };
     match target(core, id).await {
         Ok(t) => {
-            SWEEPS.ensure_swept(&t, id).await;
+            core.edit_sweeps.ensure_swept(&t, id).await;
             restore_on(&t, &store_of(core), id, &path, &backup, request).await
         }
         Err(error) => ToolUpdate::SaveFailed {
@@ -829,14 +883,11 @@ impl Sweeps {
     }
 }
 
-/// The core's sweeps (one app run).
-static SWEEPS: LazyLock<Sweeps> = LazyLock::new(Sweeps::default);
-
 /// Device `id` came up (a start, an attach or a snapshot load): leftover
 /// staging folders of an earlier save are removed before its next save or
 /// restore (see [`Sweeps`]).
-pub(crate) fn on_device_up(_core: &SharedCore, id: &str) {
-    SWEEPS.device_up(id);
+pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
+    core.edit_sweeps.device_up(id);
 }
 
 #[cfg(all(test, unix))]
@@ -1448,7 +1499,9 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
     #[test]
     fn the_write_script_runs_on_the_host() {
         for script in [
+            INPLACE_SCRIPT,
             WRITE_SCRIPT,
+            ROOT_WRITE_SCRIPT,
             SHA_SCRIPT,
             MKDIR_SCRIPT,
             STAGE_SCRIPT,
@@ -1463,18 +1516,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         }
         let dir = tempfile::tempdir().unwrap();
         let run = |file: &Path, staged: &Path| -> String {
-            let out = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    WRITE_SCRIPT,
-                    "sh",
-                    file.to_str().unwrap(),
-                    staged.to_str().unwrap(),
-                    "MK",
-                ])
-                .output()
-                .unwrap();
-            String::from_utf8(out.stdout).unwrap()
+            run_write(WRITE_SCRIPT, file, staged, None).0
         };
         let file = dir.path().join("a.xml");
         let staged = dir.path().join("staged");
@@ -1490,5 +1532,251 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(run(dir.path(), &staged), "71 MK");
         assert_eq!(run(&file, &dir.path().join("missing")), "73 MK");
         assert_eq!(std::fs::read(&file).unwrap(), NEW, "not truncated");
+    }
+
+    /// Runs a write script (`$1` file, `$2` staging copy, `$3` the in-place
+    /// script, `$4` the marker `MK`) with the host's shell. With
+    /// `Some(table)`, `stat` is a stand-in (macOS has no `stat -c`) that
+    /// answers `<uid> <mode>` for each folder of `table` and `0 755` (root,
+    /// safe) for any other, and `su` one that records its arguments and
+    /// runs the rest. Returns the output and what `su` was given (empty
+    /// when it didn't run). Paths must be canonical (`readlink -f`).
+    fn run_write(
+        script: &str,
+        file: &Path,
+        staged: &Path,
+        folders: Option<&[(&Path, &str, &str)]>,
+    ) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let su_log = tools.path().join("su.log");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            script,
+            "sh",
+            file.to_str().unwrap(),
+            staged.to_str().unwrap(),
+            INPLACE_SCRIPT,
+            "MK",
+        ]);
+        if let Some(folders) = folders {
+            let table = tools.path().join("folders");
+            let rows: String = folders
+                .iter()
+                .map(|(p, u, m)| format!("{}|{u}|{m}\n", p.display()))
+                .collect();
+            std::fs::write(&table, rows).unwrap();
+            let stub = |name: &str, body: &str| {
+                let p = tools.path().join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            stub(
+                "stat",
+                &format!(
+                    "[ \"$2\" = '%u %a' ] || exit 1\nwhile IFS='|' read -r p u m; do [ \"$p\" = \"$4\" ] && {{ printf '%s %s\\n' \"$u\" \"$m\"; exit 0; }}; done < '{}'\necho '0 755'",
+                    table.display()
+                ),
+            );
+            stub(
+                "su",
+                &format!(
+                    "printf '%s\\n' \"$*\" > '{}'; shift; exec \"$@\"",
+                    su_log.display()
+                ),
+            );
+            cmd.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    tools.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+        }
+        let out = cmd.output().unwrap();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            std::fs::read_to_string(&su_log).unwrap_or_default(),
+        )
+    }
+
+    /// A canonical temporary folder (macOS's temporary folder is behind a
+    /// link) with `<root>/app/sub/a.xml` and a staging copy.
+    struct Tree {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        app: PathBuf,
+        sub: PathBuf,
+        file: PathBuf,
+        staged: PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let app = root.join("app");
+        let sub = app.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("a.xml");
+        let staged = root.join("staged");
+        std::fs::write(&file, OLD).unwrap();
+        std::fs::write(&staged, NEW).unwrap();
+        Tree {
+            _dir: dir,
+            root,
+            app,
+            sub,
+            file,
+            staged,
+        }
+    }
+
+    /// As root, the write in a folder an app owns runs as that app (`su
+    /// <uid>`), so a link swapped in can only lead where the app could
+    /// write anyway.
+    #[test]
+    fn root_write_in_app_folder_runs_as_folder_owner() {
+        let t = tree();
+        let folders: &[(&Path, &str, &str)] = &[(&t.sub, "10123", "771")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        assert_eq!(out, "0 MK");
+        assert!(su.starts_with("10123 sh -c "), "{su}");
+        assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
+        // The root write script is what a Research save sends; it carries
+        // the in-place script as an argument.
+        assert!(ROOT_WRITE_SCRIPT.contains(r#"su "$u" sh -c "$3""#));
+        assert!(ROOT_WRITE_SCRIPT.contains("readlink -f"));
+    }
+
+    /// An app that owns a folder higher up could swap the folders below it
+    /// for links: the write runs as that app even when root owns the
+    /// parent; a root folder below it that others may change refuses.
+    #[test]
+    fn ancestor_owned_by_app_runs_as_that_uid() {
+        let t = tree();
+        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "0", "755")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        assert_eq!(out, "0 MK");
+        assert!(su.starts_with("10123 sh -c "), "{su}");
+        assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
+        // The deepest non-root owner wins.
+        std::fs::write(&t.file, OLD).unwrap();
+        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "2000", "771")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        assert_eq!(out, "0 MK");
+        assert!(su.starts_with("2000 sh -c "), "{su}");
+        // A writable root folder below the app's: nobody takes over.
+        std::fs::write(&t.file, OLD).unwrap();
+        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "0", "777")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        assert_eq!(out, "74 MK");
+        assert_eq!(su, "");
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
+        // A writable root folder above an owned one: the owner takes over
+        // (as with the sticky, shell-owned /data/local/tmp).
+        let folders: &[(&Path, &str, &str)] = &[(&t.root, "0", "1777"), (&t.app, "2000", "771")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        assert_eq!(out, "0 MK");
+        assert!(su.starts_with("2000 sh -c "), "{su}");
+    }
+
+    #[test]
+    fn all_root_only_ancestors_write_as_root() {
+        let t = tree();
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(&[]));
+        assert_eq!(out, "0 MK");
+        assert_eq!(su, "", "no su when root owns every folder");
+        assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
+    }
+
+    #[test]
+    fn non_canonical_path_refused_74() {
+        let t = tree();
+        let link = t.root.join("link");
+        std::os::unix::fs::symlink(&t.app, &link).unwrap();
+        let through_link = link.join("sub").join("a.xml");
+        let dotted = PathBuf::from(format!("{}/./a.xml", t.sub.display()));
+        let doubled = PathBuf::from(format!("{}//a.xml", t.sub.display()));
+        let up = PathBuf::from(format!("{}/../sub/a.xml", t.sub.display()));
+        for p in [&through_link, &dotted, &doubled, &up] {
+            let (out, su) = run_write(ROOT_WRITE_SCRIPT, p, &t.staged, Some(&[]));
+            assert_eq!(out, "74 MK", "{}", p.display());
+            assert_eq!(su, "");
+        }
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD, "untouched");
+    }
+
+    #[test]
+    fn root_write_in_world_writable_root_folder_refused() {
+        let t = tree();
+        for mode in ["777", "1777", "775", "771", "2770", "757"] {
+            let folders: &[(&Path, &str, &str)] = &[(&t.sub, "0", mode)];
+            let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+            assert_eq!(out, "74 MK", "{mode}");
+            assert_eq!(su, "", "{mode}");
+            assert_eq!(std::fs::read(&t.file).unwrap(), OLD, "untouched for {mode}");
+        }
+        // An owner or mode that isn't a plain number is refused the same way.
+        for (uid, mode) in [("", "755"), ("root", "755"), ("0", "")] {
+            let folders: &[(&Path, &str, &str)] = &[(&t.sub, uid, mode)];
+            let (out, _) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+            assert_eq!(out, "74 MK", "{uid:?} {mode:?}");
+        }
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
+    }
+
+    /// The save answers 74 with the reason, the file untouched.
+    #[tokio::test]
+    async fn unsafe_folder_answer_is_a_refusal() {
+        let f = Fake {
+            write: "74",
+            ..Fake::default()
+        };
+        let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+        let (e, touched) = failed(&r.update);
+        assert!(!touched);
+        assert_eq!(
+            e.next_step,
+            "The folder can be changed by other apps; saving as root here isn't safe"
+        );
+        assert_eq!(r.kinds.last(), Some(&"rm"));
+    }
+
+    /// Research (root) saves send the root write script; `run-as` and
+    /// shell saves send the plain one, which never uses `su`.
+    #[tokio::test]
+    async fn run_as_write_unchanged() {
+        let write_call = |r: &Run| -> String {
+            r.log
+                .split("-P\n5137\n")
+                .find(|c| c.contains("r=70"))
+                .expect("a write call")
+                .to_owned()
+        };
+        let r = run_save(Fake::default(), request(NEW, true), DeviceKind::PlayStore).await;
+        assert!(
+            matches!(r.update, ToolUpdate::FileSaved { .. }),
+            "{:?}",
+            r.update
+        );
+        let w = write_call(&r);
+        assert!(
+            w.contains("run-as\ncom.x") || w.contains("'run-as' 'com.x'"),
+            "{w}"
+        );
+        assert!(
+            !w.contains("readlink -f") && !w.contains("su \"$u\""),
+            "{w}"
+        );
+        let mut req = request(NEW, true);
+        req.path = "/sdcard/a.xml".into();
+        let r = run_save(Fake::default(), req, DeviceKind::PlayStore).await;
+        let w = write_call(&r);
+        assert!(!w.contains("run-as") && !w.contains("readlink -f"), "{w}");
+        let r = run_save(Fake::default(), request(NEW, true), DeviceKind::Research).await;
+        let w = write_call(&r);
+        assert!(w.contains("readlink -f") && w.contains("su \"$u\""), "{w}");
     }
 }

@@ -436,6 +436,8 @@ pub(crate) struct Core {
     pub busy: Mutex<std::collections::HashSet<String>>,
     /// Serialises `adb root` so concurrent tool commands ask only once.
     pub root_lock: tokio::sync::Mutex<()>,
+    /// Which devices' leftover edit staging folders were swept this run.
+    pub(crate) edit_sweeps: crate::tools::EditSweeps,
     /// Where certificate identities keep their private keys.
     pub keys: Arc<dyn aemu_platform::KeyStore>,
     /// The certificate identities, opened on first use. Locked only on
