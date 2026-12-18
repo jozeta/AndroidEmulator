@@ -248,3 +248,11 @@ and Forward buttons; Up covers going to the parent folder. Designer's call: the 
 reachable from the keyboard and mouse only (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right on
 Windows, and the mouse's back and forward buttons), and the "Back" button of the database-copy wait
 line is a Cancel, renamed "Cancel".
+
+### Owner's change (2026-12-18): ".." instead of Up
+
+The owner, verbatim: "remove the up button and then replace it with ".." in the file browser". The
+Up button goes. The list's first row in every folder but `/` is "..", which opens the parent folder
+(double-click or Enter, like any folder row; also Backspace on macOS and Windows). It has no size,
+owner or date, can't be selected for Rename, Delete or Download, has no row menu (its right-click
+opens the folder menu of the folder on show), and is never part of a sort or a filter.
