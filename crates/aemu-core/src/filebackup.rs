@@ -148,7 +148,7 @@ impl BackupStore {
     }
 
     #[cfg(test)]
-    fn with_limits(root: PathBuf, max_files: usize, max_bytes: u64) -> BackupStore {
+    pub(crate) fn with_limits(root: PathBuf, max_files: usize, max_bytes: u64) -> BackupStore {
         BackupStore {
             root,
             max_files,

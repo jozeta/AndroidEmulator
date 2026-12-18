@@ -73,10 +73,12 @@ pub(crate) const MKDIR_SCRIPT: &str = r#"umask 077; mkdir -- "$1" && printf %s "
 pub(crate) const STAGE_SCRIPT: &str = r#"umask 077; cat > "$1""#;
 /// The in-place write, run by [`WRITE_SCRIPT`] or [`ROOT_WRITE_SCRIPT`] with
 /// the staging copy already open on its stdin: checks again that `$1` is no
-/// link (70) and a regular file (71), then copies stdin into it in place
+/// link (70), a regular file (71) and writable by this user (77: it belongs
+/// to someone else, nothing written), then copies stdin into it in place
 /// (72 when that failed: the file may be cut). Prints `<code> <marker $2>`.
 pub(crate) const INPLACE_SCRIPT: &str = r#"if [ -L "$1" ]; then r=70
 elif [ ! -f "$1" ]; then r=71
+elif [ ! -w "$1" ]; then r=77
 elif cat > "$1"; then r=0
 else r=72
 fi
@@ -88,43 +90,59 @@ printf '%s %s' "$r" "$2""#;
 pub(crate) const WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
 sh -c "$3" sh "$1" "$4" < "$2""#;
 /// The write as root (Research devices), with the arguments of
-/// [`WRITE_SCRIPT`]. Between the checks and the write, whoever may change
-/// any folder on the way to the file could swap it (or the file) for a
-/// link, so:
-/// - the path is pinned: it must be canonical (`readlink -f` gives it back
-///   unchanged), else 74;
-/// - every folder from `/` down to the parent is read (`stat -c '%u %a'`)
-///   here, on the device, at write time. The write runs as the owner of the
-///   deepest folder not owned by root (`su <uid>`, the staging copy opened
-///   by root on its stdin), so a link leads only where that owner could
-///   write anyway. Root writes only when root owns every folder and none
-///   may be changed by its group or others. A root folder that may be
-///   changed with no other owner below it, or an owner or mode that can't
-///   be read, is 74 and nothing is written.
+/// [`WRITE_SCRIPT`]; `$1` is the canonical path the host resolved first.
+/// Between the checks and the write, whoever may change a folder on the way
+/// could swap it (or the file) for a link, so:
+/// - the path is pinned: it must still be canonical (`readlink -f` gives it
+///   back unchanged), else 75;
+/// - the script then holds the parent folder itself (`cd -P`, checked with
+///   `pwd -P`, else 75) and writes `./<name>` from inside it. A folder
+///   higher up swapped from now on no longer matters, so only the parent is
+///   checked (`stat -c '%u %g %a' .`, here, on the device, at write time);
+///   an owner, group or mode that can't be read is 76;
+/// - only root or the parent's owner may change its entries, else 74:
+///   others may not write it, nor may a group other than the owner's own
+///   (or, for an app, its cache group), unless the sticky bit is set; then
+///   the file itself must belong to root or that owner (no one else can
+///   then rename or remove it);
+/// - the write runs as the parent's owner (`su <uid>`, keeping the working
+///   folder and the staging copy root opened on its stdin), or as root
+///   when root owns the parent, so a link leads only where the writer could
+///   write anyway.
 pub(crate) const ROOT_WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
 k=$4
-no() { printf '74 %s' "$k"; exit 0; }
-r=$(readlink -f -- "$1") || no
-[ "$r" = "$1" ] || no
-u=0; w=0; a=/; rest=${1#/}
-while :; do
-s=$(stat -c '%u %a' -- "$a") || no
-o=${s%% *}; m=${s#* }
-case $o in ''|*[!0-9]*) no;; esac
-case $m in ''|*[!0-7]*) no;; esac
-if [ "$o" != 0 ]; then u=$o; w=0
-else case $m in *[2367]|*[2367]?) w=1;; esac
+no() { printf '%s %s' "$1" "$k"; exit 0; }
+r=$(readlink -f -- "$1") || no 75
+[ "$r" = "$1" ] || no 75
+d=${1%/*}; [ -n "$d" ] || d=/
+n=./${1##*/}
+cd -P -- "$d" 2>/dev/null || no 75
+[ "$(pwd -P)" = "$d" ] || no 75
+s=$(stat -c '%u %g %a' -- .) || no 76
+o=${s%% *}; s=${s#* }; g=${s%% *}; m=${s#* }
+case $o in ''|*[!0-9]*|??????????*) no 76;; esac
+case $g in ''|*[!0-9]*|??????????*) no 76;; esac
+case $m in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;; *) no 76;; esac
+t=0
+case $m in [1357]???) t=1;; esac
+case $m in *[2367]) [ "$t" = 1 ] || no 74;; esac
+case $m in *[2367]?)
+a=$((o % 100000))
+if [ "$g" != "$o" ] && { [ "$a" -lt 10000 ] || [ "$a" -gt 19999 ] || [ "$g" != $((o + 10000)) ]; }; then
+[ "$t" = 1 ] || no 74
+fi;;
+esac
+if [ "$t" = 1 ]; then
+f=$(stat -c %u -- "$n") || no 76
+[ "$f" = 0 ] || [ "$f" = "$o" ] || no 74
 fi
-case $rest in */*) ;; *) break;; esac
-n=${rest%%/*}; rest=${rest#*/}
-if [ "$a" = / ]; then a=/$n; else a=$a/$n; fi
-done
-[ "$w" = 0 ] || no
-if [ "$u" = 0 ]; then
-sh -c "$3" sh "$1" "$4" < "$2"
+if [ "$o" = 0 ]; then
+sh -c "$3" sh "$n" "$k" < "$2"
 else
-su "$u" sh -c "$3" sh "$1" "$4" < "$2"
+su "$o" sh -c "$3" sh "$n" "$k" < "$2"
 fi"#;
+/// The canonical path of `$1` (`readlink -f`), then the marker `$2`.
+pub(crate) const RESOLVE_SCRIPT: &str = r#"readlink -f -- "$1" && printf %s "$2""#;
 /// Removes the staging folder `$1`, then prints the marker `$2`.
 pub(crate) const RM_SCRIPT: &str = r#"rm -rf -- "$1"; printf %s "$2""#;
 /// Removes an app's leftover staging folders in its cache folder `$1`
@@ -198,6 +216,34 @@ impl Drop for WriteSlot {
 /// A path the viewer may write: absolute, one line, no control character.
 fn plain_path(path: &str) -> bool {
     validate_remote_path(path).is_ok() && !path.chars().any(char::is_control)
+}
+
+/// Shared storage (`/sdcard`, `/storage/...`, `/mnt/sdcard`, `/mnt/user/...`),
+/// saved as the shell user on every device, never as root: it is served by
+/// FUSE (or sdcardfs), where no one can make a link. Not a path with an
+/// empty, `.` or `..` part (`/sdcard/../data/...` would leave it), and not
+/// `Android/data` or `Android/obb` in any case: those are bind-mounted from
+/// the app folders on ext4, where an app can make links.
+fn shared_storage(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return false;
+    }
+    let under = matches!(
+        parts.as_slice(),
+        ["sdcard", ..] | ["storage", ..] | ["mnt", "sdcard", ..] | ["mnt", "user", ..]
+    );
+    let app_owned = parts.windows(2).any(|w| {
+        matches!(w, [a, b] if a.eq_ignore_ascii_case("android")
+            && (b.eq_ignore_ascii_case("data") || b.eq_ignore_ascii_case("obb")))
+    });
+    under && !app_owned
 }
 
 /// Lower-case hex SHA-256.
@@ -387,8 +433,22 @@ pub(crate) async fn save_on(
             "No hash of the opened file",
         );
     }
-    let path = req.path.as_str();
-    let access = DataAccess::for_path(t, path);
+    let access = if shared_storage(&req.path) {
+        DataAccess::Shell
+    } else {
+        DataAccess::for_path(t, &req.path)
+    };
+    // As root, every step works on the real path, resolved once here
+    // (`/data/user/0` is a link); the answer and the backup keep the path
+    // the user opened.
+    let real = match access {
+        DataAccess::Root => match resolve(t, &req.path).await {
+            Ok(real) => real,
+            Err((next_step, details)) => return a.refused(next_step, details),
+        },
+        DataAccess::Shell | DataAccess::RunAs(_) => req.path.clone(),
+    };
+    let path = real.as_str();
 
     // The facts, read now: never trusted from earlier.
     let facts = match read_facts(t, &access, path).await {
@@ -448,7 +508,7 @@ pub(crate) async fn save_on(
         let (s, d, p, pins) = (
             store.clone(),
             device.to_owned(),
-            path.to_owned(),
+            req.path.clone(),
             req.pinned.clone(),
         );
         let put = tokio::task::spawn_blocking(move || s.put(&d, &p, &current, &pins)).await;
@@ -495,6 +555,41 @@ pub(crate) async fn save_on(
             pruned,
         },
         Err(update) => *update,
+    }
+}
+
+/// The canonical path of `path` on the device (as root); the error is the
+/// next step and details. Only a plain absolute path is taken.
+async fn resolve(t: &Target, path: &str) -> Result<String, (&'static str, String)> {
+    let marker = fresh_marker();
+    let words = ["sh", "-c", RESOLVE_SCRIPT, "sh", path, marker.as_str()];
+    match step(
+        t,
+        &DataAccess::Root,
+        &words,
+        &marker,
+        SMALL_OUTPUT_CAP,
+        SMALL_TIMEOUT,
+    )
+    .await
+    {
+        Step::Done(body) => {
+            let text = String::from_utf8(body).unwrap_or_default();
+            let real = text.strip_suffix('\n').unwrap_or(&text);
+            if plain_path(real) {
+                Ok(real.to_owned())
+            } else {
+                Err((
+                    "The file's real path on the device couldn't be read. Open it by its real path and save again.",
+                    String::new(),
+                ))
+            }
+        }
+        other @ Step::Refused(_) => Err((
+            "The device couldn't find that file. Check that it still exists.",
+            step_error(other),
+        )),
+        other => Err(("Try again in a moment.", step_error(other))),
     }
 }
 
@@ -639,6 +734,24 @@ async fn stage_and_write(
                 "",
             ));
         }
+        "75" => {
+            return Err(a.refused_boxed(
+                "A folder on the file's path changed while saving; nothing was written. Open the file again, then save.",
+                "",
+            ));
+        }
+        "76" => {
+            return Err(a.refused_boxed(
+                "The folder's owner or permissions couldn't be read on the device, so nothing was written. Try again in a moment.",
+                "",
+            ));
+        }
+        "77" => {
+            return Err(a.refused_boxed(
+                "This file belongs to another user than its folder, so it can't be saved safely",
+                "",
+            ));
+        }
         "72" => {
             return Err(a.touched(uerr(
                 format!("Couldn't save {}", a.name),
@@ -707,7 +820,8 @@ async fn backup_bytes(
 
 /// Writes backup `id` of `path` back to the device: what is there now is
 /// backed up first, and the write is a save with Overwrite anyway. Only a
-/// backup taken of `path` on `device` is used.
+/// backup taken of `path` on `device` is used. The newest backup of each
+/// path in `pinned` (and of `path`) is never pruned.
 pub(crate) async fn restore_on(
     t: &Target,
     store: &BackupStore,
@@ -715,6 +829,7 @@ pub(crate) async fn restore_on(
     path: &str,
     id: &BackupId,
     request: u64,
+    pinned: &[String],
 ) -> ToolUpdate {
     let a = Answer {
         path,
@@ -728,13 +843,18 @@ pub(crate) async fn restore_on(
         Ok(bytes) => bytes,
         Err(e) => return a.failed(e, false),
     };
+    // The files open in viewers, and always this one.
+    let mut pinned = pinned.to_vec();
+    if !pinned.iter().any(|p| p == path) {
+        pinned.push(path.to_owned());
+    }
     let req = SaveRequest {
         path: path.to_owned(),
         bytes: bytes.into(),
         opened_sha256: String::new(),
         overwrite_changed: true,
         backup: true,
-        pinned: vec![path.to_owned()],
+        pinned,
         request,
     };
     save_on(t, store, device, req).await
@@ -784,6 +904,7 @@ pub(crate) async fn restore(
     id: &str,
     path: String,
     backup: BackupId,
+    pinned: &[String],
     request: u64,
 ) -> ToolUpdate {
     let Some(_slot) = WriteSlot::take(id, &path) else {
@@ -792,7 +913,7 @@ pub(crate) async fn restore(
     match target(core, id).await {
         Ok(t) => {
             core.edit_sweeps.ensure_swept(&t, id).await;
-            restore_on(&t, &store_of(core), id, &path, &backup, request).await
+            restore_on(&t, &store_of(core), id, &path, &backup, request, pinned).await
         }
         Err(error) => ToolUpdate::SaveFailed {
             path,
@@ -923,6 +1044,8 @@ mod tests {
         /// The file's SHA-256 after the write (default: of what is sent).
         after: Option<String>,
         mkdir_ok: bool,
+        /// What `readlink -f` answers (default: the path as asked).
+        resolved: Option<String>,
     }
 
     impl Default for Fake {
@@ -935,6 +1058,7 @@ mod tests {
                 write: "0",
                 after: None,
                 mkdir_ok: true,
+                resolved: None,
             }
         }
     }
@@ -958,6 +1082,10 @@ mod tests {
             AdbRule::ok("*r=70*", "").then(&format!(
                 r#"{last}; case {w} in 0|72) : > '{d}/written';; esac; printf '%s %s' {w} "$m""#,
                 w = f.write
+            )),
+            AdbRule::ok("*\"readlink -f\"*", "").then(&format!(
+                r#"{last}; eval "p=\${{$(($# - 1))}}"; r='{}'; printf '%s\n%s' "${{r:-$p}}" "$m""#,
+                f.resolved.clone().unwrap_or_default()
             )),
             AdbRule::ok("*readlink*", "").then(&format!(
                 r#"{last}; printf '%s\0%s\0%s\0%s' '{}' '' '{}' "$m""#,
@@ -998,6 +1126,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
                     "exec-in"
                 } else if c.contains("r=70") {
                     "write"
+                } else if c.contains("readlink -f") {
+                    "resolve"
                 } else if c.contains("readlink") {
                     "facts"
                 } else if c.contains("sha256sum") {
@@ -1078,7 +1208,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         match &r.update {
@@ -1114,7 +1244,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         match &r.update {
@@ -1138,7 +1268,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             }
             other => panic!("expected SaveConflict, got {other:?}"),
         }
-        assert_eq!(r.kinds, ["facts", "sha"], "nothing written");
+        assert_eq!(r.kinds, ["resolve", "facts", "sha"], "nothing written");
         assert!(r.store.list(DEVICE, FILE).is_empty());
         assert_eq!(
             CHANGED_ON_DEVICE,
@@ -1159,7 +1289,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         match &r.update {
@@ -1185,7 +1315,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             e.next_step,
             "This is a link to /data/user_de/0/com.x/a.xml; open the target to edit it"
         );
-        assert_eq!(r.kinds, ["facts"]);
+        assert_eq!(r.kinds, ["resolve", "facts"]);
         // Not regular (a folder) is refused too.
         let f = Fake {
             stat: "4096/directory/771/u0_a1/u0_a1/1700000000".to_owned(),
@@ -1195,7 +1325,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         let (e, touched) = failed(&r.update);
         assert!(!touched);
         assert!(e.next_step.contains("regular file"), "{e:?}");
-        assert_eq!(r.kinds, ["facts"]);
+        assert_eq!(r.kinds, ["resolve", "facts"]);
     }
 
     #[tokio::test]
@@ -1230,7 +1360,9 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(!touched);
         assert_eq!(
             r.kinds,
-            ["facts", "sha", "read", "mkdir", "exec-in", "sha", "rm"]
+            [
+                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "rm"
+            ]
         );
         assert!(!r.kinds.contains(&"write"));
     }
@@ -1266,7 +1398,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
     }
@@ -1395,7 +1527,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         };
         let rules = rules(dir.path(), &f, OLD);
         let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
-        let u = restore_on(&t, &store, DEVICE, FILE, &kept.id, 9).await;
+        let u = restore_on(&t, &store, DEVICE, FILE, &kept.id, 9, &[FILE.to_owned()]).await;
         match &u {
             ToolUpdate::FileSaved {
                 request,
@@ -1414,14 +1546,14 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             kinds(&log),
             [
-                "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         assert_eq!(store.list(DEVICE, FILE).len(), 2);
         // A backup of another file is refused, and nothing runs.
         let other = store.put(DEVICE, "/sdcard/other", OLD, &[]).unwrap().0;
         let before = kinds(&log).len();
-        let u = restore_on(&t, &store, DEVICE, FILE, &other.id, 10).await;
+        let u = restore_on(&t, &store, DEVICE, FILE, &other.id, 10, &[]).await;
         let ToolUpdate::SaveFailed { touched, .. } = u else {
             panic!("expected SaveFailed, got {u:?}");
         };
@@ -1443,7 +1575,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             kinds(&log),
             [
-                "sweep", "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "sweep", "resolve", "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         let text = log_text(&log);
@@ -1516,7 +1648,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         }
         let dir = tempfile::tempdir().unwrap();
         let run = |file: &Path, staged: &Path| -> String {
-            run_write(WRITE_SCRIPT, file, staged, None).0
+            run_write(WRITE_SCRIPT, file, staged, None, "").0
         };
         let file = dir.path().join("a.xml");
         let staged = dir.path().join("staged");
@@ -1534,18 +1666,23 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(std::fs::read(&file).unwrap(), NEW, "not truncated");
     }
 
+    /// One folder for the stand-in `stat`: its path, owner, group and mode.
+    type Folder<'a> = (&'a Path, &'a str, &'a str, &'a str);
+
     /// Runs a write script (`$1` file, `$2` staging copy, `$3` the in-place
     /// script, `$4` the marker `MK`) with the host's shell. With
-    /// `Some(table)`, `stat` is a stand-in (macOS has no `stat -c`) that
-    /// answers `<uid> <mode>` for each folder of `table` and `0 755` (root,
-    /// safe) for any other, and `su` one that records its arguments and
-    /// runs the rest. Returns the output and what `su` was given (empty
-    /// when it didn't run). Paths must be canonical (`readlink -f`).
+    /// `Some(folders)`, `stat` is a stand-in (macOS has no `stat -c`) that
+    /// answers `<uid> <gid> <mode>` for the folder it is run in (`.`, read
+    /// with `pwd -P`) from `folders`, and `0 0 755` (root, safe) for any
+    /// other; `su` is one that records its arguments, runs `su_before`,
+    /// then runs the rest. Returns the output and what `su` was given
+    /// (empty when it didn't run). Paths must be canonical.
     fn run_write(
         script: &str,
         file: &Path,
         staged: &Path,
-        folders: Option<&[(&Path, &str, &str)]>,
+        folders: Option<&[Folder<'_>]>,
+        su_before: &str,
     ) -> (String, String) {
         use std::os::unix::fs::PermissionsExt;
         let tools = tempfile::tempdir().unwrap();
@@ -1564,7 +1701,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             let table = tools.path().join("folders");
             let rows: String = folders
                 .iter()
-                .map(|(p, u, m)| format!("{}|{u}|{m}\n", p.display()))
+                .map(|(p, u, g, m)| format!("{}|{u}|{g}|{m}\n", p.display()))
                 .collect();
             std::fs::write(&table, rows).unwrap();
             let stub = |name: &str, body: &str| {
@@ -1575,14 +1712,14 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             stub(
                 "stat",
                 &format!(
-                    "[ \"$2\" = '%u %a' ] || exit 1\nwhile IFS='|' read -r p u m; do [ \"$p\" = \"$4\" ] && {{ printf '%s %s\\n' \"$u\" \"$m\"; exit 0; }}; done < '{}'\necho '0 755'",
+                    "h=$(pwd -P)\nif [ \"$2\" = '%u' ]; then [ \"$3\" = -- ] || exit 1; key=\"$h/${{4#./}}\"\nelse [ \"$2\" = '%u %g %a' ] && [ \"$4\" = . ] || exit 1; key=$h; fi\nwhile IFS='|' read -r p u g m; do [ \"$p\" = \"$key\" ] && {{ if [ \"$2\" = '%u' ]; then echo \"$u\"; else printf '%s %s %s\\n' \"$u\" \"$g\" \"$m\"; fi; exit 0; }}; done < '{}'\nif [ \"$2\" = '%u' ]; then echo 0; else echo '0 0 755'; fi",
                     table.display()
                 ),
             );
             stub(
                 "su",
                 &format!(
-                    "printf '%s\\n' \"$*\" > '{}'; shift; exec \"$@\"",
+                    "printf '%s\\n' \"$*\" > '{}'\n{su_before}\nshift; exec \"$@\"",
                     su_log.display()
                 ),
             );
@@ -1633,66 +1770,52 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         }
     }
 
+    fn root_write(t: &Tree, file: &Path, folders: &[Folder<'_>]) -> (String, String) {
+        run_write(ROOT_WRITE_SCRIPT, file, &t.staged, Some(folders), "")
+    }
+
     /// As root, the write in a folder an app owns runs as that app (`su
-    /// <uid>`), so a link swapped in can only lead where the app could
-    /// write anyway.
+    /// <uid>`), from inside the folder, on `./<name>`.
     #[test]
     fn root_write_in_app_folder_runs_as_folder_owner() {
         let t = tree();
-        let folders: &[(&Path, &str, &str)] = &[(&t.sub, "10123", "771")];
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        let (out, su) = root_write(&t, &t.file, &[(&t.sub, "10123", "10123", "771")]);
         assert_eq!(out, "0 MK");
         assert!(su.starts_with("10123 sh -c "), "{su}");
+        assert!(su.contains(" ./a.xml MK"), "{su}");
         assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
-        // The root write script is what a Research save sends; it carries
-        // the in-place script as an argument.
-        assert!(ROOT_WRITE_SCRIPT.contains(r#"su "$u" sh -c "$3""#));
+        assert!(ROOT_WRITE_SCRIPT.contains(r#"su "$o" sh -c "$3""#));
         assert!(ROOT_WRITE_SCRIPT.contains("readlink -f"));
+        assert!(ROOT_WRITE_SCRIPT.contains("cd -P"));
     }
 
-    /// An app that owns a folder higher up could swap the folders below it
-    /// for links: the write runs as that app even when root owns the
-    /// parent; a root folder below it that others may change refuses.
+    /// Once the script holds the parent folder (`cd -P`, checked with
+    /// `pwd -P`), only the parent decides: a higher folder an app owns
+    /// can't redirect the write any more, so root writes in a root folder.
     #[test]
-    fn ancestor_owned_by_app_runs_as_that_uid() {
+    fn only_the_pinned_parent_decides_the_writer() {
         let t = tree();
-        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "0", "755")];
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
+        let folders: &[Folder<'_>] =
+            &[(&t.app, "10123", "10123", "771"), (&t.sub, "0", "0", "755")];
+        let (out, su) = root_write(&t, &t.file, folders);
         assert_eq!(out, "0 MK");
-        assert!(su.starts_with("10123 sh -c "), "{su}");
-        assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
-        // The deepest non-root owner wins.
-        std::fs::write(&t.file, OLD).unwrap();
-        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "2000", "771")];
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
-        assert_eq!(out, "0 MK");
-        assert!(su.starts_with("2000 sh -c "), "{su}");
-        // A writable root folder below the app's: nobody takes over.
-        std::fs::write(&t.file, OLD).unwrap();
-        let folders: &[(&Path, &str, &str)] = &[(&t.app, "10123", "771"), (&t.sub, "0", "777")];
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
-        assert_eq!(out, "74 MK");
         assert_eq!(su, "");
-        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
-        // A writable root folder above an owned one: the owner takes over
-        // (as with the sticky, shell-owned /data/local/tmp).
-        let folders: &[(&Path, &str, &str)] = &[(&t.root, "0", "1777"), (&t.app, "2000", "771")];
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
-        assert_eq!(out, "0 MK");
-        assert!(su.starts_with("2000 sh -c "), "{su}");
+        assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
     }
 
     #[test]
     fn all_root_only_ancestors_write_as_root() {
         let t = tree();
-        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(&[]));
+        let (out, su) = root_write(&t, &t.file, &[]);
         assert_eq!(out, "0 MK");
-        assert_eq!(su, "", "no su when root owns every folder");
+        assert_eq!(su, "", "no su when root owns the folder");
         assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
     }
 
+    /// A path that isn't canonical at write time (a link in it, `.`, `..`
+    /// or `//`) has its own code, 75, and nothing is written.
     #[test]
-    fn non_canonical_path_refused_74() {
+    fn non_canonical_path_refused() {
         let t = tree();
         let link = t.root.join("link");
         std::os::unix::fs::symlink(&t.app, &link).unwrap();
@@ -1701,29 +1824,154 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         let doubled = PathBuf::from(format!("{}//a.xml", t.sub.display()));
         let up = PathBuf::from(format!("{}/../sub/a.xml", t.sub.display()));
         for p in [&through_link, &dotted, &doubled, &up] {
-            let (out, su) = run_write(ROOT_WRITE_SCRIPT, p, &t.staged, Some(&[]));
-            assert_eq!(out, "74 MK", "{}", p.display());
+            let (out, su) = root_write(&t, p, &[]);
+            assert_eq!(out, "75 MK", "{}", p.display());
             assert_eq!(su, "");
         }
         assert_eq!(std::fs::read(&t.file).unwrap(), OLD, "untouched");
     }
 
+    /// The host resolved the path; then the parent folder was replaced by
+    /// a link to another folder holding a file of the same name. The
+    /// script sees the path is no longer canonical: 75, neither written.
     #[test]
-    fn root_write_in_world_writable_root_folder_refused() {
+    fn parent_swapped_after_resolve_refused() {
         let t = tree();
-        for mode in ["777", "1777", "775", "771", "2770", "757"] {
-            let folders: &[(&Path, &str, &str)] = &[(&t.sub, "0", mode)];
-            let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
-            assert_eq!(out, "74 MK", "{mode}");
-            assert_eq!(su, "", "{mode}");
-            assert_eq!(std::fs::read(&t.file).unwrap(), OLD, "untouched for {mode}");
+        let other = t.root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.xml"), OLD).unwrap();
+        std::fs::rename(&t.sub, t.app.join("sub.moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &t.sub).unwrap();
+        let (out, su) = root_write(&t, &t.file, &[]);
+        assert_eq!(out, "75 MK");
+        assert_eq!(su, "");
+        assert_eq!(std::fs::read(other.join("a.xml")).unwrap(), OLD);
+        assert_eq!(std::fs::read(t.app.join("sub.moved/a.xml")).unwrap(), OLD);
+    }
+
+    /// The `cd -P` pin: the parent is swapped for a link after every check
+    /// (inside `su`, just before the write). The write still lands in the
+    /// folder that was checked, never in the link's target.
+    #[test]
+    fn cd_pin_holds_the_parent_through_a_swap() {
+        let t = tree();
+        let other = t.root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("a.xml"), OLD).unwrap();
+        let moved = t.app.join("sub.moved");
+        let swap = format!(
+            "mv '{}' '{}' && ln -s '{}' '{}'",
+            t.sub.display(),
+            moved.display(),
+            other.display(),
+            t.sub.display()
+        );
+        let folders: &[Folder<'_>] = &[(&t.sub, "10123", "10123", "771")];
+        let (out, su) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders), &swap);
+        assert!(su.starts_with("10123 "), "{su}");
+        assert_eq!(out, "0 MK");
+        assert_eq!(
+            std::fs::read(other.join("a.xml")).unwrap(),
+            OLD,
+            "not redirected"
+        );
+        assert_eq!(
+            std::fs::read(moved.join("a.xml")).unwrap(),
+            NEW,
+            "written where checked"
+        );
+    }
+
+    /// A parent whose entries someone other than root or the writer could
+    /// change is refused (74): writable by others, or by a group that isn't
+    /// the owner's own (or an app's cache group), without the sticky bit.
+    #[test]
+    fn group_writable_non_sticky_parent_refused() {
+        let t = tree();
+        for (u, g, m) in [
+            ("0", "1015", "770"),
+            ("0", "1015", "775"),
+            ("0", "0", "757"),
+            ("0", "0", "777"),
+            ("10123", "1015", "771"),
+            ("10123", "10123", "777"),
+            ("10123", "10123", "2777"),
+            ("0", "10000", "770"),
+        ] {
+            let (out, su) = root_write(&t, &t.file, &[(&t.sub, u, g, m)]);
+            assert_eq!(out, "74 MK", "{u} {g} {m}");
+            assert_eq!(su, "", "{u} {g} {m}");
+            assert_eq!(
+                std::fs::read(&t.file).unwrap(),
+                OLD,
+                "untouched for {u} {g} {m}"
+            );
         }
-        // An owner or mode that isn't a plain number is refused the same way.
-        for (uid, mode) in [("", "755"), ("root", "755"), ("0", "")] {
-            let folders: &[(&Path, &str, &str)] = &[(&t.sub, uid, mode)];
-            let (out, _) = run_write(ROOT_WRITE_SCRIPT, &t.file, &t.staged, Some(folders));
-            assert_eq!(out, "74 MK", "{uid:?} {mode:?}");
+        // Allowed: the owner's own group, an app's cache group, root's
+        // group, and a sticky folder (others can't replace our entry).
+        for (u, g, m, by_su) in [
+            ("10123", "10123", "771", true),
+            ("10123", "20123", "771", true),
+            ("0", "0", "770", false),
+            ("0", "1015", "1777", false),
+            ("2000", "2000", "771", true),
+        ] {
+            std::fs::write(&t.file, OLD).unwrap();
+            let (out, su) = root_write(&t, &t.file, &[(&t.sub, u, g, m)]);
+            assert_eq!(out, "0 MK", "{u} {g} {m}");
+            assert_eq!(!su.is_empty(), by_su, "{u} {g} {m}: {su}");
+            assert_eq!(std::fs::read(&t.file).unwrap(), NEW);
         }
+        // In a sticky folder others may write, the file must be root's or
+        // the folder owner's: its owner could rename it away.
+        std::fs::write(&t.file, OLD).unwrap();
+        let folders: &[Folder<'_>] = &[(&t.sub, "0", "1015", "1777"), (&t.file, "10000", "", "")];
+        let (out, su) = root_write(&t, &t.file, folders);
+        assert_eq!(out, "74 MK");
+        assert_eq!(su, "");
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
+    }
+
+    /// An owner, group or mode that can't be read is its own code, 76.
+    #[test]
+    fn root_write_unreadable_owner_or_mode_is_76() {
+        let t = tree();
+        for (u, g, m) in [
+            ("", "0", "755"),
+            ("root", "0", "755"),
+            ("0", "", "755"),
+            ("0", "0", ""),
+            ("0", "0", "75"),
+            ("0", "0", "9x5"),
+        ] {
+            let (out, su) = root_write(&t, &t.file, &[(&t.sub, u, g, m)]);
+            assert_eq!(out, "76 MK", "{u:?} {g:?} {m:?}");
+            assert_eq!(su, "");
+        }
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
+    }
+
+    /// A file the writer can't write (a root file in an app's folder) is
+    /// refused before the write: 77, untouched, never "cut".
+    #[test]
+    fn read_only_file_is_untouched_not_cut() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        std::fs::set_permissions(&t.file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&t.file)
+            .is_ok()
+        {
+            // Running as root: every file is writable, nothing to check.
+            return;
+        }
+        let (out, _) = run_write(WRITE_SCRIPT, &t.file, &t.staged, None, "");
+        assert_eq!(out, "77 MK");
+        assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
+        let (out, su) = root_write(&t, &t.file, &[(&t.sub, "10123", "10123", "771")]);
+        assert!(su.starts_with("10123 "), "{su}");
+        assert_eq!(out, "77 MK");
         assert_eq!(std::fs::read(&t.file).unwrap(), OLD);
     }
 
@@ -1767,7 +2015,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             "{w}"
         );
         assert!(
-            !w.contains("readlink -f") && !w.contains("su \"$u\""),
+            !w.contains("readlink -f") && !w.contains("su \"$o\"") && !w.contains("cd -P"),
             "{w}"
         );
         let mut req = request(NEW, true);
@@ -1777,6 +2025,164 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(!w.contains("run-as") && !w.contains("readlink -f"), "{w}");
         let r = run_save(Fake::default(), request(NEW, true), DeviceKind::Research).await;
         let w = write_call(&r);
-        assert!(w.contains("readlink -f") && w.contains("su \"$u\""), "{w}");
+        assert!(w.contains("cd -P") && w.contains("su \"$o\""), "{w}");
+    }
+
+    /// The write call of a run.
+    fn write_call(r: &Run) -> String {
+        r.log
+            .split("-P\n5137\n")
+            .find(|c| c.contains("r=70"))
+            .expect("a write call")
+            .to_owned()
+    }
+
+    /// Shared storage is saved as the shell user on every device, never as
+    /// root: no path resolution, the plain write script, staging in
+    /// `/data/local/tmp`.
+    #[tokio::test]
+    async fn sdcard_save_on_research_uses_shell_access() {
+        for path in [
+            "/sdcard/notes.txt",
+            "/storage/emulated/0/notes.txt",
+            "/storage/self/primary/notes.txt",
+            "/mnt/user/0/emulated/0/notes.txt",
+        ] {
+            let mut req = request(NEW, true);
+            req.path = path.to_owned();
+            let r = run_save(Fake::default(), req, DeviceKind::Research).await;
+            match &r.update {
+                ToolUpdate::FileSaved { path: p, .. } => assert_eq!(p, path),
+                other => panic!("expected FileSaved for {path}, got {other:?}"),
+            }
+            assert_eq!(
+                r.kinds,
+                [
+                    "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                ],
+                "{path}"
+            );
+            let w = write_call(&r);
+            assert!(!w.contains("cd -P") && !w.contains("su \"$o\""), "{w}");
+            assert!(r.log.contains("/data/local/tmp/aemu-edit-"), "{path}");
+        }
+        assert!(shared_storage("/sdcard"));
+        assert!(!shared_storage("/sdcardx/a"));
+        assert!(!shared_storage("/data/media/0/a"));
+        assert!(!shared_storage("/storagex/a"));
+        assert!(!shared_storage("/sdcard/../data/data/com.x/a"));
+        assert!(!shared_storage("/sdcard/./a"));
+        assert!(!shared_storage("/sdcard//a"));
+        assert!(!shared_storage("/sdcard/Android/data/com.x/a"));
+        assert!(!shared_storage("/storage/emulated/0/android/OBB/com.x/a"));
+        assert!(shared_storage("/sdcard/Android/media/a"));
+    }
+
+    /// On a root device the path is resolved once on the device, first;
+    /// every step uses the real path, the answer and the backup keep the
+    /// path the user opened.
+    #[tokio::test]
+    async fn alias_path_is_resolved_before_checks() {
+        const ALIAS: &str = "/data/user/0/com.x/shared_prefs/a.xml";
+        let f = Fake {
+            resolved: Some(FILE.to_owned()),
+            ..Fake::default()
+        };
+        let mut req = request(NEW, true);
+        req.path = ALIAS.to_owned();
+        let r = run_save(f, req, DeviceKind::Research).await;
+        assert_eq!(
+            r.kinds,
+            [
+                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+            ]
+        );
+        match &r.update {
+            ToolUpdate::FileSaved { path, backup, .. } => {
+                assert_eq!(path, ALIAS);
+                assert_eq!(backup.as_ref().expect("backed up").path, ALIAS);
+            }
+            other => panic!("expected FileSaved, got {other:?}"),
+        }
+        let calls: Vec<&str> = r
+            .log
+            .split("-P\n5137\n")
+            .filter(|c| !c.is_empty())
+            .collect();
+        assert!(calls[0].contains(ALIAS), "resolve asks about the alias");
+        for c in &calls[1..] {
+            assert!(
+                !c.contains(ALIAS),
+                "only the real path after resolving: {c}"
+            );
+        }
+        for k in [1, 2, 3, 7, 8] {
+            assert!(calls[k].contains(&format!("'{FILE}'")), "{}", calls[k]);
+        }
+        // A resolution that isn't a plain absolute path is refused.
+        for bad in ["relative/a", "/a\u{1b}b"] {
+            let f = Fake {
+                resolved: Some(bad.to_owned()),
+                ..Fake::default()
+            };
+            let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+            let (_, touched) = failed(&r.update);
+            assert!(!touched);
+            assert_eq!(r.kinds, ["resolve"]);
+        }
+    }
+
+    /// 75, 76 and 77 each have their own reason, none of them the unsafe
+    /// folder's, and none is `touched`.
+    #[tokio::test]
+    async fn write_codes_have_their_own_reasons() {
+        let unsafe_text = "The folder can be changed by other apps; saving as root here isn't safe";
+        let mut seen = Vec::new();
+        for (code, kind) in [
+            ("75", DeviceKind::Research),
+            ("76", DeviceKind::Research),
+            ("77", DeviceKind::Research),
+            ("77", DeviceKind::PlayStore),
+        ] {
+            let f = Fake {
+                write: code,
+                ..Fake::default()
+            };
+            let r = run_save(f, request(NEW, true), kind).await;
+            let (e, touched) = failed(&r.update);
+            assert!(!touched, "{code}");
+            assert_ne!(e.next_step, unsafe_text, "{code}");
+            seen.push(e.next_step.clone());
+        }
+        let read_only =
+            "This file belongs to another user than its folder, so it can't be saved safely";
+        assert_eq!(seen[2], read_only);
+        assert_eq!(seen[3], read_only, "the same on a Play Store device");
+        assert!(seen[0] != seen[1] && seen[0] != seen[2] && seen[1] != seen[2]);
+    }
+
+    /// A restore pins the files open in viewers: their newest backups
+    /// aren't pruned by the backup it makes of what it replaces.
+    #[tokio::test]
+    async fn restore_never_prunes_a_pinned_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::with_limits(dir.path().join("backups"), 2, u64::MAX);
+        let other = store.put(DEVICE, "/sdcard/other", b"x", &[]).unwrap().0;
+        let (kept, _) = store.put(DEVICE, FILE, OLD, &[]).unwrap();
+        let f = Fake {
+            current: NEW.to_vec(),
+            ..Fake::default()
+        };
+        let rules = rules(dir.path(), &f, OLD);
+        let (t, _) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let pinned = vec![FILE.to_owned(), "/sdcard/other".to_owned()];
+        let u = restore_on(&t, &store, DEVICE, FILE, &kept.id, 9, &pinned).await;
+        match &u {
+            ToolUpdate::FileSaved { pruned, .. } => assert_eq!(*pruned, 1),
+            other => panic!("expected FileSaved, got {other:?}"),
+        }
+        let left = store.list(DEVICE, "/sdcard/other");
+        assert_eq!(left.len(), 1, "the pinned file's newest backup stays");
+        assert_eq!(left[0].id, other.id);
     }
 }

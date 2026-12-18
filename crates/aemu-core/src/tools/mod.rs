@@ -488,6 +488,9 @@ pub enum ToolCommand {
     RestoreBackup {
         path: String,
         id: crate::BackupId,
+        /// The files open in a viewer: their newest backup is never pruned
+        /// (this one always counts as open).
+        pinned: Vec<String>,
         request: u64,
     },
     /// The bytes of backup `id` of `path` (for Compare); answers
@@ -1660,8 +1663,11 @@ async fn run(
         ToolCommand::RestoreBackup {
             path,
             id: backup,
+            pinned,
             request,
-        } => Ok(vec![save::restore(core, id, path, backup, request).await]),
+        } => Ok(vec![
+            save::restore(core, id, path, backup, &pinned, request).await,
+        ]),
         ToolCommand::ListBackups { path } => Ok(vec![save::list_backups(core, id, path).await]),
         ToolCommand::ReadBackup { path, id: backup } => {
             one(save::read_backup(core, id, path, backup).await)
