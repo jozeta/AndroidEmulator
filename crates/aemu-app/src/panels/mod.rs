@@ -722,8 +722,9 @@ impl Tools {
         }
         if snap.unreadable > 0 {
             status.push(format!(
-                "Traffic: {} couldn't be read",
-                plural(snap.unreadable, "body", "bodies")
+                "Traffic: {} couldn't be read and {} skipped",
+                plural(snap.unreadable, "body", "bodies"),
+                if snap.unreadable == 1 { "was" } else { "were" }
             ));
         }
         if snap.devices_left_out > 0 {
@@ -760,10 +761,14 @@ impl Tools {
     }
 
     /// Why a match's place is gone, if it is. Shell and adb are never gone
-    /// (Jump opens the tab).
+    /// (Jump opens the tab); a source without a jump yet says so in place
+    /// of the button.
     fn gone(&self, target: &JumpTarget) -> Option<&'static str> {
-        let _ = (self, target);
-        None
+        let _ = self;
+        match target {
+            JumpTarget::Shell | JumpTarget::Adb => None,
+            _ => Some(highlights::CANT_JUMP),
+        }
     }
 
     /// The Highlights tab, with this window's lists; a Jump clicked goes.
@@ -3320,6 +3325,11 @@ mod tests {
             assert_eq!(t.jump(&JumpTarget::Adb, "d", &mut out), Ok(()));
             assert_eq!(t.panel, Some(PanelKind::Adb));
             assert_eq!(t.gone(&JumpTarget::Shell), None);
+            // A source without a jump yet shows its reason in place of Jump.
+            assert_eq!(
+                t.gone(&JumpTarget::LogLine { seq: 1 }),
+                Some(highlights::CANT_JUMP)
+            );
             assert!(out.is_empty());
         }
 
@@ -3342,7 +3352,10 @@ mod tests {
             let status = t.highlight_status();
             let has = |s: &str| status.iter().any(|t| t == s);
             assert!(has("Traffic: checking 12 flows…"), "{status:?}");
-            assert!(has("Traffic: 2 bodies couldn't be read"), "{status:?}");
+            assert!(
+                has("Traffic: 2 bodies couldn't be read and were skipped"),
+                "{status:?}"
+            );
             assert!(
                 has("Traffic: matches on 3 more devices weren't kept (at most 16 devices)"),
                 "{status:?}"

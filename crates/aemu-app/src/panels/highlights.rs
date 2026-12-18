@@ -32,15 +32,19 @@ pub const THIS_RUN_ONLY: &str = "This run only: looks like a secret";
 pub const INSIDE_SECRET: &str = "Match inside a secret";
 pub const JUMP: &str = "Jump";
 pub const ON: &str = "On";
-pub const REGEX: &str = ".*";
-pub const MATCH_CASE: &str = "Aa";
+pub const REGEX: &str = "Regex";
+pub const MATCH_CASE: &str = "Match case";
 pub const MOVE_UP: &str = "↑";
 pub const MOVE_DOWN: &str = "↓";
 pub const REMOVE: &str = "Remove";
 pub const CUSTOM: &str = "Custom";
 pub const HINT: &str = "Word or regex";
 /// Jump on a match whose source has no jump yet.
-pub const CANT_JUMP: &str = "This match can't be shown from here yet";
+pub const CANT_JUMP: &str = "Jump isn't available for this source yet";
+/// The core's word for a repeated word (shown before it answers).
+const DUPLICATE: &str = "Already in the list";
+/// Under a word whose text was cleared: the word is kept.
+pub const REMOVE_HINT: &str = "A word can't be empty. To delete it, use Remove.";
 
 /// Characters of a pattern shown in a group's header.
 const HEADER_CHARS: usize = 60;
@@ -131,6 +135,9 @@ pub struct HighlightsTab {
     editing: Option<Editing>,
     /// A custom colour picked by dragging: sent once the pointer is up.
     color_pending: bool,
+    /// The sent row whose text was cleared and applied: it says how to
+    /// delete a word instead.
+    cleared: Option<usize>,
     gone: HashMap<(WordKey, HighlightSource), GoneCache>,
 }
 
@@ -182,6 +189,7 @@ fn edit_row(
     focus: bool,
 ) -> RowOut {
     let mut row = RowOut::default();
+    // In focus order: the switch, the colour, the field, then its options.
     ui.horizontal(|ui| {
         if widgets::switch(ui, w.on, ON, true).clicked() {
             row.act = Some(Act::On);
@@ -189,39 +197,56 @@ fn edit_row(
         if let Some(act) = color_menu(ui, w.color) {
             row.act = Some(act);
         }
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(REMOVE).clicked() {
-                row.act = Some(Act::Remove);
-            }
-            if ui.add_enabled(can_down, Button::new(MOVE_DOWN)).clicked() {
-                row.act = Some(Act::Down);
-            }
-            if ui.add_enabled(can_up, Button::new(MOVE_UP)).clicked() {
-                row.act = Some(Act::Up);
-            }
-            if ui
-                .add(Button::selectable(w.match_case, MATCH_CASE))
-                .clicked()
-            {
-                row.act = Some(Act::Case);
-            }
-            if ui.add(Button::selectable(w.regex, REGEX)).clicked() {
-                row.act = Some(Act::Regex);
-            }
-            let field = ui.add(
-                TextEdit::singleline(text)
-                    .id_salt(salt)
-                    .hint_text(HINT)
-                    .desired_width(ui.available_width()),
-            );
-            if focus {
-                field.request_focus();
-            }
-            row.changed = field.changed();
-            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            row.escaped = field.lost_focus() && escape;
-            row.lost_focus = field.lost_focus() && !escape;
-        });
+        let field = ui.add(
+            TextEdit::singleline(text)
+                .id_salt(salt)
+                .hint_text(HINT)
+                .desired_width(ui.available_width()),
+        );
+        if focus {
+            field.request_focus();
+        }
+        row.changed = field.changed();
+        // egui reports a lost focus for two passes; an Escape counts for
+        // both, so the edit it dropped is never applied a pass later.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let escaped_at = field.id.with("escaped");
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.data_mut(|d| d.insert_temp(escaped_at, pass));
+        }
+        let escaped = ui
+            .data(|d| d.get_temp::<u64>(escaped_at))
+            .is_some_and(|at| pass <= at + 1);
+        row.escaped = field.lost_focus() && escaped;
+        row.lost_focus = field.lost_focus() && !escaped;
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().indent);
+        if ui.add(Button::selectable(w.regex, REGEX)).clicked() {
+            row.act = Some(Act::Regex);
+        }
+        if ui
+            .add(Button::selectable(w.match_case, MATCH_CASE))
+            .clicked()
+        {
+            row.act = Some(Act::Case);
+        }
+        // The arrows' names for a screen reader.
+        let named = |r: egui::Response, enabled: bool, name: &'static str| {
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+            r
+        };
+        let up = ui.add_enabled(can_up, Button::new(MOVE_UP));
+        if named(up, can_up, "Move up").clicked() {
+            row.act = Some(Act::Up);
+        }
+        let down = ui.add_enabled(can_down, Button::new(MOVE_DOWN));
+        if named(down, can_down, "Move down").clicked() {
+            row.act = Some(Act::Down);
+        }
+        if ui.button(REMOVE).clicked() {
+            row.act = Some(Act::Remove);
+        }
     });
     row
 }
@@ -345,6 +370,10 @@ impl HighlightsTab {
         self.problems.resize(self.words.len(), None);
         self.warning = state.warning.clone();
         self.color_pending = false;
+        self.cleared = None;
+        // "Gone" answers only for the groups that can still show.
+        let keys: Vec<WordKey> = self.applied().iter().map(HighlightWord::key).collect();
+        self.gone.retain(|(key, _), _| keys.contains(key));
         let row = editing_key.and_then(|k| self.words.iter().position(|w| w.key() == k));
         match (row, &mut self.editing) {
             (Some(row), Some(e)) => e.row = row,
@@ -386,10 +415,32 @@ impl HighlightsTab {
         out.push(Command::SetHighlights(self.words.clone()));
     }
 
-    /// The problem of word `i` as it is now (checked once per change).
+    /// The problem of word `i` as it is now (checked once per change),
+    /// and the repeats in the list, as the core will say (a word with an
+    /// earlier twin is "Already in the list").
     fn recheck(&mut self, i: usize) {
         if let (Some(w), Some(p)) = (self.words.get(i), self.problems.get_mut(i)) {
             *p = word_problem(w);
+        }
+        let same = |a: &HighlightWord, b: &HighlightWord| {
+            (a.regex, a.match_case, &a.pattern) == (b.regex, b.match_case, &b.pattern)
+        };
+        for k in 0..self.words.len() {
+            let Some(w) = self.words.get(k) else {
+                continue;
+            };
+            let repeat = self.words.iter().take(k).any(|e| same(e, w));
+            let problem = self.problems.get(k).cloned().flatten();
+            let fresh = if repeat {
+                Some(DUPLICATE.to_string())
+            } else if problem.as_deref() == Some(DUPLICATE) {
+                word_problem(w)
+            } else {
+                problem
+            };
+            if let Some(p) = self.problems.get_mut(k) {
+                *p = fresh;
+            }
         }
     }
 
@@ -400,6 +451,7 @@ impl HighlightsTab {
             return;
         }
         self.editing = None;
+        self.cleared = None;
         match act {
             Act::Up if i > 0 => {
                 self.words.swap(i, i - 1);
@@ -473,6 +525,7 @@ impl HighlightsTab {
             };
             let row = edit_row(ui, ("hl-word", i), &w, &mut text, (i > 0, i + 1 < n), false);
             if row.changed {
+                self.cleared.take_if(|c| *c == i);
                 // The inline check runs once per change, not every pass.
                 let typed = HighlightWord {
                     pattern: text.clone(),
@@ -489,13 +542,17 @@ impl HighlightsTab {
             }
             if row.lost_focus
                 && let Some(e) = self.editing.take_if(|e| e.row == i)
-                && !e.text.is_empty()
-                && e.text != w.pattern
-                && let Some(word) = self.words.get_mut(i)
             {
-                word.pattern = e.text;
-                self.recheck(i);
-                self.send(out);
+                if e.text.is_empty() {
+                    // Kept as it was; the row says how to delete it.
+                    self.cleared = Some(i);
+                } else if e.text != w.pattern
+                    && let Some(word) = self.words.get_mut(i)
+                {
+                    word.pattern = e.text;
+                    self.recheck(i);
+                    self.send(out);
+                }
             }
             if let Some(act) = row.act {
                 acts.push((i, act));
@@ -509,6 +566,9 @@ impl HighlightsTab {
             }
             if w.session_only {
                 note(ui, THIS_RUN_ONLY, p.muted);
+            }
+            if self.cleared == Some(i) {
+                note(ui, REMOVE_HINT, p.muted);
             }
         }
         for (i, act) in acts {
@@ -1374,9 +1434,89 @@ mod tests {
         click(&ctx, &mut t, &[], ADD_WORD, 0);
         pass(&ctx, &mut t, &[], vec![]);
         pass(&ctx, &mut t, &[], vec![egui::Event::Text("x".into())]);
-        let p = pass(&ctx, &mut t, &[], vec![key(egui::Key::Escape)]);
-        assert!(sent(&p.out).is_empty());
+        let mut out = pass(&ctx, &mut t, &[], vec![key(egui::Key::Escape)]).out;
+        // egui reports the lost focus for two passes: neither adds it.
+        for _ in 0..3 {
+            out.extend(pass(&ctx, &mut t, &[], vec![]).out);
+        }
+        assert!(sent(&out).is_empty(), "{:?}", sent(&out));
         assert!(t.words.is_empty());
+        assert!(t.draft.is_some(), "the new row stays, unsent");
+        // The same for a sent word.
+        let mut t = tab(vec![word("abc")]);
+        click(&ctx, &mut t, &[], "abc", 0);
+        pass(&ctx, &mut t, &[], vec![key(egui::Key::End)]);
+        pass(&ctx, &mut t, &[], vec![egui::Event::Text("d".into())]);
+        let mut out = pass(&ctx, &mut t, &[], vec![key(egui::Key::Escape)]).out;
+        for _ in 0..3 {
+            out.extend(pass(&ctx, &mut t, &[], vec![]).out);
+        }
+        assert!(sent(&out).is_empty());
+        assert_eq!(t.words[0].pattern, "abc");
+    }
+
+    #[test]
+    fn toggle_meanings_are_visible_text() {
+        let shown = texts(&mut tab(vec![word("abc")]), &[]);
+        assert!(has(&shown, REGEX) && REGEX == "Regex", "{shown:?}");
+        assert!(has(&shown, MATCH_CASE) && MATCH_CASE == "Match case");
+    }
+
+    #[test]
+    fn a_toggle_that_repeats_a_word_says_so_at_once() {
+        let (a, mut app) = (
+            HighlightWord {
+                regex: true,
+                ..word("apple")
+            },
+            MatchList::default(),
+        );
+        app.push(entry(
+            &a,
+            HighlightSource::Logcat,
+            "10:00:00",
+            "an apple",
+            1,
+        ));
+        let mut t = tab(vec![a, word("apple")]);
+        let ctx = egui::Context::default();
+        click(&ctx, &mut t, &[&app], REGEX, 1);
+        let shown = pass(&ctx, &mut t, &[&app], vec![]).texts;
+        assert!(has(&shown, "Already in the list"), "{shown:?}");
+        assert_eq!(count(&shown, "Logcat 1"), 1, "one group: {shown:?}");
+    }
+
+    #[test]
+    fn clearing_a_word_says_how_to_remove_it() {
+        let ctx = egui::Context::default();
+        let mut t = tab(vec![word("abc")]);
+        click(&ctx, &mut t, &[], "abc", 0);
+        let mut out = vec![];
+        let select_all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        out.extend(pass(&ctx, &mut t, &[], vec![select_all]).out);
+        out.extend(pass(&ctx, &mut t, &[], vec![key(egui::Key::Backspace)]).out);
+        out.extend(pass(&ctx, &mut t, &[], vec![key(egui::Key::Enter)]).out);
+        let shown = pass(&ctx, &mut t, &[], vec![]).texts;
+        assert!(sent(&out).is_empty());
+        assert!(has(&shown, REMOVE_HINT), "{shown:?}");
+        assert!(has(&shown, "abc"), "the word as it was");
+    }
+
+    #[test]
+    fn set_state_drops_gone_answers_of_words_no_longer_listed() {
+        let (a, b, app, _) = sample();
+        let mut t = tab(vec![a.clone(), b.clone()]);
+        texts(&mut t, &[&app]);
+        assert!(t.gone.keys().any(|(k, _)| *k == a.key()));
+        t.set_state(&state(vec![b.clone()]));
+        assert!(!t.gone.keys().any(|(k, _)| *k == a.key()));
+        assert!(t.gone.keys().any(|(k, _)| *k == b.key()));
     }
 
     #[test]

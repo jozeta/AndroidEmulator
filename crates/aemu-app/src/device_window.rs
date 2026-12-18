@@ -517,6 +517,30 @@ pub fn hand_off_window_events(
     (repaint, orphans)
 }
 
+/// Hands the highlight words (one list for every window) to the windows
+/// that don't have them yet, and the core's Traffic matches (`traffic`,
+/// pulled at most once) to those told they changed or just opened.
+/// Returns the windows to repaint.
+pub fn hand_off_highlights(
+    state: Option<&aemu_core::HighlightsState>,
+    windows: &BTreeMap<String, DeviceWindow>,
+    traffic: impl Fn() -> Arc<aemu_core::TrafficHighlights>,
+) -> Vec<ViewportId> {
+    let mut repaint = vec![];
+    let mut snap = None;
+    for w in windows.values() {
+        let mut changed = state.is_some_and(|s| w.set_highlights(s));
+        if w.take_highlights_stale() {
+            w.set_traffic_highlights(Arc::clone(snap.get_or_insert_with(&traffic)));
+            changed = true;
+        }
+        if changed {
+            repaint.push(w.viewport());
+        }
+    }
+    repaint
+}
+
 /// What one device window shows and remembers between passes.
 pub struct WindowState {
     device: DeviceSummary,
@@ -3466,6 +3490,56 @@ mod tests {
             "Highlights 1",
             "this window's device's matches count"
         );
+    }
+
+    #[test]
+    fn highlights_are_handed_to_every_window_and_traffic_pulled_once() {
+        let mut windows = BTreeMap::new();
+        for id in ["a", "b"] {
+            windows.insert(
+                id.to_string(),
+                DeviceWindow::new(device(id, RunState::Running), None),
+            );
+        }
+        let words = vec![aemu_core::HighlightWord {
+            pattern: "abc".into(),
+            regex: false,
+            match_case: false,
+            color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Teal),
+            on: true,
+            session_only: false,
+        }];
+        let (matcher, problems) = aemu_core::Highlighter::compile(&words, 7);
+        let state = aemu_core::HighlightsState {
+            words,
+            problems,
+            matcher: Arc::new(matcher),
+            warning: None,
+        };
+        let pulls = std::cell::Cell::new(0);
+        let pull = || {
+            pulls.set(pulls.get() + 1);
+            Arc::new(aemu_core::TrafficHighlights::default())
+        };
+        // New windows: the state and one pull for all.
+        let repaint = hand_off_highlights(Some(&state), &windows, pull);
+        assert_eq!(repaint.len(), 2);
+        assert_eq!(pulls.get(), 1);
+        for w in windows.values() {
+            assert_eq!(lock(&w.state).tools.highlighter.generation(), 7);
+        }
+        // Nothing new: nothing to do.
+        assert!(hand_off_highlights(Some(&state), &windows, pull).is_empty());
+        assert_eq!(pulls.get(), 1);
+        // A change pulls again, for the windows told.
+        windows["a"].traffic_event("a", &aemu_core::Event::HighlightsChanged);
+        let repaint = hand_off_highlights(Some(&state), &windows, pull);
+        assert_eq!(repaint, vec![windows["a"].viewport()]);
+        assert_eq!(pulls.get(), 2);
+        // No state yet: the pull still happens.
+        windows["b"].traffic_event("b", &aemu_core::Event::HighlightsChanged);
+        assert_eq!(hand_off_highlights(None, &windows, pull).len(), 1);
+        assert_eq!(pulls.get(), 3);
     }
 
     #[test]

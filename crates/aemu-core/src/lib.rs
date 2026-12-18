@@ -856,8 +856,10 @@ impl CoreHandle {
 
     /// The highlight words' matches in the store shown, per device (after
     /// `Event::HighlightsChanged`): use them only while their `epoch` is the
-    /// one [`flows`](Self::flows) gives and their `generation` is the
-    /// matcher's in use. Their snippets are untrusted text.
+    /// one [`flows`](Self::flows) gives. Entries name their word by key, so
+    /// a snapshot of an older generation is still right for every word
+    /// whose key is in use (a colour or order change keeps them); list only
+    /// those. Their snippets are untrusted text.
     pub fn traffic_highlights(&self) -> Arc<TrafficHighlights> {
         self.traffic_highlights.snapshot()
     }

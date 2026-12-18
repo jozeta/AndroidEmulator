@@ -420,13 +420,15 @@ impl App {
                 window.set_rules_settings(&settings.match_replace);
             }
         }
-        // The highlight words (one list for every window).
-        if let Some(highlights) = &self.state.highlights {
-            for window in self.windows.values() {
-                if window.set_highlights(highlights) {
-                    ctx.request_repaint_of(window.viewport());
-                }
-            }
+        // The highlight words (one list for every window) and, after
+        // `HighlightsChanged` or for a new window, the Traffic matches.
+        let core = &self.core;
+        for viewport in crate::device_window::hand_off_highlights(
+            self.state.highlights.as_ref(),
+            &self.windows,
+            || core.traffic_highlights(),
+        ) {
+            ctx.request_repaint_of(viewport);
         }
         if std::mem::take(&mut self.state.want_identities) {
             self.send(Command::Certs(CertCommand::List));
@@ -505,12 +507,6 @@ impl App {
             // The findings, after `FindingsChanged` (one snapshot for all).
             if window.take_findings_stale() {
                 window.set_findings(self.core.findings());
-                changed = true;
-            }
-            // The Traffic highlight matches, after `HighlightsChanged` and
-            // when the window opens (one snapshot for all).
-            if window.take_highlights_stale() {
-                window.set_traffic_highlights(self.core.traffic_highlights());
                 changed = true;
             }
             if changed {
