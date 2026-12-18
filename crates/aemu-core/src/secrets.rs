@@ -88,7 +88,7 @@ pub const SECRET_RULES: &[SecretRule] = &[
 const PEM_BLOCK: &str = "(?s)-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----.*?(-----END ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----|\\z)";
 
 /// What [`redact_secrets`] puts in place of a secret.
-const REDACTED: &str = "[redacted]";
+pub(crate) const REDACTED: &str = "[redacted]";
 
 struct Compiled {
     regexes: Vec<Regex>,
@@ -204,33 +204,42 @@ pub fn has_secret(text: &str) -> bool {
 /// private-key blocks over several lines (a host-only rule). Text without
 /// hits comes back borrowed.
 pub fn redact_secrets(text: &str) -> Cow<'_, str> {
+    let ranges = redaction_ranges(text);
+    if ranges.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (start, end) in ranges {
+        out.push_str(&text[done..start]);
+        out.push_str(REDACTED);
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    Cow::Owned(out)
+}
+
+/// What [`redact_secrets`] replaces: byte ranges in order, overlapping
+/// matches merged (touching ones stay apart), each replaced by [`REDACTED`].
+pub(crate) fn redaction_ranges(text: &str) -> Vec<(usize, usize)> {
     let c = compiled();
-    let mut ranges: Vec<(usize, usize)> = c
+    let mut found: Vec<(usize, usize)> = c
         .pem_block
         .find_iter(text)
         .map(|m| (m.start(), m.end()))
         .collect();
     for idx in c.set.matches(text).iter() {
-        ranges.extend(c.regexes[idx].find_iter(text).map(|m| (m.start(), m.end())));
+        found.extend(c.regexes[idx].find_iter(text).map(|m| (m.start(), m.end())));
     }
-    if ranges.is_empty() {
-        return Cow::Borrowed(text);
-    }
-    ranges.sort_unstable();
-    let mut out = String::with_capacity(text.len());
-    let mut done = 0;
-    for (start, end) in ranges {
-        if end <= done {
-            continue;
+    found.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in found {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
-        if start >= done {
-            out.push_str(&text[done..start]);
-            out.push_str(REDACTED);
-        }
-        done = end;
     }
-    out.push_str(&text[done..]);
-    Cow::Owned(out)
+    merged
 }
 
 /// Arguments for a device `grep -E`: `-i` once, then `-e <pattern>` per rule.

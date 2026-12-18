@@ -16,6 +16,8 @@ use crate::state::{SharedCore, uerr};
 use crate::{Event, UserError};
 
 mod matcher;
+mod matches;
+
 pub use matcher::{Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, Mark, WordHit, paint_runs};
 pub use matches::{
     FlowPart, HighlightSource, JumpTarget, MAX_COPY_BYTES, MAX_COPY_LINES, MAX_KEPT, MatchBucket,
