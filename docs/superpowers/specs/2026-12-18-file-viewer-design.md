@@ -155,3 +155,74 @@ the designer's call, and the owner can reverse any of them.
     browser or typed as a path.
 11. **Hashes.** Computed on the device with toybox `md5sum`, `sha1sum` and `sha256sum` over the
     whole file, through the same access as the read.
+
+## Part 2: the Files row menu and Search in files (owner request, 2026-12-18)
+
+The owner asked, verbatim: "add the ability to search for strings in the files tab, right click on a
+file get a menu, and the menu contains features like properties, delet, rename etc and also a search
+feature, this features add the ability to search for strings in files including subfolders etc, it
+should support searching in diffrentways and text encodings, regexp etc".
+
+Today the Files tab has Rename and Delete as buttons for the selected row, and a Find section that
+searches the folder on show for secrets only (`panels/find.rs`, `aemu-core` `tools/search.rs`).
+
+### The row menu (right-click on a file or folder; the same items from a "⋯" button on the row, so nothing is right-click-only)
+
+- **Files:** Open in viewer, Open as hex, Properties, Copy path, Save to Mac, Rename…, Delete…,
+  Compare with…, Search in this file….
+- **Folders:** Open, Properties, Copy path, Save to Mac, Rename…, Delete…, New file…, New folder…,
+  Search in this folder….
+- A disabled item shows its reason as small text under it, as the Processes menu does.
+
+### Properties
+
+A window like the Processes Properties window: name, full path, type (from content, as the viewer's
+file facts), size, owner, group, mode (as text and octal), SELinux label, modified time, the link
+target for a link, and for a folder its item count and total size (on request, bounded). MD5, SHA-1
+and SHA-256 on request. A "—" field has its reason as small text under its group.
+
+### Search in files
+
+- **Scope:** a file, or a folder with its subfolders (a depth limit, default unlimited up to a cap),
+  with name filters (include and exclude globs such as `*.xml`, `!*.so`), a largest-file limit
+  (default 16 MiB) and "skip binary files" (off by default).
+- **Kinds of search:** plain text (case-sensitive or not, whole word), regex (the `regex` crate,
+  linear time, size limits; matched over bytes), and hex bytes with `??` wildcards.
+- **Encodings:** UTF-8, UTF-16 LE, UTF-16 BE and Latin-1, any combination (default UTF-8 and UTF-16
+  LE); a text or regex search is run once per chosen encoding.
+- **Where it runs:** the folder is streamed to the host with the existing `tar` exec-out path
+  (`tools/untar.rs`), never unpacked to disk, and scanned in memory on a blocking worker. This is
+  exact for every encoding and regex, where the device's toybox `grep` is not. Caps: total bytes
+  read per search (default 1 GiB), files (default 50 000), and matches (`MAX_FINDINGS`, 2 000, with
+  at most 50 per file). Cancel stops the stream at once. Access follows `DataAccess::for_path`.
+- **Results:** one row per match with the path, offset, line (for text), encoding and an excerpt
+  with the match marked; secret-looking excerpts are redacted unless "Show secret text" is on (as
+  in Highlights). A row opens the file in the viewer at that offset or line. Results can be copied
+  as text or saved as CSV.
+- The existing secret search stays as one preset of this search ("Secrets").
+
+### Non-goals
+
+- No search across devices, no replace across files (replace stays inside the viewer, one file at
+  a time), no saving searches between runs (the last query is kept in the window's view state, as a
+  plain bounded value).
+
+### Owner's change (2026-12-18): actions move into the menus
+
+The owner, verbatim: "move the new folder, find function etc to the right click menu".
+
+- **The toolbar keeps only navigation and view:** Back, Forward, Up, Refresh, the path field, the
+  quick links (and the app's folder links), and Columns.
+- **Moved into menus:**
+  - "New folder" and "Push files…" (renamed "Upload files…") go to the folder menu (right-click on
+    the empty part of the list, or the "⋯" button beside the path field, which opens the same menu
+    for the folder on show).
+  - The Find section (Modified in the last N minutes, Search for secrets) is replaced by
+    "Search in this folder…" (with its Secrets preset) and "Recently modified…" in the folder menu
+    and in each folder row's menu. Their results open in a panel below the list, as Find's do today.
+  - The selected row's buttons (Open/View, Pull, Rename…, Delete…, Copy path) move into the row menu;
+    double-click and Enter still open, and Delete and F2 (Rename) work as keys on the selected row.
+- Nothing is right-click-only: every menu also opens from a visible "⋯" button, and from the
+  keyboard (the Menu key or Shift+F10) on the selected row.
+- Disabled items show their reason as small text under them (replacing today's hover texts on the
+  Files toolbar, per the no-hover-only rule).
