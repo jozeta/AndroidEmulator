@@ -30,7 +30,9 @@ use crate::state::{SharedCore, not_running, uerr};
 use aemu_avd::DeviceKind;
 use aemu_emulator::{ConsoleCommand, RunState};
 use aemu_sdk::UserError;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use time::OffsetDateTime;
 
 /// A pcap recording in progress (state of a running device).
@@ -280,8 +282,9 @@ async fn orphaned(
     }
     let paths = core.paths.clone();
     let device = id.to_string();
+    let moves = core.capture_moving.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let r = import(&paths, &device, &written, started);
+        let r = import(&moves, &paths, &device, &written, started);
         // The staging folder (and anything left in it) goes only now.
         drop(dir);
         r
@@ -310,6 +313,35 @@ async fn orphaned(
     }
 }
 
+/// Runs in `import` right after its target is reserved (tests only), per
+/// captures folder.
+#[cfg(test)]
+type ImportHook = Box<dyn Fn() + Send>;
+
+#[cfg(test)]
+static IMPORT_HOOKS: Mutex<Vec<(PathBuf, ImportHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_import_hook(captures: &Path, f: ImportHook) {
+    IMPORT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((captures.to_path_buf(), f));
+}
+
+#[cfg(test)]
+fn import_hook(captures: &Path) {
+    for (dir, f) in IMPORT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        if dir == captures {
+            f();
+        }
+    }
+}
+
 /// Whether `written` lies in a folder we own: directly in the staging
 /// folder `staging`, or one of our bare names directly in `console_out`.
 fn importable(written: &Path, staging: &Path, console_out: Option<&Path>) -> bool {
@@ -323,8 +355,10 @@ fn importable(written: &Path, staging: &Path, console_out: Option<&Path>) -> boo
 
 /// Copies regular file `from` (opened without following a link; its
 /// handle is checked, not the path) into a new owner-only capture file,
-/// then removes `from`. `None` when there is no such file.
-fn import(
+/// then removes `from`. `None` when there is no such file. The device is
+/// marked in `moves` for the whole import.
+pub(crate) fn import(
+    moves: &CaptureMoves,
     paths: &aemu_platform::AppPaths,
     device: &str,
     from: &Path,
@@ -335,7 +369,11 @@ fn import(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let target = create_capture_file(paths, device, started)?;
+    // Marked until it is filled, so a workspace Save never takes it
+    // half-written.
+    let (target, _moving) = create_capture_file(moves, paths, device, started)?;
+    #[cfg(test)]
+    import_hook(&paths.captures);
     let copied = open_no_follow(&target, true).and_then(|mut dst| {
         std::io::copy(&mut src, &mut dst)?;
         dst.sync_all()
@@ -439,49 +477,65 @@ pub(crate) fn keep_after_exit(core: &SharedCore, id: &str, rec: PcapRec) {
     });
 }
 
+/// The devices with a recording being moved or copied into the captures
+/// folder now, each with how many moves run.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CaptureMoves(Arc<Mutex<HashMap<String, usize>>>);
+
+impl CaptureMoves {
+    fn moves(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks a move of `device`'s recording until the guard drops (moves
+    /// are counted: overlapping ones keep the mark until the last ends).
+    pub(crate) fn begin(&self, device: &str) -> MovingIn {
+        let mut moves = self.moves();
+        let n = moves.entry(device.to_owned()).or_insert(0);
+        *n = n.saturating_add(1);
+        drop(moves);
+        MovingIn {
+            moves: self.clone(),
+            device: device.to_owned(),
+        }
+    }
+
+    /// Whether a move of `device`'s recording runs.
+    pub(crate) fn is_moving(&self, device: &str) -> bool {
+        self.moves().contains_key(device)
+    }
+}
+
 /// A device's recording is being moved into the captures folder: its
 /// target there may be empty or partly written until this is dropped.
 pub(crate) struct MovingIn {
-    core: SharedCore,
+    moves: CaptureMoves,
     device: String,
 }
 
 impl Drop for MovingIn {
     fn drop(&mut self) {
-        self.core
-            .capture_moving
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.device);
-    }
-}
-
-/// Marks `device`'s recording as being moved in until the guard drops.
-pub(crate) fn moving_in(core: &SharedCore, device: &str) -> MovingIn {
-    core.capture_moving
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device.to_owned());
-    MovingIn {
-        core: core.clone(),
-        device: device.to_owned(),
+        let mut moves = self.moves.moves();
+        if let Some(n) = moves.get_mut(&self.device) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                moves.remove(&self.device);
+            }
+        }
     }
 }
 
 /// Whether a recording of `device` is being moved into the captures folder.
 pub(crate) fn is_moving_in(core: &SharedCore, device: &str) -> bool {
-    core.capture_moving
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(device)
+    core.capture_moving.is_moving(device)
 }
 
 /// Moves the recording into the captures folder under a new, owner-only
 /// name; the staging folder goes with `rec`. The device is marked as
-/// moving in (before the target is made) until the move ended, so a
+/// moving in (from before the target is made) until the move ended, so a
 /// workspace Save leaves its captures for later.
 async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError> {
-    let _moving = moving_in(core, id);
+    let moves = core.capture_moving.clone();
     let paths = core.paths.clone();
     let device = id.to_string();
     // A file in console_out/ stays there when the move fails: say where.
@@ -491,7 +545,7 @@ async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError
         .is_some_and(|d| rec.file.starts_with(d.path()));
     let left = (!staged).then(|| rec.file.clone());
     let result = tokio::task::spawn_blocking(move || {
-        let target = create_capture_file(&paths, &device, rec.started)?;
+        let (target, _moving) = create_capture_file(&moves, &paths, &device, rec.started)?;
         if let Err(e) = move_into(&rec.file, &target) {
             let _ = std::fs::remove_file(&target);
             return Err(e);
@@ -613,16 +667,24 @@ mod tests {
         let link = out.join("aemu-0123456789abcdef.pcap");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         let now = crate::capture::local_now();
-        assert!(import(&paths, "Phone", &link, now).is_err());
+        let moves = CaptureMoves::default();
+        assert!(import(&moves, &paths, "Phone", &link, now).is_err());
         assert_eq!(std::fs::read_dir(&paths.captures).unwrap().count(), 0);
         assert!(secret.exists());
         // A plain file is copied in, owner-only, and removed.
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, b"pcap").unwrap();
-        let saved = import(&paths, "Phone", &link, now).unwrap().unwrap();
+        let saved = import(&moves, &paths, "Phone", &link, now)
+            .unwrap()
+            .unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), b"pcap");
         assert!(!link.exists());
-        assert!(import(&paths, "Phone", &link, now).unwrap().is_none());
+        assert!(
+            import(&moves, &paths, "Phone", &link, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!moves.is_moving("Phone"), "the guard ends with the import");
     }
 
     #[cfg(unix)]
@@ -654,5 +716,20 @@ mod tests {
         aemu_platform::create_private_file(&to).unwrap();
         assert!(move_into(&from, &to).is_err());
         assert!(std::fs::symlink_metadata(&from).is_ok());
+    }
+
+    #[test]
+    fn overlapping_moves_keep_the_guard_until_the_last_ends() {
+        let moves = CaptureMoves::default();
+        let first = moves.begin("Phone");
+        let second = moves.begin("Phone");
+        let other = moves.begin("Tablet");
+        drop(first);
+        assert!(moves.is_moving("Phone"), "the second move still runs");
+        drop(second);
+        assert!(!moves.is_moving("Phone"));
+        assert!(moves.is_moving("Tablet"));
+        drop(other);
+        assert!(!moves.is_moving("Tablet"));
     }
 }

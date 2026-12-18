@@ -454,8 +454,8 @@ pub(crate) struct Core {
     /// The cancel flag of the capture summary that runs (at most one).
     pub capture_job: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Devices whose stopped recording is being moved into the captures
-    /// folder now (see `capture_record::moving_in`).
-    pub(crate) capture_moving: Mutex<std::collections::HashSet<String>>,
+    /// folder now, counted (see `capture_record::CaptureMoves`).
+    pub(crate) capture_moving: crate::capture_record::CaptureMoves,
     /// Frida per device: our servers (their tokens), verified binaries and
     /// runs.
     pub(crate) frida: crate::frida::Frida,

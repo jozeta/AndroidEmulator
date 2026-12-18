@@ -108,11 +108,17 @@ pub(crate) fn local_now() -> OffsetDateTime {
 /// Pre-creates the capture file for a start of `avd` at `now`, owner-only
 /// (0600, never an existing file or a link), in the owner-only captures
 /// folder. A name already taken (two starts in one second) gets `-2`, `-3`….
+/// The file is empty until its writer fills it: `avd` is marked in `moves`
+/// (before the file exists) until the returned guard drops, so a workspace
+/// Save never takes it half-written. Keep the guard until the file is
+/// complete or its device tracks it as running.
 pub(crate) fn create_capture_file(
+    moves: &crate::capture_record::CaptureMoves,
     paths: &AppPaths,
     avd: &str,
     now: OffsetDateTime,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, crate::capture_record::MovingIn)> {
+    let guard = moves.begin(avd);
     aemu_platform::ensure_private_dir(&paths.captures)?;
     let first = capture_path(paths, avd, now);
     let stem = first
@@ -128,7 +134,7 @@ pub(crate) fn create_capture_file(
             paths.captures.join(format!("{stem}-{n}.{EXT}"))
         };
         match aemu_platform::create_private_file(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => return Ok((path, guard)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(e),
         }
@@ -481,13 +487,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::from_root(tmp.path().to_path_buf());
         let now = OffsetDateTime::UNIX_EPOCH;
-        let a = create_capture_file(&paths, "d", now).unwrap();
-        let b = create_capture_file(&paths, "d", now).unwrap();
+        let moves = crate::capture_record::CaptureMoves::default();
+        let (a, _a) = create_capture_file(&moves, &paths, "d", now).unwrap();
+        let (b, _b) = create_capture_file(&moves, &paths, "d", now).unwrap();
         assert_ne!(a, b);
         assert_eq!(
             device_of(b.file_name().unwrap().to_str().unwrap()),
             Some("d")
         );
+    }
+
+    #[test]
+    fn a_reserved_capture_is_marked_until_its_guard_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let moves = crate::capture_record::CaptureMoves::default();
+        let (path, guard) =
+            create_capture_file(&moves, &paths, "d", OffsetDateTime::UNIX_EPOCH).unwrap();
+        assert!(path.is_file());
+        // Empty until its writer fills it or tracks it: a Save waits.
+        assert!(moves.is_moving("d"));
+        drop(guard);
+        assert!(!moves.is_moving("d"));
+        // A failed reservation leaves no mark.
+        std::fs::remove_dir_all(&paths.captures).unwrap();
+        std::fs::write(&paths.captures, b"a file, not a folder").unwrap();
+        assert!(create_capture_file(&moves, &paths, "d", OffsetDateTime::UNIX_EPOCH).is_err());
+        assert!(!moves.is_moving("d"));
     }
 
     /// A pcap stream: a header, then (after the gate opens) the same small

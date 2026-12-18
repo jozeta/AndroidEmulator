@@ -1517,7 +1517,7 @@ mod tests {
         // A Record stop reserved its target and is still moving the
         // recording into it.
         let target = fx.capture(DEV, "20261217-100000", b"");
-        let moving = crate::capture_record::moving_in(&fx.core, DEV);
+        let moving = fx.core.capture_moving.begin(DEV);
         let report = save(&fx).await.unwrap();
         assert_eq!((report.flows, report.captures), (1, 0));
         assert!(fx.manifest().captures.is_empty());
@@ -1615,5 +1615,48 @@ mod tests {
         assert_eq!((second.flows, second.traces), (0, 1));
         assert_eq!(fx.manifest().traffic[1].traces, [name]);
         assert_eq!(fx.unsaved().traces, 0);
+    }
+
+    #[tokio::test]
+    async fn orphaned_import_in_progress_is_skipped_by_save() {
+        let fx = fx();
+        fx.flow(DEV, "/a");
+        // An untracked recording is imported: its target is reserved, then
+        // filled. A Save in between must not take the reserved file.
+        let src = fx._dir.path().join("aemu-0123456789abcdef.pcap");
+        std::fs::write(&src, b"an orphaned recording").unwrap();
+        let during: Arc<Mutex<Vec<SaveReport>>> = Arc::default();
+        let (core, out) = (fx.core.clone(), Arc::clone(&during));
+        crate::capture_record::set_import_hook(
+            &fx.core.paths.captures,
+            Box::new(move || {
+                let r = save_blocking(&core, DEV, plenty).unwrap();
+                out.lock().unwrap().push(r);
+            }),
+        );
+        let started = crate::capture::local_now();
+        let target = crate::capture_record::import(
+            &fx.core.capture_moving,
+            &fx.core.paths,
+            DEV,
+            &src,
+            started,
+        )
+        .unwrap()
+        .unwrap();
+        let during = during.lock().unwrap().clone();
+        assert_eq!(during.len(), 1);
+        assert_eq!((during[0].flows, during[0].captures), (1, 0));
+        assert!(fx.manifest().captures.is_empty());
+        // Once the import ended, the next Save adds it whole.
+        assert!(!crate::capture_record::is_moving_in(&fx.core, DEV));
+        let report = save(&fx).await.unwrap();
+        assert_eq!(report.captures, 1);
+        let m = fx.manifest();
+        assert_eq!(
+            m.captures[0].size,
+            std::fs::metadata(&target).unwrap().len()
+        );
+        assert_eq!(m.captures[0].size, 21);
     }
 }

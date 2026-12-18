@@ -284,14 +284,21 @@ async fn run_spawned(
     // `-tcpdump` only works at launch: the file is made (owner-only) now.
     let tcpdump = if capture {
         let (paths, avd_id) = (core.paths.clone(), id.clone());
+        let moves = core.capture_moving.clone();
         let made = tokio::task::spawn_blocking(move || {
-            crate::capture::create_capture_file(&paths, &avd_id, crate::capture::local_now())
+            crate::capture::create_capture_file(
+                &moves,
+                &paths,
+                &avd_id,
+                crate::capture::local_now(),
+            )
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
         match made {
-            Ok(file) => {
+            // The mark holds the empty file until the device tracks it.
+            Ok((file, _reserved)) => {
                 if let Some(l) = core.live().get_mut(&id) {
                     l.capture = Some(file.clone());
                 }

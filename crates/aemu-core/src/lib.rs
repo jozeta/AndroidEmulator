@@ -884,7 +884,7 @@ fn build_core(
         apk_running: apkscan::run_slots(),
         proxy,
         capture_job: Mutex::default(),
-        capture_moving: Mutex::default(),
+        capture_moving: capture_record::CaptureMoves::default(),
         frida: frida::Frida::default(),
         traces,
         workspaces,
