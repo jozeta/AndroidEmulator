@@ -12,7 +12,7 @@ use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::panels::saved_text;
 use crate::panels::traffic::HeldPull;
-use crate::panels::workspace::{self, PromptStep, QuitPrompt, QuitRow};
+use crate::panels::workspace::{self, PromptChoice, PromptStep, QuitPrompt, QuitRow};
 use crate::pickers;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
@@ -134,9 +134,88 @@ pub struct App {
     workspaces_dir: std::path::PathBuf,
     /// Quit waits for the user's choice about the workspaces' unsaved
     /// flows (or for their saves).
-    quit_prompt: Option<QuitPrompt>,
-    /// The unsaved flows were asked about for this quit.
-    quit_checked: bool,
+    quit_gate: QuitGate,
+}
+
+/// Whether a quit may go on: open workspaces with unsaved items are asked
+/// about first ([`QuitPrompt`]), once per quit.
+#[derive(Debug, Default)]
+struct QuitGate {
+    prompt: Option<QuitPrompt>,
+    /// The unsaved items were asked about for this quit.
+    checked: bool,
+}
+
+impl QuitGate {
+    /// A quit request: whether it goes on now. `rows` counts each open
+    /// workspace's unsaved items now; it runs only when the gate asks.
+    fn allows(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<QuitRow>) -> bool {
+        if self.prompt.is_some() {
+            return false;
+        }
+        if self.checked || stopping {
+            return true;
+        }
+        self.prompt = QuitPrompt::new(rows());
+        self.prompt.is_none()
+    }
+
+    /// The saves that ended: whether the quit goes on now.
+    fn feed(&mut self, saves: &[Event]) -> bool {
+        let Some(prompt) = &mut self.prompt else {
+            return false;
+        };
+        let mut proceed = false;
+        for event in saves {
+            proceed |= prompt.on_event(event) == PromptStep::Proceed;
+        }
+        self.step(if proceed {
+            PromptStep::Proceed
+        } else {
+            PromptStep::Stay
+        })
+    }
+
+    /// A choice in the prompt (its commands go to `out`): whether the quit
+    /// goes on now.
+    fn choose(&mut self, choice: PromptChoice, out: &mut Vec<Command>) -> bool {
+        let Some(prompt) = &mut self.prompt else {
+            return false;
+        };
+        let step = prompt.choose(choice, out);
+        self.step(step)
+    }
+
+    fn step(&mut self, step: PromptStep) -> bool {
+        match step {
+            PromptStep::Stay => false,
+            PromptStep::Proceed => {
+                self.prompt = None;
+                self.checked = true;
+                true
+            }
+            PromptStep::Cancelled => {
+                self.prompt = None;
+                false
+            }
+        }
+    }
+}
+
+/// Each open workspace's unsaved counts, counted now by `counts` (`None`
+/// when a count failed: the quit prompt asks about it).
+fn unsaved_rows(
+    counts: impl Fn(&str) -> Option<aemu_core::UnsavedCounts>,
+    links: &BTreeMap<String, workspace::WorkspaceLink>,
+) -> Vec<QuitRow> {
+    links
+        .iter()
+        .map(|(device, link)| QuitRow {
+            device: device.clone(),
+            name: link.name.clone(),
+            flows: counts(device).map(|c| c.flows),
+        })
+        .collect()
 }
 
 /// The keystore the core gets: owner-only files in `keys_dir`, in front of
@@ -239,8 +318,7 @@ impl App {
             memory_keystore: choice == KeyStoreChoice::Memory,
             ui_store,
             workspaces_dir,
-            quit_prompt: None,
-            quit_checked: false,
+            quit_gate: QuitGate::default(),
         };
         app.send(Command::RefreshComponents);
         app.send(Command::Workspace(WorkspaceCommand::List));
@@ -514,20 +592,19 @@ impl App {
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
-        if self.quit_prompt.is_some() {
-            return;
-        }
-        // Unsaved flows of an open workspace are asked about first
+        // Unsaved items of an open workspace are asked about first
         // (counted now).
-        if !self.quit_checked && !self.state.quit.is_stopping() && !self.state.quit.is_ready() {
-            let rows = self.unsaved_rows();
-            if let Some(prompt) = QuitPrompt::new(rows) {
-                self.quit_prompt = Some(prompt);
-                self.library_hidden = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                return;
-            }
+        let stopping = self.state.quit.is_stopping() || self.state.quit.is_ready();
+        let probe = self.core.unsaved_probe();
+        let links = &self.state.links;
+        if !self
+            .quit_gate
+            .allows(stopping, || unsaved_rows(|d| probe.counts(d), links))
+        {
+            self.library_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
         }
         let mut notes = vec![];
         for w in self.windows.values() {
@@ -546,62 +623,34 @@ impl App {
         }
     }
 
-    /// Each open workspace's unsaved counts, counted now.
-    fn unsaved_rows(&self) -> Vec<QuitRow> {
-        let probe = self.core.unsaved_probe();
-        self.state
-            .links
-            .iter()
-            .map(|(device, link)| QuitRow {
-                device: device.clone(),
-                name: link.name.clone(),
-                flows: probe.counts(device).map_or(0, |c| c.flows),
-            })
-            .collect()
-    }
-
     /// Hands the saves that ended to the quit prompt; the quit goes on once
     /// they are all done.
     fn feed_quit_prompt(&mut self, ctx: &egui::Context) {
         let saves = std::mem::take(&mut self.state.workspace_saves);
-        let Some(prompt) = &mut self.quit_prompt else {
+        if saves.is_empty() || self.quit_gate.prompt.is_none() {
             return;
-        };
-        let mut proceed = false;
-        for event in &saves {
-            proceed |= prompt.on_event(event) == PromptStep::Proceed;
         }
-        if !saves.is_empty() {
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        }
-        if proceed {
-            self.quit_prompt = None;
-            self.quit_checked = true;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        if self.quit_gate.feed(&saves) {
             self.request_quit(ctx);
         }
     }
 
     /// The quit prompt about the workspaces' unsaved flows.
     fn show_quit_prompt(&mut self, ctx: &egui::Context) {
-        let Some(prompt) = &mut self.quit_prompt else {
+        let Some(prompt) = &self.quit_gate.prompt else {
             return;
         };
         let Some(choice) = workspace::quit_prompt_ui(ctx, prompt) else {
             return;
         };
         let mut out = vec![];
-        let step = prompt.choose(choice, &mut out);
+        let proceed = self.quit_gate.choose(choice, &mut out);
         for command in out {
             self.send(command);
         }
-        match step {
-            PromptStep::Stay => {}
-            PromptStep::Proceed => {
-                self.quit_prompt = None;
-                self.quit_checked = true;
-                self.request_quit(ctx);
-            }
-            PromptStep::Cancelled => self.quit_prompt = None,
+        if proceed {
+            self.request_quit(ctx);
         }
     }
 
@@ -1108,6 +1157,103 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn links() -> BTreeMap<String, workspace::WorkspaceLink> {
+        ["a", "b"]
+            .into_iter()
+            .map(|d| {
+                (
+                    d.to_owned(),
+                    workspace::WorkspaceLink {
+                        id: format!("{d}123456789abcdef"),
+                        name: format!("Workspace {d}"),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn unsaved(flows: usize) -> Option<aemu_core::UnsavedCounts> {
+        Some(aemu_core::UnsavedCounts {
+            flows,
+            ..Default::default()
+        })
+    }
+
+    fn saved(device: &str, report: aemu_core::SaveReport) -> Event {
+        Event::WorkspaceSaved {
+            device: device.into(),
+            report,
+        }
+    }
+
+    #[test]
+    fn quit_rows_fail_closed_when_a_count_fails() {
+        let rows = unsaved_rows(|d| if d == "a" { None } else { unsaved(0) }, &links());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].flows, None, "a's count failed");
+        assert_eq!(rows[1].flows, Some(0));
+        let p = QuitPrompt::new(rows).expect("a is asked about");
+        assert_eq!(p.rows.len(), 1);
+    }
+
+    #[test]
+    fn quit_waits_for_the_prompt_and_every_clean_save() {
+        let links = links();
+        // Nothing unsaved: the quit goes on, and the count ran once.
+        let mut gate = QuitGate::default();
+        let calls = std::cell::Cell::new(0);
+        let count = |_: &str| {
+            calls.set(calls.get() + 1);
+            unsaved(0)
+        };
+        assert!(gate.allows(false, || unsaved_rows(count, &links)));
+        assert_eq!(calls.get(), 2);
+        // A quit already stopping isn't asked about again.
+        let mut gate = QuitGate::default();
+        assert!(gate.allows(true, || panic!("not counted")));
+        // Unsaved flows: held back until the choice.
+        let mut gate = QuitGate::default();
+        assert!(!gate.allows(false, || unsaved_rows(|_| unsaved(3), &links)));
+        assert!(gate.prompt.is_some());
+        assert!(
+            !gate.allows(false, || panic!("asked once")),
+            "a second quit waits"
+        );
+        assert!(!gate.choose(PromptChoice::Cancel, &mut vec![]));
+        assert!(gate.prompt.is_none());
+        // Save and quit: each workspace is saved; the quit waits for every
+        // Save.
+        assert!(!gate.allows(false, || unsaved_rows(|_| unsaved(3), &links)));
+        let mut out = vec![];
+        assert!(!gate.choose(PromptChoice::Save, &mut out));
+        assert_eq!(out.len(), 2);
+        assert!(!gate.feed(&[]));
+        assert!(!gate.feed(&[saved("a", Default::default())]));
+        assert!(gate.feed(&[saved("b", Default::default())]));
+        assert!(gate.prompt.is_none());
+        assert!(
+            gate.allows(false, || panic!("checked once per quit")),
+            "the quit goes on"
+        );
+        // A Save that leaves a flow streaming stops the quit until Quit
+        // anyway.
+        let mut gate = QuitGate::default();
+        assert!(!gate.allows(false, || unsaved_rows(|_| unsaved(3), &links)));
+        gate.choose(PromptChoice::Save, &mut vec![]);
+        let streaming = aemu_core::SaveReport {
+            flows_streaming: 1,
+            ..Default::default()
+        };
+        assert!(!gate.feed(&[saved("a", streaming), saved("b", Default::default())]));
+        assert!(gate.prompt.is_some(), "the prompt shows what stays unsaved");
+        assert!(!gate.allows(false, || panic!("still asking")));
+        assert!(
+            gate.choose(PromptChoice::Discard, &mut vec![]),
+            "Quit anyway"
+        );
+        assert!(gate.allows(false, || panic!("checked")));
+    }
 
     /// The file choice writes keys as files in the given folder. Only
     /// `put_new` and a read of that key are used, which never reach the

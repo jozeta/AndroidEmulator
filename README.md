@@ -265,7 +265,10 @@ and its size, with **Open read-only** (the Traffic tab shows it as an opened ses
 **Summary** (the Traffic tab's Raw capture section shows it), **Show in Finder / Explorer** and
 **Remove…**. Closing the device window, or quitting, with unsaved flows asks first: **Save and close**
 (or **Save and quit**) waits for the Save and stays open with the error if it fails; **Close without
-saving** (or **Quit without saving**) and **Cancel** do what they say. Without a workspace, the tab
+saving** (or **Quit without saving**) and **Cancel** do what they say. If the unsaved items can't be
+counted, it asks anyway. When the Save leaves something unsaved (a flow still streaming, a trace still
+recording, a capture still being written, or items that didn't fit), the window stays: the prompt
+lists them, for each workspace at quit, and offers **Close anyway** (or **Quit anyway**) and **Cancel**. Without a workspace, the tab
 offers **New workspace from this device…** and **Open a workspace…** (the library). **Advanced**
 (collapsed) lists the settings the workspace recorded (device, start snapshot, certificate, proxy,
 rules, Intercept), **Add traffic file…** (adds a `.aemutraffic` file as a recording, after checking

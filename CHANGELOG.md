@@ -32,7 +32,11 @@ All notable changes to AndroidEmulator are listed here, newest first.
   device…** and **Open a workspace…**.
 - Closing a device window or quitting with unsaved flows in a workspace asks first: **Save and
   close** / **Save and quit** (waits for the Save; an error keeps the window or stops the quit),
-  **Close without saving** / **Quit without saving**, or **Cancel**. The count is taken at that moment.
+  **Close without saving** / **Quit without saving**, or **Cancel**. The count is taken at that moment;
+  when it can't be taken, the prompt still asks. A Save that leaves anything unsaved (flows still
+  streaming, traces still recording, captures still being written, or items that didn't fit) doesn't
+  close or quit: the prompt lists what stays unsaved, per workspace, with **Close anyway** / **Quit
+  anyway** and **Cancel**.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,

@@ -1157,6 +1157,70 @@ mod tests {
         }
     }
 
+    /// The Workspace tab's Frida plan: each reason it can't run, in order.
+    #[test]
+    fn plan_availability_names_each_reason() {
+        let tab = |v: Option<FridaView>| {
+            let mut t = FridaTab::default();
+            if let Some(v) = v {
+                t.on_view(v);
+            }
+            t
+        };
+        let ready = || Some(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![]));
+        let research = DeviceKind::Research;
+        // Play Store comes first, even with everything else ready.
+        assert_eq!(
+            tab(ready()).plan_availability(DeviceKind::PlayStore, true),
+            Err(FRIDA_NEEDS_ROOT.to_owned())
+        );
+        assert_eq!(
+            tab(ready()).plan_availability(research, false),
+            Err("Start the device first".to_owned())
+        );
+        let mut unsupported = view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![]);
+        unsupported.support = Err("Frida has no Android build for mips.\u{202e}".into());
+        let why = tab(Some(unsupported))
+            .plan_availability(research, true)
+            .unwrap_err();
+        assert!(
+            why.starts_with("Frida has no Android build for mips."),
+            "{why}"
+        );
+        assert!(!why.contains('\u{202e}'), "plain text");
+        assert_eq!(
+            tab(Some(view(None, ServerHealth::Stopped, vec![]))).plan_availability(research, true),
+            Err(format!("{NOT_DOWNLOADED} (in the Frida tab)"))
+        );
+        assert_eq!(
+            tab(None).plan_availability(research, true),
+            Err(format!("{NOT_DOWNLOADED} (in the Frida tab)")),
+            "no view yet"
+        );
+        let full: Vec<RunView> = (0..MAX_RUNS_PER_DEVICE as u64)
+            .map(|i| run(i, RunKind::Unpin, FridaRunState::Running))
+            .collect();
+        assert_eq!(
+            tab(Some(view(Some(FRIDA_VERSION), ServerHealth::Stopped, full)))
+                .plan_availability(research, true),
+            Err(TOO_MANY.to_owned())
+        );
+        // Ended runs don't count.
+        let ended: Vec<RunView> = (0..MAX_RUNS_PER_DEVICE as u64)
+            .map(|i| run(i, RunKind::Unpin, FridaRunState::Ended("done".into())))
+            .collect();
+        assert_eq!(
+            tab(Some(view(
+                Some(FRIDA_VERSION),
+                ServerHealth::Stopped,
+                ended
+            )))
+            .plan_availability(research, true),
+            Ok(())
+        );
+        assert_eq!(tab(ready()).plan_availability(research, true), Ok(()));
+    }
+
     #[test]
     fn play_store_shows_reason_and_no_buttons() {
         let mut b = Bench::new(DeviceKind::PlayStore);

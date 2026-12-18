@@ -940,14 +940,65 @@ mod tests {
         }
     }
 
+    /// A finished flow of `DEV` in the live store.
+    fn add_flow(core: &SharedCore, path: &str) {
+        use aemu_proxy::{FlowState, NewFlow, Origin, Protocol, Transport};
+        let live = core.proxy.live_store();
+        let id = live.begin(
+            NewFlow {
+                started: time::OffsetDateTime::now_utc(),
+                device: DEV.into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "example.com".into(),
+                path: path.into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: Origin::Device,
+            },
+            vec![],
+        );
+        live.respond(id, 200, vec![]);
+        live.finish(id, FlowState::Complete);
+    }
+
     #[tokio::test]
     async fn unsaved_now_counts_without_the_throttle() {
-        let (_dir, core, id, _events) = fx();
+        let (_dir, core, id, events) = fx();
         assert_eq!(unsaved_now(&core, DEV), None, "no workspace open");
         let epoch = core.proxy.live_store().version().0;
         core.open_workspaces
             .open(&core.workspaces, DEV, &id, epoch)
             .unwrap();
         assert_eq!(unsaved_now(&core, DEV), Some(UnsavedCounts::default()));
+        let sent = || -> Vec<usize> {
+            events
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::WorkspaceUnsaved { device, counts } if device == DEV => {
+                        Some(counts.flows)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // The first change is sent at once; the next one waits a second.
+        add_flow(&core, "/a");
+        parts::flows_changed(&core);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(sent(), [1]);
+        add_flow(&core, "/b");
+        parts::flows_changed(&core);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            sent(),
+            [0usize; 0],
+            "throttled: the last event still says 1"
+        );
+        // The probe counts now, past the throttle.
+        assert_eq!(unsaved_now(&core, DEV).map(|c| c.flows), Some(2));
+        let probe = crate::UnsavedProbe(std::sync::Arc::downgrade(&core));
+        assert_eq!(probe.counts(DEV).map(|c| c.flows), Some(2));
     }
 }

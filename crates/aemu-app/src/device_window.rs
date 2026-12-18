@@ -2988,12 +2988,18 @@ mod tests {
     /// A window of device `d` (stopped) with workspace "Bank app" open
     /// and `flows` unsaved, counted by its probe (which counts the calls).
     fn linked_window(flows: usize) -> (DeviceWindow, Arc<Mutex<usize>>) {
+        linked_window_counting(Some(flows))
+    }
+
+    /// [`linked_window`] whose probe answers `flows` (`None`: the count
+    /// failed).
+    fn linked_window_counting(flows: Option<usize>) -> (DeviceWindow, Arc<Mutex<usize>>) {
         let calls = Arc::new(Mutex::new(0));
         let counted = calls.clone();
         let probe: UnsavedProbe = Arc::new(move |device: &str| {
             assert_eq!(device, "d");
             *counted.lock().unwrap() += 1;
-            Some(aemu_core::UnsavedCounts {
+            flows.map(|flows| aemu_core::UnsavedCounts {
                 flows,
                 ..Default::default()
             })
@@ -3044,7 +3050,7 @@ mod tests {
         {
             let st = lock(&w.state);
             assert!(st.asking_close);
-            assert_eq!(st.close_prompt.as_ref().map(|p| p.flows), Some(3));
+            assert_eq!(st.close_prompt.as_ref().map(|p| p.flows), Some(Some(3)));
         }
         assert!(
             !out.iter()
@@ -3128,6 +3134,79 @@ mod tests {
         });
         pass(&ctx, &w, vec![]);
         assert!(w.is_closed());
+    }
+
+    #[test]
+    fn save_and_close_stays_when_flows_are_still_streaming() {
+        let ctx = Context::default();
+        let (w, _) = linked_window(3);
+        close_pass(&ctx, &w);
+        crate::workspaces::testing::click(&ctx, workspace::SAVE_AND_CLOSE, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        w.workspace_event(&aemu_core::Event::WorkspaceSaved {
+            device: "d".into(),
+            report: aemu_core::SaveReport {
+                part: Some("t-20261217-110000".into()),
+                flows: 2,
+                flows_streaming: 1,
+                ..Default::default()
+            },
+        });
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_closed(), "a streaming flow would be lost");
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s == "1 flow still streaming stays unsaved"),
+            "{t:?}"
+        );
+        // Close anyway: the window goes.
+        crate::workspaces::testing::click(&ctx, workspace::CLOSE_ANYWAY, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(w.is_closed());
+        // Cancel instead: it stays, and asks again next time.
+        let ctx = Context::default();
+        let (w, calls) = linked_window(3);
+        close_pass(&ctx, &w);
+        crate::workspaces::testing::click(&ctx, workspace::SAVE_AND_CLOSE, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        w.workspace_event(&aemu_core::Event::WorkspaceSaved {
+            device: "d".into(),
+            report: aemu_core::SaveReport {
+                traces_recording: 1,
+                ..Default::default()
+            },
+        });
+        pass(&ctx, &w, vec![]);
+        crate::workspaces::testing::click(&ctx, workspace::CANCEL, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(!w.is_closed());
+        assert!(lock(&w.state).close_prompt.is_none());
+        close_pass(&ctx, &w);
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn close_asks_when_the_count_fails() {
+        let ctx = Context::default();
+        let (w, _) = linked_window_counting(None);
+        let (_, output) = close_pass(&ctx, &w);
+        assert!(cancels_close(&output));
+        assert!(!w.is_closed(), "fails closed");
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s.starts_with(&format!("Bank app: {}", workspace::COULDNT_COUNT))),
+            "{t:?}"
+        );
     }
 
     #[test]

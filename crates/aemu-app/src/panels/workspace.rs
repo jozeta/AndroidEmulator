@@ -22,7 +22,7 @@ use aemu_core::{
     WorkspaceOrigin,
 };
 use egui::{CollapsingHeader, Modal, RichText, ScrollArea, TextEdit, Ui};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,9 @@ pub const CLOSE_WITHOUT_SAVING: &str = "Close without saving";
 pub const SAVE_AND_QUIT: &str = "Save and quit";
 pub const QUIT_WITHOUT_SAVING: &str = "Quit without saving";
 pub const CANCEL: &str = "Cancel";
+pub const CLOSE_ANYWAY: &str = "Close anyway";
+pub const QUIT_ANYWAY: &str = "Quit anyway";
+pub const COULDNT_COUNT: &str = "Couldn't count unsaved items";
 /// Shown under the notes when they reached [`MAX_NOTES_BYTES`].
 pub const NOTES_CUT: &str = "Notes are limited to 256 KiB; the text past that was cut.";
 const NOTES_HINT: &str = "Plain text, saved as you type. Only this computer has it until you \
@@ -866,7 +869,11 @@ fn advanced_section(
 pub struct ClosePrompt {
     /// The workspace's name (untrusted).
     pub name: String,
-    pub flows: usize,
+    /// `None`: the count failed (the prompt asks anyway).
+    pub flows: Option<usize>,
+    /// What the Save left unsaved (its result lines); the window stays
+    /// until "Close anyway" or Cancel.
+    pub left: Vec<String>,
     /// "Save and close" was chosen; the Save runs.
     pub saving: bool,
     /// Why the Save failed (plain text); the window stays.
@@ -896,13 +903,14 @@ pub enum PromptStep {
 
 impl ClosePrompt {
     /// The prompt for a close with `counts` unsaved (counted now), or none
-    /// when no flow would be lost.
+    /// when no flow would be lost. A count that failed (`None`) asks.
     pub fn for_counts(link: Option<&WorkspaceLink>, counts: Option<UnsavedCounts>) -> Option<Self> {
         let link = link?;
-        let flows = counts.map_or(0, |c| c.flows);
-        (flows > 0).then(|| ClosePrompt {
+        let flows = counts.map(|c| c.flows);
+        (flows != Some(0)).then(|| ClosePrompt {
             name: link.name.clone(),
             flows,
+            left: vec![],
             saving: false,
             error: None,
         })
@@ -919,6 +927,7 @@ impl ClosePrompt {
                 if !self.saving {
                     self.saving = true;
                     self.error = None;
+                    self.left.clear();
                     out.push(Command::Workspace(WorkspaceCommand::Save {
                         device: device.to_owned(),
                     }));
@@ -930,20 +939,23 @@ impl ClosePrompt {
         }
     }
 
-    /// A core event: the window closes on this device's Save, and stays
-    /// with the error when it failed.
+    /// A core event: the window closes on this device's clean Save; it
+    /// stays with the error when the Save failed, and with the Save's lines
+    /// when it left anything unsaved.
     pub fn on_event(&mut self, device: &str, event: &Event) -> PromptStep {
         match event {
-            Event::WorkspaceSaved { device: d, .. } if d == device && self.saving => {
+            Event::WorkspaceSaved { device: d, report } if d == device && self.saving => {
                 self.saving = false;
-                PromptStep::Proceed
+                if left_unsaved(report) {
+                    self.left = save_result_lines(report);
+                    PromptStep::Stay
+                } else {
+                    PromptStep::Proceed
+                }
             }
             Event::WorkspaceSaveFailed { device: d, error } if d == device && self.saving => {
                 self.saving = false;
-                self.error = Some(plain(
-                    &format!("{} {}", error.title, error.next_step),
-                    ERROR_CHARS,
-                ));
+                self.error = Some(plain(&error_text(error), ERROR_CHARS));
                 PromptStep::Stay
             }
             _ => PromptStep::Stay,
@@ -951,37 +963,88 @@ impl ClosePrompt {
     }
 }
 
-/// The close prompt's modal; the choice made in this pass.
-pub fn close_prompt_ui(ctx: &egui::Context, id: &str, p: &ClosePrompt) -> Option<PromptChoice> {
+/// Whether a Save left anything unsaved: flows still streaming, traces
+/// still recording or captures still being written (for the next Save),
+/// and traces or captures that didn't fit.
+pub fn left_unsaved(r: &SaveReport) -> bool {
+    r.flows_streaming
+        + r.traces_recording
+        + r.captures_busy
+        + r.captures_left_out
+        + r.traces_left_out
+        > 0
+}
+
+/// A failed Save's text: its title, then its next step when it has one.
+fn error_text(e: &aemu_core::UserError) -> String {
+    if e.next_step.is_empty() {
+        e.title.clone()
+    } else {
+        format!("{} {}", e.title, e.next_step)
+    }
+}
+
+/// The close prompt's contents; the choice made in this pass.
+pub fn close_prompt_body(ui: &mut Ui, p: &ClosePrompt) -> Option<PromptChoice> {
     let mut choice = None;
-    let modal = Modal::new(egui::Id::unique(("workspace-close", id))).show(ctx, |ui| {
-        ui.set_max_width(380.0);
-        ui.heading("Save the workspace first?");
+    ui.set_max_width(380.0);
+    let name = plain(&p.name, NAME_CHARS);
+    if !p.left.is_empty() {
+        ui.heading("Not everything was saved");
         ui.label(format!(
-            "{}: {} not saved. Closing the window ends the workspace's link to this device.",
-            plain(&p.name, NAME_CHARS),
-            count(p.flows, "flow", "flows")
+            "{name}: closing the window ends the workspace's link to this device, \
+             and these stay unsaved."
         ));
-        if let Some(e) = &p.error {
-            let color = crate::theme::palette_of(ui).bad_text;
-            ui.add(egui::Label::new(RichText::new(e.as_str()).color(color)).wrap());
+        for line in &p.left {
+            ui.label(line.as_str());
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            let label = if p.saving { SAVING } else { SAVE_AND_CLOSE };
-            if primary_button(ui, !p.saving, label).clicked() {
-                choice = Some(PromptChoice::Save);
-            }
-            if ui
-                .add_enabled(!p.saving, egui::Button::new(CLOSE_WITHOUT_SAVING))
-                .clicked()
-            {
+            if ui.button(CLOSE_ANYWAY).clicked() {
                 choice = Some(PromptChoice::Discard);
             }
             if ui.button(CANCEL).clicked() {
                 choice = Some(PromptChoice::Cancel);
             }
         });
+        return choice;
+    }
+    ui.heading("Save the workspace first?");
+    let what = match p.flows {
+        Some(n) => format!("{} not saved", count(n, "flow", "flows")),
+        None => COULDNT_COUNT.to_owned(),
+    };
+    ui.label(format!(
+        "{name}: {what}. Closing the window ends the workspace's link to this device."
+    ));
+    if let Some(e) = &p.error {
+        let color = crate::theme::palette_of(ui).bad_text;
+        ui.add(egui::Label::new(RichText::new(e.as_str()).color(color)).wrap());
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let label = if p.saving { SAVING } else { SAVE_AND_CLOSE };
+        if primary_button(ui, !p.saving, label).clicked() {
+            choice = Some(PromptChoice::Save);
+        }
+        if ui
+            .add_enabled(!p.saving, egui::Button::new(CLOSE_WITHOUT_SAVING))
+            .clicked()
+        {
+            choice = Some(PromptChoice::Discard);
+        }
+        if ui.button(CANCEL).clicked() {
+            choice = Some(PromptChoice::Cancel);
+        }
+    });
+    choice
+}
+
+/// The close prompt's modal; the choice made in this pass.
+pub fn close_prompt_ui(ctx: &egui::Context, id: &str, p: &ClosePrompt) -> Option<PromptChoice> {
+    let mut choice = None;
+    let modal = Modal::new(egui::Id::unique(("workspace-close", id))).show(ctx, |ui| {
+        choice = close_prompt_body(ui, p);
     });
     if choice.is_none() && modal.should_close() && !p.saving {
         choice = Some(PromptChoice::Cancel);
@@ -995,7 +1058,8 @@ pub struct QuitRow {
     pub device: String,
     /// The workspace's name (untrusted).
     pub name: String,
-    pub flows: usize,
+    /// `None`: the count failed (the prompt asks anyway).
+    pub flows: Option<usize>,
 }
 
 /// The quit prompt: the workspaces with unsaved flows, and the saves that
@@ -1007,16 +1071,21 @@ pub struct QuitPrompt {
     pub waiting: BTreeSet<String>,
     /// Why a Save failed (plain text): the quit stops.
     pub error: Option<String>,
+    /// Per device, what its Save left unsaved (its result lines): the quit
+    /// stops until "Quit anyway" or Cancel.
+    pub left: BTreeMap<String, Vec<String>>,
 }
 
 impl QuitPrompt {
-    /// The prompt for `rows`, or none when nothing would be lost.
+    /// The prompt for `rows`, or none when nothing would be lost. A row
+    /// whose count failed (`None`) is asked about.
     pub fn new(rows: Vec<QuitRow>) -> Option<QuitPrompt> {
-        let rows: Vec<QuitRow> = rows.into_iter().filter(|r| r.flows > 0).collect();
+        let rows: Vec<QuitRow> = rows.into_iter().filter(|r| r.flows != Some(0)).collect();
         (!rows.is_empty()).then_some(QuitPrompt {
             rows,
             waiting: BTreeSet::new(),
             error: None,
+            left: BTreeMap::new(),
         })
     }
 
@@ -1029,6 +1098,7 @@ impl QuitPrompt {
             PromptChoice::Save => {
                 if !self.saving() {
                     self.error = None;
+                    self.left.clear();
                     for r in &self.rows {
                         self.waiting.insert(r.device.clone());
                         out.push(Command::Workspace(WorkspaceCommand::Save {
@@ -1043,12 +1113,16 @@ impl QuitPrompt {
         }
     }
 
-    /// A Save's outcome: the quit goes on once every Save is done; an error
-    /// stops it and shows (the other saves still end on their own).
+    /// A Save's outcome: the quit goes on once every Save is done and
+    /// clean; an error, or a Save that left anything unsaved, stops it and
+    /// shows (the other saves still end on their own).
     pub fn on_event(&mut self, event: &Event) -> PromptStep {
         match event {
-            Event::WorkspaceSaved { device, .. } if self.waiting.remove(device) => {
-                if self.waiting.is_empty() && self.error.is_none() {
+            Event::WorkspaceSaved { device, report } if self.waiting.remove(device) => {
+                if left_unsaved(report) {
+                    self.left.insert(device.clone(), save_result_lines(report));
+                }
+                if self.waiting.is_empty() && self.error.is_none() && self.left.is_empty() {
                     PromptStep::Proceed
                 } else {
                     PromptStep::Stay
@@ -1061,7 +1135,7 @@ impl QuitPrompt {
                     .find(|r| r.device == *device)
                     .map_or_else(String::new, |r| plain(&r.name, NAME_CHARS));
                 self.error = Some(plain(
-                    &format!("{name}: {} {}", error.title, error.next_step),
+                    &format!("{name}: {}", error_text(error)),
                     ERROR_CHARS,
                 ));
                 PromptStep::Stay
@@ -1073,17 +1147,40 @@ impl QuitPrompt {
 
 /// A quit row's line: "Bank app: 120 flows not saved".
 pub fn quit_line(r: &QuitRow) -> String {
-    format!(
-        "{}: {} not saved",
-        plain(&r.name, NAME_CHARS),
-        count(r.flows, "flow", "flows")
-    )
+    let name = plain(&r.name, NAME_CHARS);
+    match r.flows {
+        Some(n) => format!("{name}: {} not saved", count(n, "flow", "flows")),
+        None => format!("{name}: {COULDNT_COUNT}"),
+    }
 }
 
 /// The quit prompt's contents; the choice made in this pass.
 pub fn quit_prompt_body(ui: &mut Ui, p: &QuitPrompt) -> Option<PromptChoice> {
     let mut choice = None;
     ui.set_max_width(400.0);
+    if !p.left.is_empty() && !p.saving() {
+        ui.heading("Not everything was saved");
+        ui.label("Quitting ends each workspace's link, and these stay unsaved.");
+        for r in &p.rows {
+            for line in p.left.get(&r.device).into_iter().flatten() {
+                ui.label(format!("{}: {line}", plain(&r.name, NAME_CHARS)));
+            }
+        }
+        if let Some(e) = &p.error {
+            let color = crate::theme::palette_of(ui).bad_text;
+            ui.add(egui::Label::new(RichText::new(e.as_str()).color(color)).wrap());
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(QUIT_ANYWAY).clicked() {
+                choice = Some(PromptChoice::Discard);
+            }
+            if ui.button(CANCEL).clicked() {
+                choice = Some(PromptChoice::Cancel);
+            }
+        });
+        return choice;
+    }
     ui.heading("Save the workspaces first?");
     for r in &p.rows {
         ui.label(quit_line(r));
@@ -1635,7 +1732,11 @@ pub mod tests {
 
     #[test]
     fn close_with_unsaved_asks() {
-        assert_eq!(ClosePrompt::for_counts(Some(&link()), None), None);
+        assert_eq!(
+            ClosePrompt::for_counts(Some(&link()), None).map(|p| p.flows),
+            Some(None),
+            "a failed count asks"
+        );
         assert_eq!(
             ClosePrompt::for_counts(Some(&link()), Some(UnsavedCounts::default())),
             None,
@@ -1647,7 +1748,7 @@ pub mod tests {
         };
         assert_eq!(ClosePrompt::for_counts(None, Some(counts)), None);
         let mut p = ClosePrompt::for_counts(Some(&link()), Some(counts)).unwrap();
-        assert_eq!(p.flows, 3);
+        assert_eq!(p.flows, Some(3));
         let mut out = vec![];
         assert_eq!(
             p.choose(PromptChoice::Discard, DEV, &mut out),
@@ -1708,17 +1809,17 @@ pub mod tests {
             QuitRow {
                 device: "a".into(),
                 name: "Bank app".into(),
-                flows: 120,
+                flows: Some(120),
             },
             QuitRow {
                 device: "b".into(),
                 name: "Shop app".into(),
-                flows: 1,
+                flows: Some(1),
             },
             QuitRow {
                 device: "c".into(),
                 name: "Saved app".into(),
-                flows: 0,
+                flows: Some(0),
             },
         ]
     }
@@ -1773,5 +1874,208 @@ pub mod tests {
             p.choose(PromptChoice::Discard, &mut vec![]),
             PromptStep::Proceed
         );
+    }
+
+    /// A Save that left one flow streaming.
+    fn streaming() -> SaveReport {
+        SaveReport {
+            part: Some("t-20261217-110000".into()),
+            flows: 2,
+            flows_streaming: 1,
+            ..SaveReport::default()
+        }
+    }
+
+    /// One report per kind of item a Save leaves unsaved.
+    fn leftovers() -> Vec<SaveReport> {
+        let one = SaveReport::default;
+        vec![
+            streaming(),
+            SaveReport {
+                traces_recording: 1,
+                ..one()
+            },
+            SaveReport {
+                captures_busy: 1,
+                ..one()
+            },
+            SaveReport {
+                captures_left_out: 1,
+                ..one()
+            },
+            SaveReport {
+                traces_left_out: 1,
+                ..one()
+            },
+        ]
+    }
+
+    fn saving_close_prompt() -> ClosePrompt {
+        let counts = UnsavedCounts {
+            flows: 3,
+            ..UnsavedCounts::default()
+        };
+        let mut p = ClosePrompt::for_counts(Some(&link()), Some(counts)).unwrap();
+        p.choose(PromptChoice::Save, DEV, &mut vec![]);
+        p
+    }
+
+    #[test]
+    fn save_and_close_stays_when_the_save_left_items() {
+        let mut p = saving_close_prompt();
+        let saved = Event::WorkspaceSaved {
+            device: DEV.into(),
+            report: streaming(),
+        };
+        assert_eq!(p.on_event(DEV, &saved), PromptStep::Stay);
+        assert!(!p.saving);
+        assert_eq!(
+            p.left,
+            ["Saved 2 flows.", "1 flow still streaming stays unsaved"]
+        );
+        let ctx = egui::Context::default();
+        let t = texts(&ctx, |ui| {
+            close_prompt_body(ui, &p);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s == "1 flow still streaming stays unsaved"),
+            "{t:?}"
+        );
+        assert!(t.iter().any(|s| s == CLOSE_ANYWAY), "{t:?}");
+        assert!(t.iter().any(|s| s == CANCEL));
+        assert!(
+            !t.iter()
+                .any(|s| s == SAVE_AND_CLOSE || s == CLOSE_WITHOUT_SAVING)
+        );
+        let mut out = vec![];
+        assert_eq!(
+            p.choose(PromptChoice::Discard, DEV, &mut out),
+            PromptStep::Proceed,
+            "Close anyway"
+        );
+        assert!(out.is_empty());
+        // Every kind of item left behind keeps the window.
+        for report in leftovers() {
+            let mut p = saving_close_prompt();
+            let saved = Event::WorkspaceSaved {
+                device: DEV.into(),
+                report: report.clone(),
+            };
+            assert_eq!(p.on_event(DEV, &saved), PromptStep::Stay, "{report:?}");
+            assert_eq!(p.left, save_result_lines(&report));
+        }
+        // A clean Save closes.
+        let mut p = saving_close_prompt();
+        let clean = Event::WorkspaceSaved {
+            device: DEV.into(),
+            report: SaveReport {
+                part: Some("t-20261217-110000".into()),
+                flows: 3,
+                traces: 1,
+                captures: 1,
+                ..SaveReport::default()
+            },
+        };
+        assert_eq!(p.on_event(DEV, &clean), PromptStep::Proceed);
+    }
+
+    #[test]
+    fn close_prompt_asks_when_it_couldnt_count() {
+        let p = ClosePrompt::for_counts(Some(&link()), None).expect("fails closed");
+        assert_eq!(p.flows, None);
+        let ctx = egui::Context::default();
+        let t = texts(&ctx, |ui| {
+            close_prompt_body(ui, &p);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s.starts_with(&format!("Bank app: {COULDNT_COUNT}"))),
+            "{t:?}"
+        );
+        assert!(!t.iter().any(|s| s.contains("0 flows")), "{t:?}");
+        assert!(t.iter().any(|s| s == SAVE_AND_CLOSE));
+        // No link: nothing to ask about.
+        assert_eq!(ClosePrompt::for_counts(None, None), None);
+    }
+
+    #[test]
+    fn save_and_quit_stays_when_a_save_left_items() {
+        let mut p = QuitPrompt::new(rows()).unwrap();
+        p.choose(PromptChoice::Save, &mut vec![]);
+        let saved = |device: &str, report: SaveReport| Event::WorkspaceSaved {
+            device: device.into(),
+            report,
+        };
+        assert_eq!(p.on_event(&saved("a", streaming())), PromptStep::Stay);
+        assert_eq!(
+            p.on_event(&saved("b", SaveReport::default())),
+            PromptStep::Stay,
+            "a's flow is still streaming"
+        );
+        assert!(!p.saving());
+        assert_eq!(
+            p.left.get("a").map(Vec::as_slice),
+            Some(
+                &[
+                    "Saved 2 flows.".to_owned(),
+                    "1 flow still streaming stays unsaved".to_owned()
+                ][..]
+            )
+        );
+        assert!(!p.left.contains_key("b"), "b's Save was clean");
+        let ctx = egui::Context::default();
+        let t = texts(&ctx, |ui| {
+            quit_prompt_body(ui, &p);
+        });
+        assert!(
+            t.iter()
+                .any(|s| s == "Bank app: 1 flow still streaming stays unsaved"),
+            "{t:?}"
+        );
+        assert!(t.iter().any(|s| s == QUIT_ANYWAY), "{t:?}");
+        assert!(t.iter().any(|s| s == CANCEL));
+        assert!(
+            !t.iter()
+                .any(|s| s == SAVE_AND_QUIT || s == QUIT_WITHOUT_SAVING)
+        );
+        assert_eq!(
+            p.choose(PromptChoice::Discard, &mut vec![]),
+            PromptStep::Proceed,
+            "Quit anyway"
+        );
+        // Every kind of item left behind stops the quit.
+        for report in leftovers() {
+            let mut p = QuitPrompt::new(rows()).unwrap();
+            p.choose(PromptChoice::Save, &mut vec![]);
+            assert_eq!(p.on_event(&saved("b", report.clone())), PromptStep::Stay);
+            assert_eq!(
+                p.on_event(&saved("a", SaveReport::default())),
+                PromptStep::Stay,
+                "{report:?}"
+            );
+        }
+        // Clean saves quit.
+        let mut p = QuitPrompt::new(rows()).unwrap();
+        p.choose(PromptChoice::Save, &mut vec![]);
+        assert_eq!(
+            p.on_event(&saved("a", SaveReport::default())),
+            PromptStep::Stay
+        );
+        assert_eq!(
+            p.on_event(&saved("b", SaveReport::default())),
+            PromptStep::Proceed
+        );
+    }
+
+    #[test]
+    fn quit_asks_about_a_workspace_it_couldnt_count() {
+        let p = QuitPrompt::new(vec![QuitRow {
+            device: "a".into(),
+            name: "Bank app".into(),
+            flows: None,
+        }])
+        .expect("fails closed");
+        assert_eq!(quit_line(&p.rows[0]), format!("Bank app: {COULDNT_COUNT}"));
     }
 }
