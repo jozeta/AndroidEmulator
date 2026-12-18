@@ -272,6 +272,11 @@ impl Highlighter {
         self.word_keys() == other.word_keys()
     }
 
+    /// The keys of the words in use, in list order.
+    pub fn keys(&self) -> Vec<WordKey> {
+        self.slots.iter().flatten().map(|s| s.key).collect()
+    }
+
     fn word_keys(&self) -> Vec<WordKey> {
         let mut keys: Vec<WordKey> = self.slots.iter().flatten().map(|s| s.key).collect();
         keys.sort_unstable();
@@ -427,6 +432,18 @@ mod tests {
     }
 
     const EMPTY_TEXT: &str = "This regex matches empty text, so it would mark everything";
+
+    #[test]
+    fn keys_are_the_words_in_use_in_list_order() {
+        let off = HighlightWord {
+            on: false,
+            ..word("off", false, false)
+        };
+        let words = [word("b", false, false), off, word("a", false, false)];
+        let (h, _) = Highlighter::compile(&words, 1);
+        assert_eq!(h.keys(), vec![words[0].key(), words[2].key()]);
+        assert!(Highlighter::empty().keys().is_empty());
+    }
 
     #[test]
     fn same_words_ignores_colour_order_and_generation() {

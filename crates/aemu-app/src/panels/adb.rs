@@ -5,7 +5,7 @@
 
 use super::adb_complete::{PRESETS, Preset, common_prefix, complete, fill_preset};
 use super::clipboard::ClipboardView;
-use super::highlights::{clock_now, list_text, word_keys};
+use super::highlights::{clock_now, list_marks};
 use super::lines::{ONE_LINE, Row, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
@@ -42,19 +42,20 @@ fn mark_output(
     time: &str,
     except: &[WordKey],
 ) -> Option<Box<[Mark]>> {
-    if hl.is_empty() {
+    // One pass of the matcher serves the row and the list.
+    let marks = hl.marks(text);
+    if marks.is_empty() {
         return None;
     }
-    list_text(
+    list_marks(
         matches,
         hl,
         (HighlightSource::Adb, time),
-        text,
+        (text, &marks),
         except,
         || JumpTarget::Adb,
     );
-    let marks = hl.marks(text);
-    (!marks.is_empty()).then(|| marks.into_boxed_slice())
+    Some(marks.into_boxed_slice())
 }
 
 /// The candidates of the last Tab, so the next Tab can cycle through them.
@@ -318,7 +319,11 @@ impl AdbView {
         {
             return;
         }
-        let old = self.hl.as_deref().map(word_keys).unwrap_or_default();
+        let old = self
+            .hl
+            .as_deref()
+            .map(Highlighter::keys)
+            .unwrap_or_default();
         let time = clock_now();
         for row in &mut self.output {
             if let Row::Out(text, marks) = row {

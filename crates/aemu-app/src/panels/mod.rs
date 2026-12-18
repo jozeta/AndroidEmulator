@@ -640,9 +640,10 @@ impl Tools {
             .collect();
         self.matches.retain_words(&keys);
         self.logcat.buffer.matches.retain_words(&keys);
+        self.logcat.buffer.set_highlighter(&self.highlighter);
         self.adb.matches.retain_words(&keys);
         self.adb.set_highlighter(&self.highlighter);
-        self.shell.matches.retain_words(&keys);
+        self.shell.retain_words(&keys);
         self.shell.set_highlighter(&self.highlighter);
     }
 
@@ -709,13 +710,14 @@ impl Tools {
     }
 
     /// This window's own match lists (every source but Traffic).
-    fn own_matches(&self) -> [&MatchList; 4] {
-        [
+    fn own_matches(&self) -> Vec<&MatchList> {
+        let mut lists = vec![
             &self.matches,
             &self.logcat.buffer.matches,
             &self.adb.matches,
-            &self.shell.matches,
-        ]
+        ];
+        lists.extend(self.shell.lists());
+        lists
     }
 
     /// A tab's label in the strip; the Highlights tab with its count of new
@@ -731,8 +733,16 @@ impl Tools {
     pub fn highlight_status(&self) -> Vec<String> {
         let mut status = Vec::new();
         if !self.highlighter.is_empty() {
-            status.push(highlights::LOGCAT_WHEN.to_string());
-            status.push(highlights::SHELL_WHEN.to_string());
+            status.push(match self.logcat.buffer.unmatched() {
+                0 => highlights::LOGCAT_WHEN.to_string(),
+                1 => "Logcat: checking 1 line…".to_string(),
+                n => format!("Logcat: checking {n} lines…"),
+            });
+            if self.shell.sessions.iter().any(|s| s.open || s.ended)
+                || self.shell.lists().iter().any(|l| l.added() > 0)
+            {
+                status.push(highlights::SHELL_WHEN.to_string());
+            }
         }
         if !self.traffic_hl_current() {
             return status;
@@ -816,7 +826,7 @@ impl Tools {
         let mut tab = std::mem::take(&mut self.highlights);
         let status = self.highlight_status();
         let jump = {
-            let mut lists: Vec<&MatchList> = self.own_matches().to_vec();
+            let mut lists = self.own_matches();
             lists.extend(self.traffic_matches(id));
             tab.ui(ui, &lists, &status, &|t| self.gone(t), out)
         };
@@ -1306,9 +1316,13 @@ impl Tools {
             ui.ctx().request_repaint();
         }
         // The Shell's text is listed again when it changed, at most once a
-        // second.
-        if self.shell.refresh_highlights(now) {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        // second, a frame's share at a time.
+        match self.shell.refresh_highlights(now) {
+            shell::Refresh::Idle => {}
+            shell::Refresh::Working => ui.ctx().request_repaint(),
+            shell::Refresh::WaitFor(seconds) => ui
+                .ctx()
+                .request_repaint_after(Duration::from_secs_f64(seconds.max(0.0))),
         }
         let Some(kind) = self.panel else {
             return;
@@ -3475,11 +3489,43 @@ mod tests {
                     .bucket(key, HighlightSource::Logcat)
                     .is_none()
             );
+            // The new word's matching waits for the next frames.
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s.starts_with("Logcat: checking ") && s.ends_with(" lines…")),
+                "{:?}",
+                t.highlight_status()
+            );
+            texts(&mut t, "d");
             assert!(
                 t.highlight_status()
                     .iter()
                     .any(|s| s == "Logcat: matched while the panel is open")
             );
+        }
+
+        #[test]
+        fn a_word_removed_and_added_back_between_frames_lists_logcat_again() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("line 1")], 1));
+            t.apply(ToolUpdate::Logcat((0..12).map(log_line).collect()));
+            t.open(PanelKind::Logcat);
+            texts(&mut t, "d");
+            let key = word("line 1").key();
+            let count = |t: &Tools| {
+                t.logcat
+                    .buffer
+                    .matches
+                    .bucket(key, HighlightSource::Logcat)
+                    .map_or(0, |b| b.entries.len())
+            };
+            assert_eq!(count(&t), 3);
+            // Another window edits the list twice before this one draws.
+            t.set_highlights(&state(vec![], 2));
+            t.set_highlights(&state(vec![word("line 1")], 3));
+            texts(&mut t, "d");
+            assert_eq!(count(&t), 3);
         }
 
         #[test]
@@ -3490,9 +3536,7 @@ mod tests {
             t.open(PanelKind::Logcat);
             let shown = texts(&mut t, "d");
             let key = word("apple").key();
-            let entries = &t
-                .shell
-                .matches
+            let entries = &t.shell.lists()[0]
                 .bucket(key, HighlightSource::Shell)
                 .expect("listed")
                 .entries;
@@ -3510,10 +3554,38 @@ mod tests {
             // Removing the word drops the Shell's matches at once.
             t.set_highlights(&state(vec![], 2));
             assert!(
-                t.shell
-                    .matches
+                t.shell.lists()[0]
                     .bucket(key, HighlightSource::Shell)
                     .is_none()
+            );
+        }
+
+        #[test]
+        fn status_says_what_logcat_and_shell_are_doing() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("line")], 1));
+            let status = t.highlight_status();
+            assert!(
+                status.iter().any(|s| s == highlights::LOGCAT_WHEN),
+                "{status:?}"
+            );
+            // No shell session yet: nothing to say about it.
+            assert!(
+                !status.iter().any(|s| s == highlights::SHELL_WHEN),
+                "{status:?}"
+            );
+            // Lines waiting for their turn are counted.
+            t.apply(ToolUpdate::Logcat((0..12).map(log_line).collect()));
+            let status = t.highlight_status();
+            assert!(
+                status.iter().any(|s| s == "Logcat: checking 12 lines…"),
+                "{status:?}"
+            );
+            t.shell.active_mut().open = true;
+            assert!(
+                t.highlight_status()
+                    .iter()
+                    .any(|s| s == highlights::SHELL_WHEN)
             );
         }
 

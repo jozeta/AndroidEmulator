@@ -380,10 +380,27 @@ impl Terminal {
         out
     }
 
+    /// A reader of [`all_lines`](Self::all_lines) a few at a time, from a
+    /// copy of the screen as it is now (the copy is cheap; reading every
+    /// cell is what costs), so a long scrollback can be read over frames.
+    pub fn line_reader(&self) -> LineReader {
+        let screen = self.screen().clone();
+        let (rows, cols) = self.size();
+        let len = screen.scrollback_len();
+        LineReader {
+            screen,
+            rows,
+            cols,
+            len,
+            next: 0,
+        }
+    }
+
     /// The lines as the device wrote them: rows it soft-wrapped (see
     /// [`all_lines`](Self::all_lines)) joined into one text, trailing blanks
     /// cut, each with its pieces: the number of a row and the bytes of the
     /// text that row holds, in order.
+    #[cfg(test)]
     pub fn logical_lines(&self) -> Vec<LogicalLine> {
         join_wrapped(&self.all_lines_wrapped())
     }
@@ -601,6 +618,71 @@ impl Line {
             .max()
             .unwrap_or(start);
         start..end
+    }
+}
+
+/// See [`Terminal::line_reader`].
+pub struct LineReader {
+    screen: Screen,
+    rows: u16,
+    cols: u16,
+    /// Lines in the scrollback of the copy.
+    len: usize,
+    /// The number of the next line to read.
+    next: usize,
+}
+
+impl std::fmt::Debug for LineReader {
+    /// Sizes only: the screen may hold secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LineReader")
+            .field("lines", &self.total())
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+impl LineReader {
+    /// The lines there are to read.
+    pub fn total(&self) -> usize {
+        self.len + usize::from(self.rows)
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.next >= self.total()
+    }
+
+    /// The cells one line costs to read.
+    pub fn line_cost(&self) -> usize {
+        usize::from(self.cols)
+    }
+
+    /// The next lines, each with whether it wraps into the next, as many
+    /// as `cells` cells pay for (none when it pays for less than a line).
+    pub fn read(&mut self, cells: usize) -> Vec<(Line, bool)> {
+        let lines =
+            (cells / self.line_cost().max(1)).min(self.total() - self.next.min(self.total()));
+        let mut out = Vec::with_capacity(lines);
+        while out.len() < lines {
+            // A view `s` rows up shows lines `len - s ..`.
+            let s = self.len.saturating_sub(self.next);
+            self.screen.set_scrollback(s);
+            let top = self.len - s;
+            let Ok(first) = u16::try_from(self.next - top) else {
+                break;
+            };
+            for r in first..self.rows {
+                if out.len() >= lines {
+                    break;
+                }
+                out.push((
+                    line_of(&self.screen, r, self.cols),
+                    self.screen.row_wrapped(r),
+                ));
+                self.next += 1;
+            }
+        }
+        out
     }
 }
 
@@ -1285,6 +1367,29 @@ mod tests {
         let hl = highlighter(&["apple", "本"]);
         // 日 0-1, 本 2-3, space 4, é 5, x 6, space 7, apple 8-12.
         assert_eq!(t.view_marks(&hl)[0], vec![(2..4, 1), (8..13, 0)]);
+    }
+
+    #[test]
+    fn a_reader_reads_the_lines_in_pieces_from_a_copy() {
+        let mut t = Terminal::new(10, 30);
+        for i in 0..200 {
+            t.process(format!("Line {i} {}\r\n", "z".repeat(i % 40)).as_bytes());
+        }
+        let all = t.all_lines_wrapped();
+        let mut r = t.line_reader();
+        // Output after the copy changes nothing it reads.
+        t.process(b"later\r\n");
+        assert!(
+            r.read(r.line_cost() - 1).is_empty(),
+            "less than a line reads none"
+        );
+        let mut read = vec![];
+        while !r.is_done() {
+            let piece = r.read(7 * r.line_cost());
+            assert!(!piece.is_empty() && piece.len() <= 7);
+            read.extend(piece);
+        }
+        assert_eq!(read, all);
     }
 
     #[test]

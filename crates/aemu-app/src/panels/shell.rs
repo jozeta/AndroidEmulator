@@ -15,19 +15,20 @@
 //! is not shown, so it is never kept). The History menu pastes a line; it
 //! never runs one.
 
-use super::highlights::{clock_now, list_text, word_keys};
+use super::highlights::clock_now;
 use super::keys::{key_bytes, paste_bytes, text_bytes};
 use super::lines::tool;
 use super::marks::{run_background, text_on};
 use super::terminal::{
-    ContentKey, DEFAULT_BG, FRAME_BYTES, Line, MAX_QUERY_CHARS, Run, SearchState, Terminal,
-    search_budgeted, transcript_text,
+    ContentKey, DEFAULT_BG, FRAME_BYTES, Line, LineReader, MAX_QUERY_CHARS, Run, SearchState,
+    Terminal, search_budgeted, transcript_text,
 };
 use crate::theme;
 use crate::widgets::muted;
 use aemu_core::{
     Command, DeviceKind, HighlightSource, Highlighter, History, HistoryOp, JumpTarget,
-    MAX_MATCH_TEXT, MAX_SHELLS, MatchList, ShellId, ToolCommand, UserError, WordKey,
+    MAX_MATCH_TEXT, MAX_SHELLS, MatchEntry, MatchList, ShellId, Snippet, ToolCommand, UserError,
+    WordKey,
 };
 use egui::{Event, EventFilter, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::collections::HashMap;
@@ -202,6 +203,10 @@ pub struct TerminalTab {
     refresh_due: Option<f64>,
     /// How often the lines were read (for tests).
     walks: usize,
+    /// How often the lines were read for a highlight listing (for tests).
+    listings: usize,
+    /// The highlight listing of the session's lines.
+    listing: Listing,
     /// The line being typed, and the complete ones not yet taken.
     line: LineTracker,
     typed: Vec<String>,
@@ -262,6 +267,8 @@ impl TerminalTab {
             search_due: None,
             refresh_due: None,
             walks: 0,
+            listings: 0,
+            listing: Listing::default(),
             line: LineTracker::default(),
             typed: Vec::new(),
         }
@@ -748,51 +755,151 @@ pub struct ShellView {
     confirm_clear: bool,
     /// The highlight words the sessions are matched with.
     hl: Option<Arc<Highlighter>>,
-    /// The Shell matches: the last listing of every session's lines.
-    pub matches: MatchList,
     /// Matches new to a listing (not in the one before), for the badge.
     pub added: u64,
-    /// When the sessions were last listed (window time), and what each
-    /// one's text was then; `None`: list again at once.
-    listed: Option<(f64, Vec<ContentKey>)>,
     /// The marks of the rows in view, and what they were found in.
     view_marks: Option<(ViewKey, ViewMarks)>,
+    /// The work the last listing step did (for tests).
+    last_work: usize,
 }
 
-/// How often at most the sessions are listed again while their text changes.
-const LIST_EVERY: f64 = 1.0;
-/// The most text listed per listing, newest lines first (a full scrollback
-/// of every session is less; this is a backstop).
-const MAX_LISTED_BYTES: usize = 8 * 1024 * 1024;
+/// The most work a listing does per frame: cells read plus bytes matched.
+const LIST_WORK: usize = 100_000;
 
-/// Entries of `new` that `old` didn't have (the same word and snippet, as
-/// often), for the badge: a listing that replaces another counts only what
-/// came since.
-fn new_matches(old: &MatchList, new: &MatchList, words: &[WordKey]) -> u64 {
-    let entries = |list: &MatchList, word: WordKey| -> Vec<String> {
-        list.bucket(word, HighlightSource::Shell)
-            .map(|b| {
-                b.entries
-                    .iter()
-                    .map(|e| e.snippet.shown(true).text)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut count = 0u64;
-    for word in words {
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        for text in entries(old, *word) {
-            *seen.entry(text).or_default() += 1;
-        }
-        for text in entries(new, *word) {
-            match seen.get_mut(&text) {
-                Some(n) if *n > 0 => *n -= 1,
-                _ => count += 1,
+/// How often at most a session is listed again while its text changes.
+const LIST_EVERY: f64 = 1.0;
+/// What reading one cell may add to the text: its bytes (a character is at
+/// most 4); a line read is paid for with its cells and these.
+const BYTES_PER_CELL: usize = 4;
+
+/// What [`ShellView::refresh_highlights`] left to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Refresh {
+    /// Every session's listing is up to date.
+    Idle,
+    /// A listing is under way: call again next frame.
+    Working,
+    /// A session's text changed; its turn comes in this many seconds.
+    WaitFor(f64),
+}
+
+/// A session's highlight listing.
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    /// The last complete listing, the one the tab shows.
+    shown: MatchList,
+    /// What it was made from (the text and the matcher's generation), and
+    /// when (window time).
+    made: Option<(ContentKey, u64, f64)>,
+    /// A listing under way.
+    building: Option<Building>,
+}
+
+/// A listing under way: the session's lines read from a copy of its screen
+/// a frame's work at a time.
+struct Building {
+    key: ContentKey,
+    generation: u64,
+    reader: LineReader,
+    /// The start of a line that wraps into rows not read yet.
+    pending: String,
+    list: MatchList,
+    /// The times of the shown listing's entries by word and snippet: a
+    /// match listed before keeps its time and doesn't count as new.
+    before: HashMap<(WordKey, String), Vec<String>>,
+    /// The time a new match gets.
+    now: String,
+    /// Matches the shown listing didn't have.
+    new: u64,
+}
+
+impl std::fmt::Debug for Building {
+    /// Sizes only: the lines may hold secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Building")
+            .field("reader", &self.reader)
+            .field("list", &self.list)
+            .field("new", &self.new)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Building {
+    fn new(terminal: &Terminal, generation: u64, shown: &MatchList, hl: &Highlighter) -> Self {
+        let mut before: HashMap<(WordKey, String), Vec<String>> = HashMap::new();
+        for word in hl.keys() {
+            if let Some(b) = shown.bucket(word, HighlightSource::Shell) {
+                for e in &b.entries {
+                    before
+                        .entry((word, e.snippet.shown(true).text))
+                        .or_default()
+                        .push(e.time.clone());
+                }
             }
         }
+        Building {
+            key: terminal.content_key(),
+            generation,
+            reader: terminal.line_reader(),
+            pending: String::new(),
+            list: MatchList::default(),
+            before,
+            now: clock_now(),
+            new: 0,
+        }
     }
-    count
+
+    /// Reads and lists lines for at most `budget` work (cells read plus
+    /// bytes of text); returns the work done.
+    fn step(&mut self, hl: &Highlighter, budget: usize) -> usize {
+        let per_line = self.reader.line_cost() * (1 + BYTES_PER_CELL);
+        let mut used = 0;
+        while !self.reader.is_done() && budget.saturating_sub(used) >= per_line {
+            let lines = budget.saturating_sub(used) / per_line;
+            for (line, wrapped) in self.reader.read(lines * self.reader.line_cost()) {
+                used += self.reader.line_cost() + line.text.len();
+                // The matcher reads no more than this of a text.
+                if self.pending.len() < MAX_MATCH_TEXT {
+                    self.pending.push_str(&line.text);
+                }
+                if !wrapped {
+                    let text = std::mem::take(&mut self.pending);
+                    self.list_line(hl, text.trim_end_matches(' '));
+                }
+            }
+        }
+        if self.reader.is_done() && !self.pending.is_empty() {
+            let text = std::mem::take(&mut self.pending);
+            self.list_line(hl, text.trim_end_matches(' '));
+        }
+        used
+    }
+
+    fn list_line(&mut self, hl: &Highlighter, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for hit in hl.word_hits(text) {
+            let snippet = Snippet::of(text, hit.first);
+            let id = (hit.key, snippet.shown(true).text);
+            let time = match self.before.get_mut(&id).and_then(Vec::pop) {
+                Some(time) => time,
+                None => {
+                    self.new += 1;
+                    self.now.clone()
+                }
+            };
+            self.list.push(MatchEntry {
+                word: hit.key,
+                source: HighlightSource::Shell,
+                time,
+                snippet,
+                hits: hit.hits,
+                capped: hit.capped,
+                target: JumpTarget::Shell,
+            });
+        }
+    }
 }
 
 /// The pieces of `run`'s text (byte ranges) with their text colour: on a
@@ -845,10 +952,9 @@ impl Default for ShellView {
             focus_search: false,
             confirm_clear: false,
             hl: None,
-            matches: MatchList::default(),
             added: 0,
-            listed: None,
             view_marks: None,
+            last_work: 0,
         }
     }
 }
@@ -864,65 +970,105 @@ impl ShellView {
             return;
         }
         self.hl = Some(Arc::clone(hl));
-        self.listed = None;
     }
 
-    /// Lists every session's matches again when its text changed, at most
-    /// once a second (a word change lists at once). The listing replaces
-    /// the last one. True while a change waits for its turn.
-    pub fn refresh_highlights(&mut self, now: f64) -> bool {
+    /// Keeps only the matches of the words in `keys` (a word removed or
+    /// switched off goes at once).
+    pub fn retain_words(&mut self, keys: &[WordKey]) {
+        for t in &mut self.sessions {
+            t.listing.shown.retain_words(keys);
+            if let Some(b) = &mut t.listing.building {
+                b.list.retain_words(keys);
+            }
+        }
+    }
+
+    /// Lists a session's matches again when its text changed: at most once
+    /// a second (a word change lists at once), only the sessions that
+    /// changed, and over frames, at most [`LIST_WORK`] cells and bytes a
+    /// call. Each session's listing replaces its last one when complete;
+    /// only matches it didn't have count as new, and the others keep their
+    /// time.
+    pub fn refresh_highlights(&mut self, now: f64) -> Refresh {
+        self.last_work = 0;
         let Some(hl) = self.hl.clone() else {
-            return false;
+            return Refresh::Idle;
         };
-        let keys: Vec<ContentKey> = self
-            .sessions
-            .iter()
-            .map(|t| t.terminal.content_key())
-            .collect();
-        if let Some((at, listed)) = &self.listed {
-            if *listed == keys {
-                return false;
+        let generation = hl.generation();
+        let mut budget = LIST_WORK;
+        let mut state = Refresh::Idle;
+        for t in &mut self.sessions {
+            let key = t.terminal.content_key();
+            let l = &mut t.listing;
+            if l.building
+                .as_ref()
+                .is_some_and(|b| b.generation != generation)
+            {
+                l.building = None;
             }
-            if now - at < LIST_EVERY {
-                return true;
+            if l.building.is_none() {
+                match l.made {
+                    Some((k, g, _)) if k == key && g == generation => continue,
+                    Some((_, g, at)) if g == generation && now - at < LIST_EVERY => {
+                        let wait = LIST_EVERY - (now - at);
+                        state = match state {
+                            Refresh::Working => Refresh::Working,
+                            Refresh::WaitFor(w) => Refresh::WaitFor(w.min(wait)),
+                            Refresh::Idle => Refresh::WaitFor(wait),
+                        };
+                        continue;
+                    }
+                    _ => {}
+                }
+                if hl.is_empty() {
+                    l.shown = MatchList::default();
+                    l.made = Some((key, generation, now));
+                    continue;
+                }
+                t.listings += 1;
+                l.building = Some(Building::new(&t.terminal, generation, &l.shown, &hl));
+            }
+            let Some(b) = l.building.as_mut() else {
+                continue;
+            };
+            let used = b.step(&hl, budget);
+            budget = budget.saturating_sub(used);
+            self.last_work += used;
+            if b.reader.is_done() {
+                if let Some(b) = l.building.take() {
+                    self.added = self.added.saturating_add(b.new);
+                    l.shown = b.list;
+                    l.made = Some((b.key, generation, now));
+                }
+            } else {
+                state = Refresh::Working;
             }
         }
-        let mut list = MatchList::default();
-        if !hl.is_empty() {
-            let time = clock_now();
-            let mut budget = MAX_LISTED_BYTES;
-            for t in &self.sessions {
-                let lines = t.terminal.logical_lines();
-                // The newest lines while the budget lasts, listed oldest first.
-                let mut keep = 0;
-                for (text, _) in lines.iter().rev() {
-                    let cost = text.len().min(MAX_MATCH_TEXT);
-                    if cost > budget {
-                        break;
-                    }
-                    budget -= cost;
-                    keep += 1;
-                }
-                for (text, _) in lines.iter().skip(lines.len() - keep) {
-                    if !text.is_empty() {
-                        list_text(
-                            &mut list,
-                            &hl,
-                            (HighlightSource::Shell, &time),
-                            text,
-                            &[],
-                            || JumpTarget::Shell,
-                        );
+        state
+    }
+
+    /// The Shell's match lists (one per session).
+    pub fn lists(&self) -> Vec<&MatchList> {
+        self.sessions.iter().map(|t| &t.listing.shown).collect()
+    }
+
+    /// Gives every listed match the time `time` (tests).
+    #[cfg(test)]
+    fn retime_for_test(&mut self, time: &str) {
+        let Some(hl) = self.hl.clone() else { return };
+        for t in &mut self.sessions {
+            let mut list = MatchList::default();
+            for key in hl.keys() {
+                if let Some(b) = t.listing.shown.bucket(key, HighlightSource::Shell) {
+                    for e in &b.entries {
+                        let mut e = e.clone();
+                        e.time = time.to_string();
+                        list.push(e);
                     }
                 }
             }
+            t.listing.shown = list;
         }
-        self.added = self
-            .added
-            .saturating_add(new_matches(&self.matches, &list, &word_keys(&hl)));
-        self.matches = list;
-        self.listed = Some((now, keys));
-        false
     }
 
     /// Finds the highlight marks of the rows in view when the view, its
@@ -2243,16 +2389,90 @@ mod tests {
 
     fn listed(v: &ShellView, h: &Highlighter, word: u16) -> Vec<String> {
         let key = h.key(word).expect("a word");
-        v.matches
-            .bucket(key, aemu_core::HighlightSource::Shell)
-            .map(|b| {
-                b.entries
-                    .iter()
-                    .inspect(|e| assert_eq!(e.target, aemu_core::JumpTarget::Shell))
-                    .map(|e| e.snippet.shown(true).text)
-                    .collect()
-            })
-            .unwrap_or_default()
+        v.lists()
+            .into_iter()
+            .filter_map(|l| l.bucket(key, aemu_core::HighlightSource::Shell))
+            .flat_map(|b| b.entries.iter())
+            .inspect(|e| assert_eq!(e.target, aemu_core::JumpTarget::Shell))
+            .map(|e| e.snippet.shown(true).text)
+            .collect()
+    }
+
+    fn times(v: &ShellView, h: &Highlighter, word: u16) -> Vec<String> {
+        let key = h.key(word).expect("a word");
+        v.lists()
+            .into_iter()
+            .filter_map(|l| l.bucket(key, aemu_core::HighlightSource::Shell))
+            .flat_map(|b| b.entries.iter())
+            .map(|e| e.time.clone())
+            .collect()
+    }
+
+    #[test]
+    fn shell_listing_work_per_call_stays_within_budget() {
+        let mut v = ShellView::default();
+        let h = hl(&["line"], 1);
+        v.set_highlighter(&h);
+        v.active_mut().terminal.resize(50, 200);
+        for i in 0..6_000 {
+            let line = format!("{} line {i}\r\n", "y".repeat(150));
+            v.active_mut().terminal.process(line.as_bytes());
+        }
+        let mut calls = 0;
+        while v.refresh_highlights(10.0) == Refresh::Working {
+            calls += 1;
+            assert!(v.last_work <= LIST_WORK, "{} > {LIST_WORK}", v.last_work);
+            assert!(calls < 1_000, "the listing ends");
+        }
+        assert!(v.last_work <= LIST_WORK);
+        assert!(calls > 1, "a full scrollback is listed over several frames");
+        let all = listed(&v, &h, 0);
+        assert_eq!(all.len(), aemu_core::MAX_KEPT);
+        assert!(
+            all.last().unwrap().contains("line 5999"),
+            "{:?}",
+            all.last()
+        );
+    }
+
+    #[test]
+    fn a_change_in_one_session_does_not_reread_the_others() {
+        let mut v = ShellView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        v.active_mut().terminal.process(b"apple one\r\n");
+        v.add_session().expect("a second session");
+        v.sessions[1].terminal.process(b"apple two\r\n");
+        while v.refresh_highlights(10.0) == Refresh::Working {}
+        assert_eq!(listed(&v, &h, 0), ["apple one", "apple two"]);
+        let read = (v.sessions[0].listings, v.sessions[1].listings);
+        v.sessions[1].terminal.process(b"apple three\r\n");
+        while v.refresh_highlights(12.0) == Refresh::Working {}
+        assert_eq!(
+            v.sessions[0].listings, read.0,
+            "the unchanged session isn't read"
+        );
+        assert_eq!(v.sessions[1].listings, read.1 + 1);
+        assert_eq!(listed(&v, &h, 0), ["apple one", "apple two", "apple three"]);
+        assert_eq!(v.added, 3);
+    }
+
+    #[test]
+    fn a_relisted_match_keeps_its_time() {
+        let mut v = ShellView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        v.active_mut().terminal.process(b"apple one\r\n");
+        while v.refresh_highlights(10.0) == Refresh::Working {}
+        let first = times(&v, &h, 0);
+        // The time a listing gives is the clock's; mark the old one.
+        v.retime_for_test("old");
+        v.active_mut().terminal.process(b"apple two\r\n");
+        while v.refresh_highlights(12.0) == Refresh::Working {}
+        let now = times(&v, &h, 0);
+        assert_eq!(now.len(), 2);
+        assert_eq!(now[0], "old", "{first:?} -> {now:?}");
+        assert_ne!(now[1], "old");
     }
 
     #[test]
@@ -2261,27 +2481,27 @@ mod tests {
         let h = hl(&["apple"], 1);
         v.set_highlighter(&h);
         v.active_mut().terminal.process(b"an apple\r\n");
-        assert!(!v.refresh_highlights(10.0));
+        assert_eq!(v.refresh_highlights(10.0), Refresh::Idle);
         assert_eq!(listed(&v, &h, 0), ["an apple"]);
         assert_eq!(v.added, 1);
         // New output within the second waits.
         v.active_mut().terminal.process(b"apple pie\r\n");
-        assert!(v.refresh_highlights(10.5));
+        assert_eq!(v.refresh_highlights(10.5), Refresh::WaitFor(0.5));
         assert_eq!(listed(&v, &h, 0), ["an apple"]);
         // Then the listing is replaced: the old match isn't listed twice,
         // and only the new one counts for the badge.
-        assert!(!v.refresh_highlights(11.1));
+        assert_eq!(v.refresh_highlights(11.1), Refresh::Idle);
         assert_eq!(listed(&v, &h, 0), ["an apple", "apple pie"]);
         assert_eq!(v.added, 2);
         // Nothing changed: nothing is done.
-        assert!(!v.refresh_highlights(20.0));
+        assert_eq!(v.refresh_highlights(20.0), Refresh::Idle);
         assert_eq!(v.added, 2);
         // A second session counts too, and a word change lists at once.
         v.add_session().expect("a second session");
         v.sessions[1].terminal.process(b"pie again\r\n");
         let h2 = hl(&["pie"], 2);
         v.set_highlighter(&h2);
-        assert!(!v.refresh_highlights(20.1));
+        assert_eq!(v.refresh_highlights(20.1), Refresh::Idle);
         assert_eq!(listed(&v, &h2, 0), ["apple pie", "pie again"]);
         assert!(listed(&v, &h, 0).is_empty());
     }
