@@ -8,7 +8,9 @@
 //! linear time; past [`MAX_HIGHLIGHT`] bytes the text stays plain.
 
 use super::logbuffer::Hit;
+use super::marks::{run_background, text_on};
 use crate::theme::Palette;
+use aemu_core::{Highlighter, Mark, paint_runs};
 use egui::Color32;
 use egui::text::{LayoutJob, TextFormat};
 use std::ops::Range;
@@ -425,21 +427,36 @@ pub fn by_line(text: &str, spans: &[Span]) -> Vec<Vec<Span>> {
 }
 
 /// One line of plain text with its syntax pieces (`colors`, ranges into
-/// the line) and its secret hits, which win: they keep the Logcat look.
+/// the line), its secret hits and its highlight `marks` (ranges into the
+/// line, from `hl`). Where they meet, the secret look wins (it keeps the
+/// Logcat look), then the highlight's background and text colour, then the
+/// syntax colour.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the line, its three kinds of pieces, the matcher, the font and the colours"
+)]
 pub fn line_job(
     line: &str,
     colors: &[Span],
     hits: &[Hit],
+    marks: &[Mark],
+    hl: &Highlighter,
     font: &egui::FontId,
     text: Color32,
     p: &Palette,
 ) -> LayoutJob {
+    let runs = paint_runs(line.len(), marks);
     let mut cuts: Vec<usize> = vec![0, line.len()];
     for (r, _) in colors {
         cuts.extend([r.start, r.end]);
     }
     for h in hits {
         cuts.extend([h.start, h.end]);
+    }
+    for (r, word) in &runs {
+        if word.is_some() {
+            cuts.extend([r.start, r.end]);
+        }
     }
     cuts.retain(|&c| c <= line.len() && line.is_char_boundary(c));
     cuts.sort_unstable();
@@ -451,12 +468,26 @@ pub fn line_job(
     };
     let mut job = LayoutJob::default();
     let mut ci = 0;
+    let mut ri = 0;
     for w in cuts.windows(2) {
         let (a, z) = (w[0], w[1]);
+        while ri < runs.len() && runs[ri].0.end <= a {
+            ri += 1;
+        }
+        let marked = runs
+            .get(ri)
+            .filter(|(r, _)| r.start <= a)
+            .and_then(|(_, word)| run_background(hl, *word));
         let format = if hits.iter().any(|h| h.start <= a && a < h.end) {
             TextFormat {
                 color: p.on_accent,
                 background: p.warn,
+                ..plain.clone()
+            }
+        } else if let Some(bg) = marked {
+            TextFormat {
+                color: text_on(bg),
+                background: bg,
                 ..plain.clone()
             }
         } else {
@@ -508,7 +539,71 @@ pub fn highlight(text: &str, lang: Lang, palette: &Palette) -> LayoutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panels::marks::{background, text_on};
     use crate::theme::{DARK, LIGHT};
+    use aemu_core::{HighlightColor, HighlightWord, Highlighter, PresetColor};
+
+    fn highlighter(pattern: &str) -> Highlighter {
+        let word = HighlightWord {
+            pattern: pattern.to_string(),
+            regex: false,
+            match_case: true,
+            color: HighlightColor::Preset(PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        };
+        Highlighter::compile(&[word], 1).0
+    }
+
+    /// The (text, background, colour) of each section of a job.
+    fn pieces(job: &LayoutJob) -> Vec<(&str, Color32, Color32)> {
+        job.sections
+            .iter()
+            .map(|s| {
+                (
+                    &job.text[s.byte_range.start.0..s.byte_range.end.0],
+                    s.format.background,
+                    s.format.color,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_job_secret_wins_over_highlight() {
+        let hl = highlighter("secret");
+        let line = "a secret b";
+        let marks = hl.marks(line);
+        let hits = [Hit {
+            start: 2,
+            end: 8,
+            label: "x",
+        }];
+        let font = egui::FontId::monospace(12.0);
+        let job = line_job(line, &[], &hits, &marks, &hl, &font, DARK.text, &DARK);
+        let mid = pieces(&job).into_iter().find(|p| p.0 == "secret").unwrap();
+        assert_eq!(mid.1, DARK.warn);
+        assert_eq!(mid.2, DARK.on_accent);
+    }
+
+    #[test]
+    fn line_job_highlight_wins_over_syntax() {
+        let hl = highlighter("key");
+        let line = "\"key\": 1";
+        let marks = hl.marks(line);
+        let colors = vec![(0..5, Role::Key), (5..8, Role::Plain)];
+        let font = egui::FontId::monospace(12.0);
+        let job = line_job(line, &colors, &[], &marks, &hl, &font, LIGHT.text, &LIGHT);
+        let bg = background(HighlightColor::Preset(PresetColor::Yellow));
+        let p = pieces(&job);
+        let key = p.iter().find(|p| p.0 == "key").unwrap();
+        assert_eq!((key.1, key.2), (bg, text_on(bg)));
+        // the quote beside it is still syntax-coloured, no background
+        let quote = p.iter().find(|p| p.0 == "\"").unwrap();
+        assert_eq!(quote.1, Color32::TRANSPARENT);
+        assert_eq!(quote.2, role_color(Role::Key, &LIGHT, LIGHT.text));
+        assert_eq!(job.text, line);
+    }
 
     /// The coloured pieces of `text` (Plain left out).
     fn roles(text: &str, lang: Lang) -> Vec<(&str, Role)> {

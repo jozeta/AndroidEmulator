@@ -38,6 +38,7 @@ pub mod listnav;
 pub mod logbuffer;
 pub mod logcat;
 pub mod logquery_bar;
+pub mod marks;
 pub mod processes;
 pub mod rawedit;
 pub mod repeater;

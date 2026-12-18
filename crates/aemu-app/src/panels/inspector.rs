@@ -1792,6 +1792,7 @@ fn text_lines_marked(
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row = ui.fonts_mut(|f| f.row_height(&font));
     let color = ui.visuals().text_color();
+    let hl = aemu_core::Highlighter::empty();
     ScrollArea::both()
         .id_salt(salt)
         .max_height(height)
@@ -1804,7 +1805,9 @@ fn text_lines_marked(
                     let i = first + n;
                     let bars = marks.map(|m| removed_bars(ui, m, i, i == last, p));
                     let mut job = match colors.get(i) {
-                        Some(c) if !c.is_empty() => line_job(text, c, hits, &font, color, p),
+                        Some(c) if !c.is_empty() => {
+                            line_job(text, c, hits, &[], &hl, &font, color, p)
+                        }
                         _ => message_job(text, hits, &font, color, p),
                     };
                     if let Some(spans) = marks.and_then(|m| m.spans_of(i, text)) {
