@@ -26,6 +26,7 @@ mod flowsearch;
 mod frames;
 mod frida;
 mod h2view;
+mod highlights;
 mod history;
 mod hsts;
 mod intercept;
@@ -151,6 +152,10 @@ pub use frida::{
 };
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
+};
+pub use highlights::{
+    HighlightColor, HighlightWord, Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS,
+    MAX_WORDS, Mark, PresetColor, WordHit, WordKey, looks_secret, paint_runs, word_problem,
 };
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
