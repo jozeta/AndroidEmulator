@@ -745,9 +745,24 @@ impl ViewState {
                     d.on_preview(&id, preview);
                 }
             }
-            Event::WorkspaceProgress { id, done, total } => {
+            Event::WorkspaceProgress {
+                id,
+                seq,
+                done,
+                total,
+            } => {
                 if let Some(d) = &mut self.export {
-                    d.on_progress(&id, done, total);
+                    d.on_progress(&id, seq, done, total);
+                }
+            }
+            // The dialog of that export shows its failure; else a banner.
+            Event::WorkspaceExportFailed { id, seq, error } => {
+                if !self
+                    .export
+                    .as_mut()
+                    .is_some_and(|d| d.on_failed(&id, seq, &error))
+                {
+                    self.push_error(error);
                 }
             }
             Event::QuitReady => {
@@ -1421,6 +1436,7 @@ mod tests {
         });
         s.apply(Event::WorkspaceProgress {
             id: WS.into(),
+            seq: 1,
             done: 1,
             total: 2,
         });
@@ -1428,23 +1444,62 @@ mod tests {
         s.export = Some(ExportDialog::new(WS, "Bank app"));
         s.apply(Event::WorkspaceExportPreview {
             id: WS.into(),
-            preview,
+            preview: preview.clone(),
         });
         assert!(s.export.as_ref().unwrap().preview.is_some());
         let dest = std::path::PathBuf::from("/tmp/x/out.aemuworkspace");
-        s.export.as_mut().unwrap().start(dest.clone()).unwrap();
+        let seq_of = |c: Option<aemu_core::Command>| match c {
+            Some(aemu_core::Command::Workspace(aemu_core::WorkspaceCommand::Export {
+                seq,
+                ..
+            })) => seq,
+            _ => panic!("an export"),
+        };
+        let first = seq_of(s.export.as_mut().unwrap().start(dest.clone()));
+        // Closed while it runs, and opened again for a second export.
+        s.export = Some(ExportDialog::new(WS, "Bank app"));
+        s.apply(Event::WorkspaceExportPreview {
+            id: WS.into(),
+            preview: preview.clone(),
+        });
+        let dest2 = std::path::PathBuf::from("/tmp/x/out2.aemuworkspace");
+        let second = seq_of(s.export.as_mut().unwrap().start(dest2.clone()));
+        assert_ne!(first, second);
+        // The first export's late progress and failure are not the new
+        // dialog's; the failure is a banner.
         s.apply(Event::WorkspaceProgress {
             id: WS.into(),
+            seq: first,
+            done: 1,
+            total: 2,
+        });
+        assert_eq!(s.export.as_ref().unwrap().progress(), Some((0, 10)));
+        let no = UserError {
+            title: aemu_core::EXPORT_FAILED.into(),
+            next_step: "No".into(),
+            details: String::new(),
+        };
+        s.apply(Event::WorkspaceExportFailed {
+            id: WS.into(),
+            seq: first,
+            error: no.clone(),
+        });
+        assert_eq!(s.messages.len(), 1);
+        assert!(s.export.as_ref().unwrap().exporting());
+        s.messages.clear();
+        s.apply(Event::WorkspaceProgress {
+            id: WS.into(),
+            seq: second,
             done: 1,
             total: 2,
         });
         assert_eq!(s.export.as_ref().unwrap().progress(), Some((1, 2)));
-        // A failed export goes to the dialog, not to a banner.
-        s.apply(Event::Error(UserError {
-            title: aemu_core::EXPORT_FAILED.into(),
-            next_step: "No".into(),
-            details: String::new(),
-        }));
+        // Its own failure goes to the dialog, not to a banner.
+        s.apply(Event::WorkspaceExportFailed {
+            id: WS.into(),
+            seq: second,
+            error: no.clone(),
+        });
         assert!(s.messages.is_empty());
         assert!(!s.export.as_ref().unwrap().exporting());
         // Saved ends the progress (and says so in a banner too).
@@ -1457,11 +1512,11 @@ mod tests {
         assert_eq!(s.messages.len(), 1);
         // Closed: a later failure is a banner.
         s.export = None;
-        s.apply(Event::Error(UserError {
-            title: aemu_core::EXPORT_FAILED.into(),
-            next_step: "No".into(),
-            details: String::new(),
-        }));
+        s.apply(Event::WorkspaceExportFailed {
+            id: WS.into(),
+            seq: second,
+            error: no,
+        });
         assert_eq!(s.messages.len(), 2);
     }
 

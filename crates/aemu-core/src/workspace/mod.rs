@@ -116,9 +116,12 @@ pub enum WorkspaceCommand {
     /// `Event::WorkspaceExportPreview`).
     ExportPreview(String),
     /// Export workspace `id` to the new file `dest` (answered with
-    /// `Event::WorkspaceProgress`, then `Event::Saved`).
+    /// `Event::WorkspaceProgress`, then `Event::Saved` or
+    /// `Event::WorkspaceExportFailed`, each with `seq`: the dialog's number
+    /// for this export).
     Export {
         id: String,
+        seq: u64,
         options: ExportOptions,
         dest: PathBuf,
     },
@@ -265,9 +268,15 @@ impl fmt::Debug for WorkspaceCommand {
             WorkspaceCommand::ExportPreview(id) => {
                 f.debug_tuple("ExportPreview").field(&len(id)).finish()
             }
-            WorkspaceCommand::Export { id, options, dest } => f
+            WorkspaceCommand::Export {
+                id,
+                seq,
+                options,
+                dest,
+            } => f
                 .debug_struct("Export")
                 .field("id", &len(id))
+                .field("seq", seq)
                 .field("traffic", &options.traffic.len())
                 .field("captures", &options.captures.len())
                 .field("notes", &options.notes)
@@ -338,6 +347,20 @@ pub(crate) fn handle(core: &SharedCore, cmd: WorkspaceCommand) {
 /// A user-facing error for a refused workspace action.
 fn werr(title: &str, e: &WorkspaceError) -> UserError {
     uerr(title, e.to_string(), "")
+}
+
+/// Hint for an export refused because the workspace's details or the
+/// scripts left in it look like they hold a secret.
+pub const EXPORT_LOOKS_SECRET: &str = "Something in this workspace's details or scripts looks \
+     like a secret, so it wasn't exported. Rename the workspace or remove the secret from its \
+     notes or rules.";
+
+/// A failed export as the user sees it (titled `EXPORT_FAILED`).
+pub(crate) fn export_error(e: &WorkspaceError) -> UserError {
+    match e {
+        WorkspaceError::LooksSecret => uerr(EXPORT_FAILED, EXPORT_LOOKS_SECRET, ""),
+        e => werr(EXPORT_FAILED, e),
+    }
 }
 
 /// Runs `f` with the core on a blocking thread.
@@ -477,25 +500,39 @@ async fn run_ticketed(
             core.emit(Event::WorkspaceExportPreview { id, preview });
             return Ok(());
         }
-        WorkspaceCommand::Export { id, options, dest } => {
+        WorkspaceCommand::Export {
+            id,
+            seq,
+            options,
+            dest,
+        } => {
             let path = dest.clone();
-            blocking(core, move |c| {
-                let wid = parse_id(&id)?;
+            let wid = id.clone();
+            let result = blocking(core, move |c| {
+                let wid = parse_id(&wid)?;
                 let progress = |done, total| {
                     c.emit(Event::WorkspaceProgress {
-                        id: id.clone(),
+                        id: wid.to_string(),
+                        seq,
                         done,
                         total,
                     });
                 };
                 bundle::export_workspace(&c.workspaces, &wid, &options, &dest, &progress)
             })
-            .await
-            .map_err(|e| werr(EXPORT_FAILED, &e))?;
-            core.emit(Event::Saved {
-                what: "Workspace".into(),
-                path,
-            });
+            .await;
+            // A failure carries the export's number, like its progress.
+            match result {
+                Ok(_) => core.emit(Event::Saved {
+                    what: "Workspace".into(),
+                    path,
+                }),
+                Err(e) => core.emit(Event::WorkspaceExportFailed {
+                    id,
+                    seq,
+                    error: export_error(&e),
+                }),
+            }
             return Ok(());
         }
         WorkspaceCommand::Import(src) => {

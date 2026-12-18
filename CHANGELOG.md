@@ -38,7 +38,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
   close or quit: the prompt lists what stays unsaved, per workspace, with **Close anyway** / **Quit
   anyway** and **Cancel**.
 - **Export…** in a workspace card's ⋯ menu: a dialog with a check box per traffic recording and
-  capture (with sizes, all ticked) and **Include notes**, and the total size. Parts larger than an
+  capture (with sizes, all ticked) and **Include notes**, and about how large it is before compression. Parts larger than an
   import accepts are shown unticked with the reason. Rules that look like they hold secrets, and such
   an Intercept pause condition, are left out unless you tick **Include N rules that look like they
   hold secrets**; secret-looking notes are named by kind, never quoted. It always says that traffic,

@@ -287,7 +287,7 @@ downloaded, with the Frida tab's reason shown under them. Nothing runs until you
 
 **Export a workspace.** Choose **Export…** in a workspace card's **⋯** menu. The dialog lists every
 traffic recording (size and flows) and capture (size and the file it came from) with a check box, all
-ticked, and **Include notes** (ticked), with the total size of what you ticked. A recording or capture
+ticked, and **Include notes** (ticked), with about how large what you ticked is before compression. A recording or capture
 larger than an import accepts is shown unticked with the reason, and can't be exported. Match &
 Replace rules that look like they hold a secret (a token, a key, a password) are left out unless you
 tick **Include N rules that look like they hold secrets**; an Intercept pause condition that looks

@@ -13,8 +13,8 @@ use crate::theme;
 use crate::widgets::{muted, primary_button};
 use crate::workspaces::plain;
 use aemu_core::{
-    BUNDLE_EXT, Command, EXPORT_FAILED, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview,
-    ImportReport, MAX_NOTES_BYTES, MAX_WORKSPACE_NAME, UserError, WorkspaceCommand,
+    BUNDLE_EXT, Command, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview, ImportReport,
+    MAX_NOTES_BYTES, MAX_WORKSPACE_NAME, UserError, WorkspaceCommand,
 };
 use egui::{Checkbox, RichText, ScrollArea, Ui};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,13 @@ const TEXT_CHARS: usize = 200;
 /// Missing parts named in the import report; the rest are counted.
 const NAMED_PARTS: usize = 10;
 
+/// The number of the next export: unique in this run, so the progress and
+/// failure of an export whose dialog was closed never reach a new one.
+fn next_export_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// "Include 2 rules that look like they hold secrets" (with none, only the
 /// Intercept pause condition is held back).
 pub fn secret_rules_label(n: usize) -> String {
@@ -71,8 +78,10 @@ fn flows(n: u64) -> String {
 enum Phase {
     /// Ticking parts (the preview may still be on its way).
     Choosing,
-    /// Sent to the core: bytes written of the total, so far.
+    /// Sent to the core as export `seq`: bytes written of the total, so
+    /// far.
     Exporting {
+        seq: u64,
         dest: PathBuf,
         done: u64,
         total: u64,
@@ -82,7 +91,7 @@ enum Phase {
 
 pub struct ExportDialog {
     pub id: String,
-    /// The workspace's name, plain.
+    /// The workspace's name, plain (empty when unknown).
     name: String,
     pub preview: Option<ExportPreview>,
     pub options: ExportOptions,
@@ -139,11 +148,17 @@ impl ExportDialog {
         self.error = None;
     }
 
-    /// Bytes written so far of workspace `id`'s export (only while this
-    /// dialog's export runs).
-    pub fn on_progress(&mut self, id: &str, done_now: u64, total_now: u64) {
-        if let Phase::Exporting { done, total, .. } = &mut self.phase
+    /// Bytes written so far of export `seq` of workspace `id` (only while
+    /// this dialog's export, by that number, runs).
+    pub fn on_progress(&mut self, id: &str, seq: u64, done_now: u64, total_now: u64) {
+        if let Phase::Exporting {
+            seq: ours,
+            done,
+            total,
+            ..
+        } = &mut self.phase
             && self.id == id
+            && *ours == seq
         {
             *done = done_now;
             *total = total_now;
@@ -162,24 +177,36 @@ impl ExportDialog {
         }
     }
 
-    /// A core error: whether it is this dialog's (a failed export while it
-    /// runs, or a preview that couldn't be made), which it then shows.
+    /// A core error: whether it is this dialog's (a preview that couldn't
+    /// be made), which it then shows.
     pub fn on_error(&mut self, e: &UserError) -> bool {
-        let ours = match self.phase {
-            Phase::Exporting { .. } => e.title == EXPORT_FAILED,
-            Phase::Choosing => e.title == EXPORT_PREVIEW_FAILED && self.preview.is_none(),
-            Phase::Saved(_) => false,
-        };
+        let ours = self.phase == Phase::Choosing
+            && self.preview.is_none()
+            && e.title == EXPORT_PREVIEW_FAILED;
         if ours {
-            let text = if e.next_step.is_empty() {
-                &e.title
-            } else {
-                &e.next_step
-            };
-            self.error = Some(plain(text, TEXT_CHARS));
+            self.show_error(e);
+        }
+        ours
+    }
+
+    /// Export `seq` of workspace `id` failed: whether it is this dialog's
+    /// running export, which then says why and offers Export… again.
+    pub fn on_failed(&mut self, id: &str, seq: u64, e: &UserError) -> bool {
+        let ours =
+            matches!(self.phase, Phase::Exporting { seq: s, .. } if s == seq) && self.id == id;
+        if ours {
+            self.show_error(e);
             self.phase = Phase::Choosing;
         }
         ours
+    }
+
+    fn show_error(&mut self, e: &UserError) {
+        let text = match e.next_step.is_empty() {
+            true => &e.title,
+            false => &e.next_step,
+        };
+        self.error = Some(plain(text, TEXT_CHARS));
     }
 
     /// The chosen file was refused (`text`, ours) before anything was sent.
@@ -216,7 +243,7 @@ impl ExportDialog {
                 _ => '-',
             })
             .collect();
-        let stem = stem.trim_matches(['.', ' ']);
+        let stem = stem.trim_matches(['.', ' ', '-']);
         let stem = if stem.is_empty() { "workspace" } else { stem };
         format!("{stem}.{BUNDLE_EXT}")
     }
@@ -254,13 +281,16 @@ impl ExportDialog {
             return None;
         }
         self.error = None;
+        let seq = next_export_seq();
         self.phase = Phase::Exporting {
+            seq,
             dest: dest.clone(),
             done: 0,
             total: self.total_bytes(),
         };
         Some(Command::Workspace(WorkspaceCommand::Export {
             id: self.id.clone(),
+            seq,
             options: self.options.clone(),
             dest,
         }))
@@ -268,7 +298,10 @@ impl ExportDialog {
 
     pub fn show(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
         ui.set_max_width(560.0);
-        ui.heading(format!("Export {}", self.name));
+        match self.name.trim().is_empty() {
+            true => ui.heading("Export workspace"),
+            false => ui.heading(format!("Export {}", self.name)),
+        };
         ui.add_space(6.0);
         match self.phase.clone() {
             Phase::Choosing => self.choosing(ui, out),
@@ -320,7 +353,10 @@ impl ExportDialog {
                     .max_height(360.0)
                     .show(ui, |ui| self.parts(ui, &p));
                 ui.add_space(6.0);
-                let total = format!("Total size: {}", format_bytes(self.total_bytes()));
+                let total = format!(
+                    "About {} before compression",
+                    format_bytes(self.total_bytes())
+                );
                 ui.label(RichText::new(total).strong());
                 if let Some((name, size)) = &p.snapshot {
                     let name = plain(name, TEXT_CHARS);
@@ -620,7 +656,10 @@ mod tests {
         }
         let total = 2048 + 3 * 1024 * 1024 + 4096 + 1024;
         assert_eq!(d.total_bytes(), total);
-        assert!(has(&t, &format!("Total size: {}", format_bytes(total))));
+        assert!(has(
+            &t,
+            &format!("About {} before compression", format_bytes(total))
+        ));
         // Unticking a part takes it out of the total.
         click_in(&mut d, "t-two · 3.0 MB · 1 flow");
         assert_eq!(d.options.traffic, ["t-one"]);
@@ -677,6 +716,18 @@ mod tests {
                 .any(|s| s.starts_with("Include ") && s != INCLUDE_NOTES)
         );
         assert!(!has(&t, PAUSE_LEFT_OUT));
+    }
+
+    #[test]
+    fn unknown_name_says_export_workspace() {
+        for name in ["", "  ", "\u{202e}"] {
+            let t = drawn(&mut ExportDialog::new(WS, name));
+            assert!(has(&t, "Export workspace"), "{name:?}: {t:?}");
+            assert_eq!(
+                ExportDialog::new(WS, name).file_name(),
+                "workspace.aemuworkspace"
+            );
+        }
     }
 
     #[test]
@@ -748,6 +799,7 @@ mod tests {
             id,
             options,
             dest: to,
+            ..
         })) = d.start(dest.clone())
         else {
             panic!("an export");
@@ -779,19 +831,30 @@ mod tests {
         assert!(d.start(PathBuf::from("/tmp/y.aemuworkspace")).is_none());
     }
 
+    /// The number a started export was sent with.
+    fn started(d: &mut ExportDialog, dest: &Path) -> u64 {
+        match d.start(dest.to_owned()) {
+            Some(Command::Workspace(WorkspaceCommand::Export { seq, .. })) => seq,
+            _ => panic!("an export"),
+        }
+    }
+
     #[test]
     fn progress_shows_until_saved() {
         let mut d = dialog(preview());
         let dest = PathBuf::from("/tmp/x/out.aemuworkspace");
-        d.on_progress(WS, 1, 2);
+        d.on_progress(WS, 0, 1, 2);
         assert!(!d.exporting(), "progress before a start changes nothing");
-        d.start(dest.clone()).unwrap();
+        let seq = started(&mut d, &dest);
         assert!(d.exporting());
         let t = drawn(&mut d);
         assert!(has(&t, EXPORTING), "{t:?}");
         assert!(!has(&t, EXPORT), "no second export meanwhile");
-        d.on_progress("fedcba9876543210", 5, 10);
-        d.on_progress(WS, 64 << 20, 128 << 20);
+        d.on_progress("fedcba9876543210", seq, 5, 10);
+        // An earlier export of the same workspace (its dialog closed).
+        d.on_progress(WS, seq.wrapping_sub(1), 7, 10);
+        assert_eq!(d.progress(), Some((0, d.total_bytes())));
+        d.on_progress(WS, seq, 64 << 20, 128 << 20);
         let t = drawn(&mut d);
         assert!(has(&t, "64.0 MB of 128.0 MB"), "{t:?}");
         // Another file's save is not this export's.
@@ -803,26 +866,24 @@ mod tests {
         assert!(has(&t, &format!("Exported to {}", dest.display())), "{t:?}");
         assert!(!has(&t, EXPORTING));
         // Late progress after the save changes nothing.
-        d.on_progress(WS, 1, 2);
+        d.on_progress(WS, seq, 1, 2);
         assert!(!has(&drawn(&mut d), "1 B of 2 B"));
         click_in(&mut d, CLOSE);
         assert!(d.is_closed());
 
-        // A failed export says why, and Export… is offered again.
+        // A failed export says why, and Export… is offered again; an
+        // earlier export's failure is not this one's.
         let mut d = dialog(preview());
-        d.start(dest.clone()).unwrap();
-        let other = UserError {
-            title: "Something else".into(),
-            next_step: String::new(),
-            details: String::new(),
-        };
-        assert!(!d.on_error(&other));
+        let seq = started(&mut d, &dest);
         let failed = UserError {
             title: aemu_core::EXPORT_FAILED.into(),
             next_step: "Larger than an import accepts: t-two".into(),
             details: String::new(),
         };
-        assert!(d.on_error(&failed));
+        assert!(!d.on_failed(WS, seq.wrapping_sub(1), &failed));
+        assert!(!d.on_failed("fedcba9876543210", seq, &failed));
+        assert!(d.exporting());
+        assert!(d.on_failed(WS, seq, &failed));
         assert!(!d.exporting());
         let t = drawn(&mut d);
         assert!(has(&t, "Larger than an import accepts: t-two"), "{t:?}");

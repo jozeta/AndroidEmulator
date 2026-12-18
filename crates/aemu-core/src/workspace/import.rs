@@ -1137,6 +1137,35 @@ mod tests {
         assert_eq!(loaded.flows, 2);
     }
 
+    /// "Include N rules that look like they hold secrets" makes a file this
+    /// app imports: the rules and the pause condition come back as they
+    /// were (scripts are checked for size and validity, not for secrets).
+    #[test]
+    fn secret_rules_exported_on_purpose_import_unchanged() {
+        let f = fx();
+        let (old, _) = exported(&f);
+        let mut s = f.store.scripts(&old).unwrap();
+        assert!(
+            s.rules.iter().any(|r| r.find == AWS),
+            "a secret-looking rule"
+        );
+        s.intercept.pause_when = format!("host:{AWS}.example");
+        f.store.set_scripts(&old, &s).unwrap();
+        let dest = f.path("with-secrets.aemuworkspace");
+        let opts = ExportOptions {
+            traffic: vec!["t-one".into()],
+            captures: vec!["c-one".into()],
+            notes: true,
+            secret_rules: true,
+        };
+        export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        let new = WorkspaceId::parse(&r.id).unwrap();
+        assert_eq!(f.store.scripts(&new).unwrap(), s);
+        assert!(r.missing_parts.is_empty());
+        assert_eq!(f.opened(&r).0.traffic.len(), 1);
+    }
+
     #[test]
     fn newer_version_refused_naming_it() {
         let f = fx();

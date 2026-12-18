@@ -1154,13 +1154,20 @@ mod tests {
             &core,
             WorkspaceCommand::Export {
                 id: id.clone(),
+                seq: 7,
                 options: ExportOptions::default(),
                 dest: dest.clone(),
             },
         );
         let mut progress = Vec::new();
         let (what, path) = wait_for(&events, |e| match e {
-            crate::Event::WorkspaceProgress { id: i, done, total } if i == id => {
+            crate::Event::WorkspaceProgress {
+                id: i,
+                seq,
+                done,
+                total,
+            } if i == id => {
+                assert_eq!(seq, 7, "the export's number");
                 progress.push((done, total));
                 None
             }
@@ -1173,27 +1180,44 @@ mod tests {
         assert_eq!(path, dest);
         assert!(dest.is_file());
         assert!(progress.last().is_some_and(|(d, t)| d == t));
-        // A second export to the same file is refused with an error.
+        // A second export to the same file fails, with its number.
         crate::workspace::handle(
             &core,
             WorkspaceCommand::Export {
-                id,
+                id: id.clone(),
+                seq: 8,
                 options: ExportOptions::default(),
                 dest,
             },
         );
-        let e = wait_for(&events, |e| match e {
-            crate::Event::Error(e) => Some(e),
+        let (i, seq, e) = wait_for(&events, |e| match e {
+            crate::Event::WorkspaceExportFailed { id, seq, error } => Some((id, seq, error)),
+            crate::Event::Error(e) => panic!("not a plain error: {e:?}"),
             _ => None,
         })
         .await;
+        assert_eq!((i, seq), (id, 8));
         assert_eq!(e.title, "Couldn't export the workspace");
+    }
+
+    #[test]
+    fn secret_looking_export_says_what_to_do() {
+        let e = crate::workspace::export_error(&WorkspaceError::LooksSecret);
+        assert_eq!(e.title, crate::EXPORT_FAILED);
+        assert!(
+            e.next_step
+                .contains("Rename the workspace or remove the secret from its notes or rules"),
+            "{e:?}"
+        );
+        let other = crate::workspace::export_error(&WorkspaceError::NotFound);
+        assert_eq!(other.next_step, WorkspaceError::NotFound.to_string());
     }
 
     #[test]
     fn export_command_debug_shows_no_names() {
         let cmd = WorkspaceCommand::Export {
             id: "0123456789abcdef".into(),
+            seq: 1,
             options: ExportOptions {
                 traffic: vec!["t-bank".into()],
                 captures: Vec::new(),
