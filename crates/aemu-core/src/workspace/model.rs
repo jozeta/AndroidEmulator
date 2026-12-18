@@ -35,6 +35,8 @@ pub const MAX_NOTES_BYTES: usize = 256 * 1024;
 pub const MAX_TRAFFIC_PARTS: usize = 32;
 /// The most capture parts in one workspace.
 pub const MAX_CAPTURE_PARTS: usize = 64;
+/// The most removed capture names a manifest remembers.
+pub const MAX_REMOVED_CAPTURES: usize = 256;
 /// The most entries in the Frida plan.
 pub const MAX_FRIDA_PLAN: usize = 16;
 /// The longest display string kept from a manifest, in characters.
@@ -210,6 +212,10 @@ pub struct WorkspaceManifest {
     pub traffic: Vec<TrafficPart>,
     #[serde(default)]
     pub captures: Vec<CapturePart>,
+    /// The `from` names of captures removed from the workspace (newest
+    /// last, at most `MAX_REMOVED_CAPTURES`): a Save doesn't add them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_captures: Vec<String>,
 }
 
 /// Just enough of a file to tell what it is, before the rest is read.
@@ -402,6 +408,12 @@ impl WorkspaceManifest {
                 return Err(damaged("a capture name is used twice"));
             }
             part.from = display(&part.from);
+        }
+        if self.removed_captures.len() > MAX_REMOVED_CAPTURES {
+            return Err(WorkspaceError::TooLarge("list of removed captures"));
+        }
+        for from in &mut self.removed_captures {
+            *from = display(from);
         }
         Ok(())
     }
@@ -603,6 +615,7 @@ mod tests {
                 size: 99,
                 added: datetime!(2026-12-17 10:45:00 UTC),
             }],
+            removed_captures: Vec::new(),
         }
     }
 

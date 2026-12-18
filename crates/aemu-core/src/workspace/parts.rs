@@ -11,13 +11,15 @@
 //! which is read again under it. The manifest is saved last; on any error
 //! the new files are removed and the device's mark stays where it was.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use aemu_proxy::{Attachment, FlowStore, MAX_ATTACHMENTS, MAX_SESSION_FILE, is_attachment_name};
+use aemu_proxy::{
+    Attachment, FlowState, FlowStore, MAX_ATTACHMENTS, MAX_SESSION_FILE, is_attachment_name,
+};
 use aemu_sdk::UserError;
 use time::OffsetDateTime;
 
@@ -62,6 +64,8 @@ pub struct SaveReport {
     /// Traces that didn't fit the session's caps (not saved).
     pub traces_left_out: usize,
     pub captures: usize,
+    /// Captures not added because the workspace holds `MAX_CAPTURE_PARTS`.
+    pub captures_left_out: usize,
 }
 
 /// The saves running and the unsaved counts sent, per device.
@@ -120,8 +124,18 @@ struct Pending {
     manifest: WorkspaceManifest,
     live: std::sync::Arc<FlowStore>,
     store_epoch: u64,
+    /// The finished flows not saved yet, in id order (saved now).
     ids: Vec<FlowId>,
+    /// The flows not saved yet that are still streaming (left for later).
+    open: Vec<FlowId>,
+    /// The saved flows above the mark (see `OpenLink::saved_above`).
+    above: BTreeSet<FlowId>,
+    mark: Option<FlowId>,
+    /// The wire bytes of `ids`.
+    flows_bytes: u64,
     saved_traces: HashSet<String>,
+    /// The finished captures not in the workspace (nor removed from it),
+    /// oldest first.
     captures: Vec<crate::capture::CaptureFile>,
 }
 
@@ -144,23 +158,46 @@ fn pending(core: &SharedCore, device: &str) -> Result<Option<Pending>, Workspace
     let live = core.proxy.live_store();
     let store_epoch = live.version().0;
     // A mark from another epoch (the store was cleared) doesn't count.
-    let mark = link
-        .saved_through
-        .filter(|_| link.saved_epoch == store_epoch);
-    let ids: Vec<FlowId> = live
-        .ids_of_device(device)
-        .into_iter()
-        .filter(|id| mark.is_none_or(|m| *id > m))
-        .collect();
+    let (mark, above) = if link.saved_epoch == store_epoch {
+        (link.saved_through, link.saved_above.clone())
+    } else {
+        (None, BTreeSet::new())
+    };
+    // Only finished flows are saved: one still streaming (a long poll, a
+    // download, a WebSocket) stays unsaved until it ends.
+    let mut ids = Vec::new();
+    let mut open = Vec::new();
+    let mut flows_bytes = 0u64;
+    for id in live.ids_of_device(device) {
+        if mark.is_some_and(|m| id <= m) || above.contains(&id) {
+            continue;
+        }
+        let Some(d) = live.detail(id) else {
+            continue;
+        };
+        if d.summary.state == FlowState::Pending {
+            open.push(id);
+        } else {
+            flows_bytes = flows_bytes
+                .saturating_add(d.summary.req_size)
+                .saturating_add(d.summary.res_size);
+            ids.push(id);
+        }
+    }
     let saved_traces: HashSet<String> = manifest
         .traffic
         .iter()
         .flat_map(|p| p.traces.iter().cloned())
         .collect();
-    let held: HashSet<&str> = manifest.captures.iter().map(|c| c.from.as_str()).collect();
+    let held: HashSet<&str> = manifest
+        .captures
+        .iter()
+        .map(|c| c.from.as_str())
+        .chain(manifest.removed_captures.iter().map(String::as_str))
+        .collect();
     let created = manifest.created.unix_timestamp();
     let in_use = crate::capture::in_use(core);
-    let captures = crate::capture::list_files(&core.paths.captures, device, &in_use)
+    let mut captures: Vec<_> = crate::capture::list_files(&core.paths.captures, device, &in_use)
         .into_iter()
         .filter(|f| {
             !f.running
@@ -169,12 +206,22 @@ fn pending(core: &SharedCore, device: &str) -> Result<Option<Pending>, Workspace
                 && !held.contains(from_name(&f.path).as_str())
         })
         .collect();
+    // Asked after the listing: a recording moved in meanwhile may have
+    // been listed half-written. Its captures wait for the next Save.
+    if crate::capture_record::is_moving_in(core, device) {
+        captures.clear();
+    }
+    captures.reverse();
     Ok(Some(Pending {
         link,
         manifest,
         live,
         store_epoch,
         ids,
+        open,
+        above,
+        mark,
+        flows_bytes,
         saved_traces,
         captures,
     }))
@@ -192,7 +239,7 @@ pub(crate) fn unsaved(core: &SharedCore, device: &str) -> Option<UnsavedCounts> 
         .filter(|t| !p.saved_traces.contains(&t.name))
         .count();
     Some(UnsavedCounts {
-        flows: p.ids.len(),
+        flows: p.ids.len() + p.open.len(),
         traces,
         captures: p.captures.len(),
     })
@@ -425,30 +472,28 @@ fn save_blocking(
     }
     let (attachments, left_out) = core.traces.attachments_except(device, &p.saved_traces);
     let traffic = !p.ids.is_empty() || !attachments.is_empty();
-    if !traffic && p.captures.is_empty() {
+    // As many captures as the workspace has room for, oldest first; the
+    // rest are counted, never blocking the traffic part.
+    let slots = MAX_CAPTURE_PARTS.saturating_sub(p.manifest.captures.len());
+    let fit = p.captures.len().min(slots);
+    let mut captures_left_out = p.captures.len() - fit;
+    let to_copy = p.captures.get(..fit).unwrap_or_default();
+    if !traffic && to_copy.is_empty() {
         return Ok(SaveReport {
             traces_left_out: left_out,
+            captures_left_out,
             ..SaveReport::default()
         });
     }
-    check_caps(&p.manifest, traffic, p.captures.len())?;
+    check_traffic_cap(&p.manifest, traffic)?;
     // The parts' estimated size: the flows' bytes on the wire, the traces
     // and the captures.
-    let flows_bytes: u64 = p
-        .ids
-        .iter()
-        .filter_map(|id| p.live.detail(*id))
-        .map(|d| d.summary.req_size.saturating_add(d.summary.res_size))
-        .fold(0, u64::saturating_add);
+    let flows_bytes = p.flows_bytes;
     let traces_bytes: u64 = attachments
         .iter()
         .map(|a| (a.meta.len() + a.jsonl.len()) as u64)
         .fold(0, u64::saturating_add);
-    let captures_bytes: u64 = p
-        .captures
-        .iter()
-        .map(|f| f.size)
-        .fold(0, u64::saturating_add);
+    let captures_bytes: u64 = to_copy.iter().map(|f| f.size).fold(0, u64::saturating_add);
     let needed = flows_bytes
         .saturating_add(traces_bytes)
         .saturating_add(captures_bytes)
@@ -472,13 +517,13 @@ fn save_blocking(
     };
     // The captures, each under a temporary name.
     let mut captures = Vec::new();
-    if !p.captures.is_empty() {
+    if !to_copy.is_empty() {
         let dir = folder.join(CAPTURES_DIR);
         part_dir(&dir)?;
         let mut used: HashSet<String> =
             p.manifest.captures.iter().map(|c| c.name.clone()).collect();
         let base = stamp('c');
-        for f in &p.captures {
+        for f in to_copy {
             let name = free_name(&base, CAPTURE_EXT, &dir, &used)
                 .ok_or_else(|| WorkspaceError::Busy("No free capture name; save again".into()))?;
             used.insert(name.clone());
@@ -494,10 +539,19 @@ fn save_blocking(
     // read again (a rename or notes save may have run meanwhile).
     let _turn = turn(&core.workspaces, &link.id)?;
     let mut m = core.workspaces.load(&link.id)?;
-    check_caps(&m, traffic_part.is_some(), captures.len())?;
+    check_traffic_cap(&m, traffic_part.is_some())?;
+    // Room may have changed meanwhile: copies that no longer fit go.
+    let slots = MAX_CAPTURE_PARTS.saturating_sub(m.captures.len());
+    while captures.len() > slots {
+        if let Some((_, tmp, _, _)) = captures.pop() {
+            let _ = std::fs::remove_file(&tmp);
+            captures_left_out += 1;
+        }
+    }
     let now = OffsetDateTime::now_utc();
     let mut report = SaveReport {
         traces_left_out: left_out,
+        captures_left_out,
         ..SaveReport::default()
     };
     if let Some((name, tmp, bytes)) = traffic_part {
@@ -542,25 +596,38 @@ fn save_blocking(
     }
     core.workspaces.write_manifest(&m)?;
     made.keep();
-    if let Some(last) = p.ids.last() {
+    if !p.ids.is_empty() {
+        let (through, above) = next_mark(&p);
         core.open_workspaces
-            .set_mark(device, link.epoch, p.store_epoch, *last);
+            .set_mark(device, link.epoch, p.store_epoch, through, above);
     }
     Ok(report)
 }
 
-/// Refuses parts past the manifest's caps, with the next step.
-fn check_caps(m: &WorkspaceManifest, traffic: bool, captures: usize) -> Result<(), WorkspaceError> {
+/// The mark after `p.ids` were saved: through the flow before the first
+/// one still streaming (or the newest), and the saved ids above it.
+fn next_mark(p: &Pending) -> (Option<FlowId>, BTreeSet<FlowId>) {
+    let newest = p.ids.last().copied().max(p.mark);
+    let through = match p.open.first() {
+        Some(first) => Some(FlowId(first.0.saturating_sub(1))).max(p.mark),
+        None => newest,
+    };
+    let above = p
+        .above
+        .iter()
+        .chain(p.ids.iter())
+        .copied()
+        .filter(|id| through.is_none_or(|t| *id > t))
+        .collect();
+    (through, above)
+}
+
+/// Refuses a new traffic part past the cap, with the next step.
+fn check_traffic_cap(m: &WorkspaceManifest, traffic: bool) -> Result<(), WorkspaceError> {
     if traffic && m.traffic.len() >= MAX_TRAFFIC_PARTS {
         return Err(WorkspaceError::Refused(cap_text(
-            MAX_TRAFFIC_PARTS,
+            m.traffic.len(),
             "traffic recordings",
-        )));
-    }
-    if m.captures.len().saturating_add(captures) > MAX_CAPTURE_PARTS {
-        return Err(WorkspaceError::Refused(cap_text(
-            MAX_CAPTURE_PARTS,
-            "captures",
         )));
     }
     Ok(())
@@ -643,7 +710,7 @@ pub(crate) fn add_traffic_file(
         return Err(WorkspaceError::TooLarge("traffic recording"));
     }
     let folder = store.folder(id)?;
-    check_caps(&store.load(id)?, true, 0)?;
+    check_traffic_cap(&store.load(id)?, true)?;
     let dir = folder.join(TRAFFIC_DIR);
     part_dir(&dir)?;
     let mut made = Made::default();
@@ -690,7 +757,7 @@ pub(crate) fn add_traffic_file(
     }
     let _turn = turn(store, id)?;
     let mut m = store.load(id)?;
-    check_caps(&m, true, 0)?;
+    check_traffic_cap(&m, true)?;
     if m.traffic.iter().any(|t| t.name == name) {
         return Err(WorkspaceError::Busy(
             "The part name is taken; try again".into(),
@@ -731,6 +798,19 @@ pub(crate) fn remove_part(
     let mut m = store.load(id)?;
     let before = m.traffic.len() + m.captures.len();
     m.traffic.retain(|t| t.name != part);
+    // A removed capture's source is remembered, so a Save doesn't add it
+    // again (the oldest names go past the cap).
+    if let Some(c) = m.captures.iter().find(|c| c.name == part) {
+        let from = c.from.clone();
+        if !m.removed_captures.contains(&from) {
+            m.removed_captures.push(from);
+        }
+        let over = m
+            .removed_captures
+            .len()
+            .saturating_sub(MAX_REMOVED_CAPTURES);
+        m.removed_captures.drain(..over);
+    }
     m.captures.retain(|c| c.name != part);
     if m.traffic.len() + m.captures.len() == before {
         return Err(not_found());
@@ -852,6 +932,13 @@ mod tests {
 
     impl Fx {
         fn flow(&self, device: &str, path: &str) -> FlowId {
+            let id = self.open_flow(device, path);
+            self.core.proxy.live_store().finish(id, FlowState::Complete);
+            id
+        }
+
+        /// A flow still streaming (not finished).
+        fn open_flow(&self, device: &str, path: &str) -> FlowId {
             let live = self.core.proxy.live_store();
             let id = live.begin(
                 NewFlow {
@@ -872,11 +959,17 @@ mod tests {
             let mut sink = live.body_sink(id, Side::Response);
             sink.write(b"hello");
             drop(sink);
-            live.finish(id, FlowState::Complete);
             id
         }
 
         fn trace(&self, run: u64, package: &str) -> String {
+            let name = self.open_trace(run, package);
+            self.core.traces.end(DEV, RunId(run));
+            name
+        }
+
+        /// A trace still recording.
+        fn open_trace(&self, run: u64, package: &str) -> String {
             let t = &self.core.traces;
             let name = t.begin(
                 DEV,
@@ -897,7 +990,6 @@ mod tests {
                     thread: Some(1),
                 }],
             );
-            t.end(DEV, RunId(run));
             name
         }
 
@@ -1409,12 +1501,119 @@ mod tests {
         assert!(m.traffic.is_empty() && m.captures.is_empty());
         assert!(fx.files(TRAFFIC_DIR).is_empty());
         assert!(fx.files(CAPTURES_DIR).is_empty());
-        // Not saved any more: the trace and the capture are new again.
+        // The trace is new again; the removed capture stays out.
         let counts = fx.unsaved();
-        assert_eq!((counts.traces, counts.captures), (1, 1));
+        assert_eq!((counts.traces, counts.captures), (1, 0));
         // Unknown and path-like names are refused.
         assert!(remove_part(store, &fx.id, &part).is_err());
         assert!(remove_part(store, &fx.id, "../workspace.json").is_err());
         assert!(fx.dir(MANIFEST_FILE).is_file());
+    }
+
+    #[tokio::test]
+    async fn capture_being_moved_in_is_left_for_the_next_save() {
+        let fx = fx();
+        fx.flow(DEV, "/a");
+        // A Record stop reserved its target and is still moving the
+        // recording into it.
+        let target = fx.capture(DEV, "20261217-100000", b"");
+        let moving = crate::capture_record::moving_in(&fx.core, DEV);
+        let report = save(&fx).await.unwrap();
+        assert_eq!((report.flows, report.captures), (1, 0));
+        assert!(fx.manifest().captures.is_empty());
+        std::fs::write(&target, b"the whole recording").unwrap();
+        drop(moving);
+        let report = save(&fx).await.unwrap();
+        assert_eq!(report.captures, 1);
+        let m = fx.manifest();
+        assert_eq!(m.captures.len(), 1);
+        assert_eq!(m.captures[0].size, 19);
+    }
+
+    #[tokio::test]
+    async fn capture_cap_never_blocks_flows() {
+        let fx = fx();
+        let mut m = fx.manifest();
+        m.captures = (0..MAX_CAPTURE_PARTS - 1)
+            .map(|n| CapturePart {
+                name: format!("c-old-{n}"),
+                from: format!("old-{n}.pcap"),
+                size: 1,
+                added: OffsetDateTime::now_utc(),
+            })
+            .collect();
+        fx.core.workspaces.save_manifest(&m).unwrap();
+        fx.flow(DEV, "/a");
+        fx.capture(DEV, "20261217-100000", b"first");
+        fx.capture(DEV, "20261217-100100", b"second");
+        fx.capture(DEV, "20261217-100200", b"third");
+        let report = save(&fx).await.unwrap();
+        assert!(report.part.is_some());
+        assert_eq!(report.flows, 1);
+        assert_eq!((report.captures, report.captures_left_out), (1, 2));
+        let m = fx.manifest();
+        assert_eq!(m.captures.len(), MAX_CAPTURE_PARTS);
+        // Oldest first: the first capture got the free slot.
+        let last = m.captures.last().unwrap();
+        assert_eq!(last.from, "research_1-20261217-100000.pcap");
+        assert_eq!(m.traffic.len(), 1);
+        // Full: new flows still save, the captures are counted as left out.
+        fx.flow(DEV, "/b");
+        let report = save(&fx).await.unwrap();
+        assert_eq!(report.flows, 1);
+        assert_eq!((report.captures, report.captures_left_out), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn removed_capture_does_not_come_back() {
+        let fx = fx();
+        fx.capture(DEV, "20261217-100000", b"capture");
+        save(&fx).await.unwrap();
+        let name = fx.manifest().captures[0].name.clone();
+        remove_part(&fx.core.workspaces, &fx.id, &name).unwrap();
+        assert_eq!(fx.unsaved().captures, 0);
+        let report = save(&fx).await.unwrap();
+        assert_eq!(report.captures, 0);
+        let m = fx.manifest();
+        assert!(m.captures.is_empty());
+        assert_eq!(m.removed_captures, ["research_1-20261217-100000.pcap"]);
+        // A new capture is still added.
+        fx.capture(DEV, "20261217-100100", b"newer");
+        assert_eq!(save(&fx).await.unwrap().captures, 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_flow_is_saved_once_finished() {
+        let fx = fx();
+        let a = fx.open_flow(DEV, "/a");
+        fx.flow(DEV, "/b");
+        let first = save(&fx).await.unwrap();
+        assert_eq!(first.flows, 1);
+        assert_eq!(fx.part_paths(&first.part.unwrap()), ["/b"]);
+        // Not marked saved: it is still unsaved.
+        assert_eq!(fx.unsaved().flows, 1);
+        fx.core.proxy.live_store().finish(a, FlowState::Complete);
+        fx.flow(DEV, "/c");
+        let second = save(&fx).await.unwrap();
+        assert_eq!(second.flows, 2);
+        assert_eq!(fx.part_paths(&second.part.unwrap()), ["/a", "/c"]);
+        assert_eq!(fx.unsaved().flows, 0);
+        assert_eq!(save(&fx).await.unwrap().part, None);
+    }
+
+    #[tokio::test]
+    async fn running_trace_is_saved_once_ended() {
+        let fx = fx();
+        fx.flow(DEV, "/a");
+        let name = fx.open_trace(1, "com.example.one");
+        let first = save(&fx).await.unwrap();
+        assert_eq!((first.flows, first.traces), (1, 0));
+        assert!(fx.manifest().traffic[0].traces.is_empty());
+        assert_eq!(fx.unsaved().traces, 1);
+        fx.core.traces.end(DEV, RunId(1));
+        let second = save(&fx).await.unwrap();
+        assert_eq!((second.flows, second.traces), (0, 1));
+        assert_eq!(fx.manifest().traffic[1].traces, [name]);
+        assert_eq!(fx.unsaved().traces, 0);
     }
 }

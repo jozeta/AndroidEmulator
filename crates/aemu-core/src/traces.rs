@@ -286,19 +286,25 @@ impl TraceStore {
         build_attachments(&names, cap, |name| self.recorded(device, name))
     }
 
-    /// [`attachments`](Self::attachments) of the traces of `device` whose
-    /// names are not in `saved` (those a workspace holds already).
+    /// [`attachments`](Self::attachments) of the ended traces of `device`
+    /// whose names are not in `saved` (those a workspace holds already).
     pub(crate) fn attachments_except(
         &self,
         device: &str,
         saved: &HashSet<String>,
     ) -> (Vec<Attachment>, usize) {
+        // A trace still recording is left for later (it isn't done).
         let names: Vec<String> = self
-            .traces(device)
-            .into_iter()
-            .map(|m| m.name)
-            .filter(|n| !saved.contains(n))
-            .collect();
+            .lock()
+            .devices
+            .get(device)
+            .map(|d| {
+                d.iter()
+                    .filter(|t| !t.live && !saved.contains(&t.meta.name))
+                    .map(|t| t.meta.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         build_attachments(&names, MAX_ATTACHMENTS_TOTAL, |name| {
             self.recorded(device, name)
         })

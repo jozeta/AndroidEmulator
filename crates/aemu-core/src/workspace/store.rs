@@ -87,6 +87,9 @@ pub(crate) struct OpenLink {
     /// The live store's epoch `saved_through` belongs to (a store cleared
     /// since has another epoch, and the mark no longer counts).
     pub saved_epoch: u64,
+    /// Flows above `saved_through` saved already (finished while an older
+    /// one still streamed); in the same epoch.
+    pub saved_above: std::collections::BTreeSet<FlowId>,
 }
 
 /// Which workspace is open on which device: at most one each way.
@@ -152,25 +155,29 @@ impl OpenWorkspaces {
                 epoch,
                 saved_through: None,
                 saved_epoch: 0,
+                saved_above: std::collections::BTreeSet::new(),
             },
         );
         Ok(epoch)
     }
 
-    /// Moves `device`'s mark to `through` in the live store at
-    /// `store_epoch`, if its link is still the one opened at `link_epoch`.
+    /// Moves `device`'s mark to `through` (and the saved ids above it) in
+    /// the live store at `store_epoch`, if its link is still the one opened
+    /// at `link_epoch`.
     pub(crate) fn set_mark(
         &self,
         device: &str,
         link_epoch: u64,
         store_epoch: u64,
-        through: FlowId,
+        through: Option<FlowId>,
+        above: std::collections::BTreeSet<FlowId>,
     ) {
         if let Some(l) = self.links().get_mut(device)
             && l.epoch == link_epoch
         {
-            l.saved_through = Some(through);
+            l.saved_through = through;
             l.saved_epoch = store_epoch;
+            l.saved_above = above;
         }
     }
 
@@ -487,6 +494,7 @@ impl WorkspaceStore {
             proxy: init.proxy,
             traffic: Vec::new(),
             captures: Vec::new(),
+            removed_captures: Vec::new(),
         };
         // Everything is checked before anything is written.
         let manifest_bytes = manifest.to_json()?;

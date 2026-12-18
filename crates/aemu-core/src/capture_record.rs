@@ -439,9 +439,49 @@ pub(crate) fn keep_after_exit(core: &SharedCore, id: &str, rec: PcapRec) {
     });
 }
 
+/// A device's recording is being moved into the captures folder: its
+/// target there may be empty or partly written until this is dropped.
+pub(crate) struct MovingIn {
+    core: SharedCore,
+    device: String,
+}
+
+impl Drop for MovingIn {
+    fn drop(&mut self) {
+        self.core
+            .capture_moving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.device);
+    }
+}
+
+/// Marks `device`'s recording as being moved in until the guard drops.
+pub(crate) fn moving_in(core: &SharedCore, device: &str) -> MovingIn {
+    core.capture_moving
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(device.to_owned());
+    MovingIn {
+        core: core.clone(),
+        device: device.to_owned(),
+    }
+}
+
+/// Whether a recording of `device` is being moved into the captures folder.
+pub(crate) fn is_moving_in(core: &SharedCore, device: &str) -> bool {
+    core.capture_moving
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(device)
+}
+
 /// Moves the recording into the captures folder under a new, owner-only
-/// name; the staging folder goes with `rec`.
+/// name; the staging folder goes with `rec`. The device is marked as
+/// moving in (before the target is made) until the move ended, so a
+/// workspace Save leaves its captures for later.
 async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError> {
+    let _moving = moving_in(core, id);
     let paths = core.paths.clone();
     let device = id.to_string();
     // A file in console_out/ stays there when the move fails: say where.
