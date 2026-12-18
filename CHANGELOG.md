@@ -4,6 +4,16 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- A right-click menu on every process (table and tree; the click also selects the row):
+  **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
+  there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,
+  **Show details**, **Stop app…** and **Kill…** (off on Play Store devices, with the reason). A Go to
+  whose path the device won't give says why instead of jumping.
+- A **Properties** window for a process: state, user, start time, CPU time, memory, priority,
+  SELinux context, command line; the executable's path, size, permissions, owner, modified time and
+  SELinux label; working directory, root and open descriptors; open files and ports. Each path has
+  **Go to**; a field the device didn't give shows "—" with the reason on hover.
+
 ## 1.2.0 (2026-12-17), milestone M4: app analysis and Frida
 
 App analysis and Frida: an app's manifest, permissions by class, exported components and package

@@ -97,3 +97,34 @@ pub(crate) async fn detail(
         })?;
     Ok(vec![ToolUpdate::ProcessDetail(Box::new(detail))])
 }
+
+/// The properties of process `pid` (state, owner, times, memory, SELinux
+/// context, executable, working directory, root), from one device script.
+/// Fields the device doesn't show the shell (no root) stay empty.
+pub(crate) async fn properties(
+    core: &SharedCore,
+    id: &str,
+    pid: u32,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    if !(1..=aemu_adb::MAX_PID).contains(&pid) {
+        return Err(uerr(
+            "That process can't be looked at",
+            "Choose another process.",
+            "",
+        ));
+    }
+    let t = target(core, id).await?;
+    let marker = super::files::fresh_marker();
+    let props = t
+        .adb
+        .process_properties(&t.serial, pid, &marker)
+        .await
+        .map_err(|e| {
+            uerr(
+                format!("Couldn't read the properties of process {pid}"),
+                "It may have ended already. Refresh the list.",
+                e.to_string(),
+            )
+        })?;
+    Ok(vec![ToolUpdate::ProcessProperties(Box::new(props))])
+}

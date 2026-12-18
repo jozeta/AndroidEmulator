@@ -8,8 +8,8 @@ use super::table::{self, Col, Spec, mono};
 use super::{Busy, focus_ring};
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, Command, DeviceKind, NO_ROOT, ProcessDetail, ProcessInfo, ToolCommand,
-    valid_package_name,
+    AppAction, Command, DeviceKind, NO_ROOT, ProcessDetail, ProcessInfo, ProcessProperties,
+    ToolCommand, UserError, valid_package_name,
 };
 use egui::{Button, Id, Label, RichText, TextEdit, Ui, vec2};
 use std::cmp::Ordering;
@@ -220,6 +220,27 @@ pub struct ProcessesView {
     pub pane: Option<egui::Rect>,
     #[cfg(test)]
     pub pane_buttons: Vec<(&'static str, egui::Rect)>,
+    /// The Properties window (one at a time).
+    pub props_window: Option<PropsWindow>,
+    /// A Go to waiting for its process's properties: the pid, where, and
+    /// the device kind (for the reason when the path can't be read).
+    pub pending_goto: Option<(u32, GoTarget, DeviceKind)>,
+    /// A Copy ▸ Command line waiting for the process's detail.
+    pub pending_copy: Option<u32>,
+    /// Text to put on the clipboard at the next pass.
+    pub copy_out: Option<String>,
+    /// A folder the Files tab is to open (the panel acts on it).
+    pub open_in_files: Option<FilesJump>,
+    /// Something to tell (a Go to that couldn't go); the panel shows it.
+    pub notice: Option<UserError>,
+    /// The items of the open row menu (tests click them).
+    #[cfg(test)]
+    pub menu_items: Vec<MenuItem>,
+    /// Where the Properties window and its buttons were drawn.
+    #[cfg(test)]
+    pub window: Option<egui::Rect>,
+    #[cfg(test)]
+    pub window_buttons: Vec<(&'static str, egui::Rect)>,
 }
 
 /// The device's answer about the app of one process: the process name it
@@ -230,6 +251,26 @@ pub struct Check {
     pub name: String,
     pub package: Option<String>,
     pub uid: Option<u32>,
+    /// The command line the device gave (plain text).
+    pub cmdline: Option<String>,
+}
+
+/// Whether Stop app may be offered for `p`, from what the device said
+/// (`checked`): only for the package it confirmed for the process's uid.
+fn verdict_of(checked: &HashMap<u32, Check>, p: &ProcessInfo) -> Verdict {
+    if app_package(&p.name).is_none() {
+        return Verdict::NotApp;
+    }
+    match checked.get(&p.pid) {
+        Some(c) if c.name == p.name => match &c.package {
+            Some(package) => Verdict::Verified {
+                package: package.clone(),
+                uid: c.uid,
+            },
+            None => Verdict::Unverified,
+        },
+        _ => Verdict::Checking,
+    }
 }
 
 /// Whether Stop app may be offered for a process.
@@ -302,6 +343,244 @@ pub fn kill_availability(kind: DeviceKind) -> Result<(), &'static str> {
 /// Process 0 and 1 (init) are never signalled.
 pub fn can_kill(pid: u32) -> bool {
     pid > 1
+}
+
+/// Whether Kill may be offered for `pid` on this device, or why not.
+fn kill_allowed(device: DeviceKind, pid: u32) -> Result<(), &'static str> {
+    kill_availability(device).and_then(|()| {
+        if can_kill(pid) {
+            Ok(())
+        } else {
+            Err("This process can't be stopped.")
+        }
+    })
+}
+
+/// Where a "Go to" takes the Files tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoTarget {
+    /// The folder of the executable, with the file selected.
+    Executable,
+    WorkingDir,
+    Root,
+    /// `/data/data/<package>` of a confirmed app.
+    AppData,
+}
+
+impl GoTarget {
+    fn what(self) -> &'static str {
+        match self {
+            GoTarget::Executable => "executable",
+            GoTarget::WorkingDir => "working directory",
+            GoTarget::Root => "root folder",
+            GoTarget::AppData => "app data folder",
+        }
+    }
+}
+
+/// A folder the Files tab is to open, and the entry to select in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesJump {
+    pub folder: String,
+    pub select: Option<String>,
+}
+
+/// The Files jump for an exact device path: an executable's folder with
+/// the file selected (a deleted one's `(deleted)` mark dropped), or the
+/// folder itself.
+pub fn files_jump(exact: &str, target: GoTarget) -> FilesJump {
+    if target != GoTarget::Executable {
+        return FilesJump {
+            folder: exact.to_owned(),
+            select: None,
+        };
+    }
+    let path = exact.strip_suffix(" (deleted)").unwrap_or(exact);
+    match path.rsplit_once('/') {
+        Some((dir, name)) if !name.is_empty() => FilesJump {
+            folder: if dir.is_empty() { "/" } else { dir }.to_owned(),
+            select: Some(name.to_owned()),
+        },
+        _ => FilesJump {
+            folder: path.to_owned(),
+            select: None,
+        },
+    }
+}
+
+/// Why a field of the Properties window is "—".
+pub fn missing_reason(device: DeviceKind, ended: bool) -> &'static str {
+    if ended {
+        "The process ended, or the device couldn't read it. Press Refresh."
+    } else if device == DeviceKind::PlayStore {
+        "Needs root: a Play Store device doesn't let the shell read this."
+    } else {
+        "The device didn't give this (a kernel thread has no executable, for example)."
+    }
+}
+
+/// What a row's context menu can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    Properties,
+    GoTo(GoTarget),
+    CopyPid,
+    CopyName,
+    CopyCmdline,
+    ShowInLogcat,
+    ShowDetails,
+    StopApp,
+    Kill,
+}
+
+/// What a row's menu needs to know about its process.
+struct MenuFacts {
+    verdict: Verdict,
+    kill: Result<(), &'static str>,
+    killing: bool,
+    stopping: bool,
+}
+
+/// One item of a row's menu as drawn (tests click them): its label, where,
+/// whether enabled, and the reason shown when it is not.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct MenuItem {
+    pub label: &'static str,
+    pub rect: egui::Rect,
+    pub enabled: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Draws one menu item; returns whether it was clicked (and closes the
+/// menu then). A disabled item says why on hover.
+fn menu_item(
+    ui: &mut Ui,
+    label: &'static str,
+    allowed: Result<(), &'static str>,
+    #[cfg(test)] items: &mut Vec<MenuItem>,
+) -> bool {
+    let b = ui.add_enabled(allowed.is_ok(), Button::new(label));
+    #[cfg(test)]
+    items.push(MenuItem {
+        label,
+        rect: b.rect,
+        enabled: allowed.is_ok(),
+        reason: allowed.err(),
+    });
+    let clicked = match allowed {
+        Err(reason) => {
+            b.on_disabled_hover_text(reason);
+            false
+        }
+        Ok(()) => b.clicked(),
+    };
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// A row's context menu; returns the item picked.
+fn row_menu(
+    ui: &mut Ui,
+    f: &MenuFacts,
+    #[cfg(test)] items: &mut Vec<MenuItem>,
+) -> Option<MenuAction> {
+    let mut picked = None;
+    let mut item = |ui: &mut Ui, label, allowed, action| {
+        if menu_item(
+            ui,
+            label,
+            allowed,
+            #[cfg(test)]
+            items,
+        ) {
+            picked = Some(action);
+        }
+    };
+    item(ui, "Properties…", Ok(()), MenuAction::Properties);
+    let app_data = match &f.verdict {
+        Verdict::Verified { .. } => Ok(()),
+        _ => Err("Only for a process the device confirmed as an app's."),
+    };
+    let go_to = ui.menu_button("Go to", |ui| {
+        item(
+            ui,
+            "Executable",
+            Ok(()),
+            MenuAction::GoTo(GoTarget::Executable),
+        );
+        item(
+            ui,
+            "Working directory",
+            Ok(()),
+            MenuAction::GoTo(GoTarget::WorkingDir),
+        );
+        item(
+            ui,
+            "App data folder",
+            app_data,
+            MenuAction::GoTo(GoTarget::AppData),
+        );
+    });
+    let copy = ui.menu_button("Copy", |ui| {
+        item(ui, "PID", Ok(()), MenuAction::CopyPid);
+        item(ui, "Name", Ok(()), MenuAction::CopyName);
+        item(ui, "Command line", Ok(()), MenuAction::CopyCmdline);
+    });
+    item(ui, "Show in Logcat", Ok(()), MenuAction::ShowInLogcat);
+    item(ui, "Show details", Ok(()), MenuAction::ShowDetails);
+    ui.separator();
+    let stop = match &f.verdict {
+        Verdict::Verified { .. } if f.stopping => Err("The app is being stopped."),
+        Verdict::Verified { .. } => Ok(()),
+        Verdict::NotApp => Err("Not an app's process."),
+        Verdict::Checking => Err("Checking which app this is…"),
+        Verdict::Unverified => Err(UNVERIFIED),
+    };
+    item(ui, "Stop app…", stop, MenuAction::StopApp);
+    let kill = match f.kill {
+        Ok(()) if f.killing => Err("It is being stopped."),
+        other => other,
+    };
+    item(ui, "Kill…", kill, MenuAction::Kill);
+    #[cfg(test)]
+    for (label, r) in [("Go to", &go_to.response), ("Copy", &copy.response)] {
+        items.push(MenuItem {
+            label,
+            rect: r.rect,
+            enabled: true,
+            reason: None,
+        });
+    }
+    #[cfg(not(test))]
+    let _ = (go_to, copy);
+    picked
+}
+
+/// The Properties window of one process.
+#[derive(Debug, Default)]
+pub struct PropsWindow {
+    pub pid: u32,
+    /// The listed name when it opened.
+    pub name: String,
+    pub props: Option<ProcessProperties>,
+    pub props_failed: bool,
+    /// The open files, ports, command line and package (`ProcessDetail`).
+    pub detail: Option<ProcessDetail>,
+    pub detail_failed: bool,
+}
+
+/// CPU milliseconds as `4.28 s` or `12 min 3.50 s`.
+pub fn cpu_ms_text(ms: u64) -> String {
+    let (min, rest) = (ms / 60_000, ms % 60_000);
+    let secs = format!("{}.{:02} s", rest / 1000, rest % 1000 / 10);
+    if min == 0 {
+        secs
+    } else {
+        format!("{min} min {secs}")
+    }
 }
 
 /// The package the device confirmed for a process listed as `listed`: only
@@ -656,6 +935,9 @@ impl ProcessesView {
     pub fn refresh_now(&mut self) {
         // The pids of a pane belong to the device before the snapshot.
         self.close_detail();
+        self.props_window = None;
+        self.pending_goto = None;
+        self.pending_copy = None;
         self.checked.clear();
         self.check_pending = None;
         self.last_request = None;
@@ -736,6 +1018,7 @@ impl ProcessesView {
                     name: p.name.clone(),
                     package: confirmed_package(d, &p.name),
                     uid: d.uid,
+                    cmdline: Some(d.cmdline.clone()),
                 },
             );
         }
@@ -745,19 +1028,7 @@ impl ProcessesView {
     /// device confirmed for the process's uid, never for a name the process
     /// gave itself.
     pub fn verdict(&self, p: &ProcessInfo) -> Verdict {
-        if app_package(&p.name).is_none() {
-            return Verdict::NotApp;
-        }
-        match self.checked.get(&p.pid) {
-            Some(c) if c.name == p.name => match &c.package {
-                Some(package) => Verdict::Verified {
-                    package: package.clone(),
-                    uid: c.uid,
-                },
-                None => Verdict::Unverified,
-            },
-            _ => Verdict::Checking,
-        }
+        verdict_of(&self.checked, p)
     }
 
     /// Closes the detail pane; an answer that comes later is ignored.
@@ -770,6 +1041,14 @@ impl ProcessesView {
     /// The device's answer; ignored unless it is for the open pane.
     pub fn set_detail(&mut self, detail: ProcessDetail) {
         self.record_check(&detail);
+        if self.pending_copy == Some(detail.pid) {
+            self.pending_copy = None;
+            self.copy_out = Some(detail.cmdline.clone());
+        }
+        if let Some(w) = self.props_window.as_mut().filter(|w| w.pid == detail.pid) {
+            w.detail_failed = false;
+            w.detail = Some(detail.clone());
+        }
         if self.detail_for == Some(detail.pid) {
             self.detail_failed = false;
             self.detail = Some(detail);
@@ -788,6 +1067,7 @@ impl ProcessesView {
                         name,
                         package: None,
                         uid: None,
+                        cmdline: None,
                     },
                 );
             }
@@ -795,6 +1075,214 @@ impl ProcessesView {
         if self.detail_for == Some(pid) {
             self.detail = None;
             self.detail_failed = true;
+        }
+        if self.pending_copy == Some(pid) {
+            self.pending_copy = None;
+            self.notice = Some(UserError {
+                title: format!("Couldn't read the command line of process {pid}"),
+                next_step: "It may have ended. Refresh the list.".into(),
+                details: String::new(),
+            });
+        }
+        if let Some(w) = self.props_window.as_mut().filter(|w| w.pid == pid) {
+            w.detail = None;
+            w.detail_failed = true;
+        }
+    }
+
+    /// Opens the Properties window of `pid` (closing another one) and asks
+    /// the device for its properties and its detail.
+    pub fn open_properties(&mut self, id: &str, pid: u32, out: &mut Vec<Command>) {
+        let name = self
+            .list
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        self.props_window = Some(PropsWindow {
+            pid,
+            name,
+            ..Default::default()
+        });
+        self.ask_properties(id, pid, out);
+    }
+
+    /// Asks for what the Properties window of `pid` shows.
+    fn ask_properties(&mut self, id: &str, pid: u32, out: &mut Vec<Command>) {
+        let tool = |cmd| Command::Tool {
+            id: id.to_string(),
+            cmd,
+        };
+        out.push(tool(ToolCommand::ProcessProperties(pid)));
+        // The check of the same process in flight answers for it too.
+        if self.check_pending != Some(pid) {
+            out.push(tool(ToolCommand::ProcessDetail(pid)));
+        }
+    }
+
+    /// The device's properties of a process: for the window, and for a Go to
+    /// that waited for them.
+    pub fn set_properties(&mut self, props: ProcessProperties) {
+        if let Some((pid, target, device)) = self.pending_goto
+            && pid == props.pid
+        {
+            self.pending_goto = None;
+            self.jump_from(&props, target, device);
+        }
+        if let Some(w) = self.props_window.as_mut().filter(|w| w.pid == props.pid) {
+            w.props_failed = false;
+            w.props = Some(props);
+        }
+    }
+
+    /// Reading the properties of `pid` failed: the window says so; a Go to
+    /// that waited tells why.
+    pub fn properties_error(&mut self, pid: u32, error: UserError) {
+        if self.pending_goto.is_some_and(|(p, _, _)| p == pid) {
+            self.pending_goto = None;
+            self.notice = Some(error);
+        }
+        if let Some(w) = self.props_window.as_mut().filter(|w| w.pid == pid) {
+            w.props = None;
+            w.props_failed = true;
+        }
+    }
+
+    /// Goes to a place of process `pid` in the Files tab: at once when its
+    /// properties are at hand, else once the device answered.
+    pub fn go_to(
+        &mut self,
+        id: &str,
+        pid: u32,
+        target: GoTarget,
+        device: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
+        if target == GoTarget::AppData {
+            let verdict = self
+                .list
+                .iter()
+                .find(|p| p.pid == pid)
+                .map(|p| self.verdict(p));
+            match verdict {
+                Some(Verdict::Verified { package, .. }) if valid_package_name(&package) => {
+                    self.open_in_files = Some(FilesJump {
+                        folder: format!("/data/data/{package}"),
+                        select: None,
+                    });
+                }
+                _ => {
+                    self.notice = Some(UserError {
+                        title: format!("Process {pid} isn't a confirmed app's"),
+                        next_step: "Only an app's own process has an app data folder.".into(),
+                        details: String::new(),
+                    });
+                }
+            }
+            return;
+        }
+        let known = self
+            .props_window
+            .as_ref()
+            .filter(|w| w.pid == pid)
+            .and_then(|w| w.props.clone());
+        match known {
+            Some(props) => self.jump_from(&props, target, device),
+            None => {
+                self.pending_goto = Some((pid, target, device));
+                out.push(Command::Tool {
+                    id: id.to_string(),
+                    cmd: ToolCommand::ProcessProperties(pid),
+                });
+            }
+        }
+    }
+
+    /// The Files jump to `target` of a process whose properties are known,
+    /// or a notice saying why there is none.
+    fn jump_from(&mut self, props: &ProcessProperties, target: GoTarget, device: DeviceKind) {
+        let pid = props.pid;
+        let path = match target {
+            GoTarget::Executable => props.exe.as_ref(),
+            GoTarget::WorkingDir => props.cwd.as_ref(),
+            GoTarget::Root => props.root.as_ref(),
+            GoTarget::AppData => None,
+        };
+        let what = target.what();
+        match path {
+            None => {
+                self.notice = Some(UserError {
+                    title: format!("Couldn't read the {what} of process {pid}"),
+                    next_step: missing_reason(device, false).into(),
+                    details: String::new(),
+                });
+            }
+            Some(p) => match &p.exact {
+                Some(exact) => self.open_in_files = Some(files_jump(exact, target)),
+                None => {
+                    self.notice = Some(UserError {
+                        title: format!("The {what} of process {pid} can't be opened"),
+                        next_step: "Its path isn't a plain absolute path.".into(),
+                        details: truncate(&p.shown, 200),
+                    });
+                }
+            },
+        }
+    }
+
+    /// Carries out a row menu's item for process `pid`.
+    fn act(
+        &mut self,
+        id: &str,
+        pid: u32,
+        action: MenuAction,
+        device: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
+        let listed = self.list.iter().find(|p| p.pid == pid).cloned();
+        match action {
+            MenuAction::Properties => self.open_properties(id, pid, out),
+            MenuAction::GoTo(target) => self.go_to(id, pid, target, device, out),
+            MenuAction::CopyPid => self.copy_out = Some(pid.to_string()),
+            MenuAction::CopyName => self.copy_out = listed.map(|p| p.name),
+            MenuAction::CopyCmdline => {
+                let known = listed.as_ref().and_then(|p| {
+                    self.checked
+                        .get(&pid)
+                        .filter(|c| c.name == p.name)
+                        .and_then(|c| c.cmdline.clone())
+                });
+                match known {
+                    Some(cmdline) => self.copy_out = Some(cmdline),
+                    None => {
+                        self.pending_copy = Some(pid);
+                        out.push(Command::Tool {
+                            id: id.to_string(),
+                            cmd: ToolCommand::ProcessDetail(pid),
+                        });
+                    }
+                }
+            }
+            MenuAction::ShowInLogcat => self.jump_to_log = Some(pid),
+            MenuAction::ShowDetails => {
+                self.selected_pid = Some(pid);
+                self.open_detail(id, pid, out);
+            }
+            MenuAction::StopApp => {
+                if let Some(Verdict::Verified { package, uid }) = listed.map(|p| self.verdict(&p)) {
+                    self.confirm_kill = None;
+                    self.confirm_stop = Some(package);
+                    self.confirm_stop_uid = uid;
+                }
+            }
+            MenuAction::Kill => {
+                if let Some(p) = listed
+                    && kill_allowed(device, pid).is_ok()
+                {
+                    self.confirm_stop = None;
+                    self.confirm_kill = Some((pid, p.name));
+                }
+            }
         }
     }
 
@@ -880,6 +1368,10 @@ impl ProcessesView {
         out: &mut Vec<Command>,
     ) {
         self.apply_deferred();
+        // A copy whose text arrived from the device since the last pass.
+        if let Some(text) = self.copy_out.take() {
+            ui.ctx().copy_text(text);
+        }
         if self.auto_due(now) {
             self.request(id, now, out);
         }
@@ -1054,20 +1546,72 @@ impl ProcessesView {
             (ui.available_height() - pane_height.map_or(0.0, |h| h + ui.spacing().item_spacing.y))
                 .max(60.0),
         );
+        let checked = &self.checked;
+        let mut picked = None;
+        #[cfg(test)]
+        let mut items = Vec::new();
+        let mut menu = |ui: &mut Ui, row: usize| {
+            let Some(p) = shown
+                .get(row)
+                .and_then(|r| index.get(&r.pid))
+                .map(|&i| &list[i])
+            else {
+                return;
+            };
+            #[cfg(test)]
+            items.clear();
+            let facts = MenuFacts {
+                verdict: verdict_of(checked, p),
+                kill: kill_allowed(device, p.pid),
+                killing: busy.is(&aemu_core::keys::kill(p.pid)),
+                stopping: app_package(&p.name).is_some_and(|a| busy.is(&aemu_core::keys::app(a))),
+            };
+            if let Some(action) = row_menu(
+                ui,
+                &facts,
+                #[cfg(test)]
+                &mut items,
+            ) {
+                picked = Some((p.pid, action));
+            }
+        };
         let t = ui
             .allocate_ui(table_room, |ui| {
-                table::show(ui, &spec, &mut self.nav, |ui, row, col| {
-                    let r = shown[row];
-                    let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
-                        return;
-                    };
-                    if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
-                        toggled = Some(r.pid);
-                    }
-                })
+                table::show_with_menu(
+                    ui,
+                    &spec,
+                    &mut self.nav,
+                    |ui, row, col| {
+                        let r = shown[row];
+                        let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
+                            return;
+                        };
+                        if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
+                            toggled = Some(r.pid);
+                        }
+                    },
+                    |_, _| None::<String>,
+                    Some(&mut menu),
+                )
             })
             .inner;
+        #[cfg(test)]
+        if !items.is_empty() {
+            self.menu_items = items;
+        }
         self.hovered = t.hovered;
+        // A right click selects the row its menu is about.
+        if let Some(row) = t.secondary_clicked {
+            self.nav.click(row, egui::Modifiers::NONE);
+            self.selected_pid = self.shown.get(row).map(|r| r.pid);
+        }
+        if let Some((pid, action)) = picked {
+            self.act(id, pid, action, device, out);
+        }
+        if let Some(text) = self.copy_out.take() {
+            // A host copy, as everywhere else in the app.
+            ui.ctx().copy_text(text);
+        }
         if let Some(pid) = toggled {
             self.toggle(pid);
         }
@@ -1444,6 +1988,95 @@ impl ProcessesView {
         }
     }
 
+    /// The Properties window, when one is open (drawn whatever the tab, so a
+    /// Go to into Files keeps it). Everything in it came from the device
+    /// and is plain, selectable text.
+    pub fn properties_window(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        device: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(w) = self.props_window.as_ref() else {
+            return;
+        };
+        let pid = w.pid;
+        let mut open = true;
+        let mut refresh = false;
+        let mut go = None;
+        #[cfg(test)]
+        let mut buttons: Vec<(&'static str, egui::Rect)> = Vec::new();
+        let title = if w.name.is_empty() {
+            format!("Process {pid}")
+        } else {
+            format!("Process {pid} · {}", truncate(&w.name, 40))
+        };
+        let parent_name = |ppid: u32| {
+            self.list
+                .iter()
+                .find(|p| p.pid == ppid)
+                .map(|p| p.name.clone())
+        };
+        let shown = egui::Window::new(title)
+            .id(Id::unique(("process-properties", id)))
+            .open(&mut open)
+            .default_size([460.0, 520.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let b = ui.button("Refresh").on_hover_text("Read the process again");
+                #[cfg(test)]
+                buttons.push(("Refresh", b.rect));
+                refresh = b.clicked();
+                if w.props.is_none() && !w.props_failed {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted(ui, "Reading the process…");
+                    });
+                }
+                if w.props_failed {
+                    muted(
+                        ui,
+                        "This process couldn't be read. It may have ended; press Refresh.",
+                    );
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("process-properties-scroll", id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut sink = |label: &'static str, rect: egui::Rect| {
+                            #[cfg(test)]
+                            buttons.push((label, rect));
+                            #[cfg(not(test))]
+                            let _ = (label, rect);
+                        };
+                        go = props_body(ui, w, device, &parent_name, &mut sink);
+                    });
+            });
+        #[cfg(test)]
+        {
+            self.window = shown.as_ref().map(|r| r.response.rect);
+            self.window_buttons = buttons;
+        }
+        #[cfg(not(test))]
+        let _ = shown;
+        if !open {
+            self.props_window = None;
+            return;
+        }
+        if refresh {
+            if let Some(w) = self.props_window.as_mut() {
+                w.props_failed = false;
+                w.detail_failed = false;
+            }
+            self.ask_properties(id, pid, out);
+        }
+        if let Some(target) = go {
+            self.go_to(id, pid, target, device, out);
+        }
+    }
+
     /// A click on a column's title: sorts by it, or turns the order round
     /// when it already does.
     pub fn click_column(&mut self, sort: ProcSort) {
@@ -1454,6 +2087,244 @@ impl ProcessesView {
             self.descending = false;
         }
     }
+}
+
+/// Characters of a field shown in the Properties window.
+const FIELD_LIMIT: usize = 4096;
+
+/// The rows of the Properties window, grouped; returns a Go to clicked.
+/// `sink` gets each Go to button's place (tests click them).
+fn props_body(
+    ui: &mut Ui,
+    w: &PropsWindow,
+    device: DeviceKind,
+    parent_name: &dyn Fn(u32) -> Option<String>,
+    sink: &mut dyn FnMut(&'static str, egui::Rect),
+) -> Option<GoTarget> {
+    let reason = missing_reason(device, w.props_failed);
+    let p = w.props.as_ref();
+    let d = w.detail.as_ref();
+    let mut go = None;
+    // One labelled row: the value as selectable text, or "—" with why.
+    let row = |ui: &mut Ui, label: &str, value: Option<String>| {
+        muted(ui, label);
+        match value {
+            Some(v) => {
+                ui.add(
+                    Label::new(mono(truncate(&v, FIELD_LIMIT)))
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            None => {
+                ui.label("—").on_hover_text(reason);
+            }
+        }
+        ui.end_row();
+    };
+    let mut path_row = |ui: &mut Ui,
+                        label: &'static str,
+                        path: Option<&aemu_core::DevicePath>,
+                        target: GoTarget| {
+        muted(ui, label);
+        match path {
+            Some(path) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        Label::new(mono(truncate(&path.shown, FIELD_LIMIT)))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                    let b = ui.add_enabled(path.exact.is_some(), Button::new("Go to").small());
+                    sink(label, b.rect);
+                    if path.exact.is_none() {
+                        b.on_disabled_hover_text("Its path isn't a plain absolute path.");
+                    } else if b.on_hover_text("Open it in the Files tab").clicked() {
+                        go = Some(target);
+                    }
+                });
+            }
+            None => {
+                ui.label("—").on_hover_text(reason);
+            }
+        }
+        ui.end_row();
+    };
+    let heading = |ui: &mut Ui, text: &str| {
+        ui.add_space(6.0);
+        ui.label(RichText::new(text).strong());
+    };
+    heading(ui, "Process");
+    egui::Grid::new("process-props-process")
+        .num_columns(2)
+        .striped(false)
+        .show(ui, |ui| {
+            row(ui, "Name", Some(w.name.clone()).filter(|n| !n.is_empty()));
+            row(ui, "Kernel name", p.and_then(|p| p.name.clone()));
+            row(ui, "PID", Some(w.pid.to_string()));
+            let parent = p
+                .and_then(|p| p.ppid)
+                .or(d.and_then(|d| d.parent.as_ref().map(|x| x.0)));
+            let parent = parent.map(|ppid| {
+                let name = d
+                    .and_then(|d| d.parent.as_ref())
+                    .filter(|(p, n)| *p == ppid && !n.is_empty())
+                    .map(|(_, n)| n.clone())
+                    .or_else(|| parent_name(ppid));
+                match name {
+                    Some(n) => format!("{ppid} · {n}"),
+                    None => ppid.to_string(),
+                }
+            });
+            row(ui, "Parent", parent);
+            let user = p.and_then(|p| match (&p.user, p.uid) {
+                (Some(u), Some(id)) => Some(format!("{u} (uid {id})")),
+                (Some(u), None) => Some(u.clone()),
+                (None, Some(id)) => Some(format!("uid {id}")),
+                (None, None) => None,
+            });
+            row(ui, "User", user);
+            row(
+                ui,
+                "State",
+                p.and_then(|p| p.state.as_ref())
+                    .map(|s| format!("{s} · {}", state_meaning(s))),
+            );
+            row(
+                ui,
+                "Threads",
+                p.and_then(|p| p.threads).map(|t| t.to_string()),
+            );
+            let started = p.and_then(|p| match (&p.started, p.started_after_boot) {
+                (Some(at), Some(after)) => Some(format!("{at} ({after} s after boot)")),
+                (Some(at), None) => Some(at.clone()),
+                (None, Some(after)) => Some(format!("{after} s after boot")),
+                (None, None) => None,
+            });
+            row(ui, "Started", started);
+            row(ui, "CPU time", p.and_then(|p| p.cpu_ms).map(cpu_ms_text));
+            let memory = p.and_then(|p| match (p.rss_kib, p.vsz_kib) {
+                (None, None) => None,
+                (rss, vsz) => Some(format!(
+                    "RSS {} MB · virtual {} MB",
+                    memory_text(rss),
+                    memory_text(vsz)
+                )),
+            });
+            row(ui, "Memory", memory);
+            let priority = p.and_then(|p| match (p.priority, p.nice) {
+                (Some(pr), Some(n)) => Some(format!("priority {pr} · nice {n}")),
+                _ => None,
+            });
+            row(ui, "Priority", priority);
+            row(ui, "SELinux context", p.and_then(|p| p.selinux.clone()));
+            if let Some(package) = d.and_then(|d| d.package.as_ref()) {
+                let app = match d.and_then(|d| d.uid) {
+                    Some(uid) => format!("{package} (app uid {uid})"),
+                    None => package.clone(),
+                };
+                row(ui, "Package", Some(app));
+            }
+            row(
+                ui,
+                "Command line",
+                d.map(|d| d.cmdline.clone()).filter(|c| !c.is_empty()),
+            );
+        });
+    heading(ui, "Executable");
+    let exe = p.and_then(|p| p.exe_facts.as_ref());
+    egui::Grid::new("process-props-exe")
+        .num_columns(2)
+        .show(ui, |ui| {
+            path_row(
+                ui,
+                "Path",
+                p.and_then(|p| p.exe.as_ref()),
+                GoTarget::Executable,
+            );
+            row(
+                ui,
+                "Size",
+                exe.and_then(|f| f.size).map(|s| format!("{s} bytes")),
+            );
+            let mode = exe.and_then(|f| match (&f.mode_text, f.mode) {
+                (Some(t), Some(m)) => Some(format!("{t} ({m:04o})")),
+                (Some(t), None) => Some(t.clone()),
+                (None, Some(m)) => Some(format!("{m:04o}")),
+                (None, None) => None,
+            });
+            row(ui, "Permissions", mode);
+            let owner = exe.and_then(|f| match (&f.owner, &f.group) {
+                (Some(o), Some(g)) => Some(format!(
+                    "{o}:{g} ({}:{})",
+                    f.uid.map_or("?".into(), |u| u.to_string()),
+                    f.gid.map_or("?".into(), |g| g.to_string())
+                )),
+                _ => None,
+            });
+            row(ui, "Owner", owner);
+            row(ui, "Modified", exe.and_then(|f| f.modified.clone()));
+            row(ui, "SELinux label", exe.and_then(|f| f.label.clone()));
+        });
+    heading(ui, "Locations");
+    egui::Grid::new("process-props-places")
+        .num_columns(2)
+        .show(ui, |ui| {
+            path_row(
+                ui,
+                "Working directory",
+                p.and_then(|p| p.cwd.as_ref()),
+                GoTarget::WorkingDir,
+            );
+            path_row(ui, "Root", p.and_then(|p| p.root.as_ref()), GoTarget::Root);
+            row(
+                ui,
+                "Open descriptors",
+                p.and_then(|p| p.fds).map(|n| n.to_string()),
+            );
+        });
+    if let Some(d) = d {
+        egui::CollapsingHeader::new(format!(
+            "Open files ({} of {}) and ports ({} of {})",
+            d.files.len(),
+            d.files_total.max(d.files.len()),
+            d.ports.len(),
+            d.ports_total.max(d.ports.len())
+        ))
+        .id_salt("process-props-open")
+        .default_open(false)
+        .show(ui, |ui| {
+            if let Some(note) = &d.root_only_note {
+                muted(ui, note);
+            }
+            for note in cap_notes(d) {
+                muted(ui, note);
+            }
+            for port in &d.ports {
+                ui.add(
+                    Label::new(mono(format!(
+                        "{} {}:{} {}",
+                        port.proto, port.address, port.port, port.state
+                    )))
+                    .selectable(true)
+                    .truncate(),
+                );
+            }
+            for f in &d.files {
+                ui.add(Label::new(mono(f)).selectable(true).truncate())
+                    .on_hover_text(f);
+            }
+        });
+    } else if w.detail_failed {
+        muted(ui, "The open files and ports couldn't be read.");
+    }
+    if p.is_some_and(|p| p.cut) {
+        muted(
+            ui,
+            "The device's answer was cut short; this is what was read.",
+        );
+    }
+    go
 }
 
 /// The line beside the bar's buttons: what a narrow table may leave out.
@@ -2709,5 +3580,383 @@ mod tests {
         ] {
             assert!(notes.contains(want), "{want:?} in {notes:?}");
         }
+    }
+
+    // ---- The row menu and the Properties window ----
+
+    /// One pass of the tab and the Properties window on a `kind` device;
+    /// the commands and what egui output (the clipboard).
+    fn pass_on(
+        ctx: &egui::Context,
+        v: &mut ProcessesView,
+        kind: DeviceKind,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, egui::PlatformOutput) {
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input((600.0, 500.0), events), |ui| {
+            v.ui(ui, "d", kind, 1.0, &Busy::default(), &mut out);
+            v.properties_window(ui.ctx(), "d", kind, &mut out);
+        });
+        output.textures_delta.clear();
+        (out, output.platform_output)
+    }
+
+    fn row_rect(v: &ProcessesView, pid: u32) -> egui::Rect {
+        let t = v.last_table.as_ref().expect("table");
+        let row = v.shown.iter().position(|r| r.pid == pid).expect("shown");
+        t.cells
+            .iter()
+            .find(|(r, c, _)| *r == row && *c == ProcSort::User.column())
+            .map(|(_, _, rect)| *rect)
+            .expect("cell")
+    }
+
+    /// Right-clicks the row of `pid` and draws until its menu shows.
+    fn open_menu(ctx: &egui::Context, v: &mut ProcessesView, kind: DeviceKind, pid: u32) {
+        for _ in 0..3 {
+            pass_on(ctx, v, kind, vec![]);
+        }
+        let at = row_rect(v, pid).center();
+        let [press, release] = crate::panels::table::testing::right_click_at(at);
+        pass_on(ctx, v, kind, press);
+        pass_on(ctx, v, kind, release);
+        pass_on(ctx, v, kind, vec![]);
+    }
+
+    fn menu_item<'a>(v: &'a ProcessesView, label: &str) -> &'a MenuItem {
+        v.menu_items
+            .iter()
+            .find(|i| i.label == label)
+            .unwrap_or_else(|| panic!("{label} in {:?}", v.menu_items))
+    }
+
+    /// Points at a submenu's button until its items show.
+    fn open_submenu(ctx: &egui::Context, v: &mut ProcessesView, kind: DeviceKind, sub: &str) {
+        let at = menu_item(v, sub).rect.center();
+        for _ in 0..3 {
+            pass_on(ctx, v, kind, vec![egui::Event::PointerMoved(at)]);
+        }
+    }
+
+    /// Clicks a menu item (a submenu's after pointing at `submenu`).
+    fn click_item(
+        ctx: &egui::Context,
+        v: &mut ProcessesView,
+        kind: DeviceKind,
+        submenu: Option<&str>,
+        label: &str,
+    ) -> (Vec<Command>, egui::PlatformOutput) {
+        if let Some(sub) = submenu {
+            open_submenu(ctx, v, kind, sub);
+        }
+        let at = menu_item(v, label).rect.center();
+        let mut out = pass_on(ctx, v, kind, vec![egui::Event::PointerMoved(at)]).0;
+        let [press, release] = click_at(at);
+        out.extend(pass_on(ctx, v, kind, press).0);
+        let (more, platform) = pass_on(ctx, v, kind, release);
+        out.extend(more);
+        (out, platform)
+    }
+
+    fn props_of(pid: u32, exe: Option<&str>) -> ProcessProperties {
+        let path = |p: &str| aemu_core::DevicePath {
+            shown: p.into(),
+            exact: Some(p.into()),
+        };
+        ProcessProperties {
+            pid,
+            name: Some("e.notes".into()),
+            user: Some("u0_a190".into()),
+            exe: exe.map(path),
+            cwd: Some(path("/")),
+            ..Default::default()
+        }
+    }
+
+    fn asks_properties(out: &[Command], pid: u32) -> bool {
+        out.iter().any(|c| {
+            matches!(c, Command::Tool { cmd: ToolCommand::ProcessProperties(p), .. } if *p == pid)
+        })
+    }
+
+    #[test]
+    fn a_right_click_selects_the_row_and_opens_its_menu() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 4021);
+        assert_eq!(v.selected_pid, Some(4021));
+        let labels: Vec<&str> = v.menu_items.iter().map(|i| i.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Properties…",
+                "Show in Logcat",
+                "Show details",
+                "Stop app…",
+                "Kill…",
+                "Go to",
+                "Copy"
+            ],
+            "the submenus' items show when pointed at"
+        );
+        // In the menu, Go to and Copy sit between Properties and Logcat.
+        let y = |l| menu_item(&v, l).rect.top();
+        assert!(y("Properties…") < y("Go to") && y("Go to") < y("Copy"));
+        assert!(y("Copy") < y("Show in Logcat"));
+        assert!(menu_item(&v, "Kill…").enabled);
+        // Stop app waits for the device to confirm the app.
+        assert_eq!(
+            menu_item(&v, "Stop app…").reason,
+            Some("Checking which app this is…")
+        );
+    }
+
+    #[test]
+    fn properties_opens_the_window_and_asks_the_device() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        let (out, _) = click_item(&ctx, &mut v, DeviceKind::Research, None, "Properties…");
+        assert!(asks_properties(&out, 612), "{out:?}");
+        assert_eq!(detail_commands(&out), [612], "the open files too");
+        assert_eq!(v.props_window.as_ref().map(|w| w.pid), Some(612));
+        v.set_properties(props_of(612, Some("/system/bin/adbd")));
+        pass_on(&ctx, &mut v, DeviceKind::Research, vec![]);
+        assert!(v.window.is_some(), "the window shows");
+        // Its Go to goes to the executable's folder, the file selected.
+        let go = v
+            .window_buttons
+            .iter()
+            .find(|(n, _)| *n == "Path")
+            .map(|(_, r)| *r)
+            .expect("Go to");
+        let [press, release] = click_at(go.center());
+        pass_on(&ctx, &mut v, DeviceKind::Research, press);
+        pass_on(&ctx, &mut v, DeviceKind::Research, release);
+        assert_eq!(
+            v.open_in_files,
+            Some(FilesJump {
+                folder: "/system/bin".into(),
+                select: Some("adbd".into())
+            })
+        );
+        // Another process's answer doesn't fill it.
+        v.set_properties(props_of(300, None));
+        let w = v.props_window.as_ref().unwrap();
+        assert_eq!(w.props.as_ref().map(|p| p.pid), Some(612));
+    }
+
+    #[test]
+    fn go_to_executable_reads_the_path_then_opens_its_folder() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        let (out, _) = click_item(
+            &ctx,
+            &mut v,
+            DeviceKind::Research,
+            Some("Go to"),
+            "Executable",
+        );
+        assert!(asks_properties(&out, 612), "{out:?}");
+        assert!(v.open_in_files.is_none(), "it waits for the path");
+        v.set_properties(props_of(612, Some("/system/bin/adbd")));
+        assert_eq!(
+            v.open_in_files,
+            Some(FilesJump {
+                folder: "/system/bin".into(),
+                select: Some("adbd".into())
+            })
+        );
+        assert!(v.pending_goto.is_none());
+    }
+
+    #[test]
+    fn a_path_that_cant_be_read_is_told_never_a_blank_jump() {
+        let mut v = loaded();
+        v.go_to(
+            "d",
+            612,
+            GoTarget::Executable,
+            DeviceKind::PlayStore,
+            &mut vec![],
+        );
+        v.set_properties(props_of(612, None));
+        assert!(v.open_in_files.is_none());
+        let n = v.notice.take().expect("a notice");
+        assert!(n.title.contains("executable of process 612"), "{n:?}");
+        assert!(n.next_step.contains("root"), "{n:?}");
+        // A process that ended: the device's error is told.
+        v.go_to(
+            "d",
+            612,
+            GoTarget::WorkingDir,
+            DeviceKind::Research,
+            &mut vec![],
+        );
+        v.properties_error(
+            612,
+            UserError {
+                title: "Couldn't read the properties of process 612".into(),
+                next_step: "It may have ended already.".into(),
+                details: String::new(),
+            },
+        );
+        assert!(v.notice.take().is_some() && v.open_in_files.is_none());
+        // A path plain text would change can't be gone to.
+        let mut odd = props_of(612, None);
+        odd.exe = Some(aemu_core::DevicePath {
+            shown: "/tmp/x\u{241b}".into(),
+            exact: None,
+        });
+        v.go_to(
+            "d",
+            612,
+            GoTarget::Executable,
+            DeviceKind::Research,
+            &mut vec![],
+        );
+        v.set_properties(odd);
+        assert!(v.open_in_files.is_none() && v.notice.is_some());
+    }
+
+    #[test]
+    fn files_jumps_take_the_folder_and_select_the_executable() {
+        let j = |p, t| {
+            let j = files_jump(p, t);
+            (j.folder, j.select)
+        };
+        let s = |a: &str, b: Option<&str>| (a.to_owned(), b.map(str::to_owned));
+        assert_eq!(
+            j("/system/bin/app_process64", GoTarget::Executable),
+            s("/system/bin", Some("app_process64"))
+        );
+        assert_eq!(
+            j("/data/local/tmp/tool (deleted)", GoTarget::Executable),
+            s("/data/local/tmp", Some("tool"))
+        );
+        assert_eq!(j("/init", GoTarget::Executable), s("/", Some("init")));
+        assert_eq!(
+            j("/data/user/0", GoTarget::WorkingDir),
+            s("/data/user/0", None)
+        );
+    }
+
+    #[test]
+    fn app_data_is_offered_only_for_a_confirmed_app() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        open_submenu(&ctx, &mut v, DeviceKind::Research, "Go to");
+        assert!(!menu_item(&v, "App data folder").enabled);
+        assert!(menu_item(&v, "Executable").enabled);
+        answered(&mut v, 4021, Some("com.example.notes"), 10190);
+        v.go_to(
+            "d",
+            4021,
+            GoTarget::AppData,
+            DeviceKind::Research,
+            &mut vec![],
+        );
+        assert_eq!(
+            v.open_in_files.map(|j| j.folder).as_deref(),
+            Some("/data/data/com.example.notes")
+        );
+    }
+
+    #[test]
+    fn kill_is_disabled_on_play_store_with_its_reason() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::PlayStore, 4021);
+        let kill = menu_item(&v, "Kill…");
+        assert!(!kill.enabled);
+        assert_eq!(kill.reason, Some(NO_ROOT));
+    }
+
+    #[test]
+    fn kill_on_research_opens_the_confirmation() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        let (out, _) = click_item(&ctx, &mut v, DeviceKind::Research, None, "Kill…");
+        assert_eq!(v.confirm_kill, Some((612, "adbd".into())));
+        assert!(
+            out.iter().all(|c| !matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::KillProcess(_),
+                    ..
+                }
+            )),
+            "it only asks"
+        );
+    }
+
+    #[test]
+    fn copy_pid_puts_it_on_the_clipboard() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 4021);
+        let (_, platform) = click_item(&ctx, &mut v, DeviceKind::Research, Some("Copy"), "PID");
+        assert!(
+            platform
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "4021")),
+            "{:?}",
+            platform.commands
+        );
+    }
+
+    #[test]
+    fn copy_command_line_waits_for_the_device_when_unknown() {
+        let mut v = loaded();
+        let mut out = vec![];
+        v.act(
+            "d",
+            612,
+            MenuAction::CopyCmdline,
+            DeviceKind::Research,
+            &mut out,
+        );
+        assert_eq!(detail_commands(&out), [612]);
+        let mut d = detail_of(612);
+        d.cmdline = "/system/bin/adbd --root_seclabel=u:r:su:s0".into();
+        v.set_detail(d);
+        assert_eq!(
+            v.copy_out.as_deref(),
+            Some("/system/bin/adbd --root_seclabel=u:r:su:s0")
+        );
+    }
+
+    #[test]
+    fn show_in_logcat_and_show_details_act_on_the_row() {
+        let mut v = loaded();
+        let mut out = vec![];
+        v.act(
+            "d",
+            612,
+            MenuAction::ShowInLogcat,
+            DeviceKind::Research,
+            &mut out,
+        );
+        assert_eq!(v.jump_to_log, Some(612));
+        v.act(
+            "d",
+            612,
+            MenuAction::ShowDetails,
+            DeviceKind::Research,
+            &mut out,
+        );
+        assert_eq!((v.detail_for, v.selected_pid), (Some(612), Some(612)));
+    }
+
+    #[test]
+    fn missing_fields_say_why() {
+        assert!(missing_reason(DeviceKind::PlayStore, false).contains("root"));
+        assert!(missing_reason(DeviceKind::Research, true).contains("ended"));
+        assert_eq!(cpu_ms_text(4280), "4.28 s");
+        assert_eq!(cpu_ms_text(723_500), "12 min 3.50 s");
     }
 }

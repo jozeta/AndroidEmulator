@@ -96,10 +96,11 @@ impl<T> Batch<T> {
 }
 
 pub use aemu_adb::{
-    AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    MAX_RECENT_MINUTES, OpenPort, PackageInfo, PermKind, Permission, ProcessDetail, ProcessInfo,
-    RecentEntry, RecentListing, SCRIPT_CAP, format_threadtime, protected_path, same_place,
-    valid_app_op, valid_entry_name, valid_package_name, valid_permission,
+    AppInfo, AppOp, AppOpMode, DevicePath, DirListing, FileEntry, FileKind, LogLevel, LogLine,
+    MAX_ITEMS, MAX_RECENT_MINUTES, OpenPort, PackageInfo, PermKind, Permission, ProcessDetail,
+    ProcessInfo, ProcessProperties, RecentEntry, RecentListing, SCRIPT_CAP, format_threadtime,
+    protected_path, same_place, valid_app_op, valid_entry_name, valid_package_name,
+    valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -359,6 +360,8 @@ pub enum ToolCommand {
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
     ProcessDetail(u32),
+    /// The properties of one process (answered by `ProcessProperties`).
+    ProcessProperties(u32),
     KillProcess(u32),
     /// Starts the log stream. `buffers` are the log buffers to read (empty:
     /// main, system and crash).
@@ -605,6 +608,8 @@ pub enum ToolUpdate {
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),
+    /// The answer of `ProcessProperties`.
+    ProcessProperties(Box<ProcessProperties>),
     Logcat(Vec<LogLine>),
     /// The pid of `system_server`, read from the device when a log stream
     /// starts (before its first line); `None` when it could not be told
@@ -711,6 +716,11 @@ pub enum ToolUpdate {
     ProcessesFailed(UserError),
     /// `ProcessDetail` failed for `pid`.
     ProcessDetailFailed {
+        pid: u32,
+        error: UserError,
+    },
+    /// `ProcessProperties` failed for `pid`.
+    ProcessPropertiesFailed {
         pid: u32,
         error: UserError,
     },
@@ -1183,6 +1193,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ProcessDetail(pid) => Some(*pid),
         _ => None,
     };
+    let props_pid = match &cmd {
+        ToolCommand::ProcessProperties(pid) => Some(*pid),
+        _ => None,
+    };
     let opens_shell = match &cmd {
         ToolCommand::OpenShell {
             session, request, ..
@@ -1314,6 +1328,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
                 Err(error) if detail_pid.is_some() => vec![ToolUpdate::ProcessDetailFailed {
                     pid: detail_pid.unwrap_or_default(),
+                    error,
+                }],
+                Err(error) if props_pid.is_some() => vec![ToolUpdate::ProcessPropertiesFailed {
+                    pid: props_pid.unwrap_or_default(),
                     error,
                 }],
                 Err(error) if opens_shell.is_some() => {
@@ -1464,6 +1482,7 @@ async fn run(
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::ProcessDetail(pid) => processes::detail(core, id, pid).await,
+        ToolCommand::ProcessProperties(pid) => processes::properties(core, id, pid).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
         ToolCommand::StartLogcat { buffers } => {
             logcat::start(core, id, ticket.epoch, None, &buffers)

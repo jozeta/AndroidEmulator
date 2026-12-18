@@ -1456,6 +1456,40 @@ fn process_detail_without_fd_access_says_so_and_a_bad_pid_is_refused() {
 }
 
 #[test]
+fn process_properties_are_one_script_and_a_bad_pid_is_refused() {
+    use aemu_testkit::fixtures::proc_props_sh;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*\"'sh' '-c'\"*", "").then(&proc_props_sh())]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ProcessProperties(4021));
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::ProcessProperties(p) = u else {
+        panic!("expected properties, got {u:?}");
+    };
+    assert_eq!(p.pid, 4021);
+    assert_eq!(p.user.as_deref(), Some("u0_a190"));
+    assert_eq!(p.threads, Some(12));
+    assert_eq!(
+        p.exe.as_ref().and_then(|e| e.exact.as_deref()),
+        Some("/system/bin/app_process64")
+    );
+    assert_eq!(p.fds, Some(42));
+    let log = log_text(&h);
+    assert!(log.contains("exec-out 'sh' '-c'"), "{log}");
+    assert!(log.contains("'4021'"), "{log}");
+    for pid in [0, 4_194_305] {
+        tool(&h, &id, ToolCommand::ProcessProperties(pid));
+        let u = h.wait_tool(&id, any_update);
+        assert!(
+            matches!(&u, ToolUpdate::ProcessPropertiesFailed { pid: p, .. } if *p == pid),
+            "{u:?}"
+        );
+    }
+    assert_eq!(log_text(&h).matches("exec-out").count(), 1);
+    h.quit(true);
+}
+
+#[test]
 fn kill_process_needs_a_research_device() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);

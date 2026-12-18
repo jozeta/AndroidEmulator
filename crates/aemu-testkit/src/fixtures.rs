@@ -230,6 +230,24 @@ for t in tcp6 udp udp6 end; do printf '\\n%s%s\\n' \"$m\" $t; done"
     )
 }
 
+/// A fake adb body for `Adb::process_properties`: takes the marker (the
+/// last argument) and prints the sections of an app process read as root.
+pub fn proc_props_sh() -> String {
+    "for a; do m=$a; done; eval \"m=$m\"; \
+printf '\\n%sstat\\n4021 (e.notes) S 300 300 0 0 -1 0 0 0 0 0 50 25 0 0 20 0 12 0 1000 2000000 100\\n' \"$m\"; \
+printf '\\n%sstatus\\nName:\\te.notes\\nState:\\tS (sleeping)\\nPPid:\\t300\\nUid:\\t10190\\t10190\\t10190\\t10190\\nThreads:\\t12\\nVmRSS:\\t  4096 kB\\n' \"$m\"; \
+printf '\\n%suser\\nu0_a190\\n' \"$m\"; \
+printf '\\n%sclock\\n100\\nbtime 1797553056\\n600.00 100.00\\n+0000\\n' \"$m\"; \
+printf '\\n%slabel\\nu:r:untrusted_app:s0' \"$m\"; \
+printf '\\n%sexe\\n/system/bin/app_process64\\n' \"$m\"; \
+printf '\\n%sexestat\\n51776|755|-rwxr-xr-x|root|shell|0|2000|1791781689|u:object_r:zygote_exec:s0\\n' \"$m\"; \
+printf '\\n%scwd\\n/\\n' \"$m\"; \
+printf '\\n%sroot\\n/\\n' \"$m\"; \
+printf '\\n%sfds\\n42\\n' \"$m\"; \
+printf '\\n%send\\n' \"$m\""
+        .to_owned()
+}
+
 /// One raw ustar entry: header plus data padded to whole blocks. `kind` is
 /// the type flag (`b'0'` file, `b'5'` folder, `b'2'` symlink, `b'3'` device).
 /// Written by hand because the `tar` crate's builder refuses hostile names.

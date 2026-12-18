@@ -204,6 +204,8 @@ pub struct FilesView {
     builds: BuildSlot,
     /// Another folder arrived: the table starts at its top.
     scroll_top: bool,
+    /// The entry to select when this folder arrives (`go_select`).
+    select_on_arrival: Option<(String, String)>,
     /// A folder to read again once a change in it worked.
     refresh: Option<String>,
     /// Folders visited before and after the one on show.
@@ -290,6 +292,13 @@ impl FilesView {
         self.ask(id, path, out);
     }
 
+    /// Asks for the folder `path` and selects its entry `name` when it
+    /// arrives (another process's executable, from the Processes tab).
+    pub fn go_select(&mut self, id: &str, path: String, name: String, out: &mut Vec<Command>) {
+        self.go(id, path.clone(), out);
+        self.select_on_arrival = Some((path, name));
+    }
+
     /// Back to the folder before this one, if any.
     pub fn go_back(&mut self, id: &str, out: &mut Vec<Command>) {
         if let Some(path) = self.back.last().cloned() {
@@ -345,6 +354,7 @@ impl FilesView {
     }
 
     fn ask(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
+        self.select_on_arrival = None;
         self.set_edit(&path);
         self.path_refused = None;
         self.path.clone_from(&path);
@@ -400,6 +410,21 @@ impl FilesView {
                 .order
                 .iter()
                 .position(|&i| entries.get(i).is_some_and(|e| e.name == name));
+        }
+        if let Some((_, name)) = self
+            .select_on_arrival
+            .take_if(|(folder, _)| folder.as_str() == path)
+        {
+            let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
+            let row = self
+                .order
+                .iter()
+                .position(|&i| entries.get(i).is_some_and(|e| e.name == name));
+            if row.is_some() {
+                self.nav.restore(row.into_iter().collect(), row, row);
+                self.nav.reveal = true;
+                self.scroll_top = false;
+            }
         }
     }
 
@@ -1900,6 +1925,26 @@ mod tests {
         v.click_column(FileSort::Name);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
         assert_eq!(v.nav.selected, Some(2));
+    }
+
+    #[test]
+    fn go_select_opens_the_folder_with_the_file_selected() {
+        let mut v = mixed_view();
+        let mut out = vec![];
+        v.go_select("d", "/system/bin".into(), "b.txt".into(), &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: ToolCommand::ListFiles(p), .. }] if p == "/system/bin"
+        ));
+        // Another folder's answer doesn't take the selection.
+        v.set_listing("/sdcard", mixed_view().listing.clone().unwrap());
+        v.set_listing("/system/bin", mixed_view().listing.clone().unwrap());
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
+        assert!(v.nav.reveal, "scrolled into view");
+        // A later plain go selects nothing.
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", mixed_view().listing.clone().unwrap());
+        assert!(v.selected_entry().is_none());
     }
 
     /// Draws the tab in a 700×600 window with `events`; returns the commands.

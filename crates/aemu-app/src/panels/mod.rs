@@ -661,7 +661,19 @@ impl Tools {
                 self.processes.list_failed();
                 self.set_notice(Message::error(e));
             }
-            ToolUpdate::ProcessDetail(d) => self.processes.set_detail(*d),
+            ToolUpdate::ProcessDetail(d) => {
+                self.processes.set_detail(*d);
+                self.take_processes_notice();
+            }
+            ToolUpdate::ProcessProperties(p) => {
+                self.processes.set_properties(*p);
+                self.take_processes_notice();
+            }
+            ToolUpdate::ProcessPropertiesFailed { pid, error } => {
+                // The window says so itself; a Go to that waited is told.
+                self.processes.properties_error(pid, error);
+                self.take_processes_notice();
+            }
             ToolUpdate::ProcessDetailFailed { pid, error } => {
                 // An answer for a pane that was closed meanwhile is not news
                 // (a failed app check only keeps Stop app off).
@@ -670,6 +682,7 @@ impl Tools {
                 if open {
                     self.set_notice(Message::error(error));
                 }
+                self.take_processes_notice();
             }
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
             ToolUpdate::FileContent {
@@ -1100,6 +1113,9 @@ impl Tools {
         if shell {
             self.notice_action(band_action.get(), id, out);
         }
+        // The Properties window shows whatever the tab (a Go to keeps it).
+        self.processes.properties_window(ui.ctx(), id, device, out);
+        self.take_processes_notice();
         self.apply_requested_context();
         self.apply_requested_folder(id, out);
         if let Some(pid) = self.processes.jump_to_log.take() {
@@ -2047,6 +2063,40 @@ mod tests {
             error: error("Couldn't read process 1"),
         });
         assert!(t.notice.is_some(), "a failed read is told");
+    }
+
+    #[test]
+    fn a_process_go_to_opens_files_at_the_folder_with_the_file_selected() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Processes);
+        t.processes.open_in_files = Some(processes::FilesJump {
+            folder: "/system/bin".into(),
+            select: Some("adbd".into()),
+        });
+        let mut out = vec![];
+        t.apply_requested_folder("d", &mut out);
+        assert_eq!(t.panel, Some(PanelKind::Files));
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: aemu_core::ToolCommand::ListFiles(p), .. }] if p == "/system/bin"
+        ));
+        assert!(t.context.is_none(), "a process jump sets no app context");
+        // A Go to whose path couldn't be read is told, not jumped.
+        t.processes.go_to(
+            "d",
+            612,
+            processes::GoTarget::Executable,
+            DeviceKind::PlayStore,
+            &mut vec![],
+        );
+        t.apply(ToolUpdate::ProcessProperties(Box::new(
+            aemu_core::ProcessProperties {
+                pid: 612,
+                ..Default::default()
+            },
+        )));
+        assert!(t.notice.is_some());
+        assert!(t.processes.open_in_files.is_none());
     }
 
     #[test]

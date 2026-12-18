@@ -97,6 +97,8 @@ pub struct TableOut {
     /// A row was clicked (with the modifiers held), or double-clicked.
     pub clicked: Option<(usize, Modifiers)>,
     pub double_clicked: Option<usize>,
+    /// A row was clicked with the secondary button (its menu opens).
+    pub secondary_clicked: Option<usize>,
     /// The pointer is on the rows.
     pub hovered: bool,
     /// The whole table, for the focus ring.
@@ -124,6 +126,7 @@ impl Default for TableOut {
             header_clicked: None,
             clicked: None,
             double_clicked: None,
+            secondary_clicked: None,
             hovered: false,
             rect: Rect::NOTHING,
             visible: Vec::new(),
@@ -425,6 +428,9 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
                     }
                 }
                 let response = row.response();
+                if response.secondary_clicked() {
+                    out.secondary_clicked = Some(i);
+                }
                 if let Some(menu) = menu.as_mut() {
                     response.context_menu(|ui| menu(ui, i));
                 }
@@ -500,6 +506,21 @@ pub mod testing {
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        [
+            vec![Event::PointerMoved(pos), button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// The events of the pass that presses, and of the one that releases,
+    /// the secondary button at `pos` (a right click).
+    pub fn right_click_at(pos: Pos2) -> [Vec<Event>; 2] {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
             pressed,
             modifiers: Modifiers::NONE,
         };

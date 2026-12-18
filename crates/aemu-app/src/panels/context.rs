@@ -54,17 +54,32 @@ impl Tools {
         self.context.as_ref().map(|c| c.package.as_str())
     }
 
-    /// Opens the folder the app detail view asked for in the Files tab, with
-    /// the app as the context (its quick links are then at hand).
+    /// Opens the folder a tab asked for in the Files tab: the app detail
+    /// view's (with the app as the context, so its quick links are at
+    /// hand), or a process's from the Processes tab's Go to (with the
+    /// executable selected).
     pub(super) fn apply_requested_folder(&mut self, id: &str, out: &mut Vec<aemu_core::Command>) {
-        let Some(path) = self.apps.open_in_files.take() else {
-            return;
-        };
-        if let Some(package) = self.apps.detail.as_ref().map(|d| d.package.clone()) {
-            self.set_context(&package);
+        if let Some(path) = self.apps.open_in_files.take() {
+            if let Some(package) = self.apps.detail.as_ref().map(|d| d.package.clone()) {
+                self.set_context(&package);
+            }
+            self.open(super::PanelKind::Files);
+            self.files.go(id, path, out);
         }
-        self.open(super::PanelKind::Files);
-        self.files.go(id, path, out);
+        if let Some(jump) = self.processes.open_in_files.take() {
+            self.open(super::PanelKind::Files);
+            match jump.select {
+                Some(name) => self.files.go_select(id, jump.folder, name, out),
+                None => self.files.go(id, jump.folder, out),
+            }
+        }
+    }
+
+    /// Shows what the Processes tab has to tell (a Go to that couldn't go).
+    pub(super) fn take_processes_notice(&mut self) {
+        if let Some(error) = self.processes.notice.take() {
+            self.set_notice(crate::widgets::Message::error(error));
+        }
     }
 
     /// Takes the app the Apps tab asked to use as context.

@@ -1228,6 +1228,27 @@ still shows the command line, user ID, package and parent where the device lets 
 them, with a note that the rest needs root. The pane opens for the process you chose; it doesn't
 follow the selection, and it closes when a snapshot is loaded.
 
+**Right-click menu and Properties.** Right-click a process (in the table or the tree; it also
+selects the row) for its menu: **Properties…**, **Go to ▸** (**Executable**: the Files tab opens
+the executable's folder with the file selected; **Working directory**; **App data folder**, the
+app's `/data/data/<package>`, only for a process the device confirmed as an app's), **Copy ▸**
+(**PID**, **Name**, **Command line**, to this computer's clipboard; the command line is read from
+the device first when it isn't known yet), **Show in Logcat** (Logcat with `pid:<pid>`), **Show
+details** (the pane above), **Stop app…** (on a confirmed app's process) and **Kill…** (Research
+devices; on Play Store devices it is off and the hover says why). A Go to reads the path from the
+device first; when it can't be read (no root on a Play Store device, or the process ended) a notice
+says why instead of jumping. **Properties…** opens a window (one per device window; move it,
+close it, **Refresh** it; it stays open when a Go to switches to Files) with the process's name,
+kernel name, PID, parent, user and uid, state and its meaning, threads, start time (the device's
+clock: boot time plus the process's start ticks, and how long after boot), CPU time, memory (RSS
+and virtual), priority and nice, SELinux context, package and app uid, and command line; the
+**executable** (path, size, permissions as `-rwxr-xr-x (0755)`, owner and group with their ids,
+modified time and SELinux label, read through `/proc/<pid>/exe` with `stat -L`); the **working
+directory**, **root** and number of open descriptors; and the open files and ports, collapsed. Each
+path has a **Go to** button. A field the device didn't give shows "—", and its hover says why
+("Needs root" on a Play Store device, "The process ended" when it couldn't be read). Everything is
+plain, selectable text from one read-only device script, capped field by field.
+
 **Files.** The Files tab browses the device's folders in a table like the Processes one: **Name**
 (with a small glyph for a folder, file, link or other item; a link shows "→ target" dimmed when the
 device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
