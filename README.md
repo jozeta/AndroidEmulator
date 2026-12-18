@@ -1118,7 +1118,8 @@ groups the traffic shown as the **Group by** menu says:
 - **Flat list**: one row per endpoint (site, path template and method) in a table with the columns
   Site, Path, Method, Requests, Statuses, Errors, Findings and Apps (the apps that used it). Busiest
   first; click a column title to sort by it, again to reverse. A row reached with Tab shows its
-  whole text and gives the list the arrow keys, Page Up and Down, Home and End.
+  whole text and gives the list the arrow keys, Page Up and Down, Home and End while it has the
+  focus; Tab or a click elsewhere gives them back.
 
 Flows no app could be proven for are never guessed: they stay their own `unknown` group (or
 `unknown` in the Apps column). The choice is kept per device window, and each grouping remembers
@@ -1140,7 +1141,8 @@ endpoint for the Flat list; every name is a code span, so a hostile host or path
 link or HTML). The map is rebuilt at most once a second, and at once for another grouping. It
 keeps at most 2,000 innermost groups (an app's site, an app under a site, or a site) and 20,000
 path templates (the busiest) and says "N more not shown" for the rest (an app or site with
-nothing left under it is counted, "N more sites not shown", not listed); a Flat list row names at
+nothing left under it is counted, not listed: "N more apps not shown" in App › Site, "N more sites
+not shown" in the others); a Flat list row names at
 most 8 apps ("and N more"); the view draws at most 300 templates per group, while the list and the
 Markdown have them all.
 

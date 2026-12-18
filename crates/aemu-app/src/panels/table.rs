@@ -308,7 +308,9 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
         let mut builder = TableBuilder::new(ui)
             .id_salt((spec.id, mask))
             .striped(true)
-            .sense(Sense::click())
+            // Clicks only: a cell is no Tab stop, so Enter on one never
+            // picks its row (the keyboard is the list's, through `ListNav`).
+            .sense(Sense::CLICK)
             .resizable(true)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)

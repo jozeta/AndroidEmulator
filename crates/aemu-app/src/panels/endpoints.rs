@@ -1261,11 +1261,35 @@ fn flat_ui(
         muted(ui, format!("No paths match \"{}\"", c.shown));
         return;
     }
+    // The list has the keyboard only while its selected row's cell has the
+    // focus: once Tab or a click moves the focus anywhere else, the arrows
+    // and Enter go back to whatever has it.
+    let cell_of = |row: Option<usize>| {
+        row.and_then(|r| order.get(r))
+            .map(|&i| flat_row_id(c.id, i))
+    };
+    let owns = cell_of(nav.selected).is_some_and(|cell| ui.memory(|m| m.has_focus(cell)));
+    if nav.focused && !owns {
+        nav.release();
+    }
+    let before = nav.selected;
+    // egui also moves the focus on Up and Down; the list moves it itself.
+    if nav.focused
+        && ui.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowDown))
+    {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     let keys = if nav.focused {
         ui.input_mut(|i| nav.take_keys(i, order.len(), 8))
     } else {
         Default::default()
     };
+    // The focus follows the row the keys moved to.
+    if nav.selected != before
+        && let Some(cell) = cell_of(nav.selected)
+    {
+        ui.memory_mut(|m| m.request_focus(cell));
+    }
     if keys.activate
         && let Some(&i) = nav.selected.and_then(|r| order.get(r))
     {
@@ -1352,11 +1376,14 @@ fn flat_ui(
     if let Some((row, _)) = t.clicked {
         nav.click(row, egui::Modifiers::NONE);
         if let Some(&i) = order.get(row) {
+            // The keyboard stays with the list through the row's focus.
+            ui.memory_mut(|m| m.request_focus(flat_row_id(c.id, i)));
             *action = filter_of(i);
         }
     }
-    // A row reached with Tab gives the list the keyboard: the arrows,
-    // Page Up and Down, Home and End then move on and scroll.
+    // A row reached with Tab gives the list the keyboard (while it keeps
+    // the focus): the arrows, Page Up and Down, Home and End then move on
+    // and scroll.
     if let Some(row) = focused_row {
         nav.click(row, egui::Modifiers::NONE);
     }
@@ -2211,6 +2238,85 @@ mod tests {
             Some(EndpointsAction::Filter(
                 "host:cdn.test method:GET path:/logo.png".into()
             ))
+        );
+    }
+
+    #[test]
+    fn the_list_keeps_the_keyboard_only_while_a_row_has_the_focus() {
+        let map = Arc::new(flat_map());
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let rows: Vec<egui::Id> = (0..3).map(|i| flat_row_id("d", i)).collect();
+        let focused = |ctx: &egui::Context| ctx.memory(|m| m.focused());
+        let tab = |ctx: &egui::Context, view: &mut EndpointsView| {
+            view_pass(ctx, view, &map, vec![key(egui::Key::Tab, true)]);
+            view_pass(ctx, view, &map, vec![key(egui::Key::Tab, false)]);
+        };
+        // Tab onto a row, then on until the focus is off the list.
+        let ctx = egui::Context::default();
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let mut on_row = false;
+        for _ in 0..30 {
+            tab(&ctx, &mut view);
+            if focused(&ctx).is_some_and(|f| rows.contains(&f)) {
+                on_row = true;
+                break;
+            }
+        }
+        assert!(on_row, "Tab reaches a row");
+        assert!(view.nav.focused);
+        let mut off = false;
+        for _ in 0..10 {
+            tab(&ctx, &mut view);
+            if focused(&ctx).is_some_and(|f| !rows.contains(&f)) {
+                off = true;
+                break;
+            }
+        }
+        assert!(off, "Tab moves off the list");
+        view_pass(&ctx, &mut view, &map, vec![]);
+        assert!(!view.nav.focused, "the list gave the keyboard back");
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
+        let (b, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, false)]);
+        assert!(
+            !matches!(a.or(b), Some(EndpointsAction::Filter(_))),
+            "Enter after Tab away picks no row"
+        );
+        // A row given the keyboard, then a click on another control.
+        let ctx = egui::Context::default();
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        for _ in 0..30 {
+            tab(&ctx, &mut view);
+            if focused(&ctx).is_some_and(|f| rows.contains(&f)) {
+                break;
+            }
+        }
+        assert!(view.nav.focused);
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let at = texts_in(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "All devices")
+            .expect("checkbox")
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        view_pass(&ctx, &mut view, &map, down);
+        view_pass(&ctx, &mut view, &map, up);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        assert!(!view.nav.focused, "a click elsewhere takes the keyboard");
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
+        assert!(
+            !matches!(a, Some(EndpointsAction::Filter(_))),
+            "Enter after a click elsewhere picks no row"
         );
     }
 
