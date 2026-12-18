@@ -15,7 +15,7 @@ pub const MAX_FIND_PATTERN: usize = 1_024;
 /// The most matches listed ("100 000+ matches").
 pub const MAX_FIND_MATCHES: usize = 100_000;
 /// The compiled program's and lazy DFA's size limit.
-const ENGINE_LIMIT: usize = 1024 * 1024;
+pub(crate) const ENGINE_LIMIT: usize = 1024 * 1024;
 
 /// What to find. `Debug` shows the pattern's length only.
 #[derive(Clone, PartialEq, Eq)]
@@ -70,6 +70,21 @@ impl fmt::Display for FindError {
 
 impl std::error::Error for FindError {}
 
+/// The regex source of a query: plain text escaped, a whole-word search
+/// wrapped in `\b`. Shared with Search in files.
+pub(crate) fn regex_source(q: &FindQuery) -> String {
+    let body = if q.regex {
+        q.pattern.clone()
+    } else {
+        regex::escape(&q.pattern)
+    };
+    if q.whole_word {
+        format!(r"\b(?:{body})\b")
+    } else {
+        body
+    }
+}
+
 fn compile(q: &FindQuery) -> Result<Option<Regex>, FindError> {
     if q.pattern.len() > MAX_FIND_PATTERN {
         return Err(FindError::TooLong);
@@ -77,17 +92,7 @@ fn compile(q: &FindQuery) -> Result<Option<Regex>, FindError> {
     if q.pattern.is_empty() {
         return Ok(None);
     }
-    let body = if q.regex {
-        q.pattern.clone()
-    } else {
-        regex::escape(&q.pattern)
-    };
-    let src = if q.whole_word {
-        format!(r"\b(?:{body})\b")
-    } else {
-        body
-    };
-    RegexBuilder::new(&src)
+    RegexBuilder::new(&regex_source(q))
         .case_insensitive(!q.case)
         .size_limit(ENGINE_LIMIT)
         .dfa_size_limit(ENGINE_LIMIT)

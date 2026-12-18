@@ -21,6 +21,7 @@ mod devices;
 mod diff;
 mod endpoints;
 mod filebackup;
+mod filesearch;
 mod findings;
 mod flowquery;
 mod flowsearch;
@@ -142,6 +143,10 @@ pub use endpoints::{
 };
 pub use filebackup::{
     BackupId, BackupInfo, BackupStore, BackupsCommand, MAX_BACKUP_BYTES, MAX_BACKUPS, PruneNote,
+};
+pub use filesearch::{
+    DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_GLOB_CHARS, MAX_GLOBS, MAX_SEARCH_DEPTH,
+    SearchEncoding, SearchKind, SearchLimits, SearchStats, scan_tar,
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,

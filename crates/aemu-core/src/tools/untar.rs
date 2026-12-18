@@ -5,6 +5,7 @@
 //! written, below one folder we made, under names that pass `host_component`.
 //! Everything else is skipped and counted.
 
+use crate::filesearch::tarwalk::{PendingName, WalkError, is_name_header};
 use crate::media::{is_windows_device_name, safe_file_name};
 use aemu_adb::TransferLimits;
 use std::io::Read;
@@ -47,6 +48,18 @@ pub(crate) enum UntarError {
     Io(std::io::Error),
     /// The extraction was cancelled.
     Cancelled,
+}
+
+/// The shared name-header reading only fails as unreadable.
+impl From<WalkError> for UntarError {
+    fn from(e: WalkError) -> Self {
+        match e {
+            WalkError::Unreadable(why) => UntarError::Unreadable(why),
+            WalkError::Cancelled => UntarError::Cancelled,
+            WalkError::TooMany => UntarError::TooMany,
+            other => UntarError::Unreadable(format!("{other:?}")),
+        }
+    }
 }
 
 /// Extensions (lower case) that Windows Explorer or macOS Finder act on when
@@ -170,61 +183,6 @@ fn is_clash(e: &std::io::Error) -> bool {
             | std::io::ErrorKind::NotADirectory
             | std::io::ErrorKind::InvalidFilename
     )
-}
-
-/// Longest GNU long-name or PAX header the walk will read.
-const MAX_EXTENSION: u64 = 64 * 1024;
-
-/// The data of an extension entry, refused when it is larger than
-/// [`MAX_EXTENSION`] before anything is read.
-fn read_extension<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<Vec<u8>, UntarError> {
-    let size = entry.size();
-    if size > MAX_EXTENSION {
-        return Err(UntarError::Unreadable(
-            "a name header in the archive is too large".into(),
-        ));
-    }
-    let mut data = Vec::new();
-    let got = entry
-        .by_ref()
-        .take(size)
-        .read_to_end(&mut data)
-        .map_err(|e| UntarError::Unreadable(e.to_string()))?;
-    if got as u64 != size {
-        return Err(UntarError::Unreadable("the archive ends early".into()));
-    }
-    Ok(data)
-}
-
-/// The `path` of a PAX header's records (`<len> <key>=<value>\n`). Records
-/// that change the size or describe sparse files are refused: the walk must
-/// see exactly the sizes the headers state.
-fn pax_path(mut data: &[u8]) -> Result<Option<Vec<u8>>, UntarError> {
-    let bad = || UntarError::Unreadable("a PAX header is malformed".into());
-    let mut path = None;
-    while !data.is_empty() {
-        let space = data.iter().position(|b| *b == b' ').ok_or_else(bad)?;
-        let len: usize = std::str::from_utf8(&data[..space])
-            .ok()
-            .and_then(|t| t.parse().ok())
-            .ok_or_else(bad)?;
-        if len <= space + 1 || len > data.len() {
-            return Err(bad());
-        }
-        let record = data[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
-        data = &data[len..];
-        let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
-        let (key, value) = (&record[..eq], &record[eq + 1..]);
-        if key == b"size" || key.starts_with(b"GNU.sparse") {
-            return Err(UntarError::Unreadable(
-                "a PAX header changes the size".into(),
-            ));
-        }
-        if key == b"path" {
-            path = Some(value.to_vec());
-        }
-    }
-    Ok(path)
 }
 
 /// Whether an ancestor of `target` below `out` is something other than a
@@ -405,7 +363,7 @@ fn walk(
     // a size limit, and nowhere else.
     let entries = tar.entries().map_err(unreadable)?.raw(true);
     let (mut count, mut total) = (0u64, 0u64);
-    let (mut long_name, mut path_record): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    let mut names = PendingName::default();
     for entry in entries {
         env.check_cancel()?;
         let mut entry = entry.map_err(unreadable)?;
@@ -414,18 +372,8 @@ fn walk(
             return Err(UntarError::TooMany);
         }
         let kind = entry.header().entry_type();
-        if kind.is_gnu_longname() {
-            let data = read_extension(&mut entry)?;
-            let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
-            long_name = Some(data[..end].to_vec());
-            continue;
-        }
-        if kind.is_pax_local_extensions() {
-            path_record = pax_path(&read_extension(&mut entry)?)?;
-            continue;
-        }
-        if kind.is_gnu_longlink() || kind.is_pax_global_extensions() {
-            read_extension(&mut entry)?;
+        if is_name_header(kind) {
+            names.absorb(&mut entry)?;
             continue;
         }
         if kind.is_gnu_sparse() {
@@ -434,11 +382,7 @@ fn walk(
             ));
         }
         *seen += 1;
-        let name = path_record
-            .take()
-            .or_else(|| long_name.take())
-            .unwrap_or_else(|| entry.path_bytes().into_owned());
-        long_name = None;
+        let name = names.take_name(&entry);
         let is_dir = kind.is_dir();
         if !(is_dir || kind.is_file()) {
             done.links_skipped += 1;
