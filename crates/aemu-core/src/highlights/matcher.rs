@@ -7,10 +7,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
-use super::{HighlightColor, HighlightWord, WordKey, shape_problem};
+use super::{HighlightColor, HighlightWord, MAX_WORDS, WordKey, shape_problem};
 
 /// Texts longer than this are matched only in their first 1 MiB.
 pub const MAX_MATCH_TEXT: usize = 1 << 20;
@@ -127,6 +128,37 @@ fn bounded(text: &str) -> &str {
     text.get(..end).unwrap_or("")
 }
 
+/// Matches examined per word and text, empty ones included. Zero-width
+/// matches are skipped, but a pattern like `[^\n]*x|\b` can make each one
+/// scan the rest of the text, so they must count toward a limit too.
+const MAX_STEPS: usize = 4 * MAX_MARKS_PER_WORD;
+/// Wall-clock budget for one word on one text, as a last guard.
+const SCAN_BUDGET: Duration = Duration::from_millis(150);
+
+/// The non-empty matches of one word, at most [`MAX_MARKS_PER_WORD`], and
+/// whether the scan stopped at a limit (more matches, the step limit or the
+/// time budget).
+fn scan(regex: &Regex, text: &str) -> (Vec<Range<usize>>, bool) {
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let mut found = Vec::new();
+    let mut matches = regex.find_iter(text);
+    for _ in 0..MAX_STEPS {
+        let Some(m) = matches.next() else {
+            return (found, false);
+        };
+        if !m.is_empty() {
+            if found.len() == MAX_MARKS_PER_WORD {
+                return (found, true);
+            }
+            found.push(m.range());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    (found, true)
+}
+
 impl Highlighter {
     pub fn empty() -> Highlighter {
         Highlighter {
@@ -139,19 +171,36 @@ impl Highlighter {
     /// Compiles the words that are on, valid and not repeated. The problems
     /// are by index; a word that is off has none unless it is invalid.
     pub fn compile(words: &[HighlightWord], generation: u64) -> (Highlighter, Vec<Option<String>>) {
+        Self::compile_with_set_limit(words, generation, SET_LIMIT)
+    }
+
+    /// [`Highlighter::compile`] with the size limit of each word set given,
+    /// so a test can force the word-by-word fallback. The sets are built per
+    /// case mode, so the total set budget is twice the limit.
+    fn compile_with_set_limit(
+        words: &[HighlightWord],
+        generation: u64,
+        set_limit: usize,
+    ) -> (Highlighter, Vec<Option<String>>) {
         let mut problems = Vec::with_capacity(words.len());
         let mut slots: Vec<Option<Slot>> = Vec::with_capacity(words.len());
-        let mut seen: Vec<WordKey> = Vec::new();
+        // Exact identity, not the hash, so a collision is never a duplicate.
+        let mut seen: Vec<(bool, bool, &str)> = Vec::new();
         for (i, w) in words.iter().enumerate() {
-            let built = match shape_problem(w) {
-                Some(p) => Err(p),
-                None => build_word(w),
+            let identity = (w.regex, w.match_case, w.pattern.as_str());
+            let built = if i >= MAX_WORDS {
+                Err(format!("At most {MAX_WORDS} words"))
+            } else if let Some(p) = shape_problem(w) {
+                Err(p)
+            } else if seen.contains(&identity) {
+                Err(DUPLICATE.to_string())
+            } else {
+                build_word(w)
             };
             let (problem, slot) = match built {
                 Err(p) => (Some(p), None),
-                Ok(_) if seen.contains(&w.key()) => (Some(DUPLICATE.to_string()), None),
                 Ok(regex) => {
-                    seen.push(w.key());
+                    seen.push(identity);
                     let slot = (w.on && u16::try_from(i).is_ok()).then(|| Slot {
                         regex,
                         color: w.color,
@@ -180,8 +229,8 @@ impl Highlighter {
                 let sources: Vec<Cow<'_, str>> = members.iter().map(|(_, w)| source(w)).collect();
                 let set = RegexSetBuilder::new(sources.iter().map(AsRef::as_ref))
                     .case_insensitive(!match_case)
-                    .size_limit(SET_LIMIT)
-                    .dfa_size_limit(SET_LIMIT)
+                    .size_limit(set_limit)
+                    .dfa_size_limit(set_limit)
                     .build()
                     .ok();
                 Some(Group {
@@ -256,16 +305,8 @@ impl Highlighter {
             let Some(slot) = self.slot(word) else {
                 continue;
             };
-            marks.extend(
-                slot.regex
-                    .find_iter(text)
-                    .filter(|m| !m.is_empty())
-                    .take(MAX_MARKS_PER_WORD)
-                    .map(|m| Mark {
-                        range: m.range(),
-                        word,
-                    }),
-            );
+            let (found, _) = scan(&slot.regex, text);
+            marks.extend(found.into_iter().map(|range| Mark { range, word }));
         }
         marks.sort_by_key(|m| (m.range.start, m.word));
         marks
@@ -282,15 +323,14 @@ impl Highlighter {
             let Some(slot) = self.slot(word) else {
                 continue;
             };
-            let mut found = slot.regex.find_iter(text).filter(|m| !m.is_empty());
-            let Some(first) = found.next() else { continue };
-            let total = 1 + found.take(MAX_MARKS_PER_WORD).count();
+            let (found, capped) = scan(&slot.regex, text);
+            let Some(first) = found.first() else { continue };
             hits.push(WordHit {
                 word,
                 key: slot.key,
-                first: first.range(),
-                hits: u32::try_from(total.min(MAX_MARKS_PER_WORD)).unwrap_or(u32::MAX),
-                capped: total > MAX_MARKS_PER_WORD,
+                first: first.clone(),
+                hits: u32::try_from(found.len()).unwrap_or(u32::MAX),
+                capped,
             });
         }
         hits
@@ -348,6 +388,7 @@ pub fn paint_runs(len: usize, marks: &[Mark]) -> Vec<(Range<usize>, Option<u16>)
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::super::{PresetColor, word_problem};
+    use super::MAX_WORDS;
     use super::*;
     use std::time::Instant;
 
@@ -488,6 +529,26 @@ mod tests {
         assert!(h.marks(&cut).is_empty());
         let h = one("é", false, false);
         assert!(h.marks(&cut).is_empty());
+    }
+
+    #[test]
+    fn zero_width_floods_are_bounded() {
+        // Accepted (no match on empty text), but each empty match from `\b`
+        // keeps the first branch alive to the end of the text.
+        let text = "a ".repeat(MAX_MATCH_TEXT / 2);
+        for pat in [r"[^\n]*x|\b", r"(?s).*x|\b", r"\b|(?s).*z", r"(?m:^.*q|\b)"] {
+            let h = one(pat, true, false);
+            let start = Instant::now();
+            let marks = h.marks(&text);
+            let hits = h.word_hits(&text);
+            let took = start.elapsed().as_secs_f64();
+            assert!(took < 5.0, "{pat}: {took}s");
+            assert!(marks.len() <= MAX_MARKS_PER_WORD, "{pat}");
+            assert!(
+                hits.iter().all(|w| w.hits as usize <= MAX_MARKS_PER_WORD),
+                "{pat}"
+            );
+        }
     }
 
     #[test]
@@ -659,24 +720,153 @@ mod tests {
             word(r"\b", true, false),
             word("[^a]{2,3}", true, true),
             word("😀|ß", true, false),
-            word(".*", true, false),
+            word(".+", true, false),
+            word("(?s).+", true, true),
+            word(r"[^\n]*x|\b", true, false),
         ];
-        let (h, _) = Highlighter::compile(&words, 1);
+        let (h, problems) = Highlighter::compile(&words, 1);
+        assert!(problems.iter().all(Option::is_none), "{problems:?}");
         for _ in 0..2_000 {
             let n = (rng.next() % 40) as usize;
             let text = random_text(&mut rng, n);
-            let marks = h.marks(&text);
-            let mut last = (0usize, 0u16);
-            for m in &marks {
-                assert!(!m.range.is_empty());
-                assert!(m.range.end <= text.len());
-                assert!(text.is_char_boundary(m.range.start));
-                assert!(text.is_char_boundary(m.range.end));
-                assert!((m.range.start, m.word) >= last, "unsorted");
-                last = (m.range.start, m.word);
-            }
-            let runs = paint_runs(text.len(), &marks);
-            assert_eq!(runs.iter().map(|(r, _)| r.len()).sum::<usize>(), text.len());
+            check_marks(&h, &text);
         }
+    }
+
+    /// Marks are sorted, non-empty, on boundaries, inside the (bounded)
+    /// text, at most 256 per word, and the runs cover the text.
+    fn check_marks(h: &Highlighter, text: &str) {
+        let marks = h.marks(text);
+        let mut last = (0usize, 0u16);
+        let mut per_word = std::collections::BTreeMap::<u16, usize>::new();
+        for m in &marks {
+            assert!(!m.range.is_empty());
+            assert!(m.range.end <= text.len().min(MAX_MATCH_TEXT));
+            assert!(text.is_char_boundary(m.range.start));
+            assert!(text.is_char_boundary(m.range.end));
+            assert!((m.range.start, m.word) >= last, "unsorted");
+            last = (m.range.start, m.word);
+            *per_word.entry(m.word).or_default() += 1;
+        }
+        assert!(per_word.values().all(|n| *n <= MAX_MARKS_PER_WORD));
+        for hit in h.word_hits(text) {
+            assert!(hit.hits as usize <= MAX_MARKS_PER_WORD);
+            assert!(!hit.first.is_empty());
+        }
+        let runs = paint_runs(text.len(), &marks);
+        assert_eq!(runs.iter().map(|(r, _)| r.len()).sum::<usize>(), text.len());
+    }
+
+    #[test]
+    fn dot_star_is_refused_not_skipped() {
+        for pat in [".*", "(?s).*"] {
+            assert_eq!(
+                word_problem(&word(pat, true, false)).as_deref(),
+                Some(EMPTY_TEXT)
+            );
+        }
+    }
+
+    #[test]
+    fn random_large_multibyte_inputs_are_bounded() {
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let words = vec![
+            word("e", false, false),
+            word(r"\w+", true, false),
+            word("[^a]{2,3}", true, true),
+            word("😀|ß", true, false),
+            word("(?s).+", true, false),
+            word(r"\b", true, false),
+        ];
+        let (h, problems) = Highlighter::compile(&words, 1);
+        assert!(problems.iter().all(Option::is_none), "{problems:?}");
+        for extra in [0usize, 3] {
+            let mut text = String::new();
+            while text.len() < MAX_MATCH_TEXT + extra {
+                text.push_str(rng.pick(INPUT_PIECES));
+            }
+            let start = Instant::now();
+            check_marks(&h, &text);
+            assert!(
+                start.elapsed().as_secs_f64() < 10.0,
+                "{:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn set_path_and_fallback_path_agree() {
+        let mut rng = Rng(0xA5A5_5A5A_C3C3_3C3C);
+        for _ in 0..200 {
+            let words: Vec<HighlightWord> = (0..1 + rng.next() % 8)
+                .map(|_| {
+                    let n = 1 + rng.next() % 5;
+                    let pattern: String = (0..n).map(|_| rng.pick(PIECES)).collect();
+                    word(
+                        &pattern,
+                        rng.next().is_multiple_of(2),
+                        rng.next().is_multiple_of(2),
+                    )
+                })
+                .collect();
+            let (with_set, p1) = Highlighter::compile(&words, 1);
+            let (fallback, p2) = Highlighter::compile_with_set_limit(&words, 1, 1);
+            assert_eq!(p1, p2);
+            if !with_set.is_empty() {
+                assert!(fallback.set_fallback());
+                assert!(!with_set.set_fallback());
+            }
+            for _ in 0..10 {
+                let n = (rng.next() % 30) as usize;
+                let text = random_text(&mut rng, n);
+                assert_eq!(with_set.marks(&text), fallback.marks(&text));
+                assert_eq!(with_set.word_hits(&text), fallback.word_hits(&text));
+                check_marks(&fallback, &text);
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_patterns_give_a_problem_or_work() {
+        // 500 characters of nested groups.
+        let nested = format!("{}a{}", "(".repeat(249), ")".repeat(249));
+        assert_eq!(nested.chars().count(), 499);
+        let nested_star = format!("{}a{}*", "(?:".repeat(100), ")".repeat(100));
+        let bytes = r"(?-u:\xFF)";
+        for pat in [nested.as_str(), nested_star.as_str(), bytes] {
+            let start = Instant::now();
+            let w = word(pat, true, false);
+            match word_problem(&w) {
+                Some(p) => {
+                    assert!(p.starts_with("This regex ") || p == EMPTY_TEXT, "{p}");
+                    assert!(!p.contains('\n'), "{p}");
+                }
+                None => {
+                    let (h, _) = Highlighter::compile(&[w], 1);
+                    check_marks(&h, "aaa é 😀 \u{ff}");
+                }
+            }
+            assert!(start.elapsed().as_secs_f64() < 5.0, "{pat}");
+        }
+        // `(?-u:\xFF)` could match invalid UTF-8, which a `&str` regex refuses.
+        assert!(
+            word_problem(&word(bytes, true, false))
+                .unwrap()
+                .starts_with("This regex isn't valid")
+        );
+    }
+
+    #[test]
+    fn words_past_the_limit_are_refused() {
+        let words: Vec<HighlightWord> = (0..MAX_WORDS + 2)
+            .map(|i| word(&format!("w{i}"), false, false))
+            .collect();
+        let (h, problems) = Highlighter::compile(&words, 1);
+        assert!(problems.iter().take(MAX_WORDS).all(Option::is_none));
+        assert_eq!(problems[MAX_WORDS].as_deref(), Some("At most 32 words"));
+        assert_eq!(problems[MAX_WORDS + 1].as_deref(), Some("At most 32 words"));
+        assert_eq!(h.key(MAX_WORDS as u16), None);
+        assert_eq!(h.key(0), Some(words[0].key()));
     }
 }

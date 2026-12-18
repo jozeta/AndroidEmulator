@@ -147,6 +147,10 @@ fn shape_problem(w: &HighlightWord) -> Option<String> {
     if w.pattern.chars().any(char::is_control) {
         return Some("One line only".to_string());
     }
+    // Bidi and other invisible format characters would hide in the list row.
+    if w.pattern.chars().any(crate::is_invisible_format) {
+        return Some("No invisible or direction-changing characters".to_string());
+    }
     None
 }
 
@@ -239,6 +243,13 @@ mod tests {
             word_problem(&word("a\u{7}b", false, false)).as_deref(),
             Some("One line only")
         );
+        for hidden in ["a\u{202e}b", "a\u{200b}b", "\u{feff}a"] {
+            assert_eq!(
+                word_problem(&word(hidden, false, false)).as_deref(),
+                Some("No invisible or direction-changing characters"),
+                "{hidden:?}"
+            );
+        }
         assert!(word_problem(&word("a.b(", false, false)).is_none());
         assert!(
             word_problem(&word("(", true, false))

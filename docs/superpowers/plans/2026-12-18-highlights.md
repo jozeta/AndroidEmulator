@@ -51,7 +51,7 @@ Each ruling names its reason and the cost if it is wrong.
    - A word's identity is `WordKey`, a stable FNV-1a hash of `(regex, match_case, pattern)`. It is computed, never stored. Changing the text or a switch makes a new key, and the old matches go. Changing only the colour or the order keeps the key and the matches.
    - A second word with the same key is marked "Already in the list" and not applied.
    - *Cost if wrong:* a new field in the file (every key is optional).
-2. **Matcher.** One `RegexSet` (`size_limit(8 << 20)`, `dfa_size_limit(8 << 20)`) finds which words occur in a text. Then each word's own `Regex` (`size_limit(1 << 20)`, `dfa_size_limit(1 << 20)`) finds the ranges.
+2. **Matcher.** One `RegexSet` per case mode (a set has one case setting, so at most two, 16 MiB in all) (`size_limit(8 << 20)`, `dfa_size_limit(8 << 20)`) finds which words occur in a text. Then each word's own `Regex` (`size_limit(1 << 20)`, `dfa_size_limit(1 << 20)`) finds the ranges.
    - If the set fails to build although every word compiled, matching runs word by word, with no set.
    - Texts longer than `MAX_MATCH_TEXT = 1 MiB` are matched only in their first 1 MiB, cut at a character boundary.
    - At most `MAX_MARKS_PER_WORD = 256` ranges are kept per word per text, and the cut is reported.
@@ -59,7 +59,8 @@ Each ruling names its reason and the cost if it is wrong.
    - *Cost if wrong:* limits in one file.
 3. **An invalid pattern** shows its error inline, under its row: "This regex isn't valid: <the crate's message, first line>", or "This regex is too complex", for `CompiledTooBig`. It is saved as typed, so the user's work isn't lost, but it is never applied.
    - **A pattern that matches empty text** (`Regex::is_match("")`: `a*`, `^`, `x|`) is refused: "This regex matches empty text, so it would mark everything."
-   - Zero-width matches of an accepted pattern (`\b`, `(?=x)`) are skipped when finding ranges, so they never mark anything and never loop.
+   - Zero-width matches of an accepted pattern (`\b`) are skipped when finding ranges, so they never mark anything. They count toward a step limit (4 × the mark cap) and a 150 ms budget per word and text, so they never loop for long. Look-around (`(?=x)`) is a syntax error with this engine, so it is refused inline like any invalid pattern.
+   - `.*` and `(?s).*` match empty text and are refused; `.+` and `(?s).+` are the "mark a whole line or text" patterns.
 4. **Colliding words.** Overlapping marks are painted by the word that comes first in the list (`paint_runs`). The matches list shows every word's match. The secret look (`Hit`, the palette's `warn` background) wins over any highlight, so a secret stays visibly a secret. The text is still listed under the word.
 5. **One entry per text and word.** A log line, a URL, a header block, a body, a process row and so on adds at most one entry per word to the list: the first match's snippet, plus `hits`, the number of matches in that text (counted up to 256, shown as "256+"). A 1 MiB body with 10 000 `e`s is one row, not 10 000. Painting still marks every range, up to the cap.
 6. **Where matching runs.** The core holds the word list, compiles it on a blocking worker, and hands an `Arc<Highlighter>` to the app with `Event::Highlights`. The app never compiles patterns itself, apart from the editor's inline check, which calls the same core function.
@@ -140,8 +141,8 @@ Each ruling names its reason and the cost if it is wrong.
 
 ## Review Focus
 
-1. **A regex that matches empty text** (`a*`, `^`, `x|`, `(?:)`) or only zero-width (`\b`, `(?=a)`). Expected: the empty-matching ones are refused inline with the reason; zero-width matches mark nothing; nothing loops or marks everything. Tests: T1 `empty_matching_pattern_is_refused`, `zero_width_matches_are_skipped`.
-2. **`.*` or `(?s).*` on a 1 MiB body, and a flood of matches** (every Logcat line matches `e`, 10 000 matches in one body). Expected: one entry per text and word with `hits` "256+"; buckets keep the newest 500 and count the rest; the frame stays responsive; the badge reads "99+". Tests: T1 `dot_star_on_one_mib_is_one_mark_and_fast`, `marks_capped_per_word`; T3 `bucket_keeps_newest_500_and_counts_more`; T4 `huge_body_yields_one_entry_with_capped_hits`; T7 `matching_flood_stays_within_frame_budget`; T6 `badge_caps_at_99_plus`.
+1. **A regex that matches empty text** (`a*`, `^`, `x|`, `(?:)`) or only zero-width (`\b`; look-around such as `(?=a)` is a syntax error with this engine). Expected: the empty-matching ones are refused inline with the reason; zero-width matches mark nothing; nothing loops or marks everything, even for `[^\n]*x|\b` on 1 MiB. Tests: T1 `empty_matching_pattern_is_refused`, `dot_star_is_refused_not_skipped`, `zero_width_matches_are_skipped`, `zero_width_floods_are_bounded`.
+2. **`.+` or `(?s).+` on a 1 MiB body, and a flood of matches** (every Logcat line matches `e`, 10 000 matches in one body). Expected: one entry per text and word with `hits` "256+"; buckets keep the newest 500 and count the rest; the frame stays responsive; the badge reads "99+". Tests: T1 `dot_star_on_one_mib_is_one_mark_and_fast`, `marks_capped_per_word`; T3 `bucket_keeps_newest_500_and_counts_more`; T4 `huge_body_yields_one_entry_with_capped_hits`; T7 `matching_flood_stays_within_frame_budget`; T6 `badge_caps_at_99_plus`.
 3. **Unicode and case folding** (`ÄPFEL` and `äpfel`, Greek final sigma, `ß` and `ss`, emoji, combining marks, ranges inside multi-byte text). Expected: simple case folding as the `regex` crate does it (`ß` doesn't match `ss`, which the README says); every range on a character boundary; no panic when painting. Tests: T1 `case_insensitive_folds_unicode_simple`, `sharp_s_does_not_match_ss`, `ranges_are_char_boundaries`; T5 `marked_job_on_multibyte_text_keeps_every_char`.
 4. **A match across a line wrap** (egui wrapping a long log line or header; the Shell's soft-wrapped rows). Expected: marked across the wrap. Tests: T5 `wrapped_job_keeps_background_across_rows`; T7 `shell_soft_wrapped_match_is_found_and_split`.
 5. **A word removed, edited or switched off while its matches are listed.** Expected: its group goes at once, and painting stops in the same frame. A colour change keeps the matches. Tests: T3 `retain_words_drops_removed_word`; T6 `removing_word_drops_its_group`, `colour_change_keeps_matches`.
@@ -186,11 +187,11 @@ Each ruling names its reason and the cost if it is wrong.
   - `sharp_s_does_not_match_ss`;
   - `ranges_are_char_boundaries` (every mark over emoji and combining text satisfies `is_char_boundary` at both ends);
   - `empty_matching_pattern_is_refused` (`a*`, `^`, `x|`, `(?:)` each give the empty-text message);
-  - `zero_width_matches_are_skipped` (`\b`, `(?=a)` compile, mark nothing, return);
+  - `zero_width_matches_are_skipped` (`\b` compiles and marks nothing; `(?=a)` is a syntax error with this engine and gives the invalid-regex message);
   - `invalid_regex_message_is_one_line`;
   - `huge_repetition_is_too_complex` (`a{1000}{1000}`);
   - `set_too_big_falls_back_to_per_word` (32 words near the per-word limit: every word still marks);
-  - `dot_star_on_one_mib_is_one_mark_and_fast` (one mark for `.*` on 1 MiB without line breaks, under 1 s in debug);
+  - `dot_star_on_one_mib_is_one_mark_and_fast` (one mark for `.+` on 1 MiB without line breaks, under 1 s in debug);
   - `text_past_1_mib_is_not_matched`;
   - `marks_capped_per_word` (`e` over 10 000 `e`s: 256 marks, `word_hits` `capped`);
   - `off_invalid_and_duplicate_words_are_skipped`;
