@@ -245,6 +245,8 @@ pub struct ProcessesView {
     /// The row under the pointer in the last pass (the tree lights up its
     /// relations).
     pub hover_pid: Option<u32>,
+    /// The open row menu: its row, and the pid and name it was opened on.
+    pub menu_for: Option<(usize, u32, String)>,
     /// Where the chevrons and the tree buttons were drawn (tests click them).
     #[cfg(test)]
     pub chevrons: Vec<(u32, egui::Rect)>,
@@ -447,8 +449,29 @@ pub enum MenuAction {
     Kill,
 }
 
+/// Why a row menu's items are off when its process is gone (or its pid
+/// now belongs to another process).
+pub const PROCESS_ENDED: &str = "Process ended";
+
+/// Where a Name cell's guide lines may be drawn: the cell's clip, grown by
+/// the cell margin above and below where the clip is the cell's own edge
+/// (so one row's guides meet the next row's), never past the view's edge.
+pub fn guide_clip(cell: egui::Rect, clip: egui::Rect, margin: f32) -> egui::Rect {
+    let mut grown = clip;
+    if (clip.top() - cell.top()).abs() < 0.5 {
+        grown.min.y -= margin;
+    }
+    if (clip.bottom() - cell.bottom()).abs() < 0.5 {
+        grown.max.y += margin;
+    }
+    grown
+}
+
 /// What a row's menu needs to know about its process.
 struct MenuFacts {
+    /// The process is gone, or its pid now belongs to another one: every
+    /// item is off.
+    ended: bool,
     verdict: Verdict,
     kill: Result<(), &'static str>,
     killing: bool,
@@ -502,7 +525,8 @@ fn row_menu(
     #[cfg(test)] items: &mut Vec<MenuItem>,
 ) -> Option<MenuAction> {
     let mut picked = None;
-    let mut item = |ui: &mut Ui, label, allowed, action| {
+    let mut item = |ui: &mut Ui, label, allowed: Result<(), &'static str>, action| {
+        let allowed = if f.ended { Err(PROCESS_ENDED) } else { allowed };
         if menu_item(
             ui,
             label,
@@ -1411,18 +1435,24 @@ impl ProcessesView {
         if right {
             if r.has_children && !r.expanded {
                 self.expanded.insert(r.pid);
-            } else if r.has_children
-                && let Some(child) = self.shown.get(at + 1).filter(|c| c.depth > r.depth)
-            {
-                self.selected_pid = Some(child.pid);
-                self.nav.reveal = true;
+            } else if r.has_children && self.shown.get(at + 1).is_some_and(|c| c.depth > r.depth) {
+                self.select_row(at + 1);
             }
         } else if r.has_children && r.expanded {
             self.expanded.remove(&r.pid);
-        } else if let Some(parent) = self.shown[..at].iter().rev().find(|p| p.depth < r.depth) {
-            self.selected_pid = Some(parent.pid);
-            self.nav.reveal = true;
+        } else if let Some(parent) = self.shown[..at].iter().rposition(|p| p.depth < r.depth) {
+            self.select_row(parent);
         }
+    }
+
+    /// Selects shown row `row` as a key move does, and scrolls it into view.
+    fn select_row(&mut self, row: usize) {
+        let Some(r) = self.shown.get(row) else {
+            return;
+        };
+        self.selected_pid = Some(r.pid);
+        self.nav.restore([row].into(), Some(row), Some(row));
+        self.nav.reveal = true;
     }
 
     /// Expands or collapses the children of `pid`.
@@ -1671,23 +1701,37 @@ impl ProcessesView {
         );
         let checked = &self.checked;
         let mut picked = None;
+        // The menu acts on the process it was opened on, wherever its row
+        // moves; a right click this pass opens a new one.
+        let fresh = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
+        let menu_for = self.menu_for.clone();
+        let mut opened: Option<(usize, u32, String)> = None;
         #[cfg(test)]
         let mut items = Vec::new();
         let mut menu = |ui: &mut Ui, row: usize| {
-            let Some(p) = shown
-                .get(row)
-                .and_then(|r| index.get(&r.pid))
-                .map(|&i| &list[i])
-            else {
+            let target = match &menu_for {
+                Some((r, pid, name)) if *r == row && !fresh => Some((*pid, name.clone())),
+                _ => shown
+                    .get(row)
+                    .and_then(|r| index.get(&r.pid))
+                    .map(|&i| (list[i].pid, list[i].name.clone())),
+            };
+            let Some((pid, name)) = target else {
                 return;
             };
             #[cfg(test)]
             items.clear();
+            // Still listed under the same name, or ended (pid reused).
+            let listed = index
+                .get(&pid)
+                .map(|&i| &list[i])
+                .filter(|p| p.name == name);
             let facts = MenuFacts {
-                verdict: verdict_of(checked, p),
-                kill: kill_allowed(device, p.pid),
-                killing: busy.is(&aemu_core::keys::kill(p.pid)),
-                stopping: app_package(&p.name).is_some_and(|a| busy.is(&aemu_core::keys::app(a))),
+                ended: listed.is_none(),
+                verdict: listed.map_or(Verdict::NotApp, |p| verdict_of(checked, p)),
+                kill: kill_allowed(device, pid),
+                killing: busy.is(&aemu_core::keys::kill(pid)),
+                stopping: app_package(&name).is_some_and(|a| busy.is(&aemu_core::keys::app(a))),
             };
             if let Some(action) = row_menu(
                 ui,
@@ -1695,8 +1739,9 @@ impl ProcessesView {
                 #[cfg(test)]
                 &mut items,
             ) {
-                picked = Some((p.pid, action));
+                picked = Some((pid, action));
             }
+            opened = Some((row, pid, name));
         };
         let t = ui
             .allocate_ui(table_room, |ui| {
@@ -1736,7 +1781,10 @@ impl ProcessesView {
         {
             self.chevrons = chevrons;
         }
-        self.hovered = t.hovered;
+        // An open row menu holds new lists back, as the pointer on the table
+        // does, so its rows don't move under it.
+        self.hovered = t.hovered || opened.is_some();
+        self.menu_for = opened;
         let hover_pid = t
             .hovered_row
             .and_then(|row| self.shown.get(row))
@@ -1745,10 +1793,16 @@ impl ProcessesView {
             self.hover_pid = hover_pid;
             ui.ctx().request_repaint();
         }
-        // A right click selects the row its menu is about.
+        // A right click selects the row its menu is about, and the menu
+        // keeps that process.
         if let Some(row) = t.secondary_clicked {
             self.nav.click(row, egui::Modifiers::NONE);
             self.selected_pid = self.shown.get(row).map(|r| r.pid);
+            self.menu_for = self
+                .shown
+                .get(row)
+                .and_then(|r| self.list.iter().find(|p| p.pid == r.pid))
+                .map(|p| (row, p.pid, p.name.clone()));
         }
         if let Some((pid, action)) = picked {
             self.act(id, pid, action, device, out);
@@ -2663,12 +2717,14 @@ fn process_cell(
                 egui::pos2(cell.left(), cell.top() - margin),
                 egui::pos2(cell.right(), cell.bottom() + margin),
             );
-            let painter = ui.painter().clone();
+            let clip = guide_clip(cell, ui.clip_rect(), margin);
+            let painter = ui.painter().with_clip_rect(clip);
             if tree && look.focus_parent == Some(p.pid) {
                 painter.rect_filled(row, 2.0, palette.accent.gamma_multiply(0.10));
             }
             if tree {
-                let weak = palette.border;
+                // The muted text colour, toned down: clear on light and dark.
+                let weak = palette.muted.gamma_multiply(0.55);
                 let strong = palette.accent.gamma_multiply(0.8);
                 for (level, a, b) in guide_lines(r, cell.left(), row.top(), row.bottom()) {
                     let color = if accent == Some(level) { strong } else { weak };
@@ -4463,5 +4519,120 @@ mod tests {
         // A leaf: → does nothing.
         pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowRight)]);
         assert_eq!(v.selected_pid, Some(1700));
+    }
+
+    // ---- Fix round 1 ----
+
+    /// The family with one more process at the top, so every row below
+    /// moves down by one.
+    fn shifted() -> Vec<ProcessInfo> {
+        let mut list = family();
+        list.push(pp(2, 0, "root", "kthreadd"));
+        list
+    }
+
+    #[test]
+    fn a_reordered_list_leaves_the_open_menu_on_its_process() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        let row = v.shown.iter().position(|r| r.pid == 612).unwrap();
+        v.apply_list(shifted());
+        pass_on(&ctx, &mut v, DeviceKind::Research, vec![]);
+        assert_ne!(v.shown.get(row).map(|r| r.pid), Some(612), "the rows moved");
+        assert!(menu_item(&v, "Kill…").enabled, "{:?}", v.menu_items);
+        click_item(&ctx, &mut v, DeviceKind::Research, None, "Kill…");
+        assert_eq!(v.confirm_kill, Some((612, "adbd".into())));
+        // Properties too.
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        v.apply_list(family());
+        pass_on(&ctx, &mut v, DeviceKind::Research, vec![]);
+        click_item(&ctx, &mut v, DeviceKind::Research, None, "Properties…");
+        assert_eq!(v.props_window.as_ref().map(|w| w.pid), Some(612));
+    }
+
+    #[test]
+    fn a_list_waits_while_a_row_menu_is_open() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+        // The pointer leaves the table for the menu.
+        let at = menu_item(&v, "Kill…").rect.center();
+        pass_on(
+            &ctx,
+            &mut v,
+            DeviceKind::Research,
+            vec![egui::Event::PointerMoved(at)],
+        );
+        v.set_list(shifted());
+        assert!(v.has_deferred(), "the list waits for the menu");
+        pass_on(&ctx, &mut v, DeviceKind::Research, vec![]);
+        assert!(v.list.iter().all(|p| p.pid != 2), "not applied while open");
+    }
+
+    #[test]
+    fn a_menu_whose_process_ended_or_changed_disables_its_items() {
+        for gone in [true, false] {
+            let ctx = egui::Context::default();
+            let mut v = loaded();
+            open_menu(&ctx, &mut v, DeviceKind::Research, 612);
+            let mut list = family();
+            if gone {
+                list.retain(|p| p.pid != 612);
+            } else {
+                // The pid now belongs to another process.
+                list.iter_mut().find(|p| p.pid == 612).unwrap().name = "other".into();
+            }
+            v.apply_list(list);
+            pass_on(&ctx, &mut v, DeviceKind::Research, vec![]);
+            for label in ["Properties…", "Show in Logcat", "Kill…"] {
+                let item = menu_item(&v, label);
+                assert!(!item.enabled, "{label} (gone: {gone})");
+                assert_eq!(item.reason, Some(PROCESS_ENDED));
+            }
+        }
+    }
+
+    #[test]
+    fn left_to_a_parent_above_the_view_scrolls_to_it() {
+        let ctx = egui::Context::default();
+        let mut list = vec![pp(1, 0, "root", "init")];
+        list.extend((0..200).map(|i| pp(100 + i, 1, "root", "child")));
+        let mut v = ProcessesView {
+            last_request: Some(1.0),
+            ..Default::default()
+        };
+        v.set_list(list);
+        v.set_tree(true);
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        v.nav.focused = true;
+        v.selected_pid = Some(1);
+        pass(&ctx, &mut v, vec![press_key(egui::Key::End)]);
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        assert_eq!(v.selected_pid, Some(299));
+        assert!(v.nav.offset > 100.0, "scrolled down: {}", v.nav.offset);
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowLeft)]);
+        assert_eq!(v.selected_pid, Some(1));
+        assert_eq!(v.nav.selected, Some(0), "the row follows at once");
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        assert!(v.nav.offset < 1.0, "scrolled up to init: {}", v.nav.offset);
+    }
+
+    #[test]
+    fn guides_reach_into_the_cell_margins_only_inside_the_view() {
+        let cell = egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 30.0));
+        // A whole cell: the clip grows by the margin above and below.
+        let clip = guide_clip(cell, cell, 2.0);
+        assert_eq!((clip.top(), clip.bottom()), (8.0, 32.0));
+        // A cell cut by the view's edge keeps that edge.
+        let cut = egui::Rect::from_min_max(egui::pos2(0.0, 15.0), egui::pos2(100.0, 30.0));
+        let clip = guide_clip(cell, cut, 2.0);
+        assert_eq!((clip.top(), clip.bottom()), (15.0, 32.0));
     }
 }
