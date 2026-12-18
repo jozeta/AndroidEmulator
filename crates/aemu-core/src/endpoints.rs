@@ -246,7 +246,8 @@ pub struct EndpointMap {
     pub grouping: MapGrouping,
     /// By name.
     pub nodes: Vec<MapNode>,
-    /// Top-level sites left out by the cap (Site).
+    /// Top-level groups left out by the cap: every inner group of theirs
+    /// was left out (named by [`top_word`]).
     pub more_nodes: usize,
     pub flat: Vec<FlatEndpoint>,
     /// Endpoints left out by the caps (Flat list).
@@ -471,6 +472,11 @@ fn build_capped(
                 Some(node) => map.nodes.push(node),
                 None => map.more_nodes += 1,
             },
+            // An outer group whose every inner group the cap left out gets
+            // no node, so the cap bounds the top level too.
+            MapGrouping::AppSite | MapGrouping::SiteApp if children.is_empty() => {
+                map.more_nodes += 1;
+            }
             MapGrouping::AppSite | MapGrouping::SiteApp => {
                 let (kind, schemes) = if grouping == MapGrouping::AppSite {
                     (NodeKind::App, BTreeSet::new())
@@ -536,8 +542,18 @@ pub fn method_facts(m: &MethodNode) -> String {
 /// What a node's left-out children are called.
 fn children_word(node: &MapNode) -> &'static str {
     match node.kind {
-        NodeKind::App => "hosts",
+        NodeKind::App => "sites",
         NodeKind::Site => "apps",
+    }
+}
+
+/// What the top-level groups left out (`EndpointMap::more_nodes`) are
+/// called: apps in App › Site, sites otherwise.
+pub fn top_word(grouping: MapGrouping) -> &'static str {
+    if grouping == MapGrouping::AppSite {
+        "apps"
+    } else {
+        "sites"
     }
 }
 
@@ -580,7 +596,11 @@ pub fn map_list(map: &EndpointMap) -> String {
         node_list(&mut out, node, "");
     }
     if map.more_nodes > 0 {
-        out.push_str(&format!("{} more hosts not shown\n", map.more_nodes));
+        out.push_str(&format!(
+            "{} more {} not shown\n",
+            map.more_nodes,
+            top_word(map.grouping)
+        ));
     }
     out
 }
@@ -659,7 +679,11 @@ pub fn map_markdown(map: &EndpointMap) -> String {
         node_markdown(&mut out, node, "##");
     }
     if map.more_nodes > 0 {
-        out.push_str(&format!("\n{} more hosts not shown\n", map.more_nodes));
+        out.push_str(&format!(
+            "\n{} more {} not shown\n",
+            map.more_nodes,
+            top_word(map.grouping)
+        ));
     }
     out
 }
@@ -1107,10 +1131,16 @@ mod tests {
         assert_eq!(names(&site.nodes), ["a.test", "b.test"]);
         assert_eq!(site.more_nodes, 3);
         let site_app = build_capped(&rows, MapGrouping::SiteApp, &all, &none, 2, 100);
-        // A site whose apps were all left out still says so.
-        assert_eq!(site_app.nodes.len(), 5);
-        assert_eq!(site_app.nodes[4].children.len(), 0);
-        assert_eq!(site_app.nodes[4].more_children, 1);
+        // A site whose apps were all left out gets no node: it is counted.
+        assert_eq!(names(&site_app.nodes), ["a.test", "b.test"]);
+        assert_eq!(site_app.more_nodes, 3);
+        assert!(
+            map_list(&site_app).contains("3 more sites not shown"),
+            "{}",
+            map_list(&site_app)
+        );
+        assert!(map_list(&site).contains("3 more sites not shown"));
+        assert!(map_markdown(&site).contains("3 more sites not shown"));
         let flat = build_capped(&rows, MapGrouping::Flat, &all, &none, 10, 3);
         assert_eq!(flat.flat.len(), 3);
         assert_eq!(flat.more_flat, 12);
@@ -1122,6 +1152,54 @@ mod tests {
                 map_markdown(&map).contains("more"),
                 "{}",
                 map_markdown(&map)
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_cap_bounds_the_top_level_in_every_grouping() {
+        // 30 hosts, each used by 3 apps, and 30 apps: whichever level is
+        // on top, at most `max_hosts` nodes are made; the rest are counted.
+        let mut rows = Vec::new();
+        let mut id = 0;
+        for h in 0..30 {
+            for a in 0..3 {
+                id += 1;
+                let app = format!("com.a{}", (h + a * 10) % 30);
+                rows.push(row(id, Some(&app), "GET", &format!("h{h:02}.test"), "/"));
+            }
+        }
+        let all = |_: &FlowSummary| true;
+        for g in [
+            MapGrouping::AppSite,
+            MapGrouping::SiteApp,
+            MapGrouping::Site,
+        ] {
+            let map = build_capped(&rows, g, &all, &none, 4, 100);
+            assert!(map.nodes.len() <= 4, "{g:?}: {} nodes", map.nodes.len());
+            let leaves: usize = map
+                .nodes
+                .iter()
+                .map(|n| n.children.len().max(usize::from(!n.paths.is_empty())))
+                .sum();
+            assert!(leaves <= 4, "{g:?}: {leaves} groups");
+            assert!(map.more_nodes > 0, "{g:?}");
+            // Every node shown holds something.
+            assert!(
+                map.nodes
+                    .iter()
+                    .all(|n| !n.children.is_empty() || !n.paths.is_empty()),
+                "{g:?}"
+            );
+            let word = if g == MapGrouping::AppSite {
+                "apps"
+            } else {
+                "sites"
+            };
+            let text = map_list(&map);
+            assert!(
+                text.contains(&format!("{} more {word} not shown", map.more_nodes)),
+                "{g:?}: {text}"
             );
         }
     }

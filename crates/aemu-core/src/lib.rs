@@ -133,7 +133,7 @@ pub use diff::{
 pub use endpoints::{
     APPS_KEPT, EndpointMap, FlatEndpoint, MAX_HOSTS, MAX_TEMPLATES, MapGrouping, MapNode,
     MethodNode, NodeKind, PathNode, build_map, build_map_where, is_id_segment, map_list,
-    map_markdown, method_facts, template_path,
+    map_markdown, method_facts, template_path, top_word,
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,

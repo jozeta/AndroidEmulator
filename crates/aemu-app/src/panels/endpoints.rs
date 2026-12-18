@@ -204,9 +204,17 @@ const FLAT_COLUMNS: [Col<'static>; 8] = [
     Col::new("Apps", 170.0).priority(4),
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// Sort keys made (the tests check they are made once per row).
+    static WORST_CLASS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An endpoint's worst status class (5xx, then 4xx, then 1xx, 3xx and
 /// other, then 2xx) as a rank, with that class's count: the Statuses sort.
 fn worst_class(statuses: &BTreeMap<u16, u32>) -> (u8, u32) {
+    #[cfg(test)]
+    WORST_CLASS_CALLS.with(|n| n.set(n.get() + 1));
     let rank = |c: u16| match c {
         5 => 4,
         4 => 3,
@@ -234,30 +242,25 @@ fn apps_text(e: &FlatEndpoint) -> String {
     out
 }
 
-/// `rows` (indices into `flat`) sorted by `key`; equal rows keep their
-/// order (the map's: busiest first).
-fn flat_order(
-    flat: &[FlatEndpoint],
-    rows: &[usize],
-    key: FlatSort,
-    descending: bool,
-) -> Vec<usize> {
+/// `rows` (indices into `flat`) sorted by `key`, on the keys each row
+/// made once; equal rows keep their order (the map's: busiest first).
+fn flat_order(flat: &[FlatRow], rows: &[usize], key: FlatSort, descending: bool) -> Vec<usize> {
     let mut out = rows.to_vec();
     let get = |i: usize| flat.get(i);
     out.sort_by(|&a, &b| {
         let (Some(a), Some(b)) = (get(a), get(b)) else {
             return std::cmp::Ordering::Equal;
         };
-        let (ma, mb) = (&a.method, &b.method);
+        // The texts: 0 the site, 2 the method, 7 the apps.
         let ord = match key {
-            FlatSort::Site => a.host.cmp(&b.host),
+            FlatSort::Site => a.text[0].cmp(&b.text[0]),
             FlatSort::Path => a.template.cmp(&b.template),
-            FlatSort::Method => ma.method.cmp(&mb.method),
-            FlatSort::Requests => ma.count.cmp(&mb.count),
-            FlatSort::Statuses => worst_class(&ma.statuses).cmp(&worst_class(&mb.statuses)),
-            FlatSort::Errors => ma.errors.cmp(&mb.errors),
-            FlatSort::Findings => ma.findings.cmp(&mb.findings),
-            FlatSort::Apps => apps_text(a).cmp(&apps_text(b)),
+            FlatSort::Method => a.text[2].cmp(&b.text[2]),
+            FlatSort::Requests => a.count.cmp(&b.count),
+            FlatSort::Statuses => a.worst.cmp(&b.worst),
+            FlatSort::Errors => a.errors.cmp(&b.errors),
+            FlatSort::Findings => a.findings.cmp(&b.findings),
+            FlatSort::Apps => a.text[7].cmp(&b.text[7]),
         };
         if descending { ord.reverse() } else { ord }
     });
@@ -580,7 +583,14 @@ impl EndpointsView {
                     any |= outer_ui(ui, &ctx, node, np, siblings, &mut action);
                 }
                 if map.more_nodes > 0 && find.is_empty() {
-                    muted(ui, format!("{} more hosts not shown", map.more_nodes));
+                    muted(
+                        ui,
+                        format!(
+                            "{} more {} not shown",
+                            map.more_nodes,
+                            aemu_core::top_word(map.grouping)
+                        ),
+                    );
                     any = true;
                 }
                 if !any {
@@ -680,13 +690,17 @@ impl EndpointsView {
             )
             .on_hover_text("Show only the paths whose template or host contains this text")
         };
-        if rtl {
+        let edit = if rtl {
             let edit = field(ui, &mut self.find);
             let label = ui.label(FIND_LABEL);
-            edit.labelled_by(label.id);
+            edit.labelled_by(label.id)
         } else {
             let label = ui.label(FIND_LABEL);
-            field(ui, &mut self.find).labelled_by(label.id);
+            field(ui, &mut self.find).labelled_by(label.id)
+        };
+        // Typing here: the Flat list gives the keyboard back.
+        if edit.has_focus() {
+            self.nav.release();
         }
     }
 }
@@ -944,7 +958,15 @@ struct FlatRow {
     text: [String; 8],
     host_key: String,
     template_key: String,
+    /// The whole row in words ("api.test GET /a/{id} 3 flows; apps: com.a"):
+    /// what a screen reader says and what the focused row shows.
     spoken: String,
+    /// The sort keys, made once (the texts above hold the names).
+    template: String,
+    count: u32,
+    worst: (u8, u32),
+    errors: u32,
+    findings: u32,
 }
 
 impl FlatRow {
@@ -955,14 +977,20 @@ impl FlatRow {
             .map(|(t, _)| t)
             .collect::<Vec<_>>()
             .join(", ");
+        let apps = apps_text(e);
         let spoken = format!(
-            "{} {} {} {}",
+            "{} {} {} {}; apps: {apps}",
             e.host,
             m.method,
             e.template,
             plural(m.count as usize, "flow")
         );
         FlatRow {
+            template: e.template.clone(),
+            count: m.count,
+            worst: worst_class(&m.statuses),
+            errors: m.errors,
+            findings: m.findings,
             text: [
                 e.host.clone(),
                 truncate(&e.template, TEMPLATE_SHOWN),
@@ -971,7 +999,7 @@ impl FlatRow {
                 statuses,
                 m.errors.to_string(),
                 m.findings.to_string(),
-                apps_text(e),
+                apps,
             ],
             host_key: e.host.to_lowercase(),
             template_key: e.template.to_lowercase(),
@@ -1026,7 +1054,7 @@ impl Prepared {
             })
             .map(|(i, _)| i)
             .collect();
-        self.order = flat_order(&self.map.flat, &rows, sort.0, sort.1);
+        self.order = flat_order(&self.flat, &rows, sort.0, sort.1);
         self.find = find.to_owned();
         self.sort = sort;
     }
@@ -1085,7 +1113,7 @@ fn outer_ui(
         .map(|(_, v)| v.endpoints)
         .sum();
     let (word, hint) = match node.kind {
-        NodeKind::App => ("host", "Show this app's flows in the Flows view"),
+        NodeKind::App => ("site", "Show this app's flows in the Flows view"),
         NodeKind::Site => ("app", "Show this site's flows in the Flows view"),
     };
     let facts = format!(
@@ -1263,6 +1291,7 @@ fn flat_ui(
         scroll_row: None,
     };
     let mut cell_action = None;
+    let mut focused_row = None;
     let t = table::show_with_hover(
         ui,
         &spec,
@@ -1282,8 +1311,11 @@ fn flat_ui(
                 r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &cells.spoken));
                 if r.gained_focus() {
                     r.scroll_to_me(None);
+                    focused_row = Some(row);
                 }
                 if r.has_focus() {
+                    // The whole row, whatever its cells cut.
+                    r.show_tooltip_text(cells.spoken.as_str());
                     ui.painter().rect_stroke(
                         label.rect.expand(2.0),
                         2.0,
@@ -1322,6 +1354,11 @@ fn flat_ui(
         if let Some(&i) = order.get(row) {
             *action = filter_of(i);
         }
+    }
+    // A row reached with Tab gives the list the keyboard: the arrows,
+    // Page Up and Down, Home and End then move on and scroll.
+    if let Some(row) = focused_row {
+        nav.click(row, egui::Modifiers::NONE);
     }
     if cell_action.is_some() {
         *action = cell_action;
@@ -2063,8 +2100,9 @@ mod tests {
         assert_eq!(order(&texts), ["cdn.test", "b.test", "api.test"]);
         // The sort keys on their own.
         let m = flat_map();
+        let rows: Vec<FlatRow> = m.flat.iter().map(FlatRow::new).collect();
         let by = |key: FlatSort, desc: bool| {
-            flat_order(&m.flat, &(0..m.flat.len()).collect::<Vec<_>>(), key, desc)
+            flat_order(&rows, &(0..rows.len()).collect::<Vec<_>>(), key, desc)
         };
         assert_eq!(by(FlatSort::Errors, true), [1, 0, 2]);
         assert_eq!(by(FlatSort::Findings, true), [2, 0, 1]);
@@ -2144,6 +2182,11 @@ mod tests {
             }
         }
         assert!(reached, "a flat row takes the keyboard focus");
+        // The focused row's whole text shows, not only on hover.
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let texts = texts_in(&shapes);
+        let whole = "api.test GET /v1/users/{id} 120 flows; apps: com.a, unknown";
+        assert!(texts.iter().any(|(t, _)| t == whole), "{texts:?}");
         let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
         let (b, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, false)]);
         assert_eq!(
@@ -2152,6 +2195,68 @@ mod tests {
                 "host:api.test method:GET path:/v1/users/".into()
             ))
         );
+        // From the focused row the arrows move on (and scroll); Enter picks
+        // the row moved to.
+        view_pass(&ctx, &mut view, &map, vec![key(egui::Key::ArrowDown, true)]);
+        view_pass(
+            &ctx,
+            &mut view,
+            &map,
+            vec![key(egui::Key::ArrowDown, false)],
+        );
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
+        let (b, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, false)]);
+        assert_eq!(
+            a.or(b),
+            Some(EndpointsAction::Filter(
+                "host:cdn.test method:GET path:/logo.png".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn typing_in_find_takes_the_keyboard_from_the_list() {
+        let map = Arc::new(flat_map());
+        let ctx = egui::Context::default();
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        view.nav.click(0, egui::Modifiers::NONE);
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let at = texts_in(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "Path or host")
+            .expect("find field")
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        view_pass(&ctx, &mut view, &map, down);
+        view_pass(&ctx, &mut view, &map, up);
+        assert!(!view.nav.focused, "the list gave the keyboard back");
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![enter]);
+        assert_eq!(a, None);
+    }
+
+    #[test]
+    fn flat_sort_keys_are_made_once_per_row() {
+        let map = Arc::new(flat_map());
+        WORST_CLASS_CALLS.with(|n| n.set(0));
+        let mut prep = Prepared::new(&map, "", (FlatSort::Statuses, true));
+        assert_eq!(prep.order, [1, 0, 2]);
+        let made = WORST_CLASS_CALLS.with(std::cell::Cell::get);
+        assert!(made <= map.flat.len(), "{made} for {} rows", map.flat.len());
+        // Another find text or sort uses the kept keys.
+        prep.refilter("t", (FlatSort::Statuses, false));
+        prep.refilter("", (FlatSort::Apps, true));
+        assert_eq!(WORST_CLASS_CALLS.with(std::cell::Cell::get), made);
+        assert_eq!(prep.order, [2, 0, 1]);
     }
 
     #[test]
@@ -2194,7 +2299,7 @@ mod tests {
             "{texts:?}"
         );
         assert!(
-            texts.iter().any(|(t, _)| t == "4 more hosts not shown"),
+            texts.iter().any(|(t, _)| t == "4 more sites not shown"),
             "{texts:?}"
         );
     }
@@ -2588,7 +2693,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "/v1/users/{id}"), "{texts:?}");
         // The headers count what matches.
         assert!(
-            texts.iter().any(|t| t == "com.a   1 host, 3 endpoints"),
+            texts.iter().any(|t| t == "com.a   1 site, 3 endpoints"),
             "{texts:?}"
         );
         assert!(

@@ -177,7 +177,9 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
 - Map grouping (owner decision 2026-12-18, spec `docs/superpowers/specs/2026-12-18-map-grouping-design.md`):
   **four groupings only**, App › Site (default), Site › App, Site and Flat list (Domain, Status and
   Device were offered and not chosen). **One builder** (`build_map_where` with a `MapGrouping`, one
-  pass, the same caps: `MAX_HOSTS` counts innermost groups, `MAX_TEMPLATES` templates), never a
+  pass, the same caps: `MAX_HOSTS` counts innermost groups, `MAX_TEMPLATES` templates; an outer group
+  with no kept inner group gets no node, only a count in `more_nodes`, so the top level is bounded
+  too), never a
   regroup in the UI; the Markdown export and Copy list follow the grouping shown. The `unknown` app
   is its own group (or its own Apps entry), never merged or guessed. "Show flows" writes
   `package:=` only where an app is named (none in Site and Flat list). The choice is kept per device
