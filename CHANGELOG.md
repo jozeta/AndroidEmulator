@@ -15,15 +15,19 @@ moves between computers as a `.aemuworkspace` file (private keys never included)
 files (`.aemutraffic`) are unchanged: formats 2 and 3 as before. `.aemuworkspace` is new (format 1);
 1.2.0 can't open it. The Processes tab also got a right-click menu, a Properties window and a
 redesigned tree, and the Frida tab a How to guide and live output. The live run of M5 on macOS is
-still to be done, so its screenshots are not in the README yet.
+still to be done, so the README shows "Screenshot pending" in place of its four screenshots.
 
 - **Workspaces** in the library, below the devices: one card per workspace with its device, its
   traffic recordings and captures, size and last change, and the marks **Device missing**,
   **Imported**, **Damaged** and **Open on <device>**. **New workspace** (also **New workspace from
-  this device…** in a device card's ⋯ menu) names a device and its start snapshot or none;
+  this device…** in a device card's ⋯ menu and in the Workspace tab) names a device and its start
+  snapshot or none; made from a device's menu while its window is open (and no other workspace is
+  open there), it opens on that device at once, otherwise a message says it was only created;
   **Rename…**, **Show in Finder / Explorer** and **Delete…** (asks first; the device and its
   snapshots stay) are in each card's ⋯ menu; **Import…** takes a `.aemuworkspace` or a
-  `.aemutraffic` file.
+  `.aemutraffic` file. A recording or capture whose file is missing at start (a crash, a file
+  removed by hand) is taken off the list, and the card says how many; old temporary files a crash
+  left inside a workspace are removed at start.
 - **Open…** on a workspace card reopens it: a dialog lists each step it would take (upstream proxy,
   Match & Replace rules, Intercept settings, certificate identity, start or load the snapshot, install
   the certificate, proxy on, show the saved traffic), each with a check box, the reason when it can't
@@ -34,22 +38,26 @@ still to be done, so its screenshots are not in the README yet.
   Intercept and Remove HSTS stay off.
 - A **Workspace** tab in the device window, and a "Workspace: Bank app · 120 flows not saved · Save"
   line above the tabs while a workspace is open on the device. **Save** writes the device's new
-  flows and Frida traces as one traffic recording and copies its finished captures; what it leaves for
-  later (flows still streaming, traces still recording, captures still written or over the 64-capture
-  limit) is said plainly. The tab lists the workspace's recordings (**Open read-only**, **Remove…**)
+  flows and Frida traces as one traffic recording and copies its finished captures (made since the
+  workspace was created, or for an imported one since it was imported); what it leaves for later
+  (flows still streaming, traces still recording, captures still written or over the 64-capture
+  limit) is said plainly. Closing a workspace and opening it again on the same device in one run
+  carries on from the last Save. The tab lists the workspace's recordings (**Open read-only**, **Remove…**)
   and captures (**Summary** in the Traffic tab's capture view, **Show in Finder / Explorer**,
   **Remove…**), plain-text **Notes** saved a second after the last edit (never rendered, at most
   256 KiB), and the **Frida plan** with **Run unpin** and **Run trace** (off with the Frida tab's
   reason). **Advanced** holds the recorded settings, **Update scripts from current**, **Add traffic
   file…** and **Close workspace**. Without a workspace the tab offers **New workspace from this
   device…** and **Open a workspace…**.
-- Closing a device window or quitting with unsaved flows in a workspace asks first: **Save and
-  close** / **Save and quit** (waits for the Save; an error keeps the window or stops the quit),
-  **Close without saving** / **Quit without saving**, or **Cancel**. The count is taken at that moment;
-  when it can't be taken, the prompt still asks. A Save that leaves anything unsaved (flows still
-  streaming, traces still recording, captures still being written, or items that didn't fit) doesn't
-  close or quit: the prompt lists what stays unsaved, per workspace, with **Close anyway** / **Quit
-  anyway** and **Cancel**.
+- Closing a device window, quitting, or **Close workspace** with unsaved flows, traces or captures
+  in a workspace asks first: **Save and close** / **Save and quit** (waits for the Save; an error
+  keeps the window or stops the quit), **Close without saving** / **Quit without saving**, or
+  **Cancel**. The count is taken at that moment; when it can't be taken, the prompt still asks. A Save
+  that leaves anything for a later Save (flows still streaming, traces still recording, captures
+  still being written) doesn't close or quit: the prompt lists what stays unsaved, per workspace, with
+  **Close anyway** / **Quit anyway** and **Cancel**. Items that didn't fit the workspace's limits are
+  information only and never stop a close or a quit. **Open…** from an import report waits while
+  another workspace's steps run, and says so.
 - **Export…** in a workspace card's ⋯ menu: a dialog with a check box per traffic recording and
   capture (with sizes, all ticked) and **Include notes**, and about how large it is before compression. Parts larger than an
   import accepts are shown unticked with the reason. Rules that look like they hold secrets, and such
@@ -65,12 +73,13 @@ still to be done, so its screenshots are not in the README yet.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,
-  **Show details**, **Stop app…** and **Kill…** (off on Play Store devices, with the reason). A Go to
-  whose path the device won't give says why instead of jumping.
+  **Show details**, **Stop app…** and **Kill…** (off on Play Store devices). An item that is off
+  says why in small text under it. A Go to whose path the device won't give says why instead of
+  jumping.
 - A **Properties** window for a process: state, user, start time, CPU time, memory, priority,
   SELinux context, command line; the executable's path, size, permissions, owner, modified time and
   SELinux label; working directory, root and open descriptors; open files and ports. Each path has
-  **Go to**; a field the device didn't give shows "—" with the reason on hover.
+  **Go to**; a field the device didn't give shows "—", and a small line under its group says why.
 - The Processes tree is easier to follow: guide lines (├, └ and a line down each level), 16-point
   levels, a ▸/▾ chevron with a bigger target, a child count on a collapsed process, **Expand all**
   and **Collapse all**, ← and → to collapse, expand and move between parent and child, and the row

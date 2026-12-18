@@ -26,7 +26,7 @@ are planned next. Started 2026-12-14.
   and "Save traffic to a workspace" under How to.
 - **Workspace tab** in the device window, with **Save** (new flows, traces and finished captures, only
   on your click), plain-text **Notes**, the workspace's recordings and captures, and a prompt before a
-  close or quit would lose unsaved flows.
+  close, a quit or **Close workspace** would leave flows, traces or captures unsaved.
 - **Export and import:** **Export…** writes a `.aemuworkspace` file you choose the parts of; private
   keys are never in it. **Import…** takes a `.aemuworkspace` file or an older `.aemutraffic` session
   (which becomes a workspace); both are treated as untrusted. See "Export a workspace" and "Import a
@@ -237,10 +237,16 @@ devices, choose **New workspace** (or **New workspace from this device…** in a
 menu). Give it a name (at most 80 characters; a name that looks like a secret is refused), pick the
 device, or **No device** for a workspace that holds only traffic, captures and notes, and pick its
 start snapshot, or **None: normal boot**. The workspace names the snapshot; the snapshot itself stays
-with the device and is never copied. Each workspace has a card with its device, the number of
+with the device and is never copied. A workspace made from a device's own menu (its card's **⋯**, or
+the Workspace tab's **New workspace from this device…**) opens on that device at once when its window
+is open, with no reopen steps, since it records the device as it is; its first Save holds what the
+device recorded in this run. If the device's window is closed, or another workspace is open on it,
+the workspace is only created and a message says so: open it from its card. Each workspace has a card with its device, the number of
 traffic recordings and captures, its size and when it last changed. **Device missing** means the
 device it was made for isn't on this computer (deleting a device never deletes a workspace),
 **Imported** that it came from a file, and **Open on <device>** that it is open on that device now.
+If a recording or capture file was missing when the app started (after a crash, or removed by hand),
+it is taken off the workspace's list and the card says so ("1 missing file taken off the list").
 A card's **⋯** menu has **Rename…**, **Export…**, **Show in Finder** (Explorer on Windows) and
 **Delete…**, which asks first and deletes the workspace's traffic, captures and notes but not the
 device or its snapshots (it is off while the workspace is open on a device). A **Damaged** workspace
@@ -288,23 +294,29 @@ why); the device's window opens once it has started, and **Close** appears when 
 (the last tab) has the same **Save** with what isn't saved yet. Traffic, traces and captures are
 saved only when you click Save: each Save writes one new traffic recording with this device's flows
 since the last Save and its Frida traces not saved yet, and copies its finished captures made since
-the workspace was created (at most 64). Nothing new means nothing is written. Flows still streaming,
+the workspace was created (at most 64; for an imported workspace, since it was imported). Closing a
+workspace and opening it again on the same device in the same run carries on from the last Save; after
+**Clear** in the Traffic tab, the device's flows count as new again. Nothing new means nothing is written. Flows still streaming,
 traces still recording and captures still being written are left for the next Save, and the result
 says so ("1 trace still recording stays unsaved", "2 captures didn't fit (at most 64)"). Under
 **Traffic**, each recording shows when it was saved, its flows and traces as recorded in the file,
 and its size, with **Open read-only** (the Traffic tab shows it as an opened session) and
 **Remove…**. Under **Captures**, each capture shows the file it came from and its size, with
 **Summary** (the Traffic tab's Raw capture section shows it), **Show in Finder / Explorer** and
-**Remove…**. Closing the device window, or quitting, with unsaved flows asks first: **Save and close**
-(or **Save and quit**) waits for the Save and stays open with the error if it fails; **Close without
-saving** (or **Quit without saving**) and **Cancel** do what they say. If the unsaved items can't be
-counted, it asks anyway. When the Save leaves something unsaved (a flow still streaming, a trace still
-recording, a capture still being written, or items that didn't fit), the window stays: the prompt
-lists them, for each workspace at quit, and offers **Close anyway** (or **Quit anyway**) and **Cancel**. Without a workspace, the tab
+**Remove…**. Closing the device window, quitting, or **Close workspace** with unsaved flows, traces
+or captures asks first: **Save and close** (or **Save and quit**) waits for the Save and stays open
+with the error if it fails; **Close without saving** (or **Quit without saving**) and **Cancel** do
+what they say. If the unsaved items can't be counted, it asks anyway. When the Save leaves something
+unsaved for a later Save (a flow still streaming, a trace still recording, a capture still being
+written), the window stays: the prompt lists them, for each workspace at quit, and offers **Close
+anyway** (or **Quit anyway**) and **Cancel**. Captures or traces that didn't fit the workspace's
+limits don't stop a close or a quit (another Save couldn't add them either); the tab's Save result
+lists them, and captures past the 64 limit don't count as unsaved. Without a workspace, the tab
 offers **New workspace from this device…** and **Open a workspace…** (the library). **Advanced**
 (collapsed) lists the settings the workspace recorded (device, start snapshot, certificate, proxy,
 rules, Intercept), **Add traffic file…** (adds a `.aemutraffic` file as a recording, after checking
-it), and **Close workspace** (ends its link to this device; the workspace stays in the library).
+it), and **Close workspace** (ends its link to this device after asking about unsaved items, as
+closing the window does; the window and the workspace stay).
 
 **Keep notes.** The Workspace tab's **Notes** field is plain text, saved a second after you stop
 typing and when the window closes. It is never rendered: `<b>` or `# heading` stay as you typed
@@ -342,7 +354,9 @@ everything is shown as plain text. A dialog then says what the import made and w
 entries that weren't part of a workspace ("3 entries weren't ours and were skipped"), recordings or
 captures the file named but didn't hold ("1 recording was missing: t-…"), notes cut at 256 KiB, and a
 certificate that didn't match its fingerprint (dropped). **Open…** goes on to the reopen dialog, where
-an imported workspace ticks nothing that changes this computer; **Close** leaves it in the library. A
+an imported workspace ticks nothing that changes this computer (while another workspace's steps are
+still running, it waits: a message says to open it when that has finished); **Close** leaves it in
+the library. An imported workspace counts as created when it was imported. A
 file whose workspace details look like they hold a secret isn't imported, and the error says so.
 
 **Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
@@ -1390,7 +1404,7 @@ app's `/data/data/<package>`, only for a process the device confirmed as an app'
 (**PID**, **Name**, **Command line**, to this computer's clipboard; the command line is read from
 the device first when it isn't known yet), **Show in Logcat** (Logcat with `pid:<pid>`), **Show
 details** (the pane above), **Stop app…** (on a confirmed app's process) and **Kill…** (Research
-devices; on Play Store devices it is off and the hover says why). A Go to reads the path from the
+devices; on Play Store devices it is off). An item that is off says why in small text under it. A Go to reads the path from the
 device first; when it can't be read (no root on a Play Store device, or the process ended) a notice
 says why instead of jumping. **Properties…** opens a window (one per device window; move it,
 close it, **Refresh** it; it stays open when a Go to switches to Files) with the process's name,
@@ -1400,8 +1414,8 @@ and virtual), priority and nice, SELinux context, package and app uid, and comma
 **executable** (path, size, permissions as `-rwxr-xr-x (0755)`, owner and group with their ids,
 modified time and SELinux label, read through `/proc/<pid>/exe` with `stat -L`); the **working
 directory**, **root** and number of open descriptors; and the open files and ports, collapsed. Each
-path has a **Go to** button. A field the device didn't give shows "—", and its hover says why
-("Needs root" on a Play Store device, "The process ended" when it couldn't be read). Everything is
+path has a **Go to** button. A field the device didn't give shows "—", and a small line under its
+group says why ("Needs root" on a Play Store device, "The process ended" when it couldn't be read). Everything is
 plain, selectable text from one read-only device script, capped field by field.
 
 **Files.** The Files tab browses the device's folders in a table like the Processes one: **Name**
@@ -1826,18 +1840,19 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb) and
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
-run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare
-and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS rejections). The
-live run of 1.2.0 and 1.3.0 hasn't happened yet, so none of those screenshots are here (the four below, for 1.3.0, are still to be taken and their image files don't exist yet).
+run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map,
+Compare and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS
+rejections). The live run of 1.2.0 and 1.3.0 hasn't happened yet. The 1.3.0 screenshots below will
+be taken during it.
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/workspaces.png" alt="Workspaces section" width="360"><br>Library: the Workspaces section with a card per workspace</td>
-    <td align="center"><img src="docs/screenshots/reopen-dialog.png" alt="Reopen dialog" width="360"><br>Reopen dialog: one check box per step, nothing runs before Open</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Library: the Workspaces section with a card per workspace</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Reopen dialog: one check box per step, nothing runs before Open</td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/workspace-tab.png" alt="Workspace tab" width="360"><br>Workspace tab: Save, notes, recordings and captures</td>
-    <td align="center"><img src="docs/screenshots/export-dialog.png" alt="Export dialog" width="360"><br>Export dialog: choose the parts; private keys are never included</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workspace tab: Save, notes, recordings and captures</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Export dialog: choose the parts; private keys are never included</td>
   </tr>
 </table>
 
