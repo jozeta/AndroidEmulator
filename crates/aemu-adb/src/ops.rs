@@ -233,6 +233,36 @@ pub enum FsOp {
     Rename { from: String, to: String },
     /// `mkdir -- <path>`.
     Mkdir(String),
+    /// A new empty file `<path>` (`: > ./<name>`); never replaces anything.
+    NewFile(String),
+    /// Copy or move each item (an absolute path) into the folder `dest`,
+    /// one `PASTE_SCRIPT` run per item in order, stopping at the first that
+    /// fails (the ones before it are done). `replace` removes an item of the
+    /// same name in `dest` first; without it such an item is a refusal.
+    Paste {
+        items: Vec<String>,
+        dest: String,
+        mode: PasteMode,
+        replace: bool,
+    },
+}
+
+/// Whether a paste copies or moves its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteMode {
+    /// `cp -a`: the items stay where they were.
+    Copy,
+    /// `mv`: the items leave the folder they came from.
+    Move,
+}
+
+impl PasteMode {
+    fn as_arg(self) -> &'static str {
+        match self {
+            PasteMode::Copy => "copy",
+            PasteMode::Move => "move",
+        }
+    }
 }
 
 /// The components of an absolute `path` without empty parts, or `None` when
@@ -340,6 +370,81 @@ fn checked_target(path: &str) -> Result<String, AdbError> {
     Ok(format!("/{}", parts.join("/")))
 }
 
+/// A destination folder as its plain form: a valid remote path without `.`
+/// or `..` parts (the places pasted into are checked by [`checked_target`]).
+fn checked_folder(path: &str) -> Result<String, AdbError> {
+    validate_remote_path(path)?;
+    let parts = plain_components(path).ok_or(AdbError::ProtectedPath)?;
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// Whether the plain path `inner` is `outer` or below it, with the aliases
+/// of [`same_place`] taken as equal.
+fn within(inner: &str, outer: &str) -> bool {
+    let inner = canonical_alias(inner);
+    let outer = canonical_alias(outer);
+    inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
+}
+
+/// The checks of a paste before anything is sent: at most [`MAX_ITEMS`]
+/// items, each a plain path in a user area with a safe name (no control
+/// character), its place in `dest` in a user area too, `dest` not the
+/// item's own folder, not the item or below it, and that place not a folder
+/// the item is in. Returns the plain `dest` and each item's folder and name.
+fn checked_paste(
+    items: &[String],
+    dest: &str,
+) -> Result<(String, Vec<(String, String)>), AdbError> {
+    if items.len() > MAX_ITEMS {
+        return Err(AdbError::InvalidArgument);
+    }
+    let dest = checked_folder(dest)?;
+    let mut checked = Vec::with_capacity(items.len());
+    for item in items {
+        let item = checked_target(item)?;
+        let (dir, name) = split_path(&item);
+        if !safe_existing_name(name) {
+            return Err(AdbError::InvalidName);
+        }
+        let target = checked_target(&format!("{}/{name}", dest.trim_end_matches('/')))?;
+        if same_place(dir, &dest) {
+            return Err(AdbError::DeviceRefused {
+                reason: "the item is already in this folder: Paste into another folder".to_owned(),
+            });
+        }
+        if within(&dest, &item) || within(dir, &target) {
+            return Err(AdbError::DeviceRefused {
+                reason: "an item can't be pasted into itself or over a folder it is in".to_owned(),
+            });
+        }
+        checked.push((dir.to_owned(), name.to_owned()));
+    }
+    Ok((dest, checked))
+}
+
+/// The error of a device-side file script (`FS_SCRIPT`, `PASTE_SCRIPT`,
+/// `PASTE_CONFLICTS_SCRIPT`) that exited non-zero, by its exit code; any
+/// other failure gives the first line of its output, or `fallback`.
+fn script_refusal(exec: &Exec, fallback: &str) -> AdbError {
+    let refused = |reason: &str| AdbError::DeviceRefused {
+        reason: reason.to_owned(),
+    };
+    match exec.code {
+        Some(64) => AdbError::InvalidName,
+        Some(66) => refused("the folder couldn't be opened on the device"),
+        Some(67) => AdbError::ProtectedPath,
+        Some(68) => refused("an item with that name already exists"),
+        Some(69) => refused("an item can't be pasted into itself or into the folder it came from"),
+        _ => {
+            let reason = match first_nonempty_line(&exec.stderr) {
+                r if r.is_empty() => first_nonempty_line(&exec.stdout),
+                r => r,
+            };
+            refused(if reason.is_empty() { fallback } else { &reason })
+        }
+    }
+}
+
 /// The folder and the last part of a plain path from [`checked_target`].
 fn split_path(path: &str) -> (&str, &str) {
     match path.rsplit_once('/') {
@@ -374,6 +479,15 @@ fn plain_answer(out: &str) -> Option<String> {
     Some(format!("/{}", parts.join("/")))
 }
 
+/// The `case` patterns of the places below a user area's root, as the
+/// device-side scripts check a resolved path (mirroring [`protected_path`];
+/// no area root matches).
+macro_rules! user_areas {
+    () => {
+        "/storage/emulated/[0-9]*/?*|/storage/self/primary/?*|/data/media/[0-9]*/?*|/data/local/tmp/?*|/data/data/?*/?*|/data/user/[0-9]*/?*/?*|/data/user_de/[0-9]*/?*/?*"
+    };
+}
+
 /// The device-side script of a change. It runs as ONE `sh -c` with the
 /// parent folder, the item's name, the operation and (rename) the new name as
 /// separate arguments (`$1`..`$4`): it enters the folder with `cd -P`, takes
@@ -381,21 +495,83 @@ fn plain_answer(out: &str) -> Option<String> {
 /// below the root of a user area (mirroring [`protected_path`]; no area root
 /// matches) and then acts only on `./<name>`, so a link or a swapped folder
 /// can't redirect it after the check. Exit codes: 64 bad name, 66 folder
-/// can't be entered, 67 outside user storage, 68 the target exists.
-const FS_SCRIPT: &str = r#"case "$2" in ""|*/*|.|..) exit 64;; esac
+/// can't be entered, 67 outside user storage, 68 the target exists (rename,
+/// new file).
+const FS_SCRIPT: &str = concat!(
+    r#"case "$2" in ""|*/*|.|..) exit 64;; esac
 case "$3" in rename) case "$4" in ""|*/*|.|..) exit 64;; esac;; esac
 cd -P -- "$1" 2>/dev/null || exit 66
 d=$(pwd -P) || exit 66
 case "$d/$2" in
-  /storage/emulated/[0-9]*/?*|/storage/self/primary/?*|/data/media/[0-9]*/?*|/data/local/tmp/?*|/data/data/?*/?*|/data/user/[0-9]*/?*/?*|/data/user_de/[0-9]*/?*/?*) ;;
+  "#,
+    user_areas!(),
+    r#") ;;
   *) exit 67;;
 esac
 case "$3" in
   delete) rm -rf -- "./$2";;
   mkdir) mkdir -- "./$2";;
   rename) if [ -e "./$4" ] || [ -L "./$4" ]; then exit 68; fi; mv -n -- "./$2" "./$4";;
+  newfile) if [ -e "./$2" ] || [ -L "./$2" ]; then exit 68; fi; : > "./$2";;
   *) exit 64;;
-esac"#;
+esac"#
+);
+
+/// The device-side script of one pasted item (decision 8). It runs as ONE
+/// `sh -c` with the item's folder (`$1`), its name (`$2`), the destination
+/// folder (`$3`), `copy` or `move` (`$4`) and `0` or `1` for replace (`$5`)
+/// as separate arguments. Both folders are entered with `cd -P` and taken
+/// from `pwd -P`; the item's place in each must be below a user area's root.
+/// It refuses the item's own folder as the destination, a destination that
+/// is the item or below it, and replacing a folder the item is in; then it
+/// works in the destination on `./<name>` (the item is reached through its
+/// resolved folder). A replace removes the existing item first (`rm -rf`),
+/// then `cp -a` or `mv` runs. Exit codes: 64 bad argument, 66 a folder can't
+/// be entered, 67 outside user storage, 68 the name exists (no replace), 69
+/// into itself or its own folder, 72 `rm`, `cp` or `mv` failed.
+pub const PASTE_SCRIPT: &str = concat!(
+    r#"case "$2" in ""|*/*|.|..) exit 64;; esac
+case "$4" in copy|move) ;; *) exit 64;; esac
+case "$5" in 0|1) ;; *) exit 64;; esac
+area() { case "$1" in "#,
+    user_areas!(),
+    r#") return 0;; esac; return 1; }
+cd -P -- "$1" 2>/dev/null || exit 66
+s=$(pwd -P) || exit 66
+area "$s/$2" || exit 67
+cd -P -- "$3" 2>/dev/null || exit 66
+t=$(pwd -P) || exit 66
+area "$t/$2" || exit 67
+if [ "$s" = "$t" ]; then exit 69; fi
+case "$t/" in "$s/$2/"*) exit 69;; esac
+case "$s/" in "$t/$2/"*) exit 69;; esac
+if [ -e "./$2" ] || [ -L "./$2" ]; then
+  [ "$5" = 1 ] || exit 68
+  rm -rf -- "./$2" || exit 72
+fi
+if [ "$4" = move ]; then
+  mv -- "$s/$2" "./$2" || exit 72
+else
+  cp -a -- "$s/$2" "./$2" || exit 72
+fi"#
+);
+
+/// The device-side script of [`Adb::paste_conflicts`]: `$1` the destination
+/// folder, then the names. It enters the folder with `cd -P` and prints each
+/// name that exists there (a dangling link too), NUL-ended. Exit codes: 64
+/// bad name, 66 the folder can't be entered, 67 outside user storage.
+pub const PASTE_CONFLICTS_SCRIPT: &str = concat!(
+    r#"cd -P -- "$1" 2>/dev/null || exit 66
+t=$(pwd -P) || exit 66
+shift
+for n in "$@"; do
+  case "$n" in ""|*/*|.|..) exit 64;; esac
+  case "$t/$n" in "#,
+    user_areas!(),
+    r#") ;; *) exit 67;; esac
+  if [ -e "./$n" ] || [ -L "./$n" ]; then printf '%s\000' "$n"; fi
+done"#
+);
 
 /// Whether `ls` complained about an option it doesn't have (`-Z`).
 fn ls_option_unknown(exec: &Exec) -> bool {
@@ -1007,6 +1183,17 @@ impl Adb {
         let (path, kind, new) = match op {
             FsOp::Delete(path) => (checked_target(&path)?, "delete", String::new()),
             FsOp::Mkdir(path) => (checked_target(&path)?, "mkdir", String::new()),
+            FsOp::NewFile(path) => (checked_target(&path)?, "newfile", String::new()),
+            FsOp::Paste {
+                items,
+                dest,
+                mode,
+                replace,
+            } => {
+                return self
+                    .paste(serial, &prefix, &items, &dest, mode, replace)
+                    .await;
+            }
             FsOp::Rename { from, to } => {
                 let from = checked_target(&from)?;
                 let to = checked_target(&to)?;
@@ -1019,7 +1206,7 @@ impl Adb {
         let (dir, name) = split_path(&path);
         // The existing name only needs to be safe; a new name (the rename
         // target, a new folder) must also be free of invisible characters.
-        let names_ok = if kind == "mkdir" {
+        let names_ok = if kind == "mkdir" || kind == "newfile" {
             valid_entry_name(name)
         } else {
             safe_existing_name(name) && (kind != "rename" || valid_entry_name(&new))
@@ -1037,26 +1224,84 @@ impl Adb {
         if exec.success {
             return Ok(());
         }
-        let refused = |reason: &str| AdbError::DeviceRefused {
-            reason: reason.to_owned(),
-        };
-        Err(match exec.code {
-            Some(64) => AdbError::InvalidName,
-            Some(66) => refused("the folder couldn't be opened on the device"),
-            Some(67) => AdbError::ProtectedPath,
-            Some(68) => refused("an item with that name already exists"),
-            _ => {
-                let reason = match first_nonempty_line(&exec.stderr) {
-                    r if r.is_empty() => first_nonempty_line(&exec.stdout),
-                    r => r,
-                };
-                refused(if reason.is_empty() {
-                    "the device refused the change"
-                } else {
-                    &reason
-                })
+        Err(script_refusal(&exec, "the device refused the change"))
+    }
+
+    /// [`FsOp::Paste`]: every item checked first (nothing runs when one is
+    /// refused), then one `PASTE_SCRIPT` per item, in order, stopping at the
+    /// first failure.
+    async fn paste(
+        &self,
+        serial: &str,
+        prefix: &[&str],
+        items: &[String],
+        dest: &str,
+        mode: PasteMode,
+        replace: bool,
+    ) -> Result<(), AdbError> {
+        let (dest, checked) = checked_paste(items, dest)?;
+        let replace = if replace { "1" } else { "0" };
+        for (dir, name) in &checked {
+            let exec = self
+                .shell_with(
+                    serial,
+                    prefix,
+                    &[
+                        "sh",
+                        "-c",
+                        PASTE_SCRIPT,
+                        "sh",
+                        dir,
+                        name,
+                        &dest,
+                        mode.as_arg(),
+                        replace,
+                    ],
+                )
+                .await?;
+            if !exec.success {
+                return Err(script_refusal(&exec, "the copy or move failed"));
             }
-        })
+        }
+        Ok(())
+    }
+
+    /// The names of `items` (absolute paths, checked as [`FsOp::Paste`]
+    /// checks them) that already exist in the folder `dest`, asked with one
+    /// device script (`PASTE_CONFLICTS_SCRIPT`). Only names that were asked
+    /// about are kept, each once, in the device's order, at most
+    /// [`MAX_ITEMS`]; more than [`MAX_ITEMS`] items are refused.
+    pub async fn paste_conflicts(
+        &self,
+        serial: &str,
+        prefix: &[String],
+        items: &[String],
+        dest: &str,
+    ) -> Result<Vec<String>, AdbError> {
+        validate_serial(serial)?;
+        let prefix = checked_prefix(prefix)?;
+        let (dest, checked) = checked_paste(items, dest)?;
+        if checked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&str> = vec!["sh", "-c", PASTE_CONFLICTS_SCRIPT, "sh", &dest];
+        args.extend(checked.iter().map(|(_, name)| name.as_str()));
+        let exec = self.shell_with(serial, &prefix, &args).await?;
+        if !exec.success {
+            return Err(script_refusal(&exec, "the device couldn't list the folder"));
+        }
+        let asked: std::collections::HashSet<&str> =
+            checked.iter().map(|(_, name)| name.as_str()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut parts: Vec<&str> = exec.stdout.split('\0').collect();
+        // The last part has no NUL after it: empty, or cut short.
+        parts.pop();
+        Ok(parts
+            .into_iter()
+            .filter(|n| asked.contains(n) && seen.insert(*n))
+            .take(MAX_ITEMS)
+            .map(str::to_owned)
+            .collect())
     }
 
     /// The folder `dir` with every link followed, as the device sees it.
@@ -3526,5 +3771,559 @@ printf '%s\000' "$@""#,
         assert_eq!(first_line(&p).len(), 200);
         std::fs::write(&p, [0xffu8, b'a']).expect("write");
         assert_eq!(first_line(&p), "\u{fffd}a");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod new_file_and_paste_tests {
+    use super::*;
+    use aemu_testkit::scripts::{AdbRule, argv_words as argv, scripted_adb};
+
+    const S: &str = "emulator-5554";
+
+    fn adb_with(tmp: &Path, rules: &[AdbRule]) -> (Adb, std::path::PathBuf) {
+        let (bin, log) = scripted_adb(tmp, rules);
+        (Adb::new(bin, 5137, vec![]), log)
+    }
+
+    /// The device calls in a log, each as its argv words.
+    fn calls(log: &Path) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for w in argv(log) {
+            if w == "-P" {
+                out.push(Vec::new());
+            }
+            if let Some(last) = out.last_mut() {
+                last.push(w);
+            }
+        }
+        out
+    }
+
+    /// The script's arguments of one call (the words after its last `'sh'`).
+    fn args_of(call: &[String]) -> Vec<String> {
+        let at = call.iter().rposition(|x| x == "'sh'").expect("sh run");
+        call[at + 1..].to_vec()
+    }
+
+    /// `script` with `root` (a real folder of this computer) counted as one
+    /// more user area, so its checks can run here.
+    fn with_area(script: &str, root: &Path) -> String {
+        const AREA: &str = "/data/local/tmp/?*|";
+        assert_eq!(script.matches(AREA).count(), 1, "one area list");
+        script.replace(AREA, &format!("{}/?*|{AREA}", root.display()))
+    }
+
+    fn run(script: &str, args: &[&str]) -> (Option<i32>, String) {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .args(args)
+            .output()
+            .expect("sh");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    }
+
+    /// A temporary folder by its real path (`pwd -P` answers that one).
+    fn real_tmp() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().canonicalize().expect("real path");
+        (tmp, real)
+    }
+
+    fn s(p: &Path) -> &str {
+        p.to_str().expect("utf8")
+    }
+
+    fn paste(items: &[&str], dest: &str, mode: PasteMode, replace: bool) -> FsOp {
+        FsOp::Paste {
+            items: items.iter().map(|i| (*i).to_owned()).collect(),
+            dest: dest.to_owned(),
+            mode,
+            replace,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_file_refuses_existing_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*\"'sh' '-c'\"*", "").exit(68)]);
+        let err = adb
+            .fs_op(S, &[], FsOp::NewFile("/sdcard/Download/n.txt".into()))
+            .await
+            .expect_err("exists");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("already exists")),
+            "{err:?}"
+        );
+        let c = calls(&log);
+        assert_eq!(
+            args_of(&c[0]),
+            ["'/sdcard/Download'", "'n.txt'", "'newfile'", "''"]
+        );
+        // The script itself: an existing name (a file, a dangling link) is
+        // left alone with 68, a new one is made empty.
+        let (_t, root) = real_tmp();
+        let script = with_area(FS_SCRIPT, &root);
+        std::fs::write(root.join("old"), "keep").expect("write");
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("link")).expect("link");
+        assert_eq!(run(&script, &[s(&root), "old", "newfile", ""]).0, Some(68));
+        assert_eq!(
+            std::fs::read_to_string(root.join("old")).expect("old"),
+            "keep"
+        );
+        assert_eq!(run(&script, &[s(&root), "link", "newfile", ""]).0, Some(68));
+        assert!(!root.join("nowhere").exists());
+        assert_eq!(
+            run(&script, &[s(&root), "-n e w", "newfile", ""]).0,
+            Some(0)
+        );
+        assert_eq!(std::fs::read(root.join("-n e w")).expect("made"), b"");
+    }
+
+    #[tokio::test]
+    async fn new_file_outside_user_area_is_protected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for p in ["/system/x", "/sdcard", "/data/local/tmp", "/sdcard/../x"] {
+            let err = adb
+                .fs_op(S, &[], FsOp::NewFile(p.into()))
+                .await
+                .expect_err(p);
+            assert!(matches!(err, AdbError::ProtectedPath), "{p}: {err:?}");
+        }
+        for name in ["a\u{7}b", "a\u{202e}b"] {
+            let err = adb
+                .fs_op(S, &[], FsOp::NewFile(format!("/sdcard/{name}")))
+                .await
+                .expect_err(name);
+            assert!(matches!(err, AdbError::InvalidName), "{name:?}: {err:?}");
+        }
+        assert!(argv(&log).is_empty(), "{:?}", argv(&log));
+        // A link out of user storage is caught by the device-side check.
+        let (_t, root) = real_tmp();
+        assert_eq!(run(FS_SCRIPT, &[s(&root), "x", "newfile", ""]).0, Some(67));
+        assert!(!root.join("x").exists());
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*\"'sh' '-c'\"*", "").exit(67)]);
+        let err = adb
+            .fs_op(S, &[], FsOp::NewFile("/sdcard/l/x".into()))
+            .await
+            .expect_err("outside");
+        assert!(matches!(err, AdbError::ProtectedPath), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn paste_names_are_one_argument() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        adb.fs_op(
+            S,
+            &[],
+            paste(
+                &["/sdcard/a/-rf", "/sdcard/a/a b", "/sdcard/a/x;reboot"],
+                "/sdcard/b/",
+                PasteMode::Copy,
+                false,
+            ),
+        )
+        .await
+        .expect("pasted");
+        let c = calls(&log);
+        assert_eq!(c.len(), 3, "one script per item");
+        for (call, name) in c.iter().zip(["'-rf'", "'a b'", "'x;reboot'"]) {
+            assert_eq!(
+                args_of(call),
+                ["'/sdcard/a'", name, "'/sdcard/b'", "'copy'", "'0'"]
+            );
+            assert!(!call.iter().any(|w| w == "'cp'" || w == "'mv'"));
+        }
+        let prefix = vec!["run-as".to_owned(), "com.x".to_owned()];
+        adb.fs_op(
+            S,
+            &prefix,
+            paste(
+                &["/data/data/com.x/files/it's"],
+                "/data/data/com.x/cache",
+                PasteMode::Move,
+                true,
+            ),
+        )
+        .await
+        .expect("moved");
+        let c = calls(&log);
+        let last = c.last().expect("call");
+        let at = last.iter().position(|x| x == "'run-as'").expect("run-as");
+        assert_eq!(&last[at..at + 4], ["'run-as'", "'com.x'", "'sh'", "'-c'"]);
+        assert_eq!(
+            args_of(last),
+            [
+                "'/data/data/com.x/files'",
+                "'it'\\''s'",
+                "'/data/data/com.x/cache'",
+                "'move'",
+                "'1'"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_into_itself_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for (item, dest) in [
+            ("/sdcard/a", "/sdcard/a"),
+            ("/sdcard/a", "/sdcard/a/b"),
+            ("/sdcard/a", "/storage/emulated/0/a/b/c"),
+            // Replacing `/sdcard/a/x` would delete the item's own folder.
+            ("/sdcard/a/x/x", "/sdcard/a"),
+        ] {
+            let err = adb
+                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .await
+                .expect_err(dest);
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("into itself")),
+                "{item} -> {dest}: {err:?}"
+            );
+        }
+        assert!(argv(&log).is_empty());
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*\"'sh' '-c'\"*", "").exit(69)]);
+        let err = adb
+            .fs_op(
+                S,
+                &[],
+                paste(&["/sdcard/l/a"], "/sdcard/m", PasteMode::Copy, false),
+            )
+            .await
+            .expect_err("69");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("into itself")),
+            "{err:?}"
+        );
+        // The script: into the item, below it through a link, or over a
+        // folder the item is in.
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("a/sub")).expect("dirs");
+        std::os::unix::fs::symlink(root.join("a/sub"), root.join("l")).expect("link");
+        let r = s(&root);
+        let a = root.join("a");
+        let sub = root.join("a/sub");
+        assert_eq!(run(&script, &[r, "a", s(&a), "copy", "0"]).0, Some(69));
+        assert_eq!(run(&script, &[r, "a", s(&sub), "move", "1"]).0, Some(69));
+        assert_eq!(
+            run(&script, &[r, "a", s(&root.join("l")), "copy", "0"]).0,
+            Some(69)
+        );
+        std::fs::create_dir_all(root.join("x/x")).expect("dirs");
+        std::fs::write(root.join("x/x/x"), "f").expect("file");
+        let xx = root.join("x/x");
+        let x = root.join("x");
+        assert_eq!(run(&script, &[s(&xx), "x", s(&x), "move", "1"]).0, Some(69));
+        assert_eq!(
+            std::fs::read_to_string(root.join("x/x/x")).expect("kept"),
+            "f"
+        );
+        assert!(sub.is_dir());
+    }
+
+    #[tokio::test]
+    async fn paste_same_folder_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for dest in ["/sdcard/a", "/sdcard/a/", "/storage/emulated/0/a"] {
+            let err = adb
+                .fs_op(S, &[], paste(&["/sdcard/a/x"], dest, PasteMode::Copy, true))
+                .await
+                .expect_err(dest);
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("another folder")),
+                "{dest}: {err:?}"
+            );
+        }
+        assert!(argv(&log).is_empty());
+        // Reached through a link, the script finds the same folder.
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("a")).expect("dir");
+        std::fs::write(root.join("a/x"), "x").expect("file");
+        std::os::unix::fs::symlink(root.join("a"), root.join("l")).expect("link");
+        let a = root.join("a");
+        let l = root.join("l");
+        assert_eq!(run(&script, &[s(&a), "x", s(&l), "copy", "1"]).0, Some(69));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/x")).expect("kept"),
+            "x"
+        );
+        // Outside every user area: 67 before anything is touched.
+        assert_eq!(
+            run(PASTE_SCRIPT, &[s(&a), "x", s(&root), "copy", "1"]).0,
+            Some(67)
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_replace_removes_then_copies() {
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("src")).expect("dir");
+        std::fs::write(root.join("src/f"), "new").expect("file");
+        std::fs::create_dir_all(root.join("dst/f")).expect("old folder");
+        std::fs::write(root.join("dst/f/old"), "old").expect("old");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        // No replace: 68, nothing changed.
+        assert_eq!(
+            run(&script, &[s(&src), "f", s(&dst), "copy", "0"]).0,
+            Some(68)
+        );
+        assert!(root.join("dst/f/old").exists());
+        // Replace: the old folder is removed, then the file copied.
+        assert_eq!(
+            run(&script, &[s(&src), "f", s(&dst), "copy", "1"]).0,
+            Some(0)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("dst/f")).expect("copied"),
+            "new"
+        );
+        assert!(root.join("src/f").exists(), "a copy keeps the source");
+        // Move with replace: the source goes.
+        std::fs::write(root.join("src/f"), "newer").expect("file");
+        assert_eq!(
+            run(&script, &[s(&src), "f", s(&dst), "move", "1"]).0,
+            Some(0)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("dst/f")).expect("moved"),
+            "newer"
+        );
+        assert!(!root.join("src/f").exists());
+        // A folder is copied whole, a missing item fails with 72.
+        std::fs::create_dir_all(root.join("src/d/e")).expect("dirs");
+        std::fs::write(root.join("src/d/e/g"), "g").expect("file");
+        assert_eq!(
+            run(&script, &[s(&src), "d", s(&dst), "copy", "0"]).0,
+            Some(0)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("dst/d/e/g")).expect("g"),
+            "g"
+        );
+        assert_eq!(
+            run(&script, &[s(&src), "gone", s(&dst), "copy", "0"]).0,
+            Some(72)
+        );
+        for bad in [
+            &[s(&src), "", s(&dst), "copy", "0"][..],
+            &[s(&src), "a/b", s(&dst), "copy", "0"],
+            &[s(&src), "..", s(&dst), "copy", "0"],
+            &[s(&src), "f", s(&dst), "link", "0"],
+            &[s(&src), "f", s(&dst), "copy", "2"],
+        ] {
+            assert_eq!(run(&script, bad).0, Some(64), "{bad:?}");
+        }
+        let none = root.join("none");
+        assert_eq!(
+            run(&script, &[s(&none), "f", s(&dst), "copy", "0"]).0,
+            Some(66)
+        );
+        // The Rust side maps each answer.
+        for (code, check) in [
+            (64, "name"),
+            (66, "opened"),
+            (67, "protected"),
+            (68, "exists"),
+            (72, "failed"),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (adb, _) = adb_with(
+                tmp.path(),
+                &[AdbRule::ok("*\"'sh' '-c'\"*", "")
+                    .exit(code)
+                    .then("echo 'cp: No space left on device' >&2")],
+            );
+            let err = adb
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&["/sdcard/a/f"], "/sdcard/b", PasteMode::Copy, false),
+                )
+                .await
+                .expect_err("refused");
+            let ok = match (code, &err) {
+                (64, AdbError::InvalidName) | (67, AdbError::ProtectedPath) => true,
+                (66 | 68, AdbError::DeviceRefused { reason }) => {
+                    reason.contains(check) || reason.contains("already")
+                }
+                (72, AdbError::DeviceRefused { reason }) => reason.contains("No space left"),
+                _ => false,
+            };
+            assert!(ok, "{code}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_stops_at_the_first_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'sh' '-c'\"*\"'b' '/sdcard/d'\"*", "").exit(68)],
+        );
+        let err = adb
+            .fs_op(
+                S,
+                &[],
+                paste(
+                    &["/sdcard/s/a", "/sdcard/s/b", "/sdcard/s/c"],
+                    "/sdcard/d",
+                    PasteMode::Copy,
+                    false,
+                ),
+            )
+            .await
+            .expect_err("b exists");
+        assert!(matches!(err, AdbError::DeviceRefused { .. }), "{err:?}");
+        assert_eq!(calls(&log).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paste_conflicts_lists_existing_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The device answers with one name it wasn't asked about (dropped)
+        // and a last one without its NUL (cut: dropped).
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'sh' '-c'\"*", "b\0x;reboot\0evil\0half")],
+        );
+        let items: Vec<String> = [
+            "/sdcard/s/a",
+            "/sdcard/s/b",
+            "/sdcard/s/x;reboot",
+            "/sdcard/s/half",
+        ]
+        .iter()
+        .map(|i| (*i).to_owned())
+        .collect();
+        let got = adb
+            .paste_conflicts(S, &[], &items, "/sdcard/d")
+            .await
+            .expect("asked");
+        assert_eq!(got, ["b", "x;reboot"]);
+        let c = calls(&log);
+        assert_eq!(c.len(), 1, "one script");
+        assert_eq!(
+            args_of(&c[0]),
+            ["'/sdcard/d'", "'a'", "'b'", "'x;reboot'", "'half'"]
+        );
+        // The script itself, on this computer.
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_CONFLICTS_SCRIPT, &root);
+        std::fs::write(root.join("b"), "").expect("file");
+        std::fs::create_dir(root.join("a b")).expect("dir");
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("l")).expect("link");
+        let (code, out) = run(&script, &[s(&root), "a b", "b", "c", "l"]);
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "a b\0b\0l\0");
+        assert_eq!(run(PASTE_CONFLICTS_SCRIPT, &[s(&root), "b"]).0, Some(67));
+        let none = root.join("none");
+        assert_eq!(run(&script, &[s(&none), "b"]).0, Some(66));
+        assert_eq!(run(&script, &[s(&root), "a/b"]).0, Some(64));
+        // Nothing to ask: no call.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        assert!(
+            adb.paste_conflicts(S, &[], &[], "/sdcard/d")
+                .await
+                .expect("none")
+                .is_empty()
+        );
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn paste_control_char_name_refused_before_sending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for item in [
+            "/sdcard/a/x\u{7}y",
+            "/sdcard/a/x\u{1b}y",
+            "/sdcard/a/x\ny",
+            "/sdcard/a/x\ry",
+        ] {
+            let err = adb
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&["/sdcard/a/ok", item], "/sdcard/b", PasteMode::Copy, false),
+                )
+                .await
+                .expect_err(item);
+            assert!(
+                matches!(err, AdbError::InvalidName | AdbError::InvalidPath),
+                "{item:?}: {err:?}"
+            );
+            let err = adb
+                .paste_conflicts(S, &[], &[item.to_owned()], "/sdcard/b")
+                .await
+                .expect_err(item);
+            assert!(
+                matches!(err, AdbError::InvalidName | AdbError::InvalidPath),
+                "{item:?}: {err:?}"
+            );
+        }
+        for dest in ["/sdcard/b\nc", "/system", "/sdcard/../x", "sdcard/b"] {
+            assert!(
+                adb.fs_op(
+                    S,
+                    &[],
+                    paste(&["/sdcard/a/ok"], dest, PasteMode::Copy, false)
+                )
+                .await
+                .is_err(),
+                "{dest:?}"
+            );
+            assert!(
+                adb.paste_conflicts(S, &[], &["/sdcard/a/ok".to_owned()], dest)
+                    .await
+                    .is_err(),
+                "{dest:?}"
+            );
+        }
+        let bad = vec!["run-as".to_owned(), "x; reboot".to_owned()];
+        assert!(
+            adb.fs_op(
+                S,
+                &bad,
+                paste(&["/sdcard/a/ok"], "/sdcard/b", PasteMode::Copy, false)
+            )
+            .await
+            .is_err()
+        );
+        let many: Vec<String> = (0..=MAX_ITEMS).map(|i| format!("/sdcard/a/{i}")).collect();
+        assert!(
+            adb.paste_conflicts(S, &[], &many, "/sdcard/b")
+                .await
+                .is_err()
+        );
+        assert!(
+            adb.fs_op(
+                S,
+                &[],
+                FsOp::Paste {
+                    items: many,
+                    dest: "/sdcard/b".into(),
+                    mode: PasteMode::Copy,
+                    replace: false,
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(argv(&log).is_empty(), "{:?}", argv(&log));
     }
 }

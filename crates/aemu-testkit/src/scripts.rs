@@ -82,13 +82,15 @@ mv "$F.tmp" "$F"
     fake_emulator(dir, &body)
 }
 
-/// How the fake adb turns a `shell` or `exec-out` call into the words the
-/// device's command runs with, as Google's adb 37 and a device `sh` do.
+/// How the fake adb turns a `shell`, `exec-out` or `exec-in` call into the
+/// words the device's command runs with, as Google's adb 37 and a device
+/// `sh` do.
 ///
 /// adb joins the arguments after the service name with spaces and the device
 /// shell re-parses that line. adb 37 (platform-tools 37.0.3) passes the
 /// first argument as it is but single-quotes every later one itself for
-/// `exec-out` (`'` becomes `'\''`); `shell` joins them as they are. The awk
+/// `exec-out` and `exec-in` (`'` becomes `'\''`; adb builds both `exec:`
+/// services in one place); `shell` joins them as they are. The awk
 /// program builds that line from its operands (`ENVIRON["SVC"]` names the
 /// service) and splits it like a shell would, but never expands anything:
 /// unquoted shell syntax (`;`, `|`, `$`, a backquote, globs, ...) or an
@@ -113,7 +115,7 @@ BEGIN {
   SEP = sprintf("%c", 31)
   line = ARGV[1]
   for (i = 2; i < ARGC; i++) {
-    if (ENVIRON["SVC"] == "exec-out") line = line " " q(ARGV[i])
+    if (ENVIRON["SVC"] == "exec-out" || ENVIRON["SVC"] == "exec-in") line = line " " q(ARGV[i])
     else line = line " " ARGV[i]
   }
   out = ""; w = ""; inw = 0; st = 0
@@ -149,14 +151,14 @@ BEGIN {
 "#;
 
 /// The part of the fake adb script that runs before its body: for
-/// `shell <args>` and `exec-out <args>` it replaces the device arguments in
+/// `shell <args>`, `exec-out <args>` and `exec-in <args>` it replaces the device arguments in
 /// `$@` with the words the device's command would get (see
 /// [`DEVICE_WORDS_AWK`]), and sets `_match` to the argv as one line with the
 /// device command line in place of those arguments (what rules match on).
 /// A device `sh` given anything but `-c` as its first argument fails as on a
-/// real device (`sh: '-c': No such file or directory`): on `exec-out` the
-/// message is the output and adb exits 0, on `shell` it goes to stderr with
-/// exit 127.
+/// real device (`sh: '-c': No such file or directory`): on `exec-out` and
+/// `exec-in` the message is the output and adb exits 0, on `shell` it goes to
+/// stderr with exit 127. `_svc` names the service (unset for other calls).
 #[cfg(unix)]
 fn device_shell_prelude() -> String {
     let awk = DEVICE_WORDS_AWK.replace('\'', r"'\''");
@@ -168,7 +170,7 @@ while [ $# -gt 1 ]; do
   case "$1" in -P|-s|-H|-L) _pre="$_pre$1$_US$2$_US"; _k=$((_k + 2)); shift 2 ;; *) break ;; esac
 done
 case "$1" in
-shell|exec-out)
+shell|exec-out|exec-in)
   _svc=$1; _pre="$_pre$1$_US"; _k=$((_k + 1)); shift
   if [ "$_svc" = shell ]; then
     while [ $# -gt 0 ]; do
@@ -187,7 +189,7 @@ shell|exec-out)
     set -f; IFS=$_US; set -- $_pre$_w; unset IFS; set +f
     eval "_d1=\${{$((_k + 1))-}}; _d2=\${{$((_k + 2))-}}"
     if [ "$_d1" = sh ] && [ $# -ge $((_k + 2)) ] && [ "$_d2" != -c ]; then
-      if [ "$_svc" = exec-out ]; then printf 'sh: %s: No such file or directory\n' "$_d2"; exit 0; fi
+      if [ "$_svc" != shell ]; then printf 'sh: %s: No such file or directory\n' "$_d2"; exit 0; fi
       printf 'sh: %s: No such file or directory\n' "$_d2" >&2; exit 127
     fi
   fi ;;
@@ -199,7 +201,7 @@ esac
 /// A fake adb that appends each argument as one line to the returned log file,
 /// then runs `body`. Returns `(binary, log)`.
 ///
-/// For `shell` and `exec-out` it behaves like Google's adb 37 with a real
+/// For `shell`, `exec-out` and `exec-in` it behaves like Google's adb 37 with a real
 /// device (see [`device_shell_prelude`]): `body` sees the device command's
 /// words in `$@` after the service name (quotes removed by the "device
 /// shell"), and `$_match` holds the argv as one line with the device command
@@ -220,6 +222,23 @@ pub fn fake_adb(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
         device_shell_prelude()
     );
     (write_script(dir, "adb", &script), log)
+}
+
+/// [`fake_adb`] that also keeps what an `exec-in` call got on its stdin:
+/// the bytes of the last such call are in the returned file (absent until
+/// one ran), read to the end before `body` runs. Returns
+/// `(binary, argv log, stdin file)`.
+#[cfg(unix)]
+pub fn fake_adb_recording_stdin(dir: &Path, body: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let stdin = dir.join("adb-stdin.bin");
+    let body = format!(
+        "if [ \"${{_svc-}}\" = exec-in ]; then cat > '{}.tmp' && mv '{}.tmp' '{}'; fi\n{body}",
+        stdin.display(),
+        stdin.display(),
+        stdin.display()
+    );
+    let (bin, log) = fake_adb(dir, &body);
+    (bin, log, stdin)
 }
 
 /// One answer of [`scripted_adb`]: when the argv (joined with spaces) matches
@@ -368,7 +387,7 @@ pub fn argv(log: &Path) -> Vec<String> {
         .collect()
 }
 
-/// [`argv`], with each `shell` or `exec-out` command line (one argv entry
+/// [`argv`], with each `shell`, `exec-out` or `exec-in` command line (one argv entry
 /// of single-quoted words, as `aemu-adb` sends it) split back into its
 /// quoted words, so a test can check the words one by one: the lines are
 /// those of a log where every quoted word was its own argv entry. A
@@ -382,7 +401,7 @@ pub fn argv_words(log: &Path) -> Vec<String> {
         let l = &lines[i];
         out.push(l.clone());
         i += 1;
-        if l != "shell" && l != "exec-out" {
+        if l != "shell" && l != "exec-out" && l != "exec-in" {
             continue;
         }
         let end = lines[i..]

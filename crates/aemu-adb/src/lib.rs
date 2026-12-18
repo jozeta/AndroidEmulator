@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod appinfo;
+mod execio;
 mod netquic;
 mod nettable;
 mod ops;
@@ -13,6 +14,7 @@ mod procprops;
 mod pty;
 mod stream;
 pub use appinfo::*;
+pub use execio::*;
 pub use netquic::{
     host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args, quic_block_args,
 };
