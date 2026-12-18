@@ -746,6 +746,8 @@ impl ViewState {
                 self.links.insert(device, WorkspaceLink { id, name });
             }
             Event::WorkspaceNotice(text) => self.push_message(Message::info(text)),
+            // For the Settings backups row (the viewer tasks show it).
+            Event::FileBackups { .. } => {}
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
             }

@@ -164,36 +164,14 @@ fn io_error(what: &str, e: &io::Error) -> KeyStoreError {
 /// current user (wherever the data folder is). A link or a file under its
 /// name is an error.
 pub(crate) fn prepare_key_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        super::winacl::create_dir(dir)?;
-        let meta = std::fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(io::Error::other("The key folder is not a plain folder"));
-        }
-        super::winacl::protect_dir(dir)
-    }
-    #[cfg(not(windows))]
-    {
-        crate::ensure_private_dir(dir)
-    }
+    crate::ensure_owner_only_dir(dir)
 }
 
 /// Creates a new key file that only the current user can use from the
 /// start (0600 on Unix; on Windows owned by the user with a protected DACL
 /// holding only the user). An existing file or link is an error.
 fn create_key_file(path: &Path) -> io::Result<File> {
-    #[cfg(windows)]
-    {
-        super::winacl::create_file(path)
-    }
-    #[cfg(not(windows))]
-    {
-        crate::create_private_file(path)
-    }
+    crate::create_owner_only_file(path)
 }
 
 /// Opens an existing file without following a link at its name (for

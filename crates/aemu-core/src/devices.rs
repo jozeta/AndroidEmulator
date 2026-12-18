@@ -258,6 +258,7 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     core.frames.remove(id);
     let home = core.paths.avd_home.clone();
     let ui = crate::ui_state::UiStateStore::new(&core.paths.root);
+    let backups = crate::filebackup::BackupStore::new(core.paths.backups.clone());
     let (c, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
         let result = tokio::task::spawn_blocking(move || {
@@ -266,6 +267,8 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
             if let Err(e) = ui.remove(&avd.id) {
                 tracing::warn!("couldn't remove the view settings: {}", e.kind());
             }
+            // Its backups of edited files go with it.
+            backups.delete_device(&avd.id);
             Ok(())
         })
         .await

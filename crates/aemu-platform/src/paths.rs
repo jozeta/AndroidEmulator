@@ -35,6 +35,9 @@ pub struct AppPaths {
     pub keys: PathBuf,
     /// Assessment workspaces, one folder each (0700).
     pub workspaces: PathBuf,
+    /// Host backups of edited device files (owner-only; never under
+    /// `workspaces`, so never in a workspace export).
+    pub backups: PathBuf,
 }
 
 impl AppPaths {
@@ -51,6 +54,7 @@ impl AppPaths {
             tmp: root.join("tmp"),
             keys: root.join("keys"),
             workspaces: root.join("workspaces"),
+            backups: root.join("backups"),
             root,
         }
     }
@@ -70,8 +74,9 @@ impl AppPaths {
         Ok(AppPaths::from_root(dir.join(APP_DIR)))
     }
 
-    /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces` and
-    /// `keys` are made owner-only (0700 on Unix; on Windows they rely on the user
+    /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces`,
+    /// `keys` and `backups` are made owner-only (0700 on Unix; on Windows `keys` and
+    /// `backups` get the protected owner-only DACL, the rest rely on the user
     /// profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
@@ -88,6 +93,7 @@ impl AppPaths {
             ensure_private_dir(dir)?;
         }
         crate::keystore::prepare_key_dir(&self.keys)?;
+        crate::ensure_owner_only_dir(&self.backups)?;
         Ok(())
     }
 }
@@ -167,6 +173,7 @@ mod tests {
         assert_eq!(p.tmp, root.join("tmp"));
         assert_eq!(p.keys, root.join("keys"));
         assert_eq!(p.workspaces, root.join("workspaces"));
+        assert_eq!(p.backups, root.join("backups"));
         assert_eq!(p.root, root);
     }
 
@@ -215,6 +222,7 @@ mod tests {
             &p.tmp,
             &p.keys,
             &p.workspaces,
+            &p.backups,
         ] {
             assert!(d.is_dir(), "{d:?} missing");
         }
@@ -238,7 +246,7 @@ mod tests {
         std::fs::create_dir_all(&p.certs).unwrap();
         std::fs::set_permissions(&p.certs, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.ensure_dirs().unwrap();
-        for d in [&p.certs, &p.captures, &p.tmp, &p.keys] {
+        for d in [&p.certs, &p.captures, &p.tmp, &p.keys, &p.backups] {
             let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{d:?}");
         }

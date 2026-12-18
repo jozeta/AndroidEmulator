@@ -20,6 +20,7 @@ mod content;
 mod devices;
 mod diff;
 mod endpoints;
+mod filebackup;
 mod findings;
 mod flowquery;
 mod flowsearch;
@@ -138,6 +139,9 @@ pub use endpoints::{
     APPS_KEPT, EndpointMap, FlatEndpoint, MAX_HOSTS, MAX_TEMPLATES, MapGrouping, MapNode,
     MethodNode, NodeKind, PathNode, build_map, build_map_where, is_id_segment, map_list,
     map_markdown, method_facts, template_path, top_word,
+};
+pub use filebackup::{
+    BackupId, BackupInfo, BackupStore, BackupsCommand, MAX_BACKUP_BYTES, MAX_BACKUPS, PruneNote,
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,
@@ -707,6 +711,12 @@ pub enum Event {
     /// Something about a workspace command the user should know that is
     /// not an error (plain text).
     WorkspaceNotice(String),
+    /// The total size and count of the host backups of edited device
+    /// files (after `Command::FileBackups`).
+    FileBackups {
+        bytes: u64,
+        files: u64,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,

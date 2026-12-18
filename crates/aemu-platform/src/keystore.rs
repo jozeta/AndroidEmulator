@@ -20,7 +20,7 @@ mod file;
 #[cfg(target_os = "macos")]
 mod macos;
 mod migrating;
-mod winacl;
+pub(crate) mod winacl;
 
 pub use file::FileKeyStore;
 pub(crate) use file::prepare_key_dir;

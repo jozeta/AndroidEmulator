@@ -150,6 +150,9 @@ pub enum Command {
     Frida(crate::FridaCommand),
     /// A workspace command (see [`crate::WorkspaceCommand`]).
     Workspace(crate::WorkspaceCommand),
+    /// A Settings command for the host backups of edited device files;
+    /// answered with `Event::FileBackups`.
+    FileBackups(crate::BackupsCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -359,6 +362,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Intruder(cmd) => crate::intruder::handle(core, cmd),
         Command::Frida(cmd) => crate::frida::handle(core, cmd),
         Command::Workspace(cmd) => crate::workspace::handle(core, cmd),
+        Command::FileBackups(cmd) => crate::filebackup::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }
