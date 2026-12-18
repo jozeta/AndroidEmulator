@@ -5,7 +5,7 @@ use crate::certs_settings::{
     self, CertExport, CertsData, CertsSettings, KeyStoreChoice, keystore_choice,
 };
 use crate::components_view::ComponentsDialogView;
-use crate::device_window::{DeviceWindow, PendingOpens, hand_off_window_events};
+use crate::device_window::{DeviceWindow, PendingOpens, hand_off_events_and_highlights};
 use crate::dialogs::{self, SettingsDraft};
 use crate::export_dialog::ExportDialog;
 use crate::first_run::{self, FirstRunView};
@@ -420,16 +420,6 @@ impl App {
                 window.set_rules_settings(&settings.match_replace);
             }
         }
-        // The highlight words (one list for every window) and, after
-        // `HighlightsChanged` or for a new window, the Traffic matches.
-        let core = &self.core;
-        for viewport in crate::device_window::hand_off_highlights(
-            self.state.highlights.as_ref(),
-            &self.windows,
-            || core.traffic_highlights(),
-        ) {
-            ctx.request_repaint_of(viewport);
-        }
         if std::mem::take(&mut self.state.want_identities) {
             self.send(Command::Certs(CertCommand::List));
         }
@@ -475,10 +465,16 @@ impl App {
                 ctx.request_repaint_of(window.viewport());
             }
         }
-        let (repaint, orphans) = hand_off_window_events(
-            &self.core.frames,
+        // The window events, then the highlight words (one list for every
+        // window) and, after a `HighlightsChanged` handed off just now or
+        // for a new window, the Traffic matches.
+        let core = &self.core;
+        let (repaint, orphans) = hand_off_events_and_highlights(
+            &core.frames,
             &mut self.state.window_events,
             &self.windows,
+            self.state.highlights.as_ref(),
+            || core.traffic_highlights(),
         );
         for viewport in repaint {
             ctx.request_repaint_of(viewport);

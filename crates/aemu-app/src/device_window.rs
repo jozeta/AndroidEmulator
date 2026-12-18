@@ -541,6 +541,23 @@ pub fn hand_off_highlights(
     repaint
 }
 
+/// The window events, then the highlights ([`hand_off_window_events`],
+/// [`hand_off_highlights`]): the windows to repaint and the orphaned tool
+/// updates.
+pub fn hand_off_events_and_highlights(
+    source: &impl FrameSource,
+    events: &mut Vec<WindowEvent>,
+    windows: &BTreeMap<String, DeviceWindow>,
+    highlights: Option<&aemu_core::HighlightsState>,
+    traffic: impl Fn() -> Arc<aemu_core::TrafficHighlights>,
+) -> (Vec<ViewportId>, Vec<ToolUpdate>) {
+    // Events first: a `HighlightsChanged` among them is pulled in this
+    // pass, not when some later event wakes the app.
+    let (mut repaint, orphans) = hand_off_window_events(source, events, windows);
+    repaint.extend(hand_off_highlights(highlights, windows, traffic));
+    (repaint, orphans)
+}
+
 /// What one device window shows and remembers between passes.
 pub struct WindowState {
     device: DeviceSummary,
@@ -3540,6 +3557,37 @@ mod tests {
         windows["b"].traffic_event("b", &aemu_core::Event::HighlightsChanged);
         assert_eq!(hand_off_highlights(None, &windows, pull).len(), 1);
         assert_eq!(pulls.get(), 3);
+    }
+
+    #[test]
+    fn a_highlights_change_handed_off_is_pulled_in_the_same_pass() {
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "a".to_string(),
+            DeviceWindow::new(device("a", RunState::Running), None),
+        );
+        let pulls = std::cell::Cell::new(0);
+        let pull = || {
+            pulls.set(pulls.get() + 1);
+            Arc::new(aemu_core::TrafficHighlights::default())
+        };
+        let mut events = vec![];
+        // The new window's first pull.
+        hand_off_events_and_highlights(&FakeFrames::default(), &mut events, &windows, None, pull);
+        assert_eq!(pulls.get(), 1);
+        // The worker's last change arrives with no other event after it:
+        // the same pass pulls it and repaints the window.
+        events.push(WindowEvent::Traffic(aemu_core::Event::HighlightsChanged));
+        let (repaint, _) = hand_off_events_and_highlights(
+            &FakeFrames::default(),
+            &mut events,
+            &windows,
+            None,
+            pull,
+        );
+        assert_eq!(pulls.get(), 2, "pulled in the pass that handed it off");
+        assert!(repaint.contains(&windows["a"].viewport()));
+        assert!(!windows["a"].take_highlights_stale());
     }
 
     #[test]
