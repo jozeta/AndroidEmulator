@@ -226,3 +226,17 @@ The owner, verbatim: "move the new folder, find function etc to the right click 
   keyboard (the Menu key or Shift+F10) on the selected row.
 - Disabled items show their reason as small text under them (replacing today's hover texts on the
   Files toolbar, per the no-hover-only rule).
+
+### Owner's change (2026-12-18): Upload and Download
+
+The owner, verbatim: "move the push file to the right click menu, rename it to uplaad. add a
+download feature".
+
+- "Push files…" becomes **"Upload…"**, in the folder menu (and a folder row's menu, uploading into
+  that folder). It takes files and folders from the Mac, as Push does today.
+- **"Download…"** replaces "Pull" and "Save to Mac" everywhere (row menu for files and folders, the
+  viewer's menu): it asks where to save on the Mac (a file or a folder picker), then copies the file
+  or the whole folder through the existing pull paths (`pull`, `PullFolder` with `untar.rs`), with
+  progress and Cancel. Several selected rows download together into one chosen folder.
+- No toolbar button for either; both also work by dragging files from Finder onto the list
+  (upload), where egui supports it.
