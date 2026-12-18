@@ -1373,7 +1373,11 @@ fn flat_ui(
             (key, key.starts_descending())
         };
     }
-    if let Some((row, _)) = t.clicked {
+    // Only a pointer click on a row counts here: Enter or Space on one of
+    // the table's own cells (Tab stops of the shared table) never picks a
+    // row; the keyboard's way is the site cell, while it has the focus.
+    let pointer = ui.input(|i| i.pointer.any_released());
+    if let Some((row, _)) = t.clicked.filter(|_| pointer) {
         nav.click(row, egui::Modifiers::NONE);
         if let Some(&i) = order.get(row) {
             // The keyboard stays with the list through the row's focus.

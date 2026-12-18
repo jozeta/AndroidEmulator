@@ -308,9 +308,7 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
         let mut builder = TableBuilder::new(ui)
             .id_salt((spec.id, mask))
             .striped(true)
-            // Clicks only: a cell is no Tab stop, so Enter on one never
-            // picks its row (the keyboard is the list's, through `ListNav`).
-            .sense(Sense::CLICK)
+            .sense(Sense::click())
             .resizable(true)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
@@ -554,5 +552,111 @@ pub mod testing {
             vec![Event::PointerMoved(to)],
             vec![button(to, false)],
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLUMNS: [Col<'static>; 2] = [Col::new("Name", 120.0), Col::fill("Value")];
+
+    /// A table of three rows used as the callers use it: a row click gives
+    /// the list the keyboard (`nav.click`), and Enter while it has it picks
+    /// the selected row. The row picked this pass, and the table's output.
+    fn pass(
+        ctx: &egui::Context,
+        nav: &mut ListNav,
+        events: Vec<egui::Event>,
+    ) -> (Option<usize>, TableOut) {
+        let mut picked = None;
+        let mut out = None;
+        let mut input = testing::input((600.0, 400.0), events);
+        input.focused = true;
+        let mut output = ctx.run_ui(input, |ui| {
+            let keys = if nav.focused {
+                ui.input_mut(|i| nav.take_keys(i, 3, 8))
+            } else {
+                Default::default()
+            };
+            if keys.activate {
+                picked = nav.selected;
+            }
+            let fit = fit(ui, &COLUMNS);
+            let spec = Spec {
+                id: Id::unique("keyboard-table"),
+                columns: &COLUMNS,
+                fit: &fit,
+                sort: Some((0, false)),
+                rows: 3,
+                keyboard: nav.focused,
+                scroll_top: false,
+                scroll_bottom: false,
+                scroll_row: None,
+            };
+            let t = show(ui, &spec, nav, |ui, row, col| {
+                ui.label(format!("r{row}c{col}"));
+            });
+            if let Some((row, mods)) = t.clicked {
+                nav.click(row, mods);
+                picked = Some(row);
+            }
+            out = Some(t);
+        });
+        output.textures_delta.clear();
+        (picked, out.expect("drawn"))
+    }
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Presses and releases `k`; the row picked on either pass.
+    fn press(ctx: &egui::Context, nav: &mut ListNav, k: egui::Key) -> Option<usize> {
+        let (a, _) = pass(ctx, nav, vec![key(k, true)]);
+        let (b, _) = pass(ctx, nav, vec![key(k, false)]);
+        a.or(b)
+    }
+
+    #[test]
+    fn a_keyboard_alone_reaches_and_picks_a_row() {
+        let ctx = egui::Context::default();
+        let mut nav = ListNav::default();
+        let (_, first) = pass(&ctx, &mut nav, vec![]);
+        let row0: Vec<Rect> = first
+            .cells
+            .iter()
+            .filter(|(row, _, _)| *row == 0)
+            .map(|(_, _, r)| *r)
+            .collect();
+        assert!(!row0.is_empty(), "the rows are drawn");
+        // Tab until the focus is on a cell of the first row.
+        let mut in_row = false;
+        for _ in 0..12 {
+            press(&ctx, &mut nav, egui::Key::Tab);
+            let on_row0 = ctx.memory(|m| m.focused()).is_some_and(|id| {
+                ctx.read_response(id)
+                    .is_some_and(|r| row0.iter().any(|c| c.intersects(r.rect.shrink(1.0))))
+            });
+            if on_row0 {
+                in_row = true;
+                break;
+            }
+        }
+        assert!(in_row, "Tab reaches a row of the table");
+        // An arrow, then Enter: a row is picked, the one below.
+        press(&ctx, &mut nav, egui::Key::ArrowDown);
+        let picked = press(&ctx, &mut nav, egui::Key::Enter);
+        assert_eq!(picked, Some(1), "the keyboard alone picks a row");
+        // From there the list has the keyboard: down once more, Enter.
+        assert!(nav.focused);
+        press(&ctx, &mut nav, egui::Key::ArrowDown);
+        assert_eq!(press(&ctx, &mut nav, egui::Key::Enter), Some(2));
     }
 }
