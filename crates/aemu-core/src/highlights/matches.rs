@@ -581,6 +581,11 @@ const SECRET_SCAN_MARGIN: usize = 4 * SNIPPET_CHARS * 4;
 /// a secret crossing the cut is hidden where a window shows it. A snippet's
 /// own window is scanned again when it is cut, so a secret inside it is
 /// hidden wherever it lies.
+///
+/// When the text goes on past the scanned range, what lies past it is never
+/// shown, nor the run of token characters that reaches it ([`unknown_tail`]):
+/// a secret there may need text past the scan to match (a JWT's second dot,
+/// however far), so no rule can be trusted to find it.
 fn text_secrets(text: &str) -> Vec<(usize, usize)> {
     let mut limit = text.len().min(MAX_MATCH_TEXT + SECRET_SCAN_MARGIN);
     while !text.is_char_boundary(limit) {
@@ -589,7 +594,30 @@ fn text_secrets(text: &str) -> Vec<(usize, usize)> {
     let scanned = text.get(..limit).unwrap_or_default();
     #[cfg(test)]
     tests::record_scan(scanned.len());
-    redaction_ranges(scanned)
+    let mut ranges = redaction_ranges(scanned);
+    if limit < text.len() {
+        let from = unknown_tail(scanned);
+        // The tail takes in every range it overlaps; the rest stay sorted.
+        let start = ranges
+            .iter()
+            .filter(|r| r.1 > from)
+            .map(|r| r.0)
+            .fold(from, usize::min);
+        ranges.retain(|r| r.1 <= from);
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+/// Where the run of characters a secret's value can be made of (anything
+/// but white space, quotes, `,`, `;` and `&`, which end every rule's value)
+/// that reaches the end of `scanned` begins.
+fn unknown_tail(scanned: &str) -> usize {
+    scanned
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&'))
+        .map_or(0, |(i, c)| i + c.len_utf8())
 }
 
 /// `text` cut to `max` characters.
@@ -1257,6 +1285,54 @@ mod tests {
         let rest = shown.text.replace(REDACTED, "");
         assert!(!rest.contains(['b', 'c', 'Q']), "{}", shown.text);
         assert!(shown.inside_secret);
+    }
+
+    /// A JWT whose second dot lies past the scanned range: no rule can
+    /// match it there, at any length.
+    fn long_jwt(payload: usize) -> String {
+        format!("eyJhbGciOiJIUzI1NiJ9.eyJ{}.c2ln", "P".repeat(payload))
+    }
+
+    #[test]
+    fn a_long_jwt_across_the_scan_cut_shows_none_of_its_text() {
+        // Re-review: the match sits right before the token, near the cut.
+        let mut text = "a ".repeat((MAX_MATCH_TEXT - 100) / 2);
+        let start = text.len();
+        text.push_str("NEEDLE ");
+        text.push_str(&long_jwt(8_000));
+        let s = Snippet::of(&text, start..start + 6);
+        let rest = s.shown(false).text.replace(REDACTED, "");
+        assert!(!rest.contains("eyJ") && !rest.contains('P'), "{rest}");
+        assert_eq!(
+            s.shown(false).text.get(s.shown(false).mark.unwrap()),
+            Some("NEEDLE")
+        );
+        // The match inside the token, which began long before the cut.
+        let mut text = "a ".repeat((MAX_MATCH_TEXT - 3_000) / 2);
+        text.push_str(&long_jwt(1 << 16));
+        let start = MAX_MATCH_TEXT - 50;
+        let s = Snippet::of(&text, start..start + 4);
+        let rest = s.shown(false).text.replace(REDACTED, "");
+        assert!(!rest.contains('P'), "{rest}");
+    }
+
+    #[test]
+    fn plain_text_across_the_scan_cut_still_shows() {
+        // Not every text that goes on past the cut is hidden: minified
+        // JSON breaks into short runs at its quotes and commas.
+        let mut text = String::new();
+        while text.len() < MAX_MATCH_TEXT - 40 {
+            text.push_str("{\"k\":\"v\"},");
+        }
+        let start = text.len();
+        text.push_str("\"NEEDLE\":\"visible\",");
+        while text.len() < 2 * MAX_MATCH_TEXT {
+            text.push_str("{\"k\":\"v\"},");
+        }
+        let s = Snippet::of(&text, start + 1..start + 7);
+        let shown = s.shown(false);
+        assert!(!shown.text.contains(REDACTED), "{}", shown.text);
+        assert!(shown.text.contains("visible"), "{}", shown.text);
     }
 
     #[test]
