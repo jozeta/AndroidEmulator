@@ -1,5 +1,5 @@
 //! The developer tools panel on the right of a device window: one tab at a
-//! time (Apps, Logcat, Traffic, Frida, Processes, Files, Shell, adb), a notice for the last tool
+//! time (Apps, Logcat, Traffic, Frida, Processes, Files, Shell, adb, Workspace), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
 //! The panel's width is the window's width beyond the screen and the toolbar.
@@ -52,6 +52,7 @@ pub mod traces;
 pub mod traffic;
 pub mod traffic_filters;
 pub mod viewer;
+pub mod workspace;
 pub mod wsview;
 
 pub use adb::AdbView;
@@ -63,6 +64,7 @@ pub use logcat::LogcatView;
 pub use processes::ProcessesView;
 pub use shell::ShellView;
 pub use traffic::TrafficView;
+pub use workspace::WorkspaceTab;
 
 use crate::device_window::fit_window;
 use crate::pickers::Pick;
@@ -98,10 +100,11 @@ pub enum PanelKind {
     Files,
     Shell,
     Adb,
+    Workspace,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 8] = [
+    pub const ALL: [PanelKind; 9] = [
         PanelKind::Apps,
         PanelKind::Logcat,
         PanelKind::Traffic,
@@ -110,6 +113,7 @@ impl PanelKind {
         PanelKind::Files,
         PanelKind::Shell,
         PanelKind::Adb,
+        PanelKind::Workspace,
     ];
 
     pub fn label(self) -> &'static str {
@@ -122,6 +126,7 @@ impl PanelKind {
             PanelKind::Files => "Files",
             PanelKind::Shell => "Shell",
             PanelKind::Adb => "adb",
+            PanelKind::Workspace => "Workspace",
         }
     }
 }
@@ -263,6 +268,7 @@ pub struct Tools {
     pub adb: AdbView,
     pub traffic: TrafficView,
     pub frida: FridaTab,
+    pub workspace: WorkspaceTab,
     /// The Frida traces (the core's store), for the Frida tab and the
     /// Traffic tab's Save session.
     pub traces: Option<traces::SharedTraces>,
@@ -285,6 +291,8 @@ pub struct Tools {
     clock_failed: bool,
     /// A jump between Traffic and Logcat waiting for the clock.
     pending_jump: Option<Jump>,
+    /// What the Workspace tab asked of the window (the library).
+    window_requests: Vec<workspace::TabRequest>,
 }
 
 /// A jump between Traffic and Logcat that needs the device's clock.
@@ -315,6 +323,7 @@ impl Default for Tools {
             adb: AdbView::default(),
             traffic: TrafficView::default(),
             frida: FridaTab::default(),
+            workspace: WorkspaceTab::default(),
             traces: None,
             context: None,
             context_changed: false,
@@ -324,6 +333,7 @@ impl Default for Tools {
             clock_asked: false,
             clock_failed: false,
             pending_jump: None,
+            window_requests: Vec::new(),
         }
     }
 }
@@ -982,6 +992,30 @@ impl Tools {
         }
     }
 
+    /// Does what the Workspace tab asked of the other tabs; what it asks of
+    /// the window (the library) stays for the window.
+    fn workspace_requests(&mut self, out: &mut Vec<Command>) {
+        for request in self.workspace.take_requests() {
+            match request {
+                workspace::TabRequest::ShowTraffic => self.open(PanelKind::Traffic),
+                workspace::TabRequest::Summarize(path) => {
+                    self.traffic.show_capture_summary(path, out);
+                    self.open(PanelKind::Traffic);
+                }
+                workspace::TabRequest::PickTrafficFile(id) => {
+                    self.pick = Some(Pick::WorkspaceTrafficFile { id });
+                }
+                other @ (workspace::TabRequest::NewFromDevice
+                | workspace::TabRequest::OpenLibrary) => self.window_requests.push(other),
+            }
+        }
+    }
+
+    /// What the Workspace tab asked of the window.
+    pub fn take_window_requests(&mut self) -> Vec<workspace::TabRequest> {
+        std::mem::take(&mut self.window_requests)
+    }
+
     /// Asks for a pass when the info notice on screen expires.
     pub fn repaint_for_notice(&self, ctx: &egui::Context, now: f64) {
         if let (Some(m), Some(at)) = (&self.notice, self.notice_at)
@@ -1001,6 +1035,8 @@ impl Tools {
         now: f64,
         out: &mut Vec<Command>,
     ) {
+        // Whatever the tab: the workspace open on the device and its Save.
+        workspace::workspace_header(ui, &mut self.workspace, out);
         ui.horizontal_wrapped(|ui| {
             for kind in PanelKind::ALL {
                 let available = panel_availability(kind, device);
@@ -1108,8 +1144,20 @@ impl Tools {
                     self.adb
                         .ui(ui, id, focus_input, context, &self.apps.apps, out);
                 }
+                PanelKind::Workspace => {
+                    if device == DeviceKind::Research && self.traffic.running {
+                        // The Frida plan's reasons need the Frida view.
+                        self.frida.ask_view(id, now, out);
+                    }
+                    self.workspace.frida_block = self
+                        .frida
+                        .plan_availability(device, self.traffic.running)
+                        .err();
+                    workspace::show_workspace_tab(ui, &mut self.workspace, out);
+                }
             }
         }
+        self.workspace_requests(out);
         if shell {
             self.notice_action(band_action.get(), id, out);
         }
@@ -1326,6 +1374,38 @@ mod tests {
             output.textures_delta.clear();
         }
         (tools, reach)
+    }
+
+    #[test]
+    fn workspace_requests_reach_the_other_tabs_and_the_window() {
+        use workspace::TabRequest;
+        assert_eq!(PanelKind::ALL.last(), Some(&PanelKind::Workspace));
+        assert_eq!(PanelKind::Workspace.label(), "Workspace");
+        let mut t = Tools::default();
+        t.open(PanelKind::Workspace);
+        let path = PathBuf::from("/data/workspaces/0123456789abcdef/captures/c-1.pcap");
+        t.workspace
+            .push_request(TabRequest::Summarize(path.clone()));
+        let mut out = vec![];
+        t.workspace_requests(&mut out);
+        assert_eq!(t.panel, Some(PanelKind::Traffic), "the capture view shows");
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Capture(aemu_core::CaptureCommand::Summarize(p))] if *p == path
+        ));
+        t.workspace
+            .push_request(TabRequest::PickTrafficFile("0123456789abcdef".into()));
+        t.workspace.push_request(TabRequest::NewFromDevice);
+        t.workspace.push_request(TabRequest::ShowTraffic);
+        t.workspace_requests(&mut out);
+        assert_eq!(
+            t.pick,
+            Some(Pick::WorkspaceTrafficFile {
+                id: "0123456789abcdef".into()
+            })
+        );
+        assert_eq!(t.take_window_requests(), [TabRequest::NewFromDevice]);
+        assert!(t.take_window_requests().is_empty());
     }
 
     #[test]
@@ -1760,7 +1840,8 @@ mod tests {
                 "Processes",
                 "Files",
                 "Shell",
-                "adb"
+                "adb",
+                "Workspace"
             ]
         );
     }

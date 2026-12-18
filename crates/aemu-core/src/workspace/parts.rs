@@ -66,6 +66,12 @@ pub struct SaveReport {
     pub captures: usize,
     /// Captures not added because the workspace holds `MAX_CAPTURE_PARTS`.
     pub captures_left_out: usize,
+    /// Flows still streaming: left unsaved for the next Save.
+    pub flows_streaming: usize,
+    /// Traces still recording: left unsaved for the next Save.
+    pub traces_recording: usize,
+    /// Captures still being recorded or moved in: left for the next Save.
+    pub captures_busy: usize,
 }
 
 /// The saves running and the unsaved counts sent, per device.
@@ -137,6 +143,8 @@ struct Pending {
     /// The finished captures not in the workspace (nor removed from it),
     /// oldest first.
     captures: Vec<crate::capture::CaptureFile>,
+    /// The captures left for later: still written or being moved in.
+    captures_busy: usize,
 }
 
 /// A capture's file name as a part's `from` shows it.
@@ -197,18 +205,16 @@ fn pending(core: &SharedCore, device: &str) -> Result<Option<Pending>, Workspace
         .collect();
     let created = manifest.created.unix_timestamp();
     let in_use = crate::capture::in_use(core);
-    let mut captures: Vec<_> = crate::capture::list_files(&core.paths.captures, device, &in_use)
-        .into_iter()
-        .filter(|f| {
-            !f.running
-                && !f.maybe_running
-                && f.modified >= created
-                && !held.contains(from_name(&f.path).as_str())
-        })
-        .collect();
+    let (mut captures, busy): (Vec<_>, Vec<_>) =
+        crate::capture::list_files(&core.paths.captures, device, &in_use)
+            .into_iter()
+            .filter(|f| f.modified >= created && !held.contains(from_name(&f.path).as_str()))
+            .partition(|f| !f.running && !f.maybe_running);
+    let mut captures_busy = busy.len();
     // Asked after the listing: a recording moved in meanwhile may have
     // been listed half-written. Its captures wait for the next Save.
     if crate::capture_record::is_moving_in(core, device) {
+        captures_busy += captures.len();
         captures.clear();
     }
     captures.reverse();
@@ -224,6 +230,7 @@ fn pending(core: &SharedCore, device: &str) -> Result<Option<Pending>, Workspace
         flows_bytes,
         saved_traces,
         captures,
+        captures_busy,
     }))
 }
 
@@ -474,6 +481,13 @@ fn save_blocking(
         ));
     }
     let (attachments, left_out) = core.traces.attachments_except(device, &p.saved_traces);
+    let left = SaveReport {
+        traces_left_out: left_out,
+        flows_streaming: p.open.len(),
+        traces_recording: core.traces.recording_except(device, &p.saved_traces),
+        captures_busy: p.captures_busy,
+        ..SaveReport::default()
+    };
     let traffic = !p.ids.is_empty() || !attachments.is_empty();
     // As many captures as the workspace has room for, oldest first; the
     // rest are counted, never blocking the traffic part.
@@ -483,9 +497,8 @@ fn save_blocking(
     let to_copy = p.captures.get(..fit).unwrap_or_default();
     if !traffic && to_copy.is_empty() {
         return Ok(SaveReport {
-            traces_left_out: left_out,
             captures_left_out,
-            ..SaveReport::default()
+            ..left
         });
     }
     check_traffic_cap(&p.manifest, traffic)?;
@@ -553,9 +566,8 @@ fn save_blocking(
     }
     let now = OffsetDateTime::now_utc();
     let mut report = SaveReport {
-        traces_left_out: left_out,
         captures_left_out,
-        ..SaveReport::default()
+        ..left
     };
     if let Some((name, tmp, bytes)) = traffic_part {
         if m.traffic.iter().any(|t| t.name == name) {
@@ -1187,6 +1199,7 @@ mod tests {
         assert_eq!(fx.unsaved().captures, 1);
         let report = save(&fx).await.unwrap();
         assert_eq!(report.captures, 1);
+        assert_eq!(report.captures_busy, 1, "said, for the report");
         // Only captures: no traffic part.
         assert_eq!(report.part, None);
         let m = fx.manifest();
@@ -1599,6 +1612,7 @@ mod tests {
         fx.flow(DEV, "/b");
         let first = save(&fx).await.unwrap();
         assert_eq!(first.flows, 1);
+        assert_eq!(first.flows_streaming, 1, "said, for the report");
         assert_eq!(fx.part_paths(&first.part.unwrap()), ["/b"]);
         // Not marked saved: it is still unsaved.
         assert_eq!(fx.unsaved().flows, 1);
@@ -1618,6 +1632,7 @@ mod tests {
         let name = fx.open_trace(1, "com.example.one");
         let first = save(&fx).await.unwrap();
         assert_eq!((first.flows, first.traces), (1, 0));
+        assert_eq!(first.traces_recording, 1, "said, for the report");
         assert!(fx.manifest().traffic[0].traces.is_empty());
         assert_eq!(fx.unsaved().traces, 1);
         fx.core.traces.end(DEV, RunId(1));

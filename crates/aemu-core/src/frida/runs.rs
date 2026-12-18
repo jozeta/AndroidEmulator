@@ -343,6 +343,7 @@ fn reserve(
             None => break,
         }
     }
+    core.frida.note_run(device, package, kind.clone());
     let (tx, rx) = oneshot::channel();
     d.runs.push(RunEntry {
         view: RunView {

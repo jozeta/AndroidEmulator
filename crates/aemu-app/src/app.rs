@@ -12,6 +12,7 @@ use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::panels::saved_text;
 use crate::panels::traffic::HeldPull;
+use crate::panels::workspace::{self, PromptStep, QuitPrompt, QuitRow};
 use crate::pickers;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
@@ -131,6 +132,11 @@ pub struct App {
     ui_store: aemu_core::UiStateStore,
     /// The workspaces' folder (for Show in Finder / Explorer).
     workspaces_dir: std::path::PathBuf,
+    /// Quit waits for the user's choice about the workspaces' unsaved
+    /// flows (or for their saves).
+    quit_prompt: Option<QuitPrompt>,
+    /// The unsaved flows were asked about for this quit.
+    quit_checked: bool,
 }
 
 /// The keystore the core gets: owner-only files in `keys_dir`, in front of
@@ -233,6 +239,8 @@ impl App {
             memory_keystore: choice == KeyStoreChoice::Memory,
             ui_store,
             workspaces_dir,
+            quit_prompt: None,
+            quit_checked: false,
         };
         app.send(Command::RefreshComponents);
         app.send(Command::Workspace(WorkspaceCommand::List));
@@ -302,7 +310,11 @@ impl App {
                 .with_panel_width(self.panel_width.clone())
                 .with_frames(std::sync::Arc::new(self.core.frames.clone()))
                 .with_traces(self.core.traces())
-                .with_ui_store(self.ui_store.clone()),
+                .with_ui_store(self.ui_store.clone())
+                .with_unsaved_probe({
+                    let probe = self.core.unsaved_probe();
+                    std::sync::Arc::new(move |device: &str| probe.counts(device))
+                }),
         );
     }
 
@@ -333,6 +345,16 @@ impl App {
         // The device list changed: whether each workspace's device is here.
         if std::mem::take(&mut self.state.want_workspaces) {
             self.send(Command::Workspace(WorkspaceCommand::List));
+        }
+        for (id, window) in &self.windows {
+            if window.set_workspace_link(self.state.links.get(id).cloned()) {
+                ctx.request_repaint_of(window.viewport());
+            }
+            // "New workspace from this device…" in its Workspace tab.
+            if window.take_new_workspace_request() {
+                self.dialog = Some(Dialog::NewWorkspace(NewWorkspaceDraft::for_device(id)));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
         }
         for window in self.windows.values() {
             if window.set_identities(self.state.identities_seq, &self.state.identities) {
@@ -445,6 +467,11 @@ impl App {
                 ctx.request_repaint_of(w.viewport());
             }
             if !keep {
+                // The notes' last change (a gone core is reported
+                // elsewhere).
+                for command in w.flush_notes() {
+                    let _ = commands.send(command);
+                }
                 if device.is_some() {
                     w.flush_ui_state();
                 } else {
@@ -487,8 +514,28 @@ impl App {
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.quit_prompt.is_some() {
+            return;
+        }
+        // Unsaved flows of an open workspace are asked about first
+        // (counted now).
+        if !self.quit_checked && !self.state.quit.is_stopping() && !self.state.quit.is_ready() {
+            let rows = self.unsaved_rows();
+            if let Some(prompt) = QuitPrompt::new(rows) {
+                self.quit_prompt = Some(prompt);
+                self.library_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                return;
+            }
+        }
+        let mut notes = vec![];
         for w in self.windows.values() {
             w.flush_ui_state();
+            notes.extend(w.flush_notes());
+        }
+        for command in notes {
+            self.send(command);
         }
         let now = ctx.input(|i| i.time);
         if self.state.quit.request(now) {
@@ -496,6 +543,65 @@ impl App {
         }
         if self.state.quit.is_ready() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Each open workspace's unsaved counts, counted now.
+    fn unsaved_rows(&self) -> Vec<QuitRow> {
+        let probe = self.core.unsaved_probe();
+        self.state
+            .links
+            .iter()
+            .map(|(device, link)| QuitRow {
+                device: device.clone(),
+                name: link.name.clone(),
+                flows: probe.counts(device).map_or(0, |c| c.flows),
+            })
+            .collect()
+    }
+
+    /// Hands the saves that ended to the quit prompt; the quit goes on once
+    /// they are all done.
+    fn feed_quit_prompt(&mut self, ctx: &egui::Context) {
+        let saves = std::mem::take(&mut self.state.workspace_saves);
+        let Some(prompt) = &mut self.quit_prompt else {
+            return;
+        };
+        let mut proceed = false;
+        for event in &saves {
+            proceed |= prompt.on_event(event) == PromptStep::Proceed;
+        }
+        if !saves.is_empty() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if proceed {
+            self.quit_prompt = None;
+            self.quit_checked = true;
+            self.request_quit(ctx);
+        }
+    }
+
+    /// The quit prompt about the workspaces' unsaved flows.
+    fn show_quit_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.quit_prompt else {
+            return;
+        };
+        let Some(choice) = workspace::quit_prompt_ui(ctx, prompt) else {
+            return;
+        };
+        let mut out = vec![];
+        let step = prompt.choose(choice, &mut out);
+        for command in out {
+            self.send(command);
+        }
+        match step {
+            PromptStep::Stay => {}
+            PromptStep::Proceed => {
+                self.quit_prompt = None;
+                self.quit_checked = true;
+                self.request_quit(ctx);
+            }
+            PromptStep::Cancelled => self.quit_prompt = None,
         }
     }
 
@@ -893,6 +999,7 @@ impl eframe::App for App {
     /// frames keep flowing to the device windows.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.feed_quit_prompt(ctx);
         self.handle_close_request(ctx);
         self.sync_windows(ctx);
         self.reveal_library_if_alone(ctx);
@@ -983,6 +1090,7 @@ impl eframe::App for App {
         self.show_reopen(&ctx, &mut actions);
         self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
+        self.show_quit_prompt(&ctx);
         for action in actions {
             self.apply(&ctx, action);
         }

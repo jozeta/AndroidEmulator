@@ -273,6 +273,9 @@ pub struct CaptureView {
     error: Option<String>,
     /// Delete asked for this file; waiting for the confirmation.
     confirm_delete: Option<PathBuf>,
+    /// A workspace's capture whose summary the Workspace tab asked for (not
+    /// one of the device's files; shown above them).
+    workspace_file: Option<PathBuf>,
     conv_nav: ListNav,
     dns_nav: ListNav,
 }
@@ -311,7 +314,9 @@ impl CaptureView {
     fn set_files(&mut self, mut files: Vec<CaptureFile>) {
         files.sort_by(|a, b| b.modified.cmp(&a.modified).then(b.path.cmp(&a.path)));
         self.loaded = true;
-        let known = |p: &PathBuf| files.iter().any(|f| f.path == *p);
+        let workspace = self.workspace_file.clone();
+        let known =
+            |p: &PathBuf| files.iter().any(|f| f.path == *p) || workspace.as_ref() == Some(p);
         if self.confirm_delete.as_ref().is_some_and(|p| !known(p)) {
             self.confirm_delete = None;
         }
@@ -365,6 +370,45 @@ impl CaptureView {
         )));
     }
 
+    /// Summarizes a workspace's capture (the Workspace tab's Summary): it
+    /// shows above the device's files until closed.
+    pub fn summarize_workspace_capture(&mut self, path: PathBuf, out: &mut Vec<Command>) {
+        if self.summarizing.as_ref() == Some(&path) {
+            return;
+        }
+        self.summarize(&path, out);
+        self.workspace_file = Some(path);
+    }
+
+    /// The workspace capture's row: its name, the summary's progress and
+    /// Close. Whether the summary shown is that capture's.
+    fn workspace_capture_ui(&mut self, ui: &mut Ui, out: &mut Vec<Command>) -> bool {
+        let Some(path) = self.workspace_file.clone() else {
+            return false;
+        };
+        let mut close = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                Label::new(mono(format!("From the workspace: {}", file_name(&path)))).truncate(),
+            );
+            if self.summarizing.as_ref() == Some(&path) {
+                ui.spinner();
+            }
+            close = ui.button("Close").clicked();
+        });
+        if close {
+            if self.summarizing.as_ref() == Some(&path) {
+                self.cancel(out);
+            }
+            if self.summary.as_ref().is_some_and(|(p, _)| *p == path) {
+                self.summary = None;
+            }
+            self.workspace_file = None;
+            return false;
+        }
+        self.summary.as_ref().is_some_and(|(p, _)| *p == path)
+    }
+
     fn cancel(&mut self, out: &mut Vec<Command>) {
         self.summarizing = None;
         out.push(Command::Capture(CaptureCommand::Cancel));
@@ -401,14 +445,22 @@ impl CaptureView {
             let color = crate::theme::palette_of(ui).bad_text;
             ui.add(Label::new(RichText::new(e.as_str()).color(color)).wrap());
         }
+        let workspace_summary = self.workspace_capture_ui(ui, out);
         if !self.loaded {
             ui.horizontal(|ui| {
                 ui.spinner();
                 muted(ui, "Loading captures…");
             });
+            if workspace_summary {
+                self.summary_ui(ui, out);
+            }
             return;
         }
         if self.files.is_empty() {
+            if workspace_summary {
+                self.summary_ui(ui, out);
+                return;
+            }
             ui.label(RichText::new("Capture this boot").strong());
             muted(
                 ui,
@@ -1080,6 +1132,59 @@ mod tests {
         );
         assert_eq!(&cells[1..], ["AAAA", "2", "1.2.3.4"]);
         assert_eq!(dns_type(999), "TYPE999");
+    }
+
+    #[test]
+    fn workspace_capture_summary_shows_above_the_device_files() {
+        let ctx = egui::Context::default();
+        let mut v = CaptureView::new();
+        let path = PathBuf::from("/data/workspaces/0123456789abcdef/captures/c-1.pcap");
+        let mut out = vec![];
+        v.summarize_workspace_capture(path.clone(), &mut out);
+        v.summarize_workspace_capture(path.clone(), &mut out);
+        assert!(
+            matches!(out.as_slice(), [Command::Capture(CaptureCommand::Summarize(p))] if *p == path),
+            "asked once: {out:?}"
+        );
+        v.on_event(
+            "d",
+            &Event::CaptureSummary {
+                path: path.clone(),
+                summary: Summary {
+                    conversations: vec![],
+                    dns: vec![],
+                    packets: 7,
+                    skipped: 0,
+                    truncated: false,
+                    link_type: 1,
+                },
+            },
+        );
+        // The device's own list (without it) keeps it.
+        listed(&mut v, vec![]);
+        assert_eq!(v.summary().map(|s| s.packets), Some(7));
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t == "From the workspace: c-1.pcap"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.starts_with("c-1.pcap · 7 packets")),
+            "{texts:?}"
+        );
+        let at = texts.iter().find(|(t, _)| t == "Close").unwrap().1;
+        click(&ctx, &mut v, at.center());
+        assert!(v.summary().is_none());
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t.starts_with("From the workspace"))
+        );
     }
 
     #[test]

@@ -231,8 +231,8 @@ pub use workspace::{
     PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, ReopenDetails,
     ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind, StepState, StoredWorkspace,
     TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
-    WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy,
-    WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
+    WorkspaceDetails, WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin,
+    WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
     check_name as check_workspace_name, install_step_for, is_part_name, is_snapshot_name,
     proxy_step_for,
 };
@@ -594,6 +594,17 @@ pub enum Event {
         device: String,
         report: SaveReport,
     },
+    /// A `WorkspaceCommand::Save` of device `device`'s workspace failed;
+    /// nothing was saved.
+    WorkspaceSaveFailed {
+        device: String,
+        error: UserError,
+    },
+    /// What workspace `id` holds (after `WorkspaceCommand::Details`).
+    WorkspaceDetails {
+        id: String,
+        details: Box<WorkspaceDetails>,
+    },
     /// What device `device` has that its workspace doesn't hold yet (after
     /// `FlowsChanged`, at most once a second per device, and after a Save).
     WorkspaceUnsaved {
@@ -650,6 +661,23 @@ pub enum Event {
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
+}
+
+/// Reads a device's unsaved counts directly from the core (the close and
+/// quit prompts: the last `Event::WorkspaceUnsaved` may be a second old,
+/// and it goes stale while a session file is shown). It never keeps the
+/// core alive.
+#[derive(Clone)]
+pub struct UnsavedProbe(std::sync::Weak<Core>);
+
+impl UnsavedProbe {
+    /// What device `device` has that the workspace open on it doesn't hold
+    /// yet, counted now; `None` without a workspace open on it (or once
+    /// the core is gone). Blocking: it reads the workspace's manifest and
+    /// the captures folder.
+    pub fn counts(&self, device: &str) -> Option<UnsavedCounts> {
+        workspace::unsaved_now(&self.0.upgrade()?, device)
+    }
 }
 
 /// Options for [`start_with`]. `Default` is what the app uses; tests point
@@ -743,6 +771,9 @@ pub struct CoreHandle {
     searches: Arc<flowsearch::Searches>,
     findings: Arc<findings::Findings>,
     traces: Arc<TraceStore>,
+    /// The core itself, for the few reads the UI makes directly; it never
+    /// keeps the core alive.
+    core: std::sync::Weak<state::Core>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -799,6 +830,12 @@ impl CoreHandle {
     /// `RunUpdate::Trace` events). Their text is untrusted: plain text only.
     pub fn traces(&self) -> Arc<TraceStore> {
         Arc::clone(&self.traces)
+    }
+
+    /// Counts what a device has that the workspace open on it doesn't
+    /// hold yet, at the moment it is asked (see [`UnsavedProbe`]).
+    pub fn unsaved_probe(&self) -> UnsavedProbe {
+        UnsavedProbe(self.core.clone())
     }
 
     /// Whether Remove HSTS is on for device `device` now.
@@ -873,6 +910,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, opts: CoreOptions) -> CoreHan
         searches,
         findings,
         traces,
+        core: Arc::downgrade(&core),
         thread,
     }
 }

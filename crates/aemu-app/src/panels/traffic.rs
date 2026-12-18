@@ -2874,6 +2874,13 @@ impl TrafficView {
         }
     }
 
+    /// Shows a workspace capture's summary in the Raw capture section
+    /// (opened, in the flow list).
+    pub fn show_capture_summary(&mut self, path: std::path::PathBuf, out: &mut Vec<Command>) {
+        self.capture.summarize_workspace_capture(path, out);
+        self.capture_open = true;
+    }
+
     /// A core event about the traffic or the captures (each window gets
     /// every one; `device` is this window's device).
     pub fn on_event(&mut self, device: &str, event: &Event) {

@@ -286,6 +286,16 @@ impl TraceStore {
         build_attachments(&names, cap, |name| self.recorded(device, name))
     }
 
+    /// How many traces of `device` still record whose names are not in
+    /// `saved` (a workspace Save leaves them for later).
+    pub(crate) fn recording_except(&self, device: &str, saved: &HashSet<String>) -> usize {
+        self.lock().devices.get(device).map_or(0, |d| {
+            d.iter()
+                .filter(|t| t.live && !saved.contains(&t.meta.name))
+                .count()
+        })
+    }
+
     /// [`attachments`](Self::attachments) of the ended traces of `device`
     /// whose names are not in `saved` (those a workspace holds already).
     pub(crate) fn attachments_except(

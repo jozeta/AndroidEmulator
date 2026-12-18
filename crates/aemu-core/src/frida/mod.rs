@@ -151,9 +151,38 @@ pub(crate) struct Frida {
     next_run: AtomicU64,
     /// This app run's random first run id.
     run_base: std::sync::OnceLock<u64>,
+    /// Each device's runs in this app run, oldest first (what they ran on
+    /// which app, never their output), at most [`MAX_SESSION_RUNS`]: a
+    /// workspace's "Update scripts from current" makes its Frida plan
+    /// from them.
+    session: Mutex<HashMap<String, Vec<(String, RunKind)>>>,
 }
 
+/// The most runs per device [`Frida::session_runs`] keeps.
+const MAX_SESSION_RUNS: usize = 256;
+
 impl Frida {
+    /// Notes a run of `package` on `device` in this app run (the oldest
+    /// goes past [`MAX_SESSION_RUNS`]).
+    pub(crate) fn note_run(&self, device: &str, package: &str, kind: RunKind) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = session.entry(device.to_owned()).or_default();
+        if runs.len() >= MAX_SESSION_RUNS {
+            runs.remove(0);
+        }
+        runs.push((package.to_owned(), kind));
+    }
+
+    /// `device`'s runs in this app run, oldest first: the app and what ran.
+    pub(crate) fn session_runs(&self, device: &str) -> Vec<(String, RunKind)> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn devices(&self) -> MutexGuard<'_, HashMap<String, DeviceFrida>> {
         self.devices.lock().unwrap_or_else(|e| e.into_inner())
     }

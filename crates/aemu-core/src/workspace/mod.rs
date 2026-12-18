@@ -141,6 +141,39 @@ pub enum WorkspaceCommand {
     Close {
         device: String,
     },
+    /// What the Workspace tab shows of workspace `id`: its manifest,
+    /// scripts and notes (answered with `Event::WorkspaceDetails`).
+    Details(String),
+    /// Record the current Match & Replace rules and Intercept settings,
+    /// and a Frida plan from device `device`'s runs in this app run (at
+    /// most `MAX_FRIDA_PLAN` apps, the most recent), as workspace `id`'s
+    /// scripts. Nothing is switched on.
+    UpdateScripts {
+        id: String,
+        device: String,
+    },
+}
+
+/// What the Workspace tab shows of one workspace
+/// (`Event::WorkspaceDetails`). Imported text in it is untrusted: plain
+/// text only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceDetails {
+    pub manifest: WorkspaceManifest,
+    pub scripts: WorkspaceScripts,
+    pub notes: NotesText,
+    /// The workspace's folder.
+    pub folder: PathBuf,
+}
+
+impl WorkspaceDetails {
+    /// Where capture part `part` is (its name is checked when the manifest
+    /// is read: `c-` and `[a-z0-9-]`, never a path).
+    pub fn capture_path(&self, part: &CapturePart) -> PathBuf {
+        self.folder
+            .join(parts::CAPTURES_DIR)
+            .join(format!("{}.{}", part.name, parts::CAPTURE_EXT))
+    }
 }
 
 /// Notes text in an event: `Debug` shows its length only.
@@ -255,6 +288,12 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("Close")
                 .field("device", &len(device))
                 .finish(),
+            WorkspaceCommand::Details(id) => f.debug_tuple("Details").field(&len(id)).finish(),
+            WorkspaceCommand::UpdateScripts { id, device } => f
+                .debug_struct("UpdateScripts")
+                .field("id", &len(id))
+                .field("device", &len(device))
+                .finish(),
         }
     }
 }
@@ -267,12 +306,21 @@ pub(crate) fn handle(core: &SharedCore, cmd: WorkspaceCommand) {
     // handled right after this command still reaches it.
     let is_reopen = matches!(cmd, WorkspaceCommand::Reopen { .. });
     let ticket = is_reopen.then(|| core.open_workspaces.reopens.ticket());
+    // A Save's failure names its device (the close and quit prompts wait
+    // for it).
+    let saving = match &cmd {
+        WorkspaceCommand::Save { device } => Some(device.clone()),
+        _ => None,
+    };
     let c = core.clone();
     tokio::spawn(async move {
         if let Err(e) = run_ticketed(&c, cmd, ticket).await
             && !is_reopen
         {
-            c.error(e);
+            match saving {
+                Some(device) => c.emit(Event::WorkspaceSaveFailed { device, error: e }),
+                None => c.error(e),
+            }
         }
     });
 }
@@ -473,9 +521,95 @@ async fn run_ticketed(
             // Only the link ends; the window and its proxy stay.
             unlink(core, &device, CancelReason::Unlinked);
         }
+        WorkspaceCommand::Details(id) => {
+            let details = blocking(core, {
+                let id = id.clone();
+                move |c| {
+                    let wid = parse_id(&id)?;
+                    Ok(WorkspaceDetails {
+                        manifest: c.workspaces.load(&wid)?,
+                        scripts: c.workspaces.scripts(&wid)?,
+                        notes: NotesText(c.workspaces.notes(&wid)?),
+                        folder: c.workspaces.folder(&wid)?,
+                    })
+                }
+            })
+            .await
+            .map_err(|e| werr("Couldn't read the workspace", &e))?;
+            core.emit(Event::WorkspaceDetails {
+                id,
+                details: Box::new(details),
+            });
+            return Ok(());
+        }
+        WorkspaceCommand::UpdateScripts { id, device } => {
+            let settings = core.settings();
+            let scripts = WorkspaceScripts {
+                rules: settings.match_replace.rules.clone(),
+                intercept: settings.intercept.clone(),
+                frida: frida_plan(&core.frida.session_runs(&device)),
+            };
+            blocking(core, move |c| {
+                c.workspaces.set_scripts(&parse_id(&id)?, &scripts)
+            })
+            .await
+            .map_err(|e| werr("Couldn't update the scripts", &e))?;
+        }
     }
     emit_list(core).await;
     Ok(())
+}
+
+/// The Frida plan of a device's runs (oldest first): one entry per app,
+/// whether it was unpinned and every preset it was traced with (in
+/// `Preset::ALL` order). The [`MAX_FRIDA_PLAN`] apps run most recently, in
+/// the order they were first run.
+fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
+    let mut recent: Vec<&str> = Vec::new();
+    for (package, _) in runs.iter().rev() {
+        if recent.len() == MAX_FRIDA_PLAN {
+            break;
+        }
+        if !recent.contains(&package.as_str()) {
+            recent.push(package);
+        }
+    }
+    let mut plan: Vec<FridaPlanEntry> = Vec::new();
+    for (package, kind) in runs {
+        if !recent.contains(&package.as_str()) {
+            continue;
+        }
+        let i = match plan.iter().position(|e| e.package == *package) {
+            Some(i) => i,
+            None => {
+                plan.push(FridaPlanEntry {
+                    package: package.clone(),
+                    unpin: false,
+                    presets: Vec::new(),
+                });
+                plan.len() - 1
+            }
+        };
+        let Some(entry) = plan.get_mut(i) else {
+            continue;
+        };
+        match kind {
+            crate::RunKind::Unpin => entry.unpin = true,
+            crate::RunKind::Trace(presets) => {
+                for p in presets {
+                    if !entry.presets.contains(p) {
+                        entry.presets.push(*p);
+                    }
+                }
+            }
+        }
+    }
+    for entry in &mut plan {
+        entry
+            .presets
+            .sort_by_key(|p| aemu_frida::Preset::ALL.iter().position(|a| a == p));
+    }
+    plan
 }
 
 /// A plan made from the current facts, with what it was made from.
@@ -560,6 +694,12 @@ fn unlink(core: &SharedCore, device: &str, why: CancelReason) -> bool {
     closed
 }
 
+/// How many flows, traces and captures of `device` its workspace doesn't
+/// hold yet, counted now; `None` without a workspace open on it.
+pub(crate) fn unsaved_now(core: &SharedCore, device: &str) -> Option<UnsavedCounts> {
+    parts::unsaved(core, device)
+}
+
 /// Quit: every reopen stops, and none starts any more.
 pub(crate) fn quit(core: &Core) {
     core.open_workspaces.reopens.quit();
@@ -634,5 +774,180 @@ fn summary(
             imported: false,
             damaged: true,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::*;
+    use crate::{MatchMode, Preset, Rule, RuleSide, RuleTarget, RunKind};
+    use aemu_platform::{AppPaths, ensure_private_dir};
+
+    const DEV: &str = "research_1";
+
+    fn rule(name: &str) -> Rule {
+        Rule {
+            name: name.into(),
+            enabled: true,
+            side: RuleSide::Request,
+            target: RuleTarget::HeaderLine,
+            mode: MatchMode::Literal,
+            find: "a".into(),
+            replace: "b".into(),
+            scope: String::new(),
+        }
+    }
+
+    fn fx() -> (
+        tempfile::TempDir,
+        SharedCore,
+        WorkspaceId,
+        std::sync::mpsc::Receiver<Event>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        ensure_private_dir(&paths.tmp).unwrap();
+        let (core, events) = crate::test_core(paths);
+        let settings = core.settings();
+        let init = new_workspace_from(&settings, &[], None, None, false, None).unwrap();
+        let m = core.workspaces.create("Assessment", init).unwrap();
+        (dir, core, m.id, events)
+    }
+
+    #[tokio::test]
+    async fn update_scripts_takes_rules_intercept_and_runs() {
+        let (_dir, core, id, events) = fx();
+        {
+            let mut s = core.settings.lock().unwrap();
+            s.match_replace.rules = vec![rule("one"), rule("two")];
+            s.intercept.responses = true;
+            s.intercept.pause_when = "host:example.com".into();
+        }
+        let f = &core.frida;
+        f.note_run(DEV, "com.example.bank", RunKind::Unpin);
+        f.note_run(
+            DEV,
+            "com.example.shop",
+            RunKind::Trace(vec![Preset::Crypto]),
+        );
+        f.note_run(
+            DEV,
+            "com.example.bank",
+            RunKind::Trace(vec![Preset::Crypto]),
+        );
+        f.note_run(DEV, "com.example.shop", RunKind::Unpin);
+        // Another device's runs are not this plan's.
+        f.note_run("play_1", "com.example.other", RunKind::Unpin);
+        run(
+            &core,
+            WorkspaceCommand::UpdateScripts {
+                id: id.to_string(),
+                device: DEV.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let scripts = core.workspaces.scripts(&id).unwrap();
+        assert_eq!(scripts.rules, vec![rule("one"), rule("two")]);
+        assert!(scripts.intercept.responses);
+        assert_eq!(scripts.intercept.pause_when, "host:example.com");
+        assert_eq!(
+            scripts.frida,
+            vec![
+                FridaPlanEntry {
+                    package: "com.example.bank".into(),
+                    unpin: true,
+                    presets: vec![Preset::Crypto],
+                },
+                FridaPlanEntry {
+                    package: "com.example.shop".into(),
+                    unpin: true,
+                    presets: vec![Preset::Crypto],
+                },
+            ]
+        );
+        // The list follows.
+        assert!(events.try_iter().any(|e| matches!(e, Event::Workspaces(_))));
+    }
+
+    #[test]
+    fn frida_plan_keeps_the_most_recent_apps() {
+        let runs: Vec<(String, RunKind)> = (0..20)
+            .map(|i| (format!("com.example.app{i}"), RunKind::Unpin))
+            .collect();
+        let plan = frida_plan(&runs);
+        assert_eq!(plan.len(), MAX_FRIDA_PLAN);
+        assert_eq!(plan[0].package, "com.example.app4");
+        assert_eq!(plan[15].package, "com.example.app19");
+        let traced = frida_plan(&[
+            (
+                "a.b".into(),
+                RunKind::Trace(vec![Preset::ALL[1], Preset::ALL[0]]),
+            ),
+            ("a.b".into(), RunKind::Trace(vec![Preset::ALL[0]])),
+        ]);
+        assert_eq!(traced[0].presets, vec![Preset::ALL[0], Preset::ALL[1]]);
+        assert!(!traced[0].unpin);
+    }
+
+    #[tokio::test]
+    async fn details_send_manifest_scripts_and_notes() {
+        let (_dir, core, id, events) = fx();
+        core.workspaces.set_notes(&id, "<b>x</b>").unwrap();
+        run(&core, WorkspaceCommand::Details(id.to_string()))
+            .await
+            .unwrap();
+        let details = events
+            .try_iter()
+            .find_map(|e| match e {
+                Event::WorkspaceDetails { id: i, details } if i == id.as_str() => Some(details),
+                _ => None,
+            })
+            .expect("details sent");
+        assert_eq!(details.manifest.name, "Assessment");
+        assert_eq!(details.notes, "<b>x</b>");
+        let part = CapturePart {
+            name: "c-20261217-100000".into(),
+            from: "x".into(),
+            size: 1,
+            added: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            details.capture_path(&part),
+            core.workspaces
+                .dir_of(&id)
+                .join("captures")
+                .join("c-20261217-100000.pcap")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_save_names_its_device() {
+        let (_dir, core, _id, events) = fx();
+        handle(&core, WorkspaceCommand::Save { device: DEV.into() });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match events.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(Event::WorkspaceSaveFailed { device, error }) => {
+                    assert_eq!(device, DEV);
+                    assert_eq!(error.title, "Couldn't save to the workspace");
+                    break;
+                }
+                Ok(Event::Error(e)) => panic!("not named: {e:?}"),
+                _ => assert!(std::time::Instant::now() < deadline, "no answer"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsaved_now_counts_without_the_throttle() {
+        let (_dir, core, id, _events) = fx();
+        assert_eq!(unsaved_now(&core, DEV), None, "no workspace open");
+        let epoch = core.proxy.live_store().version().0;
+        core.open_workspaces
+            .open(&core.workspaces, DEV, &id, epoch)
+            .unwrap();
+        assert_eq!(unsaved_now(&core, DEV), Some(UnsavedCounts::default()));
     }
 }

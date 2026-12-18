@@ -5,6 +5,7 @@ use crate::certs_settings::CertNote;
 use crate::first_run::Progress;
 use crate::panels::certs::DeviceCertView;
 use crate::panels::traffic::ProxyStatus;
+use crate::panels::workspace::WorkspaceLink;
 use crate::reopen_dialog::ReopenDialog;
 use crate::widgets::{Message, truncate};
 use aemu_core::{
@@ -132,6 +133,10 @@ pub enum WindowEvent {
     Traffic(Event),
     /// For this device's Frida tab (no token is ever in it).
     Frida(String, FridaUpdate),
+    /// For every window's Workspace tab and close prompt (each takes what
+    /// is its own): a workspace's details, notes cut, unsaved counts, a
+    /// Save's outcome, or a new workspace list.
+    Workspace(Event),
 }
 
 /// What the core said about Frida on one device.
@@ -239,6 +244,11 @@ pub struct ViewState {
     /// The workspace and request number whose plan opens the reopen
     /// dialog when it comes.
     pub awaiting_plan: Option<(String, u64)>,
+    /// The workspace open on each device (by device id).
+    pub links: BTreeMap<String, WorkspaceLink>,
+    /// Saves that ended since the app last looked (`WorkspaceSaved` and
+    /// `WorkspaceSaveFailed`), for the quit prompt.
+    pub workspace_saves: Vec<Event>,
 }
 
 impl ViewState {
@@ -274,6 +284,8 @@ impl ViewState {
             want_workspaces: false,
             reopen: None,
             awaiting_plan: None,
+            links: BTreeMap::new(),
+            workspace_saves: vec![],
         }
     }
 
@@ -661,7 +673,17 @@ impl ViewState {
             Event::DeviceClock { .. } => {
                 self.window_events.push(WindowEvent::Traffic(event));
             }
-            Event::Workspaces(list) => self.workspaces = list,
+            Event::Workspaces(list) => {
+                // A rename shows in the device's header too.
+                for link in self.links.values_mut() {
+                    if let Some(w) = list.iter().find(|w| w.id == link.id && !w.damaged) {
+                        link.name.clone_from(&w.name);
+                    }
+                }
+                self.window_events
+                    .push(WindowEvent::Workspace(Event::Workspaces(list.clone())));
+                self.workspaces = list;
+            }
             // The name comes from the imported file: plain text, cut.
             Event::WorkspaceImported(report) => {
                 let name = crate::workspaces::plain(&report.name, aemu_core::MAX_WORKSPACE_NAME);
@@ -683,15 +705,25 @@ impl ViewState {
                     d.on_step(&id, &step, state);
                 }
             }
-            // Shown by the Workspace tab and the workspace dialogs (later
-            // tasks).
+            Event::WorkspaceOpened { device, id, name } => {
+                self.links.insert(device, WorkspaceLink { id, name });
+            }
+            Event::WorkspaceClosed { device } => {
+                self.links.remove(&device);
+            }
+            // A Save's outcome is for its window and for the quit prompt.
+            Event::WorkspaceSaved { .. } | Event::WorkspaceSaveFailed { .. } => {
+                self.workspace_saves.push(event.clone());
+                self.window_events.push(WindowEvent::Workspace(event));
+            }
+            // For the Workspace tabs (each takes its own).
             Event::WorkspaceNotes { .. }
-            | Event::WorkspaceSaved { .. }
             | Event::WorkspaceUnsaved { .. }
-            | Event::WorkspaceExportPreview { .. }
-            | Event::WorkspaceProgress { .. }
-            | Event::WorkspaceOpened { .. }
-            | Event::WorkspaceClosed { .. } => {}
+            | Event::WorkspaceDetails { .. } => {
+                self.window_events.push(WindowEvent::Workspace(event));
+            }
+            // Shown by the workspace dialogs (a later task).
+            Event::WorkspaceExportPreview { .. } | Event::WorkspaceProgress { .. } => {}
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];
@@ -1240,6 +1272,59 @@ mod tests {
         });
         assert!(s.awaiting_plan.is_none());
         assert_eq!(s.messages.len(), 2);
+    }
+
+    #[test]
+    fn workspace_links_and_saves_reach_the_windows_and_the_quit_prompt() {
+        let mut s = ViewState::new();
+        s.apply(Event::WorkspaceOpened {
+            device: "d".into(),
+            id: "0123456789abcdef".into(),
+            name: "Bank app".into(),
+        });
+        assert_eq!(s.links.get("d").map(|l| l.name.as_str()), Some("Bank app"));
+        // A rename in the list renames the header too.
+        let mut renamed = aemu_core::WorkspaceSummary {
+            id: "0123456789abcdef".into(),
+            name: "Bank app v2".into(),
+            device: None,
+            device_present: false,
+            open_on: Some("d".into()),
+            traffic_parts: 0,
+            captures: 0,
+            bytes: 0,
+            updated: None,
+            imported: false,
+            damaged: false,
+        };
+        s.apply(Event::Workspaces(vec![renamed.clone()]));
+        assert_eq!(s.links["d"].name, "Bank app v2");
+        renamed.damaged = true;
+        renamed.name = String::new();
+        s.apply(Event::Workspaces(vec![renamed]));
+        assert_eq!(
+            s.links["d"].name, "Bank app v2",
+            "a damaged entry has no name"
+        );
+        s.window_events.clear();
+        s.apply(Event::WorkspaceSaved {
+            device: "d".into(),
+            report: aemu_core::SaveReport::default(),
+        });
+        s.apply(Event::WorkspaceUnsaved {
+            device: "d".into(),
+            counts: aemu_core::UnsavedCounts::default(),
+        });
+        assert_eq!(s.workspace_saves.len(), 1, "only Save outcomes");
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [
+                WindowEvent::Workspace(Event::WorkspaceSaved { .. }),
+                WindowEvent::Workspace(Event::WorkspaceUnsaved { .. }),
+            ]
+        ));
+        s.apply(Event::WorkspaceClosed { device: "d".into() });
+        assert!(s.links.is_empty());
     }
 
     #[test]

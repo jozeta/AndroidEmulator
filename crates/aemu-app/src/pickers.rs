@@ -53,6 +53,9 @@ pub enum Pick {
     /// back to the tab; the core reads and checks the file (size, regular
     /// file) when a run starts.
     PayloadFile { tab: u64 },
+    /// A traffic recording to add to workspace `id` (its Workspace tab's
+    /// "Add traffic file…").
+    WorkspaceTrafficFile { id: String },
 }
 
 impl Pick {
@@ -115,6 +118,11 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .map(|p| vec![p]),
         Pick::PayloadFile { .. } => dialog
             .set_title("Load payload file")
+            .pick_file()
+            .map(|p| vec![p]),
+        Pick::WorkspaceTrafficFile { .. } => dialog
+            .set_title("Add traffic file")
+            .add_filter("Traffic recording", &["aemutraffic"])
             .pick_file()
             .map(|p| vec![p]),
     };
@@ -248,6 +256,17 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
         Pick::AnalyzeApk => vec![],
         // The chosen path goes to the tab (`payload_file`), not to a command.
         Pick::PayloadFile { .. } => vec![],
+        // The core checks the file (a plain session file within its caps).
+        Pick::WorkspaceTrafficFile { id } => paths
+            .into_iter()
+            .take(1)
+            .map(|src| {
+                Command::Workspace(WorkspaceCommand::AddTrafficFile {
+                    id: id.clone(),
+                    src,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -287,6 +306,21 @@ mod tests {
         assert_eq!(analyze_apk(&Pick::AnalyzeApk, &[]), None, "cancelled");
         assert_eq!(analyze_apk(&Pick::Apks, &paths), None);
         assert!(commands_for("d", &Pick::AnalyzeApk, paths).is_empty());
+    }
+
+    #[test]
+    fn added_traffic_file_goes_to_its_workspace() {
+        let pick = Pick::WorkspaceTrafficFile {
+            id: "0123456789abcdef".into(),
+        };
+        assert!(!pick.is_traffic());
+        assert!(commands_for("d", &pick, vec![]).is_empty(), "cancelled");
+        let out = commands_for("d", &pick, vec![PathBuf::from("a.aemutraffic")]);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Workspace(WorkspaceCommand::AddTrafficFile { id, src })]
+                if id == "0123456789abcdef" && src == Path::new("a.aemutraffic")
+        ));
     }
 
     #[test]

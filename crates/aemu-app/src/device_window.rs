@@ -9,6 +9,7 @@
 //! while the lock is held and sent after it is released.
 
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
+use crate::panels::workspace::{self, ClosePrompt, PromptStep, TabRequest, WorkspaceLink};
 use crate::panels::{
     self, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, Tools, drop_commands, plan_drop,
     window_size_with_panel,
@@ -491,6 +492,12 @@ pub fn hand_off_window_events(
                     repaint.push(w.viewport());
                 }
             }
+            WindowEvent::Workspace(event) => {
+                for w in windows.values().filter(|w| !w.is_closed()) {
+                    w.workspace_event(&event);
+                    repaint.push(w.viewport());
+                }
+            }
             WindowEvent::Frida(id, update) => {
                 if let Some(w) = windows.get(&id).filter(|w| !w.is_closed()) {
                     w.frida_event(update);
@@ -628,7 +635,23 @@ pub struct WindowState {
     /// Saves the device's view settings a second after they change, and
     /// at once when the window closes; `None` in tests without a store.
     ui_saver: Option<aemu_core::UiStateSaver>,
+    /// Counts the device's unsaved flows now (the close prompt); `None`
+    /// in tests that don't set one.
+    unsaved_probe: Option<UnsavedProbe>,
+    /// The close waits for the workspace's Save, or for the user's choice
+    /// about its unsaved flows (`asking_close` is set meanwhile).
+    close_prompt: Option<ClosePrompt>,
+    /// The workspace's Save of a "Save and close" ended: the close goes on
+    /// in the next pass.
+    close_after_workspace: bool,
+    /// The Workspace tab asked for the New workspace dialog for this
+    /// device (the app opens it).
+    new_workspace_requested: bool,
 }
+
+/// Counts a device's unsaved flows, traces and captures now (the core's
+/// `UnsavedProbe` in the app).
+pub type UnsavedProbe = Arc<dyn Fn(&str) -> Option<aemu_core::UnsavedCounts> + Send + Sync>;
 
 /// The panel's contents sliding in from behind the toolbar.
 #[derive(Debug, Clone, Copy)]
@@ -738,6 +761,10 @@ impl DeviceWindow {
                 panel_dirty: None,
                 grip: None,
                 ui_saver: None,
+                unsaved_probe: None,
+                close_prompt: None,
+                close_after_workspace: false,
+                new_workspace_requested: false,
             })),
         }
     }
@@ -760,6 +787,54 @@ impl DeviceWindow {
             st.shared_width = Some(cell);
         }
         self
+    }
+
+    /// Counts the device's unsaved flows with `probe` when the window is
+    /// closed (never the last `WorkspaceUnsaved`, which may be stale).
+    pub fn with_unsaved_probe(self, probe: UnsavedProbe) -> Self {
+        lock(&self.state).unsaved_probe = Some(probe);
+        self
+    }
+
+    /// The workspace open on the device now; true if the window must
+    /// redraw.
+    pub fn set_workspace_link(&self, link: Option<WorkspaceLink>) -> bool {
+        let mut st = lock(&self.state);
+        if st.tools.workspace.link == link {
+            return false;
+        }
+        st.tools.workspace.set_link(link);
+        true
+    }
+
+    /// A workspace event for the Workspace tab and the close prompt.
+    pub fn workspace_event(&self, event: &aemu_core::Event) {
+        let mut st = lock(&self.state);
+        st.tools.workspace.on_event(event);
+        let id = st.device.id.clone();
+        if let Some(p) = &mut st.close_prompt {
+            match p.on_event(&id, event) {
+                PromptStep::Proceed => {
+                    st.close_prompt = None;
+                    st.close_after_workspace = true;
+                }
+                PromptStep::Stay | PromptStep::Cancelled => {}
+            }
+        }
+    }
+
+    /// Whether the Workspace tab asked for the New workspace dialog for
+    /// this device since the last call.
+    pub fn take_new_workspace_request(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).new_workspace_requested)
+    }
+
+    /// The notes' waiting change, as a command to send now (the window
+    /// goes away, the app quits).
+    pub fn flush_notes(&self) -> Vec<Command> {
+        let mut st = lock(&self.state);
+        st.tools.workspace.saver.flush();
+        st.tools.workspace.saver.take_commands()
     }
 
     /// Reads the Frida traces from `source` (the core's trace store).
@@ -1156,6 +1231,8 @@ fn flush_ui(st: &mut WindowState) {
 
 fn close_window(ctx: &Context, st: &mut WindowState) {
     flush_ui(st);
+    // The notes' waiting change is sent at the end of this pass.
+    st.tools.workspace.saver.flush();
     st.closed = true;
     ctx.request_repaint_of(ViewportId::ROOT);
 }
@@ -1167,13 +1244,28 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
         st.monitor = Some(m);
     }
+    if std::mem::take(&mut st.close_after_workspace) {
+        continue_close(&ctx, st);
+    }
     if ctx.input(|i| i.viewport().close_requested()) {
-        if close_needs_confirmation(&st.device.state) {
+        if st.asking_close {
+            // A prompt shows already.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if let Some(prompt) = workspace_close_prompt(id, st) {
+            // Counted now: unsaved flows are never lost without asking.
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            st.close_prompt = Some(prompt);
+            st.asking_close = true;
+        } else if close_needs_confirmation(&st.device.state) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             st.asking_close = true;
         } else {
             close_window(&ctx, st);
         }
+    }
+    st.tools.workspace.device = id.to_owned();
+    if let Some(due) = st.tools.workspace.poll(std::time::Instant::now(), out) {
+        ctx.request_repaint_after(due);
     }
     // Shortcuts first, so their keys reach neither a widget nor the device.
     // A focused text field keeps its own ⌘ keys.
@@ -1346,6 +1438,57 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     if st.asking_close {
         close_dialog(&ctx, id, st, out);
     }
+    for request in st.tools.take_window_requests() {
+        match request {
+            TabRequest::NewFromDevice => {
+                st.new_workspace_requested = true;
+                show_library(&ctx, st);
+            }
+            TabRequest::OpenLibrary => show_library(&ctx, st),
+            _ => {}
+        }
+    }
+    out.extend(st.tools.workspace.saver.take_commands());
+}
+
+/// The prompt a close needs when the workspace open on the device would
+/// lose flows (counted now, never from the last `WorkspaceUnsaved`).
+fn workspace_close_prompt(id: &str, st: &WindowState) -> Option<ClosePrompt> {
+    let link = st.tools.workspace.link.as_ref()?;
+    let counts = st.unsaved_probe.as_ref().and_then(|probe| probe(id));
+    ClosePrompt::for_counts(Some(link), counts)
+}
+
+/// The Close button of a stopped or failed device: the workspace's
+/// unsaved flows are asked about first.
+fn close_stopped(ctx: &Context, id: &str, st: &mut WindowState) {
+    match workspace_close_prompt(id, st) {
+        Some(prompt) => {
+            st.close_prompt = Some(prompt);
+            st.asking_close = true;
+        }
+        None => close_window(ctx, st),
+    }
+}
+
+/// The close goes on after the workspace prompt: the device's question
+/// while it runs, else the window closes.
+fn continue_close(ctx: &Context, st: &mut WindowState) {
+    if close_needs_confirmation(&st.device.state) {
+        st.asking_close = true;
+    } else {
+        st.asking_close = false;
+        close_window(ctx, st);
+    }
+}
+
+/// Shows the library (closing it may have hidden it).
+fn show_library(ctx: &Context, st: &mut WindowState) {
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    st.library_shown = true;
+    ctx.request_repaint_of(ViewportId::ROOT);
 }
 
 /// Uploads a new frame into the window's texture. The window's shape
@@ -1469,14 +1612,7 @@ fn run_tool(
             }
         }
         ToolAction::Send(command) => out.push(*command),
-        ToolAction::ShowLibrary => {
-            // Visible: closing the library may have hidden it.
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
-            st.library_shown = true;
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
+        ToolAction::ShowLibrary => show_library(ctx, st),
         // A click toggles the popup itself (it is the popup's button).
         ToolAction::ToggleSnapshots => st.toggle_snapshots |= from_key,
         // The picker opens once the window's lock is released (`show`).
@@ -2480,7 +2616,7 @@ fn status_ui(ui: &mut Ui, id: &str, st: &mut WindowState, p: &Palette, out: &mut
                     out.push(crate::library::start_command(id, true));
                 }
                 if ui.button("Close").clicked() {
-                    close_window(&ctx, st);
+                    close_stopped(&ctx, id, st);
                 }
             }
             RunState::Failed(reason) => {
@@ -2499,7 +2635,7 @@ fn status_ui(ui: &mut Ui, id: &str, st: &mut WindowState, p: &Palette, out: &mut
                 }
                 ui.add_space(8.0);
                 if ui.button("Close").clicked() {
-                    close_window(&ctx, st);
+                    close_stopped(&ctx, id, st);
                 }
             }
             RunState::Running => {}
@@ -2508,6 +2644,23 @@ fn status_ui(ui: &mut Ui, id: &str, st: &mut WindowState, p: &Palette, out: &mut
 }
 
 fn close_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    if let Some(prompt) = &mut st.close_prompt {
+        let Some(choice) = workspace::close_prompt_ui(ctx, id, prompt) else {
+            return;
+        };
+        match prompt.choose(choice, id, out) {
+            PromptStep::Stay => {}
+            PromptStep::Proceed => {
+                st.close_prompt = None;
+                continue_close(ctx, st);
+            }
+            PromptStep::Cancelled => {
+                st.close_prompt = None;
+                st.asking_close = false;
+            }
+        }
+        return;
+    }
     let mut choice = None;
     let modal = Modal::new(Id::unique(("stop-device", id))).show(ctx, |ui| {
         ui.set_max_width(360.0);
@@ -2547,7 +2700,7 @@ fn close_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Com
 mod tests {
     use super::*;
     use crate::panels::PanelKind;
-    use aemu_core::{DeviceKind, FormFactor, ToolCommand};
+    use aemu_core::{DeviceKind, FormFactor, ToolCommand, WorkspaceCommand};
 
     #[test]
     fn key_mapping_basics() {
@@ -2830,6 +2983,177 @@ mod tests {
         assert_eq!(wheel_units(vec2(10_000.0, -10_000.0)), (1200, -1200));
         assert_eq!(wheel_units(Vec2::ZERO), (0, 0));
         assert_eq!(wheel_units(vec2(0.1, -0.1)), (0, 0));
+    }
+
+    /// A window of device `d` (stopped) with workspace "Bank app" open
+    /// and `flows` unsaved, counted by its probe (which counts the calls).
+    fn linked_window(flows: usize) -> (DeviceWindow, Arc<Mutex<usize>>) {
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let probe: UnsavedProbe = Arc::new(move |device: &str| {
+            assert_eq!(device, "d");
+            *counted.lock().unwrap() += 1;
+            Some(aemu_core::UnsavedCounts {
+                flows,
+                ..Default::default()
+            })
+        });
+        let w = DeviceWindow::new(device("d", RunState::Stopped), None).with_unsaved_probe(probe);
+        assert!(w.set_workspace_link(Some(WorkspaceLink {
+            id: "0123456789abcdef".into(),
+            name: "Bank app".into(),
+        })));
+        (w, calls)
+    }
+
+    /// One pass in which the system asks to close the window.
+    fn close_pass(ctx: &Context, w: &DeviceWindow) -> (Vec<Command>, egui::FullOutput) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+            ..Default::default()
+        };
+        let vp = input.viewports.entry(ViewportId::ROOT).or_default();
+        vp.focused = Some(true);
+        vp.events.push(egui::ViewportEvent::Close);
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+        output.textures_delta.clear();
+        (out, output)
+    }
+
+    fn cancels_close(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .values()
+            .any(|v| v.commands.contains(&ViewportCommand::CancelClose))
+    }
+
+    #[test]
+    fn close_with_unsaved_asks() {
+        let ctx = Context::default();
+        let (w, calls) = linked_window(3);
+        // A stale count in the tab says nothing: the probe is asked.
+        w.workspace_event(&aemu_core::Event::WorkspaceUnsaved {
+            device: "d".into(),
+            counts: aemu_core::UnsavedCounts::default(),
+        });
+        let (out, output) = close_pass(&ctx, &w);
+        assert!(cancels_close(&output));
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!w.is_closed());
+        {
+            let st = lock(&w.state);
+            assert!(st.asking_close);
+            assert_eq!(st.close_prompt.as_ref().map(|p| p.flows), Some(3));
+        }
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::Save { .. })))
+        );
+        // Nothing unsaved: a stopped device's window just closes.
+        let ctx = Context::default();
+        let (w, _) = linked_window(0);
+        let (_, output) = close_pass(&ctx, &w);
+        assert!(!cancels_close(&output));
+        assert!(w.is_closed());
+        // Close without saving: the window goes.
+        let ctx = Context::default();
+        let (w, _) = linked_window(3);
+        close_pass(&ctx, &w);
+        crate::workspaces::testing::click(&ctx, workspace::CLOSE_WITHOUT_SAVING, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(w.is_closed());
+        // Cancel: it stays, and asks again next time.
+        let ctx = Context::default();
+        let (w, calls) = linked_window(3);
+        close_pass(&ctx, &w);
+        crate::workspaces::testing::click(&ctx, workspace::CANCEL, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        assert!(!w.is_closed());
+        assert!(lock(&w.state).close_prompt.is_none());
+        close_pass(&ctx, &w);
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn save_and_close_waits_for_saved() {
+        let ctx = Context::default();
+        let (w, _) = linked_window(3);
+        close_pass(&ctx, &w);
+        let mut sent = vec![];
+        crate::workspaces::testing::click(&ctx, workspace::SAVE_AND_CLOSE, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut sent);
+        });
+        assert!(
+            sent.iter().any(
+                |c| matches!(c, Command::Workspace(WorkspaceCommand::Save { device }) if device == "d")
+            ),
+            "{sent:?}"
+        );
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_closed(), "waits for the Save");
+        // A failed Save keeps the window, with the error.
+        w.workspace_event(&aemu_core::Event::WorkspaceSaveFailed {
+            device: "d".into(),
+            error: aemu_core::UserError {
+                title: "Couldn't save to the workspace".into(),
+                next_step: "Not enough free space".into(),
+                details: String::new(),
+            },
+        });
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_closed());
+        assert!(
+            lock(&w.state)
+                .close_prompt
+                .as_ref()
+                .and_then(|p| p.error.clone())
+                .is_some()
+        );
+        // Saved: the window closes.
+        crate::workspaces::testing::click(&ctx, workspace::SAVE_AND_CLOSE, |ui| {
+            draw(ui, "d", &mut lock(&w.state), &mut vec![]);
+        });
+        w.workspace_event(&aemu_core::Event::WorkspaceSaved {
+            device: "other".into(),
+            report: aemu_core::SaveReport::default(),
+        });
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_closed(), "another device's Save");
+        w.workspace_event(&aemu_core::Event::WorkspaceSaved {
+            device: "d".into(),
+            report: aemu_core::SaveReport::default(),
+        });
+        pass(&ctx, &w, vec![]);
+        assert!(w.is_closed());
+    }
+
+    #[test]
+    fn notes_flush_when_the_window_closes() {
+        let ctx = Context::default();
+        let (w, _) = linked_window(0);
+        w.workspace_event(&aemu_core::Event::WorkspaceDetails {
+            id: "0123456789abcdef".into(),
+            details: Box::new(crate::panels::workspace::tests::details()),
+        });
+        lock(&w.state).tools.workspace.notes.push_str(" typed");
+        let out = pass(&ctx, &w, vec![]);
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SetNotes { .. }))),
+            "waits a second"
+        );
+        let (out, _) = close_pass(&ctx, &w);
+        assert!(w.is_closed());
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetNotes { text, .. }) if text == "first line typed"
+            )),
+            "{out:?}"
+        );
     }
 
     #[test]

@@ -251,6 +251,37 @@ device…** (the new-device wizard with its kind, profile, Android version and A
 opens only its saved traffic. While the steps run, each row shows how it went (a skipped step says
 why); the device's window opens once it has started, and **Close** appears when all are done.
 
+**Save traffic to a workspace.** While a workspace is open on a device, the developer panel shows
+"Workspace: Bank app · 120 flows not saved" above its tabs, with **Save**, and the **Workspace** tab
+(the last tab) has the same **Save** with what isn't saved yet. Traffic, traces and captures are
+saved only when you click Save: each Save writes one new traffic recording with this device's flows
+since the last Save and its Frida traces not saved yet, and copies its finished captures made since
+the workspace was created (at most 64). Nothing new means nothing is written. Flows still streaming,
+traces still recording and captures still being written are left for the next Save, and the result
+says so ("1 trace still recording stays unsaved", "2 captures didn't fit (at most 64)"). Under
+**Traffic**, each recording shows when it was saved, its flows and traces as recorded in the file,
+and its size, with **Open read-only** (the Traffic tab shows it as an opened session) and
+**Remove…**. Under **Captures**, each capture shows the file it came from and its size, with
+**Summary** (the Traffic tab's Raw capture section shows it), **Show in Finder / Explorer** and
+**Remove…**. Closing the device window, or quitting, with unsaved flows asks first: **Save and close**
+(or **Save and quit**) waits for the Save and stays open with the error if it fails; **Close without
+saving** (or **Quit without saving**) and **Cancel** do what they say. Without a workspace, the tab
+offers **New workspace from this device…** and **Open a workspace…** (the library). **Advanced**
+(collapsed) lists the settings the workspace recorded (device, start snapshot, certificate, proxy,
+rules, Intercept), **Add traffic file…** (adds a `.aemutraffic` file as a recording, after checking
+it), and **Close workspace** (ends its link to this device; the workspace stays in the library).
+
+**Keep notes.** The Workspace tab's **Notes** field is plain text, saved a second after you stop
+typing and when the window closes. It is never rendered: `<b>` or `# heading` stay as you typed
+them. Notes are limited to 256 KiB; text past that is cut, and the field says so.
+
+**Run a saved Frida plan.** Run Unpin or Trace on apps in the Frida tab, then choose **Update scripts
+from current** under the Workspace tab's **Advanced**: the workspace records your Match & Replace
+rules, your Intercept settings and, for each app you ran (the 16 most recent), whether you unpinned it
+and which presets you traced. Under **Frida plan**, each app has **Run unpin** and **Run trace**
+(which starts the app). They are off on Play Store devices, on a stopped device and before Frida is
+downloaded, with the Frida tab's reason shown under them. Nothing runs until you click.
+
 **Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
 chip with the package name appears next to the tabs (the x clears it; hover shows what it scopes),
 and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store

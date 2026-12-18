@@ -424,6 +424,27 @@ impl FridaTab {
             .map_or(ServerHealth::Stopped, |v| v.server.clone())
     }
 
+    /// Whether a workspace's Frida plan can run on this device now, or
+    /// why not (the reasons this tab gives).
+    pub fn plan_availability(&self, device: DeviceKind, running: bool) -> Result<(), String> {
+        if device == DeviceKind::PlayStore {
+            return Err(FRIDA_NEEDS_ROOT.to_owned());
+        }
+        if !running {
+            return Err("Start the device first".to_owned());
+        }
+        if let Some(Err(why)) = self.view.as_ref().map(|v| &v.support) {
+            return Err(plain(why, ERROR_CHARS));
+        }
+        if !self.installed() {
+            return Err(format!("{NOT_DOWNLOADED} (in the Frida tab)"));
+        }
+        if self.active_runs() >= MAX_RUNS_PER_DEVICE {
+            return Err(TOO_MANY.to_owned());
+        }
+        Ok(())
+    }
+
     /// Whether Unpin and Trace can be used, or why not.
     fn run_availability(&self) -> Availability {
         if !self.installed() {

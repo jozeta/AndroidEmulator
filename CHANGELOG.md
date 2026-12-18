@@ -19,6 +19,20 @@ All notable changes to AndroidEmulator are listed here, newest first.
   another device of its kind, **Create a matching device…** or **Open without a device**. Each step
   then shows how it went, and the device's window opens once it has started. Match & Replace,
   Intercept and Remove HSTS stay off.
+- A **Workspace** tab in the device window, and a "Workspace: Bank app · 120 flows not saved · Save"
+  line above the tabs while a workspace is open on the device. **Save** writes the device's new
+  flows and Frida traces as one traffic recording and copies its finished captures; what it leaves for
+  later (flows still streaming, traces still recording, captures still written or over the 64-capture
+  limit) is said plainly. The tab lists the workspace's recordings (**Open read-only**, **Remove…**)
+  and captures (**Summary** in the Traffic tab's capture view, **Show in Finder / Explorer**,
+  **Remove…**), plain-text **Notes** saved a second after the last edit (never rendered, at most
+  256 KiB), and the **Frida plan** with **Run unpin** and **Run trace** (off with the Frida tab's
+  reason). **Advanced** holds the recorded settings, **Update scripts from current**, **Add traffic
+  file…** and **Close workspace**. Without a workspace the tab offers **New workspace from this
+  device…** and **Open a workspace…**.
+- Closing a device window or quitting with unsaved flows in a workspace asks first: **Save and
+  close** / **Save and quit** (waits for the Save; an error keeps the window or stops the quit),
+  **Close without saving** / **Quit without saving**, or **Cancel**. The count is taken at that moment.
 - A right-click menu on every process (table and tree; the click also selects the row):
   **Properties…**, **Go to ▸** Executable, Working directory and App data folder (the Files tab opens
   there, with the executable selected), **Copy ▸** PID, Name and Command line, **Show in Logcat**,
