@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use aemu_proxy::FlowId;
 
-use super::{HighlightWord, Highlighter, MAX_MATCH_TEXT, WordKey};
+use super::{HighlightWord, Highlighter, MAX_MATCH_TEXT, WordHit, WordKey};
 use crate::RunId;
 use crate::sanitize_line;
 use crate::secrets::{REDACTED, redact_secrets, redaction_ranges};
@@ -416,8 +416,22 @@ impl MatchList {
         text: &str,
         target: impl Fn() -> JumpTarget,
     ) {
-        let hits = hl.word_hits(text);
-        if hits.is_empty() {
+        self.add_hits(source, time, text, &hl.word_hits(text), &[], target);
+    }
+
+    /// As [`add_text`](Self::add_text), from `hits` found in `text` already
+    /// ([`Highlighter::marks_and_hits`]), leaving out the words in `except`.
+    pub fn add_hits(
+        &mut self,
+        source: HighlightSource,
+        time: &str,
+        text: &str,
+        hits: &[WordHit],
+        except: &[WordKey],
+        target: impl Fn() -> JumpTarget,
+    ) {
+        let mut hits = hits.iter().filter(|h| !except.contains(&h.key)).peekable();
+        if hits.peek().is_none() {
             return;
         }
         // One scan for the secrets of the text serves every word's snippet.
@@ -427,7 +441,7 @@ impl MatchList {
                 word: hit.key,
                 source,
                 time: time.to_string(),
-                snippet: Snippet::of_with(text, hit.first, &secrets),
+                snippet: Snippet::of_with(text, hit.first.clone(), &secrets),
                 hits: hit.hits,
                 capped: hit.capped,
                 target: target(),
@@ -453,6 +467,25 @@ impl MatchList {
     /// Drops every entry of one source (a refreshed list replaces them).
     pub fn clear_source(&mut self, source: HighlightSource) {
         self.buckets.retain(|(_, s), _| *s != source);
+    }
+
+    /// Walks one word's entries of one source oldest first and gives each
+    /// the time `time` returns (`None` keeps its own), cleaned as
+    /// [`push`](Self::push) cleans it.
+    pub fn retime(
+        &mut self,
+        word: WordKey,
+        source: HighlightSource,
+        mut time: impl FnMut(&MatchEntry) -> Option<String>,
+    ) {
+        let Some(bucket) = self.buckets.get_mut(&(word, source)) else {
+            return;
+        };
+        for e in &mut bucket.entries {
+            if let Some(t) = time(e) {
+                e.time = cut(sanitize_line(&t, false), MAX_TIME_CHARS);
+            }
+        }
     }
 
     /// Keeps only the words in `keys`.
@@ -1157,6 +1190,91 @@ mod tests {
         let shown = s.shown(false);
         assert!(!shown.text.contains("AKIA"), "{}", shown.text);
         assert_eq!(shown.text.get(shown.mark.unwrap()), Some("NEEDLE"));
+    }
+
+    #[test]
+    fn add_hits_lists_as_add_text_does_with_one_scan_leaving_out_except() {
+        let text = format!("{SECRET}{} alpha {} beta", "c".repeat(200), "d".repeat(300));
+        let (hl, _) = Highlighter::compile(&[word("alpha"), word("beta")], 1);
+        let mut by_text = MatchList::default();
+        by_text.add_text(&hl, HighlightSource::Adb, "t", &text, || JumpTarget::Adb);
+        let (_, hits) = hl.marks_and_hits(&text);
+        let mut by_hits = MatchList::default();
+        reset_scans();
+        by_hits.add_hits(HighlightSource::Adb, "t", &text, &hits, &[], || {
+            JumpTarget::Adb
+        });
+        assert_eq!(scans().0, 1, "one scan for every word");
+        for w in ["alpha", "beta"] {
+            let a = &by_text
+                .bucket(word(w).key(), HighlightSource::Adb)
+                .unwrap()
+                .entries[0];
+            let b = &by_hits
+                .bucket(word(w).key(), HighlightSource::Adb)
+                .unwrap()
+                .entries[0];
+            assert_eq!(
+                (&a.snippet, a.hits, a.capped, &a.time),
+                (&b.snippet, b.hits, b.capped, &b.time),
+                "{w}"
+            );
+        }
+        let mut some = MatchList::default();
+        reset_scans();
+        some.add_hits(
+            HighlightSource::Adb,
+            "t",
+            &text,
+            &hits,
+            &[word("alpha").key(), word("beta").key()],
+            || JumpTarget::Adb,
+        );
+        assert_eq!(scans().0, 0, "nothing to list: no scan");
+        assert_eq!(some.added(), 0);
+        some.add_hits(
+            HighlightSource::Adb,
+            "t",
+            &text,
+            &hits,
+            &[word("alpha").key()],
+            || JumpTarget::Adb,
+        );
+        assert!(
+            some.bucket(word("alpha").key(), HighlightSource::Adb)
+                .is_none()
+        );
+        assert!(
+            some.bucket(word("beta").key(), HighlightSource::Adb)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn retime_walks_a_bucket_oldest_first_and_cleans_times() {
+        let w = word("line");
+        let mut list = MatchList::default();
+        for n in 0..3 {
+            list.push(entry(&w, HighlightSource::Shell, n));
+        }
+        let mut seen = Vec::new();
+        list.retime(w.key(), HighlightSource::Shell, |e| {
+            seen.push(e.time.clone());
+            (e.time != "12:00:01").then(|| format!("new\u{7}{}", "9".repeat(200)))
+        });
+        assert_eq!(seen, ["12:00:00", "12:00:01", "12:00:02"]);
+        let b = list.bucket(w.key(), HighlightSource::Shell).unwrap();
+        let clean = cut(
+            sanitize_line(&format!("new\u{7}{}", "9".repeat(200)), false),
+            MAX_TIME_CHARS,
+        );
+        let times: Vec<&str> = b.entries.iter().map(|e| e.time.as_str()).collect();
+        assert_eq!(times, [clean.as_str(), "12:00:01", clean.as_str()]);
+        // Another word or source: nothing happens.
+        list.retime(word("other").key(), HighlightSource::Shell, |_| {
+            panic!("no entries")
+        });
+        list.retime(w.key(), HighlightSource::Adb, |_| panic!("no entries"));
     }
 
     #[test]

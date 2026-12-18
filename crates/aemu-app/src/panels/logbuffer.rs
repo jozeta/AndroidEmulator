@@ -5,7 +5,6 @@
 //! filter. Log lines are untrusted device text: their tags and messages are
 //! made plain when they arrive (see [`super::text::sanitize`]).
 
-use super::highlights::list_marks;
 use super::logquery_bar::{ActiveFilter, FilterKey};
 use super::text::sanitize;
 use super::timeline::{LogMarker, MarkerKind};
@@ -439,15 +438,15 @@ fn match_row(row: &mut Row, hl: &Highlighter, matches: &mut MatchList, except: &
         .nth(ROW_LIMIT)
         .map_or(message.len(), |(i, _)| i);
     // One pass of the matcher serves the row and the list.
-    let all = hl.marks(message);
-    if row.line.tag != MARKER_TAG && !all.is_empty() {
+    let (all, hits) = hl.marks_and_hits(message);
+    if row.line.tag != MARKER_TAG && !hits.is_empty() {
         let seq = row.seq;
         let time = super::logcat::clock(&row.line.time);
-        list_marks(
-            matches,
-            hl,
-            (HighlightSource::Logcat, time),
-            (message, &all),
+        matches.add_hits(
+            HighlightSource::Logcat,
+            time,
+            message,
+            &hits,
             except,
             || JumpTarget::LogLine { seq },
         );

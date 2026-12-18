@@ -12,9 +12,9 @@ use std::fmt;
 use std::ops::Range;
 
 use aemu_core::{
-    Command, HighlightColor, HighlightSource, HighlightWord, Highlighter, HighlightsState,
-    JumpTarget, MAX_MARKS_PER_WORD, MAX_WORDS, Mark, MatchEntry, MatchList, PresetColor, Snippet,
-    WordKey, copy_text, redact_secrets, sanitize_line, word_problem,
+    Command, HighlightColor, HighlightSource, HighlightWord, HighlightsState, JumpTarget,
+    MAX_WORDS, MatchEntry, MatchList, PresetColor, WordKey, copy_text, redact_secrets,
+    sanitize_line, word_problem,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Button, Color32, Label, Layout, RichText, TextEdit, TextStyle, Ui, vec2};
@@ -47,46 +47,6 @@ pub const LINE_GONE: &str = "Gone: the line rotated out of the log";
 pub const LOGCAT_WHEN: &str = "Logcat: matched while the panel is open";
 /// What the status line says of the Shell's matches (decision 6).
 pub const SHELL_WHEN: &str = "Shell: matched when the output last changed";
-
-/// Lists `text`'s matches in `matches` from its `marks` (all of them, as
-/// `Highlighter::marks` gives them, so the text is matched once for the row
-/// and the list): one entry per word, leaving out the words in `except`
-/// (those it was listed for already).
-pub fn list_marks(
-    matches: &mut MatchList,
-    hl: &Highlighter,
-    (source, time): (HighlightSource, &str),
-    (text, marks): (&str, &[Mark]),
-    except: &[WordKey],
-    target: impl Fn() -> JumpTarget,
-) {
-    // Words in list order, each with its first match and its count.
-    let mut words: Vec<(u16, Range<usize>, usize)> = Vec::new();
-    for m in marks {
-        match words.iter_mut().find(|(w, _, _)| *w == m.word) {
-            Some((_, _, n)) => *n += 1,
-            None => words.push((m.word, m.range.clone(), 1)),
-        }
-    }
-    words.sort_by_key(|(w, _, _)| *w);
-    for (word, first, n) in words {
-        let Some(key) = hl.key(word) else {
-            continue;
-        };
-        if except.contains(&key) {
-            continue;
-        }
-        matches.push(MatchEntry {
-            word: key,
-            source,
-            time: time.to_string(),
-            snippet: Snippet::of(text, first),
-            hits: u32::try_from(n).unwrap_or(u32::MAX),
-            capped: n >= MAX_MARKS_PER_WORD,
-            target: target(),
-        });
-    }
-}
 
 /// This computer's time of day now, `HH:MM:SS` (the time of a match in
 /// output that has none of its own).
@@ -947,19 +907,21 @@ mod tests {
 
     #[test]
     fn listing_from_marks_matches_listing_the_text() {
-        let words = [word("pass"), word("e"), word("zz")];
+        let words = [word("pass"), word("e"), word("zz"), word("q")];
         let (hl, _) = Highlighter::compile(&words, 1);
+        // `q` matches exactly as often as a word is scanned for: not capped.
         let text = format!(
-            "the password=hunter2hunter2 passes {} end", // secret-scan:allow
-            "e".repeat(300)
+            "the password=hunter2hunter2 passes {} end {}", // secret-scan:allow
+            "e".repeat(300),
+            "q ".repeat(aemu_core::MAX_MARKS_PER_WORD)
         );
         let target = || JumpTarget::Adb;
         let mut by_text = MatchList::default();
         by_text.add_text(&hl, HighlightSource::Adb, "t", &text, target);
         let mut by_marks = MatchList::default();
-        let marks = hl.marks(&text);
-        let at = (HighlightSource::Adb, "t");
-        list_marks(&mut by_marks, &hl, at, (&text, &marks), &[], target);
+        let (_, hits) = hl.marks_and_hits(&text);
+        let at = HighlightSource::Adb;
+        by_marks.add_hits(at, "t", &text, &hits, &[], target);
         for w in &words {
             let a = by_text.bucket(w.key(), HighlightSource::Adb);
             let b = by_marks.bucket(w.key(), HighlightSource::Adb);
@@ -975,14 +937,7 @@ mod tests {
         }
         // A word listed before is left out.
         let mut some = MatchList::default();
-        list_marks(
-            &mut some,
-            &hl,
-            at,
-            (&text, &marks),
-            &[words[1].key()],
-            target,
-        );
+        some.add_hits(at, "t", &text, &hits, &[words[1].key()], target);
         assert!(some.bucket(words[1].key(), HighlightSource::Adb).is_none());
         assert!(some.bucket(words[0].key(), HighlightSource::Adb).is_some());
     }

@@ -27,11 +27,10 @@ use crate::theme;
 use crate::widgets::muted;
 use aemu_core::{
     Command, DeviceKind, HighlightSource, Highlighter, History, HistoryOp, JumpTarget,
-    MAX_MATCH_TEXT, MAX_SHELLS, MatchEntry, MatchList, ShellId, Snippet, ToolCommand, UserError,
-    WordKey,
+    MAX_MATCH_TEXT, MAX_SHELLS, MatchList, ShellId, ToolCommand, UserError, WordKey,
 };
 use egui::{Event, EventFilter, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// The terminal's font size.
@@ -804,13 +803,13 @@ struct Building {
     /// The start of a line that wraps into rows not read yet.
     pending: String,
     list: MatchList,
-    /// The times of the shown listing's entries by word and snippet: a
-    /// match listed before keeps its time and doesn't count as new.
-    before: HashMap<(WordKey, String), Vec<String>>,
+    /// The times of the shown listing's kept entries by word and snippet,
+    /// oldest first: a match listed before keeps its time.
+    before: HashMap<(WordKey, String), VecDeque<String>>,
+    /// The shown listing's matches per word, those that fell off included.
+    totals_before: HashMap<WordKey, u64>,
     /// The time a new match gets.
     now: String,
-    /// Matches the shown listing didn't have.
-    new: u64,
 }
 
 impl std::fmt::Debug for Building {
@@ -819,21 +818,22 @@ impl std::fmt::Debug for Building {
         f.debug_struct("Building")
             .field("reader", &self.reader)
             .field("list", &self.list)
-            .field("new", &self.new)
             .finish_non_exhaustive()
     }
 }
 
 impl Building {
     fn new(terminal: &Terminal, generation: u64, shown: &MatchList, hl: &Highlighter) -> Self {
-        let mut before: HashMap<(WordKey, String), Vec<String>> = HashMap::new();
+        let mut before: HashMap<(WordKey, String), VecDeque<String>> = HashMap::new();
+        let mut totals_before = HashMap::new();
         for word in hl.keys() {
+            totals_before.insert(word, shown.total(word));
             if let Some(b) = shown.bucket(word, HighlightSource::Shell) {
                 for e in &b.entries {
                     before
                         .entry((word, e.snippet.shown(true).text))
                         .or_default()
-                        .push(e.time.clone());
+                        .push_back(e.time.clone());
                 }
             }
         }
@@ -844,8 +844,8 @@ impl Building {
             pending: String::new(),
             list: MatchList::default(),
             before,
+            totals_before,
             now: clock_now(),
-            new: 0,
         }
     }
 
@@ -879,26 +879,35 @@ impl Building {
         if text.is_empty() {
             return;
         }
-        for hit in hl.word_hits(text) {
-            let snippet = Snippet::of(text, hit.first);
-            let id = (hit.key, snippet.shown(true).text);
-            let time = match self.before.get_mut(&id).and_then(Vec::pop) {
-                Some(time) => time,
-                None => {
-                    self.new += 1;
-                    self.now.clone()
-                }
-            };
-            self.list.push(MatchEntry {
-                word: hit.key,
-                source: HighlightSource::Shell,
-                time,
-                snippet,
-                hits: hit.hits,
-                capped: hit.capped,
-                target: JumpTarget::Shell,
+        self.list
+            .add_text(hl, HighlightSource::Shell, &self.now, text, || {
+                JumpTarget::Shell
             });
+    }
+
+    /// The finished listing, and how many of its matches are new: those
+    /// kept that the shown listing didn't have, or as many as the total
+    /// grew by when more than that (new matches past the kept ones). A kept
+    /// match the shown listing had gets its time back, oldest first.
+    fn finish(mut self, hl: &Highlighter) -> (MatchList, u64) {
+        let mut new = 0u64;
+        for word in hl.keys() {
+            let mut kept_new = 0u64;
+            let before = &mut self.before;
+            self.list.retime(word, HighlightSource::Shell, |e| {
+                let old = before
+                    .get_mut(&(word, e.snippet.shown(true).text))
+                    .and_then(VecDeque::pop_front);
+                if old.is_none() {
+                    kept_new += 1;
+                }
+                old
+            });
+            let total_before = self.totals_before.get(&word).copied().unwrap_or(0);
+            let grew = self.list.total(word).saturating_sub(total_before);
+            new = new.saturating_add(kept_new.max(grew));
         }
+        (self.list, new)
     }
 }
 
@@ -1036,9 +1045,11 @@ impl ShellView {
             self.last_work += used;
             if b.reader.is_done() {
                 if let Some(b) = l.building.take() {
-                    self.added = self.added.saturating_add(b.new);
-                    l.shown = b.list;
-                    l.made = Some((b.key, generation, now));
+                    let made = b.key;
+                    let (list, new) = b.finish(&hl);
+                    self.added = self.added.saturating_add(new);
+                    l.shown = list;
+                    l.made = Some((made, generation, now));
                 }
             } else {
                 state = Refresh::Working;
@@ -1052,17 +1063,18 @@ impl ShellView {
         self.sessions.iter().map(|t| &t.listing.shown).collect()
     }
 
-    /// Gives every listed match the time `time` (tests).
+    /// Gives each session's listed matches the times `time` makes from
+    /// their place in their word's list, oldest first (tests).
     #[cfg(test)]
-    fn retime_for_test(&mut self, time: &str) {
+    fn retime_for_test(&mut self, time: impl Fn(usize) -> String) {
         let Some(hl) = self.hl.clone() else { return };
         for t in &mut self.sessions {
             let mut list = MatchList::default();
             for key in hl.keys() {
                 if let Some(b) = t.listing.shown.bucket(key, HighlightSource::Shell) {
-                    for e in &b.entries {
+                    for (i, e) in b.entries.iter().enumerate() {
                         let mut e = e.clone();
-                        e.time = time.to_string();
+                        e.time = time(i);
                         list.push(e);
                     }
                 }
@@ -2466,13 +2478,53 @@ mod tests {
         while v.refresh_highlights(10.0) == Refresh::Working {}
         let first = times(&v, &h, 0);
         // The time a listing gives is the clock's; mark the old one.
-        v.retime_for_test("old");
+        v.retime_for_test(|_| "old".into());
         v.active_mut().terminal.process(b"apple two\r\n");
         while v.refresh_highlights(12.0) == Refresh::Working {}
         let now = times(&v, &h, 0);
         assert_eq!(now.len(), 2);
         assert_eq!(now[0], "old", "{first:?} -> {now:?}");
         assert_ne!(now[1], "old");
+    }
+
+    #[test]
+    fn relisting_past_the_kept_matches_counts_only_new_ones() {
+        let mut v = ShellView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        let mut out = Vec::new();
+        for i in 0..600 {
+            out.extend_from_slice(format!("apple {i}\r\n").as_bytes());
+        }
+        v.active_mut().terminal.process(&out);
+        let mut now = 10.0;
+        while v.refresh_highlights(now) == Refresh::Working {}
+        assert_eq!(v.added, 600);
+        // Output that doesn't match changes the text: nothing is new.
+        for round in 0..3 {
+            now += 2.0;
+            v.active_mut().terminal.process(b"no match here\r\n");
+            while v.refresh_highlights(now) == Refresh::Working {}
+            assert_eq!(v.added, 600, "round {round}");
+        }
+        // One new match counts once.
+        now += 2.0;
+        v.active_mut().terminal.process(b"apple new\r\n");
+        while v.refresh_highlights(now) == Refresh::Working {}
+        assert_eq!(v.added, 601);
+    }
+
+    #[test]
+    fn repeated_snippets_keep_their_times_in_order() {
+        let mut v = ShellView::default();
+        let h = hl(&["apple"], 1);
+        v.set_highlighter(&h);
+        v.active_mut().terminal.process(b"apple\r\napple\r\n");
+        while v.refresh_highlights(10.0) == Refresh::Working {}
+        v.retime_for_test(|i| format!("t{i}"));
+        v.active_mut().terminal.process(b"pear\r\n");
+        while v.refresh_highlights(12.0) == Refresh::Working {}
+        assert_eq!(times(&v, &h, 0), ["t0", "t1"]);
     }
 
     #[test]

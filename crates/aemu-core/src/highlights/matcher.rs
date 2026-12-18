@@ -314,28 +314,22 @@ impl Highlighter {
     /// Every match, sorted by start then word, at most 256 per word.
     /// Zero-width matches are left out.
     pub fn marks(&self, text: &str) -> Vec<Mark> {
-        let text = bounded(text);
-        if self.is_empty() || text.is_empty() {
-            return Vec::new();
-        }
-        let mut marks = Vec::new();
-        for word in self.candidates(text) {
-            let Some(slot) = self.slot(word) else {
-                continue;
-            };
-            let (found, _) = scan(&slot.regex, text);
-            marks.extend(found.into_iter().map(|range| Mark { range, word }));
-        }
-        marks.sort_by_key(|m| (m.range.start, m.word));
-        marks
+        self.marks_and_hits(text).0
     }
 
     /// One entry per word that occurs in `text`, in list order.
     pub fn word_hits(&self, text: &str) -> Vec<WordHit> {
+        self.marks_and_hits(text).1
+    }
+
+    /// [`marks`](Self::marks) and [`word_hits`](Self::word_hits) from one
+    /// scan of each word, for a text that is both painted and listed.
+    pub fn marks_and_hits(&self, text: &str) -> (Vec<Mark>, Vec<WordHit>) {
         let text = bounded(text);
         if self.is_empty() || text.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        let mut marks = Vec::new();
         let mut hits = Vec::new();
         for word in self.candidates(text) {
             let Some(slot) = self.slot(word) else {
@@ -350,8 +344,10 @@ impl Highlighter {
                 hits: u32::try_from(found.len()).unwrap_or(u32::MAX),
                 capped,
             });
+            marks.extend(found.into_iter().map(|range| Mark { range, word }));
         }
-        hits
+        marks.sort_by_key(|m| (m.range.start, m.word));
+        (marks, hits)
     }
 }
 
@@ -601,6 +597,22 @@ mod tests {
                 "{pat}"
             );
         }
+    }
+
+    #[test]
+    fn marks_and_hits_are_marks_and_word_hits_from_one_scan() {
+        let h = one("q", false, false);
+        let exact = "q ".repeat(MAX_MARKS_PER_WORD);
+        let more = "q ".repeat(MAX_MARKS_PER_WORD + 1);
+        for text in [exact.as_str(), more.as_str(), "xqx", "none", ""] {
+            let (marks, hits) = h.marks_and_hits(text);
+            assert_eq!(marks, h.marks(text), "{text}");
+            assert_eq!(hits, h.word_hits(text), "{text}");
+        }
+        let (_, hits) = h.marks_and_hits(&exact);
+        assert!(!hits[0].capped);
+        let (_, hits) = h.marks_and_hits(&more);
+        assert!(hits[0].capped);
     }
 
     #[test]

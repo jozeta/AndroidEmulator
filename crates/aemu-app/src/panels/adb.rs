@@ -5,7 +5,7 @@
 
 use super::adb_complete::{PRESETS, Preset, common_prefix, complete, fill_preset};
 use super::clipboard::ClipboardView;
-use super::highlights::{clock_now, list_marks};
+use super::highlights::clock_now;
 use super::lines::{ONE_LINE, Row, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
@@ -43,18 +43,13 @@ fn mark_output(
     except: &[WordKey],
 ) -> Option<Box<[Mark]>> {
     // One pass of the matcher serves the row and the list.
-    let marks = hl.marks(text);
+    let (marks, hits) = hl.marks_and_hits(text);
     if marks.is_empty() {
         return None;
     }
-    list_marks(
-        matches,
-        hl,
-        (HighlightSource::Adb, time),
-        (text, &marks),
-        except,
-        || JumpTarget::Adb,
-    );
+    matches.add_hits(HighlightSource::Adb, time, text, &hits, except, || {
+        JumpTarget::Adb
+    });
     Some(marks.into_boxed_slice())
 }
 
