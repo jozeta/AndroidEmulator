@@ -14,11 +14,12 @@ use super::endpoints::{EndpointsAction, EndpointsView};
 use super::finding_explain;
 use super::findings::{FindingsAction, FindingsView};
 use super::inspector::{
-    CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
-    SEND_TO_REPEATER, is_http_request,
+    CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, InspectTab, Inspector,
+    QUIC_LABEL, SEND_TO_REPEATER, is_http_request,
 };
 use super::intercept::InterceptView;
 use super::listnav::ListNav;
+use super::marks::{MarkCache, marked_text};
 use super::repeater::RepeaterView;
 use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
@@ -32,13 +33,14 @@ use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
     DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingTag, FindingsSnapshot,
-    FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
-    HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand, InterceptSettings,
-    MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand, QUIC_NEEDS_ROOT,
-    QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
-    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey, TrafficPrefs,
-    Transport, UserError, flow_kind, flow_token, flows_credential_check, has_secret, is_websocket,
-    query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
+    FlowFacts, FlowId, FlowKind, FlowPart, FlowQuery, FlowState, FlowStore, FlowSummary,
+    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, Highlighter, HostIsolation,
+    InterceptCommand, InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings,
+    Origin, ProxyCommand, QUIC_NEEDS_ROOT, QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR,
+    SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot,
+    Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind, flow_token,
+    flows_credential_check, has_secret, is_websocket, query_tokens, sanitize_line, sort_flows,
+    tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -260,6 +262,8 @@ pub const FINDINGS_COL: usize = 5;
 pub const EDITED_COL: usize = 6;
 /// The Path column.
 pub const PATH_COL: usize = 7;
+/// The Host column.
+pub const HOST_COL: usize = 4;
 
 /// Where "Auto scroll" finds the newest flow, by the sort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1217,6 +1221,10 @@ pub struct TrafficView {
     footer_want: [f32; 3],
     /// The inspector of the focused flow.
     pub inspector: Inspector,
+    /// The highlight words in use (the window's), for the table's cells.
+    highlighter: Arc<Highlighter>,
+    /// The Host and Path cells' marks, by (flow, row version, column).
+    pub(crate) cell_marks: MarkCache<(FlowId, u64, usize)>,
     /// A file picker asked for (handed to the window at the end of a pass).
     pick: Option<Pick>,
     /// Text for the clipboard (handed to egui at the end of a pass).
@@ -1438,6 +1446,8 @@ impl Default for TrafficView {
             capture_open: false,
             footer_want: [FOOTER_BODY_CAP; 3],
             inspector: Inspector::default(),
+            highlighter: Arc::new(Highlighter::empty()),
+            cell_marks: MarkCache::new(),
             pick: None,
             copy: None,
             #[cfg(test)]
@@ -1665,6 +1675,48 @@ impl TrafficView {
             }
         }
         self.nav.reveal = true;
+    }
+
+    /// A highlight match's place: flow `id` is shown as [`show_flow`]
+    /// shows it (a filter that hides it goes), and the inspector opens on
+    /// the part matched: the URL on the Overview (under the request line),
+    /// headers and bodies on their tab and side. Says why when the flow
+    /// still isn't listed.
+    ///
+    /// [`show_flow`]: Self::show_flow
+    pub fn show_flow_part(
+        &mut self,
+        device: &str,
+        id: FlowId,
+        part: FlowPart,
+    ) -> Result<(), &'static str> {
+        // The table may not have taken the flow in yet.
+        if let Some((store, epoch)) = self.source.clone() {
+            self.pull(&store, epoch);
+        }
+        self.show_flow(device, id);
+        let listed = self
+            .visible(device)
+            .iter()
+            .any(|&i| self.rows.get(i).is_some_and(|r| r.id == id));
+        if !listed {
+            return Err(super::highlights::FLOW_NOT_LISTED);
+        }
+        let (tab, side) = match part {
+            FlowPart::Url => (InspectTab::Overview, None),
+            FlowPart::RequestHeaders => (InspectTab::Headers, Some(Side::Request)),
+            FlowPart::ResponseHeaders => (InspectTab::Headers, Some(Side::Response)),
+            FlowPart::RequestBody => (InspectTab::Body, Some(Side::Request)),
+            FlowPart::ResponseBody => (InspectTab::Body, Some(Side::Response)),
+        };
+        self.inspector.show_part(id, tab, side);
+        Ok(())
+    }
+
+    /// The highlight words to mark the table and the inspector with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.highlighter = Arc::clone(hl);
+        self.inspector.highlighter = Arc::clone(hl);
     }
 
     /// Whether "Download Frida first" was clicked (once).
@@ -2880,6 +2932,11 @@ impl TrafficView {
     /// The flows the tab shows and their store's epoch.
     pub fn set_source(&mut self, store: Arc<FlowStore>, epoch: u64) {
         self.source = Some((store, epoch));
+    }
+
+    /// The store the tab shows and its epoch (`None` before the first).
+    pub fn source(&self) -> Option<(&Arc<FlowStore>, u64)> {
+        self.source.as_ref().map(|(store, epoch)| (store, *epoch))
     }
 
     /// The epoch of the store the tab shows (`None` before the first).
@@ -4490,6 +4547,7 @@ impl TrafficView {
                 col_action = Some(a);
             }
         };
+        let (cell_marks, hl) = (&mut self.cell_marks, &*self.highlighter);
         let t = ui
             .allocate_ui(vec2(ui.available_width(), height), |ui| {
                 table::show_with_menus(
@@ -4512,6 +4570,16 @@ impl TrafficView {
                         if col == EDITED_COL {
                             edited_cell(ui, EditTag::of(s), &p);
                             return;
+                        }
+                        // The URL's parts carry the highlight words,
+                        // matched once per row version (visible rows only).
+                        if (col == HOST_COL || col == PATH_COL) && !hl.is_empty() {
+                            let marks = cell_marks.get_or(hl, (s.id, s.seq, col), &text);
+                            if !marks.is_empty() {
+                                let job = marked_text(ui, &text, &marks, hl, false);
+                                ui.add(Label::new(job).truncate());
+                                return;
+                            }
                         }
                         let rich = match col {
                             0 | 12 | 13 | 14 => mono(text),
@@ -5410,6 +5478,77 @@ mod tests {
             .find(|(x, _)| x.starts_with('h') && x.ends_with(".test"))
             .expect("a row")
             .clone()
+    }
+
+    /// The table's Host and Path cells are marked, and only the rows drawn
+    /// are matched (the cache holds no more than those).
+    #[test]
+    fn url_cell_marked_for_visible_rows_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        let words: Vec<aemu_core::HighlightWord> = ["test", "/x"]
+            .iter()
+            .map(|p| aemu_core::HighlightWord {
+                pattern: p.to_string(),
+                regex: false,
+                match_case: true,
+                color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+                on: true,
+                session_only: false,
+            })
+            .collect();
+        v.set_highlighter(&Arc::new(aemu_core::Highlighter::compile(&words, 1).0));
+        let bg = crate::panels::marks::background(aemu_core::HighlightColor::Preset(
+            aemu_core::PresetColor::Yellow,
+        ));
+        let ctx = egui::Context::default();
+        let mut marked: Vec<(String, String)> = vec![];
+        let mut drawn_rows = 0;
+        for _ in 0..3 {
+            marked.clear();
+            let mut out = vec![];
+            let input = table::testing::input((1400.0, 900.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut out)
+            });
+            output.textures_delta.clear();
+            drawn_rows = 0;
+            for c in &output.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    let job = &t.galley.job;
+                    if job.text.starts_with('h') && job.text.ends_with(".test") {
+                        drawn_rows += 1;
+                    }
+                    for sec in &job.sections {
+                        if sec.format.background == bg {
+                            let part = job
+                                .text
+                                .get(sec.byte_range.start.0..sec.byte_range.end.0)
+                                .unwrap_or("");
+                            marked.push((job.text.clone(), part.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            marked
+                .iter()
+                .any(|(t, m)| t.ends_with(".test") && m == "test"),
+            "{marked:?}"
+        );
+        assert!(
+            marked.iter().any(|(t, m)| t == "/x" && m == "/x"),
+            "{marked:?}"
+        );
+        assert!(drawn_rows > 0 && drawn_rows < 120, "{drawn_rows}");
+        let cached = v.cell_marks.len();
+        assert!(
+            cached > 0 && cached <= 2 * (drawn_rows + 2),
+            "{cached} cached for {drawn_rows} rows drawn"
+        );
     }
 
     #[test]

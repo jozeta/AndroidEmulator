@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use aemu_proxy::FlowId;
 
@@ -376,10 +377,12 @@ pub struct MatchBucket {
     pub more: u64,
 }
 
-/// Every word's matches for one window.
+/// Every word's matches for one window. A clone shares the buckets; a
+/// change copies only the bucket it touches (a published snapshot stays
+/// cheap to take).
 #[derive(Clone, Default)]
 pub struct MatchList {
-    buckets: HashMap<(WordKey, HighlightSource), MatchBucket>,
+    buckets: HashMap<(WordKey, HighlightSource), Arc<MatchBucket>>,
     added: u64,
 }
 
@@ -397,7 +400,7 @@ impl MatchList {
     pub fn push(&mut self, mut e: MatchEntry) {
         e.time = cut(sanitize_line(&e.time, false), MAX_TIME_CHARS);
         e.target = e.target.bounded();
-        let bucket = self.buckets.entry((e.word, e.source)).or_default();
+        let bucket = Arc::make_mut(self.buckets.entry((e.word, e.source)).or_default());
         if bucket.entries.len() >= MAX_KEPT {
             bucket.entries.pop_front();
             bucket.more = bucket.more.saturating_add(1);
@@ -453,11 +456,12 @@ impl MatchList {
     /// first), and adds its fallen-off counts.
     pub(crate) fn append(&mut self, other: MatchList) {
         for (key, bucket) in other.buckets {
+            let bucket = Arc::unwrap_or_clone(bucket);
             for e in bucket.entries {
                 self.push(e);
             }
             if bucket.more > 0 {
-                let mine = self.buckets.entry(key).or_default();
+                let mine = Arc::make_mut(self.buckets.entry(key).or_default());
                 mine.more = mine.more.saturating_add(bucket.more);
                 self.added = self.added.saturating_add(bucket.more);
             }
@@ -481,7 +485,7 @@ impl MatchList {
         let Some(bucket) = self.buckets.get_mut(&(word, source)) else {
             return;
         };
-        for e in &mut bucket.entries {
+        for e in &mut Arc::make_mut(bucket).entries {
             if let Some(t) = time(e) {
                 e.time = cut(sanitize_line(&t, false), MAX_TIME_CHARS);
             }
@@ -494,7 +498,7 @@ impl MatchList {
     }
 
     pub fn bucket(&self, word: WordKey, source: HighlightSource) -> Option<&MatchBucket> {
-        self.buckets.get(&(word, source))
+        self.buckets.get(&(word, source)).map(|b| &**b)
     }
 
     /// Entries held and fallen off, for one word over every source.
@@ -711,6 +715,34 @@ mod tests {
         );
         assert_eq!(list.total(w.key()), 525);
         assert_eq!(list.added(), 525);
+    }
+
+    /// A published snapshot shares the list; the next change copies only
+    /// the buckets it touches, so a device's other words cost nothing.
+    #[test]
+    fn clone_shares_untouched_buckets() {
+        let (a, b) = (word("aaa"), word("bbb"));
+        let mut list = MatchList::default();
+        list.push(entry(&a, HighlightSource::Traffic, 1));
+        list.push(entry(&b, HighlightSource::Traffic, 2));
+        let snapshot = list.clone();
+        list.push(entry(&a, HighlightSource::Traffic, 3));
+        let key = |w: &HighlightWord| (w.key(), HighlightSource::Traffic);
+        assert!(std::sync::Arc::ptr_eq(
+            &list.buckets[&key(&b)],
+            &snapshot.buckets[&key(&b)]
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &list.buckets[&key(&a)],
+            &snapshot.buckets[&key(&a)]
+        ));
+        let len = |l: &MatchList| {
+            l.bucket(a.key(), HighlightSource::Traffic)
+                .unwrap()
+                .entries
+                .len()
+        };
+        assert_eq!((len(&snapshot), len(&list)), (1, 2));
     }
 
     #[test]

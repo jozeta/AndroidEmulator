@@ -645,6 +645,7 @@ impl Tools {
         self.adb.set_highlighter(&self.highlighter);
         self.shell.retain_words(&keys);
         self.shell.set_highlighter(&self.highlighter);
+        self.traffic.set_highlighter(&self.highlighter);
     }
 
     /// The core's Traffic matches (after `Event::HighlightsChanged`); this
@@ -785,14 +786,16 @@ impl Tools {
 
     /// Goes to a match's place: opens its tab and shows it, or says why not.
     /// Shell and adb open their tab (their output scrolls and rotates, so
-    /// the snippet is the point); the other sources come with their tabs.
+    /// the snippet is the point); a flow opens in Traffic's Flows with the
+    /// inspector on the part matched; the other sources come with their
+    /// tabs.
     pub fn jump(
         &mut self,
         target: &JumpTarget,
         id: &str,
         out: &mut Vec<Command>,
     ) -> Result<(), &'static str> {
-        let _ = (id, out);
+        let _ = out;
         if let Some(why) = self.gone(target) {
             return Err(why);
         }
@@ -800,14 +803,19 @@ impl Tools {
             JumpTarget::LogLine { seq } => self.show_line(*seq),
             JumpTarget::Shell => self.open(PanelKind::Shell),
             JumpTarget::Adb => self.open(PanelKind::Adb),
+            JumpTarget::Flow { id: flow, part, .. } => {
+                self.traffic.show_flow_part(id, *flow, *part)?;
+                self.open(PanelKind::Traffic);
+            }
             _ => return Err(highlights::CANT_JUMP),
         }
         Ok(())
     }
 
     /// Why a match's place is gone, if it is. Shell and adb are never gone
-    /// (Jump opens the tab); a source without a jump yet says so in place
-    /// of the button.
+    /// (Jump opens the tab); a flow is gone when another store is shown
+    /// than the one it was matched in, or the store dropped it; a source
+    /// without a jump yet says so in place of the button.
     fn gone(&self, target: &JumpTarget) -> Option<&'static str> {
         match target {
             JumpTarget::LogLine { seq } => self
@@ -816,6 +824,14 @@ impl Tools {
                 .index_of_seq(*seq)
                 .is_none()
                 .then_some(highlights::LINE_GONE),
+            JumpTarget::Flow { epoch, id, .. } => {
+                let kept = self
+                    .traffic
+                    .source()
+                    .filter(|(_, shown)| shown == epoch)
+                    .is_some_and(|(store, _)| store.detail(*id).is_some());
+                (!kept).then_some(highlights::FLOW_GONE)
+            }
             JumpTarget::Shell | JumpTarget::Adb => None,
             _ => Some(highlights::CANT_JUMP),
         }
@@ -3629,6 +3645,169 @@ mod tests {
                 has("Traffic: matches on 3 more devices weren't kept (at most 16 devices)"),
                 "{status:?}"
             );
+        }
+
+        #[test]
+        fn status_shows_pending_flows() {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("e")], 1));
+            t.traffic.set_source(store(&dir), 1);
+            t.set_traffic_highlights(
+                "d",
+                Arc::new(TrafficHighlights {
+                    epoch: 1,
+                    pending: 1,
+                    ..TrafficHighlights::default()
+                }),
+            );
+            t.open(PanelKind::Highlights);
+            let shown = texts(&mut t, "d");
+            assert!(
+                shown.iter().any(|s| s == "Traffic: checking 1 flow…"),
+                "{shown:?}"
+            );
+            // Another store's count isn't this tab's.
+            t.traffic.set_source(store(&dir), 2);
+            assert!(
+                !t.highlight_status()
+                    .iter()
+                    .any(|s| s.starts_with("Traffic: checking"))
+            );
+        }
+
+        /// A finished flow of device `d` with `method` to `host`.
+        fn flow(s: &aemu_core::FlowStore, method: &str, host: &str) -> aemu_core::FlowId {
+            let id = s.begin(
+                aemu_core::NewFlow {
+                    started: aemu_core::OffsetDateTime::from_unix_timestamp(1_800_000_000)
+                        .expect("time"),
+                    device: "d".into(),
+                    conn: 1,
+                    method: method.into(),
+                    scheme: "https".into(),
+                    host: host.into(),
+                    path: "/x".into(),
+                    protocol: Some(aemu_core::Protocol::Http1),
+                    transport: aemu_core::Transport::Tcp,
+                    origin: aemu_core::Origin::Device,
+                },
+                vec![],
+            );
+            s.respond(id, 200, vec![]);
+            s.finish(id, aemu_core::FlowState::Complete);
+            id
+        }
+
+        fn target(epoch: u64, id: aemu_core::FlowId, part: FlowPart) -> JumpTarget {
+            JumpTarget::Flow { epoch, id, part }
+        }
+
+        /// Whether flow `id` is a row the Flows view shows for `d`.
+        fn listed(t: &Tools, id: aemu_core::FlowId) -> bool {
+            t.traffic
+                .visible("d")
+                .iter()
+                .any(|&i| t.traffic.rows()[i].id == id)
+        }
+
+        use crate::panels::inspector::InspectTab;
+        use aemu_core::{FlowPart, Side};
+
+        #[test]
+        fn jump_to_request_body_opens_body_tab_request_side() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            flow(&s, "POST", "b.test");
+            let id = flow(&s, "GET", "a.test");
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(&s), 7);
+            // GET unchecked in Filters: every GET row is hidden.
+            t.traffic.set_query("-method:get");
+            t.traffic.set_mode(TrafficMode::Map);
+            t.traffic.inspector.pick_side(Side::Response);
+            let to = target(7, id, FlowPart::RequestBody);
+            assert_eq!(t.gone(&to), None);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Traffic));
+            assert_eq!(t.traffic.mode(), TrafficMode::Flows);
+            assert_eq!(
+                t.traffic.selected_ids(),
+                &std::collections::BTreeSet::from([id])
+            );
+            assert!(listed(&t, id), "the filter that hid it went");
+            assert_eq!(t.traffic.inspector.tab, InspectTab::Body);
+            assert_eq!(t.traffic.inspector.side, Side::Request);
+            // It stays so once drawn.
+            texts(&mut t, "d");
+            assert_eq!(t.traffic.inspector.tab, InspectTab::Body);
+            assert_eq!(t.traffic.inspector.side, Side::Request);
+            assert_eq!(
+                t.traffic.selected_ids(),
+                &std::collections::BTreeSet::from([id])
+            );
+        }
+
+        #[test]
+        fn jump_to_response_headers_opens_headers_tab() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            // A CONNECT row, which the default filter hides.
+            let id = flow(&s, "CONNECT", "a.test");
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(&s), 3);
+            t.traffic.inspector.pick_side(Side::Request);
+            let to = target(3, id, FlowPart::ResponseHeaders);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert!(listed(&t, id), "{}", t.traffic.query_text());
+            assert_eq!(t.traffic.inspector.tab, InspectTab::Headers);
+            assert_eq!(t.traffic.inspector.side, Side::Response);
+            // The URL opens on the Overview, under the request line.
+            let to = target(3, id, FlowPart::Url);
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            assert_eq!(t.traffic.inspector.tab, InspectTab::Overview);
+        }
+
+        #[test]
+        fn jump_to_evicted_flow_shows_gone() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = Arc::new(aemu_core::FlowStore::new(
+                dir.path().join("spill"),
+                StoreLimits {
+                    max_flows: 2,
+                    ..StoreLimits::default()
+                },
+            ));
+            let first = flow(&s, "GET", "a.test");
+            flow(&s, "GET", "b.test");
+            let last = flow(&s, "GET", "c.test");
+            assert!(s.detail(first).is_none(), "dropped by the store");
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(&s), 1);
+            let to = target(1, first, FlowPart::Url);
+            assert_eq!(t.gone(&to), Some(highlights::FLOW_GONE));
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Err(highlights::FLOW_GONE));
+            assert_ne!(t.panel, Some(PanelKind::Traffic));
+            assert!(t.traffic.selected_ids().is_empty());
+            assert_eq!(t.gone(&target(1, last, FlowPart::Url)), None);
+        }
+
+        #[test]
+        fn jump_after_epoch_change_shows_gone() {
+            let dir = tempfile::tempdir().expect("dir");
+            let s = store(&dir);
+            let id = flow(&s, "GET", "a.test");
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(&s), 4);
+            let to = target(4, id, FlowPart::ResponseBody);
+            assert_eq!(t.gone(&to), None);
+            // A session opened (or closed): another store is shown, even
+            // when it holds a flow with the same id.
+            t.traffic.set_source(Arc::clone(&s), 5);
+            assert_eq!(t.gone(&to), Some(highlights::FLOW_GONE));
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Err(highlights::FLOW_GONE));
+            // No store shown at all.
+            assert_eq!(Tools::default().gone(&to), Some(highlights::FLOW_GONE));
         }
     }
 }

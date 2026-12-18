@@ -134,20 +134,28 @@ pub fn marked_text(
 /// Marks per row key for rows drawn from changing data. Cleared when the
 /// [`Highlighter`]'s generation changes, at most [`MAX_CACHE_ENTRIES`]
 /// entries, the oldest dropped first.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the traffic table and lists use it from Task 8")
-)]
 pub struct MarkCache<K: Hash + Eq + Clone> {
     generation: Option<u64>,
     entries: HashMap<K, Arc<[Mark]>>,
     order: VecDeque<K>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the traffic table and lists use it from Task 8")
-)]
+impl<K: Hash + Eq + Clone> Default for MarkCache<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Hash + Eq + Clone> std::fmt::Debug for MarkCache<K> {
+    /// Counts only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarkCache")
+            .field("generation", &self.generation)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
 impl<K: Hash + Eq + Clone> MarkCache<K> {
     pub fn new() -> Self {
         MarkCache {
@@ -181,7 +189,7 @@ impl<K: Hash + Eq + Clone> MarkCache<K> {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 }

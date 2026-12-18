@@ -43,6 +43,11 @@ pub const HINT: &str = "Word or regex";
 pub const CANT_JUMP: &str = "Jump isn't available for this source yet";
 /// In place of Jump on a Logcat match whose line is no longer kept.
 pub const LINE_GONE: &str = "Gone: the line rotated out of the log";
+/// In place of Jump on a Traffic match whose flow the store dropped, or
+/// that belongs to a store no longer shown.
+pub const FLOW_GONE: &str = "Gone: the flow is no longer stored";
+/// A Jump to a flow the Flows view still can't list.
+pub const FLOW_NOT_LISTED: &str = "That flow isn't in the Flows list yet";
 /// What the status line says of Logcat's matches (decision 6).
 pub const LOGCAT_WHEN: &str = "Logcat: matched while the panel is open";
 /// What the status line says of the Shell's matches (decision 6).

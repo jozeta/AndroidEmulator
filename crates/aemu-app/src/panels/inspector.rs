@@ -25,13 +25,14 @@ use super::imagepreview::PreviewJob;
 use super::lines::fixed_row;
 use super::logbuffer::{Hit, hits_of};
 use super::logcat::message_job;
+use super::marks::{MarkCache, marked_text};
 use super::wsview::WsView;
 use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
     BodyForm, BodyInfo, BodySkip, Command, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
-    Header, HoldOutcome, Protocol, ProxyCommand, RULES_TIMED_OUT, Side, StreamRow, Transport,
+    Header, HoldOutcome, Mark, Protocol, ProxyCommand, RULES_TIMED_OUT, Side, StreamRow, Transport,
     connection_streams, grpc_status, hex_rows, is_websocket, peak_concurrency, pretty_json,
     pretty_xml, pseudo_headers, rule_body, sanitize_line, sha256_hex, tls_rejected_label,
 };
@@ -700,6 +701,38 @@ const GROW_THROTTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// the body page.
 type RawKey = (Option<FlowId>, u64, Side, Option<(BodyForm, usize)>);
 
+/// The view a line of highlight marks belongs to, with what its text was
+/// made from (a body's form and the bytes read), so a key names its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Pane {
+    RequestLine,
+    Headers,
+    Body(BodyForm, usize),
+    Raw(Option<(BodyForm, usize)>),
+}
+
+/// A line's highlight marks are kept under its flow, the flow's version,
+/// the side, the view and the line's number.
+type LineKey = ((Option<FlowId>, u64, Side, Pane), usize);
+
+/// The highlight words for one view's lines: marks matched once per line
+/// and kept in the inspector's cache.
+struct LineMarks<'a> {
+    hl: &'a aemu_core::Highlighter,
+    cache: &'a mut MarkCache<LineKey>,
+    base: (Option<FlowId>, u64, Side, Pane),
+}
+
+impl LineMarks<'_> {
+    /// The marks of line `i`, whose text is `text`.
+    fn of(&mut self, i: usize, text: &str) -> Arc<[Mark]> {
+        if self.hl.is_empty() {
+            return Arc::from([]);
+        }
+        self.cache.get_or(self.hl, (self.base, i), text)
+    }
+}
+
 /// The image preview of the body shown.
 #[derive(Default)]
 enum Preview {
@@ -777,6 +810,10 @@ pub struct Inspector {
     ws: WsView,
     /// The HTTP/2 tab's view, with what it was built for and when.
     h2: Option<H2Cache>,
+    /// The highlight words in use (set by the tab).
+    pub highlighter: Arc<aemu_core::Highlighter>,
+    /// The marks of the lines drawn (the request line, headers, body, raw).
+    line_marks: MarkCache<LineKey>,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -823,6 +860,8 @@ impl Default for Inspector {
             copy_text: None,
             ws: WsView::default(),
             h2: None,
+            highlighter: Arc::new(aemu_core::Highlighter::empty()),
+            line_marks: MarkCache::new(),
             #[cfg(test)]
             work: Work::default(),
         }
@@ -989,6 +1028,25 @@ impl Inspector {
     pub fn pick_side(&mut self, side: Side) {
         self.side = side;
         self.chosen = None;
+    }
+
+    /// A highlight jump to flow `id`: opens `tab` and, when given, `side`
+    /// as the user's pick, so a hand-edited side doesn't move it.
+    pub fn show_part(&mut self, id: FlowId, tab: InspectTab, side: Option<Side>) {
+        self.tab = tab;
+        if let Some(side) = side {
+            self.pick_side(side);
+            self.edited_side_shown = Some(id);
+        }
+    }
+
+    /// The marks for the lines of `pane` on the side shown.
+    fn line_marks(&mut self, side: Side, pane: Pane) -> LineMarks<'_> {
+        LineMarks {
+            hl: &self.highlighter,
+            cache: &mut self.line_marks,
+            base: (self.flow, self.seq, side, pane),
+        }
     }
 
     /// The table's row of the flow shown is at `seq`: a newer row (a
@@ -1272,6 +1330,10 @@ impl Inspector {
         let p = theme::palette_of(ui);
         // The request line heads every tab (method, full URL, version).
         let line = request_line(&d.summary);
+        let found = self
+            .line_marks(Side::Request, Pane::RequestLine)
+            .of(0, &line);
+        let hl = Arc::clone(&self.highlighter);
         let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(egui::Align::Center), |ui| {
             if is_http_request(&d.summary)
@@ -1287,6 +1349,11 @@ impl Inspector {
             let text = RichText::new(line.as_str()).monospace().strong();
             match request_change(&d) {
                 Some((c, spans)) => marked_label(ui, text, &c, Some(&spans), &p),
+                // The URL with the highlight words marked.
+                None if !found.is_empty() => {
+                    ui.add(Label::new(marked_text(ui, &line, &found, &hl, true)).truncate())
+                        .on_hover_text(line.as_str());
+                }
                 None => {
                     ui.add(Label::new(text).truncate())
                         .on_hover_text(line.as_str());
@@ -1395,12 +1462,14 @@ impl Inspector {
                         muted(ui, format!("{n} removed by the edit (see Original)"));
                     }
                 } else {
+                    let words = self.line_marks(self.side, Pane::Headers);
                     text_lines_marked(
                         ui,
                         ("inspector-headers", salt),
                         &lines,
                         &[],
                         marks.as_deref().filter(|m| !m.is_empty()),
+                        Some(words),
                         height,
                         &p,
                     );
@@ -1557,12 +1626,23 @@ impl Inspector {
                     muted(ui, "HTML is shown as text; it is never rendered.");
                 }
                 if let Some(b) = self.body.as_ref() {
+                    let words = LineMarks {
+                        hl: &self.highlighter,
+                        cache: &mut self.line_marks,
+                        base: (
+                            self.flow,
+                            self.seq,
+                            b.side,
+                            Pane::Body(b.form, b.bytes.len()),
+                        ),
+                    };
                     text_lines_marked(
                         ui,
                         ("inspector-body", salt),
                         &b.lines,
                         &b.colors,
                         body_marks.as_deref().filter(|m| !m.is_empty()),
+                        Some(words),
                         rest,
                         p,
                     );
@@ -1698,7 +1778,21 @@ impl Inspector {
             self.raw = Some((key, lines, colors));
         }
         if let Some((_, lines, colors)) = &self.raw {
-            text_lines(ui, ("inspector-raw", salt), lines, colors, height, p);
+            let words = LineMarks {
+                hl: &self.highlighter,
+                cache: &mut self.line_marks,
+                base: (key.0, key.1, key.2, Pane::Raw(key.3)),
+            };
+            text_lines_marked(
+                ui,
+                ("inspector-raw", salt),
+                lines,
+                colors,
+                None,
+                Some(words),
+                height,
+                p,
+            );
         }
     }
 
@@ -1773,26 +1867,30 @@ fn text_lines(
     height: f32,
     p: &theme::Palette,
 ) {
-    text_lines_marked(ui, salt, lines, colors, None, height, p);
+    text_lines_marked(ui, salt, lines, colors, None, None, height, p);
 }
 
 /// [`text_lines`], with the changed text of the lines `marks` names on a
 /// red background (only the changed words; an added line whole) and the
 /// removed ones as a thin red bar in the gutter; each says what it was and
-/// is on hover.
+/// is on hover. The highlight `words` are marked on the lines drawn (each
+/// matched once); a secret's look wins over them, and they over syntax
+/// colours.
+#[allow(clippy::too_many_arguments)]
 fn text_lines_marked(
     ui: &mut Ui,
     salt: (&str, &str),
     lines: &[(String, Vec<Hit>)],
     colors: &[Vec<Span>],
     marks: Option<&changes::Marks>,
+    mut words: Option<LineMarks<'_>>,
     height: f32,
     p: &theme::Palette,
 ) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row = ui.fonts_mut(|f| f.row_height(&font));
     let color = ui.visuals().text_color();
-    let hl = aemu_core::Highlighter::empty();
+    let empty = aemu_core::Highlighter::empty();
     ScrollArea::both()
         .id_salt(salt)
         .max_height(height)
@@ -1804,9 +1902,17 @@ fn text_lines_marked(
                 fixed_row(ui, row, Layout::left_to_right(egui::Align::Center), |ui| {
                     let i = first + n;
                     let bars = marks.map(|m| removed_bars(ui, m, i, i == last, p));
+                    let found: Arc<[Mark]> = match words.as_mut() {
+                        Some(w) => w.of(i, text),
+                        None => Arc::from([]),
+                    };
+                    let hl = words.as_ref().map_or(&empty, |w| w.hl);
                     let mut job = match colors.get(i) {
                         Some(c) if !c.is_empty() => {
-                            line_job(text, c, hits, &[], &hl, &font, color, p)
+                            line_job(text, c, hits, &found, hl, &font, color, p)
+                        }
+                        _ if !found.is_empty() => {
+                            line_job(text, &[], hits, &found, hl, &font, color, p)
                         }
                         _ => message_job(text, hits, &font, color, p),
                     };
@@ -4754,7 +4860,7 @@ mod tests {
                 let input = table::testing::input((600.0, 400.0), vec![]);
                 let mut output = ctx.run_ui(input, |ui| {
                     let p = theme::palette_of(ui);
-                    text_lines_marked(ui, ("t", "t"), &lines, &[], marks, 300.0, &p);
+                    text_lines_marked(ui, ("t", "t"), &lines, &[], marks, None, 300.0, &p);
                 });
                 output.textures_delta.clear();
                 rects = output
@@ -4801,7 +4907,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 let p = theme::palette_of(ui);
                 bg = change_bg(&p);
-                text_lines_marked(ui, ("t", "t"), lines, &[], Some(marks), 300.0, &p);
+                text_lines_marked(ui, ("t", "t"), lines, &[], Some(marks), None, 300.0, &p);
             });
             output.textures_delta.clear();
             shapes = output.shapes.into_iter().map(|c| c.shape).collect();
@@ -5396,6 +5502,163 @@ mod tests {
         let shown = v.visible("d");
         v.click_row(&shown, row, Modifiers::NONE);
         drawn(v);
+    }
+
+    /// A highlighter of one yellow word, `needle`.
+    fn needle() -> Arc<aemu_core::Highlighter> {
+        let w = aemu_core::HighlightWord {
+            pattern: "needle".into(),
+            regex: false,
+            match_case: true,
+            color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Yellow),
+            on: true,
+            session_only: false,
+        };
+        Arc::new(aemu_core::Highlighter::compile(&[w], 1).0)
+    }
+
+    /// Each text drawn in a pass with its sections: (text, background,
+    /// colour).
+    type Sections = Vec<(String, Vec<(String, egui::Color32, egui::Color32)>)>;
+
+    fn sections(v: &mut TrafficView) -> Sections {
+        fn walk(shape: &egui::Shape, out: &mut Sections) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let job = &t.galley.job;
+                    let parts = job
+                        .sections
+                        .iter()
+                        .map(|s| {
+                            let text = job
+                                .text
+                                .get(s.byte_range.start.0..s.byte_range.end.0)
+                                .unwrap_or("");
+                            (text.to_string(), s.format.background, s.format.color)
+                        })
+                        .collect();
+                    out.push((job.text.clone(), parts));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        for _ in 0..3 {
+            out.clear();
+            let mut cmds = vec![];
+            let input = table::testing::input((1400.0, 1200.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut cmds)
+            });
+            output.textures_delta.clear();
+            for c in &output.shapes {
+                walk(&c.shape, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The parts of drawn texts painted with the word's yellow, by text.
+    fn yellow(drawn: &Sections) -> Vec<(String, String)> {
+        let bg = crate::panels::marks::background(aemu_core::HighlightColor::Preset(
+            aemu_core::PresetColor::Yellow,
+        ));
+        drawn
+            .iter()
+            .flat_map(|(text, parts)| {
+                parts
+                    .iter()
+                    .filter(|(_, b, _)| *b == bg)
+                    .map(|(p, ..)| (text.clone(), p.clone()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn headers_and_body_lines_marked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "needle.test", vec![h("X-Find", "a needle here")]);
+        s.respond(id, 200, vec![h("Content-Type", "text/plain")]);
+        let mut sink = s.body_sink(id, Side::Response);
+        sink.write(b"first line\nhay needle hay\n");
+        sink.close();
+        s.finish(id, FlowState::Complete);
+        let mut v = view(&s, 1);
+        v.set_highlighter(&needle());
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        // The request line over every tab (the URL).
+        v.inspector.tab = InspectTab::Overview;
+        let marked = yellow(&sections(&mut v));
+        assert!(
+            marked
+                .iter()
+                .any(|(t, m)| t.starts_with("GET https://needle.test") && m == "needle"),
+            "{marked:?}"
+        );
+        v.inspector.tab = InspectTab::Headers;
+        v.inspector.pick_side(Side::Request);
+        let marked = yellow(&sections(&mut v));
+        assert!(
+            marked
+                .iter()
+                .any(|(t, m)| t == "X-Find: a needle here" && m == "needle"),
+            "{marked:?}"
+        );
+        v.inspector.tab = InspectTab::Body;
+        v.inspector.pick_side(Side::Response);
+        let marked = yellow(&sections(&mut v));
+        assert!(
+            marked
+                .iter()
+                .any(|(t, m)| t == "hay needle hay" && m == "needle"),
+            "{marked:?}"
+        );
+        assert!(!marked.iter().any(|(t, _)| t == "first line"));
+        v.inspector.tab = InspectTab::Raw;
+        let marked = yellow(&sections(&mut v));
+        assert!(
+            marked
+                .iter()
+                .any(|(t, m)| t == "hay needle hay" && m == "needle"),
+            "{marked:?}"
+        );
+    }
+
+    #[test]
+    fn body_line_job_keeps_syntax_outside_marks() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        s.respond(id, 200, vec![h("Content-Type", "application/json")]);
+        let mut sink = s.body_sink(id, Side::Response);
+        sink.write(br#"{"key":"needle","n":12}"#);
+        sink.close();
+        s.finish(id, FlowState::Complete);
+        let mut v = view(&s, 1);
+        v.set_highlighter(&needle());
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Body;
+        v.inspector.pick_side(Side::Response);
+        let drawn = sections(&mut v);
+        let marked = yellow(&drawn);
+        assert!(marked.iter().any(|(_, m)| m == "needle"), "{drawn:?}");
+        // The line with the match keeps its syntax colours elsewhere: the
+        // key and the number aren't drawn in one plain colour.
+        let (_, parts) = drawn
+            .iter()
+            .find(|(t, _)| t.contains("needle") && t.contains("key"))
+            .expect("the key line");
+        let colours: std::collections::HashSet<_> = parts
+            .iter()
+            .filter(|(_, bg, _)| *bg == egui::Color32::TRANSPARENT)
+            .map(|(.., c)| *c)
+            .collect();
+        assert!(colours.len() >= 2, "{parts:?}");
     }
 
     #[test]
