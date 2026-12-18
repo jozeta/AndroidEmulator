@@ -715,8 +715,9 @@ the rejections still show. Small text under the controls says what they do and
 why a button has nothing to do, so nothing depends on hovering; under the Methods, Kind and Status
 rows it also names filter text their boxes can't show ("Also filtered by the filter text:
 method:post"), and while CONNECT is unchecked it names typed `is:tunnel`, `is:tls-rejected`, `scheme:tunnel`
-or `method:connect`, which then can't show any row. Picking **tunnel** in the Scheme list ticks CONNECT
-for you. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
+or `method:connect`, which then can't show any row. Picking **tunnel** in the Scheme list, or turning on
+**TLS rejected**, ticks CONNECT for you; turning it off again (or picking another scheme) unticks it
+once no such control is left, so the default comes back. A CONNECT you ticked yourself stays ticked. The **Device** list picks one device by its whole name (`device:=<name>`); it shows with
 **All devices** ticked or while a `device:` token is in the filter, and unticking **All devices**
 takes that token out. Under the filters, in the same
 column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear
@@ -729,7 +730,8 @@ sight too. A CONNECT row is a connection the app rejected, one the proxy refused
 connect, or a tunnel passed on without being inspected; a decrypted HTTPS connection shows only as
 its requests. A failed row's Status cell says why, cut to fit ("Error: Tunnel closed without data";
 the inspector shows it in full). **Errors** and **TLS rejected** are the Status row's filters (they read the filter
-the same way, in any case), **Clear filter** goes back to the default. The tab shows this device's
+the same way, in any case), **Clear filter** goes back to the default, and is offered whenever the
+filter isn't the default (a ticked CONNECT counts). The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency
@@ -1745,7 +1747,7 @@ What is marked, and when each source is matched:
 | Logcat, adb | as lines arrive, while the panel is open | the status line says "Logcat: matched while the panel is open" |
 | Shell | when the output last changed | a match across a wrapped line is marked on both rows |
 | Traffic | in the background, whatever tab is open | URL (Host and Path cells, the request line), headers and bodies up to 1 MiB; not the Overview, Query, Cookies or form views |
-| Findings | when they change | the finding's title and detail |
+| Findings | when they change | each explanation's title and what was seen, and the technologies' details; the Findings view also marks each kind's title and advice |
 | Frida runs, traces | as the runs and traces arrive | traces are listed under the Frida source; a run's matches stay after the device stops, marked **Gone** |
 | App analysis | when the report is made | listed for the app whose detail is open (at most 32 apps kept); an APK file from this computer is marked but not listed |
 | Apps, Processes | when the list last refreshed | the status line gives the time |

@@ -248,6 +248,43 @@ pub fn connect_conflicts(query: &str) -> Vec<String> {
     connect_only_tokens(query)
 }
 
+/// Whether CONNECT is checked only because a control that shows only
+/// CONNECT rows (TLS rejected, Scheme tunnel) checked it. Turning the last
+/// such control off then unchecks it again, so the default comes back
+/// instead of every CONNECT row. CONNECT the user checked stays checked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectAuto(bool);
+
+impl ConnectAuto {
+    /// The query after one edit of the panel from `before` to `after`.
+    pub fn follow(&mut self, before: &str, after: &str) -> String {
+        let unchecked = |q: &str| read(q).methods_off.contains(&"connect");
+        if unchecked(after) {
+            self.0 = false;
+            return after.to_string();
+        }
+        let had = connect_only_tokens(before);
+        let has = connect_only_tokens(after);
+        if unchecked(before) {
+            // Checked in this edit: by a control when it brought a
+            // CONNECT-only token with it, else by the user.
+            self.0 = has.iter().any(|t| !had.contains(t));
+            return after.to_string();
+        }
+        if self.0 && !had.is_empty() && has.is_empty() {
+            self.0 = false;
+            return set_method(after, "connect", false);
+        }
+        after.to_string()
+    }
+}
+
+/// Whether the Quick row's Clear filter has anything to do: any query but
+/// the default (CONNECT checked counts as a filter here).
+pub fn can_clear(query: &str) -> bool {
+    !is_default(query)
+}
+
 /// The Quick row's Errors or TLS rejected chip clicked: `is:<value>` off
 /// when the panel reads it as on (any case), else on. Other tokens keep
 /// their text, quoted spaces included.
@@ -1018,6 +1055,91 @@ mod tests {
         );
         assert!(connect_conflicts("is:tunnel scheme:tunnel").is_empty());
         assert!(connect_conflicts("-method:connect scheme:https").is_empty());
+    }
+
+    /// One edit of a control, followed as the panel follows it.
+    fn edit(auto: &mut ConnectAuto, q: &str, f: impl Fn(&str) -> String) -> String {
+        auto.follow(q, &f(q))
+    }
+
+    #[test]
+    fn a_control_that_checked_connect_unchecks_it_when_turned_off() {
+        // TLS rejected on, then off: back to the default.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| {
+            set_is(q, "tls-rejected", true)
+        });
+        assert_eq!(q, "is:tls-rejected");
+        let q = edit(&mut auto, &q, |q| set_is(q, "tls-rejected", false));
+        assert_eq!(q, DEFAULT_QUERY);
+        // The same through the Quick chip, on top of another filter.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, "host:a -method:connect", |q| {
+            toggle_is(q, "tls-rejected")
+        });
+        let q = edit(&mut auto, &q, |q| toggle_is(q, "tls-rejected"));
+        assert_eq!(q, "host:a -method:connect");
+        // Scheme tunnel, then Any.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| {
+            set_choice(q, "scheme", Some("tunnel"))
+        });
+        assert_eq!(q, "scheme:tunnel");
+        let q = edit(&mut auto, &q, |q| set_choice(q, "scheme", None));
+        assert_eq!(q, DEFAULT_QUERY);
+        // Scheme tunnel, then https: no CONNECT-only token is left.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| {
+            set_choice(q, "scheme", Some("tunnel"))
+        });
+        let q = edit(&mut auto, &q, |q| set_choice(q, "scheme", Some("https")));
+        assert_eq!(q, "scheme:https -method:connect");
+        // While another CONNECT-only control is still on, CONNECT stays.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| {
+            set_is(q, "tls-rejected", true)
+        });
+        let q = edit(&mut auto, &q, |q| set_choice(q, "scheme", Some("tunnel")));
+        let q = edit(&mut auto, &q, |q| set_is(q, "tls-rejected", false));
+        assert_eq!(q, "scheme:tunnel");
+        let q = edit(&mut auto, &q, |q| set_choice(q, "scheme", None));
+        assert_eq!(q, DEFAULT_QUERY);
+    }
+
+    #[test]
+    fn connect_checked_by_the_user_stays_checked() {
+        // Checked by hand before TLS rejected went on.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| set_method(q, "connect", true));
+        assert_eq!(q, "");
+        let q = edit(&mut auto, &q, |q| set_is(q, "tls-rejected", true));
+        let q = edit(&mut auto, &q, |q| set_is(q, "tls-rejected", false));
+        assert_eq!(q, "");
+        // Checked by hand while a typed CONNECT-only token showed nothing.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, "-method:connect is:tunnel", |q| {
+            set_method(q, "connect", true)
+        });
+        assert_eq!(q, "is:tunnel");
+        let q = edit(&mut auto, &q, |q| set_text(q, "is", ""));
+        assert_eq!(q, "");
+        // Unchecked by hand while TLS rejected is on: nothing to give back.
+        let mut auto = ConnectAuto::default();
+        let q = edit(&mut auto, DEFAULT_QUERY, |q| {
+            set_is(q, "tls-rejected", true)
+        });
+        let q = edit(&mut auto, &q, |q| set_method(q, "connect", false));
+        let q = edit(&mut auto, &q, |q| set_method(q, "connect", true));
+        let q = edit(&mut auto, &q, |q| set_is(q, "tls-rejected", false));
+        assert_eq!(q, "");
+    }
+
+    #[test]
+    fn clear_filter_is_offered_away_from_the_default() {
+        assert!(!can_clear(DEFAULT_QUERY));
+        assert!(!can_clear("-METHOD:CONNECT"));
+        assert!(can_clear(""));
+        assert!(can_clear("-method:connect host:a"));
     }
 
     #[test]

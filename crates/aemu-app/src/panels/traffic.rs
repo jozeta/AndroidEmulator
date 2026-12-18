@@ -1155,6 +1155,9 @@ pub struct TrafficView {
     /// The store's own epoch (`Pull::epoch`): a new one means it was cleared.
     flow_epoch: u64,
     query_text: String,
+    /// CONNECT checked by TLS rejected or Scheme tunnel, not by the user:
+    /// turning that control off unchecks it again.
+    connect_auto: filt::ConnectAuto,
     query: FlowQuery,
     /// Bumped whenever the query changes (the Findings, Map and Timeline
     /// views follow it and are built again at once).
@@ -1417,6 +1420,7 @@ impl Default for TrafficView {
             store_epoch: 0,
             flow_epoch: 0,
             query_text: filt::DEFAULT_QUERY.to_string(),
+            connect_auto: filt::ConnectAuto::default(),
             query: FlowQuery::parse(filt::DEFAULT_QUERY).0,
             query_gen: 0,
             errors: Vec::new(),
@@ -1694,12 +1698,15 @@ impl TrafficView {
         if let Some((store, epoch)) = self.source.clone() {
             self.pull(&store, epoch);
         }
+        // A jump that fails leaves the filter as it was.
+        let query = self.query_text.clone();
         self.show_flow(device, id);
         let listed = self
             .visible(device)
             .iter()
             .any(|&i| self.rows.get(i).is_some_and(|r| r.id == id));
         if !listed {
+            self.set_query(&query);
             return Err(super::highlights::FLOW_NOT_LISTED);
         }
         let (tab, side) = match part {
@@ -2164,6 +2171,7 @@ impl TrafficView {
             self.save_prefs(out);
         }
         if q != before {
+            let q = self.connect_auto.follow(&before, &q);
             self.set_query(&q);
         }
     }
@@ -2427,7 +2435,7 @@ impl TrafficView {
                 ui.label("Quick");
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| self.quick_row(ui, read_only, q));
-                    filter_note(ui, &filt::quick_note(filt::active_count(q) == 0));
+                    filter_note(ui, &filt::quick_note(!filt::can_clear(q)));
                 });
                 ui.end_row();
 
@@ -2482,7 +2490,7 @@ impl TrafficView {
             }
         }
         let clear = ui
-            .add_enabled(filt::active_count(q) > 0, Button::new(CLEAR_FILTER))
+            .add_enabled(filt::can_clear(q), Button::new(CLEAR_FILTER))
             .on_hover_text("Clear the filter")
             .on_disabled_hover_text("Clear the filter (nothing is filtered)");
         if clear.clicked() {
@@ -2800,7 +2808,9 @@ impl TrafficView {
     #[cfg(test)]
     fn toggle_token(&mut self, token: &str) {
         let value = token.strip_prefix("is:").expect("an is: token");
-        let text = filt::toggle_is(&self.query_text, value);
+        let before = self.query_text.clone();
+        let text = filt::toggle_is(&before, value);
+        let text = self.connect_auto.follow(&before, &text);
         self.set_query(&text);
     }
 
@@ -6751,6 +6761,58 @@ mod tests {
             texts.iter().any(|t| t.contains("rejected.test")),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn a_jump_to_a_flow_not_listed_keeps_the_filter() {
+        // Review T8 (deferred): a flow this window can't list (another
+        // device's) must not cost the user their filter.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        begin(&s, "d", "a.test", 1);
+        let elsewhere = begin(&s, "other", "b.test", 2);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        v.set_query("host:a.test");
+        let got = v.show_flow_part("d", elsewhere, FlowPart::Url);
+        assert_eq!(got, Err(super::super::highlights::FLOW_NOT_LISTED));
+        assert_eq!(v.query_text, "host:a.test");
+        assert_eq!(hosts(&v, "d"), ["a.test"]);
+    }
+
+    #[test]
+    fn tls_rejected_on_then_off_gives_back_the_default() {
+        // Final review B I1: the chip checked CONNECT for its rows; turning
+        // it off again unchecks it, so the CONNECT rows stay hidden.
+        let mut v = TrafficView::default();
+        v.prefs.filters_open = true;
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        click_text(&mut v, DeviceKind::Research, "TLS rejected");
+        assert_eq!(v.query_text, "is:tls-rejected");
+        click_text(&mut v, DeviceKind::Research, "TLS rejected");
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        // The same through the Quick chip's toggle.
+        v.toggle_token("is:tls-rejected");
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        // CONNECT checked by the user first stays checked.
+        v.set_query("");
+        v.toggle_token("is:tls-rejected");
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, "");
+    }
+
+    #[test]
+    fn clear_filter_is_offered_whenever_the_query_is_not_the_default() {
+        // CONNECT checked and nothing else: not the default, so Clear
+        // filter goes back to it.
+        let mut v = TrafficView::default();
+        v.prefs.filters_open = true;
+        v.set_query("");
+        click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        assert!(filt::quick_note(false).ends_with("not only this one's."));
     }
 
     #[test]

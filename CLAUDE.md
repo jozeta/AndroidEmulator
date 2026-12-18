@@ -149,7 +149,8 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
   rewritten to it on load (`traffic_filters::migrate_query`; dropped instead when another token
   names only CONNECT rows, such as `is:tls-rejected`), and `tunnel:plain` stays a typed key.
   A control whose every row is a CONNECT (Scheme tunnel, TLS rejected) checks CONNECT when turned
-  on; such typed tokens get a note while CONNECT is unchecked (`connect_conflicts`).
+  on, and unchecks it again when the last such control goes off, unless the user checked it
+  (`traffic_filters::ConnectAuto`); such typed tokens get a note while CONNECT is unchecked (`connect_conflicts`).
   The TLS rejections view is never narrowed by the Flows filter. **Nothing in the Filters panel is
   hover-only**: meanings and reasons are small text (a failed row's Status cell shows its reason
   too). The App and Device pickers and the "Show flows" jumps write the exact forms
