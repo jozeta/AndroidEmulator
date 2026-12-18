@@ -10,8 +10,10 @@
 //!   container every offset is from the container's start.
 //! - **Strict:** the header and the id tables. Anything wrong there (an
 //!   index past its table, a table past the file) refuses the file, as ART's
-//!   verifier does. In a container, each file's id tables must lie in its own
-//!   bytes; only data (strings, lists, code) may be shared.
+//!   verifier does. A table may lie anywhere from its own file's header to
+//!   the end of the container (ART's `CheckValidOffsetAndSize`), so files may
+//!   share tables; reading a shared table again is charged to the memory
+//!   budget.
 //! - **Lenient, and said:** class data, interfaces and static values. A
 //!   damaged or over-cap part keeps what was read, the class is marked
 //!   incomplete, and the file gets a note, so the rest of the file can still
@@ -22,6 +24,15 @@
 //!   file or container, so class data or static values shared by many
 //!   classes can't multiply work or memory; strings with the same offset are
 //!   decoded once and shared (`Arc<str>`). Nothing recurses on input depth.
+//! - **Memory:** everything the model keeps (string slots and text, table
+//!   entries, class definitions, class items, the parse's memos) is charged
+//!   by its size against at most twice the input plus [`MODEL_SLACK`], for
+//!   the whole file or container. Past it, the classes or files left are
+//!   not read and the file gets [`NOTE_MEMORY_CAP`].
+//! - **Protos** with more parameters than [`MAX_PROTO_PARAMS`] (or past the
+//!   list-reading budget) are unreadable on their own: `proto` and `method`
+//!   answer `None` for them and the file gets [`NOTE_PROTO_UNREADABLE`]; the
+//!   255-word argument limit is ART's per-method check, not a file check.
 //! - Code items and debug lines are read on request, each within its own
 //!   bytes and caps.
 
@@ -53,6 +64,24 @@ pub const NOTE_STATIC_VALUES: &str =
     "Some classes' static values couldn't be read (damaged, or over the value limits).";
 /// A string was cut at `MAX_STRING_CHARS` UTF-16 units.
 pub const NOTE_STRING_CUT: &str = "Some strings were cut at 65,536 characters.";
+/// The model's memory budget ran out: later classes, or later files of a
+/// container, weren't read.
+pub const NOTE_MEMORY_CAP: &str =
+    "Part of this DEX file wasn't read: the memory limit for its model was reached.";
+/// A proto's parameter list was too long (or past the list budget) to read.
+pub const NOTE_PROTO_UNREADABLE: &str =
+    "Some method prototypes couldn't be read (too many parameters); their methods are not named.";
+/// The input goes on past the declared end of the file or container.
+pub const NOTE_TRAILING_BYTES: &str =
+    "Bytes after the DEX file's declared end aren't part of the model; the hex view shows them.";
+/// A container header's `container_size` differs from the first header's.
+pub const NOTE_CONTAINER_MISMATCH: &str =
+    "This file's header gives another container size than the first file's; the first is used.";
+/// Room above twice the input for the model's memory (see the module doc).
+pub const MODEL_SLACK: u64 = 32 << 20;
+/// Most parameters read for one proto. ART leaves the 255-word argument
+/// limit to each method's check, so longer lists don't refuse the file.
+pub const MAX_PROTO_PARAMS: usize = 65_535;
 
 const HEADER: &str = "DEX header";
 const STRINGS: &str = "DEX strings";
@@ -71,9 +100,17 @@ const HEADER_SIZE_V41: usize = 0x78;
 const CONTAINER_VERSION: u16 = 41;
 const VERSIONS: std::ops::RangeInclusive<u16> = 35..=41;
 const UNSUPPORTED_VERSION: &str = "DEX versions other than 035 to 041 aren't read";
-/// Most parameters a proto (or a method's debug info) may have: a method
-/// takes at most 255 argument words.
+/// Most parameter names a method's debug info may list: a method takes at
+/// most 255 argument words.
 const MAX_PARAMS: usize = 255;
+/// `TooLarge` part when the memory budget runs out inside the id tables.
+const MODEL: &str = "DEX model";
+/// What one new decoded string costs beyond its text: its `Arc` counts and
+/// its memo entry (key, value and control byte, rounded up).
+const STRING_OVERHEAD: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<(u32, Arc<str>)>() + 8;
+/// What one memoized proto list costs.
+const LIST_MEMO_ENTRY: usize = std::mem::size_of::<(usize, ListInfo)>() + 8;
 /// Most string ids read across one `041` container (each file is capped at
 /// `MAX_DEX_STRINGS`).
 const MAX_CONTAINER_STRINGS: usize = 4 * MAX_DEX_STRINGS;
@@ -169,10 +206,11 @@ pub struct ClassDef {
     pub superclass: Option<u32>,
     pub interfaces: Vec<u32>,
     pub source_file: Option<u32>,
-    /// `None` when the class has no class data, or when the item cap was
-    /// spent before it (then `complete` is false). Damaged class data keeps
-    /// what was read before the damage, with `complete` false.
-    pub data: Option<ClassData>,
+    /// `None` when the class has no class data, or when the item or memory
+    /// cap was spent before it (then `complete` is false). Damaged class data
+    /// keeps what was read before the damage, with `complete` false. Boxed,
+    /// so a class without data stays small.
+    pub data: Option<Box<ClassData>>,
     pub static_values: Vec<EncodedValue>,
     /// False when a cap or damage left part of the class unread; the file's
     /// notes say which.
@@ -210,12 +248,21 @@ pub struct CodeItem {
 }
 
 /// A proto as read: its shorty string and return type indices (checked),
-/// and the byte range of its parameter type list (each entry checked).
+/// and the byte range of its parameter type list (each entry checked), or
+/// `None` when the list was too long to read.
 #[derive(Debug, Clone)]
 struct RawProto {
     shorty: u32,
     ret: u32,
-    params: Range<usize>,
+    params: Option<Range<usize>>,
+}
+
+/// A proto parameter list as read once: its entries' byte range and highest
+/// type index, or `None` when it wasn't read (too long, or past the list
+/// budget).
+#[derive(Debug, Clone)]
+struct ListInfo {
+    read: Option<(Range<usize>, Option<u16>)>,
 }
 
 /// One DEX file (or one logical file of a `041` container). The bytes are
@@ -236,6 +283,7 @@ pub struct Dex {
     class_defs: Vec<ClassDef>,
     notes: Vec<&'static str>,
     work: u64,
+    model: u64,
 }
 
 impl fmt::Debug for Dex {
@@ -288,6 +336,12 @@ impl Dex {
         self.work
     }
 
+    /// Bytes of model memory charged while parsing, for the whole container
+    /// up to this file; at most twice the input plus [`MODEL_SLACK`].
+    pub fn model_bytes(&self) -> u64 {
+        self.model
+    }
+
     pub fn string_count(&self) -> usize {
         self.strings.len()
     }
@@ -320,7 +374,7 @@ impl Dex {
 
     pub fn proto(&self, i: u32) -> Option<ProtoRef> {
         let p = self.protos.get(i as usize)?;
-        let list = self.data().get(p.params.clone())?;
+        let list = self.data().get(p.params.clone()?)?;
         let params = list
             .as_chunks::<2>()
             .0
@@ -514,7 +568,9 @@ fn walk_debug(r: &mut Reader<'_>, max: usize, out: &mut Vec<(u32, u32)>) -> Resu
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cut {
     /// The item budget ran out.
-    Budget,
+    Items,
+    /// The memory budget ran out.
+    Memory,
     /// The bytes were damaged or over a per-part cap.
     Damaged,
 }
@@ -533,12 +589,17 @@ struct Budget {
     text_left: u64,
     strings_left: usize,
     items_left: usize,
+    /// Proto list bytes that may still be read.
+    lists_left: u64,
+    /// Model bytes that may still be kept, and those kept so far.
+    mem_left: u64,
+    mem_used: u64,
     work: u64,
     /// Decoded strings by offset, so shared string data (in one file or
     /// across a container's files) is decoded and kept once.
     strings: HashMap<u32, Arc<str>>,
     /// Proto parameter lists by offset, read once each.
-    lists: HashMap<usize, (Range<usize>, Option<u16>)>,
+    lists: HashMap<usize, ListInfo>,
 }
 
 impl Budget {
@@ -549,6 +610,9 @@ impl Budget {
             text_left: room,
             strings_left: MAX_CONTAINER_STRINGS,
             items_left: MAX_DEX_ITEMS,
+            lists_left: room,
+            mem_left: (len as u64).saturating_mul(2).saturating_add(MODEL_SLACK),
+            mem_used: 0,
             work: 0,
             strings: HashMap::new(),
             lists: HashMap::new(),
@@ -559,9 +623,42 @@ impl Budget {
         self.work = self.work.saturating_add(n as u64);
     }
 
-    fn take_item(&mut self) -> Result<(), Cut> {
+    /// Charges `bytes` of model memory; false (and nothing charged) when
+    /// they don't fit.
+    fn keep(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if bytes > self.mem_left {
+            return false;
+        }
+        self.mem_left -= bytes;
+        self.mem_used = self.mem_used.saturating_add(bytes);
+        true
+    }
+
+    /// Gives back memory charged for something dropped.
+    fn release(&mut self, bytes: usize) {
+        let bytes = (bytes as u64).min(self.mem_used);
+        self.mem_used -= bytes;
+        self.mem_left = self.mem_left.saturating_add(bytes);
+    }
+
+    /// Charges a table of `n` entries of `size` bytes before it is
+    /// allocated; past the budget the file can't be modelled.
+    fn keep_table(&mut self, n: usize, size: usize) -> Result<(), ApkError> {
+        if self.keep(n.saturating_mul(size)) {
+            Ok(())
+        } else {
+            Err(ApkError::TooLarge(MODEL))
+        }
+    }
+
+    /// One class item of `size` bytes.
+    fn take_item(&mut self, size: usize) -> Result<(), Cut> {
         if self.items_left == 0 {
-            return Err(Cut::Budget);
+            return Err(Cut::Items);
+        }
+        if !self.keep(size) {
+            return Err(Cut::Memory);
         }
         self.items_left -= 1;
         self.charge(1);
@@ -589,35 +686,45 @@ pub fn parse_dex(bytes: Arc<[u8]>) -> Result<Vec<Dex>, ApkError> {
             return Err(malformed(HEADER, 0x20));
         }
         let limit = header.file_size;
-        return Ok(vec![Dex::parse_one(
-            &bytes,
-            &header,
-            0,
-            limit,
-            &mut budget,
-        )?]);
+        let mut dex = Dex::parse_one(&bytes, &header, 0, limit, &mut budget)?;
+        if limit < all.len() {
+            add_note(&mut dex.notes, NOTE_TRAILING_BYTES);
+        }
+        return Ok(vec![dex]);
     }
-    let mut out = Vec::new();
+    // The first header's container size holds for every file.
+    let container = header.container_size;
+    if container > all.len() {
+        return Err(malformed(HEADER, 0x70));
+    }
+    let mut out: Vec<Dex> = Vec::new();
     let mut base = 0usize;
     loop {
         if header.header_offset != base {
             return Err(malformed(HEADER, base.saturating_add(0x74)));
         }
-        let container = header.container_size;
-        if container > all.len() {
-            return Err(malformed(HEADER, base.saturating_add(0x70)));
-        }
         let end = base
             .checked_add(header.file_size)
             .filter(|end| header.file_size >= HEADER_SIZE_V41 && *end <= container)
             .ok_or(malformed(HEADER, base.saturating_add(0x20)))?;
-        out.push(Dex::parse_one(
-            &bytes,
-            &header,
-            base,
-            container,
-            &mut budget,
-        )?);
+        let mut dex = match Dex::parse_one(&bytes, &header, base, container, &mut budget) {
+            Ok(dex) => dex,
+            // Out of model memory after some files: keep those, say so.
+            Err(ApkError::TooLarge(MODEL)) if !out.is_empty() => {
+                if let Some(last) = out.last_mut() {
+                    add_note(&mut last.notes, NOTE_MEMORY_CAP);
+                }
+                return Ok(out);
+            }
+            Err(e) => return Err(e),
+        };
+        if header.container_size != container {
+            add_note(&mut dex.notes, NOTE_CONTAINER_MISMATCH);
+        }
+        if base == 0 && container < all.len() {
+            add_note(&mut dex.notes, NOTE_TRAILING_BYTES);
+        }
+        out.push(dex);
         if end == container {
             return Ok(out);
         }
@@ -782,11 +889,9 @@ impl Dex {
         budget: &mut Budget,
     ) -> Result<Dex, ApkError> {
         let data = bytes.get(..limit).ok_or(malformed(HEADER, base))?;
-        // A container's files may share data, but each one's id tables are
-        // its own: tables in another file's bytes would let every file read
-        // the same tables again.
-        let ids = base..base.saturating_add(header.file_size).min(limit);
-        let ids = &ids;
+        // ART's window for id tables: from this file's header to the end of
+        // the file (035 to 040) or container (041).
+        let ids = &(base..limit);
         // Every size against its cap before any table is read.
         for (t, cap, part) in [
             (header.strings, MAX_DEX_STRINGS, STRINGS),
@@ -803,9 +908,18 @@ impl Dex {
         let mut notes = Vec::new();
         let strings = read_strings(data, ids, header.strings, budget, &mut notes)?;
         let types = read_types(data, ids, header.types, strings.len(), budget)?;
-        let protos = read_protos(data, ids, header.protos, strings.len(), types.len(), budget)?;
+        let protos = read_protos(
+            data,
+            ids,
+            header.protos,
+            strings.len(),
+            types.len(),
+            budget,
+            &mut notes,
+        )?;
 
         let (mut r, n) = table(data, ids, header.fields, 8, MAX_DEX_FIELDS, FIELDS)?;
+        budget.keep_table(n, std::mem::size_of::<(u16, u16, u32)>())?;
         let mut fields = Vec::with_capacity(n);
         for _ in 0..n {
             let at = r.pos();
@@ -820,6 +934,7 @@ impl Dex {
         budget.charge(n);
 
         let (mut r, n) = table(data, ids, header.methods, 8, MAX_DEX_METHODS, METHODS)?;
+        budget.keep_table(n, std::mem::size_of::<(u16, u16, u32)>())?;
         let mut methods = Vec::with_capacity(n);
         for _ in 0..n {
             let at = r.pos();
@@ -834,6 +949,8 @@ impl Dex {
         budget.charge(n);
 
         let (mut r, n) = table(data, ids, header.classes, 32, MAX_CLASS_DEFS, CLASSES)?;
+        let raw_bytes = n.saturating_mul(std::mem::size_of::<RawClass>());
+        budget.keep_table(n, std::mem::size_of::<RawClass>())?;
         let mut raws = Vec::with_capacity(n);
         for _ in 0..n {
             let at = r.pos();
@@ -863,10 +980,17 @@ impl Dex {
         }
         budget.charge(n);
 
-        let class_defs = raws
-            .into_iter()
-            .map(|raw| read_class(data, raw, budget, &mut notes))
-            .collect();
+        // Each definition is charged as it is made; past the budget the
+        // rest aren't read.
+        let mut class_defs = Vec::with_capacity(n.min(ALLOC_CHUNK));
+        for raw in raws {
+            if !budget.keep(std::mem::size_of::<ClassDef>()) {
+                add_note(&mut notes, NOTE_MEMORY_CAP);
+                break;
+            }
+            class_defs.push(read_class(data, raw, budget, &mut notes));
+        }
+        budget.release(raw_bytes);
         Ok(Dex {
             bytes: Arc::clone(bytes),
             limit,
@@ -880,6 +1004,7 @@ impl Dex {
             class_defs,
             notes,
             work: budget.work,
+            model: budget.mem_used,
         })
     }
 }
@@ -896,6 +1021,7 @@ fn read_strings(
         return Err(ApkError::TooLarge(STRINGS));
     }
     budget.strings_left -= n;
+    budget.keep_table(n, std::mem::size_of::<Arc<str>>())?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let at = r.pos();
@@ -926,6 +1052,7 @@ fn read_strings(
         if decoded.cut {
             add_note(notes, NOTE_STRING_CUT);
         }
+        budget.keep_table(1, decoded.text.len().saturating_add(STRING_OVERHEAD))?;
         let s: Arc<str> = Arc::from(decoded.text);
         budget.strings.insert(off, Arc::clone(&s));
         out.push(s);
@@ -941,6 +1068,7 @@ fn read_types(
     budget: &mut Budget,
 ) -> Result<Vec<u32>, ApkError> {
     let (mut r, n) = table(data, ids, t, 4, MAX_DEX_TYPES, TYPES)?;
+    budget.keep_table(n, std::mem::size_of::<u32>())?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let at = r.pos();
@@ -957,29 +1085,39 @@ fn read_protos(
     strings: usize,
     types: usize,
     budget: &mut Budget,
+    notes: &mut Vec<&'static str>,
 ) -> Result<Vec<RawProto>, ApkError> {
     let (mut r, n) = table(data, ids, t, 12, MAX_DEX_PROTOS, PROTOS)?;
+    budget.keep_table(n, std::mem::size_of::<RawProto>())?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let at = r.pos();
         let shorty = index(r.u32()?, strings, PROTOS, at)?;
         let ret = index(r.u32()?, types, PROTOS, at)?;
         let params_off = r.u32()? as usize;
-        let mut params = 0..0;
+        let mut params = Some(0..0);
         if params_off != 0 {
-            let (range, highest) = match budget.lists.get(&params_off) {
+            let info = match budget.lists.get(&params_off) {
                 Some(seen) => seen.clone(),
                 None => {
-                    let seen = read_type_list(data, params_off)?;
-                    budget.charge(seen.0.len() / 2);
-                    budget.lists.insert(params_off, seen.clone());
-                    seen
+                    let info = read_type_list(data, params_off, budget)?;
+                    budget.keep_table(1, LIST_MEMO_ENTRY)?;
+                    budget.lists.insert(params_off, info.clone());
+                    info
                 }
             };
-            if highest.is_some_and(|t| usize::from(t) >= types) {
-                return Err(malformed(PROTOS, range.start));
-            }
-            params = range;
+            params = match info.read {
+                Some((range, highest)) => {
+                    if highest.is_some_and(|t| usize::from(t) >= types) {
+                        return Err(malformed(PROTOS, range.start));
+                    }
+                    Some(range)
+                }
+                None => {
+                    add_note(notes, NOTE_PROTO_UNREADABLE);
+                    None
+                }
+            };
         }
         out.push(RawProto {
             shorty,
@@ -993,22 +1131,32 @@ fn read_protos(
 
 /// A proto's parameter type list at `off`: its entries' byte range and the
 /// highest type index in it (checked against each file's type table by the
-/// caller), so a list shared by many protos, or files, is read once.
-fn read_type_list(data: &[u8], off: usize) -> Result<(Range<usize>, Option<u16>), ApkError> {
+/// caller), so a list shared by many protos, or files, is read once. A list
+/// must lie in the bytes, as ART checks; one longer than
+/// `MAX_PROTO_PARAMS`, or past the list budget, is left unread.
+fn read_type_list(data: &[u8], off: usize, budget: &mut Budget) -> Result<ListInfo, ApkError> {
     let mut r = Reader::new(data, PROTOS).at(off)?;
     let size = r.u32()? as usize;
-    if size > MAX_PARAMS {
+    let start = r.pos();
+    let len = size.checked_mul(2).ok_or(r.err(off))?;
+    if len > r.remaining() {
         return Err(r.err(off));
     }
-    let start = r.pos();
-    let list = r.slice(size * 2)?;
+    if size > MAX_PROTO_PARAMS || len as u64 > budget.lists_left {
+        return Ok(ListInfo { read: None });
+    }
+    budget.lists_left -= len as u64;
+    budget.charge(size);
+    let list = r.slice(len)?;
     let highest = list
         .as_chunks::<2>()
         .0
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
         .max();
-    Ok((start..r.pos(), highest))
+    Ok(ListInfo {
+        read: Some((start..r.pos(), highest)),
+    })
 }
 
 fn read_class(
@@ -1032,7 +1180,8 @@ fn read_class(
         add_note(
             notes,
             match why {
-                Cut::Budget => NOTE_ITEM_CAP,
+                Cut::Items => NOTE_ITEM_CAP,
+                Cut::Memory => NOTE_MEMORY_CAP,
                 Cut::Damaged => damaged,
             },
         );
@@ -1044,13 +1193,15 @@ fn read_class(
     }
     if raw.class_data_off != 0 {
         if budget.items_left == 0 {
-            cut(&mut def, Cut::Budget, NOTE_CLASS_DATA_DAMAGED);
+            cut(&mut def, Cut::Items, NOTE_CLASS_DATA_DAMAGED);
+        } else if !budget.keep(std::mem::size_of::<ClassData>()) {
+            cut(&mut def, Cut::Memory, NOTE_CLASS_DATA_DAMAGED);
         } else {
             let mut cd = ClassData::default();
             if let Err(why) = read_class_data(data, raw.class_data_off, &mut cd, budget) {
                 cut(&mut def, why, NOTE_CLASS_DATA_DAMAGED);
             }
-            def.data = Some(cd);
+            def.data = Some(Box::new(cd));
         }
     }
     if raw.static_values_off != 0 {
@@ -1075,7 +1226,7 @@ fn read_interfaces(
     }
     out.reserve(n.min(ALLOC_CHUNK));
     for _ in 0..n {
-        budget.take_item()?;
+        budget.take_item(std::mem::size_of::<u32>())?;
         out.push(u32::from(r.u16()?));
     }
     Ok(())
@@ -1122,7 +1273,7 @@ fn read_fields(
     out.reserve(n.min(budget.items_left).min(ALLOC_CHUNK));
     let mut field = 0;
     for k in 0..n {
-        budget.take_item()?;
+        budget.take_item(std::mem::size_of::<EncodedField>())?;
         field = next_id(k, field, r.uleb128()?)?;
         let access = r.uleb128()?;
         out.push(EncodedField { field, access });
@@ -1144,7 +1295,7 @@ fn read_methods(
     out.reserve(n.min(budget.items_left).min(ALLOC_CHUNK));
     let mut method = 0;
     for k in 0..n {
-        budget.take_item()?;
+        budget.take_item(std::mem::size_of::<EncodedMethod>())?;
         method = next_id(k, method, r.uleb128()?)?;
         let access = r.uleb128()?;
         let code_off = r.uleb128()?;
@@ -1213,7 +1364,7 @@ fn read_static_values(
         if seen > MAX_ENCODED_VALUES {
             return Err(Cut::Damaged);
         }
-        budget.take_item()?;
+        budget.take_item(std::mem::size_of::<EncodedValue>())?;
         let head = r.u8()?;
         let arg = usize::from(head >> 5);
         let value = match head & 0x1f {
@@ -2129,9 +2280,8 @@ mod tests {
         assert_eq!(d.type_descriptor(1), Some(s(name)));
         let java = java_class_name(&d.type_descriptor(1).unwrap()).unwrap();
         assert_eq!(java, "com.\u{202E}gpj.\u{7}X\u{200F}");
-        // Display cleans it: the bidi marks go, the control is shown.
-        let shown = aemu_adb::sanitize_line(&java, false);
-        assert_eq!(shown, "com.gpj.\u{2407}X");
+        // Display cleans it: `aemu-core` `apkscan` tests
+        // `dex_names_are_cleaned_for_display`.
     }
 
     #[test]
@@ -2333,14 +2483,25 @@ mod tests {
             .filter_map(|c| c.data.as_ref())
             .map(|data| data.direct_methods.len())
             .sum();
+        // Cut by the item or (first, at this file size) the memory cap,
+        // and said.
         assert!(kept <= MAX_DEX_ITEMS, "{kept}");
-        assert!(kept >= MAX_DEX_ITEMS - n_methods as usize, "{kept}");
+        assert!(kept < n_classes * n_methods as usize, "{kept}");
         assert!(!d.complete());
-        assert!(d.notes().contains(&NOTE_ITEM_CAP));
-        assert!(d.class_defs()[0].complete);
-        assert!(!d.class_defs()[n_classes - 1].complete);
-        // The classes past the cap cost no reading.
+        assert!(
+            d.notes().contains(&NOTE_ITEM_CAP) || d.notes().contains(&NOTE_MEMORY_CAP),
+            "{:?}",
+            d.notes()
+        );
         let file = d.bytes().len() as u64;
+        assert!(d.model_bytes() <= 2 * file + MODEL_SLACK);
+        assert!(d.class_defs()[0].complete);
+        assert!(
+            d.class_defs()
+                .get(n_classes - 1)
+                .is_none_or(|c| !c.complete)
+        );
+        // The classes past the cap cost no reading.
         assert!(
             d.work_used() <= MAX_DEX_ITEMS as u64 + 2 * file,
             "{}",
@@ -2389,43 +2550,163 @@ mod tests {
         let kept: usize = d.class_defs().iter().map(|c| c.static_values.len()).sum();
         assert!(kept <= MAX_DEX_ITEMS);
         assert!(!d.complete());
-        assert!(d.notes().contains(&NOTE_ITEM_CAP));
+        assert!(
+            d.notes().contains(&NOTE_ITEM_CAP) || d.notes().contains(&NOTE_MEMORY_CAP),
+            "{:?}",
+            d.notes()
+        );
+        assert!(d.model_bytes() <= 2 * d.bytes().len() as u64 + MODEL_SLACK);
         assert_eq!(d.class_defs()[0].static_values.len(), 60_000);
-        assert!(!d.class_defs()[n - 1].complete);
+        assert!(d.class_defs().get(n - 1).is_none_or(|c| !c.complete));
     }
 
+    /// The header fields `(size, offset)` of the six id tables.
+    const TABLE_FIELDS: [(usize, usize); 6] = [
+        (0x38, 0x3C),
+        (0x40, 0x44),
+        (0x48, 0x4C),
+        (0x50, 0x54),
+        (0x58, 0x5C),
+        (0x60, 0x64),
+    ];
+
     #[test]
-    fn container_tables_stay_in_their_file() {
+    fn container_tables_follow_arts_window() {
+        // ART's `CheckValidOffsetAndSize`: a table starts at or after its
+        // own file's header and ends within the container.
         let pair = container_sample();
         let second_at = get32(&pair, 0x20) as usize;
-        // The second file's tables pointed at the first file's: refused, so
-        // 64 files can't all read one big table again.
-        for (size_at, off_at) in [
-            (0x38, 0x3C),
-            (0x40, 0x44),
-            (0x48, 0x4C),
-            (0x50, 0x54),
-            (0x58, 0x5C),
-            (0x60, 0x64),
-        ] {
+        // The first file's tables pointed at the second file's (later
+        // bytes): accepted, and read from there.
+        let mut v = pair.clone();
+        for (size_at, off_at) in TABLE_FIELDS {
+            put32(&mut v, size_at, get32(&pair, second_at + size_at));
+            put32(&mut v, off_at, get32(&pair, second_at + off_at));
+        }
+        let all = parse(v).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].type_descriptor(1), Some(s("LFoo;")));
+        assert_eq!(all[0].class_defs().len(), 1);
+        // The second file's tables pointed at the first file's (earlier
+        // bytes, before its own header): refused.
+        for (size_at, off_at) in TABLE_FIELDS {
             let mut v = pair.clone();
-            let first_off = get32(&v, off_at);
-            put32(&mut v, second_at + off_at, first_off);
+            put32(&mut v, second_at + off_at, get32(&pair, off_at));
             assert!(
                 matches!(parse(v), Err(ApkError::Malformed { .. })),
                 "{size_at:#x}"
             );
         }
-        // A table that starts in the file but runs past its end.
-        let mut v = pair.clone();
-        let n = get32(&v, 0x60);
-        let off = get32(&v, 0x64);
-        let first_size = second_at as u32;
-        put32(&mut v, 0x60, n + (first_size - off) / 32);
-        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
-        // A standalone file's tables may be anywhere in it (the sample's
-        // own layout already says so).
+        // A standalone file's tables may be anywhere in it.
         assert!(parse(sample_spec().write()).is_ok());
+    }
+
+    #[test]
+    fn container_memory_is_budgeted() {
+        // 63 small files whose id tables all point at the last file's
+        // 65 536 classes (allowed: later bytes). Read in full, that is
+        // 64 x 65 536 class definitions from about 3.5 MB.
+        let big = many_classes(65_536);
+        let mut files = vec![DexSpec::default(); 63];
+        files.push(big);
+        let mut v = container(&files);
+        let len = v.len();
+        let mut big_at = 0usize;
+        for _ in 0..63 {
+            big_at += get32(&v, big_at + 0x20) as usize;
+        }
+        let mut at = 0usize;
+        for _ in 0..63 {
+            for (size_at, off_at) in TABLE_FIELDS {
+                let size = get32(&v, big_at + size_at);
+                let off = get32(&v, big_at + off_at);
+                put32(&mut v, at + size_at, size);
+                put32(&mut v, at + off_at, off);
+            }
+            at += get32(&v, at + 0x20) as usize;
+        }
+        let all = parse(v).unwrap();
+        let bound = 2 * len as u64 + MODEL_SLACK;
+        let last = all.last().unwrap();
+        assert!(last.model_bytes() > 0);
+        assert!(
+            last.model_bytes() <= bound,
+            "{} > {bound}",
+            last.model_bytes()
+        );
+        let classes: usize = all.iter().map(|d| d.class_defs().len()).sum();
+        assert!(classes < 64 * 65_536, "{classes}");
+        assert!(all.iter().any(|d| d.notes().contains(&NOTE_MEMORY_CAP)));
+        // The first file is read in full before the budget runs out.
+        assert_eq!(all[0].class_defs().len(), 65_536);
+    }
+
+    #[test]
+    fn valid_files_fit_the_memory_budget() {
+        let bytes = sample_spec().write();
+        let d = one(bytes.clone());
+        assert!(d.complete());
+        assert!(d.model_bytes() > 0);
+        assert!(d.model_bytes() < 2 * bytes.len() as u64 + MODEL_SLACK);
+        // Many classes with their methods: no cut.
+        let d = one(many_classes(20_000).write());
+        assert!(d.complete(), "{:?}", d.notes());
+    }
+
+    #[test]
+    fn long_proto_marks_only_that_proto() {
+        // ART checks the 255-word argument limit per method, not per file:
+        // a proto with 1 000 parameters, and one with more than we read,
+        // leave the rest of the file readable.
+        let mut spec = sample_spec();
+        spec.protos.push(ProtoSpec {
+            shorty: 8,
+            ret: 5,
+            params: vec![0; 1_000],
+        });
+        spec.protos.push(ProtoSpec {
+            shorty: 8,
+            ret: 5,
+            params: vec![0; 70_000],
+        });
+        spec.methods.push((1, 2, 11)); // method 3: run with 1 000 params
+        spec.methods.push((1, 3, 11)); // method 4: run with 70 000 params
+        let d = one(spec.write());
+        assert_eq!(d.class_defs().len(), 1);
+        assert_eq!(d.proto(2).unwrap().params.len(), 1_000);
+        assert_eq!(d.method(3).unwrap().proto.params.len(), 1_000);
+        assert_eq!(d.proto(3), None);
+        assert_eq!(d.method(4), None);
+        assert!(d.notes().contains(&NOTE_PROTO_UNREADABLE));
+        assert_eq!(d.method(1).unwrap().name, s("run"));
+        let run = d.code_item(run_off(&d)).unwrap();
+        assert_eq!(run.insns.len(), 6);
+    }
+
+    #[test]
+    fn trailing_bytes_and_disagreeing_headers_are_noted() {
+        // Bytes after a 035 file's declared end.
+        let mut v = sample_spec().write();
+        v.extend([0xAA; 64]);
+        let d = one(v);
+        assert!(d.notes().contains(&NOTE_TRAILING_BYTES));
+        assert_eq!(d.class_defs().len(), 1);
+        // Bytes after a container's declared end.
+        let mut v = container_sample();
+        v.extend([0xAA; 64]);
+        let all = parse(v).unwrap();
+        assert!(all[0].notes().contains(&NOTE_TRAILING_BYTES));
+        // A second header whose container size differs from the first's.
+        let mut v = container_sample();
+        let second_at = get32(&v, 0x20) as usize;
+        let size = get32(&v, 0x70);
+        put32(&mut v, second_at + 0x70, size - 4);
+        let all = parse(v).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all[1].notes().contains(&NOTE_CONTAINER_MISMATCH));
+        // A clean file has neither note.
+        let all = parse(container_sample()).unwrap();
+        assert!(all.iter().all(Dex::complete));
     }
 
     #[test]

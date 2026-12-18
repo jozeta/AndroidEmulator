@@ -844,6 +844,15 @@ mod tests {
     }
 
     #[test]
+    fn dex_names_are_cleaned_for_display() {
+        // The DEX model keeps names as written (bidi marks and controls
+        // included); the display's sanitizer cleans them.
+        let java = aemu_apk::java_class_name("Lcom/\u{202E}gpj/\u{7}X\u{200F};").unwrap();
+        assert_eq!(java, "com.\u{202E}gpj.\u{7}X\u{200F}");
+        assert_eq!(aemu_adb::sanitize_line(&java, false), "com.gpj.\u{2407}X");
+    }
+
+    #[test]
     fn sweeper_removes_old_apk_folders() {
         let dir = tempfile::tempdir().unwrap();
         let old = new_private_dir(
