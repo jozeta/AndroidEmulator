@@ -6,13 +6,18 @@
 //! new one to the host's loopback), so the device's own socket is found by
 //! time. When the proxy accepts a connection on a listener port, the
 //! device's TCP tables are read (as root, at most [`READS_PER_SECOND`] times
-//! a second per device). The sockets to that port on the host alias
-//! (`10.0.2.2`, also IPv4-mapped, and `fec0::2`) are noted with the time the
-//! read completed. An accept is decided once [`WINDOW`] has passed after it,
-//! so every accept near it is known. The window of an accept is everything
-//! on its port within [`WINDOW`] of it. In that window, pairing is one-to-one:
+//! a second per device). The sockets to that port, at any address, are
+//! noted with the time the read completed. An accept is decided once
+//! [`WINDOW`] has passed after it, so every accept near it is known. The
+//! window of an accept is everything on its port within [`WINDOW`] of it.
+//! In that window, pairing is one-to-one:
 //! - A socket seen without an owner (`TIME_WAIT`, `CLOSE`) blocks it,
 //!   because that connection's app is unknown.
+//! - A socket to the port at an address other than the host alias
+//!   (`10.0.2.2`, also IPv4-mapped, and `fec0::2`) blocks it: slirp may send
+//!   other addresses of its network to the host's loopback, or not, so it
+//!   can't be placed. It never accounts for an accept, and the proof
+//!   counts it as one more uid.
 //! - More accepts than sockets block it, because a connection closed before
 //!   the read could otherwise take another app's socket.
 //! - Sockets not given out yet that belong to more than one uid block it.
@@ -127,6 +132,11 @@ struct Seen {
     present: bool,
     /// The socket's inode as first seen with one (0: not yet).
     inode: u64,
+    /// To the host alias (`10.0.2.2`, `fec0::2`). A row to the listener
+    /// port at another address may reach the proxy too (slirp sends
+    /// other addresses of its network to the host), or not: it blocks
+    /// every rule, and never accounts for an accept.
+    host: bool,
 }
 
 /// Pairs the accepts of one device's listener with the device sockets to it.
@@ -219,10 +229,7 @@ impl UidCorrelator {
         let mut present = HashSet::new();
         let mut fit = true;
         for s in sockets {
-            if s.state == LISTEN
-                || !is_host(s.remote.ip())
-                || !self.ports.contains(&s.remote.port())
-            {
+            if s.state == LISTEN || !self.ports.contains(&s.remote.port()) {
                 continue;
             }
             let key = (s.local_port, s.remote);
@@ -233,6 +240,7 @@ impl UidCorrelator {
                 used: false,
                 present: true,
                 inode: s.inode,
+                host: is_host(s.remote.ip()),
             };
             if let Some(old) = self.seen.get_mut(&key) {
                 // A socket keeps what it was first seen as (an owned one
@@ -313,7 +321,9 @@ impl UidCorrelator {
         // proven.
         let mut older = Vec::new();
         for s in sockets {
-            if !is_host(s.remote.ip()) || s.remote.port() != port || !before_own_close(s.state) {
+            // Every address: a row the proof can't place makes it
+            // `Several`, never left out.
+            if s.remote.port() != port || !before_own_close(s.state) {
                 continue;
             }
             let first = self.seen.get(&(s.local_port, s.remote)).map(|x| x.first);
@@ -370,7 +380,9 @@ impl UidCorrelator {
         let sockets = self
             .seen
             .iter()
-            .filter(|((_, remote), s)| remote.port() == port && within(s.first, at, WINDOW))
+            .filter(|((_, remote), s)| {
+                s.host && remote.port() == port && within(s.first, at, WINDOW)
+            })
             .count();
         accepts <= sockets
     }
@@ -392,9 +404,9 @@ impl UidCorrelator {
             .filter(|((_, remote), s)| remote.port() == port && within(s.first, at, WINDOW))
             .map(|(_, s)| s)
             .collect();
-        // A connection whose app is unknown: any pairing could be someone
-        // else's.
-        if window.iter().any(|s| s.owner.is_none()) {
+        // A connection whose app is unknown, or one that can't be placed
+        // (another address): any pairing could be someone else's.
+        if window.iter().any(|s| s.owner.is_none() || !s.host) {
             return Assignment::Unknown;
         }
         let mut free = window.into_iter().filter(|s| !s.used);
@@ -846,16 +858,20 @@ mod tests {
         other_port.remote.set_port(PORT + 1);
         let mut listen = to_proxy(50003, 10193);
         listen.state = LISTEN;
-        c.observe(
-            &[
-                other_port,
-                sock(50004, &format!("10.0.2.3:{PORT}"), 10194),
-                sock(50005, &format!("8.8.8.8:{PORT}"), 10195),
-                listen,
-            ],
-            t,
-        );
-        assert_eq!(c.assign(t), Assignment::Unknown);
+        // Another port and a listening socket are left out.
+        c.observe(&[other_port, listen, to_proxy(50002, 10190)], t);
+        assert_eq!(c.assign(t), Assignment::Uid(10190));
+        // A row to the listener port at another address can't be placed:
+        // it blocks the window, and alone it accounts for no accept.
+        for at in ["10.0.2.3", "8.8.8.8"] {
+            let elsewhere = sock(50005, &format!("{at}:{PORT}"), 10190);
+            let mut c = UidCorrelator::new(PORT);
+            c.observe(&[to_proxy(50002, 10190), elsewhere], t);
+            assert_eq!(c.assign(t), Assignment::Unknown, "{at}");
+            let mut c = UidCorrelator::new(PORT);
+            c.observe(&[elsewhere], t);
+            assert_eq!(c.assign(t), Assignment::Unknown, "{at} alone");
+        }
         // The listener through IPv4 and through the IPv6 host alias.
         let mut c = UidCorrelator::new(PORT);
         c.observe(&[to_proxy(50010, 10190)], t);
@@ -1825,6 +1841,57 @@ mod tests {
         g.sockets = vec![rebound, to_proxy(50001, 10190)];
         let out = run(&rt, &mut m, &mut g, &[accept(2, at), accept(3, at)], at);
         assert_eq!(sorted(out), [(2, "unknown".into()), (3, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_row_at_another_address_accounts_for_no_untied_accept() {
+        // Can't tell the tie, the accept is open, and the only row to the
+        // listener port names 10.0.2.9: it may be another connection
+        // entirely, so the proof has no count to stand on.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let elsewhere = sock(50001, &format!("10.0.2.9:{PORT}"), 10191);
+        let mut g = two_apps(vec![elsewhere], t, &[1]);
+        let mut m = mapper(t);
+        let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_connection_through_another_host_alias_launders_nothing() {
+        // Re-review 2, Important 1: slirp may send a guest connection to
+        // any address of its network (10.0.2.9) to the host's loopback, so
+        // the hostile app's (1) reaches the proxy from the emulator and is
+        // tied, while its row names 10.0.2.9. The victim (notes) holds an
+        // open socket to 10.0.2.2 (0). Neither may be named.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let hostile = sock(50001, &format!("10.0.2.9:{PORT}"), 10191);
+        let mut g = two_apps(vec![to_proxy(50000, 10190), hostile], t, &[0, 1]);
+        g.owned = [(0, true), (1, true)].into();
+        let mut m = mapper(t);
+        let out = run(
+            &rt,
+            &mut m,
+            &mut g,
+            &[accept(0, t), accept(1, ms(t, 5))],
+            ms(t, 5),
+        );
+        assert_eq!(sorted(out), [(0, "unknown".into()), (1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_row_to_the_listener_port_anywhere_blocks_the_window_rules() {
+        // Can't tell the tie: the window rules alone. One accept, notes'
+        // socket to the host alias, and another app's row to the listener
+        // port at another address: it could be the accepted one.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let other = sock(50001, &format!("10.0.2.9:{PORT}"), 10191);
+        let mut g = two_apps(vec![to_proxy(50000, 10190), other], t, &[]);
+        let mut m = mapper(t);
+        let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "unknown".into())]);
     }
 
     #[test]
