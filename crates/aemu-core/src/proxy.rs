@@ -155,6 +155,8 @@ pub enum ProxyCommand {
     ExportEndpoints {
         epoch: u64,
         device: Option<String>,
+        /// The Map view's grouping: the file follows it.
+        grouping: crate::endpoints::MapGrouping,
         /// The Flows filter shown, as for `ExportFindings`.
         filter: Option<(String, Vec<FlowId>)>,
         dest: PathBuf,
@@ -681,13 +683,14 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
         ProxyCommand::ExportEndpoints {
             epoch,
             device,
+            grouping,
             filter,
             dest,
         } => {
             let snap = c.proxy.findings.snapshot();
             let shown = c.proxy.shown();
             tokio::spawn(async move {
-                match export_endpoints(shown, snap, epoch, device, filter, dest).await {
+                match export_endpoints(shown, snap, epoch, device, grouping, filter, dest).await {
                     Ok(path) => c.emit(Event::Saved {
                         what: SAVED_ENDPOINTS.into(),
                         path,
@@ -961,13 +964,15 @@ fn all_rows(store: &aemu_proxy::FlowStore) -> Vec<aemu_proxy::FlowSummary> {
 
 /// Writes the endpoint map of the store shown (of `device`'s flows, or
 /// every device's; only the flows of `filter` when given) as Markdown at
-/// `dest` on a blocking worker; the path written. Refused, writing
-/// nothing, when the store shown or the findings are no longer of `epoch`.
+/// `dest`, grouped as `grouping` says, on a blocking worker; the path
+/// written. Refused, writing nothing, when the store shown or the findings
+/// are no longer of `epoch`.
 pub(crate) async fn export_endpoints(
     shown: Shown,
     snap: Arc<crate::findings::FindingsSnapshot>,
     epoch: u64,
     device: Option<String>,
+    grouping: crate::endpoints::MapGrouping,
     filter: Option<(String, Vec<FlowId>)>,
     dest: PathBuf,
 ) -> Result<PathBuf, String> {
@@ -981,6 +986,7 @@ pub(crate) async fn export_endpoints(
         let rows = filtered(all_rows(&store), &filter);
         let map = crate::endpoints::build_map_where(
             &rows,
+            grouping,
             &|r| device.as_deref().is_none_or(|d| r.device == d),
             &|id| {
                 if current {

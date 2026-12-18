@@ -131,8 +131,9 @@ pub use diff::{
     line_diff, response_text, stored_flow_text,
 };
 pub use endpoints::{
-    AppNode, EndpointMap, HostNode, MAX_HOSTS, MAX_TEMPLATES, MethodNode, PathNode, build_map,
-    build_map_where, is_id_segment, map_list, map_markdown, method_facts, template_path,
+    APPS_KEPT, EndpointMap, FlatEndpoint, MAX_HOSTS, MAX_TEMPLATES, MapGrouping, MapNode,
+    MethodNode, NodeKind, PathNode, build_map, build_map_where, is_id_segment, map_list,
+    map_markdown, method_facts, template_path,
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,

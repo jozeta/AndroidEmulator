@@ -1975,6 +1975,7 @@ impl TrafficView {
             inspector_side: Some(format!("{:?}", self.inspector.chosen_side())),
             findings_by_category: Some(self.findings_view.by_category()),
             map_find: Some(self.endpoints_view.find_text().to_owned()),
+            map_grouping: Some(self.endpoints_view.grouping()),
             timeline_app: self.timeline.picked.clone(),
             auto_scroll: Some(self.auto_scroll),
         }
@@ -2042,6 +2043,9 @@ impl TrafficView {
         }
         if let Some(find) = &s.map_find {
             self.endpoints_view.set_find_text(find);
+        }
+        if let Some(grouping) = s.map_grouping {
+            self.endpoints_view.set_grouping(grouping);
         }
         self.timeline.picked = s
             .timeline_app
@@ -3836,9 +3840,10 @@ impl TrafficView {
         let data = key_hash((self.version, self.findings_seq, self.filter_data()));
         let scope = (id.to_owned(), self.all_devices, self.query_gen);
         let mut view = std::mem::take(&mut self.endpoints_view);
-        let (map, stale) = view.map(now, scope, data, || {
+        let (map, stale) = view.map(now, scope, data, |grouping| {
             aemu_core::build_map_where(
                 &self.rows,
+                grouping,
                 &|r| device.is_none_or(|d| r.device == d) && self.passes(r),
                 &|flow| {
                     snap.as_ref()
@@ -3875,6 +3880,7 @@ impl TrafficView {
                 self.pick = Some(Pick::SaveEndpoints {
                     epoch: self.store_epoch,
                     device: device.map(str::to_owned),
+                    grouping: map.grouping,
                     filter,
                 });
             }

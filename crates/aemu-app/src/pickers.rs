@@ -48,10 +48,12 @@ pub enum Pick {
         filter: Option<(String, Vec<FlowId>)>,
     },
     /// Where to save the endpoint map of the store at `epoch`, for
-    /// `device`'s flows or every device's (and the filter, as above).
+    /// `device`'s flows or every device's (and the filter, as above),
+    /// grouped as the Map view shows it.
     SaveEndpoints {
         epoch: u64,
         device: Option<String>,
+        grouping: aemu_core::MapGrouping,
         filter: Option<(String, Vec<FlowId>)>,
     },
     /// A payload file for Repeater tab `tab`'s Intruder. Only the path goes
@@ -276,6 +278,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
         Pick::SaveEndpoints {
             epoch,
             device,
+            grouping,
             filter,
         } => paths
             .into_iter()
@@ -284,6 +287,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 Command::Proxy(ProxyCommand::ExportEndpoints {
                     epoch: *epoch,
                     device: device.clone(),
+                    grouping: *grouping,
                     filter: filter.clone(),
                     dest,
                 })

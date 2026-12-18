@@ -1,28 +1,35 @@
-//! The Traffic tab's Map view: the endpoints the traffic shows, grouped by
-//! app, then host, then one row per path template (`/users/{id}`) and
-//! method, drawn as aligned columns: a method tag, the template (its
-//! placeholders muted), a count bar scaled to the host's busiest endpoint,
-//! status chips ("200 ×118") and errors and findings as words. A click on a
-//! row (or Enter when it has the focus) shows its flows in the Flows view
-//! (`package:` `host:` `method:` `path:`); "Find a path" narrows the rows by
-//! template or host without building the map again. "Copy list" puts the
-//! map on the clipboard as plain text and "Save as Markdown…" writes it
-//! (`ProxyCommand::ExportEndpoints`).
+//! The Traffic tab's Map view: the endpoints the traffic shows, grouped as
+//! the "Group by" menu says (`MapGrouping`): App › Site (the first view),
+//! Site › App, Site (every app together) or a Flat list. The trees end in
+//! one row per path template (`/users/{id}`) and method, drawn as aligned
+//! columns: a method tag, the template (its placeholders muted), a count bar
+//! scaled to the group's busiest endpoint, status chips ("200 ×118") and
+//! errors and findings as words. The Flat list is a table of one row per
+//! endpoint whose column titles sort it. A click on a row (or Enter when it
+//! has the focus) shows its flows in the Flows view (`package:` `host:`
+//! `method:` `path:`; no `package:` where every app is together); "Find a
+//! path" narrows the rows by template or host without building the map
+//! again. "Copy list" puts the map on the clipboard as plain text and "Save
+//! as Markdown…" writes it (`ProxyCommand::ExportEndpoints`), both grouped
+//! as shown.
 //!
 //! The map is built by `aemu_core::build_map_where` and rebuilt at most once
-//! a second, never every frame. Names came from the device and the network:
-//! the core made them plain (`sanitize_line`) and cut them; templates are cut
-//! again here for drawing, and the typed find text is cut before it is shown.
+//! a second, never every frame (another grouping, scope or filter at once).
+//! Names came from the device and the network: the core made them plain
+//! (`sanitize_line`) and cut them; templates are cut again here for drawing,
+//! and the typed find text is cut before it is shown.
 
+use super::listnav::ListNav;
+use super::table::{self, Col, Spec, mono};
 use super::traffic_filters as filt;
 use crate::theme::{self, Palette};
 use crate::widgets::{muted, truncate};
-use aemu_core::{AppNode, EndpointMap, HostNode, MethodNode, PathNode};
+use aemu_core::{EndpointMap, FlatEndpoint, MapGrouping, MapNode, MethodNode, NodeKind, PathNode};
 use egui::collapsing_header::{CollapsingState, paint_default_icon};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Align, Button, Color32, FontId, Id, Label, Layout, Rect, RichText, Role, Sense, Stroke,
-    TextEdit, TextStyle, Ui, WidgetInfo, pos2, vec2,
+    Align, Button, Color32, ComboBox, FontId, Id, Label, Layout, Rect, RichText, Role, Sense,
+    Stroke, TextEdit, TextStyle, Ui, WidgetInfo, pos2, vec2,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -32,8 +39,12 @@ use std::time::{Duration, Instant};
 pub const COPY_LIST: &str = "Copy list";
 /// Saves the map as a Markdown file.
 pub const SAVE_MARKDOWN: &str = "Save as Markdown…";
-/// Under the buttons: what the map is, and what a click does.
-pub const ABOUT_LINE: &str = "Endpoints by app and host. Numbers in a path ({id}) stand for ids; queries are left out. Click a row to see its flows in the Flows view.";
+/// The grouping menu's label.
+pub const GROUP_BY: &str = "Group by";
+/// Under the buttons, after the grouping's own words: what a click does.
+const ABOUT_TAIL: &str = "Numbers in a path ({id}) stand for ids; queries are left out. Click a row to see its flows in the Flows view.";
+/// Where apps are shown: what "unknown" means.
+const UNKNOWN_NOTE: &str = "\"unknown\" holds the flows no app could be proven for.";
 /// No flows (in scope).
 pub const EMPTY_LINE: &str = "No traffic to map yet.";
 /// Why the buttons are off.
@@ -62,7 +73,7 @@ const PATH_MIN: f32 = 120.0;
 const PATH_MAX: f32 = 520.0;
 /// The find field's width, and the width from which the toolbar is one row.
 const FIND_WIDTH: f32 = 200.0;
-const TOOLBAR_ONE_ROW: f32 = 720.0;
+const TOOLBAR_ONE_ROW: f32 = 900.0;
 /// Space between columns, and inside a row, tag and chip.
 const GAP: f32 = 12.0;
 const ROW_PAD: f32 = 6.0;
@@ -104,6 +115,153 @@ pub fn filter_query(
         parts.push(filt::token(false, "path", p));
     }
     parts.join(" ")
+}
+
+/// The line under the buttons: how the map is grouped, what the numbers
+/// in a path mean, what a click does and, where apps are shown, what
+/// "unknown" means.
+pub fn about_line(grouping: MapGrouping) -> String {
+    let head = match grouping {
+        MapGrouping::AppSite => "Endpoints by app, then site.",
+        MapGrouping::SiteApp => "Endpoints by site, then the app that connected.",
+        MapGrouping::Site => "Endpoints by site, every app together.",
+        MapGrouping::Flat => {
+            "One row per endpoint (site, path and method); click a column title to sort."
+        }
+    };
+    if grouping == MapGrouping::Site {
+        format!("{head} {ABOUT_TAIL}")
+    } else {
+        format!("{head} {ABOUT_TAIL} {UNKNOWN_NOTE}")
+    }
+}
+
+/// The Flows filter of a group's "Show flows": the `outer` group alone, or
+/// its `inner` group in it (App › Site: an app, then a site; Site › App: a
+/// site, then an app; Site has no inner group).
+pub fn group_query(grouping: MapGrouping, outer: &str, inner: Option<&str>) -> String {
+    match (grouping, inner) {
+        (MapGrouping::AppSite, host) => filter_query(outer, host, None, None),
+        (MapGrouping::SiteApp, Some(app)) => filter_query(app, Some(outer), None, None),
+        _ => filter_query("", Some(outer), None, None),
+    }
+}
+
+/// The id of a group's open or closed state: one per grouping, so each
+/// grouping keeps its own.
+fn node_id(id: &str, grouping: MapGrouping, parent: &str, name: &str) -> Id {
+    Id::unique(("map-node", id, grouping.name(), parent, name))
+}
+
+/// The id of a flat row's focusable cell (by its index in the map).
+fn flat_row_id(id: &str, index: usize) -> Id {
+    Id::unique(("map-flat-row", id, index))
+}
+
+/// The Flat list's columns, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatSort {
+    Site,
+    Path,
+    Method,
+    Requests,
+    Statuses,
+    Errors,
+    Findings,
+    Apps,
+}
+
+impl FlatSort {
+    const ALL: [FlatSort; 8] = [
+        FlatSort::Site,
+        FlatSort::Path,
+        FlatSort::Method,
+        FlatSort::Requests,
+        FlatSort::Statuses,
+        FlatSort::Errors,
+        FlatSort::Findings,
+        FlatSort::Apps,
+    ];
+
+    /// Numbers sort from the biggest at first; names from A.
+    fn starts_descending(self) -> bool {
+        matches!(
+            self,
+            FlatSort::Requests | FlatSort::Statuses | FlatSort::Errors | FlatSort::Findings
+        )
+    }
+}
+
+/// The Flat list's columns (the names and numbers are plain text).
+const FLAT_COLUMNS: [Col<'static>; 8] = [
+    Col::new("Site", 180.0),
+    Col::fill("Path"),
+    Col::new("Method", 72.0),
+    Col::new("Requests", 76.0).numeric(),
+    Col::new("Statuses", 150.0).priority(3),
+    Col::new("Errors", 60.0).numeric().priority(2),
+    Col::new("Findings", 68.0).numeric().priority(2),
+    Col::new("Apps", 170.0).priority(4),
+];
+
+/// An endpoint's worst status class (5xx, then 4xx, then 1xx, 3xx and
+/// other, then 2xx) as a rank, with that class's count: the Statuses sort.
+fn worst_class(statuses: &BTreeMap<u16, u32>) -> (u8, u32) {
+    let rank = |c: u16| match c {
+        5 => 4,
+        4 => 3,
+        2 => 1,
+        _ => 2,
+    };
+    let mut classes: BTreeMap<u16, u32> = BTreeMap::new();
+    for (status, n) in statuses {
+        let total = classes.entry(class_of(*status)).or_insert(0);
+        *total = total.saturating_add(*n);
+    }
+    classes
+        .into_iter()
+        .map(|(c, n)| (rank(c), n))
+        .max()
+        .unwrap_or((0, 0))
+}
+
+/// A flat endpoint's apps in words: "com.a, unknown" (and "and 3 more").
+fn apps_text(e: &FlatEndpoint) -> String {
+    let mut out = e.apps.join(", ");
+    if e.more_apps > 0 {
+        out.push_str(&format!(" and {} more", e.more_apps));
+    }
+    out
+}
+
+/// `rows` (indices into `flat`) sorted by `key`; equal rows keep their
+/// order (the map's: busiest first).
+fn flat_order(
+    flat: &[FlatEndpoint],
+    rows: &[usize],
+    key: FlatSort,
+    descending: bool,
+) -> Vec<usize> {
+    let mut out = rows.to_vec();
+    let get = |i: usize| flat.get(i);
+    out.sort_by(|&a, &b| {
+        let (Some(a), Some(b)) = (get(a), get(b)) else {
+            return std::cmp::Ordering::Equal;
+        };
+        let (ma, mb) = (&a.method, &b.method);
+        let ord = match key {
+            FlatSort::Site => a.host.cmp(&b.host),
+            FlatSort::Path => a.template.cmp(&b.template),
+            FlatSort::Method => ma.method.cmp(&mb.method),
+            FlatSort::Requests => ma.count.cmp(&mb.count),
+            FlatSort::Statuses => worst_class(&ma.statuses).cmp(&worst_class(&mb.statuses)),
+            FlatSort::Errors => ma.errors.cmp(&mb.errors),
+            FlatSort::Findings => ma.findings.cmp(&mb.findings),
+            FlatSort::Apps => apps_text(a).cmp(&apps_text(b)),
+        };
+        if descending { ord.reverse() } else { ord }
+    });
+    out
 }
 
 /// How a chip or a note is coloured. The words always carry the meaning;
@@ -267,19 +425,40 @@ pub type Scope = (String, bool, u64);
 #[derive(Debug)]
 struct Cached {
     scope: Scope,
+    grouping: MapGrouping,
     data: u64,
     built: Instant,
     map: Arc<EndpointMap>,
 }
 
-/// The map as last built, and the find text.
-#[derive(Debug, Default)]
+/// The map as last built, the find text, the grouping and the Flat list's
+/// sort and keyboard state.
+#[derive(Debug)]
 pub struct EndpointsView {
     cache: Option<Cached>,
     /// "Find a path": narrows the rows drawn, never the map.
     find: String,
     /// The rows of the map shown, prepared once per map.
     rows: Option<Prepared>,
+    /// "Group by" (kept per device window).
+    grouping: MapGrouping,
+    /// The Flat list's sort column, and whether from the biggest.
+    sort: (FlatSort, bool),
+    /// The Flat list's keyboard and selection.
+    nav: ListNav,
+}
+
+impl Default for EndpointsView {
+    fn default() -> Self {
+        EndpointsView {
+            cache: None,
+            find: String::new(),
+            rows: None,
+            grouping: MapGrouping::default(),
+            sort: (FlatSort::Requests, true),
+            nav: ListNav::default(),
+        }
+    }
 }
 
 impl EndpointsView {
@@ -292,20 +471,34 @@ impl EndpointsView {
         self.find = text.to_owned();
     }
 
+    /// The "Group by" choice (kept per device).
+    pub fn grouping(&self) -> MapGrouping {
+        self.grouping
+    }
+
+    /// Another grouping: the map is built again at once.
+    pub fn set_grouping(&mut self, grouping: MapGrouping) {
+        if grouping != self.grouping {
+            self.grouping = grouping;
+            self.nav = ListNav::default();
+        }
+    }
+
     /// The map for `scope` and `data` (a number that changes whenever the
-    /// rows or the findings do). Built again only when `data` changed and a
-    /// second has passed since the last build, or at once when the scope
-    /// changed. The flag says the map shown is older than the data: draw
-    /// again once the second is up.
+    /// rows or the findings do), grouped as chosen. Built again only when
+    /// `data` changed and a second has passed since the last build, or at
+    /// once when the scope or the grouping changed. The flag says the map
+    /// shown is older than the data: draw again once the second is up.
     pub fn map(
         &mut self,
         now: Instant,
         scope: Scope,
         data: u64,
-        build: impl FnOnce() -> EndpointMap,
+        build: impl FnOnce(MapGrouping) -> EndpointMap,
     ) -> (Arc<EndpointMap>, bool) {
         if let Some(c) = &self.cache
             && c.scope == scope
+            && c.grouping == self.grouping
         {
             if c.data == data {
                 return (Arc::clone(&c.map), false);
@@ -314,9 +507,10 @@ impl EndpointsView {
                 return (Arc::clone(&c.map), true);
             }
         }
-        let map = Arc::new(build());
+        let map = Arc::new(build(self.grouping));
         self.cache = Some(Cached {
             scope,
+            grouping: self.grouping,
             data,
             built: now,
             map: Arc::clone(&map),
@@ -342,7 +536,7 @@ impl EndpointsView {
         let mut action = None;
         let p = theme::palette_of(ui);
         self.toolbar(ui, id, map, every_device, &mut action);
-        ui.add(Label::new(RichText::new(ABOUT_LINE).color(p.muted)).wrap());
+        ui.add(Label::new(RichText::new(about_line(map.grouping)).color(p.muted)).wrap());
         if map.is_empty() {
             muted(ui, EXPORT_OFF_LINE);
             ui.add_space(8.0);
@@ -354,15 +548,40 @@ impl EndpointsView {
         }
         let find = self.find.trim().to_lowercase();
         let shown = sanitize(self.find.trim());
-        let prep = self.prepared(map, &find);
+        self.prepare(map, &find);
+        let Some(prep) = self.rows.as_ref() else {
+            return action;
+        };
         ui.add_space(4.0);
+        if map.grouping == MapGrouping::Flat {
+            let flat = FlatCtx {
+                id,
+                map,
+                prep,
+                finding: !find.is_empty(),
+                shown: &shown,
+            };
+            flat_ui(ui, &flat, &mut self.nav, &mut self.sort, &mut action);
+            return action;
+        }
+        let ctx = TreeCtx {
+            id,
+            grouping: map.grouping,
+            finding: !find.is_empty(),
+            p: &p,
+        };
         egui::ScrollArea::vertical()
             .id_salt(("endpoint-map", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut any = false;
-                for ((app, preps), views) in map.apps.iter().zip(&prep.hosts).zip(&prep.views) {
-                    any |= app_ui(ui, id, app, preps, views, !find.is_empty(), &p, &mut action);
+                let siblings = map.nodes.len();
+                for (node, np) in map.nodes.iter().zip(&prep.nodes) {
+                    any |= outer_ui(ui, &ctx, node, np, siblings, &mut action);
+                }
+                if map.more_nodes > 0 && find.is_empty() {
+                    muted(ui, format!("{} more hosts not shown", map.more_nodes));
+                    any = true;
                 }
                 if !any {
                     ui.add_space(8.0);
@@ -372,23 +591,25 @@ impl EndpointsView {
         action
     }
 
-    /// The prepared rows of `map`, made again only for another map, and
-    /// filtered again only for another find text.
-    fn prepared(&mut self, map: &Arc<EndpointMap>, find: &str) -> &Prepared {
+    /// Prepares the rows of `map`, made again only for another map, and
+    /// filtered (and the Flat list sorted) again only for another find text
+    /// or sort.
+    fn prepare(&mut self, map: &Arc<EndpointMap>, find: &str) {
         let fresh = self.rows.as_ref().is_some_and(|r| Arc::ptr_eq(&r.map, map));
         if !fresh {
             self.rows = None;
         }
-        let rows = self.rows.get_or_insert_with(|| Prepared::new(map));
-        if rows.find != find {
-            rows.views = rows.filter(find);
-            rows.find = find.to_owned();
+        let sort = self.sort;
+        let rows = self
+            .rows
+            .get_or_insert_with(|| Prepared::new(map, find, sort));
+        if rows.find != find || rows.sort != sort {
+            rows.refilter(find, sort);
         }
-        rows
     }
 
-    /// Copy list, Save as Markdown, All devices, and the find box on the
-    /// right (it wraps under them when narrow).
+    /// Copy list, Save as Markdown, All devices, Group by, and the find box
+    /// on the right (it wraps under them when narrow).
     fn toolbar(
         &mut self,
         ui: &mut Ui,
@@ -397,6 +618,7 @@ impl EndpointsView {
         every_device: &mut bool,
         action: &mut Option<EndpointsAction>,
     ) {
+        let mut grouping = self.grouping;
         let mut buttons = |ui: &mut Ui, action: &mut Option<EndpointsAction>| {
             let copy = ui.add_enabled(!map.is_empty(), Button::new(COPY_LIST));
             let save = ui.add_enabled(!map.is_empty(), Button::new(SAVE_MARKDOWN));
@@ -416,14 +638,22 @@ impl EndpointsView {
             }
             ui.checkbox(every_device, "All devices")
                 .on_hover_text("Endpoints of every device's flows, not only this device's");
+            let label = ui.label(GROUP_BY);
+            ComboBox::from_id_salt(("map-group", id))
+                .selected_text(grouping.label())
+                .show_ui(ui, |ui| {
+                    for g in MapGrouping::ALL {
+                        ui.selectable_value(&mut grouping, g, g.label());
+                    }
+                })
+                .response
+                .labelled_by(label.id);
         };
         if map.is_empty() {
             ui.horizontal_wrapped(|ui| buttons(ui, action));
-            return;
-        }
-        // One row with the find box on the right when there's room, else
-        // the find box on a row of its own.
-        if ui.available_width() >= TOOLBAR_ONE_ROW {
+        } else if ui.available_width() >= TOOLBAR_ONE_ROW {
+            // One row with the find box on the right when there's room,
+            // else the find box on a row of its own.
             ui.horizontal(|ui| {
                 buttons(ui, action);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -434,8 +664,8 @@ impl EndpointsView {
             ui.horizontal_wrapped(|ui| buttons(ui, action));
             ui.horizontal(|ui| self.find_box(ui, id));
         }
+        self.set_grouping(grouping);
     }
-
     /// "Find a path" and its field (in a right-to-left row, the field comes
     /// first so it sits at the right edge).
     fn find_box(&mut self, ui: &mut Ui, id: &str) {
@@ -557,9 +787,11 @@ struct HostPrep {
 }
 
 impl HostPrep {
-    fn new(host: &HostNode) -> Self {
+    /// The rows of `paths`, whose site is `host` (what "Find a path"
+    /// matches besides the template).
+    fn new(paths: &[PathNode], host: &str) -> Self {
         let mut rows = Vec::new();
-        for (pi, path) in host.paths.iter().enumerate() {
+        for (pi, path) in paths.iter().enumerate() {
             let template = truncate(&path.template, TEMPLATE_SHOWN);
             let cut = template != path.template;
             let key = path.template.to_lowercase();
@@ -588,9 +820,8 @@ impl HostPrep {
         let most = |f: &dyn Fn(&Row) -> usize| rows.iter().map(f).max().unwrap_or(0);
         let notes_len = |r: &Row| r.notes.iter().map(|(t, _)| chars(t)).sum::<usize>();
         Self {
-            key: host.host.to_lowercase(),
-            busiest: host
-                .paths
+            key: host.to_lowercase(),
+            busiest: paths
                 .iter()
                 .flat_map(|p| p.methods.iter().map(|m| m.count))
                 .max()
@@ -613,7 +844,7 @@ impl HostPrep {
 
     /// The rows that match `find` (lowercase; empty matches all), capped
     /// at `DRAWN_TEMPLATES` templates.
-    fn view(&self, host: &HostNode, find: &str) -> HostView {
+    fn view(&self, more_paths: usize, find: &str) -> HostView {
         let mut out = HostView::default();
         let host_matches = find.is_empty() || self.key.contains(find);
         let mut last = None;
@@ -636,7 +867,7 @@ impl HostPrep {
         }
         // Templates the core dropped can't be matched: counted only when
         // not finding.
-        let dropped = if find.is_empty() { host.more_paths } else { 0 };
+        let dropped = if find.is_empty() { more_paths } else { 0 };
         out.paths += dropped;
         out.more = beyond + dropped;
         out
@@ -654,46 +885,150 @@ struct HostView {
     more: usize,
 }
 
+/// Whether a node at `depth` holds paths: every node of Site, the inner
+/// level of the two-level trees.
+fn is_leaf(grouping: MapGrouping, depth: usize) -> bool {
+    grouping == MapGrouping::Site || depth > 0
+}
+
+/// One node of the tree, prepared once per map: its children's, or (a
+/// node holding paths) its rows and what the find text shows of them.
+struct NodePrep {
+    children: Vec<NodePrep>,
+    leaf: Option<(HostPrep, HostView)>,
+}
+
+impl NodePrep {
+    /// `parent` is the outer node's name for an inner node.
+    fn new(node: &MapNode, grouping: MapGrouping, parent: Option<&str>) -> Self {
+        if is_leaf(grouping, usize::from(parent.is_some())) {
+            // The site "Find a path" matches: the node itself, or (Site ›
+            // App) the site it is in.
+            let host = match (grouping, parent) {
+                (MapGrouping::SiteApp, Some(site)) => site,
+                _ => node.name.as_str(),
+            };
+            return NodePrep {
+                children: Vec::new(),
+                leaf: Some((HostPrep::new(&node.paths, host), HostView::default())),
+            };
+        }
+        NodePrep {
+            children: node
+                .children
+                .iter()
+                .map(|c| NodePrep::new(c, grouping, Some(&node.name)))
+                .collect(),
+            leaf: None,
+        }
+    }
+
+    fn refilter(&mut self, node: &MapNode, find: &str) {
+        if let Some((prep, view)) = &mut self.leaf {
+            *view = prep.view(node.more_paths, find);
+        }
+        for (child, n) in self.children.iter_mut().zip(&node.children) {
+            child.refilter(n, find);
+        }
+    }
+
+    /// Paths shown for the find text (a node holding paths).
+    fn paths_shown(&self) -> usize {
+        self.leaf.as_ref().map_or(0, |(_, v)| v.paths)
+    }
+}
+
+/// One row of the Flat list, prepared once per map: its cells' text (the
+/// path cut for drawing), its find keys and what a screen reader says.
+struct FlatRow {
+    text: [String; 8],
+    host_key: String,
+    template_key: String,
+    spoken: String,
+}
+
+impl FlatRow {
+    fn new(e: &FlatEndpoint) -> Self {
+        let m = &e.method;
+        let statuses = status_chips(&m.statuses)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let spoken = format!(
+            "{} {} {} {}",
+            e.host,
+            m.method,
+            e.template,
+            plural(m.count as usize, "flow")
+        );
+        FlatRow {
+            text: [
+                e.host.clone(),
+                truncate(&e.template, TEMPLATE_SHOWN),
+                m.method.clone(),
+                m.count.to_string(),
+                statuses,
+                m.errors.to_string(),
+                m.findings.to_string(),
+                apps_text(e),
+            ],
+            host_key: e.host.to_lowercase(),
+            template_key: e.template.to_lowercase(),
+            spoken,
+        }
+    }
+}
+
 /// The rows of a map, prepared when the map changes, and what the find
-/// text shows of them, filtered again only when the find text changes.
+/// text shows of them (and the Flat list's order), made again only when
+/// the find text or the sort changes.
 struct Prepared {
     map: Arc<EndpointMap>,
-    /// By app, then host.
-    hosts: Vec<Vec<HostPrep>>,
+    /// The tree's nodes, as the map's.
+    nodes: Vec<NodePrep>,
+    /// The Flat list's rows, as the map's.
+    flat: Vec<FlatRow>,
     find: String,
-    views: Vec<Vec<HostView>>,
+    sort: (FlatSort, bool),
+    /// The Flat list's rows shown, in order (indices into `flat`).
+    order: Vec<usize>,
 }
 
 impl Prepared {
-    fn new(map: &Arc<EndpointMap>) -> Self {
-        let hosts: Vec<Vec<HostPrep>> = map
-            .apps
-            .iter()
-            .map(|a| a.hosts.iter().map(HostPrep::new).collect())
-            .collect();
+    fn new(map: &Arc<EndpointMap>, find: &str, sort: (FlatSort, bool)) -> Self {
         let mut out = Self {
             map: Arc::clone(map),
-            hosts,
+            nodes: map
+                .nodes
+                .iter()
+                .map(|n| NodePrep::new(n, map.grouping, None))
+                .collect(),
+            flat: map.flat.iter().map(FlatRow::new).collect(),
             find: String::new(),
-            views: Vec::new(),
+            sort,
+            order: Vec::new(),
         };
-        out.views = out.filter("");
+        out.refilter(find, sort);
         out
     }
 
-    fn filter(&self, find: &str) -> Vec<Vec<HostView>> {
-        self.map
-            .apps
+    fn refilter(&mut self, find: &str, sort: (FlatSort, bool)) {
+        for (np, node) in self.nodes.iter_mut().zip(&self.map.nodes) {
+            np.refilter(node, find);
+        }
+        let rows: Vec<usize> = self
+            .flat
             .iter()
-            .zip(&self.hosts)
-            .map(|(app, preps)| {
-                app.hosts
-                    .iter()
-                    .zip(preps)
-                    .map(|(h, prep)| prep.view(h, find))
-                    .collect()
+            .enumerate()
+            .filter(|(_, r)| {
+                find.is_empty() || r.host_key.contains(find) || r.template_key.contains(find)
             })
-            .collect()
+            .map(|(i, _)| i)
+            .collect();
+        self.order = flat_order(&self.map.flat, &rows, sort.0, sort.1);
+        self.find = find.to_owned();
+        self.sort = sort;
     }
 }
 
@@ -701,116 +1036,150 @@ impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prepared")
             .field("find", &self.find)
+            .field("sort", &self.sort)
             .finish_non_exhaustive()
     }
 }
 
-/// One app; false (and nothing drawn) when none of its rows match.
-#[allow(clippy::too_many_arguments)]
-fn app_ui(
-    ui: &mut Ui,
-    id: &str,
-    app: &AppNode,
-    preps: &[HostPrep],
-    views: &[HostView],
+/// What every node of a tree is drawn with.
+struct TreeCtx<'a> {
+    id: &'a str,
+    grouping: MapGrouping,
     finding: bool,
-    p: &Palette,
+    p: &'a Palette,
+}
+
+/// A site's schemes as one text ("http https"; empty for an app).
+fn schemes_text(node: &MapNode) -> String {
+    node.schemes
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One top-level node (`siblings` of them); false (and nothing drawn)
+/// when none of its rows match.
+fn outer_ui(
+    ui: &mut Ui,
+    c: &TreeCtx,
+    node: &MapNode,
+    np: &NodePrep,
+    siblings: usize,
     action: &mut Option<EndpointsAction>,
 ) -> bool {
-    let shown: Vec<usize> = (0..app.hosts.len())
-        .filter(|&i| views.get(i).is_some_and(|v| v.paths > 0))
+    if np.leaf.is_some() {
+        return leaf_ui(ui, c, None, node, np, siblings <= OPEN_HOSTS_UP_TO, action);
+    }
+    let shown: Vec<usize> = (0..node.children.len())
+        .filter(|&i| np.children.get(i).is_some_and(|n| n.paths_shown() > 0))
         .collect();
-    let more_hosts = if finding { 0 } else { app.more_hosts };
-    if shown.is_empty() && more_hosts == 0 {
+    let more = if c.finding { 0 } else { node.more_children };
+    if shown.is_empty() && more == 0 {
         return false;
     }
     let endpoints: usize = shown
         .iter()
-        .filter_map(|&i| views.get(i))
-        .map(|v| v.endpoints)
+        .filter_map(|&i| np.children.get(i))
+        .filter_map(|n| n.leaf.as_ref())
+        .map(|(_, v)| v.endpoints)
         .sum();
+    let (word, hint) = match node.kind {
+        NodeKind::App => ("host", "Show this app's flows in the Flows view"),
+        NodeKind::Site => ("app", "Show this site's flows in the Flows view"),
+    };
     let facts = format!(
         "{}, {}",
-        plural(shown.len() + more_hosts, "host"),
+        plural(shown.len() + more, word),
         plural(endpoints, "endpoint")
     );
-    let open_hosts = app.hosts.len() <= OPEN_HOSTS_UP_TO;
     let mut state = CollapsingState::load_with_default_open(
         ui.ctx(),
-        Id::unique(("map-app", id, &app.package)),
+        node_id(c.id, c.grouping, "", &node.name),
         true,
     );
-    let job = header_job(ui, &app.package, &[facts], p);
-    let (head, show) = header(
-        ui,
-        &mut state,
-        job,
-        "Show this app's flows in the Flows view",
-    );
+    let job = header_job(ui, &node.name, &[schemes_text(node), facts], c.p);
+    let (head, show) = header(ui, &mut state, job, hint);
     if show {
-        *action = Some(EndpointsAction::Filter(filter_query(
-            &app.package,
-            None,
-            None,
-            None,
+        *action = Some(EndpointsAction::Filter(group_query(
+            c.grouping, &node.name, None,
         )));
     }
+    let open = node.children.len() <= OPEN_HOSTS_UP_TO;
     state.show_body_indented(&head, ui, |ui| {
         for &i in &shown {
-            if let (Some(h), Some(prep), Some(view)) =
-                (app.hosts.get(i), preps.get(i), views.get(i))
-            {
-                host_ui(ui, id, &app.package, h, prep, view, open_hosts, p, action);
+            if let (Some(child), Some(cp)) = (node.children.get(i), np.children.get(i)) {
+                leaf_ui(ui, c, Some(&node.name), child, cp, open, action);
             }
         }
-        if more_hosts > 0 {
-            muted(ui, format!("{more_hosts} more hosts not shown"));
+        if more > 0 {
+            muted(ui, format!("{more} more {word}s not shown"));
         }
     });
     true
 }
 
-/// One host: its header, then its endpoint rows in aligned columns.
-#[allow(clippy::too_many_arguments)]
-fn host_ui(
+/// A node holding paths (inside `parent`, or at the top): its header, then
+/// its endpoint rows in aligned columns. False (and nothing drawn) when
+/// none of its rows match.
+fn leaf_ui(
     ui: &mut Ui,
-    id: &str,
-    package: &str,
-    host: &HostNode,
-    prep: &HostPrep,
-    view: &HostView,
+    c: &TreeCtx,
+    parent: Option<&str>,
+    node: &MapNode,
+    np: &NodePrep,
     open: bool,
-    p: &Palette,
     action: &mut Option<EndpointsAction>,
-) {
-    let schemes: Vec<&str> = host.schemes.iter().map(String::as_str).collect();
+) -> bool {
+    let Some((prep, view)) = &np.leaf else {
+        return false;
+    };
+    if view.paths == 0 {
+        return false;
+    }
+    // The app and the site its rows filter by (no app where every app is
+    // together).
+    let (package, host) = match (c.grouping, parent) {
+        (MapGrouping::AppSite, Some(app)) => (app, node.name.as_str()),
+        (MapGrouping::SiteApp, Some(site)) => (node.name.as_str(), site),
+        _ => ("", node.name.as_str()),
+    };
     let job = header_job(
         ui,
-        &host.host,
-        &[schemes.join(" "), plural(view.paths, "path")],
-        p,
+        &node.name,
+        &[schemes_text(node), plural(view.paths, "path")],
+        c.p,
     );
     let mut state = CollapsingState::load_with_default_open(
         ui.ctx(),
-        Id::unique(("map-host", id, package, &host.host)),
+        node_id(c.id, c.grouping, parent.unwrap_or_default(), &node.name),
         open,
     );
-    let (head, show) = header(
-        ui,
-        &mut state,
-        job,
-        "Show this host's flows in the Flows view",
-    );
+    let hint = if parent.is_some() {
+        "Show this app's flows to this site in the Flows view"
+    } else {
+        "Show this site's flows in the Flows view"
+    };
+    let (head, show) = header(ui, &mut state, job, hint);
     if show {
-        *action = Some(EndpointsAction::Filter(filter_query(
-            package,
-            Some(&host.host),
-            None,
-            None,
-        )));
+        let query = match parent {
+            Some(outer) => group_query(c.grouping, outer, Some(&node.name)),
+            None => group_query(c.grouping, &node.name, None),
+        };
+        *action = Some(EndpointsAction::Filter(query));
     }
     state.show_body_indented(&head, ui, |ui| {
-        endpoint_rows(ui, id, package, host, prep, view, p, action);
+        endpoint_rows(
+            ui,
+            c.id,
+            package,
+            host,
+            &node.paths,
+            prep,
+            view,
+            c.p,
+            action,
+        );
         if view.more > 0 {
             muted(
                 ui,
@@ -821,6 +1190,142 @@ fn host_ui(
             );
         }
     });
+    true
+}
+
+/// What the Flat list is drawn with.
+struct FlatCtx<'a> {
+    id: &'a str,
+    map: &'a EndpointMap,
+    prep: &'a Prepared,
+    finding: bool,
+    /// The find text as shown.
+    shown: &'a str,
+}
+
+/// The Flat list: a table of one row per endpoint whose column titles sort
+/// it. A click on a row, or Enter on its site cell (Tab reaches it) or on
+/// the row chosen with the arrows, shows its flows.
+fn flat_ui(
+    ui: &mut Ui,
+    c: &FlatCtx,
+    nav: &mut ListNav,
+    sort: &mut (FlatSort, bool),
+    action: &mut Option<EndpointsAction>,
+) {
+    let p = theme::palette_of(ui);
+    let order = &c.prep.order;
+    let filter_of = |i: usize| {
+        c.map.flat.get(i).map(|e| {
+            EndpointsAction::Filter(filter_query(
+                "",
+                Some(&e.host),
+                Some(&e.method.method),
+                Some(&e.template),
+            ))
+        })
+    };
+    if c.map.more_flat > 0 && !c.finding {
+        muted(ui, format!("{} more endpoints not shown", c.map.more_flat));
+    }
+    if order.is_empty() {
+        ui.add_space(8.0);
+        muted(ui, format!("No paths match \"{}\"", c.shown));
+        return;
+    }
+    let keys = if nav.focused {
+        ui.input_mut(|i| nav.take_keys(i, order.len(), 8))
+    } else {
+        Default::default()
+    };
+    if keys.activate
+        && let Some(&i) = nav.selected.and_then(|r| order.get(r))
+    {
+        *action = filter_of(i);
+    }
+    let fit = table::fit(ui, &FLAT_COLUMNS);
+    let column = FlatSort::ALL
+        .iter()
+        .position(|k| *k == sort.0)
+        .unwrap_or_default();
+    if let Some(hint) = table::hidden_sort_hint(&FLAT_COLUMNS, &fit.visible, column) {
+        muted(ui, hint);
+    }
+    let spec = Spec {
+        id: Id::unique(("map-flat", c.id)),
+        columns: &FLAT_COLUMNS,
+        fit: &fit,
+        sort: Some((column, sort.1)),
+        rows: order.len(),
+        keyboard: nav.focused,
+        scroll_top: false,
+        scroll_bottom: false,
+        scroll_row: None,
+    };
+    let mut cell_action = None;
+    let t = table::show_with_hover(
+        ui,
+        &spec,
+        nav,
+        |ui, row, col| {
+            let Some((i, cells)) = order
+                .get(row)
+                .and_then(|&i| c.prep.flat.get(i).map(|r| (i, r)))
+            else {
+                return;
+            };
+            let text = cells.text.get(col).map_or("", String::as_str);
+            let label = ui.add(Label::new(mono(text)).selectable(false).truncate());
+            if col == 0 {
+                // The row's keyboard stop: Tab reaches it, Enter picks it.
+                let r = ui.interact(label.rect, flat_row_id(c.id, i), Sense::click());
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &cells.spoken));
+                if r.gained_focus() {
+                    r.scroll_to_me(None);
+                }
+                if r.has_focus() {
+                    ui.painter().rect_stroke(
+                        label.rect.expand(2.0),
+                        2.0,
+                        Stroke::new(1.5, p.accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if r.clicked() {
+                    cell_action = filter_of(i);
+                }
+            }
+        },
+        |row, col| {
+            // The whole of a text that may be cut: the site, the path, the
+            // apps.
+            let e = order.get(row).and_then(|&i| c.map.flat.get(i))?;
+            match col {
+                0 => Some(e.host.clone()),
+                1 => Some(e.template.clone()),
+                7 => Some(apps_text(e)),
+                _ => None,
+            }
+        },
+    );
+    if let Some(i) = t.header_clicked
+        && let Some(&key) = FlatSort::ALL.get(i)
+    {
+        *sort = if sort.0 == key {
+            (key, !sort.1)
+        } else {
+            (key, key.starts_descending())
+        };
+    }
+    if let Some((row, _)) = t.clicked {
+        nav.click(row, egui::Modifiers::NONE);
+        if let Some(&i) = order.get(row) {
+            *action = filter_of(i);
+        }
+    }
+    if cell_action.is_some() {
+        *action = cell_action;
+    }
 }
 
 /// How a host's rows fit the width: every chip; one summary chip; or one
@@ -931,7 +1436,8 @@ fn endpoint_rows(
     ui: &mut Ui,
     id: &str,
     package: &str,
-    host: &HostNode,
+    host: &str,
+    paths: &[PathNode],
     prep: &HostPrep,
     view: &HostView,
     p: &Palette,
@@ -959,8 +1465,7 @@ fn endpoint_rows(
         if !rect.intersects(reach) {
             continue;
         }
-        let Some((path, m)) = host
-            .paths
+        let Some((path, m)) = paths
             .get(r.path)
             .and_then(|path| path.methods.get(r.method).map(|m| (path, m)))
         else {
@@ -968,7 +1473,7 @@ fn endpoint_rows(
         };
         let row = ui.interact(
             rect,
-            row_id(id, package, &host.host, &path.template, &m.method),
+            row_id(id, package, host, &path.template, &m.method),
             Sense::click(),
         );
         row.widget_info(|| {
@@ -988,7 +1493,7 @@ fn endpoint_rows(
             row.scroll_to_me(None);
         }
         if row.clicked() {
-            *action = Some(row_filter(package, &host.host, path, m));
+            *action = Some(row_filter(package, host, path, m));
         }
         if ui.is_rect_visible(rect) {
             let cut = draw_row(ui, rect, &row, r, m.count, prep.busiest, &cols, &fonts, p);
@@ -1146,8 +1651,8 @@ mod tests {
     use crate::panels::traffic::{TrafficMode, TrafficView};
     use crate::pickers::Pick;
     use aemu_core::{
-        AppNode, Command, DeviceKind, FlowId, FlowStore, NewFlow, OffsetDateTime, Protocol,
-        ProxyCommand, StoreLimits, Transport,
+        Command, DeviceKind, FlatEndpoint, FlowId, FlowStore, MapNode, NewFlow, NodeKind,
+        OffsetDateTime, Protocol, ProxyCommand, StoreLimits, Transport,
     };
     use std::sync::Arc;
 
@@ -1256,6 +1761,32 @@ mod tests {
         (out, pick)
     }
 
+    /// A site node with `paths`.
+    fn site(h: &str, paths: Vec<PathNode>, more_paths: usize) -> MapNode {
+        MapNode {
+            kind: NodeKind::Site,
+            name: h.into(),
+            schemes: ["https".to_owned()].into(),
+            children: vec![],
+            more_children: 0,
+            paths,
+            more_paths,
+        }
+    }
+
+    /// An app node holding `children`.
+    fn app(name: &str, children: Vec<MapNode>) -> MapNode {
+        MapNode {
+            kind: NodeKind::App,
+            name: name.into(),
+            schemes: Default::default(),
+            children,
+            more_children: 0,
+            paths: vec![],
+            more_paths: 0,
+        }
+    }
+
     /// `com.a` with two hosts (`api.test`: three endpoints, the busiest
     /// 120 flows and one 60; `cdn.test`: one) and `com.b` with one host.
     fn sample_map() -> EndpointMap {
@@ -1268,18 +1799,12 @@ mod tests {
             template: t.into(),
             methods,
         };
-        let host = |h: &str, paths| HostNode {
-            host: h.into(),
-            schemes: ["https".to_owned()].into(),
-            paths,
-            more_paths: 0,
-        };
         EndpointMap {
-            apps: vec![
-                AppNode {
-                    package: "com.a".into(),
-                    hosts: vec![
-                        host(
+            nodes: vec![
+                app(
+                    "com.a",
+                    vec![
+                        site(
                             "api.test",
                             vec![
                                 path("/v1/users", vec![method("POST", 60)]),
@@ -1288,18 +1813,481 @@ mod tests {
                                     vec![method("DELETE", 1), method("GET", 120)],
                                 ),
                             ],
+                            0,
                         ),
-                        host("cdn.test", vec![path("/logo.png", vec![method("GET", 3)])]),
+                        site(
+                            "cdn.test",
+                            vec![path("/logo.png", vec![method("GET", 3)])],
+                            0,
+                        ),
                     ],
-                    more_hosts: 0,
-                },
-                AppNode {
-                    package: "com.b".into(),
-                    hosts: vec![host("b.test", vec![path("/ping", vec![method("HEAD", 1)])])],
-                    more_hosts: 0,
-                },
+                ),
+                app(
+                    "com.b",
+                    vec![site(
+                        "b.test",
+                        vec![path("/ping", vec![method("HEAD", 1)])],
+                        0,
+                    )],
+                ),
             ],
+            ..EndpointMap::default()
         }
+    }
+
+    /// A flat map: `api.test GET /v1/users/{id}` (120 flows, two apps),
+    /// `cdn.test GET /logo.png` (3, a 404 and an error) and `b.test HEAD
+    /// /ping` (1, one finding, no app known).
+    fn flat_map() -> EndpointMap {
+        let flat = |host: &str, m: &str, t: &str, count: u32, apps: &[&str]| FlatEndpoint {
+            host: host.into(),
+            template: t.into(),
+            method: MethodNode {
+                method: m.into(),
+                count,
+                statuses: [(200u16, count)].into(),
+                ..MethodNode::default()
+            },
+            apps: apps.iter().map(|a| (*a).to_owned()).collect(),
+            more_apps: 0,
+        };
+        let mut logo = flat("cdn.test", "GET", "/logo.png", 3, &["com.a"]);
+        logo.method.statuses = [(200u16, 1u32), (404, 1)].into();
+        logo.method.errors = 1;
+        let mut ping = flat("b.test", "HEAD", "/ping", 1, &["unknown"]);
+        ping.method.findings = 1;
+        EndpointMap {
+            grouping: MapGrouping::Flat,
+            flat: vec![
+                flat(
+                    "api.test",
+                    "GET",
+                    "/v1/users/{id}",
+                    120,
+                    &["com.a", "unknown"],
+                ),
+                logo,
+                ping,
+            ],
+            ..EndpointMap::default()
+        }
+    }
+
+    /// The tab grouped as `g` (as a kept view setting brings it back).
+    fn grouped_tab(f: &Fixture, g: MapGrouping) -> TrafficView {
+        let mut v = tab(f);
+        v.restore_ui(&aemu_core::TrafficUi {
+            map_grouping: Some(g),
+            ..aemu_core::TrafficUi::default()
+        });
+        v
+    }
+
+    /// One click on the text `label` in `ctx` (state such as an open menu
+    /// is kept between calls).
+    fn click_in(ctx: &egui::Context, v: &mut TrafficView, label: &str) -> Vec<Command> {
+        let (_, _, texts) = pass(ctx, v, vec![]);
+        let at = texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        let (mut out, _, _) = pass(ctx, v, down);
+        out.extend(pass(ctx, v, up).0);
+        out
+    }
+
+    /// The texts drawn by the view alone, and where.
+    fn view_texts_at(
+        view: &mut EndpointsView,
+        map: &Arc<EndpointMap>,
+    ) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        view_pass(&ctx, view, map, vec![]);
+        texts_in(&view_pass(&ctx, view, map, vec![]).1)
+    }
+
+    /// The order in which `labels` are drawn, top to bottom.
+    fn top_of(texts: &[(String, egui::Rect)], label: &str) -> f32 {
+        texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .top()
+    }
+
+    #[test]
+    fn group_by_menu_switches_the_tree_at_once() {
+        let f = fixture();
+        let mut v = tab(&f);
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v, vec![]);
+        // The menu shows the choice; picking another rebuilds at once.
+        click_in(&ctx, &mut v, "App › Site");
+        let (_, _, texts) = pass(&ctx, &mut v, vec![]);
+        for label in ["Site › App", "Site", "Flat list"] {
+            assert!(texts.iter().any(|(t, _)| t == label), "{label} {texts:?}");
+        }
+        click_in(&ctx, &mut v, "Site › App");
+        pass(&ctx, &mut v, vec![]);
+        let texts = pass(&ctx, &mut v, vec![]).2;
+        // Site first, the app under it.
+        let site = top_of(&texts, "api.test   https   1 app, 2 endpoints");
+        let app = top_of(&texts, "com.a   1 path");
+        assert!(site < app, "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "/users/{id}"), "{texts:?}");
+        assert_eq!(
+            v.ui_state().map_grouping,
+            Some(MapGrouping::SiteApp),
+            "the choice is kept"
+        );
+    }
+
+    #[test]
+    fn rows_filter_as_today_in_every_grouping() {
+        for (g, want) in [
+            (
+                MapGrouping::AppSite,
+                "package:=com.a host:api.test method:GET path:/users/",
+            ),
+            (
+                MapGrouping::SiteApp,
+                "package:=com.a host:api.test method:GET path:/users/",
+            ),
+            (MapGrouping::Site, "host:api.test method:GET path:/users/"),
+            (MapGrouping::Flat, "host:api.test method:GET path:/users/"),
+        ] {
+            let f = fixture();
+            let mut v = grouped_tab(&f, g);
+            click(&mut v, "/users/{id}");
+            assert_eq!(v.mode(), TrafficMode::Flows, "{g:?}");
+            assert_eq!(v.query_text(), want, "{g:?}");
+        }
+    }
+
+    #[test]
+    fn show_flows_of_a_group_names_its_app_and_site() {
+        use MapGrouping::*;
+        assert_eq!(group_query(AppSite, "com.a", None), "package:=com.a");
+        assert_eq!(
+            group_query(AppSite, "com.a", Some("api.test")),
+            "package:=com.a host:api.test"
+        );
+        assert_eq!(group_query(SiteApp, "api.test", None), "host:api.test");
+        assert_eq!(
+            group_query(SiteApp, "api.test", Some("com.a")),
+            "package:=com.a host:api.test"
+        );
+        // The unknown app is a group of its own, filtered as today.
+        assert_eq!(
+            group_query(SiteApp, "api.test", Some("unknown")),
+            "package:=unknown host:api.test"
+        );
+        assert_eq!(group_query(Site, "api.test", None), "host:api.test");
+        assert_eq!(
+            group_query(AppSite, "my app", Some("h.test")),
+            "package:\"=my app\" host:h.test"
+        );
+    }
+
+    #[test]
+    fn site_and_flat_merge_the_apps() {
+        let f = fixture();
+        begin(&f.store, "d", 3, "GET", "api.test", "/users/5");
+        let mut v = grouped_tab(&f, MapGrouping::Site);
+        let texts = texts_of(&mut v);
+        assert!(
+            texts.iter().any(|t| t == "api.test   https   1 path"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("com.a")), "{texts:?}");
+        // Flat: the apps column names both, unknown on its own.
+        let mut v = grouped_tab(&f, MapGrouping::Flat);
+        let texts = texts_of(&mut v);
+        assert!(texts.iter().any(|t| t == "com.a, unknown"), "{texts:?}");
+        // Site › App: unknown is its own group under the site.
+        let mut v = grouped_tab(&f, MapGrouping::SiteApp);
+        let texts = texts_of(&mut v);
+        assert!(texts.iter().any(|t| t == "unknown   1 path"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "com.a   1 path"), "{texts:?}");
+    }
+
+    #[test]
+    fn flat_list_has_its_columns_and_sorts() {
+        let map = Arc::new(flat_map());
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        let texts = view_texts_at(&mut view, &map);
+        for title in [
+            "Site", "Path", "Method", "Requests", "Statuses", "Errors", "Findings", "Apps",
+        ] {
+            assert!(texts.iter().any(|(t, _)| t == title), "{title} {texts:?}");
+        }
+        assert!(
+            texts.iter().any(|(t, _)| t == "200 ×1, 404 ×1"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "com.a, unknown"),
+            "{texts:?}"
+        );
+        // Busiest first.
+        let order = |texts: &[(String, egui::Rect)]| {
+            let mut sites: Vec<(f32, String)> = ["api.test", "cdn.test", "b.test"]
+                .iter()
+                .map(|s| (top_of(texts, s), (*s).to_owned()))
+                .collect();
+            sites.sort_by(|a, b| a.0.total_cmp(&b.0));
+            sites.into_iter().map(|s| s.1).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&texts), ["api.test", "cdn.test", "b.test"]);
+        // A click on a title sorts by it; again, the other way.
+        let ctx = egui::Context::default();
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let at = top_title(&shapes, "Site");
+        let [down, up] = table::testing::click_at(at);
+        view_pass(&ctx, &mut view, &map, down);
+        view_pass(&ctx, &mut view, &map, up);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let texts = texts_in(&view_pass(&ctx, &mut view, &map, vec![]).1);
+        assert_eq!(order(&texts), ["api.test", "b.test", "cdn.test"]);
+        let [down, up] = table::testing::click_at(at);
+        view_pass(&ctx, &mut view, &map, down);
+        view_pass(&ctx, &mut view, &map, up);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let texts = texts_in(&view_pass(&ctx, &mut view, &map, vec![]).1);
+        assert_eq!(order(&texts), ["cdn.test", "b.test", "api.test"]);
+        // The sort keys on their own.
+        let m = flat_map();
+        let by = |key: FlatSort, desc: bool| {
+            flat_order(&m.flat, &(0..m.flat.len()).collect::<Vec<_>>(), key, desc)
+        };
+        assert_eq!(by(FlatSort::Errors, true), [1, 0, 2]);
+        assert_eq!(by(FlatSort::Findings, true), [2, 0, 1]);
+        assert_eq!(by(FlatSort::Statuses, true), [1, 0, 2]);
+        assert_eq!(by(FlatSort::Method, false), [0, 1, 2]);
+        assert_eq!(by(FlatSort::Path, false), [1, 2, 0]);
+        assert_eq!(by(FlatSort::Apps, false), [1, 0, 2]);
+    }
+
+    /// Where the column title `label` is drawn.
+    fn top_title(shapes: &[egui::Shape], label: &str) -> egui::Pos2 {
+        texts_in(shapes)
+            .iter()
+            .filter(|(t, _)| t == label)
+            .map(|(_, r)| r.center())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap_or_else(|| panic!("{label}"))
+    }
+
+    #[test]
+    fn flat_rows_answer_find_click_and_keyboard() {
+        let map = Arc::new(flat_map());
+        let mut view = EndpointsView {
+            find: "CDN".into(),
+            ..EndpointsView::default()
+        };
+        view.set_grouping(MapGrouping::Flat);
+        let texts = view_texts_at(&mut view, &map);
+        assert!(texts.iter().any(|(t, _)| t == "/logo.png"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "/ping"), "{texts:?}");
+        view.find = "nothing".into();
+        let texts = view_texts_at(&mut view, &map);
+        assert!(
+            texts.iter().any(|(t, _)| t == "No paths match \"nothing\""),
+            "{texts:?}"
+        );
+        // A click on a row shows its flows, with no app named.
+        view.find.clear();
+        let ctx = egui::Context::default();
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let at = texts_in(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "/logo.png")
+            .expect("row")
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        let (a, _) = view_pass(&ctx, &mut view, &map, down);
+        let (b, _) = view_pass(&ctx, &mut view, &map, up);
+        assert_eq!(
+            a.or(b),
+            Some(EndpointsAction::Filter(
+                "host:cdn.test method:GET path:/logo.png".into()
+            ))
+        );
+        // Tab reaches a row's site cell; Enter picks the row.
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let target = flat_row_id("d", 0);
+        let mut reached = false;
+        for _ in 0..30 {
+            view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Tab, true)]);
+            view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Tab, false)]);
+            if ctx.memory(|m| m.focused()) == Some(target) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "a flat row takes the keyboard focus");
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
+        let (b, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, false)]);
+        assert_eq!(
+            a.or(b),
+            Some(EndpointsAction::Filter(
+                "host:api.test method:GET path:/v1/users/".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn flat_list_says_what_the_caps_left_out() {
+        let mut m = flat_map();
+        m.more_flat = 7;
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Flat);
+        let texts = view_texts_at(&mut view, &Arc::new(m));
+        assert!(
+            texts.iter().any(|(t, _)| t == "7 more endpoints not shown"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn site_grouping_counts_the_sites_left_out() {
+        let mut m = EndpointMap {
+            grouping: MapGrouping::Site,
+            nodes: vec![site(
+                "h.test",
+                vec![PathNode {
+                    template: "/a".into(),
+                    methods: vec![MethodNode {
+                        method: "GET".into(),
+                        count: 1,
+                        ..MethodNode::default()
+                    }],
+                }],
+                0,
+            )],
+            ..EndpointMap::default()
+        };
+        m.more_nodes = 4;
+        let mut view = EndpointsView::default();
+        view.set_grouping(MapGrouping::Site);
+        let texts = view_texts_at(&mut view, &Arc::new(m));
+        assert!(
+            texts.iter().any(|(t, _)| t == "h.test   https   1 path"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "4 more hosts not shown"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn about_line_says_how_the_map_is_grouped() {
+        let texts: Vec<String> = MapGrouping::ALL.iter().map(|g| about_line(*g)).collect();
+        assert!(texts[0].starts_with("Endpoints by app, then site."));
+        assert!(texts[1].starts_with("Endpoints by site, then the app that connected."));
+        assert!(texts[2].starts_with("Endpoints by site, every app together."));
+        assert!(texts[3].starts_with("One row per endpoint"));
+        // "unknown" is said where apps are shown, never hover-only.
+        for t in [&texts[0], &texts[1], &texts[3]] {
+            assert!(t.contains("\"unknown\""), "{t}");
+        }
+        let map = Arc::new(sample_map());
+        let mut view = EndpointsView::default();
+        let drawn = view_texts(&mut view, &map);
+        assert!(drawn.iter().any(|t| *t == texts[0]), "{drawn:?}");
+    }
+
+    #[test]
+    fn open_and_closed_groups_are_kept_per_grouping() {
+        let a = node_id("d", MapGrouping::AppSite, "", "com.a");
+        assert_ne!(a, node_id("d", MapGrouping::SiteApp, "", "com.a"));
+        assert_ne!(a, node_id("d", MapGrouping::AppSite, "x", "com.a"));
+        assert_eq!(a, node_id("d", MapGrouping::AppSite, "", "com.a"));
+    }
+
+    #[test]
+    fn copy_and_save_follow_the_grouping() {
+        let f = fixture();
+        let mut v = grouped_tab(&f, MapGrouping::Site);
+        click(&mut v, COPY_LIST);
+        let text = v.take_copy().expect("copied");
+        assert!(
+            text.starts_with("api.test (https)\n  GET /users/{id}  2 flows"),
+            "{text}"
+        );
+        let mut v = grouped_tab(&f, MapGrouping::Flat);
+        let (_, pick) = click(&mut v, SAVE_MARKDOWN);
+        let pick = pick.expect("a picker");
+        assert_eq!(
+            pick,
+            Pick::SaveEndpoints {
+                epoch: 1,
+                device: Some("d".into()),
+                grouping: MapGrouping::Flat,
+                filter: None
+            }
+        );
+        let cmds = crate::pickers::commands_for("d", &pick, vec!["/tmp/m.md".into()]);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [Command::Proxy(ProxyCommand::ExportEndpoints {
+                    grouping: MapGrouping::Flat,
+                    ..
+                })]
+            ),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn another_grouping_is_built_at_once() {
+        let mut view = EndpointsView::default();
+        let t0 = std::time::Instant::now();
+        let scope = ("d".to_owned(), false, 0);
+        let mut built = vec![];
+        view.map(t0, scope.clone(), 1, |g| {
+            built.push(g);
+            EndpointMap::default()
+        });
+        view.set_grouping(MapGrouping::Flat);
+        let (_, stale) = view.map(
+            t0 + std::time::Duration::from_millis(10),
+            scope.clone(),
+            1,
+            |g| {
+                built.push(g);
+                EndpointMap::default()
+            },
+        );
+        assert!(!stale);
+        assert_eq!(built, [MapGrouping::AppSite, MapGrouping::Flat]);
+        // Then the same once-a-second rule as before.
+        let (_, stale) = view.map(t0 + std::time::Duration::from_millis(20), scope, 2, |g| {
+            built.push(g);
+            EndpointMap::default()
+        });
+        assert!(stale);
+        assert_eq!(built.len(), 2);
     }
 
     /// One pass of the view alone in a tall window: its action and the
@@ -1667,16 +2655,8 @@ mod tests {
     /// `com.a` with one host `h.test` of `paths`.
     fn one_host(paths: Vec<PathNode>, more_paths: usize) -> EndpointMap {
         EndpointMap {
-            apps: vec![AppNode {
-                package: "com.a".into(),
-                hosts: vec![HostNode {
-                    host: "h.test".into(),
-                    schemes: ["https".to_owned()].into(),
-                    paths,
-                    more_paths,
-                }],
-                more_hosts: 0,
-            }],
+            nodes: vec![app("com.a", vec![site("h.test", paths, more_paths)])],
+            ..EndpointMap::default()
         }
     }
 
@@ -1855,6 +2835,7 @@ mod tests {
             Pick::SaveEndpoints {
                 epoch: 1,
                 device: Some("d".into()),
+                grouping: MapGrouping::AppSite,
                 filter: None
             }
         );
@@ -1863,7 +2844,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Command::Proxy(ProxyCommand::ExportEndpoints { epoch: 1, device: Some(d), filter: None, dest })]
+                [Command::Proxy(ProxyCommand::ExportEndpoints { epoch: 1, device: Some(d), grouping: MapGrouping::AppSite, filter: None, dest })]
                     if d == "d" && dest == &std::path::PathBuf::from("/tmp/m.md")
             ),
             "{cmds:?}"
@@ -1890,21 +2871,21 @@ mod tests {
             *n += 1;
             aemu_core::EndpointMap::default()
         };
-        let (_, stale) = view.map(t0, scope.clone(), 1, || build(&mut builds));
+        let (_, stale) = view.map(t0, scope.clone(), 1, |_| build(&mut builds));
         assert!(!stale);
         // Data changed 100 ms later: the old map stays, a repaint is due.
         let (_, stale) = view.map(
             t0 + std::time::Duration::from_millis(100),
             scope.clone(),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert!(stale);
         let (_, stale) = view.map(
             t0 + std::time::Duration::from_millis(500),
             scope.clone(),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert!(stale);
         assert_eq!(builds, 1);
@@ -1912,7 +2893,7 @@ mod tests {
             t0 + std::time::Duration::from_millis(1100),
             scope.clone(),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert!(!stale);
         assert_eq!(builds, 2);
@@ -1921,7 +2902,7 @@ mod tests {
             t0 + std::time::Duration::from_secs(5),
             scope.clone(),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert_eq!(builds, 2);
         // Another scope is built at once.
@@ -1929,13 +2910,13 @@ mod tests {
             t0 + std::time::Duration::from_millis(5100),
             ("d".to_owned(), true, 0),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         view.map(
             t0 + std::time::Duration::from_millis(5200),
             ("e".to_owned(), true, 0),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert_eq!(builds, 4);
         // So is another filter.
@@ -1943,7 +2924,7 @@ mod tests {
             t0 + std::time::Duration::from_millis(5300),
             ("e".to_owned(), true, 1),
             2,
-            || build(&mut builds),
+            |_| build(&mut builds),
         );
         assert_eq!(builds, 5);
     }

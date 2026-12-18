@@ -121,6 +121,15 @@ pub struct TrafficUi {
     /// Map: the "Find a path" text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map_find: Option<String>,
+    /// Map: the "Group by" choice, stored as its fixed name
+    /// ([`MapGrouping::name`](crate::endpoints::MapGrouping::name)); a name
+    /// this version doesn't know loads as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "grouping_name"
+    )]
+    pub map_grouping: Option<crate::endpoints::MapGrouping>,
     /// Timeline: the app picked (a package name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_app: Option<String>,
@@ -133,6 +142,25 @@ pub struct TrafficUi {
         alias = "follow"
     )]
     pub auto_scroll: Option<bool>,
+}
+
+/// The Map grouping as its fixed name: written as the name, read back only
+/// when it is one of the names (anything else, of any type, is none).
+mod grouping_name {
+    use crate::endpoints::MapGrouping;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(g: &Option<MapGrouping>, s: S) -> Result<S::Ok, S::Error> {
+        match g {
+            Some(g) => s.serialize_str(g.name()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MapGrouping>, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(v.as_str().and_then(MapGrouping::from_name))
+    }
 }
 
 /// The Logcat tab's choices.
@@ -765,6 +793,38 @@ fn keys_of(state: &DeviceUiState) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_grouping_is_kept_as_its_fixed_name() {
+        use crate::endpoints::MapGrouping;
+        for g in MapGrouping::ALL {
+            let t = TrafficUi {
+                map_grouping: Some(g),
+                ..TrafficUi::default()
+            };
+            let saved = serde_json::to_string(&t).unwrap();
+            assert_eq!(saved, format!(r#"{{"map_grouping":"{}"}}"#, g.name()));
+            let back: TrafficUi = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.map_grouping, Some(g));
+        }
+        // Not set: not written, loads as none (the view's default).
+        assert_eq!(serde_json::to_string(&TrafficUi::default()).unwrap(), "{}");
+        // A name this version doesn't know, or not a name at all, is just
+        // not taken; the rest of the file still loads.
+        for odd in [r#""domain""#, "7", "null", r#"{"a":1}"#, r#""""#] {
+            let json = format!(r#"{{"map_grouping": {odd}, "query": "host:a"}}"#);
+            let t: TrafficUi = serde_json::from_str(&json).expect(odd);
+            assert_eq!(t.map_grouping, None, "{odd}");
+            assert_eq!(t.query.as_deref(), Some("host:a"), "{odd}");
+        }
+        // Through the store, with the rest of the view.
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = sample();
+        s.traffic.map_grouping = Some(MapGrouping::SiteApp);
+        store.save("Pixel_9", &s).unwrap();
+        assert_eq!(store.load("Pixel_9"), s);
+    }
 
     #[test]
     fn old_follow_key_still_loads() {
