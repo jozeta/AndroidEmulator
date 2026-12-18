@@ -10,11 +10,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use aemu_core::{
-    Command, HighlightColor, HighlightSource, HighlightWord, HighlightsState, JumpTarget,
-    MAX_WORDS, MatchEntry, MatchList, PresetColor, WordKey, copy_text, redact_secrets,
-    sanitize_line, word_problem,
+    Command, HighlightColor, HighlightSource, HighlightWord, Highlighter, HighlightsState,
+    JumpTarget, MAX_WORDS, MatchEntry, MatchList, PresetColor, WordHit, WordKey, copy_text,
+    redact_secrets, sanitize_line, word_problem,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Button, Color32, Label, Layout, RichText, TextEdit, TextStyle, Ui, vec2};
@@ -39,8 +40,6 @@ pub const MOVE_DOWN: &str = "↓";
 pub const REMOVE: &str = "Remove";
 pub const CUSTOM: &str = "Custom";
 pub const HINT: &str = "Word or regex";
-/// Jump on a match whose source has no jump yet.
-pub const CANT_JUMP: &str = "Jump isn't available for this source yet";
 /// In place of Jump on a Logcat match whose line is no longer kept.
 pub const LINE_GONE: &str = "Gone: the line rotated out of the log";
 /// In place of Jump on a Traffic match whose flow the store dropped, or
@@ -182,6 +181,291 @@ impl<K: std::hash::Hash + Eq + Clone> Relisted<K> {
     pub fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
+
+    /// The parts listed.
+    pub fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Drops the part least recently replaced or touched.
+    fn pop_oldest(&mut self) {
+        if let Some(oldest) = self.order.pop_front() {
+            self.lists.remove(&oldest);
+        }
+    }
+}
+
+/// Rows of a refreshed list (Apps, Processes, Files) matched per frame.
+pub const ROWS_PER_FRAME: usize = 1_000;
+/// In place of Jump on an Apps match whose app the list no longer has.
+pub const APP_GONE: &str = "Gone: the app is no longer listed";
+/// In place of Jump on a Processes match whose process ended (or whose
+/// pid another process has now).
+pub const PROCESS_GONE: &str = "Gone: the process ended";
+/// In the Files tab when a jump's file isn't in its folder any more (the
+/// folder still opens).
+pub const FILE_GONE: &str = "Gone: the file is no longer in this folder";
+/// A Jump to a listed row that the list still can't show.
+pub const ROW_NOT_SHOWN: &str = "That row can't be shown in the list";
+/// Characters of a name a jump target keeps (`aemu-core` cuts names to
+/// this when a match is listed).
+const TARGET_NAME_CHARS: usize = 256;
+
+/// Whether `listed` (a name from the device, whole) is the name a jump
+/// target kept: the same, or its first [`TARGET_NAME_CHARS`] characters.
+pub fn same_name(listed: &str, kept: &str) -> bool {
+    listed.chars().take(TARGET_NAME_CHARS).eq(kept.chars())
+}
+
+/// One row of a list to match: its cells as plain text (the first cell a
+/// word occurs in gives its snippet) and where Jump goes.
+#[derive(Clone)]
+pub struct ListedRow {
+    pub cells: Vec<String>,
+    pub target: JumpTarget,
+}
+
+impl fmt::Debug for ListedRow {
+    /// Counts only: the cells are device text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedRow")
+            .field("cells", &self.cells.len())
+            .finish()
+    }
+}
+
+/// One list being matched, a frame's share at a time.
+struct RowPass<K> {
+    part: K,
+    rows: Arc<[ListedRow]>,
+    at: usize,
+    fresh: MatchList,
+    /// Entries pushed into `fresh` so far.
+    held: usize,
+    time: String,
+}
+
+/// The matches of a list that is refreshed whole (Apps, Processes, a
+/// folder in Files): each refresh replaces its part's entries (a match
+/// listed before keeps its time and doesn't count again), its rows are
+/// matched a frame's share at a time, and a word change matches the rows of
+/// the part refreshed last again. At most `max_parts` parts and about
+/// `max_entries` entries are kept: the parts refreshed least recently go
+/// first, and a single list stops adding at `max_entries`.
+pub struct RowLister<K, S> {
+    source: HighlightSource,
+    hl: Arc<Highlighter>,
+    listed: Relisted<K>,
+    passes: VecDeque<RowPass<K>>,
+    /// The part refreshed last and its rows.
+    current: Option<(K, Arc<[ListedRow]>)>,
+    /// This computer's time of the last refresh, `HH:MM:SS`.
+    refreshed: Option<String>,
+    max_parts: usize,
+    max_entries: usize,
+    kind: std::marker::PhantomData<S>,
+}
+
+/// What a [`RowLister`] lists: its source and caps.
+pub trait RowSource {
+    const SOURCE: HighlightSource;
+    /// Parts (lists) kept.
+    const MAX_PARTS: usize = 1;
+    /// Entries kept over every part.
+    const MAX_ENTRIES: usize = MAX_WORDS * aemu_core::MAX_KEPT;
+}
+
+impl<K: std::hash::Hash + Eq + Clone, S: RowSource> Default for RowLister<K, S> {
+    fn default() -> Self {
+        RowLister::new(S::SOURCE, S::MAX_PARTS, S::MAX_ENTRIES)
+    }
+}
+
+impl<K, S> fmt::Debug for RowLister<K, S> {
+    /// Counts only.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowLister")
+            .field("source", &self.source)
+            .field("parts", &self.listed.lists.len())
+            .field("passes", &self.passes.len())
+            .finish()
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone, S> RowLister<K, S> {
+    /// A lister of `source` keeping at most `max_parts` parts (at least
+    /// one) and `max_entries` entries.
+    pub fn new(source: HighlightSource, max_parts: usize, max_entries: usize) -> Self {
+        RowLister {
+            source,
+            hl: Arc::new(Highlighter::empty()),
+            listed: Relisted::with_cap(max_parts),
+            passes: VecDeque::new(),
+            current: None,
+            refreshed: None,
+            max_parts: max_parts.max(1),
+            max_entries,
+            kind: std::marker::PhantomData,
+        }
+    }
+
+    /// The words to match and mark with. A change of words (not only of
+    /// colour or order) drops the matches of words gone and matches the
+    /// last list again; the other parts keep what they had.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        let same = self.hl.same_words(hl);
+        self.hl = Arc::clone(hl);
+        if same {
+            return;
+        }
+        self.listed.retain_words(&hl.keys());
+        for pass in &mut self.passes {
+            pass.at = 0;
+            pass.fresh = MatchList::default();
+            pass.held = 0;
+        }
+        if let Some((part, rows)) = self.current.clone()
+            && !self.passes.iter().any(|p| p.part == part)
+        {
+            self.start(part, rows);
+        }
+    }
+
+    /// The words in use.
+    pub fn hl(&self) -> &Arc<Highlighter> {
+        &self.hl
+    }
+
+    /// A list arrived: part `part` is to be `rows`' matches.
+    pub fn refresh(&mut self, part: K, rows: Vec<ListedRow>) {
+        self.refreshed = Some(clock_now());
+        let rows: Arc<[ListedRow]> = rows.into();
+        self.current = Some((part.clone(), Arc::clone(&rows)));
+        self.start(part, rows);
+    }
+
+    /// The device stopped: what was listed stays (its places show as
+    /// gone), but nothing is matched again.
+    pub fn device_stopped(&mut self) {
+        self.passes.clear();
+        self.current = None;
+    }
+
+    /// Queues a pass over `rows` for `part` (one waiting for the same part
+    /// is replaced; at most `max_parts` wait).
+    fn start(&mut self, part: K, rows: Arc<[ListedRow]>) {
+        self.passes.retain(|p| p.part != part);
+        while self.passes.len() >= self.max_parts {
+            self.passes.pop_front();
+        }
+        self.passes.push_back(RowPass {
+            part,
+            rows,
+            at: 0,
+            fresh: MatchList::default(),
+            held: 0,
+            time: clock_now(),
+        });
+    }
+
+    /// Matches at most `budget` rows; true while rows are left.
+    pub fn step(&mut self, budget: usize) -> bool {
+        let mut left = budget;
+        while left > 0 {
+            let Some(pass) = self.passes.front_mut() else {
+                return false;
+            };
+            while left > 0 && pass.at < pass.rows.len() {
+                if pass.held >= self.max_entries {
+                    pass.at = pass.rows.len();
+                    break;
+                }
+                if let Some(row) = pass.rows.get(pass.at) {
+                    pass.held += list_row(&self.hl, self.source, &pass.time, row, &mut pass.fresh);
+                }
+                pass.at += 1;
+                left -= 1;
+            }
+            if pass.at < pass.rows.len() {
+                break;
+            }
+            if let Some(done) = self.passes.pop_front() {
+                let keys = self.hl.keys();
+                self.listed
+                    .replace(done.part, self.source, &keys, done.fresh);
+                while self.listed.len() > 1 && self.entries() > self.max_entries {
+                    self.listed.pop_oldest();
+                }
+            }
+        }
+        !self.passes.is_empty()
+    }
+
+    /// Entries held over every part.
+    pub fn entries(&self) -> usize {
+        let keys = self.hl.keys();
+        self.listed
+            .lists()
+            .flat_map(|l| keys.iter().filter_map(|&k| l.bucket(k, self.source)))
+            .map(|b| b.entries.len())
+            .sum()
+    }
+
+    /// Matches new to their list so far, for the badge.
+    pub fn added(&self) -> u64 {
+        self.listed.added
+    }
+
+    /// The lists, for the tab.
+    pub fn lists(&self) -> impl Iterator<Item = &MatchList> {
+        self.listed.lists()
+    }
+
+    /// What the Highlights tab says of this source, once a list arrived:
+    /// "Processes: matched when the list last refreshed at 12:03:10".
+    pub fn status(&self) -> Option<String> {
+        self.refreshed.as_ref().map(|t| {
+            format!(
+                "{}: matched when the list last refreshed at {t}",
+                self.source.label()
+            )
+        })
+    }
+}
+
+/// Lists one row: one entry per word, from the first cell the word occurs
+/// in, with the hits of every cell counted (up to the mark cap). Returns
+/// the entries pushed.
+fn list_row(
+    hl: &Highlighter,
+    source: HighlightSource,
+    time: &str,
+    row: &ListedRow,
+    out: &mut MatchList,
+) -> usize {
+    let cap = u32::try_from(aemu_core::MAX_MARKS_PER_WORD).unwrap_or(u32::MAX);
+    let mut found: Vec<(usize, WordHit)> = Vec::new();
+    for (i, cell) in row.cells.iter().enumerate() {
+        for hit in hl.word_hits(cell) {
+            match found.iter_mut().find(|(_, h)| h.key == hit.key) {
+                Some((_, h)) => {
+                    let sum = h.hits.saturating_add(hit.hits);
+                    h.capped |= hit.capped || sum > cap;
+                    h.hits = sum.min(cap);
+                }
+                None => found.push((i, hit)),
+            }
+        }
+    }
+    let mut pushed = 0;
+    for (i, hit) in found {
+        let Some(cell) = row.cells.get(i) else {
+            continue;
+        };
+        out.add_hits(source, time, cell, &[hit], &[], || row.target.clone());
+        pushed += 1;
+    }
+    pushed
 }
 /// The core's word for a repeated word (shown before it answers).
 const DUPLICATE: &str = "Already in the list";

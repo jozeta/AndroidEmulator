@@ -3,7 +3,9 @@
 //! targets come from the device: plain, truncated labels only.
 
 use super::database::DbView;
+use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
+use super::marks::{TextMarks, append_marked, marked_text};
 use super::table::{self, Col, Spec, mono};
 use super::viewer::{BuildSlot, Viewer};
 use super::{Busy, focus_ring};
@@ -11,14 +13,50 @@ use crate::model::format_bytes;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, DeviceKind, DirListing, FileEntry, FileKind, FileOpRequest, MAX_ITEMS, ToolCommand,
-    protected_path, valid_entry_name,
+    Command, DeviceKind, DirListing, FileEntry, FileKind, FileOpRequest, HighlightSource,
+    Highlighter, JumpTarget, MAX_ITEMS, ToolCommand, protected_path, valid_entry_name,
 };
 use egui::{Button, Id, Key, Label, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// Characters of a name, path or link target shown.
 const NAME_LIMIT: usize = 120;
+/// Folders whose highlight matches are kept; the one listed least recently
+/// goes first.
+pub const MAX_FILE_DIRS: usize = 16;
+/// Highlight matches kept over every folder (a match can hold a path of
+/// 4 096 characters, so this bounds their memory to about 34 MB); the
+/// folders listed least recently go first, and one folder keeps at most
+/// this many.
+pub const MAX_FILE_ENTRIES: usize = 2_000;
+
+/// The Files matches: one list per folder, replaced when it is listed again.
+#[derive(Debug, Default)]
+pub struct FileRows;
+
+impl RowSource for FileRows {
+    const SOURCE: HighlightSource = HighlightSource::Files;
+    const MAX_PARTS: usize = MAX_FILE_DIRS;
+    const MAX_ENTRIES: usize = MAX_FILE_ENTRIES;
+}
+
+/// The cells of an entry of folder `dir` a match is looked for in, as
+/// plain text: its name, owner and link target (the name first: it gives
+/// the snippet).
+fn listed_row(dir: &str, e: &FileEntry) -> ListedRow {
+    let mut cells = vec![e.display_name.clone(), e.owner.clone()];
+    if e.kind == FileKind::Symlink {
+        cells.extend(e.link_target.clone());
+    }
+    ListedRow {
+        cells,
+        target: JumpTarget::File {
+            dir: dir.to_owned(),
+            name: e.name.clone(),
+        },
+    }
+}
 
 /// The columns a folder can be sorted by, in the order the table shows them
 /// (the last four only with "Columns" on).
@@ -251,6 +289,13 @@ pub struct FilesView {
     /// The bar's line of what the table leaves out (tests read it).
     #[cfg(test)]
     pub bar_detail: Option<String>,
+    /// The folders' highlight matches, each made again when it is listed.
+    pub rows_hl: RowLister<String, FileRows>,
+    /// The marks of the names, owners and link targets drawn.
+    marks: TextMarks,
+    /// What a jump found when its folder arrived (its file was gone);
+    /// shown until another folder is asked for.
+    pub arrival_note: Option<&'static str>,
 }
 
 impl FilesView {
@@ -290,6 +335,24 @@ impl FilesView {
     pub fn go(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
         self.how = Move::New;
         self.ask(id, path, out);
+    }
+
+    /// Asks for the folder `dir` and selects its entry `name` when it
+    /// arrives (a jump to a match); when the entry is gone the folder still
+    /// opens, and says so.
+    pub fn reveal_after_listing(
+        &mut self,
+        id: &str,
+        dir: String,
+        name: String,
+        out: &mut Vec<Command>,
+    ) {
+        self.go_select(id, dir, name, out);
+    }
+
+    /// The highlight words to mark and list with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.rows_hl.set_highlighter(hl);
     }
 
     /// Asks for the folder `path` and selects its entry `name` when it
@@ -355,6 +418,7 @@ impl FilesView {
 
     fn ask(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
         self.select_on_arrival = None;
+        self.arrival_note = None;
         self.set_edit(&path);
         self.path_refused = None;
         self.path.clone_from(&path);
@@ -401,6 +465,14 @@ impl FilesView {
         self.nav.selected = None;
         self.scroll_top |= self.shown != path;
         self.shown = path.to_string();
+        self.rows_hl.refresh(
+            path.to_owned(),
+            listing
+                .entries
+                .iter()
+                .map(|e| listed_row(path, e))
+                .collect(),
+        );
         self.listing = Some(listing);
         self.loading = false;
         self.resort();
@@ -424,6 +496,8 @@ impl FilesView {
                 self.nav.restore(row.into_iter().collect(), row, row);
                 self.nav.reveal = true;
                 self.scroll_top = false;
+            } else {
+                self.arrival_note = Some(highlights::FILE_GONE);
             }
         }
     }
@@ -661,11 +735,14 @@ impl FilesView {
     /// The device stopped: the folders are gone; the tab starts over (the
     /// sort and the columns stay).
     pub fn device_stopped(&mut self) {
+        self.rows_hl.device_stopped();
         *self = FilesView {
             sort: self.sort,
             descending: self.descending,
             show_columns: self.show_columns,
             builds: self.builds.clone(),
+            rows_hl: std::mem::take(&mut self.rows_hl),
+            marks: std::mem::take(&mut self.marks),
             ..FilesView::default()
         };
     }
@@ -842,6 +919,9 @@ impl FilesView {
         }
         if let Some(reason) = self.path_refused {
             muted(ui, reason);
+        }
+        if let Some(note) = self.arrival_note {
+            muted(ui, note);
         }
         if device == DeviceKind::PlayStore {
             muted(ui, PLAY_STORE_NOTE);
@@ -1031,6 +1111,8 @@ impl FilesView {
             return;
         };
         let (order, folder, rename) = (&self.order, self.shown.as_str(), &mut self.rename);
+        let hl = Arc::clone(self.rows_hl.hl());
+        let marks = &mut self.marks;
         let mut cell_action = None;
         let t = ui
             .add_enabled_ui(!loading, |ui| {
@@ -1039,7 +1121,8 @@ impl FilesView {
                         return;
                     };
                     let what = FileSort::ALL[col];
-                    if let Some(a) = entry_cell(ui, entry, what, folder, busy, rename) {
+                    let marking = (&mut *marks, &*hl);
+                    if let Some(a) = entry_cell(ui, entry, what, folder, busy, rename, marking) {
                         cell_action = Some(a);
                     }
                 })
@@ -1422,10 +1505,13 @@ fn name_text(entry: &FileEntry) -> String {
     truncate(&entry.display_name, NAME_LIMIT)
 }
 
-/// " → target" of a link whose target is known.
-fn link_text(entry: &FileEntry) -> Option<String> {
+/// What comes before a link's target in its row.
+const LINK_ARROW: &str = " → ";
+
+/// The target of a link whose target is known, as drawn (cut).
+fn link_target_text(entry: &FileEntry) -> Option<String> {
     match (entry.kind, &entry.link_target) {
-        (FileKind::Symlink, Some(target)) => Some(format!(" → {}", truncate(target, NAME_LIMIT))),
+        (FileKind::Symlink, Some(target)) => Some(truncate(target, NAME_LIMIT)),
         _ => None,
     }
 }
@@ -1519,6 +1605,7 @@ fn entry_cell(
     folder: &str,
     busy: &Busy,
     rename: &mut Option<NameEdit>,
+    (marks, hl): (&mut TextMarks, &Highlighter),
 ) -> Option<RowAction> {
     let p = crate::theme::palette_of(ui);
     let plain_cell = |ui: &mut Ui, text: String, color: egui::Color32| {
@@ -1535,7 +1622,12 @@ fn entry_cell(
         FileSort::Mode => {
             ui.add(Label::new(mono(truncate(&entry.mode, 12))).truncate());
         }
-        FileSort::Owner => plain_cell(ui, truncate(&entry.owner, 32), p.text),
+        FileSort::Owner => {
+            let owner = truncate(&entry.owner, 32);
+            let m = marks.of(hl, &owner);
+            ui.add(Label::new(marked_text(ui, &owner, &m, hl, false)).truncate())
+                .on_hover_text(owner);
+        }
         FileSort::Group => plain_cell(ui, truncate(&entry.group, 32), p.text),
         FileSort::Label => plain_cell(
             ui,
@@ -1591,12 +1683,22 @@ fn entry_cell(
             };
             let font = egui::TextStyle::Body.resolve(ui.style());
             let mut job = egui::text::LayoutJob::default();
-            job.append(&name, 0.0, egui::TextFormat::simple(font.clone(), color));
-            let link = link_text(entry);
-            if let Some(link) = &link {
-                job.append(link, 0.0, egui::TextFormat::simple(font, p.muted));
+            let m = marks.of(hl, &name);
+            append_marked(&mut job, &name, &m, hl, &font, color);
+            let link = link_target_text(entry);
+            if let Some(target) = &link {
+                job.append(
+                    LINK_ARROW,
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), p.muted),
+                );
+                let m = marks.of(hl, target);
+                append_marked(&mut job, target, &m, hl, &font, p.muted);
             }
-            let hover = format!("{name}{}", link.unwrap_or_default());
+            let hover = format!(
+                "{name}{}",
+                link.map(|t| format!("{LINK_ARROW}{t}")).unwrap_or_default()
+            );
             ui.add(Label::new(job).truncate()).on_hover_text(hover);
         }
     }
@@ -1861,13 +1963,13 @@ mod tests {
         e.size = Some(2048);
         assert_eq!(size_text(&e), "2.0 KB");
         assert_eq!(name_text(&e), "notes.txt");
-        assert_eq!(link_text(&e), None);
+        assert_eq!(link_target_text(&e), None);
         e.kind = FileKind::Dir;
         assert_eq!(name_text(&e), "notes.txt", "the glyph says it is a folder");
         assert_eq!(size_text(&e), "—");
         e.kind = FileKind::Symlink;
         e.link_target = Some("/sdcard".into());
-        assert_eq!(link_text(&e).as_deref(), Some(" → /sdcard"));
+        assert_eq!(link_target_text(&e).as_deref(), Some("/sdcard"));
         assert!(!is_hidden(&e));
         e.display_name = ".nomedia".into();
         assert!(is_hidden(&e));
@@ -2490,5 +2592,70 @@ mod tests {
             matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard"),
             "{out:?}"
         );
+    }
+
+    /// Opens `dir` with `names` and matches every row.
+    fn list_in(v: &mut FilesView, dir: &str, names: &[&str]) {
+        v.go("d", dir.into(), &mut vec![]);
+        v.set_listing(dir, listing(names));
+        while v.rows_hl.step(super::super::highlights::ROWS_PER_FRAME) {}
+    }
+
+    /// The folders of the kept File matches.
+    fn matched_dirs(v: &FilesView) -> std::collections::BTreeSet<String> {
+        v.rows_hl
+            .lists()
+            .flat_map(|l| {
+                v.rows_hl
+                    .hl()
+                    .keys()
+                    .into_iter()
+                    .filter_map(|k| l.bucket(k, aemu_core::HighlightSource::Files))
+                    .flat_map(|b| b.entries.iter())
+                    .filter_map(|e| match &e.target {
+                        aemu_core::JumpTarget::File { dir, .. } => Some(dir.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn file_matches_keep_the_newest_folders_only() {
+        let mut v = FilesView::default();
+        v.set_highlighter(&super::super::app_report::tests::highlighter(&["log"]));
+        for i in 0..MAX_FILE_DIRS + 4 {
+            list_in(&mut v, &format!("/sdcard/d{i}"), &["a.log", "b.txt"]);
+        }
+        let dirs = matched_dirs(&v);
+        assert_eq!(dirs.len(), MAX_FILE_DIRS);
+        assert_eq!(v.rows_hl.entries(), MAX_FILE_DIRS);
+        assert!(!dirs.contains("/sdcard/d0"), "the oldest went");
+        assert!(dirs.contains(&format!("/sdcard/d{}", MAX_FILE_DIRS + 3)));
+    }
+
+    #[test]
+    fn file_matches_keep_at_most_the_entry_cap() {
+        // Eight words, each in every name: eight entries a row (a word's
+        // bucket keeps 500, so one word alone never reaches the cap).
+        let words = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        let mut v = FilesView::default();
+        v.set_highlighter(&super::super::app_report::tests::highlighter(&words));
+        let rows = |n: usize| -> Vec<String> { (0..n).map(|i| format!("abcdefgh-{i}")).collect() };
+        let some = rows(MAX_FILE_ENTRIES * 3 / 4 / words.len());
+        let some: Vec<&str> = some.iter().map(String::as_str).collect();
+        list_in(&mut v, "/sdcard/a", &some);
+        assert_eq!(v.rows_hl.entries(), some.len() * words.len());
+        // A second such folder would pass the cap: the older one goes.
+        list_in(&mut v, "/sdcard/b", &some);
+        assert_eq!(v.rows_hl.entries(), some.len() * words.len());
+        assert_eq!(matched_dirs(&v), ["/sdcard/b".to_string()].into());
+        // One folder with more matches than the cap keeps the cap's worth.
+        let many = rows(MAX_FILE_ENTRIES * 2 / words.len());
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        list_in(&mut v, "/sdcard/c", &many);
+        assert_eq!(v.rows_hl.entries(), MAX_FILE_ENTRIES);
+        assert_eq!(matched_dirs(&v), ["/sdcard/c".to_string()].into());
     }
 }

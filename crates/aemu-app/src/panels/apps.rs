@@ -4,13 +4,15 @@
 
 use super::app_detail::{self, BackupState, DetailActions, DetailState, DetailView};
 use super::app_report::{self, ReportView};
+use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
+use super::marks::{TextMarks, marked_text};
 use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, AppDetail, AppReport, Command, DeviceKind, Highlighter, PackageInfo, ReportSection,
-    ToolCommand, UserError, backup_key, keys, valid_package_name,
+    AppAction, AppDetail, AppReport, Command, DeviceKind, HighlightSource, Highlighter, JumpTarget,
+    PackageInfo, ReportSection, ToolCommand, UserError, backup_key, keys, valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
 use std::path::PathBuf;
@@ -61,6 +63,18 @@ pub struct AppsView {
     pub file_reports: Vec<ReportView>,
     /// The highlight words the reports are marked with.
     hl: Option<Arc<Highlighter>>,
+    /// The list's highlight matches, made again when it is refreshed.
+    pub rows_hl: RowLister<(), AppRows>,
+    /// The marks of the package names drawn.
+    marks: TextMarks,
+}
+
+/// The Apps list's matches: one list, replaced on each refresh.
+#[derive(Debug, Default)]
+pub struct AppRows;
+
+impl RowSource for AppRows {
+    const SOURCE: HighlightSource = HighlightSource::Apps;
 }
 
 impl AppsView {
@@ -98,6 +112,16 @@ impl AppsView {
     }
 
     pub fn set_apps(&mut self, apps: Vec<PackageInfo>) {
+        let rows = apps
+            .iter()
+            .map(|a| ListedRow {
+                cells: vec![a.package.clone()],
+                target: JumpTarget::App {
+                    package: a.package.clone(),
+                },
+            })
+            .collect();
+        self.rows_hl.refresh((), rows);
         self.apps = apps;
         self.loaded = true;
         self.stale = false;
@@ -180,12 +204,40 @@ impl AppsView {
     /// The highlight words to mark the reports with.
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
         self.hl = Some(Arc::clone(hl));
+        self.rows_hl.set_highlighter(hl);
         if let Some(d) = &mut self.detail {
             d.report.set_highlighter(hl);
         }
         for v in &mut self.file_reports {
             v.set_highlighter(hl);
         }
+    }
+
+    /// Selects the row of `package` in the list and scrolls to it (a
+    /// jump): the details close, and a search that hides it is cleared.
+    /// False when the list doesn't have it.
+    pub fn select_package(&mut self, package: &str) -> bool {
+        let is = |a: &PackageInfo| highlights::same_name(&a.package, package);
+        if !self.apps.iter().any(is) {
+            return false;
+        }
+        self.close_detail();
+        if !self.visible().into_iter().any(is) {
+            self.filter.clear();
+        }
+        let Some(row) = self.visible().into_iter().position(is) else {
+            return false;
+        };
+        self.nav.restore([row].into(), Some(row), Some(row));
+        self.nav.reveal = true;
+        true
+    }
+
+    /// Whether the list has `package` (a jump's app is still there).
+    pub fn has_package(&self, package: &str) -> bool {
+        self.apps
+            .iter()
+            .any(|a| highlights::same_name(&a.package, package))
     }
 
     /// Shows the app analysis of `package` with `section` open (a jump):
@@ -390,6 +442,7 @@ impl AppsView {
         );
         let selected = self.nav.selected;
         let keyboard = self.nav.focused;
+        let hl = Arc::clone(self.rows_hl.hl());
         let shown = area.show_rows(ui, row_height, visible.len(), |ui, range| {
             for i in range {
                 let app = &visible[i];
@@ -399,6 +452,7 @@ impl AppsView {
                         app,
                         device,
                         busy,
+                        (&mut self.marks, &hl),
                         &mut commands,
                         &mut self.use_as_context,
                         &mut details,
@@ -537,11 +591,13 @@ fn busy_free(busy: &Busy, package: &str) -> bool {
     !busy.is(&keys::app(package))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn app_row(
     ui: &mut Ui,
     app: &PackageInfo,
     device: DeviceKind,
     busy: &Busy,
+    (marks, hl): (&mut TextMarks, &Highlighter),
     out: &mut Vec<ToolCommand>,
     use_as_context: &mut Option<String>,
     details: &mut Option<String>,
@@ -614,7 +670,8 @@ fn app_row(
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             let name = truncate(package, PACKAGE_LIMIT);
-            ui.add(Label::new(name.clone()).truncate())
+            let m = marks.of(hl, &name);
+            ui.add(Label::new(marked_text(ui, &name, &m, hl, false)).truncate())
                 .on_hover_text(name);
         });
     });
@@ -1114,5 +1171,72 @@ mod tests {
         });
         v.set_detail(detail_of("com.example.notes", true));
         assert!(v.detail.as_ref().unwrap().pending.is_none());
+    }
+
+    /// Every row of the lists matched (the frames' shares run out).
+    fn settle(v: &mut AppsView) {
+        while v.rows_hl.step(super::super::highlights::ROWS_PER_FRAME) {}
+    }
+
+    fn app_entries(v: &AppsView, key: aemu_core::WordKey) -> Vec<aemu_core::MatchEntry> {
+        v.rows_hl
+            .lists()
+            .filter_map(|l| l.bucket(key, aemu_core::HighlightSource::Apps))
+            .flat_map(|b| b.entries.iter().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn apps_cells_marked_and_listed() {
+        use super::super::app_report::tests::{highlighter, marked_in};
+        let hl = highlighter(&["notes"]);
+        let mut v = AppsView::default();
+        v.set_highlighter(&hl);
+        v.set_apps(vec![app("com.example.notes"), app("com.android.settings")]);
+        settle(&mut v);
+        let key = hl.keys()[0];
+        let entries = app_entries(&v, key);
+        assert_eq!(entries.len(), 1, "one entry per app and word");
+        assert_eq!(
+            entries[0].target,
+            aemu_core::JumpTarget::App {
+                package: "com.example.notes".into()
+            }
+        );
+        let added = v.rows_hl.added();
+        assert_eq!(added, 1);
+        // The package cell is drawn marked.
+        let ctx = egui::Context::default();
+        let mut shapes = vec![];
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                crate::panels::table::testing::input((700.0, 500.0), vec![]),
+                |ui| {
+                    v.ui(
+                        ui,
+                        "d",
+                        DeviceKind::Research,
+                        &Busy::default(),
+                        &mut None,
+                        &mut vec![],
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        assert!(
+            marked_in(&shapes).iter().any(|t| t == "notes"),
+            "{:?}",
+            marked_in(&shapes)
+        );
+        // The same list again counts nothing new; a refresh without the
+        // app replaces its entries.
+        v.set_apps(vec![app("com.example.notes"), app("com.android.settings")]);
+        settle(&mut v);
+        assert_eq!(v.rows_hl.added(), added);
+        v.set_apps(vec![app("com.android.settings")]);
+        settle(&mut v);
+        assert!(app_entries(&v, key).is_empty());
     }
 }

@@ -3,17 +3,20 @@
 //! and (on Research devices) Kill for the selected one. Process names and
 //! users come from the device: plain, truncated labels only.
 
+use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
+use super::marks::{TextMarks, append_marked, marked_text};
 use super::table::{self, Col, Spec, mono};
 use super::{Busy, focus_ring};
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, Command, DeviceKind, NO_ROOT, ProcessDetail, ProcessInfo, ProcessProperties,
-    ToolCommand, UserError, valid_package_name,
+    AppAction, Command, DeviceKind, HighlightSource, Highlighter, JumpTarget, NO_ROOT,
+    ProcessDetail, ProcessInfo, ProcessProperties, ToolCommand, UserError, valid_package_name,
 };
 use egui::{Button, Id, Label, RichText, TextEdit, Ui, vec2};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Seconds between automatic refreshes while the tab shows.
@@ -257,6 +260,30 @@ pub struct ProcessesView {
     pub window: Option<egui::Rect>,
     #[cfg(test)]
     pub window_buttons: Vec<(&'static str, egui::Rect)>,
+    /// The list's highlight matches, made again when it is refreshed.
+    pub rows_hl: RowLister<(), ProcessRows>,
+    /// The marks of the names, users and pids drawn.
+    marks: TextMarks,
+}
+
+/// The Processes list's matches: one list, replaced on each refresh.
+#[derive(Debug, Default)]
+pub struct ProcessRows;
+
+impl RowSource for ProcessRows {
+    const SOURCE: HighlightSource = HighlightSource::Processes;
+}
+
+/// The cells of a process a match is looked for in, as plain text: its
+/// name, user and pid (the name first: it gives the snippet).
+fn listed_row(p: &ProcessInfo) -> ListedRow {
+    ListedRow {
+        cells: vec![p.name.clone(), p.user.clone(), p.pid.to_string()],
+        target: JumpTarget::Process {
+            pid: p.pid,
+            name: p.name.clone(),
+        },
+    }
 }
 
 /// The device's answer about the app of one process: the process name it
@@ -1012,6 +1039,8 @@ impl ProcessesView {
         self.checked
             .retain(|pid, _| list.iter().any(|p| p.pid == *pid));
         self.deferred = None;
+        self.rows_hl
+            .refresh((), list.iter().map(listed_row).collect());
         self.list = list;
         self.loaded = true;
         self.failed = false;
@@ -1343,14 +1372,63 @@ impl ProcessesView {
 
     /// The device stopped: what was listed is gone.
     pub fn device_stopped(&mut self) {
+        self.rows_hl.device_stopped();
         *self = ProcessesView {
             filter: std::mem::take(&mut self.filter),
             sort: self.sort,
             descending: self.descending,
             tree: self.tree,
             this_app_only: self.this_app_only,
+            // The matches stay: their processes show as gone.
+            rows_hl: std::mem::take(&mut self.rows_hl),
+            marks: std::mem::take(&mut self.marks),
             ..Default::default()
         };
+    }
+
+    /// The highlight words to mark and list with.
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.rows_hl.set_highlighter(hl);
+    }
+
+    /// Whether the list has the process `pid` named `name` (a jump's
+    /// process hasn't ended, and its pid isn't another's now).
+    pub fn has_process(&self, pid: u32, name: &str) -> bool {
+        self.list
+            .iter()
+            .any(|p| p.pid == pid && highlights::same_name(&p.name, name))
+    }
+
+    /// Selects the row of process `pid` and scrolls to it (a jump): the
+    /// tree opens down to it, and a filter that hides it is cleared. False
+    /// when the list doesn't have it or can't show it.
+    pub fn select_pid(&mut self, pid: u32) -> bool {
+        let parent: HashMap<u32, u32> = self.list.iter().map(|p| (p.pid, p.ppid)).collect();
+        if !parent.contains_key(&pid) {
+            return false;
+        }
+        if self.tree {
+            // Every listed ancestor opens (a loop ends the walk).
+            let mut at = pid;
+            for _ in 0..parent.len() {
+                match parent.get(&at) {
+                    Some(&up) if up != at && parent.contains_key(&up) => {
+                        self.expanded.insert(up);
+                        at = up;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if !self.rows().iter().any(|r| r.pid == pid) {
+            self.filter.clear();
+            self.this_app_only = false;
+        }
+        let Some(row) = self.rows().iter().position(|r| r.pid == pid) else {
+            return false;
+        };
+        self.select_row(row);
+        true
     }
 
     fn request(&mut self, id: &str, now: f64, out: &mut Vec<Command>) {
@@ -1695,6 +1773,8 @@ impl ProcessesView {
                 .max(60.0),
         );
         let checked = &self.checked;
+        let hl = Arc::clone(self.rows_hl.hl());
+        let marks = &mut self.marks;
         let mut picked = None;
         // The menu acts on the process it was opened on, wherever its row
         // moves; a right click this pass opens a new one.
@@ -1754,7 +1834,15 @@ impl ProcessesView {
                         } else {
                             None
                         };
-                        let chevron = process_cell(ui, p, &r, &look, accent, ProcSort::ALL[col]);
+                        let chevron = process_cell(
+                            ui,
+                            p,
+                            &r,
+                            &look,
+                            accent,
+                            (&mut *marks, &hl),
+                            ProcSort::ALL[col],
+                        );
                         if let Some(c) = chevron {
                             #[cfg(test)]
                             chevrons.push((r.pid, c.rect));
@@ -2691,12 +2779,15 @@ fn process_cell(
     r: &TreeRow,
     look: &TreeLook,
     accent: Option<u16>,
+    (marks, hl): (&mut TextMarks, &Highlighter),
     col: ProcSort,
 ) -> Option<egui::Response> {
     let palette = crate::theme::palette_of(ui);
     match col {
         ProcSort::Pid => {
-            ui.label(mono(p.pid.to_string()));
+            let pid = p.pid.to_string();
+            let m = marks.of(hl, &pid);
+            ui.label(marked_text(ui, &pid, &m, hl, true));
         }
         ProcSort::Ppid => {
             ui.label(mono(p.ppid.to_string()).color(palette.muted));
@@ -2713,7 +2804,8 @@ fn process_cell(
         }
         ProcSort::User => {
             let user = truncate(&p.user, NAME_LIMIT);
-            ui.add(Label::new(user.clone()).truncate())
+            let m = marks.of(hl, &user);
+            ui.add(Label::new(marked_text(ui, &user, &m, hl, false)).truncate())
                 .on_hover_text(user);
         }
         ProcSort::Name => {
@@ -2788,7 +2880,10 @@ fn process_cell(
             };
             let mut text = egui::text::LayoutJob::default();
             let font = egui::TextStyle::Body.resolve(ui.style());
-            text.append(&name, 0.0, egui::TextFormat::simple(font.clone(), color));
+            // Marks only colour the runs: the name starts where it did, by
+            // its guides.
+            let m = marks.of(hl, &name);
+            append_marked(&mut text, &name, &m, hl, &font, color);
             let shown = tree_name(p, r, tree);
             if let Some(count) = shown.strip_prefix(name.as_str()) {
                 text.append(count, 0.0, egui::TextFormat::simple(font, palette.muted));
@@ -4755,5 +4850,173 @@ mod tests {
         assert!(v.menu_for.is_some());
         v.refresh_now();
         assert!(v.menu_for.is_none());
+    }
+
+    /// Every row of the lists matched (the frames' shares run out).
+    fn settle(v: &mut ProcessesView) {
+        while v.rows_hl.step(super::super::highlights::ROWS_PER_FRAME) {}
+    }
+
+    fn process_entries(v: &ProcessesView, key: aemu_core::WordKey) -> Vec<aemu_core::MatchEntry> {
+        v.rows_hl
+            .lists()
+            .filter_map(|l| l.bucket(key, aemu_core::HighlightSource::Processes))
+            .flat_map(|b| b.entries.iter().cloned())
+            .collect()
+    }
+
+    /// One tree pass after two to settle: the shapes drawn.
+    fn tree_shapes(ctx: &egui::Context, v: &mut ProcessesView) -> egui::FullOutput {
+        let mut last = None;
+        for _ in 0..3 {
+            let mut out = vec![];
+            let mut full = ctx.run_ui(input((600.0, 500.0), vec![]), |ui| {
+                v.ui(
+                    ui,
+                    "d",
+                    DeviceKind::Research,
+                    1.0,
+                    &Busy::default(),
+                    &mut out,
+                );
+            });
+            full.textures_delta.clear();
+            last = Some(full);
+        }
+        last.expect("a pass")
+    }
+
+    #[test]
+    fn processes_refresh_replaces_entries() {
+        use super::super::app_report::tests::{highlighter, marked_in};
+        let hl = highlighter(&["notes", "system"]);
+        let (notes, system) = (hl.keys()[0], hl.keys()[1]);
+        let mut v = ProcessesView::default();
+        v.set_highlighter(&hl);
+        v.set_list(family());
+        settle(&mut v);
+        let targets = |v: &ProcessesView, key| -> Vec<aemu_core::JumpTarget> {
+            process_entries(v, key)
+                .into_iter()
+                .map(|e| e.target)
+                .collect()
+        };
+        assert_eq!(targets(&v, notes).len(), 2, "notes and notes:sync");
+        assert!(
+            targets(&v, notes).contains(&aemu_core::JumpTarget::Process {
+                pid: 4100,
+                name: "com.example.notes:sync".into()
+            })
+        );
+        // The name and the user of system_server both match: one entry,
+        // both counted.
+        let sys = process_entries(&v, system);
+        assert_eq!(sys.len(), 1, "one entry per row and word");
+        assert_eq!(sys[0].hits, 2);
+        // The cells are drawn marked: name, user and pid.
+        let ctx = egui::Context::default();
+        let marked = marked_in(&tree_shapes(&ctx, &mut v).shapes);
+        assert!(marked.iter().any(|t| t == "notes"), "{marked:?}");
+        assert!(marked.iter().any(|t| t == "system"), "{marked:?}");
+        // Another word list (a new generation, as the core makes it).
+        let words = vec![aemu_core::HighlightWord {
+            pattern: "4021".into(),
+            regex: false,
+            match_case: false,
+            color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Blue),
+            on: true,
+            session_only: false,
+        }];
+        let pid = Arc::new(aemu_core::Highlighter::compile(&words, 2).0);
+        v.set_highlighter(&pid);
+        let marked = marked_in(&tree_shapes(&ctx, &mut v).shapes);
+        assert!(marked.iter().any(|t| t == "4021"), "{marked:?}");
+        // The word change lists the shown list again, without a refresh;
+        // the old words' entries go at once.
+        assert!(targets(&v, notes).is_empty());
+        settle(&mut v);
+        assert_eq!(
+            targets(&v, pid.keys()[0]),
+            [aemu_core::JumpTarget::Process {
+                pid: 4021,
+                name: "com.example.notes".into()
+            }]
+        );
+        v.set_highlighter(&hl);
+        settle(&mut v);
+        assert_eq!(targets(&v, notes).len(), 2);
+        // A refresh replaces the entries: the ended process's go.
+        let added = v.rows_hl.added();
+        let mut list = family();
+        list.retain(|p| p.pid != 4100);
+        v.set_list(list);
+        settle(&mut v);
+        assert_eq!(
+            targets(&v, notes),
+            [aemu_core::JumpTarget::Process {
+                pid: 4021,
+                name: "com.example.notes".into()
+            }]
+        );
+        assert_eq!(v.rows_hl.added(), added, "nothing new to count");
+    }
+
+    #[test]
+    fn a_stopped_device_keeps_its_matches_but_lists_nothing_again() {
+        use super::super::app_report::tests::highlighter;
+        let hl = highlighter(&["notes"]);
+        let mut v = ProcessesView::default();
+        v.set_highlighter(&hl);
+        v.set_list(family());
+        settle(&mut v);
+        v.device_stopped();
+        assert_eq!(process_entries(&v, hl.keys()[0]).len(), 2, "shown as gone");
+        let other = Arc::new(
+            aemu_core::Highlighter::compile(
+                &[aemu_core::HighlightWord {
+                    pattern: "zygote".into(),
+                    regex: false,
+                    match_case: false,
+                    color: aemu_core::HighlightColor::Preset(aemu_core::PresetColor::Blue),
+                    on: true,
+                    session_only: false,
+                }],
+                2,
+            )
+            .0,
+        );
+        v.set_highlighter(&other);
+        settle(&mut v);
+        assert!(
+            process_entries(&v, other.keys()[0]).is_empty(),
+            "the ended list isn't matched again"
+        );
+    }
+
+    #[test]
+    fn marked_tree_names_keep_their_place_by_the_guides() {
+        use super::super::app_report::tests::{highlighter, marked_in};
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        v.set_tree(true);
+        let texts = |o: &egui::FullOutput| -> Vec<(String, f32)> {
+            o.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.x)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let plain = tree_shapes(&ctx, &mut v);
+        v.set_highlighter(&highlighter(&["notes", "zygote"]));
+        let marked = tree_shapes(&ctx, &mut v);
+        assert!(!marked_in(&marked.shapes).is_empty(), "something is marked");
+        assert_eq!(painted_guides(&plain), painted_guides(&marked));
+        assert_eq!(
+            texts(&plain),
+            texts(&marked),
+            "the names start where they did"
+        );
     }
 }

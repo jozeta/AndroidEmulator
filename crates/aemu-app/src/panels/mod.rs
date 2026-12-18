@@ -671,6 +671,8 @@ impl Tools {
         self.trace_matcher.set_words(&self.highlighter);
         self.frida.set_highlighter(&self.highlighter);
         self.apps.set_highlighter(&self.highlighter);
+        self.processes.set_highlighter(&self.highlighter);
+        self.files.set_highlighter(&self.highlighter);
         self.findings_hl.retain_words(&keys);
         self.reports_hl.retain_words(&keys);
     }
@@ -690,6 +692,16 @@ impl Tools {
             self.findings_hl
                 .replace((), HighlightSource::Findings, &hl.keys(), fresh);
         }
+    }
+
+    /// Matches a frame's share of the rows of the Apps, Processes and Files
+    /// lists refreshed (or of the last ones, after a word change); true
+    /// while rows are left.
+    fn relist_rows(&mut self) -> bool {
+        let apps = self.apps.rows_hl.step(highlights::ROWS_PER_FRAME);
+        let processes = self.processes.rows_hl.step(highlights::ROWS_PER_FRAME);
+        let files = self.files.rows_hl.step(highlights::ROWS_PER_FRAME);
+        apps || processes || files
     }
 
     /// Lists the App analysis of the app whose detail shows when its report
@@ -793,6 +805,9 @@ impl Tools {
         .saturating_add(self.findings_hl.added)
         .saturating_add(self.frida.matches.added)
         .saturating_add(self.reports_hl.added)
+        .saturating_add(self.apps.rows_hl.added())
+        .saturating_add(self.processes.rows_hl.added())
+        .saturating_add(self.files.rows_hl.added())
     }
 
     /// This window's own match lists (every source but Traffic).
@@ -806,6 +821,9 @@ impl Tools {
         lists.extend(self.findings_hl.lists());
         lists.extend(self.frida.matches.lists());
         lists.extend(self.reports_hl.lists());
+        lists.extend(self.apps.rows_hl.lists());
+        lists.extend(self.processes.rows_hl.lists());
+        lists.extend(self.files.rows_hl.lists());
         lists
     }
 
@@ -849,6 +867,9 @@ impl Tools {
             if !self.reports_hl.is_empty() {
                 status.push(highlights::APP_ANALYSIS_WHEN.to_string());
             }
+            status.extend(self.apps.rows_hl.status());
+            status.extend(self.processes.rows_hl.status());
+            status.extend(self.files.rows_hl.status());
         }
         if !self.traffic_hl_current() {
             return status;
@@ -931,7 +952,24 @@ impl Tools {
                 }
                 self.open(PanelKind::Apps);
             }
-            _ => return Err(highlights::CANT_JUMP),
+            JumpTarget::App { package } => {
+                if !self.apps.select_package(package) {
+                    return Err(highlights::ROW_NOT_SHOWN);
+                }
+                self.open(PanelKind::Apps);
+            }
+            JumpTarget::Process { pid, .. } => {
+                if !self.processes.select_pid(*pid) {
+                    return Err(highlights::ROW_NOT_SHOWN);
+                }
+                self.open(PanelKind::Processes);
+            }
+            // The folder opens even when the file is gone (it says so).
+            JumpTarget::File { dir, name } => {
+                self.files
+                    .reveal_after_listing(id, dir.clone(), name.clone(), out);
+                self.open(PanelKind::Files);
+            }
         }
         Ok(())
     }
@@ -946,8 +984,9 @@ impl Tools {
     /// (Jump opens the tab); a flow (or a finding's) is gone when another
     /// store is shown than the one it was matched in, or the store dropped
     /// it; a Frida run when the tab no longer lists it; a trace call when
-    /// device `id` no longer has its trace; a source without a jump yet
-    /// says so in place of the button.
+    /// device `id` no longer has its trace; an app when the Apps list no
+    /// longer has it; a process when it ended or its pid is another's. A
+    /// file is never gone here: Jump opens its folder, which says so.
     fn gone_in(&self, id: &str, target: &JumpTarget) -> Option<&'static str> {
         match target {
             JumpTarget::Finding { epoch, flow } => {
@@ -984,8 +1023,13 @@ impl Tools {
                     .is_some_and(|(store, _)| store.detail(*id).is_some());
                 (!kept).then_some(highlights::FLOW_GONE)
             }
-            JumpTarget::Shell | JumpTarget::Adb => None,
-            _ => Some(highlights::CANT_JUMP),
+            JumpTarget::App { package } => {
+                (!self.apps.has_package(package)).then_some(highlights::APP_GONE)
+            }
+            JumpTarget::Process { pid, name } => {
+                (!self.processes.has_process(*pid, name)).then_some(highlights::PROCESS_GONE)
+            }
+            JumpTarget::Shell | JumpTarget::Adb | JumpTarget::File { .. } => None,
         }
     }
 
@@ -1499,6 +1543,10 @@ impl Tools {
             ui.ctx().request_repaint();
         }
         self.relist_report();
+        // The rows of the lists refreshed, a frame's share at a time.
+        if self.relist_rows() {
+            ui.ctx().request_repaint();
+        }
         if let Some(t) = self.traces.clone() {
             self.trace_progress =
                 self.trace_matcher
@@ -3572,14 +3620,262 @@ mod tests {
             assert_eq!(t.jump(&JumpTarget::Adb, "d", &mut out), Ok(()));
             assert_eq!(t.panel, Some(PanelKind::Adb));
             assert_eq!(t.gone(&JumpTarget::Shell), None);
-            // A source without a jump yet shows its reason in place of Jump.
-            assert_eq!(
-                t.gone(&JumpTarget::App {
-                    package: "a.b".into()
-                }),
-                Some(highlights::CANT_JUMP)
-            );
             assert!(out.is_empty());
+        }
+
+        /// Every listed row matched (the frames' shares run out).
+        fn settle_rows(t: &mut Tools) {
+            while t.relist_rows() {}
+        }
+
+        fn listing(entries: &[&str]) -> aemu_core::DirListing {
+            aemu_core::DirListing {
+                entries: entries
+                    .iter()
+                    .map(|n| aemu_core::FileEntry {
+                        name: (*n).into(),
+                        display_name: (*n).into(),
+                        kind: aemu_core::FileKind::File,
+                        size: Some(1),
+                        mode: "-rw-r--r--".into(),
+                        owner: "root".into(),
+                        group: "root".into(),
+                        context: None,
+                        modified: "2026-12-15 10:02".into(),
+                        link_target: None,
+                        exact: true,
+                    })
+                    .collect(),
+                truncated: false,
+                hidden: 0,
+            }
+        }
+
+        fn proc(pid: u32, ppid: u32, name: &str) -> aemu_core::ProcessInfo {
+            aemu_core::ProcessInfo {
+                pid,
+                ppid,
+                user: "root".into(),
+                state: "S".into(),
+                name: name.into(),
+                rss_kb: None,
+                cpu_tenths: None,
+            }
+        }
+
+        /// init(1) ─ zygote64(300) ─ notes(4021) ─ helper(5000); adbd(612)
+        fn family() -> Vec<aemu_core::ProcessInfo> {
+            vec![
+                proc(1, 0, "init"),
+                proc(300, 1, "zygote64"),
+                proc(612, 1, "adbd"),
+                proc(4021, 300, "com.example.notes"),
+                proc(5000, 4021, "/data/local/tmp/helper"),
+            ]
+        }
+
+        fn app(package: &str) -> aemu_core::PackageInfo {
+            aemu_core::PackageInfo {
+                package: package.into(),
+                apk_path: format!("/data/app/{package}/base.apk"),
+            }
+        }
+
+        #[test]
+        fn jump_to_app_selects_its_row() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("notes")], 1));
+            t.apps
+                .set_apps(vec![app("com.android.settings"), app("com.example.notes")]);
+            settle_rows(&mut t);
+            let target = JumpTarget::App {
+                package: "com.example.notes".into(),
+            };
+            assert!(t.own_matches().iter().any(|l| {
+                l.bucket(word("notes").key(), HighlightSource::Apps)
+                    .is_some_and(|b| b.entries.iter().any(|e| e.target == target))
+            }));
+            t.apps.filter = "settings".into();
+            let mut out = vec![];
+            assert_eq!(t.gone(&target), None);
+            assert_eq!(t.jump(&target, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Apps));
+            assert!(t.apps.filter.is_empty(), "the hiding filter is cleared");
+            let row = t.apps.nav.selected.expect("selected");
+            assert_eq!(t.apps.visible()[row].package, "com.example.notes");
+            assert!(t.apps.nav.reveal);
+            t.apps.set_apps(vec![app("com.android.settings")]);
+            assert_eq!(t.gone(&target), Some(highlights::APP_GONE));
+            assert_eq!(t.jump(&target, "d", &mut out), Err(highlights::APP_GONE));
+        }
+
+        #[test]
+        fn jump_to_process_expands_tree_and_selects() {
+            let mut t = Tools::default();
+            t.processes.set_tree(true);
+            t.processes.set_list(family());
+            // Collapsed above the process, and filtered out.
+            t.processes.expanded.remove(&300);
+            t.processes.filter = "adbd".into();
+            let target = JumpTarget::Process {
+                pid: 5000,
+                name: "/data/local/tmp/helper".into(),
+            };
+            assert_eq!(t.gone(&target), None);
+            let mut out = vec![];
+            assert_eq!(t.jump(&target, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Processes));
+            assert!(t.processes.expanded.contains(&300));
+            assert!(t.processes.expanded.contains(&4021));
+            assert!(t.processes.filter.is_empty());
+            assert_eq!(t.processes.selected_pid, Some(5000));
+            assert!(t.processes.nav.reveal, "scrolled into view");
+            assert!(t.processes.visible().iter().any(|p| p.pid == 5000));
+        }
+
+        #[test]
+        fn jump_to_ended_process_shows_gone() {
+            let mut t = Tools::default();
+            t.processes.set_list(family());
+            let target = JumpTarget::Process {
+                pid: 4021,
+                name: "com.example.notes".into(),
+            };
+            assert_eq!(t.gone(&target), None);
+            let mut list = family();
+            list.retain(|p| p.pid != 4021);
+            t.processes.set_list(list.clone());
+            assert_eq!(t.gone(&target), Some(highlights::PROCESS_GONE));
+            let mut out = vec![];
+            assert_eq!(
+                t.jump(&target, "d", &mut out),
+                Err(highlights::PROCESS_GONE)
+            );
+            // Its pid taken by another process is gone too.
+            list.push(proc(4021, 1, "other"));
+            t.processes.set_list(list);
+            assert_eq!(t.gone(&target), Some(highlights::PROCESS_GONE));
+            assert_eq!(t.processes.selected_pid, None);
+        }
+
+        fn list_files(out: &[Command]) -> Vec<String> {
+            out.iter()
+                .filter_map(|c| match c {
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::ListFiles(p),
+                        ..
+                    } => Some(p.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn files_listing_marked_and_jump_navigates_then_selects() {
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("notes")], 1));
+            let mut out = vec![];
+            t.files.go("d", "/sdcard".into(), &mut out);
+            t.files
+                .set_listing("/sdcard", listing(&["a.txt", "notes.db", "z.txt"]));
+            settle_rows(&mut t);
+            let target = JumpTarget::File {
+                dir: "/sdcard".into(),
+                name: "notes.db".into(),
+            };
+            let entries: Vec<MatchEntry> = t
+                .own_matches()
+                .iter()
+                .filter_map(|l| l.bucket(word("notes").key(), HighlightSource::Files))
+                .flat_map(|b| b.entries.iter().cloned())
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].target, target);
+            // The name cell is drawn marked.
+            t.open(PanelKind::Files);
+            let ctx = egui::Context::default();
+            let mut marked = vec![];
+            for _ in 0..2 {
+                let mut o = ctx.run_ui(
+                    crate::panels::table::testing::input((900.0, 900.0), vec![]),
+                    |ui| t.ui(ui, "d", DeviceKind::Research, 1.0, &mut vec![]),
+                );
+                o.textures_delta.clear();
+                marked = app_report::tests::marked_in(&o.shapes);
+            }
+            assert!(marked.iter().any(|m| m == "notes"), "{marked:?}");
+            // Elsewhere, Jump asks for the folder and selects the file
+            // when it arrives.
+            t.files.go("d", "/data".into(), &mut out);
+            t.files.set_listing("/data", listing(&["x"]));
+            out.clear();
+            assert_eq!(t.gone(&target), None);
+            assert_eq!(t.jump(&target, "d", &mut out), Ok(()));
+            assert_eq!(t.panel, Some(PanelKind::Files));
+            assert_eq!(list_files(&out), ["/sdcard"]);
+            t.files
+                .set_listing("/sdcard", listing(&["a.txt", "notes.db", "z.txt"]));
+            assert_eq!(
+                t.files.selected_entry().map(|e| e.name.as_str()),
+                Some("notes.db")
+            );
+            assert!(t.files.nav.reveal);
+            assert_eq!(t.files.arrival_note, None);
+        }
+
+        #[test]
+        fn file_gone_still_opens_folder() {
+            let mut t = Tools::default();
+            let target = JumpTarget::File {
+                dir: "/sdcard".into(),
+                name: "gone.txt".into(),
+            };
+            assert_eq!(t.gone(&target), None, "the folder can still open");
+            let mut out = vec![];
+            assert_eq!(t.jump(&target, "d", &mut out), Ok(()));
+            assert_eq!(list_files(&out), ["/sdcard"]);
+            t.files.set_listing("/sdcard", listing(&["a.txt"]));
+            assert!(t.files.selected_entry().is_none());
+            assert_eq!(t.files.arrival_note, Some(highlights::FILE_GONE));
+            // The next folder opened forgets it.
+            t.files.go("d", "/data".into(), &mut out);
+            assert_eq!(t.files.arrival_note, None);
+        }
+
+        #[test]
+        fn status_names_last_refresh_time() {
+            let is_clock = |t: &str| {
+                t.len() == 8
+                    && t.char_indices().all(|(i, c)| {
+                        if i == 2 || i == 5 {
+                            c == ':'
+                        } else {
+                            c.is_ascii_digit()
+                        }
+                    })
+            };
+            let line = |t: &Tools, source: &str| {
+                let prefix = format!("{source}: matched when the list last refreshed at ");
+                t.highlight_status()
+                    .into_iter()
+                    .find_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+            };
+            let mut t = Tools::default();
+            t.set_highlights(&state(vec![word("x")], 1));
+            for source in ["Apps", "Processes", "Files"] {
+                assert_eq!(line(&t, source), None, "not listed yet");
+            }
+            t.apps.set_apps(vec![app("a.b")]);
+            t.processes.set_list(family());
+            t.files.go("d", "/sdcard".into(), &mut vec![]);
+            t.files.set_listing("/sdcard", listing(&["a"]));
+            for source in ["Apps", "Processes", "Files"] {
+                let time = line(&t, source).unwrap_or_default();
+                assert!(is_clock(&time), "{source}: {time:?}");
+            }
+            // Without words there is nothing to say.
+            t.set_highlights(&state(vec![], 2));
+            assert_eq!(line(&t, "Apps"), None);
         }
 
         fn log_line(n: usize) -> aemu_core::LogLine {
