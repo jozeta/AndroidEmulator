@@ -61,7 +61,9 @@ pub(crate) fn sweep_stale_at(dir: &Path, prefixes: &[&str], older_than: Duration
 pub(crate) const WORKSPACE_LEFTOVER_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// Removes the `.deleting-<id>` and `.creating-<id>` folders a crash left
-/// in `<data>/workspaces`. Blocking.
+/// in `<data>/workspaces`, and the old temporary files (`*.tmp`) a crash
+/// during a Save or a manifest write left in a workspace's folder and its
+/// `traffic` and `captures` folders. Blocking.
 pub(crate) fn sweep_workspaces(paths: &aemu_platform::AppPaths) {
     sweep_workspaces_at(paths, SystemTime::now());
 }
@@ -77,6 +79,64 @@ pub(crate) fn sweep_workspaces_at(paths: &aemu_platform::AppPaths, now: SystemTi
         WORKSPACE_LEFTOVER_AGE,
         now,
     );
+    let Ok(entries) = std::fs::read_dir(&paths.workspaces) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_workspace = entry
+            .file_name()
+            .to_str()
+            .and_then(crate::workspace::WorkspaceId::parse)
+            .is_some()
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        if !is_workspace {
+            continue;
+        }
+        let folder = entry.path();
+        for dir in [
+            folder.clone(),
+            folder.join(crate::workspace::TRAFFIC_DIR),
+            folder.join(crate::workspace::CAPTURES_DIR),
+        ] {
+            sweep_tmp_files(&dir, now);
+        }
+    }
+}
+
+/// Removes the plain `*.tmp` files in `dir` (never through a link) older
+/// than [`WORKSPACE_LEFTOVER_AGE`].
+fn sweep_tmp_files(dir: &Path, now: SystemTime) {
+    let real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    if !real_dir {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".tmp"))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > WORKSPACE_LEFTOVER_AGE);
+        if meta.is_file()
+            && stale
+            && let Err(e) = std::fs::remove_file(&path)
+        {
+            tracing::warn!(error = %e, "could not remove an old temporary file");
+        }
+    }
 }
 
 /// `prefix` plus nothing, or plus lower-hex digits and `-`.

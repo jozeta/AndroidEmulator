@@ -645,8 +645,8 @@ fn import_bundle_with(
 }
 
 /// Writes the small files into `staging` (the manifest last, with a new
-/// id, `origin: Imported` naming `src`'s file name, `updated` now and no
-/// removed captures) and moves it into the store. The manifest as saved.
+/// id, `origin: Imported` naming `src`'s file name, `created` and
+/// `updated` now and no removed captures) and moves it into the store. The manifest as saved.
 fn finish(
     store: &WorkspaceStore,
     mut staging: Staging,
@@ -665,6 +665,9 @@ fn finish(
         .unwrap_or_default();
     m.id = store.fresh_id()?;
     m.origin = WorkspaceOrigin::Imported { file, at: now };
+    // Created here, now: a Save adds only local captures made since the
+    // import, never earlier ones the sender's date would let in.
+    m.created = now;
     m.updated = now;
     m.removed_captures.clear();
     let manifest = m.to_json()?;
@@ -1095,7 +1098,9 @@ mod tests {
         assert_eq!(m.captures, before.captures);
         assert_eq!(m.identity, before.identity);
         assert_eq!(m.name, before.name);
-        assert_eq!(m.created, before.created);
+        // Created at the import, not when the sender made it.
+        assert!(m.created >= before.created);
+        assert!(matches!(m.origin, WorkspaceOrigin::Imported { at, .. } if at == m.created));
         let old_folder = f.store.dir_of(&old);
         for rel in [
             PathBuf::from(TRAFFIC_DIR).join("t-one.aemutraffic"),
@@ -1248,6 +1253,117 @@ mod tests {
             ["notes.md", "scripts.json", "workspace.json"],
             "only our own files"
         );
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn symlink_entries_are_skipped_never_followed() {
+        let f = fx();
+        let secret = f.path("secret.txt");
+        std::fs::write(&secret, b"must not be copied").unwrap();
+        let m = json(&manifest(&["t-one"], &[]));
+        let p = f.path("links.aemuworkspace");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        z.start_file("workspace.json", opts).unwrap();
+        z.write_all(&m).unwrap();
+        // Links under our own names: a listed part and the notes.
+        let target = secret.to_string_lossy().into_owned();
+        z.add_symlink(traffic_entry("t-one"), &target, opts)
+            .unwrap();
+        z.add_symlink("notes.md", &target, opts).unwrap();
+        z.finish().unwrap();
+        let r = f.import(&p).unwrap();
+        assert_eq!(r.skipped_entries, 2);
+        assert_eq!(r.missing_parts, ["t-one"]);
+        let (m, folder) = f.opened(&r);
+        assert!(m.traffic.is_empty());
+        assert_eq!(f.store.notes(&m.id).unwrap(), "");
+        let mut stack = vec![folder];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let meta = std::fs::symlink_metadata(e.path()).unwrap();
+                assert!(!meta.file_type().is_symlink(), "{:?}", e.path());
+                if meta.is_dir() {
+                    stack.push(e.path());
+                } else {
+                    assert_ne!(std::fs::read(e.path()).unwrap(), b"must not be copied");
+                }
+            }
+        }
+        assert!(f.leftovers().is_empty());
+    }
+
+    /// A zip64 end (record, locator, end record) declaring `entries`, with
+    /// the central directory at `cd_offset` of `cd_size` bytes; the
+    /// locator points at `points_at`.
+    fn zip64_end(points_at: u64, entries: u64, cd_size: u64, cd_offset: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PK\x06\x06");
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&entries.to_le_bytes());
+        out.extend_from_slice(&entries.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(b"PK\x06\x07");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&points_at.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        // A small count here: only the zip64 record says more.
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// A real bundle with its end record swapped for a forged zip64 end.
+    fn forged(f: &Fx, name: &str, entries: u64, locator_off: u64) -> PathBuf {
+        let p = f.path(name);
+        zip_at(&p, &[("workspace.json", &json(&manifest(&[], &[])))]);
+        let mut bytes = std::fs::read(&p).unwrap();
+        let eocd = bytes.split_off(bytes.len() - 22);
+        let le32 =
+            |b: &[u8], at: usize| u64::from(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()));
+        let (cd_size, cd_offset) = (le32(&eocd, 12), le32(&eocd, 16));
+        let at = bytes.len() as u64;
+        bytes.extend_from_slice(&zip64_end(
+            at.saturating_sub(locator_off),
+            entries,
+            cd_size,
+            cd_offset,
+        ));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn forged_zip64_end_records_are_refused_before_the_zip_crate() {
+        let f = fx();
+        // 85 million entries declared: refused by the count, quickly.
+        let huge = forged(&f, "huge.aemuworkspace", 85_000_000, 0);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            f.import(&huge).unwrap_err(),
+            WorkspaceError::TooLarge("number of entries")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // A locator that doesn't point at the record right before it.
+        let astray = forged(&f, "astray.aemuworkspace", 1, 1000);
+        assert_eq!(
+            f.import(&astray).unwrap_err(),
+            WorkspaceError::NotAWorkspace
+        );
+        assert_eq!(f.count(), 0);
         assert!(f.leftovers().is_empty());
     }
 

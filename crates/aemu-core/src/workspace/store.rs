@@ -82,7 +82,8 @@ pub(crate) struct OpenLink {
     pub id: WorkspaceId,
     /// New for every open (from `state::next_epoch`).
     pub epoch: u64,
-    /// The newest flow saved into a part during this open.
+    /// The newest flow saved into a part during this open (or an earlier
+    /// open of this workspace on this device in the same store epoch).
     pub saved_through: Option<FlowId>,
     /// The live store's epoch `saved_through` belongs to (a store cleared
     /// since has another epoch, and the mark no longer counts).
@@ -92,10 +93,22 @@ pub(crate) struct OpenLink {
     pub saved_above: std::collections::BTreeSet<FlowId>,
 }
 
+/// A closed link's save mark, kept for the next open of the same
+/// workspace on the same device in this run.
+#[derive(Debug, Clone)]
+struct KeptMark {
+    through: FlowId,
+    store_epoch: u64,
+    above: std::collections::BTreeSet<FlowId>,
+}
+
 /// Which workspace is open on which device: at most one each way.
 #[derive(Debug, Default)]
 pub(crate) struct OpenWorkspaces {
     links: Mutex<HashMap<String, OpenLink>>,
+    /// The marks of closed links, per (workspace, device), in memory only:
+    /// opening the pair again in the same live-store epoch resumes it.
+    marks: Mutex<HashMap<(WorkspaceId, String), KeptMark>>,
     /// The saves running and the unsaved counts sent (see `parts`).
     pub(crate) parts: super::parts::PartsState,
     /// The reopens running, one per device (see `reopen`).
@@ -128,8 +141,10 @@ impl OpenWorkspaces {
     /// Opens workspace `id` of `store` on `device`; refused (`Busy`) when
     /// the device has a workspace open, the workspace is open elsewhere, or
     /// another change of it runs (its turn is held while it opens, so a
-    /// Delete can't remove it meanwhile). The link starts without a mark,
-    /// in the live store's epoch `store_epoch`. Returns the link's epoch.
+    /// Delete can't remove it meanwhile). The link resumes the mark this
+    /// workspace had on this device when it was last closed in this run,
+    /// if that mark is in the live store's epoch `store_epoch`; otherwise
+    /// it starts without one, in `store_epoch`. Returns the link's epoch.
     pub(crate) fn open(
         &self,
         store: &WorkspaceStore,
@@ -151,14 +166,22 @@ impl OpenWorkspaces {
             ));
         }
         let epoch = crate::state::next_epoch();
+        let kept = self
+            .kept()
+            .remove(&(id.clone(), device.to_owned()))
+            .filter(|k| k.store_epoch == store_epoch);
+        let (saved_through, saved_above) = match kept {
+            Some(k) => (Some(k.through), k.above),
+            None => (None, std::collections::BTreeSet::new()),
+        };
         links.insert(
             device.to_owned(),
             OpenLink {
                 id: id.clone(),
                 epoch,
-                saved_through: None,
+                saved_through,
                 saved_epoch: store_epoch,
-                saved_above: std::collections::BTreeSet::new(),
+                saved_above,
             },
         );
         Ok(epoch)
@@ -184,10 +207,30 @@ impl OpenWorkspaces {
         }
     }
 
-    /// Ends `device`'s link.
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<(WorkspaceId, String), KeptMark>> {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends `device`'s link, keeping its mark for the next open.
     pub(crate) fn close(&self, device: &str) -> Option<OpenLink> {
         self.parts.forget(device);
-        self.links().remove(device)
+        let link = self.links().remove(device)?;
+        if let Some(through) = link.saved_through {
+            self.kept().insert(
+                (link.id.clone(), device.to_owned()),
+                KeptMark {
+                    through,
+                    store_epoch: link.saved_epoch,
+                    above: link.saved_above.clone(),
+                },
+            );
+        }
+        Some(link)
+    }
+
+    /// Forgets the kept marks of workspace `id` (it was deleted).
+    pub(crate) fn forget_marks(&self, id: &WorkspaceId) {
+        self.kept().retain(|(w, _), _| w != id);
     }
 }
 
@@ -196,6 +239,8 @@ impl OpenWorkspaces {
 pub struct WorkspaceStore {
     dir: PathBuf,
     busy: Mutex<HashSet<WorkspaceId>>,
+    /// Parts taken off a list this run because their file was missing.
+    missing: Mutex<HashMap<WorkspaceId, usize>>,
 }
 
 /// One workspace's turn; ends when dropped.
@@ -314,7 +359,19 @@ pub(super) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), W
         let _ = std::fs::remove_file(&tmp);
         return Err(io(&e));
     }
+    sync_dir(dir);
     Ok(())
+}
+
+/// Syncs folder `dir` so the renames in it reach the disk before what
+/// follows (Unix; elsewhere, and on any error, nothing is done).
+pub(super) fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(f) = std::fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// The longest prefix of `text` of at most `max` bytes ending on a
@@ -343,6 +400,7 @@ impl WorkspaceStore {
         WorkspaceStore {
             dir: paths.workspaces.clone(),
             busy: Mutex::default(),
+            missing: Mutex::default(),
         }
     }
 
@@ -410,6 +468,71 @@ impl WorkspaceStore {
             )
             .take(MAX_WORKSPACES)
             .collect()
+    }
+
+    /// How many parts of workspace `id` were taken off its list this run
+    /// because their file was missing.
+    pub fn missing_parts(&self, id: &WorkspaceId) -> usize {
+        self.missing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Takes the parts whose file is missing (a crash before a rename
+    /// reached the disk, a file removed by hand) off every listed manifest,
+    /// keeping `updated`, and counts them for the card. A workspace busy
+    /// with another change is left for the next start. Blocking.
+    pub(crate) fn drop_missing_parts(&self) {
+        use super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT};
+        for stored in self.list() {
+            let StoredWorkspace::Ready(m) = stored else {
+                continue;
+            };
+            let folder = self.dir_of(&m.id);
+            let present = |sub: &str, name: &str, ext: &str| {
+                std::fs::symlink_metadata(folder.join(sub).join(format!("{name}.{ext}")))
+                    .is_ok_and(|meta| meta.is_file())
+            };
+            let all_there = m
+                .traffic
+                .iter()
+                .all(|t| present(TRAFFIC_DIR, &t.name, TRAFFIC_EXT))
+                && m.captures
+                    .iter()
+                    .all(|c| present(CAPTURES_DIR, &c.name, CAPTURE_EXT));
+            if all_there {
+                continue;
+            }
+            let Ok(_turn) = self.lock(&m.id) else {
+                continue;
+            };
+            let Ok(mut m) = self.load(&m.id) else {
+                continue;
+            };
+            let before = m.traffic.len() + m.captures.len();
+            m.traffic
+                .retain(|t| present(TRAFFIC_DIR, &t.name, TRAFFIC_EXT));
+            m.captures
+                .retain(|c| present(CAPTURES_DIR, &c.name, CAPTURE_EXT));
+            let dropped = before - (m.traffic.len() + m.captures.len());
+            let written = m
+                .to_json()
+                .and_then(|bytes| write_atomic(&folder, MANIFEST_FILE, &bytes));
+            match written {
+                Ok(()) => {
+                    *self
+                        .missing
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(m.id.clone())
+                        .or_default() += dropped;
+                }
+                Err(e) => tracing::warn!("a workspace's missing parts were not taken off: {e}"),
+            }
+        }
     }
 
     /// Workspace `id`'s manifest, checked (and naming the same id).
@@ -599,6 +722,7 @@ impl WorkspaceStore {
                 "Close this workspace on its device first".into(),
             ));
         }
+        open.forget_marks(id);
         self.remove_folder(id)
     }
 
@@ -1274,6 +1398,78 @@ mod tests {
             list.iter().all(|s| s.id().as_str() != "0000000000000000"),
             "the oldest is left out"
         );
+    }
+
+    #[test]
+    fn sweeper_removes_old_tmp_files_inside_workspaces() {
+        use crate::workspace::parts::{CAPTURES_DIR, TRAFFIC_DIR};
+        let (_d, paths, store) = setup();
+        let m = store.create("Kept", plain()).unwrap();
+        let folder = store.dir_of(&m.id);
+        let traffic = folder.join(TRAFFIC_DIR);
+        let captures = folder.join(CAPTURES_DIR);
+        std::fs::create_dir(&traffic).unwrap();
+        std::fs::create_dir(&captures).unwrap();
+        let leftovers = [
+            traffic.join("t-20261217-100000.aemutraffic.tmp"),
+            captures.join("c-20261217-100000.pcap.tmp"),
+            folder.join(".workspace.json.123-4.tmp"),
+        ];
+        let kept = [
+            traffic.join("t-20261217-090000.aemutraffic"),
+            captures.join("c-20261217-090000.pcap"),
+        ];
+        for f in leftovers.iter().chain(&kept) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        // Fresh ones may belong to a Save running now: kept.
+        crate::sweep::sweep_workspaces_at(&paths, std::time::SystemTime::now());
+        assert!(leftovers.iter().all(|f| f.exists()));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(48 * 3600);
+        crate::sweep::sweep_workspaces_at(&paths, later);
+        for f in &leftovers {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        for f in &kept {
+            assert!(f.exists(), "{}", f.display());
+        }
+        assert_eq!(store.load(&m.id).unwrap(), m);
+    }
+
+    #[test]
+    fn parts_whose_file_is_missing_are_dropped_and_counted() {
+        use crate::workspace::parts::{TRAFFIC_DIR, TRAFFIC_EXT};
+        let (_d, _p, store) = setup();
+        let mut m = store.create("Bank", plain()).unwrap();
+        let traffic = store.dir_of(&m.id).join(TRAFFIC_DIR);
+        std::fs::create_dir(&traffic).unwrap();
+        for name in ["t-present", "t-gone"] {
+            m.traffic.push(TrafficPart {
+                name: name.into(),
+                saved: OffsetDateTime::now_utc(),
+                flows: 1,
+                traces: Vec::new(),
+                bytes: 1,
+            });
+        }
+        m.captures.push(CapturePart {
+            name: "c-gone".into(),
+            from: "x.pcap".into(),
+            size: 1,
+            added: OffsetDateTime::now_utc(),
+        });
+        store.save_manifest(&m).unwrap();
+        std::fs::write(traffic.join(format!("t-present.{TRAFFIC_EXT}")), b"x").unwrap();
+        assert_eq!(store.missing_parts(&m.id), 0);
+        store.drop_missing_parts();
+        let after = store.load(&m.id).unwrap();
+        let names: Vec<&str> = after.traffic.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["t-present"]);
+        assert!(after.captures.is_empty());
+        assert_eq!(store.missing_parts(&m.id), 2);
+        // Nothing more is missing: the count stays as it was.
+        store.drop_missing_parts();
+        assert_eq!(store.missing_parts(&m.id), 2);
     }
 
     #[test]

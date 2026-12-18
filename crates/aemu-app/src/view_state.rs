@@ -1337,6 +1337,7 @@ mod tests {
             updated: None,
             imported: false,
             damaged: false,
+            missing_parts: 0,
         };
         s.apply(Event::Workspaces(vec![renamed.clone()]));
         assert_eq!(s.links["d"].name, "Bank app v2");
@@ -1383,6 +1384,7 @@ mod tests {
             updated: None,
             imported: false,
             damaged: false,
+            missing_parts: 0,
         };
         s.apply(Event::Workspaces(vec![w.clone()]));
         assert_eq!(s.workspaces, [w]);

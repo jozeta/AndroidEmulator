@@ -24,7 +24,7 @@ use crate::state::{Core, SharedCore, uerr};
 pub use bundle::{ExportOptions, ExportPreview};
 pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
-pub(crate) use parts::{CAPTURES_DIR, flows_changed};
+pub(crate) use parts::{CAPTURES_DIR, TRAFFIC_DIR, flows_changed};
 pub use parts::{SaveReport, UnsavedCounts};
 pub use plan::{
     AvdFacts, CaVariants, DeviceMatch, IDENTITY_INSTALLS_CA, PROXY_INSTALLS_CA, ReopenDetails,
@@ -62,6 +62,9 @@ pub struct WorkspaceSummary {
     pub updated: Option<OffsetDateTime>,
     pub imported: bool,
     pub damaged: bool,
+    /// Parts taken off its list at this start because their file was
+    /// missing.
+    pub missing_parts: usize,
 }
 
 /// A workspace command (`Command::Workspace`). Answered with
@@ -811,6 +814,7 @@ fn summary(
             updated: Some(m.updated),
             imported: matches!(m.origin, WorkspaceOrigin::Imported { .. }),
             damaged: false,
+            missing_parts: store.missing_parts(&id),
         },
         StoredWorkspace::Damaged { .. } => WorkspaceSummary {
             id: id.to_string(),
@@ -824,6 +828,7 @@ fn summary(
             updated: None,
             imported: false,
             damaged: true,
+            missing_parts: 0,
         },
     }
 }

@@ -235,7 +235,7 @@ fn pending(core: &SharedCore, device: &str) -> Result<Option<Pending>, Workspace
 }
 
 /// How many flows, traces and captures of `device` its workspace doesn't
-/// hold yet; `None` without a workspace open on it (or when its manifest
+/// hold yet (captures only as many as it has room for); `None` without a workspace open on it (or when its manifest
 /// can't be read). Blocking.
 pub(crate) fn unsaved(core: &SharedCore, device: &str) -> Option<UnsavedCounts> {
     let p = pending(core, device).ok()??;
@@ -245,10 +245,12 @@ pub(crate) fn unsaved(core: &SharedCore, device: &str) -> Option<UnsavedCounts> 
         .iter()
         .filter(|t| !p.saved_traces.contains(&t.name))
         .count();
+    // Only the captures a Save could add: past the cap, none are unsaved.
+    let slots = MAX_CAPTURE_PARTS.saturating_sub(p.manifest.captures.len());
     Some(UnsavedCounts {
         flows: p.ids.len() + p.open.len(),
         traces,
-        captures: p.captures.len(),
+        captures: p.captures.len().min(slots),
     })
 }
 
@@ -657,6 +659,10 @@ fn place(tmp: &Path, dest: &Path, made: &mut Made) -> Result<(), WorkspaceError>
         ));
     }
     std::fs::rename(tmp, dest).map_err(|e| io(&e))?;
+    // On disk before the manifest names it.
+    if let Some(dir) = dest.parent() {
+        sync_dir(dir);
+    }
     for p in &mut made.0 {
         if p == tmp {
             *p = dest.to_path_buf();
@@ -1168,6 +1174,50 @@ mod tests {
         assert_eq!(after.saved_epoch, fx.core.proxy.live_store().version().0);
     }
 
+    /// Closes the workspace on `DEV` and opens it there again.
+    fn reopen(fx: &Fx) {
+        fx.core.open_workspaces.close(DEV);
+        let epoch = fx.core.proxy.live_store().version().0;
+        fx.core
+            .open_workspaces
+            .open(&fx.core.workspaces, DEV, &fx.id, epoch)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_in_the_same_run_keeps_the_mark() {
+        let fx = fx();
+        fx.flow(DEV, "/a");
+        save(&fx).await.unwrap();
+        reopen(&fx);
+        assert_eq!(fx.unsaved().flows, 0);
+        let again = save(&fx).await.unwrap();
+        assert_eq!(again.part, None);
+        assert_eq!(fx.manifest().traffic.len(), 1);
+        // Only what is new after the reopen goes into the next part.
+        fx.flow(DEV, "/b");
+        let report = save(&fx).await.unwrap();
+        assert_eq!(fx.part_paths(&report.part.unwrap()), ["/b"]);
+    }
+
+    #[tokio::test]
+    async fn reopening_after_a_clear_starts_fresh() {
+        let fx = fx();
+        fx.flow(DEV, "/a");
+        save(&fx).await.unwrap();
+        fx.core.open_workspaces.close(DEV);
+        fx.core.proxy.live_store().clear();
+        fx.flow(DEV, "/b");
+        let epoch = fx.core.proxy.live_store().version().0;
+        fx.core
+            .open_workspaces
+            .open(&fx.core.workspaces, DEV, &fx.id, epoch)
+            .unwrap();
+        let link = fx.core.open_workspaces.link(DEV).unwrap();
+        assert_eq!(link.saved_through, None);
+        assert_eq!(fx.unsaved().flows, 1);
+    }
+
     #[tokio::test]
     async fn traces_saved_once_across_parts() {
         let fx = fx();
@@ -1242,6 +1292,77 @@ mod tests {
         let report = save(&fx).await.unwrap();
         assert_eq!(report.captures, 0);
         assert!(fx.manifest().captures.is_empty());
+    }
+
+    /// Sets `path`'s modified time to 2020-01-01.
+    fn age(path: &Path) {
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_872_800);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn imported_bundle_dated_1970_saves_no_earlier_local_captures() {
+        let fx = fx();
+        // A bundle whose manifest says it was created in 1970.
+        let mut m = fx.manifest();
+        m.created = OffsetDateTime::UNIX_EPOCH;
+        fx.core.workspaces.save_manifest(&m).unwrap();
+        let dest = fx._dir.path().join("old.aemuworkspace");
+        let opts = super::super::bundle::ExportOptions {
+            traffic: Vec::new(),
+            captures: Vec::new(),
+            notes: false,
+            secret_rules: false,
+        };
+        super::super::bundle::export_workspace(
+            &fx.core.workspaces,
+            &fx.id,
+            &opts,
+            &dest,
+            &|_, _| {},
+        )
+        .unwrap();
+        let r = super::super::import::import_bundle(
+            &fx.core.workspaces,
+            &dest,
+            &fx.core.paths.tmp,
+            plenty,
+        )
+        .unwrap();
+        let imported = WorkspaceId::parse(&r.id).unwrap();
+        // A local capture of the matched device from before the import.
+        let local = fx.capture(DEV, "20200101-100000", b"earlier session");
+        age(&local);
+        fx.core.open_workspaces.close(DEV);
+        fx.core
+            .open_workspaces
+            .open(&fx.core.workspaces, DEV, &imported, 0)
+            .unwrap();
+        assert_eq!(fx.unsaved().captures, 0);
+        let report = save(&fx).await.unwrap();
+        assert_eq!(report.captures, 0);
+        assert!(
+            fx.core
+                .workspaces
+                .load(&imported)
+                .unwrap()
+                .captures
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn created_in_the_future_reads_as_now() {
+        let fx = fx();
+        let mut m = fx.manifest();
+        m.created = time::macros::datetime!(9999-01-01 00:00:00 UTC);
+        fx.core.workspaces.save_manifest(&m).unwrap();
+        assert!(fx.manifest().created <= OffsetDateTime::now_utc());
     }
 
     #[tokio::test]
@@ -1585,6 +1706,37 @@ mod tests {
         let report = save(&fx).await.unwrap();
         assert_eq!(report.flows, 1);
         assert_eq!((report.captures, report.captures_left_out), (0, 2));
+    }
+
+    #[test]
+    fn captures_past_the_cap_are_not_counted_unsaved() {
+        let fx = fx();
+        let mut m = fx.manifest();
+        m.captures = (0..MAX_CAPTURE_PARTS - 1)
+            .map(|n| CapturePart {
+                name: format!("c-old-{n}"),
+                from: format!("old-{n}.pcap"),
+                size: 1,
+                added: OffsetDateTime::now_utc(),
+            })
+            .collect();
+        fx.core.workspaces.save_manifest(&m).unwrap();
+        fx.capture(DEV, "20261217-100000", b"first");
+        fx.capture(DEV, "20261217-100100", b"second");
+        // One slot left: only one capture can still be saved.
+        assert_eq!(fx.unsaved().captures, 1);
+        m.captures.push(CapturePart {
+            name: "c-last".into(),
+            from: "last.pcap".into(),
+            size: 1,
+            added: OffsetDateTime::now_utc(),
+        });
+        fx.core.workspaces.save_manifest(&m).unwrap();
+        assert_eq!(
+            fx.unsaved().captures,
+            0,
+            "a full workspace has nothing a Save could add"
+        );
     }
 
     #[tokio::test]

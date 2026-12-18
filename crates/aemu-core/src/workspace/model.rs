@@ -339,6 +339,8 @@ impl WorkspaceManifest {
             return Err(WorkspaceError::NewerVersion(self.version));
         }
         self.name = check_name(&self.name)?;
+        // A date ahead of now would keep every capture out of a Save.
+        self.created = self.created.min(OffsetDateTime::now_utc());
         self.app = display(&self.app);
         if let WorkspaceOrigin::Imported { file, .. } = &mut self.origin {
             *file = display(file);

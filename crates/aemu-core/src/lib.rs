@@ -1124,12 +1124,17 @@ async fn run(
     tokio::task::spawn_blocking(move || {
         sweep::sweep_stale(&tmp, &sweep::swept_prefixes(), tools::STALE_DB_AGE);
     });
-    // Half-made and half-deleted workspace folders, then the list.
+    // Half-made and half-deleted workspace folders, old temporary files
+    // in workspaces and parts whose file is missing, then the list.
     {
         let c = core.clone();
         tokio::spawn(async move {
-            let paths = c.paths.clone();
-            let _ = tokio::task::spawn_blocking(move || sweep::sweep_workspaces(&paths)).await;
+            let c2 = c.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep::sweep_workspaces(&c2.paths);
+                c2.workspaces.drop_missing_parts();
+            })
+            .await;
             workspace::emit_list(&c).await;
         });
     }

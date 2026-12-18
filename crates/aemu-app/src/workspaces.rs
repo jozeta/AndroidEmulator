@@ -148,6 +148,12 @@ pub fn detail_line(w: &WorkspaceSummary, now_unix: i64) -> String {
             format_ago(t.unix_timestamp(), now_unix)
         ));
     }
+    if w.missing_parts > 0 {
+        parts.push(format!(
+            "{} taken off the list",
+            count(w.missing_parts, "missing file", "missing files")
+        ));
+    }
     parts.join(" · ")
 }
 
@@ -494,6 +500,7 @@ mod tests {
             updated: None,
             imported: false,
             damaged: false,
+            missing_parts: 0,
         }
     }
 
@@ -685,6 +692,24 @@ mod tests {
             [Action::Send(Command::Workspace(WorkspaceCommand::Rename { id, name }))]
                 if id == "0123456789abcdef" && name == "New name"
         ));
+    }
+
+    #[test]
+    fn card_says_which_parts_were_missing() {
+        let w = WorkspaceSummary {
+            missing_parts: 2,
+            ..summary("a", "Bank app")
+        };
+        assert_eq!(
+            detail_line(&w, 0),
+            "Pixel 9 (Research) · 3 recordings · 2 captures · 1.2 GB · \
+             2 missing files taken off the list"
+        );
+        let one = WorkspaceSummary {
+            missing_parts: 1,
+            ..summary("a", "Bank app")
+        };
+        assert!(detail_line(&one, 0).ends_with("1 missing file taken off the list"));
     }
 
     #[test]
