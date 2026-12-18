@@ -30,6 +30,10 @@ pub(crate) const CHANGED_EVERY: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(250);
 /// Rows per pull from the store (its own cap).
 const PULL: usize = 2000;
+/// At most this many devices keep matches. A loaded session can name any
+/// number of devices, but only those with a window are shown; matches on
+/// the others are counted, not kept.
+pub const MAX_DEVICES: usize = 16;
 /// How long quit waits for the worker to end.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
@@ -50,6 +54,10 @@ pub struct TrafficHighlights {
     /// Bodies that couldn't be read (an encoding other than gzip or
     /// deflate, damaged data, gone from the store), skipped.
     pub unreadable: usize,
+    /// Devices with matches past [`MAX_DEVICES`], whose matches weren't kept.
+    pub devices_left_out: usize,
+    /// The entries those devices would have had.
+    pub entries_left_out: u64,
 }
 
 impl fmt::Debug for TrafficHighlights {
@@ -62,6 +70,8 @@ impl fmt::Debug for TrafficHighlights {
             .field("devices", &self.by_device.len())
             .field("pending", &self.pending)
             .field("unreadable", &self.unreadable)
+            .field("devices_left_out", &self.devices_left_out)
+            .field("entries_left_out", &self.entries_left_out)
             .finish()
     }
 }
@@ -186,6 +196,8 @@ impl TrafficMatcher {
             by_device: w.by_device.clone(),
             pending: w.queue.len(),
             unreadable: w.unreadable,
+            devices_left_out: w.left_out_devices.len(),
+            entries_left_out: w.left_out_entries,
         });
     }
 }
@@ -226,13 +238,17 @@ impl Job {
             };
             let matcher = Arc::clone(&lock(&self.matcher));
             let w = match work.take() {
-                Some(w)
-                    if w.shown_epoch == shown_epoch
-                        && w.matcher.generation() == matcher.generation() =>
-                {
+                Some(mut w) if w.shown_epoch == shown_epoch && w.matcher.same_words(&matcher) => {
+                    if w.matcher.generation() != matcher.generation() {
+                        // Only colours or the order changed: the matches
+                        // stand (entries name words by key); a new snapshot
+                        // of the new generation lets the views repaint.
+                        w.matcher = matcher;
+                        dirty = true;
+                    }
                     w
                 }
-                // The first store or matcher, or another one: everything
+                // The first store, another store, or other words: everything
                 // starts over (the old snapshot is ignored meanwhile).
                 _ => {
                     dirty = true;
@@ -246,7 +262,8 @@ impl Job {
                     let wait = last_emit.map_or(Duration::ZERO, |t| {
                         CHANGED_EVERY.saturating_sub(t.elapsed())
                     });
-                    if !wait.is_zero() && !self.sleep(wait).await {
+                    // Not cut short by a new matcher: the throttle holds.
+                    if !wait.is_zero() && !self.sleep_quiet(wait).await {
                         return;
                     }
                     let Some(w) = &work else { return };
@@ -266,10 +283,21 @@ impl Job {
                 }
                 continue;
             }
-            let cancel = self.cancel.clone();
+            // The batch stops at the next flow once it is cancelled or stale.
+            let stop = {
+                let cancel = self.cancel.clone();
+                let shown = Arc::clone(&self.shown);
+                let cell = Arc::clone(&self.matcher);
+                let (epoch, words) = (w.shown_epoch, Arc::clone(&w.matcher));
+                move || {
+                    cancel.is_cancelled()
+                        || lock(&shown).1 != epoch
+                        || !lock(&cell).same_words(&words)
+                }
+            };
             let mut w = w;
             let step = tokio::task::spawn_blocking(move || {
-                w.step(&cancel);
+                w.step(&stop);
                 w
             });
             let Ok(mut w) = step.await else {
@@ -305,6 +333,14 @@ impl Job {
         }
     }
 
+    /// Sleeps `d` whatever else comes; `false` when cancelled meanwhile.
+    async fn sleep_quiet(&self, d: Duration) -> bool {
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(d) => true,
+        }
+    }
+
     #[cfg(test)]
     fn new_work(&self, store: Arc<FlowStore>, shown_epoch: u64, matcher: Arc<Highlighter>) -> Work {
         Work::new(store, shown_epoch, matcher, Arc::clone(&self.log))
@@ -315,11 +351,10 @@ impl Job {
         Work::new(store, shown_epoch, matcher)
     }
 
-    /// Whether another store is shown, or another matcher is in use, than
-    /// the ones `w` matched with.
+    /// Whether another store is shown, or other words are matched, than
+    /// the ones `w` matched with (colours or order alone don't count).
     fn stale(&self, w: &Work) -> bool {
-        lock(&self.shown).1 != w.shown_epoch
-            || lock(&self.matcher).generation() != w.matcher.generation()
+        lock(&self.shown).1 != w.shown_epoch || !lock(&self.matcher).same_words(&w.matcher)
     }
 
     /// Publishes `w`'s matches and says so; `false` when the worker is to
@@ -355,6 +390,9 @@ struct Work {
     queue: Vec<FlowId>,
     by_device: HashMap<String, Arc<MatchList>>,
     unreadable: usize,
+    /// Devices past `MAX_DEVICES` with matches, and their entries.
+    left_out_devices: HashSet<String>,
+    left_out_entries: u64,
     /// The store's oldest flow at the last pull.
     oldest: FlowId,
     /// Something to publish since the last step.
@@ -381,6 +419,8 @@ impl Work {
             queue: Vec::new(),
             by_device: HashMap::new(),
             unreadable: 0,
+            left_out_devices: HashSet::new(),
+            left_out_entries: 0,
             oldest: FlowId(0),
             changed: true,
             #[cfg(test)]
@@ -413,6 +453,8 @@ impl Work {
                     self.queue.clear();
                     self.by_device.clear();
                     self.unreadable = 0;
+                    self.left_out_devices.clear();
+                    self.left_out_entries = 0;
                     self.oldest = FlowId(0);
                     self.changed = true;
                     pull = self.store.summaries_since(0, PULL);
@@ -444,8 +486,10 @@ impl Work {
         self.seen_version = Some(version);
     }
 
-    /// Pulls, then matches up to [`BATCH`] flows, oldest first. Blocking.
-    fn step(&mut self, cancel: &CancellationToken) {
+    /// Pulls, then matches up to [`BATCH`] flows, oldest first, stopping
+    /// before the next flow once `stop` says so (quit, or the work went
+    /// stale). Blocking.
+    fn step(&mut self, stop: &dyn Fn() -> bool) {
         self.pull();
         if self.queue.is_empty() {
             return;
@@ -453,7 +497,7 @@ impl Work {
         // Bytes still queued for the spill writer must be on disk first.
         self.store.sync();
         for _ in 0..BATCH {
-            if cancel.is_cancelled() {
+            if stop() {
                 return;
             }
             let Some(id) = self.queue.pop() else {
@@ -497,12 +541,20 @@ impl Work {
             }
         }
         self.unreadable += unreadable;
-        if found.added() > 0 {
-            // Only a device with a match is touched, so a published list is
-            // copied only when it changes.
-            let list = self.by_device.entry(s.device.clone()).or_default();
-            Arc::make_mut(list).append(found);
+        if found.added() == 0 {
+            return;
         }
+        // A device past the cap is counted, not kept (a hostile session can
+        // name any number of them).
+        if !self.by_device.contains_key(&s.device) && self.by_device.len() >= MAX_DEVICES {
+            self.left_out_entries = self.left_out_entries.saturating_add(found.added());
+            self.left_out_devices.insert(s.device.clone());
+            return;
+        }
+        // Only a device with a match is touched; a list the last snapshot
+        // shares is copied once before it changes.
+        let list = self.by_device.entry(s.device.clone()).or_default();
+        Arc::make_mut(list).append(found);
     }
 }
 
@@ -1025,6 +1077,177 @@ mod tests {
         assert_eq!(rig.traffic.running(), 0);
         rig.start();
         assert_eq!(rig.traffic.running(), 0, "none after quit");
+    }
+
+    fn compiled(words: &[HighlightWord], generation: u64) -> Arc<Highlighter> {
+        Arc::new(Highlighter::compile(words, generation).0)
+    }
+
+    /// The colour the matcher in `s`'s generation gives `key`.
+    fn colour_of(hl: &Highlighter, key: super::super::WordKey) -> Option<HighlightColor> {
+        (0..u16::try_from(super::super::MAX_WORDS).unwrap())
+            .find(|i| hl.key(*i) == Some(key))
+            .and_then(|i| hl.color(i))
+    }
+
+    #[tokio::test]
+    async fn colour_change_keeps_matches_without_restart() {
+        let rig = Rig::new();
+        rig.traffic.set_matcher(matcher(&["needle", "other"], 20));
+        for _ in 0..3 {
+            add(
+                &rig.store,
+                F {
+                    path: "/needle",
+                    ..F::default()
+                },
+            );
+        }
+        rig.start();
+        let before = rig
+            .until(|s| done(s, 20) && entries(s, "Phone", "needle").len() == 3)
+            .await;
+        let emitted = rig.emitted.lock().unwrap().len();
+        // Another colour and another order: the same words.
+        let mut red = word("needle");
+        red.color = HighlightColor::Preset(PresetColor::Red);
+        let recoloured = compiled(&[word("other"), red], 21);
+        rig.traffic.set_matcher(Arc::clone(&recoloured));
+        let s = rig.until(|s| s.generation == 21).await;
+        assert!(s.version > before.version);
+        let got = entries(&s, "Phone", "needle");
+        assert_eq!(got.len(), 3, "kept");
+        for e in &got {
+            assert_eq!(
+                colour_of(&recoloured, e.word),
+                Some(HighlightColor::Preset(PresetColor::Red))
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(rig.traffic.matched_log().len(), 3, "not matched again");
+        assert!(
+            rig.emitted.lock().unwrap().len() > emitted,
+            "HighlightsChanged so the views repaint"
+        );
+        // The list's badge count didn't grow either.
+        let list = &rig.traffic.snapshot().by_device["Phone"];
+        assert_eq!(list.added(), before.by_device["Phone"].added());
+        rig.traffic.quit().await;
+    }
+
+    #[tokio::test]
+    async fn disabling_a_word_restarts() {
+        let rig = Rig::new();
+        rig.traffic.set_matcher(matcher(&["alpha", "beta"], 30));
+        let id = add(
+            &rig.store,
+            F {
+                path: "/alpha/beta",
+                ..F::default()
+            },
+        );
+        rig.start();
+        rig.until(|s| done(s, 30) && entries(s, "Phone", "alpha").len() == 1)
+            .await;
+        let mut off = word("alpha");
+        off.on = false;
+        rig.traffic.set_matcher(compiled(&[off, word("beta")], 31));
+        let s = rig
+            .until(|s| done(s, 31) && entries(s, "Phone", "beta").len() == 1)
+            .await;
+        assert!(entries(&s, "Phone", "alpha").is_empty());
+        assert_eq!(rig.traffic.matched_log(), [id, id], "matched again");
+        rig.traffic.quit().await;
+    }
+
+    #[tokio::test]
+    async fn devices_beyond_the_cap_are_counted_not_kept() {
+        let rig = Rig::new();
+        rig.traffic.set_matcher(matcher(&["needle"], 40));
+        let names: Vec<String> = (0..MAX_DEVICES + 5).map(|i| format!("dev{i:03}")).collect();
+        for name in &names {
+            add(
+                &rig.store,
+                F {
+                    device: name,
+                    path: "/needle",
+                    ..F::default()
+                },
+            );
+        }
+        // A device already kept still gets its later matches.
+        add(
+            &rig.store,
+            F {
+                device: &names[0],
+                path: "/needle/2",
+                ..F::default()
+            },
+        );
+        // A device without a match takes no place.
+        add(
+            &rig.store,
+            F {
+                device: "quiet",
+                ..F::default()
+            },
+        );
+        rig.start();
+        let s = rig.until(|s| done(s, 40) && s.devices_left_out == 5).await;
+        assert_eq!(s.by_device.len(), MAX_DEVICES);
+        assert_eq!(s.entries_left_out, 5);
+        assert_eq!(entries(&s, &names[0], "needle").len(), 2);
+        assert!(s.by_device.contains_key(&names[MAX_DEVICES - 1]));
+        assert!(!s.by_device.contains_key(&names[MAX_DEVICES]));
+        rig.traffic.quit().await;
+    }
+
+    #[tokio::test]
+    async fn matcher_change_mid_batch_stops_it() {
+        let rig = Rig::new();
+        rig.traffic.set_matcher(matcher(&["absent"], 50));
+        // Bodies that take a while to read: 1 MiB each once decoded.
+        let z = gzip(&vec![b'x'; 1024 * 1024]);
+        for _ in 0..BATCH {
+            add(
+                &rig.store,
+                F {
+                    res_headers: vec![header("content-encoding", "gzip")],
+                    res: &z,
+                    ..F::default()
+                },
+            );
+        }
+        rig.start();
+        let end = Instant::now() + Duration::from_secs(15);
+        while rig.traffic.matched_log().is_empty() {
+            assert!(Instant::now() < end);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        rig.traffic.set_matcher(matcher(&["post"], 51));
+        let s = rig.until(|s| done(s, 51)).await;
+        assert_eq!(s.generation, 51);
+        let log = rig.traffic.matched_log();
+        assert!(
+            log.len() < 2 * BATCH,
+            "the first batch stopped: {}",
+            log.len()
+        );
+        // Every flow was matched with the new words.
+        let mut tail: Vec<FlowId> = log[log.len() - BATCH..].to_vec();
+        tail.sort_unstable();
+        tail.dedup();
+        assert_eq!(tail.len(), BATCH);
+        // The throttle held across the change.
+        let times = rig.emitted.lock().unwrap().clone();
+        for w in times.windows(2) {
+            assert!(
+                w[1] - w[0] >= Duration::from_millis(450),
+                "{:?}",
+                w[1] - w[0]
+            );
+        }
+        rig.traffic.quit().await;
     }
 
     #[tokio::test]

@@ -265,6 +265,19 @@ impl Highlighter {
         self.slot(word).map(|s| s.key)
     }
 
+    /// Whether `other` matches exactly the same words (the same keys among
+    /// the words in use), whatever their colours, order and generation: its
+    /// matches are then this one's.
+    pub fn same_words(&self, other: &Highlighter) -> bool {
+        self.word_keys() == other.word_keys()
+    }
+
+    fn word_keys(&self) -> Vec<WordKey> {
+        let mut keys: Vec<WordKey> = self.slots.iter().flatten().map(|s| s.key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
     fn slot(&self, word: u16) -> Option<&Slot> {
         self.slots.get(usize::from(word))?.as_ref()
     }
@@ -414,6 +427,28 @@ mod tests {
     }
 
     const EMPTY_TEXT: &str = "This regex matches empty text, so it would mark everything";
+
+    #[test]
+    fn same_words_ignores_colour_order_and_generation() {
+        let a = word("alpha", false, false);
+        let b = word("beta", true, true);
+        let (first, _) = Highlighter::compile(&[a.clone(), b.clone()], 1);
+        let mut red = a.clone();
+        red.color = HighlightColor::Preset(PresetColor::Red);
+        let (recoloured, _) = Highlighter::compile(&[b.clone(), red], 2);
+        assert!(first.same_words(&recoloured));
+        // A word switched off, or one that is invalid, is not matched.
+        let mut off = b.clone();
+        off.on = false;
+        let (fewer, _) = Highlighter::compile(&[a.clone(), off], 3);
+        assert!(!first.same_words(&fewer));
+        let (invalid, _) = Highlighter::compile(&[a.clone(), b.clone(), word("(", true, false)], 4);
+        assert!(first.same_words(&invalid));
+        // Case is part of a word.
+        let (cased, _) = Highlighter::compile(&[word("alpha", false, true), b], 5);
+        assert!(!first.same_words(&cased));
+        assert!(Highlighter::empty().same_words(&Highlighter::empty()));
+    }
 
     #[test]
     fn plain_text_is_escaped() {

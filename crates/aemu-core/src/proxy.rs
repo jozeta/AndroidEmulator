@@ -1653,9 +1653,12 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
 /// [`OFF_LIMIT`]), then every listener stops.
 pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
-    core.proxy.searches.quit().await;
-    core.proxy.findings.quit().await;
-    core.proxy.highlights.quit().await;
+    // Together, so their waits overlap (each at most its own limit).
+    tokio::join!(
+        core.proxy.searches.quit(),
+        core.proxy.findings.quit(),
+        core.proxy.highlights.quit()
+    );
     core.proxy.repeaters.quit().await;
     core.proxy.intruders.quit().await;
     // Every held item is released before any listener stops.
