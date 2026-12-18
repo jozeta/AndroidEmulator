@@ -1,4 +1,12 @@
 //! Search in files and strings of a file, as streamed device commands.
+#![deny(clippy::indexing_slicing)]
+//!
+//! `adb exec-out` carries no exit status, so nothing here reads meaning
+//! into one: every refusal and pre-condition is answered in band by the
+//! first command (its marker after the answer), and a stream is complete
+//! only on positive evidence (`tar`'s end-of-archive blocks; for strings,
+//! as many bytes as the file had when it was checked). A stream that ends
+//! without it is "the stream ended early".
 //!
 //! A search runs in two device commands. The first (the resolve script)
 //! resolves the root on the device (`cd -P` for a folder, `readlink -f` for
@@ -14,7 +22,9 @@
 //! worker (`filesearch::scan_tar`); its matches go out in batches. Name
 //! globs are applied on the host either way.
 //!
-//! Strings of a file are read from `cat` streamed the same way, in windows
+//! Strings of a file are checked first (a regular file the device's user
+//! can read, and its size), then read from `cat` streamed the same way, in
+//! windows
 //! of 1 MiB with the bytes of a string still open carried to the next one
 //! (at most 4 KiB: a longer string across an edge is listed in two parts).
 //!
@@ -23,6 +33,7 @@
 use super::access::DataAccess;
 use super::files::{bad_path, fresh_marker, name_for_text, read_marked};
 use super::search::{root_refused, search_root_refused};
+use super::searchparse::{FileCheck, Resolved, parse_file_check, parse_resolved};
 use super::streamread::{ChannelReader, PumpStop, blocking_reader};
 use super::{Cancel, MAX_FINDINGS, Target, ToolUpdate, cancel_signal, emit, target};
 use crate::filesearch::{FileMatch, FileSearchSpec, MAX_SEARCH_DEPTH, SearchLimits, SearchStats};
@@ -34,6 +45,9 @@ use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Why a stream that stopped before its end is cut (the engine's words).
+pub(crate) const STREAM_CUT: &str = crate::filesearch::STOP_CUT;
 
 /// Where updates of a running search go (the UI, or a test).
 pub(crate) type Sink = Arc<dyn Fn(ToolUpdate) + Send + Sync>;
@@ -55,8 +69,9 @@ const READ_CHUNK: usize = 64 * 1024;
 const CANT_RUN: &str = "This search can't run";
 
 /// The resolve script: `$1` the root, `$2` the `find -maxdepth`, `$3` the
-/// largest size, `$4` one more, `$5` the marker. It answers `N` (not there
-/// or not readable) or `R` (refused) before the marker, or five NUL-separated
+/// largest size, `$4` one more, `$5` the marker. It answers `N` (not there,
+/// or a folder it can't enter), `U` (not readable) or `R` (refused) before
+/// the marker, or five NUL-separated
 /// fields: `d` or `f`, the resolved path, `f` (filtered) or `w` (whole
 /// folder), the count of files to send and of files too large (both empty
 /// for `w`). `$0` is the placeholder `sh`.
@@ -64,6 +79,7 @@ pub(crate) const RESOLVE_SCRIPT: &str = r#"if [ -d "$1" ]; then cd -P -- "$1" 2>
 elif [ -f "$1" ]; then r=$(readlink -f -- "$1" 2>/dev/null); k=f
 else printf "N%s" "$5"; exit 0; fi
 case "$r" in /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) printf "R%s" "$5"; exit 0;; /*) ;; *) printf "N%s" "$5"; exit 0;; esac
+[ -r "$r" ] || { printf "U%s" "$5"; exit 0; }
 p=${r%/*}; [ -n "$p" ] || p=/
 cd -P -- "$p" 2>/dev/null || { printf "N%s" "$5"; exit 0; }
 t="./${r##*/}"
@@ -74,25 +90,34 @@ printf "%s\000%s\000%s\000%s\000%s%s" "$k" "$r" "$o" "$n" "$l" "$5""#;
 
 /// The stream script: `$1` the resolved root, `$2` `f` (filtered) or `w`
 /// (whole), `$3` the `find -maxdepth`, `$4` the largest size plus one. It
-/// checks the root again (refused: 98, gone: 97, changed into a link: 96)
-/// and reads it relative to its parent, so no link is followed after the
-/// check. Errors go to `/dev/null` so they can't end up in the stream.
+/// checks the root again (refused, gone, changed into a link) and then
+/// sends nothing: the host sees a stream without its end and says it ended
+/// early (the refusals themselves come from the resolve script). It reads
+/// the root relative to its parent, so no link is followed after the check.
+/// Errors go to `/dev/null` so they can't end up in the stream.
 pub(crate) const STREAM_SCRIPT: &str = r#"set -f
-case "$1" in /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) exit 98;; /*) ;; *) exit 98;; esac
+case "$1" in /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) exit 0;; /*) ;; *) exit 0;; esac
 p=${1%/*}; b=${1##*/}; [ -n "$p" ] || p=/
-cd -P -- "$p" 2>/dev/null || exit 97
-[ "$(pwd -P)" = "$p" ] && [ -n "$b" ] && [ ! -L "$b" ] && [ -e "$b" ] || exit 96
+cd -P -- "$p" 2>/dev/null || exit 0
+[ "$(pwd -P)" = "$p" ] && [ -n "$b" ] && [ ! -L "$b" ] && [ -e "$b" ] || exit 0
 if [ "$2" = f ]; then find "./$b" -maxdepth "$3" -type f -size "-${4}c" -print0 2>/dev/null | tar --null -T - -cf - 2>/dev/null
 else tar -cf - -- "./$b" 2>/dev/null; fi"#;
 
-/// The strings script: `$1` the file; 97 when it isn't a regular file.
-pub(crate) const STRINGS_SCRIPT: &str =
-    r#"if [ -f "$1" ]; then cat -- "$1" 2>/dev/null; else exit 97; fi"#;
+/// The strings pre-check: `$1` the file, `$2` the marker. It answers `N`
+/// (not a regular file), `U` (not readable) or `S<size>` (through a link,
+/// as `cat` reads it) before the marker. `$0` is the placeholder `sh`.
+pub(crate) const STRINGS_CHECK_SCRIPT: &str = r#"if [ -f "$1" ]; then :; else printf "N%s" "$2"; exit 0; fi
+[ -r "$1" ] || { printf "U%s" "$2"; exit 0; }
+s=$(stat -L -c %s -- "$1" 2>/dev/null)
+printf "S%s%s" "$s" "$2""#;
 
-/// The stream script's exit statuses.
-const STATUS_CHANGED: i32 = 96;
-const STATUS_GONE: i32 = 97;
-const STATUS_REFUSED: i32 = 98;
+/// The strings stream: `$1` the file.
+pub(crate) const STRINGS_SCRIPT: &str = r#"cat -- "$1" 2>/dev/null"#;
+
+/// Most bytes of the strings pre-check's answer kept.
+const CHECK_CAP: usize = 1024;
+/// Longest the strings pre-check runs.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `find -maxdepth` for the engine's depth limit: the files right in the
 /// root are at depth 1 for `find`, 0 for the engine.
@@ -140,83 +165,19 @@ pub(crate) fn stream_args(
     ]
 }
 
-/// What the resolve script said.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Resolved {
-    /// Not there, not a file or folder, or not readable.
-    Missing,
-    /// `/`, `/proc`, `/sys` or `/dev`, as resolved.
-    Refused,
-    Found {
-        folder: bool,
-        /// The resolved path (absolute, plain).
-        path: String,
-        /// The device sends only the files to search.
-        filtered: bool,
-        /// Files to send, and files over the largest size (filtered only).
-        candidates: Option<u64>,
-        large: Option<u64>,
-    },
-}
-
-fn count(field: &[u8]) -> Option<u64> {
-    std::str::from_utf8(field).ok()?.trim().parse().ok()
-}
-
-/// The resolve script's answer (the marker taken off), or `None` when it
-/// isn't one.
-pub(crate) fn parse_resolved(body: &[u8]) -> Option<Resolved> {
-    match body {
-        b"N" => return Some(Resolved::Missing),
-        b"R" => return Some(Resolved::Refused),
-        _ => {}
-    }
-    let mut parts = body.split(|b| *b == 0);
-    let (Some(kind), Some(path), Some(mode), Some(n), Some(l), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return None;
-    };
-    let folder = match kind {
-        b"d" => true,
-        b"f" => false,
-        _ => return None,
-    };
-    let path = std::str::from_utf8(path).ok()?;
+/// A device path as every file operation takes it: absolute, plain, with no
+/// control character (as `save.rs` checks).
+fn check_path(path: &str) -> Result<(), UserError> {
     if validate_remote_path(path).is_err() || path.chars().any(char::is_control) {
-        return None;
+        return Err(bad_path());
     }
-    if search_root_refused(path) {
-        return Some(Resolved::Refused);
-    }
-    let filtered = match mode {
-        b"f" => true,
-        b"w" => false,
-        _ => return None,
-    };
-    let (candidates, large) = if filtered {
-        (Some(count(n)?), Some(count(l)?))
-    } else {
-        (None, None)
-    };
-    Some(Resolved::Found {
-        folder,
-        path: path.to_owned(),
-        filtered,
-        candidates,
-        large,
-    })
+    Ok(())
 }
 
 /// Why `spec` can't be searched before anything runs: a bad or refused
 /// root, a limit over its ceiling, a bad pattern or filter.
 pub(crate) fn check_search(spec: &FileSearchSpec) -> Result<(), UserError> {
-    validate_remote_path(&spec.root).map_err(|_| bad_path())?;
+    check_path(&spec.root)?;
     if search_root_refused(&spec.root) {
         return Err(root_refused());
     }
@@ -298,6 +259,12 @@ pub(crate) async fn run_search(
             "",
         )
     };
+    let unreadable = || {
+        failed(
+            "The device's user can't read it. Use a Research device for files only root may read.",
+            "",
+        )
+    };
     let largest = spec.limits.largest_file;
 
     let marker = fresh_marker();
@@ -324,6 +291,7 @@ pub(crate) async fn run_search(
             ));
         }
         Some(Resolved::Missing) => return Err(missing()),
+        Some(Resolved::Unreadable) => return Err(unreadable()),
         Some(Resolved::Refused) => return Err(root_refused()),
         Some(Resolved::Found {
             folder,
@@ -379,39 +347,24 @@ pub(crate) async fn run_search(
             inner: &mut reader,
             progress,
         };
-        let stats =
-            crate::filesearch::scan_tar(counted, &scan, worker_cancel.flag(), |mut batch| {
-                if worker_cancel.is_cancelled() {
-                    return;
-                }
-                relocate(&mut batch, &path, &to);
-                sink(ToolUpdate::FileSearch {
-                    request,
-                    matches: batch.into(),
-                    done: None,
-                });
+        crate::filesearch::scan_tar(counted, &scan, worker_cancel.flag(), |mut batch| {
+            if worker_cancel.is_cancelled() {
+                return;
+            }
+            relocate(&mut batch, &path, &to);
+            sink(ToolUpdate::FileSearch {
+                request,
+                matches: batch.into(),
+                done: None,
             });
-        (stats, reader.exit_code())
+        })
     });
-    let (stats, exit) = tokio::select! {
+    let stats = tokio::select! {
         r = work => r.map_err(|_| failed("Try again in a moment.", "The search stopped unexpectedly."))?,
         () = cancel.cancelled() => return Ok(None),
     };
     if cancel.is_cancelled() {
         return Ok(None);
-    }
-    if stats.files == 0 {
-        match exit {
-            Some(STATUS_REFUSED) => return Err(root_refused()),
-            Some(STATUS_GONE) => return Err(missing()),
-            Some(STATUS_CHANGED) => {
-                return Err(failed(
-                    "It changed while the search started. Try again.",
-                    "",
-                ));
-            }
-            _ => {}
-        }
     }
     Ok(Some(finish(stats)))
 }
@@ -564,10 +517,42 @@ pub(crate) async fn run_strings(
     cancel: Arc<Cancel>,
     sink: Sink,
 ) -> Result<Option<ToolUpdate>, UserError> {
-    validate_remote_path(path).map_err(|_| bad_path())?;
+    check_path(path)?;
     let name = name_for_text(path);
     let failed = |next: &str, details: &str| uerr(format!("Couldn't read {name}"), next, details);
     let access = DataAccess::for_path(t, path);
+    let marker = fresh_marker();
+    let argv = access.wrap(&["sh", "-c", STRINGS_CHECK_SCRIPT, "sh", path, &marker]);
+    let args = words(&argv);
+    let check = t
+        .adb
+        .exec_out_bytes(&t.serial, &args, CHECK_CAP, CHECK_TIMEOUT);
+    let out = tokio::select! {
+        r = check => r.map_err(|e| failed("Try again in a moment.", &e.to_string()))?,
+        () = cancel.cancelled() => return Ok(None),
+    };
+    let unanswered = || {
+        failed(
+            "Try again in a moment.",
+            "The device's answer couldn't be read.",
+        )
+    };
+    let body = read_marked(out.bytes, &marker).ok_or_else(unanswered)?;
+    let size = match parse_file_check(&body).ok_or_else(unanswered)? {
+        FileCheck::Missing => {
+            return Err(failed(
+                "Check that it is a file that exists and may be read.",
+                "",
+            ));
+        }
+        FileCheck::Unreadable => {
+            return Err(failed(
+                "The device's user can't read it. Use a Research device for files only root may read.",
+                "",
+            ));
+        }
+        FileCheck::Size(size) => size,
+    };
     let argv = access.wrap(&["sh", "-c", STRINGS_SCRIPT, "sh", path]);
     let stream = t
         .adb
@@ -583,36 +568,34 @@ pub(crate) async fn run_strings(
             inner: &mut reader,
             progress,
         };
-        let done = scan_strings(&mut counted, min_len, &worker_cancel, |runs| {
+        scan_strings(&mut counted, min_len, &worker_cancel, |runs| {
             if !worker_cancel.is_cancelled() {
                 sink(ToolUpdate::FileStrings {
                     request,
                     runs: runs.into(),
                     done: false,
                     more: false,
+                    stopped: None,
                 });
             }
-        });
-        (done, reader.exit_code())
+        })
     });
-    let (done, exit) = tokio::select! {
+    let done = tokio::select! {
         r = work => r.map_err(|_| failed("Try again in a moment.", "The scan stopped unexpectedly."))?,
         () = cancel.cancelled() => return Ok(None),
     };
     let Some(done) = done.filter(|_| !cancel.is_cancelled()) else {
         return Ok(None);
     };
-    if done.bytes == 0 && exit == Some(STATUS_GONE) {
-        return Err(failed(
-            "Check that it is a file that exists and may be read.",
-            "",
-        ));
-    }
+    // Fewer bytes than the file had is a cut stream, unless a cap stopped
+    // the reading; a file that grew since is no error.
+    let cut = !done.more && done.bytes < size.min(MAX_STRINGS_BYTES);
     Ok(Some(ToolUpdate::FileStrings {
         request,
         runs: Vec::new().into(),
         done: true,
         more: done.more,
+        stopped: cut.then_some(STREAM_CUT),
     }))
 }
 
@@ -646,7 +629,7 @@ pub(crate) async fn file_strings(
     min_len: usize,
     request: u64,
 ) -> Result<Vec<ToolUpdate>, UserError> {
-    validate_remote_path(path).map_err(|_| bad_path())?;
+    check_path(path)?;
     let t = target(core, id).await?;
     let sink = window_sink(core, id);
     Ok(
@@ -666,7 +649,7 @@ mod tests {
     use aemu_adb::Adb;
     use aemu_avd::DeviceKind;
     use aemu_testkit::fixtures::{tar_entry, tar_of};
-    use aemu_testkit::scripts::{AdbRule, argv_words, scripted_adb};
+    use aemu_testkit::scripts::{AdbRule, argv_words, scripted_adb_real_exec_out as scripted_adb};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -689,8 +672,24 @@ mod tests {
         AdbRule::ok("*\"'sh' '-c' 'set -f\"*", "").then(shell)
     }
 
-    fn strings_rule(shell: &str) -> AdbRule {
-        AdbRule::ok("*\"'sh' '-c' 'if [ -f\"*", "").then(shell)
+    /// The strings pre-check's answer (`S<size>`, `N` or `U`), then its
+    /// marker (the last argument).
+    fn strings_check_rule(answer: &str) -> AdbRule {
+        AdbRule::ok("*\"'sh' '-c' 'if [ -f\"*", "")
+            .then(&format!("printf %s '{answer}'; {}", print_arg(0)))
+    }
+
+    fn strings_stream_rule(shell: &str) -> AdbRule {
+        AdbRule::ok("*\"'sh' '-c' 'cat --\"*", "").then(shell)
+    }
+
+    /// The pre-check giving `file`'s size, and the stream sending it.
+    fn strings_rules(file: &Path) -> [AdbRule; 2] {
+        let size = std::fs::metadata(file).unwrap().len();
+        [
+            strings_check_rule(&format!("S{size}")),
+            strings_stream_rule(&format!("cat '{}'", file.display())),
+        ]
     }
 
     fn target_with(
@@ -859,6 +858,197 @@ mod tests {
         }
         assert!(check_search(&spec("/sdcard", "x")).is_ok());
         assert!(check_search(&spec("sdcard", "x")).is_err(), "relative");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_char_root_refused_before_sending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, log) = target_with(
+            tmp.path(),
+            DeviceKind::Research,
+            true,
+            &[resolve_rule("d", "/sdcard/top", "f", "1", "0")],
+        );
+        for bad in [
+            "/sdcard/a\u{1b}[2Jb",
+            "/sdcard/tab\there",
+            "/sdcard/del\u{7f}",
+        ] {
+            assert!(check_search(&spec(bad, "x")).is_err(), "{bad:?}");
+            let (_, send) = collector();
+            let e = run_search(&t, spec(bad, "x"), 1, Arc::default(), send)
+                .await
+                .expect_err("refused");
+            assert_eq!(e, bad_path(), "{bad:?}");
+            let (_, send) = collector();
+            let e = run_strings(&t, bad, 4, 1, Arc::default(), send)
+                .await
+                .expect_err("refused");
+            assert_eq!(e, bad_path(), "{bad:?}");
+        }
+        assert!(argv_words(&log).is_empty(), "nothing was sent");
+    }
+
+    fn stopped_of(u: &ToolUpdate) -> Option<&'static str> {
+        match u {
+            ToolUpdate::FileSearch {
+                done: Some(stats), ..
+            } => stats.stopped,
+            ToolUpdate::FileStrings { stopped, .. } => *stopped,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The stream script found the root refused or changed after the
+    /// resolve and sent nothing (exec-out carries no status): that is a
+    /// stream that ended early, never a finished search with no matches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_root_is_reported_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, _) = target_with(
+            tmp.path(),
+            DeviceKind::Research,
+            true,
+            &[
+                resolve_rule("d", "/sdcard/top", "f", "2", "0"),
+                stream_rule("exit 98"),
+            ],
+        );
+        let (_, send) = collector();
+        let fin = run_search(&t, spec("/sdcard/top", "x"), 1, Arc::default(), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped_of(&fin), Some(STREAM_CUT), "{fin:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cut_stream_at_entry_boundary_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Two whole entries and no end-of-archive blocks.
+        let cut: Vec<u8> = [
+            tar_entry("./top/a.txt", b'0', b"needle"),
+            tar_entry("./top/b.txt", b'0', b"needle"),
+        ]
+        .concat();
+        let file = tmp.path().join("cut.tar");
+        std::fs::write(&file, cut).unwrap();
+        let (t, _) = target_with(
+            tmp.path(),
+            DeviceKind::Research,
+            true,
+            &[
+                resolve_rule("d", "/sdcard/top", "f", "2", "0"),
+                stream_rule(&format!("cat '{}'", file.display())),
+            ],
+        );
+        let (sent, send) = collector();
+        let fin = run_search(&t, spec("/sdcard/top", "needle"), 1, Arc::default(), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped_of(&fin), Some(STREAM_CUT), "{fin:?}");
+        // What came is kept.
+        let found: usize = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|u| match u {
+                ToolUpdate::FileSearch { matches, .. } => matches.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(found, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strings_missing_file_is_reported() {
+        for (answer, next) in [("N", "exists"), ("U", "can't read")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (t, log) = target_with(
+                tmp.path(),
+                DeviceKind::Research,
+                true,
+                &[
+                    strings_check_rule(answer),
+                    strings_stream_rule("printf 'cat: x: No such file'; exit 1"),
+                ],
+            );
+            let (_, send) = collector();
+            let e = run_strings(&t, "/sdcard/gone.bin", 4, 1, Arc::default(), send)
+                .await
+                .expect_err("reported");
+            assert!(e.next_step.contains(next), "{answer}: {e:?}");
+            let words = argv_words(&log);
+            assert!(
+                !words.iter().any(|w| w == "'cat --"),
+                "no stream: {words:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strings_short_stream_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("half.bin");
+        std::fs::write(&file, b"HELLOWORLD\0\0\0\0").unwrap();
+        let (t, _) = target_with(
+            tmp.path(),
+            DeviceKind::Research,
+            true,
+            &[
+                // The device said 100 bytes; 14 came.
+                strings_check_rule("S100"),
+                strings_stream_rule(&format!("cat '{}'", file.display())),
+            ],
+        );
+        let (sent, send) = collector();
+        let fin = run_strings(&t, "/sdcard/half.bin", 4, 1, Arc::default(), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped_of(&fin), Some(STREAM_CUT), "{fin:?}");
+        assert_eq!(sent.lock().unwrap().len(), 1, "what came is kept");
+        // A file that grew since is no error.
+        let tmp = tempfile::tempdir().unwrap();
+        let (t, _) = target_with(
+            tmp.path(),
+            DeviceKind::Research,
+            true,
+            &[
+                strings_check_rule("S4"),
+                strings_stream_rule(&format!("cat '{}'", file.display())),
+            ],
+        );
+        let (_, send) = collector();
+        let fin = run_strings(&t, "/sdcard/half.bin", 4, 1, Arc::default(), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped_of(&fin), None);
+    }
+
+    #[test]
+    fn parse_resolved_random_never_panics() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: &[u8] = b"df wNR/\x00019ab\x1b\n-";
+        for _ in 0..20_000 {
+            let len = (next() % 64) as usize;
+            let body: Vec<u8> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let _ = parse_resolved(&body);
+            let raw: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let _ = parse_resolved(&raw);
+        }
+        // A well-formed answer still parses.
+        assert!(parse_resolved(b"d\x00/sdcard\x00f\x001\x000").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1039,7 +1229,7 @@ mod tests {
             tmp.path(),
             DeviceKind::Research,
             true,
-            &[strings_rule(&format!("cat '{}'", file.display()))],
+            &strings_rules(&file),
         );
         let (sent, send) = collector();
         let fin = run_strings(&t, "/sdcard/big.bin", 4, 9, Arc::default(), send)
@@ -1056,9 +1246,11 @@ mod tests {
                     runs: r,
                     done,
                     more,
+                    stopped,
                 } => {
                     assert_eq!(request, 9);
                     assert!(!more);
+                    assert_eq!(stopped, None);
                     runs.extend(r.into_inner());
                     let _ = done;
                 }
@@ -1095,7 +1287,7 @@ mod tests {
             tmp.path(),
             DeviceKind::Research,
             true,
-            &[strings_rule(&format!("cat '{}'", file.display()))],
+            &strings_rules(&file),
         );
         let (sent, send) = collector();
         let fin = run_strings(&t, "/sdcard/many.bin", 4, 1, Arc::default(), send)

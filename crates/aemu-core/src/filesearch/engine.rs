@@ -58,7 +58,7 @@ const MAX_EMPTY_MATCHES: usize = 64;
 const ENTRIES_PER_FILE: u64 = 4;
 
 const STOP_CANCELLED: &str = "cancelled";
-const STOP_CUT: &str = "the stream ended early";
+pub(crate) const STOP_CUT: &str = "the stream ended early";
 const STOP_DAMAGED: &str = "the stream is damaged or ended early";
 const STOP_ENTRIES: &str = "too many entries";
 const STOP_EMPTY: &str = "the pattern matches empty text too often";

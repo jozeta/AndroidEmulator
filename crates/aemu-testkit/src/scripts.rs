@@ -284,7 +284,25 @@ impl AdbRule {
 /// Returns `(binary, log)`.
 #[cfg(unix)]
 pub fn scripted_adb(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
-    let mut body = String::from("case \"$_match\" in\n");
+    scripted_adb_with(dir, rules, "")
+}
+
+/// [`scripted_adb`] that behaves like the real adb for `exec-out`: it carries
+/// no exit status, so every `exec-out` call exits 0 whatever the device
+/// command (or a rule's `exit`) said. Use it to test that a caller never
+/// reads meaning into `exec-out`'s exit code.
+#[cfg(unix)]
+pub fn scripted_adb_real_exec_out(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
+    scripted_adb_with(
+        dir,
+        rules,
+        "if [ \"${_svc-}\" = exec-out ]; then trap 'exit 0' EXIT; fi\n",
+    )
+}
+
+#[cfg(unix)]
+fn scripted_adb_with(dir: &Path, rules: &[AdbRule], prelude: &str) -> (PathBuf, PathBuf) {
+    let mut body = format!("{prelude}case \"$_match\" in\n");
     for (n, r) in rules.iter().enumerate() {
         let out = dir.join(format!("rule-{n}.out"));
         std::fs::write(&out, &r.stdout).expect("write fake adb output");

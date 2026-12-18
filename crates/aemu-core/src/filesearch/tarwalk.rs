@@ -279,6 +279,21 @@ impl Read for Counted<'_> {
     }
 }
 
+/// The archive's reader, counting the bytes the tar reader took, so the
+/// walk can tell an end-of-archive block from a bare end of the stream.
+struct Position<R> {
+    inner: R,
+    n: u64,
+}
+
+impl<R: Read> Read for Position<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.n = self.n.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
 /// Reads the rest of an entry, checking `cancel` between reads. Returns the
 /// bytes read.
 fn drain(r: &mut dyn Read, cancel: &AtomicBool) -> Result<u64, WalkError> {
@@ -303,7 +318,9 @@ fn drain(r: &mut dyn Read, cancel: &AtomicBool) -> Result<u64, WalkError> {
 /// [`WalkError::Cut`], and one the allowance couldn't hold stops the walk
 /// with [`WalkError::Exhausted`] once the allowance was read to its end. At
 /// most `max_entries` entries, name headers included (they and every entry
-/// that isn't a regular file are read through against [`Pool::Skip`]).
+/// that isn't a regular file are read through against [`Pool::Skip`]). The
+/// walk is complete only at the end-of-archive block: a stream that ends
+/// without one (cut at an entry boundary, or empty) is [`WalkError::Cut`].
 pub(crate) fn walk_entries<R: Read>(
     r: R,
     max_entries: u64,
@@ -313,11 +330,13 @@ pub(crate) fn walk_entries<R: Read>(
     mut f: impl FnMut(EntryHead, &mut dyn Read) -> Result<(), WalkError>,
 ) -> Result<WalkStats, WalkError> {
     let unreadable = |e: io::Error| WalkError::Unreadable(e.to_string());
-    let mut archive = tar::Archive::new(r);
+    let mut archive = tar::Archive::new(Position { inner: r, n: 0 });
     // Raw entries: the name headers are read here, with a size limit.
     let entries = archive.entries().map_err(unreadable)?.raw(true);
     let mut stats = WalkStats::default();
     let mut names = PendingName::default();
+    // Where the header after the last entry starts.
+    let mut next_header = 0u64;
     for entry in entries {
         check_cancel(cancel)?;
         let mut entry = entry.map_err(unreadable)?;
@@ -327,6 +346,9 @@ pub(crate) fn walk_entries<R: Read>(
         }
         let t = entry.header().entry_type();
         let size = entry.size();
+        next_header = entry
+            .raw_file_position()
+            .saturating_add(size.div_ceil(512).saturating_mul(512));
         if is_name_header(t) {
             // An oversized one is refused by `absorb` without being read.
             if size <= MAX_EXTENSION {
@@ -370,6 +392,13 @@ pub(crate) fn walk_entries<R: Read>(
         if allowed < size {
             return Err(WalkError::Exhausted(pool));
         }
+    }
+    // The tar reader ends at an end-of-archive block (read whole: a short
+    // one is an error) and at a bare end of the stream alike; only the
+    // block is the archive's end. A stream cut at an entry boundary has no
+    // byte where the next header would be.
+    if archive.into_inner().n <= next_header {
+        return Err(WalkError::Cut);
     }
     Ok(stats)
 }
@@ -440,5 +469,37 @@ mod tests {
         assert_eq!(seen, [(long.into_bytes(), 3, EntryKind::File)]);
         assert_eq!(st.entries, 2);
         assert_eq!((budget.read(), budget.skipped()), (3, 155));
+    }
+
+    fn walk(tar: &[u8]) -> Result<WalkStats, WalkError> {
+        let mut budget = ByteBudget::new(1 << 20, 1 << 20);
+        walk_entries(
+            tar,
+            10,
+            &mut budget,
+            &AtomicBool::new(false),
+            |_| Pool::Search,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// The end of the stream is the end of the archive only when the
+    /// end-of-archive blocks came: an EOF at an entry boundary is a cut.
+    #[test]
+    fn a_walk_without_end_blocks_is_cut() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, "top/a", &b"abc"[..]).unwrap();
+        let whole = b.into_inner().unwrap();
+        assert!(walk(&whole).is_ok());
+        // Two entry blocks, then nothing.
+        assert!(matches!(walk(&whole[..1024]), Err(WalkError::Cut)));
+        // Nothing at all.
+        assert!(matches!(walk(&[]), Err(WalkError::Cut)));
+        // Only the end blocks: an empty folder, complete.
+        assert!(walk(&[0u8; 1024]).is_ok());
     }
 }

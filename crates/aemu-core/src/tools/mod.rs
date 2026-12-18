@@ -45,6 +45,7 @@ pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest};
 pub(crate) use save::{Sweeps as EditSweeps, on_device_up as save_on_device_up};
 mod search;
 mod searchcmd;
+mod searchparse;
 mod streamread;
 pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
@@ -730,6 +731,9 @@ pub enum ToolUpdate {
         runs: crate::Content<Vec<crate::StringRun>>,
         done: bool,
         more: bool,
+        /// Why the scan stopped before the file's end (on the last update):
+        /// fewer bytes came than the file's size when it started.
+        stopped: Option<&'static str>,
     },
     /// `ReadFile` of `path` failed. It carries the path so that the viewer
     /// only takes a failure of the file it waits for.

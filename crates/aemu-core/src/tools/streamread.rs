@@ -1,4 +1,5 @@
 //! A device stream read by blocking code.
+#![deny(clippy::indexing_slicing)]
 //!
 //! [`blocking_reader`] pumps an [`ExecOutStream`] from an async task into a
 //! bounded channel (16 chunks of at most 64 KiB), and [`ChannelReader`] reads
@@ -6,8 +7,11 @@
 //! worker. The pump owns the stream: when it stops (the reader was dropped,
 //! [`PumpStop::stop`] was called, or the stream ended) the stream is
 //! dropped, which kills adb.
+//!
+//! The end of the stream carries no meaning of its own (`adb exec-out` has
+//! no exit status): callers check the payload for its own end.
 
-use aemu_adb::{AdbError, ExecOutStream};
+use aemu_adb::ExecOutStream;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +27,8 @@ const DEPTH: usize = 16;
 
 enum Msg {
     Data(Vec<u8>),
-    /// The stream ended; adb's exit code (`None`: unknown, or it failed
-    /// without one).
-    End(Option<i32>),
+    /// The stream ended (or couldn't be read further).
+    End,
 }
 
 /// What the reader and the pump share.
@@ -72,8 +75,8 @@ pub(crate) struct ChannelReader {
     chunk: Vec<u8>,
     at: usize,
     shared: Arc<Shared>,
-    /// Set once the end came: adb's exit code (`Some(None)`: unknown).
-    exit: Option<Option<i32>>,
+    /// The end came.
+    ended: bool,
 }
 
 impl std::fmt::Debug for ChannelReader {
@@ -87,12 +90,6 @@ impl ChannelReader {
     /// A handle that stops the pump.
     pub(crate) fn stopper(&self) -> PumpStop {
         PumpStop(self.shared.clone())
-    }
-
-    /// adb's exit code, once the stream has ended by itself (not when it was
-    /// stopped, or adb's end couldn't be told).
-    pub(crate) fn exit_code(&self) -> Option<i32> {
-        self.exit.flatten()
     }
 }
 
@@ -109,7 +106,7 @@ impl Read for ChannelReader {
                 self.at += n;
                 return Ok(n);
             }
-            if self.exit.is_some() || self.shared.stopped.load(Ordering::SeqCst) {
+            if self.ended || self.shared.stopped.load(Ordering::SeqCst) {
                 return Ok(0);
             }
             let msg = match self.rx.try_recv() {
@@ -123,7 +120,7 @@ impl Read for ChannelReader {
                     self.chunk = d;
                     self.at = 0;
                 }
-                Some(Msg::End(code)) => self.exit = Some(code),
+                Some(Msg::End) => self.ended = true,
                 // The pump stopped without an end: a stop.
                 None => return Ok(0),
             }
@@ -172,15 +169,7 @@ pub(crate) fn blocking_reader(stream: ExecOutStream) -> (ChannelReader, JoinHand
             };
             match read {
                 Ok(0) => {
-                    let code = tokio::select! {
-                        () = shared.stopped() => return,
-                        r = stream.finish() => match r {
-                            Ok(()) => Some(0),
-                            Err(AdbError::Failed { code, .. }) => code,
-                            Err(_) => None,
-                        },
-                    };
-                    send(&tx, &shared, Msg::End(code)).await;
+                    send(&tx, &shared, Msg::End).await;
                     return;
                 }
                 Ok(n) => {
@@ -190,7 +179,7 @@ pub(crate) fn blocking_reader(stream: ExecOutStream) -> (ChannelReader, JoinHand
                     }
                 }
                 Err(_) => {
-                    send(&tx, &shared, Msg::End(None)).await;
+                    send(&tx, &shared, Msg::End).await;
                     return;
                 }
             }
@@ -201,7 +190,7 @@ pub(crate) fn blocking_reader(stream: ExecOutStream) -> (ChannelReader, JoinHand
         chunk: Vec::new(),
         at: 0,
         shared,
-        exit: None,
+        ended: false,
     };
     (reader, pump)
 }
@@ -237,13 +226,12 @@ mod tests {
         let got = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
             reader.read_to_end(&mut out).unwrap();
-            (out, reader.exit_code())
+            out
         })
         .await
         .unwrap();
-        assert_eq!(got.0.len(), data.len());
-        assert!(got.0 == data, "the bytes changed on the way");
-        assert_eq!(got.1, Some(0), "adb ended with 0");
+        assert_eq!(got.len(), data.len());
+        assert!(got == data, "the bytes changed on the way");
         tokio::time::timeout(Duration::from_secs(5), pump)
             .await
             .expect("the pump ended")
@@ -320,23 +308,5 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(10), "adb survived");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_run_reports_its_exit_code() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (bin, _) = fake_adb(tmp.path(), "printf abc; exit 97");
-        let adb = Adb::new(bin, 5137, vec![]);
-        let stream = adb.exec_out_stream(S, &["cat", "/sdcard/a"]).await.unwrap();
-        let (mut reader, _pump) = blocking_reader(stream);
-        let (out, code) = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            reader.read_to_end(&mut out).unwrap();
-            (out, reader.exit_code())
-        })
-        .await
-        .unwrap();
-        assert_eq!(out, b"abc");
-        assert_eq!(code, Some(97));
     }
 }

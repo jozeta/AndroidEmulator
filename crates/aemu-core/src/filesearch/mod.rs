@@ -12,6 +12,7 @@ mod engine;
 mod glob;
 pub(crate) mod tarwalk;
 
+pub(crate) use engine::STOP_CUT;
 pub use engine::{
     DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_SEARCH_DEPTH, SKIP_CEILING, SearchEncoding,
     SearchKind, SearchLimits, SearchStats, scan_tar,
