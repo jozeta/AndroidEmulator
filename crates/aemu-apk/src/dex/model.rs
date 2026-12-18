@@ -1,0 +1,2490 @@
+//! The DEX model, read as the DEX format (AOSP "Dalvik executable format")
+//! describes it: the header, the string, type, proto, field and method id
+//! tables, class definitions with their class data and static values, and
+//! on request code items and debug line tables.
+//!
+//! - **Versions:** `035` to `040` share one layout; `041` is a container of
+//!   logical files, walked header by header (`header_offset` must be where
+//!   the header is, each file moves on by its `file_size` of at least one
+//!   header, inside `container_size`), at most [`MAX_DEX_FILES`]. In a `041`
+//!   container every offset is from the container's start.
+//! - **Strict:** the header and the id tables. Anything wrong there (an
+//!   index past its table, a table past the file) refuses the file, as ART's
+//!   verifier does. In a container, each file's id tables must lie in its own
+//!   bytes; only data (strings, lists, code) may be shared.
+//! - **Lenient, and said:** class data, interfaces and static values. A
+//!   damaged or over-cap part keeps what was read, the class is marked
+//!   incomplete, and the file gets a note, so the rest of the file can still
+//!   be browsed.
+//! - **Bounded:** table sizes are capped before anything is allocated;
+//!   string bytes scanned and kept are charged against a budget of the file's
+//!   size; class items are charged against [`MAX_DEX_ITEMS`] for the whole
+//!   file or container, so class data or static values shared by many
+//!   classes can't multiply work or memory; strings with the same offset are
+//!   decoded once and shared (`Arc<str>`). Nothing recurses on input depth.
+//! - Code items and debug lines are read on request, each within its own
+//!   bytes and caps.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::mutf8::decode_mutf8;
+use super::{
+    MAX_CATCH_HANDLERS, MAX_CLASS_DEFS, MAX_DEBUG_LINES, MAX_DEX_BYTES, MAX_DEX_FIELDS,
+    MAX_DEX_FILES, MAX_DEX_ITEMS, MAX_DEX_METHODS, MAX_DEX_PROTOS, MAX_DEX_STRINGS, MAX_DEX_TYPES,
+    MAX_ENCODED_VALUES, MAX_VALUE_DEPTH,
+};
+use crate::bytes::Reader;
+use crate::{ApkError, MAX_STRING_CHARS};
+
+/// "No index" in the DEX tables (`superclass_idx`, `source_file_idx`).
+pub const NO_INDEX: u32 = u32::MAX;
+
+/// Classes past the item cap weren't read (or were read in part).
+pub const NOTE_ITEM_CAP: &str =
+    "Some classes weren't read in full: the limit on class items for this file was reached.";
+/// A class's interfaces, fields or methods were damaged.
+pub const NOTE_CLASS_DATA_DAMAGED: &str =
+    "Some classes' interfaces, fields or methods couldn't be read in full (damaged data).";
+/// A class's static values were damaged or over the value caps.
+pub const NOTE_STATIC_VALUES: &str =
+    "Some classes' static values couldn't be read (damaged, or over the value limits).";
+/// A string was cut at `MAX_STRING_CHARS` UTF-16 units.
+pub const NOTE_STRING_CUT: &str = "Some strings were cut at 65,536 characters.";
+
+const HEADER: &str = "DEX header";
+const STRINGS: &str = "DEX strings";
+const TYPES: &str = "DEX types";
+const PROTOS: &str = "DEX protos";
+const FIELDS: &str = "DEX fields";
+const METHODS: &str = "DEX methods";
+const CLASSES: &str = "DEX class defs";
+const CLASS_DATA: &str = "DEX class data";
+const CODE: &str = "DEX code item";
+const DEBUG: &str = "DEX debug info";
+
+const ENDIAN_CONSTANT: u32 = 0x1234_5678;
+const HEADER_SIZE: usize = 0x70;
+const HEADER_SIZE_V41: usize = 0x78;
+const CONTAINER_VERSION: u16 = 41;
+const VERSIONS: std::ops::RangeInclusive<u16> = 35..=41;
+const UNSUPPORTED_VERSION: &str = "DEX versions other than 035 to 041 aren't read";
+/// Most parameters a proto (or a method's debug info) may have: a method
+/// takes at most 255 argument words.
+const MAX_PARAMS: usize = 255;
+/// Most string ids read across one `041` container (each file is capped at
+/// `MAX_DEX_STRINGS`).
+const MAX_CONTAINER_STRINGS: usize = 4 * MAX_DEX_STRINGS;
+/// Room above the file size for string bytes scanned and kept: one cut
+/// string's worth.
+const STRING_SLACK: u64 = 4 * MAX_STRING_CHARS as u64;
+/// Most debug opcodes walked for one `debug_lines` request.
+const MAX_DEBUG_STEPS: usize = 1 << 20;
+/// Largest first allocation for a list whose count comes from the file; the
+/// list grows only as items are read.
+const ALLOC_CHUNK: usize = 1_024;
+
+/// A method prototype, its descriptors shared with the string table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtoRef {
+    pub shorty: Arc<str>,
+    pub ret: Arc<str>,
+    pub params: Vec<Arc<str>>,
+}
+
+/// A field id: its class and type descriptors and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldRef {
+    pub class: Arc<str>,
+    pub name: Arc<str>,
+    pub ty: Arc<str>,
+}
+
+/// A method id: its class descriptor, name and prototype.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodRef {
+    pub class: Arc<str>,
+    pub name: Arc<str>,
+    pub proto: ProtoRef,
+}
+
+/// A field defined by a class: its field id (not checked against the table;
+/// `Dex::field` answers `None` for a bad one) and access flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedField {
+    pub field: u32,
+    pub access: u32,
+}
+
+/// A method defined by a class: its method id (not checked, as for
+/// fields), access flags and code item offset (0 for none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodedMethod {
+    pub method: u32,
+    pub access: u32,
+    pub code_off: u32,
+}
+
+/// A class's fields and methods (`class_data_item`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassData {
+    pub static_fields: Vec<EncodedField>,
+    pub instance_fields: Vec<EncodedField>,
+    pub direct_methods: Vec<EncodedMethod>,
+    pub virtual_methods: Vec<EncodedMethod>,
+}
+
+/// An `encoded_value`. Indices are as written (not checked against their
+/// tables). Annotations are skipped and stand as `Annotation`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EncodedValue {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    MethodType(u32),
+    MethodHandle(u32),
+    String(u32),
+    Type(u32),
+    Field(u32),
+    Method(u32),
+    Enum(u32),
+    Array(Vec<EncodedValue>),
+    Annotation,
+    Null,
+    Boolean(bool),
+}
+
+/// A class definition. `class`, `superclass` and `source_file` are checked
+/// against their tables; interface type indices are as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDef {
+    pub class: u32,
+    pub access: u32,
+    pub superclass: Option<u32>,
+    pub interfaces: Vec<u32>,
+    pub source_file: Option<u32>,
+    /// `None` when the class has no class data, or when the item cap was
+    /// spent before it (then `complete` is false). Damaged class data keeps
+    /// what was read before the damage, with `complete` false.
+    pub data: Option<ClassData>,
+    pub static_values: Vec<EncodedValue>,
+    /// False when a cap or damage left part of the class unread; the file's
+    /// notes say which.
+    pub complete: bool,
+}
+
+/// A try block: `insn_count` code units from `start_addr`, both within the
+/// method, handled by `handlers[handler]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    pub handler: usize,
+}
+
+/// An `encoded_catch_handler`: `(type index, address)` pairs, then the
+/// catch-all address if there is one. Values are as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatchHandler {
+    pub catches: Vec<(u32, u32)>,
+    pub catch_all: Option<u32>,
+}
+
+/// A method's code item. `insns` is the byte range of its instructions in
+/// `Dex::bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeItem {
+    pub registers: u16,
+    pub ins: u16,
+    pub outs: u16,
+    pub insns: Range<usize>,
+    pub tries: Vec<TryItem>,
+    pub handlers: Vec<CatchHandler>,
+    pub debug_off: u32,
+}
+
+/// A proto as read: its shorty string and return type indices (checked),
+/// and the byte range of its parameter type list (each entry checked).
+#[derive(Debug, Clone)]
+struct RawProto {
+    shorty: u32,
+    ret: u32,
+    params: Range<usize>,
+}
+
+/// One DEX file (or one logical file of a `041` container). The bytes are
+/// shared, so code items can be borrowed as ranges.
+pub struct Dex {
+    bytes: Arc<[u8]>,
+    /// End of the readable bytes: the file size, or the container size.
+    limit: usize,
+    header_offset: usize,
+    version: u16,
+    strings: Vec<Arc<str>>,
+    types: Vec<u32>,
+    protos: Vec<RawProto>,
+    /// `(class type, field type, name string)`.
+    fields: Vec<(u16, u16, u32)>,
+    /// `(class type, proto, name string)`.
+    methods: Vec<(u16, u16, u32)>,
+    class_defs: Vec<ClassDef>,
+    notes: Vec<&'static str>,
+    work: u64,
+}
+
+impl fmt::Debug for Dex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dex")
+            .field("version", &self.version)
+            .field("header_offset", &self.header_offset)
+            .field("bytes", &self.bytes.len())
+            .field("strings", &self.strings.len())
+            .field("types", &self.types.len())
+            .field("protos", &self.protos.len())
+            .field("fields", &self.fields.len())
+            .field("methods", &self.methods.len())
+            .field("class_defs", &self.class_defs.len())
+            .field("notes", &self.notes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Dex {
+    /// The whole file (or container) the model was read from.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
+    /// 35 to 41.
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    /// Where this file's header is in `bytes` (0 except in a container).
+    pub fn header_offset(&self) -> usize {
+        self.header_offset
+    }
+
+    /// Whether everything was read: no cap cut anything and nothing was
+    /// damaged.
+    pub fn complete(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// What was cut or couldn't be read, once each.
+    pub fn notes(&self) -> &[&'static str] {
+        &self.notes
+    }
+
+    /// Units of work charged while parsing (table entries, string bytes and
+    /// class items), for the whole container up to this file.
+    pub fn work_used(&self) -> u64 {
+        self.work
+    }
+
+    pub fn string_count(&self) -> usize {
+        self.strings.len()
+    }
+
+    pub fn type_count(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn proto_count(&self) -> usize {
+        self.protos.len()
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn method_count(&self) -> usize {
+        self.methods.len()
+    }
+
+    /// The decoded string `i`, shared.
+    pub fn string(&self, i: u32) -> Option<Arc<str>> {
+        self.strings.get(i as usize).cloned()
+    }
+
+    /// The descriptor of type `i` (such as `Lcom/example/Foo;` or `I`).
+    pub fn type_descriptor(&self, i: u32) -> Option<Arc<str>> {
+        self.string(*self.types.get(i as usize)?)
+    }
+
+    pub fn proto(&self, i: u32) -> Option<ProtoRef> {
+        let p = self.protos.get(i as usize)?;
+        let list = self.data().get(p.params.clone())?;
+        let params = list
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| self.type_descriptor(u32::from(u16::from_le_bytes(*pair))))
+            .collect::<Option<Vec<_>>>()?;
+        Some(ProtoRef {
+            shorty: self.string(p.shorty)?,
+            ret: self.type_descriptor(p.ret)?,
+            params,
+        })
+    }
+
+    pub fn field(&self, i: u32) -> Option<FieldRef> {
+        let (class, ty, name) = *self.fields.get(i as usize)?;
+        Some(FieldRef {
+            class: self.type_descriptor(u32::from(class))?,
+            name: self.string(name)?,
+            ty: self.type_descriptor(u32::from(ty))?,
+        })
+    }
+
+    pub fn method(&self, i: u32) -> Option<MethodRef> {
+        let (class, proto, name) = *self.methods.get(i as usize)?;
+        Some(MethodRef {
+            class: self.type_descriptor(u32::from(class))?,
+            name: self.string(name)?,
+            proto: self.proto(u32::from(proto))?,
+        })
+    }
+
+    pub fn class_defs(&self) -> &[ClassDef] {
+        &self.class_defs
+    }
+
+    /// The code item at `off`. Its instructions must lie in the file; each
+    /// try must lie within them and name the start of a handler; the handler
+    /// list holds at most `MAX_CATCH_HANDLERS`.
+    pub fn code_item(&self, off: u32) -> Result<CodeItem, ApkError> {
+        let mut r = Reader::new(self.data(), CODE).at(off as usize)?;
+        let registers = r.u16()?;
+        let ins = r.u16()?;
+        let outs = r.u16()?;
+        let tries_size = usize::from(r.u16()?);
+        let debug_off = r.u32()?;
+        let insns_size = r.u32()?;
+        let start = r.pos();
+        let len = (insns_size as usize).checked_mul(2).ok_or(r.err(start))?;
+        r.slice(len)?;
+        let mut code = CodeItem {
+            registers,
+            ins,
+            outs,
+            insns: start..r.pos(),
+            tries: Vec::new(),
+            handlers: Vec::new(),
+            debug_off,
+        };
+        if tries_size == 0 {
+            return Ok(code);
+        }
+        if insns_size % 2 == 1 {
+            r.u16()?;
+        }
+        if tries_size.saturating_mul(8) > r.remaining() {
+            return Err(r.err(r.pos()));
+        }
+        let mut tries = Vec::with_capacity(tries_size);
+        for _ in 0..tries_size {
+            let at = r.pos();
+            let start_addr = r.u32()?;
+            let insn_count = r.u16()?;
+            let handler_off = r.u16()?;
+            if u64::from(start_addr) + u64::from(insn_count) > u64::from(insns_size) {
+                return Err(r.err(at));
+            }
+            tries.push((start_addr, insn_count, handler_off, at));
+        }
+        let base = r.pos();
+        let n = r.uleb128()? as usize;
+        if n > MAX_CATCH_HANDLERS {
+            return Err(ApkError::TooLarge("catch handlers"));
+        }
+        // Each handler takes at least two bytes.
+        if n > r.remaining() / 2 {
+            return Err(r.err(base));
+        }
+        let mut starts = Vec::with_capacity(n);
+        let mut handlers = Vec::with_capacity(n);
+        for _ in 0..n {
+            let at = r.pos();
+            starts.push(at - base);
+            let size = r.sleb128()?;
+            let pairs = size.unsigned_abs() as usize;
+            if pairs > r.remaining() / 2 {
+                return Err(r.err(at));
+            }
+            let mut catches = Vec::with_capacity(pairs.min(ALLOC_CHUNK));
+            for _ in 0..pairs {
+                let ty = r.uleb128()?;
+                let addr = r.uleb128()?;
+                catches.push((ty, addr));
+            }
+            let catch_all = if size <= 0 { Some(r.uleb128()?) } else { None };
+            handlers.push(CatchHandler { catches, catch_all });
+        }
+        for (start_addr, insn_count, handler_off, at) in tries {
+            let handler = starts
+                .binary_search(&usize::from(handler_off))
+                .map_err(|_| r.err(at))?;
+            code.tries.push(TryItem {
+                start_addr,
+                insn_count,
+                handler,
+            });
+        }
+        code.handlers = handlers;
+        Ok(code)
+    }
+
+    /// The `(address, line)` entries of the debug info at `off`: the line
+    /// and address registers of its state machine, at most `max` (and at
+    /// most `MAX_DEBUG_LINES`). Local-variable entries are read past, not
+    /// kept. Damage ends the list where it is; `off` 0 means none.
+    pub fn debug_lines(&self, off: u32, max: usize) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        let max = max.min(MAX_DEBUG_LINES);
+        if off == 0 || max == 0 {
+            return out;
+        }
+        if let Ok(mut r) = Reader::new(self.data(), DEBUG).at(off as usize) {
+            // An error only ends the list early.
+            let _ = walk_debug(&mut r, max, &mut out);
+        }
+        out
+    }
+
+    fn data(&self) -> &[u8] {
+        self.bytes.get(..self.limit).unwrap_or_default()
+    }
+}
+
+fn walk_debug(r: &mut Reader<'_>, max: usize, out: &mut Vec<(u32, u32)>) -> Result<(), ApkError> {
+    let mut line = r.uleb128()?;
+    let params = r.uleb128()?;
+    if params as usize > MAX_PARAMS {
+        return Ok(());
+    }
+    for _ in 0..params {
+        r.uleb128p1()?;
+    }
+    let mut addr = 0u32;
+    for _ in 0..MAX_DEBUG_STEPS {
+        match r.u8()? {
+            0x00 => return Ok(()),
+            0x01 => addr = addr.wrapping_add(r.uleb128()?),
+            0x02 => line = line.wrapping_add_signed(r.sleb128()?),
+            0x03 => {
+                r.uleb128()?;
+                r.uleb128p1()?;
+                r.uleb128p1()?;
+            }
+            0x04 => {
+                r.uleb128()?;
+                r.uleb128p1()?;
+                r.uleb128p1()?;
+                r.uleb128p1()?;
+            }
+            0x05 | 0x06 => {
+                r.uleb128()?;
+            }
+            0x07 | 0x08 => {}
+            0x09 => {
+                r.uleb128p1()?;
+            }
+            op => {
+                let adjusted = u32::from(op - 0x0a);
+                line = line.wrapping_add_signed((adjusted % 15) as i32 - 4);
+                addr = addr.wrapping_add(adjusted / 15);
+                out.push((addr, line));
+                if out.len() >= max {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a lenient part stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The item budget ran out.
+    Budget,
+    /// The bytes were damaged or over a per-part cap.
+    Damaged,
+}
+
+impl From<ApkError> for Cut {
+    fn from(_: ApkError) -> Cut {
+        Cut::Damaged
+    }
+}
+
+/// What one file or container may spend, shared by its logical files.
+struct Budget {
+    /// String bytes that may still be scanned.
+    scan_left: u64,
+    /// Decoded string bytes that may still be kept.
+    text_left: u64,
+    strings_left: usize,
+    items_left: usize,
+    work: u64,
+    /// Decoded strings by offset, so shared string data (in one file or
+    /// across a container's files) is decoded and kept once.
+    strings: HashMap<u32, Arc<str>>,
+    /// Proto parameter lists by offset, read once each.
+    lists: HashMap<usize, (Range<usize>, Option<u16>)>,
+}
+
+impl Budget {
+    fn new(len: usize) -> Budget {
+        let room = (len as u64).saturating_add(STRING_SLACK);
+        Budget {
+            scan_left: room,
+            text_left: room,
+            strings_left: MAX_CONTAINER_STRINGS,
+            items_left: MAX_DEX_ITEMS,
+            work: 0,
+            strings: HashMap::new(),
+            lists: HashMap::new(),
+        }
+    }
+
+    fn charge(&mut self, n: usize) {
+        self.work = self.work.saturating_add(n as u64);
+    }
+
+    fn take_item(&mut self) -> Result<(), Cut> {
+        if self.items_left == 0 {
+            return Err(Cut::Budget);
+        }
+        self.items_left -= 1;
+        self.charge(1);
+        Ok(())
+    }
+}
+
+fn add_note(notes: &mut Vec<&'static str>, note: &'static str) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+/// Every logical DEX file in `bytes`: one for `035` to `040`, one per header
+/// in a `041` container.
+pub fn parse_dex(bytes: Arc<[u8]>) -> Result<Vec<Dex>, ApkError> {
+    if bytes.len() > MAX_DEX_BYTES {
+        return Err(ApkError::TooLarge("DEX file"));
+    }
+    let all: &[u8] = &bytes;
+    let mut budget = Budget::new(all.len());
+    let mut header = read_header(all, 0)?;
+    if header.version < CONTAINER_VERSION {
+        if header.file_size < HEADER_SIZE || header.file_size > all.len() {
+            return Err(malformed(HEADER, 0x20));
+        }
+        let limit = header.file_size;
+        return Ok(vec![Dex::parse_one(
+            &bytes,
+            &header,
+            0,
+            limit,
+            &mut budget,
+        )?]);
+    }
+    let mut out = Vec::new();
+    let mut base = 0usize;
+    loop {
+        if header.header_offset != base {
+            return Err(malformed(HEADER, base.saturating_add(0x74)));
+        }
+        let container = header.container_size;
+        if container > all.len() {
+            return Err(malformed(HEADER, base.saturating_add(0x70)));
+        }
+        let end = base
+            .checked_add(header.file_size)
+            .filter(|end| header.file_size >= HEADER_SIZE_V41 && *end <= container)
+            .ok_or(malformed(HEADER, base.saturating_add(0x20)))?;
+        out.push(Dex::parse_one(
+            &bytes,
+            &header,
+            base,
+            container,
+            &mut budget,
+        )?);
+        if end == container {
+            return Ok(out);
+        }
+        if out.len() >= MAX_DEX_FILES {
+            return Err(ApkError::TooLarge("DEX files in one container"));
+        }
+        // `file_size` is at least a header, so `base` always moves on.
+        base = end;
+        header = read_header(all, base)?;
+        if header.version != CONTAINER_VERSION {
+            return Err(malformed(HEADER, base.saturating_add(4)));
+        }
+    }
+}
+
+fn malformed(part: &'static str, offset: usize) -> ApkError {
+    ApkError::Malformed {
+        part,
+        offset: offset as u64,
+    }
+}
+
+/// A table's `(size, offset)` from the header.
+type TableRef = (u32, u32);
+
+struct Header {
+    version: u16,
+    file_size: usize,
+    strings: TableRef,
+    types: TableRef,
+    protos: TableRef,
+    fields: TableRef,
+    methods: TableRef,
+    classes: TableRef,
+    /// `041` only.
+    container_size: usize,
+    /// `041` only.
+    header_offset: usize,
+}
+
+/// The version of the DEX magic at `at`.
+fn magic_version(all: &[u8], at: usize) -> Result<u16, ApkError> {
+    let magic = at
+        .checked_add(8)
+        .and_then(|end| all.get(at..end))
+        .ok_or(malformed(HEADER, at))?;
+    let &[b'd', b'e', b'x', b'\n', a, b, c, 0] = magic else {
+        return Err(malformed(HEADER, at));
+    };
+    if ![a, b, c].iter().all(u8::is_ascii_digit) {
+        return Err(malformed(HEADER, at.saturating_add(4)));
+    }
+    let version = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
+    if !VERSIONS.contains(&version) {
+        return Err(ApkError::Unsupported(UNSUPPORTED_VERSION));
+    }
+    Ok(version)
+}
+
+fn read_header(all: &[u8], base: usize) -> Result<Header, ApkError> {
+    let version = magic_version(all, base)?;
+    let at = |off: usize| base.saturating_add(off);
+    let mut r = Reader::new(all, HEADER).at(at(0x20))?;
+    let file_size = r.u32()? as usize;
+    let header_size = r.u32()? as usize;
+    if r.u32()? != ENDIAN_CONSTANT {
+        return Err(malformed(HEADER, at(0x28)));
+    }
+    let expected = if version >= CONTAINER_VERSION {
+        HEADER_SIZE_V41
+    } else {
+        HEADER_SIZE
+    };
+    if header_size != expected {
+        return Err(malformed(HEADER, at(0x24)));
+    }
+    let _link_size = r.u32()?;
+    let _link_off = r.u32()?;
+    let _map_off = r.u32()?;
+    let mut table = || -> Result<TableRef, ApkError> { Ok((r.u32()?, r.u32()?)) };
+    let strings = table()?;
+    let types = table()?;
+    let protos = table()?;
+    let fields = table()?;
+    let methods = table()?;
+    let classes = table()?;
+    let _data = table()?;
+    let (container_size, header_offset) = if version >= CONTAINER_VERSION {
+        (r.u32()? as usize, r.u32()? as usize)
+    } else {
+        (0, 0)
+    };
+    Ok(Header {
+        version,
+        file_size,
+        strings,
+        types,
+        protos,
+        fields,
+        methods,
+        classes,
+        container_size,
+        header_offset,
+    })
+}
+
+/// Checks a table's size against its cap, then that its entries lie in
+/// `ids` (this file's own bytes); returns a reader at its first entry and
+/// its size.
+fn table<'a>(
+    data: &'a [u8],
+    ids: &Range<usize>,
+    (count, off): TableRef,
+    entry: usize,
+    cap: usize,
+    part: &'static str,
+) -> Result<(Reader<'a>, usize), ApkError> {
+    let count = count as usize;
+    if count > cap {
+        return Err(ApkError::TooLarge(part));
+    }
+    let r = Reader::new(data, part);
+    if count == 0 {
+        return Ok((r, 0));
+    }
+    let r = r.at(off as usize)?;
+    let end = count
+        .checked_mul(entry)
+        .and_then(|len| (off as usize).checked_add(len));
+    if (off as usize) < ids.start || end.is_none_or(|end| end > ids.end) {
+        return Err(r.err(off as usize));
+    }
+    Ok((r, count))
+}
+
+/// An index into a table of `len` entries, or `Malformed` at `at`.
+fn index(i: u32, len: usize, part: &'static str, at: usize) -> Result<u32, ApkError> {
+    if (i as usize) < len {
+        Ok(i)
+    } else {
+        Err(malformed(part, at))
+    }
+}
+
+/// A class definition's fields, before its parts are read.
+struct RawClass {
+    class: u32,
+    access: u32,
+    superclass: Option<u32>,
+    interfaces_off: u32,
+    source_file: Option<u32>,
+    class_data_off: u32,
+    static_values_off: u32,
+}
+
+impl Dex {
+    fn parse_one(
+        bytes: &Arc<[u8]>,
+        header: &Header,
+        base: usize,
+        limit: usize,
+        budget: &mut Budget,
+    ) -> Result<Dex, ApkError> {
+        let data = bytes.get(..limit).ok_or(malformed(HEADER, base))?;
+        // A container's files may share data, but each one's id tables are
+        // its own: tables in another file's bytes would let every file read
+        // the same tables again.
+        let ids = base..base.saturating_add(header.file_size).min(limit);
+        let ids = &ids;
+        // Every size against its cap before any table is read.
+        for (t, cap, part) in [
+            (header.strings, MAX_DEX_STRINGS, STRINGS),
+            (header.types, MAX_DEX_TYPES, TYPES),
+            (header.protos, MAX_DEX_PROTOS, PROTOS),
+            (header.fields, MAX_DEX_FIELDS, FIELDS),
+            (header.methods, MAX_DEX_METHODS, METHODS),
+            (header.classes, MAX_CLASS_DEFS, CLASSES),
+        ] {
+            if t.0 as usize > cap {
+                return Err(ApkError::TooLarge(part));
+            }
+        }
+        let mut notes = Vec::new();
+        let strings = read_strings(data, ids, header.strings, budget, &mut notes)?;
+        let types = read_types(data, ids, header.types, strings.len(), budget)?;
+        let protos = read_protos(data, ids, header.protos, strings.len(), types.len(), budget)?;
+
+        let (mut r, n) = table(data, ids, header.fields, 8, MAX_DEX_FIELDS, FIELDS)?;
+        let mut fields = Vec::with_capacity(n);
+        for _ in 0..n {
+            let at = r.pos();
+            let class = r.u16()?;
+            let ty = r.u16()?;
+            let name = r.u32()?;
+            index(u32::from(class), types.len(), FIELDS, at)?;
+            index(u32::from(ty), types.len(), FIELDS, at)?;
+            index(name, strings.len(), FIELDS, at)?;
+            fields.push((class, ty, name));
+        }
+        budget.charge(n);
+
+        let (mut r, n) = table(data, ids, header.methods, 8, MAX_DEX_METHODS, METHODS)?;
+        let mut methods = Vec::with_capacity(n);
+        for _ in 0..n {
+            let at = r.pos();
+            let class = r.u16()?;
+            let proto = r.u16()?;
+            let name = r.u32()?;
+            index(u32::from(class), types.len(), METHODS, at)?;
+            index(u32::from(proto), protos.len(), METHODS, at)?;
+            index(name, strings.len(), METHODS, at)?;
+            methods.push((class, proto, name));
+        }
+        budget.charge(n);
+
+        let (mut r, n) = table(data, ids, header.classes, 32, MAX_CLASS_DEFS, CLASSES)?;
+        let mut raws = Vec::with_capacity(n);
+        for _ in 0..n {
+            let at = r.pos();
+            let class = index(r.u32()?, types.len(), CLASSES, at)?;
+            let access = r.u32()?;
+            let superclass = match r.u32()? {
+                NO_INDEX => None,
+                i => Some(index(i, types.len(), CLASSES, at)?),
+            };
+            let interfaces_off = r.u32()?;
+            let source_file = match r.u32()? {
+                NO_INDEX => None,
+                i => Some(index(i, strings.len(), CLASSES, at)?),
+            };
+            let _annotations_off = r.u32()?;
+            let class_data_off = r.u32()?;
+            let static_values_off = r.u32()?;
+            raws.push(RawClass {
+                class,
+                access,
+                superclass,
+                interfaces_off,
+                source_file,
+                class_data_off,
+                static_values_off,
+            });
+        }
+        budget.charge(n);
+
+        let class_defs = raws
+            .into_iter()
+            .map(|raw| read_class(data, raw, budget, &mut notes))
+            .collect();
+        Ok(Dex {
+            bytes: Arc::clone(bytes),
+            limit,
+            header_offset: base,
+            version: header.version,
+            strings,
+            types,
+            protos,
+            fields,
+            methods,
+            class_defs,
+            notes,
+            work: budget.work,
+        })
+    }
+}
+
+fn read_strings(
+    data: &[u8],
+    ids: &Range<usize>,
+    t: TableRef,
+    budget: &mut Budget,
+    notes: &mut Vec<&'static str>,
+) -> Result<Vec<Arc<str>>, ApkError> {
+    let (mut r, n) = table(data, ids, t, 4, MAX_DEX_STRINGS, STRINGS)?;
+    if n > budget.strings_left {
+        return Err(ApkError::TooLarge(STRINGS));
+    }
+    budget.strings_left -= n;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let at = r.pos();
+        let off = r.u32()?;
+        budget.charge(1);
+        if let Some(s) = budget.strings.get(&off) {
+            out.push(Arc::clone(s));
+            continue;
+        }
+        let tail = data
+            .get(off as usize..)
+            .filter(|tail| !tail.is_empty())
+            .ok_or(malformed(STRINGS, at))?;
+        let mut sr = Reader::new(tail, STRINGS);
+        // The UTF-16 length; the text is read up to its 0 byte instead.
+        sr.uleb128().map_err(|_| malformed(STRINGS, off as usize))?;
+        let decoded = decode_mutf8(tail.get(sr.pos()..).unwrap_or_default(), MAX_STRING_CHARS);
+        let scanned = (sr.pos() as u64).saturating_add(decoded.scanned as u64);
+        budget.charge(scanned as usize);
+        budget.scan_left = budget
+            .scan_left
+            .checked_sub(scanned)
+            .ok_or(ApkError::TooLarge("DEX string text"))?;
+        budget.text_left = budget
+            .text_left
+            .checked_sub(decoded.text.len() as u64)
+            .ok_or(ApkError::TooLarge("DEX string text"))?;
+        if decoded.cut {
+            add_note(notes, NOTE_STRING_CUT);
+        }
+        let s: Arc<str> = Arc::from(decoded.text);
+        budget.strings.insert(off, Arc::clone(&s));
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn read_types(
+    data: &[u8],
+    ids: &Range<usize>,
+    t: TableRef,
+    strings: usize,
+    budget: &mut Budget,
+) -> Result<Vec<u32>, ApkError> {
+    let (mut r, n) = table(data, ids, t, 4, MAX_DEX_TYPES, TYPES)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let at = r.pos();
+        out.push(index(r.u32()?, strings, TYPES, at)?);
+    }
+    budget.charge(n);
+    Ok(out)
+}
+
+fn read_protos(
+    data: &[u8],
+    ids: &Range<usize>,
+    t: TableRef,
+    strings: usize,
+    types: usize,
+    budget: &mut Budget,
+) -> Result<Vec<RawProto>, ApkError> {
+    let (mut r, n) = table(data, ids, t, 12, MAX_DEX_PROTOS, PROTOS)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let at = r.pos();
+        let shorty = index(r.u32()?, strings, PROTOS, at)?;
+        let ret = index(r.u32()?, types, PROTOS, at)?;
+        let params_off = r.u32()? as usize;
+        let mut params = 0..0;
+        if params_off != 0 {
+            let (range, highest) = match budget.lists.get(&params_off) {
+                Some(seen) => seen.clone(),
+                None => {
+                    let seen = read_type_list(data, params_off)?;
+                    budget.charge(seen.0.len() / 2);
+                    budget.lists.insert(params_off, seen.clone());
+                    seen
+                }
+            };
+            if highest.is_some_and(|t| usize::from(t) >= types) {
+                return Err(malformed(PROTOS, range.start));
+            }
+            params = range;
+        }
+        out.push(RawProto {
+            shorty,
+            ret,
+            params,
+        });
+    }
+    budget.charge(n);
+    Ok(out)
+}
+
+/// A proto's parameter type list at `off`: its entries' byte range and the
+/// highest type index in it (checked against each file's type table by the
+/// caller), so a list shared by many protos, or files, is read once.
+fn read_type_list(data: &[u8], off: usize) -> Result<(Range<usize>, Option<u16>), ApkError> {
+    let mut r = Reader::new(data, PROTOS).at(off)?;
+    let size = r.u32()? as usize;
+    if size > MAX_PARAMS {
+        return Err(r.err(off));
+    }
+    let start = r.pos();
+    let list = r.slice(size * 2)?;
+    let highest = list
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .max();
+    Ok((start..r.pos(), highest))
+}
+
+fn read_class(
+    data: &[u8],
+    raw: RawClass,
+    budget: &mut Budget,
+    notes: &mut Vec<&'static str>,
+) -> ClassDef {
+    let mut def = ClassDef {
+        class: raw.class,
+        access: raw.access,
+        superclass: raw.superclass,
+        interfaces: Vec::new(),
+        source_file: raw.source_file,
+        data: None,
+        static_values: Vec::new(),
+        complete: true,
+    };
+    let mut cut = |def: &mut ClassDef, why: Cut, damaged: &'static str| {
+        def.complete = false;
+        add_note(
+            notes,
+            match why {
+                Cut::Budget => NOTE_ITEM_CAP,
+                Cut::Damaged => damaged,
+            },
+        );
+    };
+    if raw.interfaces_off != 0
+        && let Err(why) = read_interfaces(data, raw.interfaces_off, &mut def.interfaces, budget)
+    {
+        cut(&mut def, why, NOTE_CLASS_DATA_DAMAGED);
+    }
+    if raw.class_data_off != 0 {
+        if budget.items_left == 0 {
+            cut(&mut def, Cut::Budget, NOTE_CLASS_DATA_DAMAGED);
+        } else {
+            let mut cd = ClassData::default();
+            if let Err(why) = read_class_data(data, raw.class_data_off, &mut cd, budget) {
+                cut(&mut def, why, NOTE_CLASS_DATA_DAMAGED);
+            }
+            def.data = Some(cd);
+        }
+    }
+    if raw.static_values_off != 0 {
+        match read_static_values(data, raw.static_values_off, budget) {
+            Ok(values) => def.static_values = values,
+            Err(why) => cut(&mut def, why, NOTE_STATIC_VALUES),
+        }
+    }
+    def
+}
+
+fn read_interfaces(
+    data: &[u8],
+    off: u32,
+    out: &mut Vec<u32>,
+    budget: &mut Budget,
+) -> Result<(), Cut> {
+    let mut r = Reader::new(data, CLASS_DATA).at(off as usize)?;
+    let n = r.u32()? as usize;
+    if n > r.remaining() / 2 {
+        return Err(Cut::Damaged);
+    }
+    out.reserve(n.min(ALLOC_CHUNK));
+    for _ in 0..n {
+        budget.take_item()?;
+        out.push(u32::from(r.u16()?));
+    }
+    Ok(())
+}
+
+fn read_class_data(
+    data: &[u8],
+    off: u32,
+    cd: &mut ClassData,
+    budget: &mut Budget,
+) -> Result<(), Cut> {
+    let mut r = Reader::new(data, CLASS_DATA).at(off as usize)?;
+    let static_fields = r.uleb128()?;
+    let instance_fields = r.uleb128()?;
+    let direct_methods = r.uleb128()?;
+    let virtual_methods = r.uleb128()?;
+    read_fields(&mut r, static_fields, &mut cd.static_fields, budget)?;
+    read_fields(&mut r, instance_fields, &mut cd.instance_fields, budget)?;
+    read_methods(&mut r, direct_methods, &mut cd.direct_methods, budget)?;
+    read_methods(&mut r, virtual_methods, &mut cd.virtual_methods, budget)
+}
+
+/// The next id of a list whose ids are written as differences from the
+/// one before (the first in full).
+fn next_id(k: usize, prev: u32, diff: u32) -> Result<u32, Cut> {
+    if k == 0 {
+        Ok(diff)
+    } else {
+        prev.checked_add(diff).ok_or(Cut::Damaged)
+    }
+}
+
+fn read_fields(
+    r: &mut Reader<'_>,
+    n: u32,
+    out: &mut Vec<EncodedField>,
+    budget: &mut Budget,
+) -> Result<(), Cut> {
+    let n = n as usize;
+    // Each encoded field takes at least two bytes.
+    if n > r.remaining() / 2 {
+        return Err(Cut::Damaged);
+    }
+    out.reserve(n.min(budget.items_left).min(ALLOC_CHUNK));
+    let mut field = 0;
+    for k in 0..n {
+        budget.take_item()?;
+        field = next_id(k, field, r.uleb128()?)?;
+        let access = r.uleb128()?;
+        out.push(EncodedField { field, access });
+    }
+    Ok(())
+}
+
+fn read_methods(
+    r: &mut Reader<'_>,
+    n: u32,
+    out: &mut Vec<EncodedMethod>,
+    budget: &mut Budget,
+) -> Result<(), Cut> {
+    let n = n as usize;
+    // Each encoded method takes at least three bytes.
+    if n > r.remaining() / 3 {
+        return Err(Cut::Damaged);
+    }
+    out.reserve(n.min(budget.items_left).min(ALLOC_CHUNK));
+    let mut method = 0;
+    for k in 0..n {
+        budget.take_item()?;
+        method = next_id(k, method, r.uleb128()?)?;
+        let access = r.uleb128()?;
+        let code_off = r.uleb128()?;
+        out.push(EncodedMethod {
+            method,
+            access,
+            code_off,
+        });
+    }
+    Ok(())
+}
+
+/// One open encoded array or annotation while decoding: the values kept
+/// (`None` inside an annotation, whose values are skipped), how many are
+/// left, and whether each is preceded by an element name.
+struct Frame {
+    items: Option<Vec<EncodedValue>>,
+    left: u32,
+    annotation: bool,
+}
+
+/// The `encoded_array_item` at `off`, decoded with an explicit stack: at
+/// most `MAX_VALUE_DEPTH` levels and `MAX_ENCODED_VALUES` values, each value
+/// (kept or skipped) charged as a class item.
+fn read_static_values(
+    data: &[u8],
+    off: u32,
+    budget: &mut Budget,
+) -> Result<Vec<EncodedValue>, Cut> {
+    let mut r = Reader::new(data, CLASS_DATA).at(off as usize)?;
+    let n = r.uleb128()?;
+    // Each value takes at least one byte.
+    if n as usize > r.remaining() {
+        return Err(Cut::Damaged);
+    }
+    let mut stack = vec![Frame {
+        items: Some(Vec::with_capacity((n as usize).min(ALLOC_CHUNK))),
+        left: n,
+        annotation: false,
+    }];
+    let mut seen = 0usize;
+    loop {
+        let Some(top) = stack.last_mut() else {
+            return Err(Cut::Damaged);
+        };
+        if top.left == 0 {
+            let done = stack.pop().and_then(|f| f.items);
+            match (done, stack.last_mut()) {
+                (Some(items), None) => return Ok(items),
+                (Some(items), Some(parent)) => {
+                    if let Some(kept) = parent.items.as_mut() {
+                        kept.push(EncodedValue::Array(items));
+                    }
+                }
+                (None, None) => return Err(Cut::Damaged),
+                (None, Some(_)) => {}
+            }
+            continue;
+        }
+        top.left -= 1;
+        let keep = top.items.is_some();
+        if top.annotation {
+            r.uleb128()?;
+        }
+        seen += 1;
+        if seen > MAX_ENCODED_VALUES {
+            return Err(Cut::Damaged);
+        }
+        budget.take_item()?;
+        let head = r.u8()?;
+        let arg = usize::from(head >> 5);
+        let value = match head & 0x1f {
+            0x00 if arg == 0 => EncodedValue::Byte(r.u8()? as i8),
+            0x02 => EncodedValue::Short(signed(&mut r, arg, 2)? as i16),
+            0x03 => EncodedValue::Char(unsigned(&mut r, arg, 2)? as u16),
+            0x04 => EncodedValue::Int(signed(&mut r, arg, 4)? as i32),
+            0x06 => EncodedValue::Long(signed(&mut r, arg, 8)?),
+            0x10 => EncodedValue::Float(f32::from_bits(right(&mut r, arg, 4)? as u32)),
+            0x11 => EncodedValue::Double(f64::from_bits(right(&mut r, arg, 8)?)),
+            0x15 => EncodedValue::MethodType(unsigned(&mut r, arg, 4)? as u32),
+            0x16 => EncodedValue::MethodHandle(unsigned(&mut r, arg, 4)? as u32),
+            0x17 => EncodedValue::String(unsigned(&mut r, arg, 4)? as u32),
+            0x18 => EncodedValue::Type(unsigned(&mut r, arg, 4)? as u32),
+            0x19 => EncodedValue::Field(unsigned(&mut r, arg, 4)? as u32),
+            0x1a => EncodedValue::Method(unsigned(&mut r, arg, 4)? as u32),
+            0x1b => EncodedValue::Enum(unsigned(&mut r, arg, 4)? as u32),
+            kind @ (0x1c | 0x1d) if arg == 0 => {
+                if stack.len() >= MAX_VALUE_DEPTH {
+                    return Err(Cut::Damaged);
+                }
+                let annotation = kind == 0x1d;
+                if annotation {
+                    let _type = r.uleb128()?;
+                }
+                let n = r.uleb128()?;
+                // An array value takes at least a byte, an annotation
+                // element at least two.
+                let min = if annotation { 2 } else { 1 };
+                if n as usize > r.remaining() / min {
+                    return Err(Cut::Damaged);
+                }
+                if let Some(Frame {
+                    items: Some(kept), ..
+                }) = stack.last_mut()
+                    && annotation
+                {
+                    kept.push(EncodedValue::Annotation);
+                }
+                let items = (keep && !annotation)
+                    .then(|| Vec::with_capacity((n as usize).min(ALLOC_CHUNK)));
+                stack.push(Frame {
+                    items,
+                    left: n,
+                    annotation,
+                });
+                continue;
+            }
+            0x1e if arg == 0 => EncodedValue::Null,
+            0x1f if arg <= 1 => EncodedValue::Boolean(arg == 1),
+            _ => return Err(Cut::Damaged),
+        };
+        if let Some(Frame {
+            items: Some(kept), ..
+        }) = stack.last_mut()
+        {
+            kept.push(value);
+        }
+    }
+}
+
+/// `arg + 1` little-endian bytes, at most `width`.
+fn value_bytes(r: &mut Reader<'_>, arg: usize, width: usize) -> Result<(u64, usize), Cut> {
+    let len = arg + 1;
+    if len > width {
+        return Err(Cut::Damaged);
+    }
+    let mut v = 0u64;
+    for (i, b) in r.slice(len)?.iter().enumerate() {
+        v |= u64::from(*b) << (8 * i);
+    }
+    Ok((v, len))
+}
+
+/// A sign-extended value.
+fn signed(r: &mut Reader<'_>, arg: usize, width: usize) -> Result<i64, Cut> {
+    let (v, len) = value_bytes(r, arg, width)?;
+    let shift = 64 - 8 * len as u32;
+    Ok(((v << shift) as i64) >> shift)
+}
+
+/// A zero-extended value.
+fn unsigned(r: &mut Reader<'_>, arg: usize, width: usize) -> Result<u64, Cut> {
+    Ok(value_bytes(r, arg, width)?.0)
+}
+
+/// A value zero-extended to the right (floats keep their high bytes).
+fn right(r: &mut Reader<'_>, arg: usize, width: usize) -> Result<u64, Cut> {
+    let (v, len) = value_bytes(r, arg, width)?;
+    Ok(v << (8 * (width - len)))
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::bytes::Reader;
+    use crate::dex::mutf8::decode_mutf8;
+    use crate::dex::testdex::{
+        ClassSpec, CodeSpec, DexSpec, HandlerSpec, MethodSpec, ProtoSpec, TrySpec, container, sleb,
+        uleb,
+    };
+    use crate::dex::{
+        MAX_CATCH_HANDLERS, MAX_DEBUG_LINES, MAX_DEX_FILES, MAX_DEX_ITEMS, MAX_DEX_STRINGS,
+        MAX_DEX_TYPES, MAX_VALUE_DEPTH, java_class_name, java_type,
+    };
+    use crate::{ApkError, MAX_STRING_CHARS};
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `run`'s debug info: line 10 at 0, line 11 at 1.
+    fn run_debug() -> Vec<u8> {
+        let mut d = uleb(10); // line_start
+        d.extend(uleb(1)); // parameters_size
+        d.extend(uleb(10)); // name: string 9 ("count"), uleb128p1
+        d.push(0x0e); // special: addr +0, line +0
+        d.push(0x1e); // special: addr +1, line +1
+        d.push(0x00); // DBG_END_SEQUENCE
+        d
+    }
+
+    /// class Foo extends Object implements Runnable, in Foo.java, with a
+    /// static int `count` = 7, `<init>()V` and `run(I)V` (a try with a
+    /// typed catch and a catch-all, and debug lines).
+    fn sample_spec() -> DexSpec {
+        DexSpec {
+            strings: strings(&[
+                "<init>",
+                "Foo.java",
+                "I",
+                "LFoo;",
+                "Ljava/lang/Exception;",
+                "Ljava/lang/Object;",
+                "Ljava/lang/Runnable;",
+                "V",
+                "VI",
+                "count",
+                "hello",
+                "run",
+            ]),
+            types: vec![2, 3, 4, 5, 6, 7],
+            protos: vec![
+                ProtoSpec {
+                    shorty: 7,
+                    ret: 5,
+                    params: vec![],
+                },
+                ProtoSpec {
+                    shorty: 8,
+                    ret: 5,
+                    params: vec![0],
+                },
+            ],
+            fields: vec![(1, 0, 9)],
+            methods: vec![(1, 0, 0), (1, 1, 11), (3, 0, 0)],
+            classes: vec![ClassSpec {
+                class: 1,
+                access: 1,
+                superclass: 3,
+                interfaces: vec![4],
+                source_file: 1,
+                static_fields: vec![(0, 9)],
+                direct_methods: vec![MethodSpec {
+                    method: 0,
+                    access: 0x1_0001,
+                    code: Some(CodeSpec {
+                        registers: 1,
+                        ins: 1,
+                        outs: 1,
+                        insns: vec![0x1070, 0x0002, 0x0000, 0x000e],
+                        ..CodeSpec::default()
+                    }),
+                }],
+                virtual_methods: vec![MethodSpec {
+                    method: 1,
+                    access: 1,
+                    code: Some(CodeSpec {
+                        registers: 3,
+                        ins: 2,
+                        outs: 0,
+                        insns: vec![0x0000, 0x0000, 0x000e],
+                        tries: vec![TrySpec {
+                            start: 0,
+                            count: 2,
+                            handler: 0,
+                        }],
+                        handlers: vec![HandlerSpec {
+                            catches: vec![(2, 2)],
+                            catch_all: Some(2),
+                        }],
+                        debug: Some(run_debug()),
+                        ..CodeSpec::default()
+                    }),
+                }],
+                // [Int(7)]
+                static_values: Some(vec![0x01, 0x04, 0x07]),
+                ..ClassSpec::default()
+            }],
+            ..DexSpec::default()
+        }
+    }
+
+    fn parse(bytes: Vec<u8>) -> Result<Vec<Dex>, ApkError> {
+        parse_dex(Arc::from(bytes))
+    }
+
+    fn one(bytes: Vec<u8>) -> Dex {
+        let mut all = parse(bytes).unwrap();
+        assert_eq!(all.len(), 1);
+        all.pop().unwrap()
+    }
+
+    fn put32(v: &mut [u8], at: usize, x: u32) {
+        v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+    }
+
+    fn get32(v: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
+    }
+
+    fn s(text: &str) -> Arc<str> {
+        Arc::from(text)
+    }
+
+    /// The code offset of the sample's `run`.
+    fn run_off(d: &Dex) -> u32 {
+        d.class_defs()[0].data.as_ref().unwrap().virtual_methods[0].code_off
+    }
+
+    /// A class `Lc<i>;` per index, each with an empty class body.
+    fn many_classes(n: usize) -> DexSpec {
+        let mut spec = DexSpec::default();
+        for i in 0..n {
+            spec.strings.push(format!("Lc{i:06};"));
+            spec.types.push(i as u32);
+            spec.classes.push(ClassSpec {
+                class: i as u32,
+                ..ClassSpec::default()
+            });
+        }
+        spec
+    }
+
+    #[test]
+    fn parses_tables_classes_and_code_items() {
+        let bytes = sample_spec().write();
+        let d = one(bytes.clone());
+        assert_eq!(d.version(), 35);
+        assert_eq!(d.header_offset(), 0);
+        assert!(d.complete(), "{:?}", d.notes());
+        assert!(d.notes().is_empty());
+        assert_eq!(d.string_count(), 12);
+        assert_eq!(d.type_count(), 6);
+        assert_eq!(d.proto_count(), 2);
+        assert_eq!(d.field_count(), 1);
+        assert_eq!(d.method_count(), 3);
+        assert_eq!(d.string(3), Some(s("LFoo;")));
+        assert_eq!(d.string(12), None);
+        assert_eq!(d.string(u32::MAX), None);
+        assert_eq!(d.type_descriptor(1), Some(s("LFoo;")));
+        assert_eq!(d.type_descriptor(6), None);
+        let run_proto = ProtoRef {
+            shorty: s("VI"),
+            ret: s("V"),
+            params: vec![s("I")],
+        };
+        assert_eq!(d.proto(1), Some(run_proto.clone()));
+        assert_eq!(d.proto(2), None);
+        assert_eq!(
+            d.field(0),
+            Some(FieldRef {
+                class: s("LFoo;"),
+                name: s("count"),
+                ty: s("I"),
+            })
+        );
+        assert_eq!(d.field(1), None);
+        assert_eq!(
+            d.method(1),
+            Some(MethodRef {
+                class: s("LFoo;"),
+                name: s("run"),
+                proto: run_proto,
+            })
+        );
+        assert_eq!(d.method(3), None);
+        // Strings are shared, not copied, between lookups.
+        assert!(Arc::ptr_eq(
+            &d.type_descriptor(1).unwrap(),
+            &d.method(0).unwrap().class
+        ));
+
+        let [c] = d.class_defs() else {
+            panic!("one class")
+        };
+        assert_eq!(c.class, 1);
+        assert_eq!(c.access, 1);
+        assert_eq!(c.superclass, Some(3));
+        assert_eq!(c.interfaces, vec![4]);
+        assert_eq!(c.source_file, Some(1));
+        assert_eq!(c.static_values, vec![EncodedValue::Int(7)]);
+        assert!(c.complete);
+        let data = c.data.as_ref().unwrap();
+        assert_eq!(
+            data.static_fields,
+            vec![EncodedField {
+                field: 0,
+                access: 9
+            }]
+        );
+        assert!(data.instance_fields.is_empty());
+        assert_eq!(data.direct_methods.len(), 1);
+        assert_eq!(data.direct_methods[0].method, 0);
+        assert_eq!(data.direct_methods[0].access, 0x1_0001);
+        assert_eq!(data.virtual_methods[0].method, 1);
+
+        let init = d.code_item(data.direct_methods[0].code_off).unwrap();
+        assert_eq!((init.registers, init.ins, init.outs), (1, 1, 1));
+        assert_eq!(init.insns.len(), 8);
+        assert_eq!(
+            &bytes[init.insns.clone()],
+            &[0x70, 0x10, 0x02, 0x00, 0x00, 0x00, 0x0e, 0x00]
+        );
+        assert!(init.tries.is_empty() && init.handlers.is_empty());
+        assert_eq!(init.debug_off, 0);
+        assert!(d.debug_lines(init.debug_off, 100).is_empty());
+
+        let code = d.code_item(run_off(&d)).unwrap();
+        assert_eq!((code.registers, code.ins, code.outs), (3, 2, 0));
+        assert_eq!(code.insns.len(), 6);
+        assert_eq!(
+            code.tries,
+            vec![TryItem {
+                start_addr: 0,
+                insn_count: 2,
+                handler: 0
+            }]
+        );
+        assert_eq!(
+            code.handlers,
+            vec![CatchHandler {
+                catches: vec![(2, 2)],
+                catch_all: Some(2)
+            }]
+        );
+        assert_ne!(code.debug_off, 0);
+        assert_eq!(d.debug_lines(code.debug_off, 100), vec![(0, 10), (1, 11)]);
+        assert_eq!(d.debug_lines(code.debug_off, 1), vec![(0, 10)]);
+    }
+
+    #[test]
+    fn versions_035_to_040_accepted() {
+        for v in 35..=40 {
+            let mut spec = sample_spec();
+            spec.version = v;
+            let d = one(spec.write());
+            assert_eq!(d.version(), v);
+            assert_eq!(d.class_defs().len(), 1);
+        }
+        for v in [34u16, 42, 99] {
+            let mut bytes = sample_spec().write();
+            bytes[4..7].copy_from_slice(format!("{v:03}").as_bytes());
+            assert!(matches!(parse(bytes), Err(ApkError::Unsupported(_))), "{v}");
+        }
+        // Not a DEX at all.
+        assert!(matches!(
+            parse(b"PK\x03\x04 not a dex file at all, just text...".to_vec()),
+            Err(ApkError::Malformed { .. })
+        ));
+        assert!(matches!(parse(Vec::new()), Err(ApkError::Malformed { .. })));
+    }
+
+    #[test]
+    fn container_041_yields_each_dex() {
+        let first = sample_spec();
+        let mut second = sample_spec();
+        second.strings[3] = "LBar;".into();
+        let bytes = container(&[first, second]);
+        let all = parse(bytes.clone()).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].version(), 41);
+        assert_eq!(all[0].header_offset(), 0);
+        let second_at = get32(&bytes, 0x20) as usize;
+        assert_eq!(all[1].header_offset(), second_at);
+        assert_eq!(all[0].type_descriptor(1), Some(s("LFoo;")));
+        assert_eq!(all[1].type_descriptor(1), Some(s("LBar;")));
+        // Offsets are from the container's start, so the second file's code
+        // items are read where they are.
+        for d in &all {
+            let run = d.code_item(run_off(d)).unwrap();
+            assert_eq!(run.insns.len(), 6);
+            assert_eq!(d.debug_lines(run.debug_off, 10), vec![(0, 10), (1, 11)]);
+        }
+        // A single 041 file is a container of one.
+        let alone = parse(container(&[sample_spec()])).unwrap();
+        assert_eq!(alone.len(), 1);
+    }
+
+    #[test]
+    fn container_header_loop_stops() {
+        let pair = container(&[sample_spec(), sample_spec()]);
+        let second_at = get32(&pair, 0x20) as usize;
+
+        // The second header says it starts at the first: refused, not looped.
+        let mut v = pair.clone();
+        put32(&mut v, second_at + 0x74, 0);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+
+        // A file size of 0 (or less than a header) would never move on.
+        for size in [0u32, 0x77] {
+            let mut v = pair.clone();
+            put32(&mut v, 0x20, size);
+            assert!(
+                matches!(parse(v), Err(ApkError::Malformed { .. })),
+                "{size}"
+            );
+        }
+
+        // A file size that runs past the container.
+        let mut v = pair.clone();
+        put32(&mut v, second_at + 0x20, pair.len() as u32);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+
+        // A container size larger than the bytes.
+        let mut v = pair.clone();
+        put32(&mut v, 0x70, pair.len() as u32 + 4);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+
+        // At most MAX_DEX_FILES files; one more is refused.
+        let tiny = DexSpec::default();
+        let max = container(&vec![tiny.clone(); MAX_DEX_FILES]);
+        assert_eq!(parse(max).unwrap().len(), MAX_DEX_FILES);
+        let over = container(&vec![tiny; MAX_DEX_FILES + 1]);
+        assert!(matches!(parse(over), Err(ApkError::TooLarge(_))));
+    }
+
+    #[test]
+    fn wrong_endian_tag_is_malformed() {
+        for tag in [0x7856_3412u32, 0, 0xFFFF_FFFF] {
+            let mut v = sample_spec().write();
+            put32(&mut v, 0x28, tag);
+            assert_eq!(
+                parse(v).err(),
+                Some(ApkError::Malformed {
+                    part: "DEX header",
+                    offset: 0x28
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn huge_counts_refused_before_allocating() {
+        let base = sample_spec().write();
+        // Table sizes over their caps.
+        for (at, n) in [
+            (0x38, MAX_DEX_STRINGS as u32 + 1),
+            (0x38, u32::MAX),
+            (0x40, MAX_DEX_TYPES as u32 + 1),
+            (0x48, u32::MAX),
+            (0x50, u32::MAX),
+            (0x58, u32::MAX),
+            (0x60, u32::MAX),
+        ] {
+            let mut v = base.clone();
+            put32(&mut v, at, n);
+            assert!(matches!(parse(v), Err(ApkError::TooLarge(_))), "{at:#x}");
+        }
+        // Sizes under the caps whose tables don't fit in the file.
+        for (at, n) in [
+            (0x38, MAX_DEX_STRINGS as u32),
+            (0x40, 65_536),
+            (0x60, 65_536),
+        ] {
+            let mut v = base.clone();
+            put32(&mut v, at, n);
+            assert!(
+                matches!(parse(v), Err(ApkError::Malformed { .. })),
+                "{at:#x}"
+            );
+        }
+        // A table offset that overflows.
+        let mut v = base.clone();
+        put32(&mut v, 0x3C, u32::MAX - 2);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+
+        // A proto's parameter list claiming 2^32 - 1 entries.
+        let mut v = base.clone();
+        let protos = get32(&v, 0x4C) as usize;
+        let params = get32(&v, protos + 12 + 8) as usize;
+        put32(&mut v, params, u32::MAX);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+
+        // class_data counts of 2^32 - 1: the class is marked incomplete and
+        // nothing that size is allocated.
+        let mut spec = sample_spec();
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            raw.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+        }
+        raw.extend([0, 0]);
+        spec.classes[0].raw_class_data = Some(raw);
+        let d = one(spec.write());
+        let c = &d.class_defs()[0];
+        assert!(!c.complete);
+        assert!(!d.complete());
+        assert!(d.notes().contains(&NOTE_CLASS_DATA_DAMAGED));
+        assert!(
+            c.data
+                .as_ref()
+                .is_none_or(|data| data.static_fields.is_empty())
+        );
+    }
+
+    #[test]
+    fn string_offset_past_end_is_malformed() {
+        let mut v = sample_spec().write();
+        let table = get32(&v, 0x3C) as usize;
+        let len = v.len() as u32;
+        for off in [len, len + 100, u32::MAX] {
+            put32(&mut v, table + 4, off);
+            assert_eq!(
+                parse(v.clone()).err(),
+                Some(ApkError::Malformed {
+                    part: "DEX strings",
+                    offset: (table + 4) as u64
+                }),
+                "{off}"
+            );
+        }
+        // A type naming a string past the table.
+        let mut v = sample_spec().write();
+        let types = get32(&v, 0x44) as usize;
+        put32(&mut v, types, 12);
+        assert!(matches!(
+            parse(v),
+            Err(ApkError::Malformed {
+                part: "DEX types",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn long_uleb128_is_malformed() {
+        let ok = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        assert_eq!(Reader::new(&ok, "t").uleb128(), Ok(u32::MAX));
+        assert_eq!(Reader::new(&[0x7F], "t").uleb128(), Ok(0x7F));
+        assert_eq!(Reader::new(&[0x80, 0x01], "t").uleb128(), Ok(0x80));
+        let long = [0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+        assert_eq!(
+            Reader::new(&long, "t").uleb128(),
+            Err(ApkError::Malformed {
+                part: "t",
+                offset: 0
+            })
+        );
+        assert!(Reader::new(&[0x80, 0x80], "t").uleb128().is_err());
+        assert!(Reader::new(&[], "t").uleb128().is_err());
+        assert_eq!(Reader::new(&[0x7F], "t").sleb128(), Ok(-1));
+        assert_eq!(Reader::new(&[0x80, 0x7F], "t").sleb128(), Ok(-128));
+        assert_eq!(Reader::new(&[0x3F], "t").sleb128(), Ok(63));
+        assert_eq!(
+            Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x78], "t").sleb128(),
+            Ok(i32::MIN)
+        );
+        assert!(Reader::new(&long, "t").sleb128().is_err());
+        assert_eq!(Reader::new(&[0x00], "t").uleb128p1(), Ok(u32::MAX));
+        assert_eq!(Reader::new(&[0x05], "t").uleb128p1(), Ok(4));
+        // Inside class data: the class is marked incomplete, the file is
+        // still read.
+        let mut spec = sample_spec();
+        spec.classes[0].raw_class_data = Some(long.to_vec());
+        let d = one(spec.write());
+        assert!(!d.class_defs()[0].complete);
+        assert!(d.notes().contains(&NOTE_CLASS_DATA_DAMAGED));
+    }
+
+    #[test]
+    fn mutf8_nul_and_surrogate_pairs_decode() {
+        // "A", NUL as C0 80, "B", U+1F600 as two 3-byte surrogates, é, end.
+        let bytes = [
+            0x41, 0xC0, 0x80, 0x42, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0xC3, 0xA9, 0x00, 0x41,
+        ];
+        let d = decode_mutf8(&bytes, MAX_STRING_CHARS);
+        assert_eq!(d.text, "A\0B\u{1F600}é");
+        assert_eq!(d.scanned, 13);
+        assert!(!d.cut);
+        // Through a parsed file.
+        let mut spec = sample_spec();
+        spec.strings[10] = "a\0b\u{1F600}\u{20AC}".into();
+        let d = one(spec.write());
+        assert_eq!(d.string(10), Some(s("a\0b\u{1F600}\u{20AC}")));
+    }
+
+    #[test]
+    fn mutf8_garbage_becomes_replacement() {
+        let r = '\u{FFFD}';
+        // A lone continuation, a 4-byte lead, a lead without its
+        // continuation, a lone high surrogate.
+        let bytes = [0x80, 0xF0, 0xC3, 0x28, 0xED, 0xA0, 0x80, 0x78, 0x00];
+        let d = decode_mutf8(&bytes, MAX_STRING_CHARS);
+        assert_eq!(d.text, format!("{r}{r}{r}({r}x"));
+        // A lone low surrogate, and a 3-byte lead cut by the end of the
+        // bytes (no NUL).
+        let d = decode_mutf8(&[0xED, 0xB0, 0x80, 0xE2, 0x82], MAX_STRING_CHARS);
+        assert_eq!(d.text, format!("{r}{r}{r}"));
+        assert_eq!(d.scanned, 5);
+        // Cut at the limit; a surrogate pair split by the cut ends in U+FFFD.
+        let mut long = vec![b'a'; 10];
+        long.extend([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0x00]);
+        let d = decode_mutf8(&long, 11);
+        assert!(d.cut);
+        assert_eq!(d.text, format!("aaaaaaaaaa{r}"));
+        // In a parsed file a cut string is noted.
+        let mut spec = sample_spec();
+        spec.strings[10] = "z".repeat(MAX_STRING_CHARS + 5);
+        let d = one(spec.write());
+        assert_eq!(d.string(10).unwrap().len(), MAX_STRING_CHARS);
+        assert!(d.notes().contains(&NOTE_STRING_CUT));
+    }
+
+    #[test]
+    fn code_item_past_file_is_malformed() {
+        let bytes = sample_spec().write();
+        let d = one(bytes.clone());
+        let len = bytes.len() as u32;
+        for off in [len, len - 8, len - 1, u32::MAX] {
+            assert!(
+                matches!(
+                    d.code_item(off),
+                    Err(ApkError::Malformed {
+                        part: "DEX code item",
+                        ..
+                    })
+                ),
+                "{off}"
+            );
+        }
+        // insns_size of 0xFFFF_FFFF.
+        let run = run_off(&d);
+        let mut v = bytes.clone();
+        put32(&mut v, run as usize + 12, u32::MAX);
+        let d = one(v);
+        assert!(matches!(
+            d.code_item(run),
+            Err(ApkError::Malformed {
+                part: "DEX code item",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn try_past_insns_is_malformed() {
+        let t = |start, count, handler| TrySpec {
+            start,
+            count,
+            handler,
+        };
+        let code = |tries: Vec<TrySpec>| {
+            let mut spec = sample_spec();
+            let m = &mut spec.classes[0].virtual_methods[0];
+            m.code.as_mut().unwrap().tries = tries;
+            let d = one(spec.write());
+            d.code_item(run_off(&d))
+        };
+        assert!(code(vec![t(0, 3, 0)]).is_ok());
+        for bad in [t(0, 4, 0), t(3, 1, 0), t(u32::MAX, 2, 0)] {
+            assert!(
+                matches!(
+                    code(vec![bad.clone()]),
+                    Err(ApkError::Malformed {
+                        part: "DEX code item",
+                        ..
+                    })
+                ),
+                "{bad:?}"
+            );
+        }
+        // A handler offset that isn't the start of a handler.
+        let mut spec = sample_spec();
+        let c = spec.classes[0].virtual_methods[0].code.as_mut().unwrap();
+        c.raw_handlers = Some(vec![1, 0x00, 0x00]); // one handler: catch-all at 0
+        c.tries = vec![t(0, 1, 2)];
+        let d = one(spec.write());
+        assert!(d.code_item(run_off(&d)).is_err());
+        let c = spec.classes[0].virtual_methods[0].code.as_mut().unwrap();
+        c.tries = vec![t(0, 1, 1)];
+        let d = one(spec.write());
+        assert_eq!(
+            d.code_item(run_off(&d)).unwrap().handlers,
+            vec![CatchHandler {
+                catches: vec![],
+                catch_all: Some(0)
+            }]
+        );
+    }
+
+    #[test]
+    fn handler_list_bounded() {
+        let with_handlers = |raw: Vec<u8>, handler: usize| {
+            let mut spec = sample_spec();
+            let c = spec.classes[0].virtual_methods[0].code.as_mut().unwrap();
+            c.raw_handlers = Some(raw);
+            c.tries = vec![TrySpec {
+                start: 0,
+                count: 1,
+                handler,
+            }];
+            let d = one(spec.write());
+            d.code_item(run_off(&d))
+        };
+        // A list size of 2^32 - 1 with a few bytes behind it.
+        let mut raw = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        raw.extend([0x00, 0x00]);
+        assert!(with_handlers(raw, 5).is_err());
+        // One more than the cap, with enough bytes for every handler.
+        let n = MAX_CATCH_HANDLERS + 1;
+        let mut raw = uleb(n as u32);
+        let first = raw.len();
+        raw.extend(std::iter::repeat_n([0x00, 0x00], n).flatten()); // catch-all at 0
+        assert!(matches!(
+            with_handlers(raw, first),
+            Err(ApkError::TooLarge(_))
+        ));
+        // Exactly the cap is read.
+        let n = MAX_CATCH_HANDLERS;
+        let mut raw = uleb(n as u32);
+        let first = raw.len();
+        raw.extend(std::iter::repeat_n([0x00, 0x00], n).flatten());
+        let code = with_handlers(raw, first).unwrap();
+        assert_eq!(code.handlers.len(), MAX_CATCH_HANDLERS);
+        assert_eq!(code.tries[0].handler, 0);
+        // A handler claiming 2^31 typed catches, and i32::MIN.
+        for size in [i32::MAX, i32::MIN] {
+            let mut raw = uleb(1);
+            raw.extend(sleb(size));
+            raw.extend([0x00, 0x00, 0x00]);
+            assert!(with_handlers(raw, 1).is_err(), "{size}");
+        }
+    }
+
+    /// `depth` arrays nested in each other (the outer one included), the
+    /// innermost holding `Int(1)`.
+    fn nested_arrays(depth: usize) -> Vec<u8> {
+        let mut v = uleb(1);
+        for _ in 1..depth {
+            v.push(0x1c);
+            v.extend(uleb(1));
+        }
+        v.extend([0x04, 0x01]);
+        v
+    }
+
+    #[test]
+    fn static_values_decode_nested_arrays_to_depth_16() {
+        let with_values = |raw: Vec<u8>| {
+            let mut spec = sample_spec();
+            spec.classes[0].static_values = Some(raw);
+            one(spec.write())
+        };
+        let d = with_values(nested_arrays(MAX_VALUE_DEPTH));
+        let mut v = &d.class_defs()[0].static_values;
+        for _ in 1..MAX_VALUE_DEPTH {
+            let [EncodedValue::Array(inner)] = v.as_slice() else {
+                panic!("{v:?}")
+            };
+            v = inner;
+        }
+        assert_eq!(v, &vec![EncodedValue::Int(1)]);
+        assert!(d.complete());
+
+        let d = with_values(nested_arrays(MAX_VALUE_DEPTH + 1));
+        let c = &d.class_defs()[0];
+        assert!(!c.complete);
+        assert!(c.static_values.is_empty());
+        assert!(d.notes().contains(&NOTE_STATIC_VALUES));
+        // The rest of the class is still read.
+        assert!(c.data.is_some());
+
+        // Every kind of value, with sign and zero extension.
+        let mut raw = uleb(17);
+        raw.extend([0x00, 0xFF]); // byte -1
+        raw.extend([0x22, 0x00, 0x80]); // short, 2 bytes: -32768
+        raw.extend([0x23, 0xFF, 0xFF]); // char 0xFFFF
+        raw.extend([0x04, 0x80]); // int, 1 byte: -128
+        raw.extend([0x46, 0x01, 0x02, 0x83]); // long, 3 bytes: sign-extended
+        raw.extend([0x30, 0x80, 0x3F]); // float, 2 bytes: high bytes of 1.0
+        raw.extend([0x31, 0xF0, 0x3F]); // double, 2 bytes: 1.0
+        raw.extend([0x15, 0x03]); // method type 3
+        raw.extend([0x16, 0x04]); // method handle 4
+        raw.extend([0x57, 0x01, 0x00, 0x01]); // string 0x10001, 3 bytes
+        raw.extend([0x18, 0x02]); // type 2
+        raw.extend([0x19, 0x00]); // field 0
+        raw.extend([0x1a, 0x01]); // method 1
+        raw.extend([0x1b, 0x00]); // enum 0
+        // An annotation (type 3, one element holding an array): skipped.
+        raw.extend([0x1d, 0x03, 0x01, 0x09, 0x1c, 0x01, 0x04, 0x05]);
+        raw.extend([0x1e]); // null
+        raw.extend([0x3f]); // boolean true
+        let d = with_values(raw);
+        use EncodedValue::*;
+        assert_eq!(
+            d.class_defs()[0].static_values,
+            vec![
+                Byte(-1),
+                Short(-32768),
+                Char(0xFFFF),
+                Int(-128),
+                Long(-0x7C_FDFF),
+                Float(1.0),
+                Double(1.0),
+                MethodType(3),
+                MethodHandle(4),
+                String(0x1_0001),
+                Type(2),
+                Field(0),
+                Method(1),
+                Enum(0),
+                Annotation,
+                Null,
+                Boolean(true),
+            ]
+        );
+        assert!(d.complete());
+        // Sizes past a kind's width, and unknown kinds, are damaged.
+        for bad in [
+            vec![0x01, 0x20, 0x00, 0x00],       // byte with 2 bytes
+            vec![0x01, 0xA4, 0, 0, 0, 0, 0, 0], // int with 6 bytes
+            vec![0x01, 0x05],                   // unknown kind
+            vec![0x01, 0x3e],                   // null with an argument
+            vec![0x01, 0x1c, 0xFF, 0xFF, 0x03], // array longer than the bytes
+        ] {
+            let d = with_values(bad.clone());
+            assert!(!d.class_defs()[0].complete, "{bad:?}");
+            assert!(d.class_defs()[0].static_values.is_empty());
+        }
+    }
+
+    #[test]
+    fn debug_lines_decode_and_cap() {
+        let with_debug = |d: Vec<u8>| {
+            let mut spec = sample_spec();
+            let c = spec.classes[0].virtual_methods[0].code.as_mut().unwrap();
+            c.debug = Some(d);
+            let dex = one(spec.write());
+            let code = dex.code_item(run_off(&dex)).unwrap();
+            (dex, code.debug_off)
+        };
+        // line_start 100, two parameters (named, unnamed), then every
+        // opcode once.
+        let mut d = uleb(100);
+        d.extend(uleb(2));
+        d.extend(uleb(1));
+        d.extend(uleb(0));
+        d.push(0x0e); // (0, 100)
+        d.push(0x01); // ADVANCE_PC 5
+        d.extend(uleb(5));
+        d.push(0x02); // ADVANCE_LINE -3
+        d.extend(sleb(-3));
+        d.push(0x03); // START_LOCAL v1 name 0 type 0
+        d.extend([0x01, 0x01, 0x01]);
+        d.push(0x04); // START_LOCAL_EXTENDED v2 name type sig
+        d.extend([0x02, 0x00, 0x00, 0x00]);
+        d.extend([0x05, 0x01]); // END_LOCAL v1
+        d.extend([0x06, 0x01]); // RESTART_LOCAL v1
+        d.push(0x07); // PROLOGUE_END
+        d.push(0x08); // EPILOGUE_BEGIN
+        d.extend([0x09, 0x00]); // SET_FILE none
+        d.push(0x1e); // (6, 98)
+        d.push(0x0a); // adjusted 0: addr +0, line -4 → (6, 94)
+        d.push(0xff); // adjusted 245: addr +16, line -4+5 → (22, 95)
+        d.push(0x00);
+        d.push(0x1e); // after the end: not read
+        let (dex, off) = with_debug(d);
+        assert_eq!(
+            dex.debug_lines(off, 100),
+            vec![(0, 100), (6, 98), (6, 94), (22, 95)]
+        );
+        assert_eq!(dex.debug_lines(off, 2), vec![(0, 100), (6, 98)]);
+        assert!(dex.debug_lines(off, 0).is_empty());
+        assert!(dex.debug_lines(u32::MAX, 100).is_empty());
+        assert!(dex.debug_lines(0, 100).len() <= 100);
+
+        // A long stream is cut at MAX_DEBUG_LINES whatever `max` asks.
+        let mut d = uleb(1);
+        d.extend(uleb(0));
+        d.extend(std::iter::repeat_n(0x1e, MAX_DEBUG_LINES + 50));
+        d.push(0x00);
+        let (dex, off) = with_debug(d);
+        let lines = dex.debug_lines(off, usize::MAX);
+        assert_eq!(lines.len(), MAX_DEBUG_LINES);
+        assert_eq!(lines[1], (2, 3));
+
+        // A huge parameter count, or a stream with no end: bounded, no panic.
+        let mut d = uleb(1);
+        d.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+        d.extend([0x0e; 8]);
+        let (dex, off) = with_debug(d);
+        assert!(dex.debug_lines(off, 100).len() <= 8);
+    }
+
+    #[test]
+    fn bidi_and_control_in_names_are_kept_sanitized_at_display() {
+        let name = "Lcom/\u{202E}gpj/\u{7}X\u{200F};";
+        let mut spec = sample_spec();
+        spec.strings[3] = name.into();
+        let d = one(spec.write());
+        // The model keeps the name as written.
+        assert_eq!(d.type_descriptor(1), Some(s(name)));
+        let java = java_class_name(&d.type_descriptor(1).unwrap()).unwrap();
+        assert_eq!(java, "com.\u{202E}gpj.\u{7}X\u{200F}");
+        // Display cleans it: the bidi marks go, the control is shown.
+        let shown = aemu_adb::sanitize_line(&java, false);
+        assert_eq!(shown, "com.gpj.\u{2407}X");
+    }
+
+    #[test]
+    fn java_type_rules() {
+        for (d, j) in [
+            ("I", "int"),
+            ("V", "void"),
+            ("Z", "boolean"),
+            ("B", "byte"),
+            ("S", "short"),
+            ("C", "char"),
+            ("J", "long"),
+            ("F", "float"),
+            ("D", "double"),
+            ("Ljava/lang/String;", "java.lang.String"),
+            ("[Ljava/lang/String;", "java.lang.String[]"),
+            ("[[J", "long[][]"),
+            ("La/b$C;", "a.b$C"),
+            // Not well formed: returned as they are.
+            ("", ""),
+            ("Lfoo", "Lfoo"),
+            ("[", "["),
+            ("Q", "Q"),
+            ("II", "II"),
+            ("L;", "L;"),
+            ("[V", "[V"),
+        ] {
+            assert_eq!(java_type(d), j, "{d}");
+        }
+        assert_eq!(
+            java_class_name("Lcom/example/Foo;").as_deref(),
+            Some("com.example.Foo")
+        );
+        assert_eq!(java_class_name("[Lcom/Foo;"), None);
+        assert_eq!(java_class_name("I"), None);
+        assert_eq!(java_class_name("Lfoo"), None);
+        assert_eq!(java_class_name("L;"), None);
+        // More than 255 dimensions isn't a type.
+        let deep = format!("{}I", "[".repeat(256));
+        assert_eq!(java_type(&deep), deep);
+        let ok = format!("{}I", "[".repeat(255));
+        assert_eq!(java_type(&ok), format!("int{}", "[]".repeat(255)));
+    }
+
+    /// Every accessor on every index a parsed file may answer for.
+    fn exercise(d: &Dex) {
+        for i in 0..d.string_count() as u32 + 2 {
+            let _ = d.string(i);
+        }
+        for i in 0..d.type_count() as u32 + 2 {
+            let _ = d.type_descriptor(i);
+        }
+        for i in 0..d.proto_count() as u32 + 2 {
+            let _ = d.proto(i);
+        }
+        for i in 0..d.field_count() as u32 + 2 {
+            let _ = d.field(i);
+        }
+        for i in 0..d.method_count() as u32 + 2 {
+            let _ = d.method(i);
+        }
+        for c in d.class_defs() {
+            let Some(data) = &c.data else { continue };
+            for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+                let _ = d.method(m.method);
+                if let Ok(code) = d.code_item(m.code_off) {
+                    assert!(code.insns.end <= d.bytes().len());
+                    assert!(d.debug_lines(code.debug_off, 1000).len() <= 1000);
+                }
+            }
+        }
+    }
+
+    fn container_sample() -> Vec<u8> {
+        container(&[sample_spec(), sample_spec()])
+    }
+
+    #[test]
+    fn truncated_at_every_offset_never_panics() {
+        for valid in [sample_spec().write(), container_sample()] {
+            for cut in 0..valid.len() {
+                let mut v = valid[..cut].to_vec();
+                if let Ok(all) = parse(v.clone()) {
+                    all.iter().for_each(exercise);
+                }
+                // With the sizes fixed up, so the cut reaches past the
+                // header checks.
+                if v.len() >= 0x78 {
+                    let n = v.len() as u32;
+                    put32(&mut v, 0x20, n);
+                    put32(&mut v, 0x70, n);
+                    if let Ok(all) = parse(v) {
+                        all.iter().for_each(exercise);
+                    }
+                }
+            }
+        }
+    }
+
+    /// xorshift64, so the inputs are the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let valid = sample_spec().write();
+        let valid41 = container_sample();
+        let mut parsed = 0;
+        for i in 0..20_000 {
+            let input: Vec<u8> = match i % 4 {
+                // Pure noise.
+                0 => (0..rng.below(4097)).map(|_| rng.next() as u8).collect(),
+                // Noise behind a valid header.
+                1 => {
+                    let mut v = valid[..0x70].to_vec();
+                    v.extend((0..rng.below(4097)).map(|_| rng.next() as u8));
+                    let n = v.len() as u32;
+                    put32(&mut v, 0x20, n);
+                    v
+                }
+                // A valid file with some bytes changed.
+                _ => {
+                    let mut v = if i % 4 == 2 {
+                        valid.clone()
+                    } else {
+                        valid41.clone()
+                    };
+                    for _ in 0..1 + rng.below(8) {
+                        let at = rng.below(v.len());
+                        v[at] = match rng.below(4) {
+                            0 => 0xFF,
+                            1 => 0x00,
+                            2 => 0x80,
+                            _ => rng.next() as u8,
+                        };
+                    }
+                    if rng.below(4) == 0 {
+                        v.truncate(rng.below(v.len() + 1));
+                    }
+                    v
+                }
+            };
+            if let Ok(all) = parse(input) {
+                parsed += 1;
+                all.iter().for_each(exercise);
+            }
+        }
+        // The mutations reach the parser's inner parts, not only the header.
+        assert!(parsed > 1_000, "{parsed}");
+    }
+
+    #[test]
+    fn shared_class_data_is_capped_and_noted() {
+        // 2 048 classes share one class_data of 4 096 methods: 8 M items
+        // if each were read in full.
+        let n_classes = 2_048;
+        let n_methods = 4_096u32;
+        let mut spec = many_classes(n_classes);
+        spec.strings.push("V".into());
+        spec.strings.push("m".into());
+        spec.types.push(n_classes as u32);
+        spec.protos.push(ProtoSpec {
+            shorty: n_classes as u32,
+            ret: n_classes as u32,
+            params: vec![],
+        });
+        for _ in 0..n_methods {
+            spec.methods.push((0, 0, n_classes as u32 + 1));
+        }
+        spec.classes[0].direct_methods = (0..n_methods)
+            .map(|m| MethodSpec {
+                method: m,
+                access: 1,
+                code: None,
+            })
+            .collect();
+        for c in spec.classes.iter_mut().skip(1) {
+            c.share_class_data_of = Some(0);
+        }
+        let d = one(spec.write());
+        let kept: usize = d
+            .class_defs()
+            .iter()
+            .filter_map(|c| c.data.as_ref())
+            .map(|data| data.direct_methods.len())
+            .sum();
+        assert!(kept <= MAX_DEX_ITEMS, "{kept}");
+        assert!(kept >= MAX_DEX_ITEMS - n_methods as usize, "{kept}");
+        assert!(!d.complete());
+        assert!(d.notes().contains(&NOTE_ITEM_CAP));
+        assert!(d.class_defs()[0].complete);
+        assert!(!d.class_defs()[n_classes - 1].complete);
+        // The classes past the cap cost no reading.
+        let file = d.bytes().len() as u64;
+        assert!(
+            d.work_used() <= MAX_DEX_ITEMS as u64 + 2 * file,
+            "{}",
+            d.work_used()
+        );
+    }
+
+    #[test]
+    fn overlapping_strings_are_charged() {
+        // 20 000 string ids each pointing inside one 60 000-character
+        // string: 1.2 G characters if each were decoded in full.
+        let mut spec = DexSpec::default();
+        spec.strings.push("q".repeat(60_000));
+        let mut v = spec.write();
+        let table = get32(&v, 0x3C);
+        let first = get32(&v, table as usize);
+        // A new, bigger table after the file.
+        let n = 20_000u32;
+        let new_table = v.len() as u32;
+        for i in 0..n {
+            v.extend((first + 3 + i).to_le_bytes());
+        }
+        put32(&mut v, 0x38, n);
+        put32(&mut v, 0x3C, new_table);
+        let len = v.len() as u32;
+        put32(&mut v, 0x20, len);
+        assert_eq!(parse(v).err(), Some(ApkError::TooLarge("DEX string text")));
+    }
+
+    #[test]
+    fn shared_static_values_are_charged() {
+        // 128 classes share one array of 60 000 values: 7.7 M values if
+        // each were read in full.
+        let n = 128;
+        let mut spec = many_classes(n);
+        let mut raw = uleb(60_000);
+        raw.extend(std::iter::repeat_n(0x1e, 60_000));
+        spec.classes[0].static_values = Some(raw);
+        let mut v = spec.write();
+        let classes = get32(&v, 0x64) as usize;
+        let shared = get32(&v, classes + 28);
+        for i in 1..n {
+            put32(&mut v, classes + 32 * i + 28, shared);
+        }
+        let d = one(v);
+        let kept: usize = d.class_defs().iter().map(|c| c.static_values.len()).sum();
+        assert!(kept <= MAX_DEX_ITEMS);
+        assert!(!d.complete());
+        assert!(d.notes().contains(&NOTE_ITEM_CAP));
+        assert_eq!(d.class_defs()[0].static_values.len(), 60_000);
+        assert!(!d.class_defs()[n - 1].complete);
+    }
+
+    #[test]
+    fn container_tables_stay_in_their_file() {
+        let pair = container_sample();
+        let second_at = get32(&pair, 0x20) as usize;
+        // The second file's tables pointed at the first file's: refused, so
+        // 64 files can't all read one big table again.
+        for (size_at, off_at) in [
+            (0x38, 0x3C),
+            (0x40, 0x44),
+            (0x48, 0x4C),
+            (0x50, 0x54),
+            (0x58, 0x5C),
+            (0x60, 0x64),
+        ] {
+            let mut v = pair.clone();
+            let first_off = get32(&v, off_at);
+            put32(&mut v, second_at + off_at, first_off);
+            assert!(
+                matches!(parse(v), Err(ApkError::Malformed { .. })),
+                "{size_at:#x}"
+            );
+        }
+        // A table that starts in the file but runs past its end.
+        let mut v = pair.clone();
+        let n = get32(&v, 0x60);
+        let off = get32(&v, 0x64);
+        let first_size = second_at as u32;
+        put32(&mut v, 0x60, n + (first_size - off) / 32);
+        assert!(matches!(parse(v), Err(ApkError::Malformed { .. })));
+        // A standalone file's tables may be anywhere in it (the sample's
+        // own layout already says so).
+        assert!(parse(sample_spec().write()).is_ok());
+    }
+
+    #[test]
+    fn shared_proto_lists_are_read_once() {
+        // 60 000 protos share one list of 255 parameters: 15 M type checks
+        // if each were read again.
+        let n = 60_000usize;
+        let mut spec = DexSpec {
+            strings: strings(&["I", "V"]),
+            types: vec![0, 1],
+            protos: vec![
+                ProtoSpec {
+                    shorty: 1,
+                    ret: 1,
+                    params: vec![],
+                };
+                n
+            ],
+            ..DexSpec::default()
+        };
+        spec.protos[0].params = vec![0; 255];
+        let mut v = spec.write();
+        let protos = get32(&v, 0x4C) as usize;
+        let shared = get32(&v, protos + 8);
+        for i in 1..n {
+            put32(&mut v, protos + 12 * i + 8, shared);
+        }
+        let d = one(v);
+        assert_eq!(d.proto(n as u32 - 1).unwrap().params.len(), 255);
+        assert!(d.work_used() < 4 * n as u64, "{}", d.work_used());
+        // A shared list is still checked against each file's own types: a
+        // second file with one type can't use a list naming type 1.
+        let one_type = DexSpec {
+            strings: strings(&["I", "V"]),
+            types: vec![0],
+            protos: vec![ProtoSpec {
+                shorty: 1,
+                ret: 0,
+                params: vec![0],
+            }],
+            ..DexSpec::default()
+        };
+        let mut two_types = one_type.clone();
+        two_types.types = vec![0, 1];
+        two_types.protos[0].params = vec![1];
+        let mut v = container(&[two_types, one_type]);
+        assert!(parse(v.clone()).is_ok());
+        // The second file's proto pointed at the first file's list.
+        let first_protos = get32(&v, 0x4C) as usize;
+        let list = get32(&v, first_protos + 8);
+        let second_at = get32(&v, 0x20) as usize;
+        let second_protos = get32(&v, second_at + 0x4C) as usize;
+        put32(&mut v, second_protos + 8, list);
+        assert!(matches!(
+            parse(v),
+            Err(ApkError::Malformed {
+                part: "DEX protos",
+                ..
+            })
+        ));
+    }
+}

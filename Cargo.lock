@@ -159,6 +159,7 @@ dependencies = [
 name = "aemu-apk"
 version = "1.3.0"
 dependencies = [
+ "aemu-adb",
  "aws-lc-rs",
  "crc32fast",
  "flate2",

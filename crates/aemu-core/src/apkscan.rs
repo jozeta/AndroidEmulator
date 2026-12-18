@@ -210,6 +210,11 @@ fn apk_error(e: &ApkError) -> UserError {
         ),
         ApkError::NotAnApk => uerr("That file isn't an APK", "Choose an APK file.", ""),
         ApkError::Zip(_) | ApkError::Io(_) => uerr("Couldn't open the APK", next, e.to_string()),
+        ApkError::Unsupported(what) => uerr(
+            "Couldn't read a part of the APK",
+            "It uses a format this app doesn't read.",
+            *what,
+        ),
     }
 }
 

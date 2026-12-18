@@ -61,6 +61,47 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(a))
     }
 
+    /// An unsigned LEB128 of at most 5 bytes, as ART's checked decoder reads
+    /// it: a fifth byte that still has its continuation bit set is
+    /// malformed, and bits past the 32nd are dropped.
+    pub(crate) fn uleb128(&mut self) -> Result<u32, ApkError> {
+        let start = self.pos;
+        let mut result = 0u32;
+        for i in 0..5u32 {
+            let b = self.u8().map_err(|_| self.err(start))?;
+            result |= u32::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                return Ok(result);
+            }
+        }
+        Err(self.err(start))
+    }
+
+    /// A signed LEB128 of at most 5 bytes, sign-extended from its last
+    /// byte.
+    pub(crate) fn sleb128(&mut self) -> Result<i32, ApkError> {
+        let start = self.pos;
+        let mut result = 0u32;
+        for i in 0..5u32 {
+            let b = self.u8().map_err(|_| self.err(start))?;
+            let shift = 7 * i;
+            result |= u32::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                if shift + 7 < 32 && b & 0x40 != 0 {
+                    result |= u32::MAX << (shift + 7);
+                }
+                return Ok(result as i32);
+            }
+        }
+        Err(self.err(start))
+    }
+
+    /// `uleb128p1`: the value plus one as a ULEB128, so 0 reads as
+    /// `u32::MAX` (DEX's "no index").
+    pub(crate) fn uleb128p1(&mut self) -> Result<u32, ApkError> {
+        Ok(self.uleb128()?.wrapping_sub(1))
+    }
+
     /// A `Malformed` error for this reader's part at `offset`.
     pub(crate) fn err(&self, offset: usize) -> ApkError {
         ApkError::Malformed {

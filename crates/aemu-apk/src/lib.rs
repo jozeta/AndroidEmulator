@@ -1,8 +1,9 @@
 //! APK analysis: the binary XML (AXML) of `AndroidManifest.xml` and its
 //! string pool, `resources.arsc`, the manifest model, the network
 //! security config, permission classes (with the vendored AOSP platform
-//! permission table) and the app report. UI-free. Every byte comes from an untrusted APK: reads go
-//! through the bounds-checked `Reader`, every count is checked against the
+//! permission table), the app report and the DEX model. UI-free. Every byte
+//! comes from an untrusted APK: reads go through the bounds-checked
+//! `Reader`, every count is checked against the
 //! bytes left (and a cap) before allocating, the element tree is built with an
 //! explicit stack, strings are cut and decoded lossily, and nothing here logs.
 
@@ -15,6 +16,7 @@ mod arsc;
 mod attrs;
 mod axml;
 mod bytes;
+mod dex;
 mod manifest;
 mod nsc;
 mod permissions;
@@ -28,6 +30,14 @@ pub(crate) mod testxml;
 pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_facts};
 pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
+pub use dex::{
+    CatchHandler, ClassData, ClassDef, CodeItem, Dex, EncodedField, EncodedMethod, EncodedValue,
+    FieldRef, MAX_CATCH_HANDLERS, MAX_CLASS_DEFS, MAX_DEBUG_LINES, MAX_DEX_BYTES, MAX_DEX_FIELDS,
+    MAX_DEX_FILES, MAX_DEX_ITEMS, MAX_DEX_METHODS, MAX_DEX_PROTOS, MAX_DEX_STRINGS, MAX_DEX_TYPES,
+    MAX_ENCODED_VALUES, MAX_VALUE_DEPTH, MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED,
+    NOTE_ITEM_CAP, NOTE_STATIC_VALUES, NOTE_STRING_CUT, ProtoRef, TryItem, has_dex_magic,
+    is_dex_name, java_class_name, java_type, parse_dex,
+};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
     MAX_ACTIONS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_FILTER_CATEGORIES, MAX_FILTER_DATA,
@@ -94,6 +104,10 @@ pub enum ApkError {
     Zip(String),
     #[error("{0}")]
     Io(String),
+    /// A well-formed file in a form we don't read (such as a DEX version
+    /// past the ones we know).
+    #[error("{0}")]
+    Unsupported(&'static str),
 }
 
 impl ApkError {

@@ -12,6 +12,8 @@ flate2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Only to check that DEX names are cleaned by the display's sanitizer.
+aemu-adb = { path = "../aemu-adb" }
 # Only the ignored test that regenerates `permtable.rs` reads XML with it.
 quick-xml = { workspace = true }
 tempfile = { workspace = true }
