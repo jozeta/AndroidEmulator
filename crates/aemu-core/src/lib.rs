@@ -161,7 +161,7 @@ pub use h2view::{
 pub use hexdata::{
     ByteDiff, CopyForm, CopyTooLarge, HexFile, HexNeedle, Inspected, MAX_COPY, MAX_DIFF_RANGES,
     MAX_HEX_HITS, MAX_STRING_RUNS, NeedleScan, StringRun, byte_diff, copy_as, find_in, inspect,
-    strings_in,
+    needle_problem, strings_in,
 };
 pub use highlights::{
     FlowPart, HIGHLIGHTS_VERSION, HighlightColor, HighlightSettings, HighlightSource,

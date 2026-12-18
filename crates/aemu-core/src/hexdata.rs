@@ -51,23 +51,31 @@ pub const MAX_NEEDLE: usize = 256;
 
 fn pattern_of(needle: &HexNeedle) -> Vec<Option<u8>> {
     match needle {
-        HexNeedle::Bytes(b) => b.iter().take(MAX_NEEDLE).copied().collect(),
-        HexNeedle::Utf8(s) => s
-            .chars()
-            .take(MAX_NEEDLE)
-            .collect::<String>()
-            .bytes()
-            .map(Some)
-            .collect(),
+        HexNeedle::Bytes(b) => b.clone(),
+        HexNeedle::Utf8(s) => s.bytes().map(Some).collect(),
         HexNeedle::Utf16le(s) => s
-            .chars()
-            .take(MAX_NEEDLE)
-            .collect::<String>()
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .map(Some)
             .collect(),
     }
+}
+
+/// Why a needle can't be searched for (empty, or over `MAX_NEEDLE` bytes),
+/// or `None` when it can. Such a needle matches nothing; it is never shortened.
+pub fn needle_problem(n: &HexNeedle) -> Option<&'static str> {
+    let len = match n {
+        HexNeedle::Bytes(b) => b.len(),
+        HexNeedle::Utf8(s) => s.len(),
+        HexNeedle::Utf16le(s) => s.len().saturating_mul(2),
+    };
+    if len > MAX_NEEDLE {
+        return Some("A search pattern can be at most 256 bytes");
+    }
+    if len == 0 {
+        return Some("Type something to search for");
+    }
+    None
 }
 
 /// A streaming matcher: feed consecutive chunks, hits are start offsets.
@@ -86,7 +94,11 @@ impl fmt::Debug for NeedleScan {
 impl NeedleScan {
     pub fn new(needle: &HexNeedle) -> Self {
         Self {
-            pattern: pattern_of(needle),
+            pattern: if needle_problem(needle).is_some() {
+                Vec::new()
+            } else {
+                pattern_of(needle)
+            },
             tail: Vec::new(),
             next: 0,
         }
@@ -346,17 +358,45 @@ fn scan_runs(
 
 /// Find ASCII and UTF-16 LE strings of at least `min_len` characters
 /// (clamped to 2..=64) in `bytes`, which starts at `base`. Runs are added to
-/// `out` in offset order; the scan stops when `out` holds `cap` runs (a full
-/// `out` is the caller's cue to say the list is cut).
-pub fn strings_in(bytes: &[u8], base: u64, min_len: usize, out: &mut Vec<StringRun>, cap: usize) {
+/// `out` in offset order, at most `cap` in all. Returns true when runs were
+/// left out at the cap.
+pub fn strings_in(
+    bytes: &[u8],
+    base: u64,
+    min_len: usize,
+    out: &mut Vec<StringRun>,
+    cap: usize,
+) -> bool {
     let min_len = min_len.clamp(2, 64);
-    let first = out.len();
-    scan_runs(bytes, base, 0, false, min_len, out, cap);
-    scan_runs(bytes, base, 0, true, min_len, out, cap);
-    scan_runs(bytes, base, 1, true, min_len, out, cap);
-    if let Some(added) = out.get_mut(first..) {
-        added.sort_by_key(|r| (r.offset, r.utf16));
-    }
+    // Each pass collects one past the room left, so the lowest offsets of
+    // all three survive the cut and a dropped run is known.
+    let room = cap.saturating_sub(out.len());
+    let limit = room.saturating_add(1);
+    let mut found = Vec::new();
+    scan_runs(bytes, base, 0, false, min_len, &mut found, limit);
+    scan_runs(
+        bytes,
+        base,
+        0,
+        true,
+        min_len,
+        &mut found,
+        limit.saturating_mul(2),
+    );
+    scan_runs(
+        bytes,
+        base,
+        1,
+        true,
+        min_len,
+        &mut found,
+        limit.saturating_mul(3),
+    );
+    found.sort_by_key(|r| (r.offset, r.utf16));
+    let cut = found.len() > room;
+    found.truncate(room);
+    out.append(&mut found);
+    cut
 }
 
 /// The most differing ranges one comparison keeps.
@@ -473,10 +513,27 @@ mod tests {
     }
 
     #[test]
-    fn needle_is_capped_at_256() {
-        let n = HexNeedle::Utf8("a".repeat(300));
-        let (hits, _) = find_in(&[b'a'; 256], &n, 10);
-        assert_eq!(hits, vec![0]);
+    fn needle_over_256_matches_nothing_and_is_named() {
+        let long = HexNeedle::Utf8("a".repeat(257));
+        assert_eq!(
+            needle_problem(&long),
+            Some("A search pattern can be at most 256 bytes")
+        );
+        let (hits, more) = find_in(&[b'a'; 600], &long, 10);
+        assert!(hits.is_empty() && !more);
+        let mut scan = NeedleScan::new(&long);
+        let mut out = Vec::new();
+        scan.feed(0, &[b'a'; 600], &mut out, 10);
+        assert!(out.is_empty());
+        let bytes = HexNeedle::Bytes(vec![Some(1); 257]);
+        assert!(needle_problem(&bytes).is_some());
+        let utf16 = HexNeedle::Utf16le("a".repeat(129));
+        assert!(needle_problem(&utf16).is_some());
+        assert!(needle_problem(&HexNeedle::Bytes(Vec::new())).is_some());
+        assert!(needle_problem(&HexNeedle::Utf8(String::new())).is_some());
+        let ok = HexNeedle::Utf8("a".repeat(256));
+        assert_eq!(needle_problem(&ok), None);
+        assert_eq!(find_in(&[b'a'; 256], &ok, 10).0, vec![0]);
     }
 
     fn row<'a>(i: &'a Inspected, name: &str) -> &'a str {
@@ -561,6 +618,27 @@ mod tests {
         let mut out = Vec::new();
         strings_in(b"abcd", 0, 4, &mut out, 10);
         assert!(!out[0].cut);
+    }
+
+    #[test]
+    fn strings_cut_is_reported() {
+        let mut out = Vec::new();
+        assert!(strings_in(b"aaaa\0bbbb\0cccc", 0, 4, &mut out, 2));
+        assert_eq!(out.len(), 2);
+        let mut out = Vec::new();
+        assert!(!strings_in(b"aaaa\0bbbb", 0, 4, &mut out, 2));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn strings_cap_keeps_lowest_offsets_across_ascii_and_utf16() {
+        // A UTF-16 run at 0, then ASCII runs after it.
+        let mut data = b"h\0e\0l\0l\0o\0\xff".to_vec();
+        data.extend_from_slice(b"aaaa\0bbbb\0cccc");
+        let mut out = Vec::new();
+        assert!(strings_in(&data, 0, 4, &mut out, 2));
+        let got: Vec<(u64, bool)> = out.iter().map(|r| (r.offset, r.utf16)).collect();
+        assert_eq!(got, vec![(0, true), (11, false)]);
     }
 
     #[test]
