@@ -590,6 +590,19 @@ Repeater tabs, Intruder plans, and the states of the Match & Replace switch, Int
 HSTS. Traffic, traces and captures are written only on an explicit Save; the Workspace tab's notes
 autosave a second after the last edit.
 
+### Highlights (1.3.0)
+
+The highlight words are the user's own text, but the texts they run over (device output, network
+bodies, APK contents) are hostile, and a regex is code of a kind. User regexes are bounded: the
+`regex` crate runs in linear time (no backtracking, no look-around), compile and automaton sizes are
+capped, a pattern matches only if it can't match empty text, a word is at most 500 characters and
+there are at most 32, and each word is matched in at most 1 MiB of a text with a step limit, a
+150 ms limit and 256 marks. Matched text stays in memory: snippets are made plain, shown and copied
+redacted unless the window's **Show secret text** is on (never saved), and neither patterns nor
+snippets are logged (`Debug` shows lengths only). A word that looks like a secret is never written
+to `settings.toml`, and a hand-edited one is dropped at load. Traffic is matched on blocking workers,
+not on the proxy path.
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):

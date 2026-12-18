@@ -14,9 +14,43 @@ traffic, Frida traces, captures and notes together, reopens them step by step wi
 moves between computers as a `.aemuworkspace` file (private keys never included). Traffic session
 files (`.aemutraffic`) are unchanged: formats 2 and 3 as before. `.aemuworkspace` is new (format 1);
 1.2.0 can't open it. The Processes tab also got a right-click menu, a Properties window and a
-redesigned tree, and the Frida tab a How to guide and live output. The live run of M5 on macOS is
-still to be done, so the README shows "Screenshot pending" in place of its four screenshots.
+redesigned tree, and the Frida tab a How to guide and live output. **Highlights** is new: one list
+of words (text or regex) that are marked wherever the app shows text, with a Highlights tab that lists
+the matches. The live run of M5 and Highlights on macOS is still to be done, so the README shows
+"Screenshot pending" in place of its five screenshots.
 
+
+- **Highlights.** One list of search words for the whole app, kept in `settings.toml` under
+  `[highlights]` and shared by every device window. A word is plain text or a regex, with **Regex**
+  and **Match case** toggles, one of eight colours (or a custom one), an on switch and a place in the
+  list; when words overlap, the first in the list gives the colour. At most 32 words of 1 to 500
+  characters each. A regex that matches empty text (such as `.*`) is refused ("This regex matches
+  empty text, so it would mark everything"; use `.+`), look-around isn't supported, an invalid regex
+  shows its error under its row, and a word whose pattern looks like a secret is kept for this run
+  only ("This run only: looks like a secret") and never saved. Matches are marked in Logcat, adb and
+  Shell output, in Traffic (the Host and Path cells, the request line, headers and bodies), in
+  Findings, Frida runs and traces, App analysis, and in Apps, Processes and Files. The Overview,
+  Query, Cookies and form views of the inspector aren't marked. The **Highlights** tab (last in the
+  strip, also while the device is off) lists this device's matches by word and then by source, newest
+  first, with the time the entry was listed (not the flow's or the run's start time), a snippet and
+  **Jump**; its title shows a badge with the matches added while another tab was open. Snippets are
+  redacted unless **Show secret text** is on (off at every start, never saved), and **Copy matches**
+  copies the listed entries as plain text (at most 1 MiB or 5 000 lines).
+  - Limits: at most 256 marks per word in one text; one entry per word and text, with its number of
+    matches; at most 500 entries per word and source (the rest counted as "more"); text up to 1 MiB
+    is matched, and each word has a step limit and a time limit per text.
+  - Traffic is matched in the background, whatever tab is open. At most 16 devices keep matches
+    (the first in flow order); the rest are counted and the status line says so. A **Jump** to a flow
+    opens the Flows view on it, replacing a Flows filter that hides it, and opens the inspector's
+    Headers tab or its Body tab (the Body tab doesn't scroll to the line); a flow the store has
+    dropped shows **Gone** in place of Jump. A Frida run's matches stay after the device stops and are
+    marked Gone; traces are listed under the Frida source.
+  - App analysis matches are listed for the app whose detail is open (at most 32 apps are kept; APK
+    files opened from this computer are marked but not listed). Each Files folder is matched when it
+    is listed; after a word change only the last-listed folder is matched again (at most 16 folders
+    and 2 000 entries are kept). Logcat is matched while its panel is open and the Shell when its
+    output last changed.
+  - Words are never written to the log. Nothing leaves the computer.
 - **Workspaces** in the library, below the devices: one card per workspace with its device, its
   traffic recordings and captures, size and last change, and the marks **Device missing**,
   **Imported**, **Damaged** and **Open on <device>**. **New workspace** (also **New workspace from
@@ -133,7 +167,7 @@ done, so screenshots of the new views are not in the README yet.
 - The Findings view's first line counts what the tab's badge counts: "20 findings in 12 flows + 3 info".
 - With a Flows filter on, **Save report…** (Findings) and **Save as Markdown…** (Map) save only the flows that pass it; the file starts with ``Filter: `<query>` `` and the message says "Saved N of M flows (filtered)".
 - Fixed: the Findings view could show the previous filter's groups after a new filter when its counters happened to add up the same.
-- Fixed: on a Research device the **App (inferred)** column, the Filters panel's **App** list and the Map named almost no app. A connection that closed before the device was read, or the first read after the proxy started, made every connection within 2 seconds of it `unknown`, so a browser's bursts were always unknown. A closed connection no longer blocks an open one. If the proxy still sees the device's side of a connection open, the device's socket must be in the read. When every socket it could be belongs to one app, that app is named. Each connection is first checked against the emulator's own sockets (macOS and Windows), so a host program or another emulator using the device's proxy port is never named after one of its apps, and a device socket to the proxy's port at any other address of the emulator's network keeps the connections around it `unknown`; when that check can't tell, the device's sockets must also account for every connection accepted around it. Still `unknown`: connections that closed before they were checked, two apps connecting at once, anything not from the device, and, when the emulator check can't tell, bursts in which a connection ended unseen and the first 2 seconds after the proxy starts.
+- Fixed: on a Research device the **App (inferred)** column, the Filters panel's **App** list and the Map named almost no app. A connection that closed before the device was read, or the first read after the proxy started, made every connection within 2 seconds of it `unknown`, so a browser's bursts were always unknown. A closed connection no longer blocks an open one. If the proxy still sees the device's side of a connection open, the device's socket must be in the read. When every socket it could be belongs to one app, that app is named. Each connection is first checked against the emulator's own sockets (macOS and Windows), so a host program or another emulator using the device's proxy port is never named after one of its apps, and a device socket to the proxy's port at any other address of the emulator's network keeps the connections around it `unknown`; when that check can't tell, the device's sockets must also account for every connection accepted around it. Still `unknown`: connections that closed before they were checked, two apps connecting at once, anything not from the device, and, when the emulator check can't tell, bursts in which a connection ended unseen and the first 2 seconds after the proxy starts. This works on macOS; on Windows it is compiled and type-checked but not yet run, and on Linux the emulator check can't tell, so bursts there stay `unknown`.
 - The flow count over the table says "· all devices" while every device's flows are shown, and the App picker's reason on a Play Store device is short ("Needs root"; the note says the rest).
 - Thirteen more passive checks in **Findings**: credentials in the URL, HTTP Basic authentication, long-lived JWTs, sensitive responses that may be cached, HTML pages without HSTS, HTML pages without CSP or frame protection, possible open redirects, internal IP addresses, storage bucket listings, Firebase databases readable without auth, GraphQL field suggestions, mixed content and location sent. Each names where it is, never a value.
 - **Technologies** in Findings: the web servers, CDNs and WAFs, frameworks, backends, cloud providers, CMSs and app SDKs a flow shows, from headers, cookie names (never values), hosts, paths and HTML page markers, with version, category and evidence ("nginx 1.25.3 · Web server · Server header"). A Technologies section per app and host (sortable by category, click a host to see its flows) and a Technologies table in the report. They are kept apart from findings: never a ⚑, never counted by `is:finding`, the badge or the Map; `finding:technology` filters them.

@@ -8,11 +8,11 @@ capture, root shell, Frida and API call recording.
 
 **Version:** 1.3.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
 (researcher tools), M3a (traffic and certificates), M3b (traffic power tools), M4 (app analysis
-and Frida) and M5 (assessment workspace) are implemented; Highlights and the app-testing toolkit (M6)
-are planned next. Started 2026-12-14.
+and Frida) M5 (assessment workspace) and Highlights are implemented; the app-testing toolkit (M6)
+is planned next. Started 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b, M3a, M3b, M4 and M5 on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b, M3a, M3b, M4, M5 and Highlights on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
@@ -34,6 +34,16 @@ are planned next. Started 2026-12-14.
 - **Processes:** a right-click menu (**Properties…**, **Go to ▸**, **Copy ▸**, **Show in Logcat**,
   **Show details**, **Stop app…**, **Kill…**), a **Properties** window, and a redesigned tree with
   guide lines, chevrons, child counts, **Expand all** and **Collapse all**, and ← and → keys.
+- **Highlights:** one list of words (text or regex, with **Regex** and **Match case**, a colour each,
+  on or off) that the app marks wherever it shows text: Logcat, adb and Shell output, Traffic (URL,
+  headers and bodies), Findings, Frida runs and traces, App analysis, Apps, Processes and Files. The
+  new **Highlights** tab lists this device's matches by word and source, with a time, a snippet and
+  **Jump**, and a badge for new ones. See "Highlight words everywhere" under How to.
+- **Traffic:** the App (inferred) column ties each connection to this device's emulator process before
+  it names an app, so a host program or another emulator is never named after one of its apps and
+  unproven connections stay `unknown` (macOS; see Known limits). The **CONNECT** box now hides every
+  CONNECT row when unchecked (the default); the Filters panel says what its boxes hide; the **App**
+  and **Device** pickers match the whole name; a failed flow's Status cell shows its reason.
 - **Frida tab:** a **How to use Frida** guide at the top; Unpin's hooks and a trace's calls show while
   the run runs, and a stopped run keeps its last lines.
 - **Fixed:** a dropdown with a text field (Logcat's app picker, the **Saved** menu, the library's
@@ -96,6 +106,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | **M3b Traffic power tools** | 1.1.0 (done) | Intercept, Match & Replace, Repeater and Intruder-lite, body search, findings, endpoint map, timeline, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2.0 (done) | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
 | **M5 Assessment workspace** | 1.3.0 (done) | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
+| **Highlights** | 1.3.0 (done) | One list of words (text or regex, with colours) marked everywhere the app shows text, and a tab that lists the matches with Jump |
 
 ### Two kinds of device
 
@@ -157,6 +168,8 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Default certificate identity (`default_identity`) | none | Settings → Certificates → **Set as default**. The identity the proxy signs with for every device that didn't choose its own. The first identity made becomes the default. |
 | Per-device identity (`device_identities`) | none | The **Identity** choice in a device's Traffic tab → Certificate section. **Default** follows the default identity. |
 | Intercept (`[intercept]`: `auto_forward_secs`, `responses`, `requests`, `skip_static`, `pause_when`) | `120`, `false`, `true`, `true`, empty | Set from the Intercept view of the Traffic tab, not the dialog; see **Pause and edit requests**. Whether Intercept is on is never saved: it starts off every run. |
+| Highlight words (`[highlights]`: `version`, `[[highlights.words]]` with `pattern`, `regex`, `case`, `color`, `on`) | none | Edited in the Highlights tab, not the dialog (see **Highlight words everywhere**). At most 32 words of 1 to 500 characters; `color` is a preset name or `#rrggbb`. Words that look like secrets are never written, and a hand-edited secret-looking word is dropped at load. A file from a newer version is kept as it is and not shown. |
+| Highlight limits | fixed | Not settings: at most 256 marks per word in a text, one list entry per word and text, 500 entries kept per word and source (the rest counted as "more"), text matched up to 1 MiB, a step limit and a 150 ms limit per word and text, and traffic matches kept for at most 16 devices. |
 | Match & Replace (`[match_replace]` `rules`) | none | Edited in the Match & Replace row of the Traffic tab (at most 100 rules; see **Rewrite traffic**). Each rule is read on its own. Whether the rules apply is never saved: it starts off every run. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 | Upstream proxy (`[proxy]` `upstream_host`, `upstream_port`) | none | Settings → Proxy. Where the app's proxy sends the traffic it records: **None** (straight to the servers), the presets **Burp Suite** and **mitmproxy** (both `127.0.0.1:8080`) and **HTTP Toolkit** (`127.0.0.1:8000`), or **Custom** (a host name or IP address and a port, 1 to 65535). A host that isn't this computer shows "Traffic will go to another computer". Applies at once to devices on the proxy. |
@@ -646,7 +659,7 @@ it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove 
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
 **App (inferred)** column is a best guess: on a Research device the app reads the device's connection
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
-can't tell (a connection that closed within moments, two apps connecting at once, or a connection that didn't come from the device's emulator); on a Play Store device every row says `unknown` ("App names need root (Research
+can't tell (a connection that closed within moments, two apps connecting at once, or a connection that didn't come from the device's emulator; each connection is first tied to this device's emulator process, which works on macOS: on Windows that check is compiled but not yet run, and on Linux it can't tell, so bursts stay `unknown` there); on a Play Store device every row says `unknown` ("App names need root (Research
 devices)"). To see one app, pick it in the **App** list of the Filters panel (it lists the apps seen
 in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device), which adds
 `package:=com.example.app` (that app only), or type `package:com.example` (any app whose name
@@ -1714,6 +1727,43 @@ A clipboard over 1 MiB is not read ("too large to show"). A read or set that fai
 reason (a busy emulator) shows a message with the error code and leaves Refresh on to try again. There is no fallback through adb, since `cmd clipboard` has no shell command on current
 Android versions.
 
+**Highlight words everywhere.** Open the **Highlights** tab (the last tab of a device window, there
+also while the device is off). **Add word** adds a row: type a word or a regex and press Enter or leave
+the field (nothing is applied while you type; an invalid pattern shows its error under the row).
+**Regex** treats the text as a regular expression (otherwise it is plain text) and **Match case**
+makes upper and lower case differ (off by default). Each row also has an on switch, a colour (eight
+presets, or **Custom**), ↑ and ↓ to reorder and **Remove**. Where words overlap, the first in the list
+gives the colour; a secret-looking part keeps its secret look. A regex that matches empty text (`.*`,
+`^`, `a*`) is refused because it would mark everything: use `.+` to mark a whole line. Look-around
+(`(?=x)`) isn't supported. A word that looks like a secret (a token, a JWT) is kept for this run only,
+says so under its row and is never saved.
+
+What is marked, and when each source is matched:
+
+| Source | Matched | Notes |
+|---|---|---|
+| Logcat, adb | as lines arrive, while the panel is open | the status line says "Logcat: matched while the panel is open" |
+| Shell | when the output last changed | a match across a wrapped line is marked on both rows |
+| Traffic | in the background, whatever tab is open | URL (Host and Path cells, the request line), headers and bodies up to 1 MiB; not the Overview, Query, Cookies or form views |
+| Findings | when they change | the finding's title and detail |
+| Frida runs, traces | as the runs and traces arrive | traces are listed under the Frida source; a run's matches stay after the device stops, marked **Gone** |
+| App analysis | when the report is made | listed for the app whose detail is open (at most 32 apps kept); an APK file from this computer is marked but not listed |
+| Apps, Processes | when the list last refreshed | the status line gives the time |
+| Files | when a folder is listed | after a word change only the last-listed folder is matched again; at most 16 folders and 2 000 entries are kept |
+
+The tab lists this device's matches by word, then by source, newest first, each with the time it was
+listed (not the flow's or the run's start time), a snippet with the match marked, and **Jump**, which
+opens the tab, selects the item and scrolls to it. A Traffic jump opens the Flows view on the flow,
+replacing a Flows filter that hides it, and opens the inspector's Headers or Body tab (the Body tab
+doesn't scroll to the line). When the item is gone (a line that rotated out of the log, a flow the
+store dropped, an ended process, a dropped trace) the row says "Gone: …" in place of Jump. Snippets
+are shown with secrets replaced unless **Show secret text** is on (per window, off at every start, never
+saved); a match inside a secret shows `[redacted]`. **Copy matches** copies the listed entries as
+plain text, one per line (word, source, time and snippet, tab-separated, redacted unless Show secret
+text is on), at most 1 MiB or 5 000 lines. The tab's title shows how many matches arrived while another
+tab was open ("Highlights 12", "99+" past 99); showing the tab clears it. Highlight words are never
+written to a log, and the matches are kept in memory only.
+
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and
 saves it first; if that isn't possible, the app says so.
 
@@ -1817,6 +1867,11 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Not yet checked live:** workspaces on a real device (create, Save, reopen, export and import), and
   whether loading a snapshot taken with the proxy on leaves Android's proxy setting on an old port.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
+- **Highlights.** `ß` doesn't match `ss` (case folding is simple, per character). Logcat is matched
+  only while its panel is open, the Shell when its output last changed, and Processes, Files and
+  Apps at their last refresh. A body jump opens the Body tab but doesn't scroll to the line. At most
+  16 devices keep Traffic matches. The Overview, Query, Cookies and form views aren't marked. Not
+  yet checked live.
 
 ## Development
 
@@ -1856,8 +1911,8 @@ Screenshots of the developer and researcher tools (Apps, Logcat, Processes, File
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
 run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map,
 Compare and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS
-rejections). The live run of 1.2.0 and 1.3.0 hasn't happened yet. The 1.3.0 screenshots below will
-be taken during it.
+rejections). The live run of 1.2.0 and 1.3.0 hasn't happened yet. The 1.3.0 screenshots below, the Highlights
+tab's included, will be taken during it.
 
 <table>
   <tr>
@@ -1867,6 +1922,10 @@ be taken during it.
   <tr>
     <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workspace tab: Save, notes, recordings and captures</td>
     <td align="center"><em>Screenshot pending (owner's live run)</em><br>Export dialog: choose the parts; private keys are never included</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Highlights tab: words with colours, and their matches by source with Jump</td>
+    <td></td>
   </tr>
 </table>
 
