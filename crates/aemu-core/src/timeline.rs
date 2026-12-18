@@ -143,7 +143,7 @@ pub fn query_time(t: OffsetDateTime) -> String {
     stamp(local(t))
 }
 
-fn local(t: OffsetDateTime) -> OffsetDateTime {
+pub(crate) fn local(t: OffsetDateTime) -> OffsetDateTime {
     let secs = aemu_platform::local_offset_secs(t.unix_timestamp());
     t.to_offset(UtcOffset::from_whole_seconds(secs).unwrap_or(UtcOffset::UTC))
 }

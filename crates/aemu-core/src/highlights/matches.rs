@@ -183,13 +183,15 @@ impl fmt::Debug for ShownSnippet {
 impl Snippet {
     /// The snippet around `first` (a byte range of `text`).
     pub fn of(text: &str, first: Range<usize>) -> Snippet {
-        Snippet::of_with(text, first, &redaction_ranges(text))
+        Snippet::of_with(text, first, &text_secrets(text))
     }
 
-    /// As [`Snippet::of`], with the secrets of the whole `text` already
-    /// found (`redaction_ranges(text)`), so one scan serves every match in
-    /// it and a secret that starts outside the snippet's window is hidden.
-    pub fn of_with(text: &str, first: Range<usize>, secrets: &[(usize, usize)]) -> Snippet {
+    /// As [`Snippet::of`], with the secrets of `text` already found by
+    /// [`text_secrets`] (sorted, from one scan), so one scan serves every
+    /// match in it and a secret that starts outside the snippet's window is
+    /// hidden. Private: only [`Snippet::of`] and [`MatchList::add_text`]
+    /// pass the ranges, so they can't be empty or unsorted by mistake.
+    fn of_with(text: &str, first: Range<usize>, secrets: &[(usize, usize)]) -> Snippet {
         let mut start = first.start.min(text.len());
         while !text.is_char_boundary(start) {
             start -= 1;
@@ -409,11 +411,7 @@ impl MatchList {
             return;
         }
         // One scan for the secrets of the text serves every word's snippet.
-        let mut limit = text.len().min(MAX_MATCH_TEXT);
-        while !text.is_char_boundary(limit) {
-            limit -= 1;
-        }
-        let secrets = redaction_ranges(text.get(..limit).unwrap_or_default());
+        let secrets = text_secrets(text);
         for hit in hits {
             self.push(MatchEntry {
                 word: hit.key,
@@ -424,6 +422,21 @@ impl MatchList {
                 capped: hit.capped,
                 target: target(),
             });
+        }
+    }
+
+    /// Pushes `other`'s entries after this list's, bucket by bucket (oldest
+    /// first), and adds its fallen-off counts.
+    pub(crate) fn append(&mut self, other: MatchList) {
+        for (key, bucket) in other.buckets {
+            for e in bucket.entries {
+                self.push(e);
+            }
+            if bucket.more > 0 {
+                let mine = self.buckets.entry(key).or_default();
+                mine.more = mine.more.saturating_add(bucket.more);
+                self.added = self.added.saturating_add(bucket.more);
+            }
         }
     }
 
@@ -508,6 +521,21 @@ pub fn copy_text(
     (out, copied, total)
 }
 
+/// The secrets of `text` as sorted byte ranges, found in its first
+/// [`MAX_MATCH_TEXT`] bytes (the part matching reads), so a huge text costs
+/// at most one bounded scan. A snippet's own window is scanned again when
+/// it is cut, so a secret inside it is hidden wherever it lies.
+fn text_secrets(text: &str) -> Vec<(usize, usize)> {
+    let mut limit = text.len().min(MAX_MATCH_TEXT);
+    while !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let scanned = text.get(..limit).unwrap_or_default();
+    #[cfg(test)]
+    tests::record_scan(scanned.len());
+    redaction_ranges(scanned)
+}
+
 /// `text` cut to `max` characters.
 fn cut(mut text: String, max: usize) -> String {
     if let Some((at, _)) = text.char_indices().nth(max) {
@@ -574,6 +602,27 @@ impl JumpTarget {
 mod tests {
     use super::super::{HighlightColor, PresetColor};
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whole-text secret scans on this thread: (count, longest text).
+        static SCANS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn record_scan(len: usize) {
+        SCANS.with(|s| {
+            let (n, longest) = s.get();
+            s.set((n + 1, longest.max(len)));
+        });
+    }
+
+    fn reset_scans() {
+        SCANS.with(|s| s.set((0, 0)));
+    }
+
+    fn scans() -> (usize, usize) {
+        SCANS.with(Cell::get)
+    }
 
     fn word(pattern: &str) -> HighlightWord {
         HighlightWord {
@@ -1045,5 +1094,68 @@ mod tests {
             ]
         );
         assert_eq!(FlowPart::RequestBody.label(), "Request body");
+    }
+
+    #[test]
+    fn append_keeps_order_and_counts() {
+        let w = word("w");
+        let mut list = MatchList::default();
+        list.push(entry(&w, HighlightSource::Traffic, 1));
+        let mut other = MatchList::default();
+        for n in 2..=(MAX_KEPT as u64 + 3) {
+            other.push(entry(&w, HighlightSource::Traffic, n));
+        }
+        other.push(entry(&w, HighlightSource::Logcat, 9));
+        list.append(other);
+        let b = list.bucket(w.key(), HighlightSource::Traffic).unwrap();
+        assert_eq!(b.entries.len(), MAX_KEPT);
+        assert_eq!(
+            b.entries.back().unwrap().target,
+            JumpTarget::LogLine {
+                seq: MAX_KEPT as u64 + 3
+            }
+        );
+        // The first one fell off here, and two had fallen off there.
+        assert_eq!(b.more, 3);
+        assert_eq!(list.total(w.key()), MAX_KEPT as u64 + 4);
+        assert_eq!(list.added(), MAX_KEPT as u64 + 4);
+    }
+
+    #[test]
+    fn snippet_of_scans_at_most_max_match_text() {
+        // 3 MiB of text, the match and a secret before it in the first MiB.
+        let mut text = format!("key {SECRET} then NEEDLE ");
+        let start = text.find("NEEDLE").unwrap();
+        text.push_str(&"b".repeat(3 * MAX_MATCH_TEXT));
+        text.push_str(SECRET);
+        reset_scans();
+        let s = Snippet::of(&text, start..start + 6);
+        let (count, longest) = scans();
+        assert_eq!(count, 1, "one whole-text scan");
+        assert!(longest <= MAX_MATCH_TEXT, "{longest}");
+        let shown = s.shown(false);
+        assert!(!shown.text.contains("AKIA"), "{}", shown.text);
+        assert_eq!(shown.text.get(shown.mark.unwrap()), Some("NEEDLE"));
+    }
+
+    #[test]
+    fn add_text_snippets_are_snippet_of_with_one_scan() {
+        // A secret that starts outside each snippet's window is hidden in both.
+        let text = format!("{SECRET}{} alpha {} beta", "c".repeat(200), "d".repeat(300));
+        let (hl, _) = Highlighter::compile(&[word("alpha"), word("beta")], 1);
+        let mut list = MatchList::default();
+        reset_scans();
+        list.add_text(&hl, HighlightSource::Traffic, "12:00:00", &text, || {
+            JumpTarget::Shell
+        });
+        assert_eq!(scans().0, 1, "one scan for every word");
+        for w in ["alpha", "beta"] {
+            let got = &list
+                .bucket(word(w).key(), HighlightSource::Traffic)
+                .unwrap()
+                .entries[0];
+            let at = text.find(&format!(" {w}")).unwrap() + 1;
+            assert_eq!(got.snippet, Snippet::of(&text, at..at + w.len()), "{w}");
+        }
     }
 }

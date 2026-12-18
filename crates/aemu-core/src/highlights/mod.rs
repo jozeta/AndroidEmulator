@@ -17,6 +17,10 @@ use crate::{Event, UserError};
 
 mod matcher;
 mod matches;
+mod traffic;
+
+pub use traffic::TrafficHighlights;
+pub(crate) use traffic::{TrafficEmit, TrafficMatcher};
 
 pub use matcher::{Highlighter, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, Mark, WordHit, paint_runs};
 pub use matches::{
@@ -434,8 +438,7 @@ fn compile_hook(_core: &SharedCore) -> Option<CompileHook> {
     None
 }
 
-/// The matcher in use. The Traffic worker reads it (task 4).
-#[cfg_attr(not(test), allow(dead_code))]
+/// The matcher in use.
 pub(crate) fn current(core: &SharedCore) -> Arc<Highlighter> {
     core.highlights
         .lock()
@@ -487,6 +490,8 @@ fn publish(
         live.ticket = ticket;
         live.matcher = matcher.clone();
     }
+    // A new generation: the Traffic worker matches every flow again.
+    core.proxy.highlights.set_matcher(matcher.clone());
     core.emit(Event::Highlights(HighlightsState {
         words,
         problems,
@@ -559,6 +564,20 @@ pub(crate) async fn set_highlights(
             details,
         )
     })
+}
+
+/// Starts the Traffic worker with the matcher in use; every later change
+/// reaches it through `publish`. `set_matcher` ignores an older generation,
+/// so a change that lands meanwhile is never undone.
+pub(crate) fn start_traffic(core: &SharedCore) {
+    let weak = Arc::downgrade(core);
+    let emit: TrafficEmit = Arc::new(move || {
+        if let Some(core) = weak.upgrade() {
+            core.emit(Event::HighlightsChanged);
+        }
+    });
+    core.proxy.highlights.set_matcher(current(core));
+    core.proxy.highlights.start(core.proxy.shown(), emit);
 }
 
 /// The state at start, from the saved words.
@@ -857,6 +876,53 @@ mod tests {
             state.warning.as_deref(),
             Some("Highlights from a newer version are kept but not shown")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_highlights_restarts_the_traffic_generation_and_says_so() {
+        let (_tmp, core, events) = core_with(None);
+        let store = core.proxy.live_store();
+        crate::analysis::testing::add_flow(&store, "needle.test", b"", vec![], b"", false);
+        start_traffic(&core);
+        crate::commands::handle(
+            &core,
+            Command::SetHighlights(vec![word("needle", false, false)]),
+        );
+        let (events, state) = next(events, state_of).await;
+        let generation = state.matcher.generation();
+        let mut events = events;
+        let key = word("needle", false, false).key();
+        let snap = loop {
+            let (rest, ()) = next(events, |e| {
+                matches!(e, Event::HighlightsChanged).then_some(())
+            })
+            .await;
+            events = rest;
+            let snap = core.proxy.highlights.snapshot();
+            if snap.generation == generation && snap.pending == 0 && !snap.by_device.is_empty() {
+                break snap;
+            }
+        };
+        let list = &snap.by_device["Phone"];
+        assert_eq!(list.total(key), 1, "the URL");
+        // Another list is matched again from the start.
+        crate::commands::handle(
+            &core,
+            Command::SetHighlights(vec![word("test", false, false)]),
+        );
+        let (_events, state) = next(events, state_of).await;
+        assert!(state.matcher.generation() > generation);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = core.proxy.highlights.snapshot();
+            if snap.generation == state.matcher.generation() && !snap.by_device.is_empty() {
+                assert_eq!(snap.by_device["Phone"].total(key), 0);
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "{snap:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        core.proxy.highlights.quit().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -299,6 +299,8 @@ pub(crate) struct Proxy {
     pub(crate) intruders: Arc<crate::intruder::Intruders>,
     /// The passive findings of the store shown.
     pub(crate) findings: Arc<crate::findings::Findings>,
+    /// The highlight words' matches in the store shown.
+    pub(crate) highlights: Arc<crate::highlights::TrafficMatcher>,
 }
 
 impl Proxy {
@@ -332,6 +334,7 @@ impl Proxy {
             repeaters: Arc::default(),
             intruders: Arc::default(),
             findings: Arc::default(),
+            highlights: Arc::default(),
         }
     }
 
@@ -1652,6 +1655,7 @@ pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
     core.proxy.searches.quit().await;
     core.proxy.findings.quit().await;
+    core.proxy.highlights.quit().await;
     core.proxy.repeaters.quit().await;
     core.proxy.intruders.quit().await;
     // Every held item is released before any listener stops.

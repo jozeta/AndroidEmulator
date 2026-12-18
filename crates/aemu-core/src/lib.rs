@@ -158,7 +158,8 @@ pub use highlights::{
     HighlightWord, Highlighter, HighlightsState, JumpTarget, MAX_COPY_BYTES, MAX_COPY_LINES,
     MAX_KEPT, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS, MAX_WORDS, Mark, MatchBucket,
     MatchEntry, MatchList, NEWER_VERSION_KEPT, PresetColor, ReportSection, SNIPPET_CHARS,
-    ShownSnippet, Snippet, WordHit, WordKey, copy_text, looks_secret, paint_runs, word_problem,
+    ShownSnippet, Snippet, TrafficHighlights, WordHit, WordKey, copy_text, looks_secret,
+    paint_runs, word_problem,
 };
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
@@ -338,9 +339,8 @@ pub enum Event {
     /// The highlight words, their problems and the compiled matcher: sent at
     /// start and after every `SetHighlights`.
     Highlights(HighlightsState),
-    /// The Traffic snapshot moved since the last time (at most every 500 ms);
-    /// the app pulls the new matches. Not sent yet: the Traffic matcher
-    /// (a later task) sends it.
+    /// The Traffic matches moved since the last time (at most every 500 ms):
+    /// pull them with [`CoreHandle::traffic_highlights`].
     HighlightsChanged,
     /// The Traffic tab's choices after a `SetTrafficPrefs` was saved.
     TrafficPrefs(TrafficPrefs),
@@ -797,6 +797,7 @@ pub struct CoreHandle {
     hsts: aemu_proxy::HstsSwitches,
     searches: Arc<flowsearch::Searches>,
     findings: Arc<findings::Findings>,
+    traffic_highlights: Arc<highlights::TrafficMatcher>,
     traces: Arc<TraceStore>,
     /// The core itself, for the few reads the UI makes directly; it never
     /// keeps the core alive.
@@ -851,6 +852,14 @@ impl CoreHandle {
     /// one [`flows`](Self::flows) gives.
     pub fn findings(&self) -> Arc<FindingsSnapshot> {
         self.findings.snapshot()
+    }
+
+    /// The highlight words' matches in the store shown, per device (after
+    /// `Event::HighlightsChanged`): use them only while their `epoch` is the
+    /// one [`flows`](Self::flows) gives and their `generation` is the
+    /// matcher's in use. Their snippets are untrusted text.
+    pub fn traffic_highlights(&self) -> Arc<TrafficHighlights> {
+        self.traffic_highlights.snapshot()
     }
 
     /// The Frida trace runs' recorded calls, per device (pull them after
@@ -913,6 +922,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, opts: CoreOptions) -> CoreHan
     let hsts = core.proxy.hsts_switches();
     let searches = Arc::clone(&core.proxy.searches);
     let findings = Arc::clone(&core.proxy.findings);
+    let traffic_highlights = Arc::clone(&core.proxy.highlights);
     let traces = Arc::clone(&core.traces);
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
@@ -936,6 +946,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, opts: CoreOptions) -> CoreHan
         hsts,
         searches,
         findings,
+        traffic_highlights,
         traces,
         core: Arc::downgrade(&core),
         thread,
@@ -1109,6 +1120,7 @@ async fn run(
         });
         core.proxy.findings.start(core.proxy.shown(), emit);
     }
+    highlights::start_traffic(&core);
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",
