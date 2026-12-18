@@ -26,6 +26,7 @@ mod flowsearch;
 mod frames;
 mod frida;
 mod h2view;
+mod hexdata;
 mod highlights;
 mod history;
 mod hsts;
@@ -49,6 +50,7 @@ mod timeline;
 mod tlsreject;
 mod tools;
 mod traces;
+mod transform;
 mod ui_state;
 mod uidmap;
 mod view;
@@ -156,6 +158,11 @@ pub use frida::{
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
 };
+pub use hexdata::{
+    ByteDiff, CopyForm, CopyTooLarge, HexFile, HexNeedle, Inspected, MAX_COPY, MAX_DIFF_RANGES,
+    MAX_HEX_HITS, MAX_STRING_RUNS, NeedleScan, StringRun, byte_diff, copy_as, find_in, inspect,
+    strings_in,
+};
 pub use highlights::{
     FlowPart, HIGHLIGHTS_VERSION, HighlightColor, HighlightSettings, HighlightSource,
     HighlightWord, Highlighter, HighlightsState, JumpTarget, MAX_COPY_BYTES, MAX_COPY_LINES,
@@ -239,6 +246,7 @@ pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,
     TraceMeta, TraceStore, left_out_note, trace_query,
 };
+pub use transform::{DecodeKind, Decoded, MAX_DECODED, decode};
 pub use ui_state::{
     AppsUi, DeviceUiState, FilesUi, FridaUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
     UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
