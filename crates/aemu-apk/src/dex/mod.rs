@@ -12,9 +12,10 @@ pub(crate) mod testdex;
 
 pub use model::{
     CatchHandler, ClassData, ClassDef, CodeItem, Dex, EncodedField, EncodedMethod, EncodedValue,
-    FieldRef, MAX_PROTO_PARAMS, MODEL_SLACK, MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED,
-    NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP, NOTE_MEMORY_CAP, NOTE_PROTO_UNREADABLE,
-    NOTE_STATIC_VALUES, NOTE_STRING_CUT, NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
+    FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK, MethodRef, NO_INDEX,
+    NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP, NOTE_MEMORY_CAP,
+    NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT, NOTE_STRINGS_UNCHECKED,
+    NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
 };
 
 /// Most DEX files one APK, or one `041` container, is read for.
@@ -37,9 +38,9 @@ pub const MAX_CLASS_DEFS: usize = 65_536;
 /// nested and skipped ones included) read for one file or `041` container.
 /// A valid file needs far fewer (each field and method is defined once, and
 /// one file has at most 65,536 of each), and real apps' containers fit; a
-/// full container (64 files at every cap) or class data shared by many
-/// classes is cut here, and the classes past the cut are marked incomplete
-/// with [`NOTE_ITEM_CAP`].
+/// full container (64 files at every cap) is cut here (parts shared by many
+/// classes are read once), and the classes past the cut are marked
+/// incomplete with [`NOTE_ITEM_CAP`].
 pub const MAX_DEX_ITEMS: usize = 1 << 22;
 /// Deepest nesting of encoded arrays and annotations in one encoded array,
 /// the outer array included.
