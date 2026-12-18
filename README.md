@@ -43,7 +43,9 @@ is planned next. Started 2026-12-14.
   it names an app, so a host program or another emulator is never named after one of its apps and
   unproven connections stay `unknown` (macOS; see Known limits). The **CONNECT** box now hides every
   CONNECT row when unchecked (the default); the Filters panel says what its boxes hide; the **App**
-  and **Device** pickers match the whole name; a failed flow's Status cell shows its reason.
+  and **Device** pickers match the whole name; a failed flow's Status cell shows its reason. The
+  **Map** has a **Group by** menu: App › Site, Site › App, Site, or a sortable Flat list (see "Map
+  an app's endpoints" under How to).
 - **Frida tab:** a **How to use Frida** guide at the top; Unpin's hooks and a trace's calls show while
   the run runs, and a stopped run keeps its last lines.
 - **Fixed:** a dropdown with a text field (Logcat's app picker, the **Saved** menu, the library's
@@ -178,7 +180,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
 | Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). Saved as the columns you hid (`no` and the name, such as `nokind`), so a column added in a later version shows by default; a list from an earlier version (the columns that were on) still works, with the new columns on. This is the shared choice, which every device follows until you change the columns in its own window (then they are that device's, see below). At least one stays on. **Reset columns** goes back to all; **Reset this device's view** forgets the device's own view settings. |
 | Traffic Filters and tools open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters and tools** section is open; remembered from the tab. |
-| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline, TLS rejections), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns; in Frida the trace filter, the presets and Start the app or Attach to it. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret: a filter, find text, query or folder that holds a secret (anything the secret rules match, such as a pasted token) is not saved, and the rest of the view still is; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
+| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline, TLS rejections), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and **Group by**, and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns; in Frida the trace filter, the presets and Start the app or Attach to it. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret: a filter, find text, query or folder that holds a secret (anything the secret rules match, such as a pasted token) is not saved, and the rest of the view still is; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; on Windows an access list that allows only your user, wherever the data folder is) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time: click **Allow** or **Always Allow**; if you deny it, nothing changes and the app asks again next time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
@@ -1107,7 +1109,19 @@ table (app, host, technology, version, category, evidence).
 The findings start over when the traffic is cleared or another session is shown.
 
 **Map an app's endpoints (Endpoint map).** The **Map** view in the strip at the top of the Traffic tab
-groups the traffic shown by app, then host, then path template, then method. A path segment that is
+groups the traffic shown as the **Group by** menu says:
+
+- **App › Site** (the default): each app, then the sites (hosts) it connected to, then path
+  template and method.
+- **Site › App**: each site, then the apps that connected to it, then path template and method.
+- **Site**: each site with every app together, then path template and method.
+- **Flat list**: one row per endpoint (site, path template and method) in a table with the columns
+  Site, Path, Method, Requests, Statuses, Errors, Findings and Apps (the apps that used it). Busiest
+  first; click a column title to sort by it, again to reverse.
+
+Flows no app could be proven for are never guessed: they stay their own `unknown` group (or
+`unknown` in the Apps column). The choice is kept per device window, and each grouping remembers
+which groups you opened or closed. A path segment that is
 all digits, a UUID, hex of 16 or more characters, or a token of 20 or more characters mixing letters
 and digits becomes `{id}` (so `/users/42` and `/users/43` are one endpoint, `/users/{id}`), and the
 query is left out. Each endpoint (path template and method) is one row: a method tag, the path with
@@ -1115,13 +1129,18 @@ its placeholders greyed, a bar for its number of flows, status chips such as `20
 flows ended in an error and how many findings those flows have, in words (findings are counted only
 while they are of the traffic shown). **Find a path** narrows the rows by path or host. Click a row,
 or press Enter on it, to see its flows in the Flows view (the filter
-becomes `package:` `host:` `method:` and `path:` up to the first `{id}`). **All devices** widens the
-map from this device's flows to every device's. **Copy list** puts the map on the clipboard as an
-indented plain list and **Save as Markdown...** writes it as a file (a heading per app and host, one
-bullet per method; every name is a code span, so a hostile host or path can't inject a link or HTML).
-The map is rebuilt at most once a second. It keeps at most 2,000 hosts and 20,000 path templates (the
-busiest) and says "N more not shown" for the rest; the view draws at most 300 templates per host,
-while the list and the Markdown have them all.
+becomes `package:=<app>` `host:` `method:` and `path:` up to the first `{id}`; in **Site** and the
+**Flat list**, where every app is together, there is no `package:`). In the Flat list, Tab reaches a
+row's site and Enter picks it. A group's **Show flows** shows that app's or site's flows, or one
+app's flows to one site. **All devices** widens the map from this device's flows to every device's.
+**Copy list** puts the map on the clipboard as a plain list and **Save as Markdown...** writes it as
+a file, both grouped as shown (a heading per group, one bullet per method, or one bullet per
+endpoint for the Flat list; every name is a code span, so a hostile host or path can't inject a
+link or HTML). The map is rebuilt at most once a second, and at once for another grouping. It
+keeps at most 2,000 innermost groups (an app's site, an app under a site, or a site) and 20,000
+path templates (the busiest) and says "N more not shown" for the rest; a Flat list row names at
+most 8 apps ("and N more"); the view draws at most 300 templates per group, while the list and the
+Markdown have them all.
 
 **Traffic and Logcat together.** Three ways to see what an app did on the network next to what its
 log says:
