@@ -99,6 +99,8 @@ pub struct TableOut {
     pub double_clicked: Option<usize>,
     /// A row was clicked with the secondary button (its menu opens).
     pub secondary_clicked: Option<usize>,
+    /// The row under the pointer.
+    pub hovered_row: Option<usize>,
     /// The pointer is on the rows.
     pub hovered: bool,
     /// The whole table, for the focus ring.
@@ -127,6 +129,7 @@ impl Default for TableOut {
             clicked: None,
             double_clicked: None,
             secondary_clicked: None,
+            hovered_row: None,
             hovered: false,
             rect: Rect::NOTHING,
             visible: Vec::new(),
@@ -199,7 +202,7 @@ pub fn hidden_sort_hint(columns: &[Col<'_>], visible: &[usize], sort: usize) -> 
 }
 
 /// Space around a cell's contents: rows end up as high as the Logcat rows.
-const CELL_MARGIN: Margin = Margin::symmetric(6, 2);
+pub(crate) const CELL_MARGIN: Margin = Margin::symmetric(6, 2);
 
 /// The height of a row's contents (without the cell margin): one line of
 /// monospace text plus the same padding the Logcat rows have.
@@ -430,6 +433,9 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
                 let response = row.response();
                 if response.secondary_clicked() {
                     out.secondary_clicked = Some(i);
+                }
+                if response.contains_pointer() {
+                    out.hovered_row = Some(i);
                 }
                 if let Some(menu) = menu.as_mut() {
                     response.context_menu(|ui| menu(ui, i));

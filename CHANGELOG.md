@@ -13,6 +13,10 @@ All notable changes to AndroidEmulator are listed here, newest first.
   SELinux context, command line; the executable's path, size, permissions, owner, modified time and
   SELinux label; working directory, root and open descriptors; open files and ports. Each path has
   **Go to**; a field the device didn't give shows "—" with the reason on hover.
+- The Processes tree is easier to follow: guide lines (├, └ and a line down each level), 16-point
+  levels, a ▸/▾ chevron with a bigger target, a child count on a collapsed process, **Expand all**
+  and **Collapse all**, ← and → to collapse, expand and move between parent and child, and the row
+  under the pointer lights up its parent and its children's guide line.
 
 ## 1.2.0 (2026-12-17), milestone M4: app analysis and Frida
 

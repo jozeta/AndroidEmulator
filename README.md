@@ -1185,10 +1185,15 @@ User, S, Mem MB and CPU % (Name and PID always stay). The bar for the selected p
 the table leaves out ("PID 4021 · u0_a190 · parent 412 · com.example.notes"), and the count line
 says "Sorted by …" when the rows are sorted by a column that isn't shown. Rows are striped, as high as the Logcat rows, and only the rows on screen are drawn, so thousands
 of processes stay smooth. Filter by name, user or an exact pid. **Tree** shows each process under
-the one that started it, with a triangle to expand or collapse it; the first time it is turned on
-every process with children is expanded (also when the list arrives after Tree was turned on), and
-what you collapse stays collapsed across refreshes and when Tree is turned off and on. Each level is
-indented 10 points, at most 6 levels (hover a deeper name for its depth).
+the one that started it, joined by thin guide lines (├ and └ into each row, a line down each level
+that has more to come), with a ▸/▾ chevron to collapse or expand a process; a collapsed one says how
+many children it hides ("zygote64 (42)"). The first time Tree is turned on every process with
+children is expanded (also when the list arrives after Tree was turned on), and what you collapse
+stays collapsed across refreshes and when Tree is turned off and on. **Expand all** and **Collapse
+all** sit next to the Tree switch; with the list's keyboard, ← collapses the selected process or
+goes to its parent and → expands it or goes to its first child. The row under the pointer (or the
+selected one) tints its parent's name and lights its children's guide line. Each level is indented
+16 points, at most 6 levels (hover a deeper name for its depth).
 While a filter is on, the tree shows the matches with all their parents. A process whose parent
 isn't listed, or that is (on a hostile device) its own parent or in a loop of parents, is shown at
 the top level, so every process appears once; the tree shows at most 5000 rows and stops indenting

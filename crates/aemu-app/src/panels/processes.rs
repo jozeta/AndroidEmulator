@@ -24,12 +24,11 @@ const NAME_LIMIT: usize = 80;
 pub const MAX_ROWS: usize = 5000;
 /// Deepest indentation of a tree row; deeper processes stay at it.
 pub const MAX_DEPTH: u16 = 64;
-/// Points a tree level is indented by.
-const INDENT: f32 = 10.0;
+/// Points a tree level is indented by (also the chevron's width, so a
+/// child's guide sits under its parent's chevron).
+const INDENT: f32 = 16.0;
 /// Most levels a tree row is indented by.
 const MAX_INDENT: u16 = 6;
-/// Room of the tree triangle.
-const TRIANGLE: f32 = 14.0;
 /// The height of the detail pane in a tab `available` points high: nearly
 /// half, between 140 and 300, and never more than leaves the table 80.
 fn pane_height(available: f32) -> f32 {
@@ -142,12 +141,19 @@ impl ProcessFilter {
 
 /// One row of the table: a process, how deep in the tree it is, and whether
 /// it has children shown (or to show when expanded).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeRow {
     pub pid: u32,
     pub depth: u16,
     pub has_children: bool,
     pub expanded: bool,
+    /// The last of its parent's children shown (its guide ends in └).
+    pub last: bool,
+    /// Bit `k`: the guide of tree level `k` goes on past this row (its
+    /// ancestor at depth `k + 1` has later siblings).
+    pub rails: u64,
+    /// Its children the filter keeps (shown or not).
+    pub children: u32,
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +242,14 @@ pub struct ProcessesView {
     /// The items of the open row menu (tests click them).
     #[cfg(test)]
     pub menu_items: Vec<MenuItem>,
+    /// The row under the pointer in the last pass (the tree lights up its
+    /// relations).
+    pub hover_pid: Option<u32>,
+    /// Where the chevrons and the tree buttons were drawn (tests click them).
+    #[cfg(test)]
+    pub chevrons: Vec<(u32, egui::Rect)>,
+    #[cfg(test)]
+    pub toolbar: Vec<(&'static str, egui::Rect)>,
     /// Where the Properties window and its buttons were drawn.
     #[cfg(test)]
     pub window: Option<egui::Rect>,
@@ -648,9 +662,7 @@ pub fn flat_rows(list: &[ProcessInfo], sort: SortKey, filter: &ProcessFilter) ->
     rows.into_iter()
         .map(|i| TreeRow {
             pid: forest.list[i].pid,
-            depth: 0,
-            has_children: false,
-            expanded: false,
+            ..Default::default()
         })
         .collect()
 }
@@ -677,9 +689,16 @@ pub fn build_tree(
         .collect();
     forest.sort(&mut roots);
     let mut rows = Vec::new();
-    // Depth-first, children in order: the stack holds them reversed.
-    let mut stack: Vec<(usize, u16)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
-    while let Some((i, depth)) = stack.pop() {
+    // Depth-first, children in order: the stack holds them reversed, each
+    // with its depth, whether it is the last sibling and its rails.
+    let last_root = roots.len().saturating_sub(1);
+    let mut stack: Vec<(usize, u16, bool, u64)> = roots
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(n, i)| (i, 0, n == last_root, 0))
+        .collect();
+    while let Some((i, depth, last, rails)) = stack.pop() {
         if rows.len() >= MAX_ROWS {
             break;
         }
@@ -695,10 +714,27 @@ pub fn build_tree(
             depth,
             has_children: !children.is_empty(),
             expanded: open,
+            last,
+            rails,
+            children: u32::try_from(children.len()).unwrap_or(u32::MAX),
         });
         if open {
             let next = (depth + 1).min(MAX_DEPTH);
-            stack.extend(children.into_iter().rev().map(|c| (c, next)));
+            // The children's rails: this row's, and its own level's when it
+            // has later siblings (a root's level has no guide).
+            let own = match depth.checked_sub(1) {
+                Some(level) if !last => 1u64.checked_shl(u32::from(level)).unwrap_or(0),
+                _ => 0,
+            };
+            let below = rails | own;
+            let end = children.len().saturating_sub(1);
+            stack.extend(
+                children
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(n, c)| (c, next, n == end, below)),
+            );
         }
     }
     rows
@@ -1351,6 +1387,44 @@ impl ProcessesView {
         self.seeded = true;
     }
 
+    /// Expands every process with children (Expand all).
+    pub fn expand_all(&mut self) {
+        let parents: HashSet<u32> = self.list.iter().map(|p| p.ppid).collect();
+        self.expanded = self
+            .list
+            .iter()
+            .map(|p| p.pid)
+            .filter(|pid| *pid != 0 && parents.contains(pid))
+            .collect();
+    }
+
+    /// ← and → in the tree: ← collapses the selected row, or else goes to
+    /// its parent; → expands it, or else goes to its first child.
+    fn tree_key(&mut self, right: bool) {
+        let Some(at) = self
+            .selected_pid
+            .and_then(|pid| self.shown.iter().position(|r| r.pid == pid))
+        else {
+            return;
+        };
+        let r = self.shown[at];
+        if right {
+            if r.has_children && !r.expanded {
+                self.expanded.insert(r.pid);
+            } else if r.has_children
+                && let Some(child) = self.shown.get(at + 1).filter(|c| c.depth > r.depth)
+            {
+                self.selected_pid = Some(child.pid);
+                self.nav.reveal = true;
+            }
+        } else if r.has_children && r.expanded {
+            self.expanded.remove(&r.pid);
+        } else if let Some(parent) = self.shown[..at].iter().rev().find(|p| p.depth < r.depth) {
+            self.selected_pid = Some(parent.pid);
+            self.nav.reveal = true;
+        }
+    }
+
     /// Expands or collapses the children of `pid`.
     pub fn toggle(&mut self, pid: u32) {
         if !self.expanded.remove(&pid) {
@@ -1398,6 +1472,26 @@ impl ProcessesView {
                 .changed()
             {
                 self.set_tree(tree);
+            }
+            #[cfg(test)]
+            self.toolbar.clear();
+            if self.tree {
+                let b = ui
+                    .button("Expand all")
+                    .on_hover_text("Show every process's children");
+                #[cfg(test)]
+                self.toolbar.push(("Expand all", b.rect));
+                if b.clicked() {
+                    self.expand_all();
+                }
+                let b = ui
+                    .button("Collapse all")
+                    .on_hover_text("Show only the processes at the top");
+                #[cfg(test)]
+                self.toolbar.push(("Collapse all", b.rect));
+                if b.clicked() {
+                    self.expanded.clear();
+                }
             }
             let has_context = self.app_context.is_some();
             let mut only = self.this_app_only && has_context;
@@ -1503,6 +1597,17 @@ impl ProcessesView {
         {
             self.close_detail();
         }
+        if self.tree && self.nav.focused {
+            let (left, right) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight),
+                )
+            });
+            if left || right {
+                self.tree_key(right);
+            }
+        }
         let keys = ui.input_mut(|i| self.nav.take_keys(i, total, 8));
         if self.nav.selected != before {
             self.selected_pid = self.nav.selected.map(|i| self.shown[i].pid);
@@ -1539,6 +1644,24 @@ impl ProcessesView {
         };
         let (list, shown) = (&self.list, &self.shown);
         let mut toggled = None;
+        // The row under the pointer (or else the selected one) lights up its
+        // parent's row and its children's guides.
+        let focus = self
+            .hover_pid
+            .or(self.selected_pid)
+            .and_then(|pid| shown.iter().find(|r| r.pid == pid))
+            .map(|r| (r.pid, r.depth));
+        let look = TreeLook {
+            tree,
+            focus,
+            focus_parent: focus
+                .filter(|(_, depth)| *depth > 0)
+                .and_then(|(pid, _)| index.get(&pid))
+                .map(|&i| list[i].ppid),
+        };
+        let parent_of = |pid: u32| index.get(&pid).map(|&i| list[i].ppid);
+        #[cfg(test)]
+        let mut chevrons = Vec::new();
         // The pane takes the bottom of the tab; the table keeps the rest.
         let pane_height = self.detail_for.map(|_| pane_height(ui.available_height()));
         let table_room = vec2(
@@ -1586,8 +1709,18 @@ impl ProcessesView {
                         let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
                             return;
                         };
-                        if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
-                            toggled = Some(r.pid);
+                        let accent = if tree {
+                            accent_level(r.pid, r.depth, look.focus, &parent_of)
+                        } else {
+                            None
+                        };
+                        let chevron = process_cell(ui, p, &r, &look, accent, ProcSort::ALL[col]);
+                        if let Some(c) = chevron {
+                            #[cfg(test)]
+                            chevrons.push((r.pid, c.rect));
+                            if c.clicked() {
+                                toggled = Some(r.pid);
+                            }
                         }
                     },
                     |_, _| None::<String>,
@@ -1599,7 +1732,19 @@ impl ProcessesView {
         if !items.is_empty() {
             self.menu_items = items;
         }
+        #[cfg(test)]
+        {
+            self.chevrons = chevrons;
+        }
         self.hovered = t.hovered;
+        let hover_pid = t
+            .hovered_row
+            .and_then(|row| self.shown.get(row))
+            .map(|r| r.pid);
+        if hover_pid != self.hover_pid {
+            self.hover_pid = hover_pid;
+            ui.ctx().request_repaint();
+        }
         // A right click selects the row its menu is about.
         if let Some(row) = t.secondary_clicked {
             self.nav.click(row, egui::Modifiers::NONE);
@@ -2338,16 +2483,124 @@ fn bar_text(p: &ProcessInfo) -> String {
     )
 }
 
-/// The indent of a tree row: 10 points a level, at most [`MAX_INDENT`]
-/// levels (the name's hover says the real depth).
+/// The indent of a tree row: [`INDENT`] points a level, at most
+/// [`MAX_INDENT`] levels (the name's hover says the real depth).
 fn indent_of(depth: u16) -> f32 {
     f32::from(depth.min(MAX_INDENT)) * INDENT
 }
 
 /// Where a row's name starts in its cell (before item spacing): the indent
-/// and, in the tree, the triangle's room (left empty for a leaf).
+/// and, in the tree, the chevron's room (left empty for a leaf).
 fn name_offset(r: &TreeRow, tree: bool) -> f32 {
-    indent_of(r.depth) + if tree { TRIANGLE } else { 0.0 }
+    indent_of(r.depth) + if tree { INDENT } else { 0.0 }
+}
+
+/// The guide lines of a tree row whose name cell starts at `x0` and spans
+/// `top` to `bottom` (the whole row): for each shown level whose guide goes
+/// on, a vertical line; then the elbow into the row (├ when siblings follow,
+/// └ for the last one). Each line comes with its level (level `k` belongs to
+/// the ancestor at depth `k`). Rows deeper than [`MAX_INDENT`] draw within
+/// the shown levels.
+pub fn guide_lines(
+    r: &TreeRow,
+    x0: f32,
+    top: f32,
+    bottom: f32,
+) -> Vec<(u16, egui::Pos2, egui::Pos2)> {
+    let shown = r.depth.min(MAX_INDENT);
+    let Some(elbow) = shown.checked_sub(1) else {
+        return Vec::new();
+    };
+    let x = |level: u16| x0 + f32::from(level) * INDENT + INDENT / 2.0;
+    let mid = (top + bottom) / 2.0;
+    let mut lines = Vec::new();
+    for level in 0..elbow {
+        if r.rails & (1u64 << level) != 0 {
+            lines.push((
+                level,
+                egui::pos2(x(level), top),
+                egui::pos2(x(level), bottom),
+            ));
+        }
+    }
+    let end = if r.last { mid } else { bottom };
+    lines.push((elbow, egui::pos2(x(elbow), top), egui::pos2(x(elbow), end)));
+    // Into the row: up to the chevron, or near the name of a leaf.
+    let reach = x0 + f32::from(shown) * INDENT + if r.has_children { 3.0 } else { INDENT - 4.0 };
+    lines.push((elbow, egui::pos2(x(elbow), mid), egui::pos2(reach, mid)));
+    lines
+}
+
+/// The guide level of a row that belongs to the focused row (the one under
+/// the pointer, or the selected one): its depth, when the row descends from
+/// it. `parent_of` gives a listed process's parent.
+pub fn accent_level(
+    pid: u32,
+    depth: u16,
+    focus: Option<(u32, u16)>,
+    parent_of: &dyn Fn(u32) -> Option<u32>,
+) -> Option<u16> {
+    let (focus_pid, focus_depth) = focus?;
+    if depth <= focus_depth || focus_depth >= MAX_INDENT {
+        return None;
+    }
+    let mut at = pid;
+    for _ in focus_depth..depth {
+        at = parent_of(at)?;
+    }
+    (at == focus_pid).then_some(focus_depth)
+}
+
+/// A row's name in the table: in the tree, a collapsed parent says how many
+/// children it hides ("zygote64 (42)").
+pub fn tree_name(p: &ProcessInfo, r: &TreeRow, tree: bool) -> String {
+    let name = truncate(&p.name, NAME_LIMIT);
+    if tree && r.has_children && !r.expanded {
+        format!("{name} ({})", r.children)
+    } else {
+        name
+    }
+}
+
+/// A ▸ / ▾ chevron in a square as wide as a tree level and as high as the
+/// row; returns its response (a click toggles).
+fn chevron(ui: &mut Ui, open: bool) -> egui::Response {
+    let size = vec2(INDENT, ui.available_height().max(INDENT));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let p = crate::theme::palette_of(ui);
+    let color = if response.hovered() { p.text } else { p.muted };
+    let c = rect.center();
+    let r = 4.0;
+    let points = if open {
+        vec![
+            egui::pos2(c.x - r, c.y - r * 0.5),
+            egui::pos2(c.x + r, c.y - r * 0.5),
+            egui::pos2(c.x, c.y + r * 0.7),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - r * 0.5, c.y - r),
+            egui::pos2(c.x + r * 0.7, c.y),
+            egui::pos2(c.x - r * 0.5, c.y + r),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open { "Collapse" } else { "Expand" })
+}
+
+/// What the Name cells of a pass need to draw the tree.
+struct TreeLook {
+    tree: bool,
+    /// The row under the pointer, or else the selected one, and its depth.
+    focus: Option<(u32, u16)>,
+    /// The focused row's parent: its row is tinted.
+    focus_parent: Option<u32>,
 }
 
 /// CPU tenths of a percent as text (`125` is `12.5`).
@@ -2366,9 +2619,17 @@ pub fn memory_text(kib: Option<u64>) -> String {
     )
 }
 
-/// Fills one cell of a process's row; returns whether its tree triangle was
-/// clicked.
-fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, tree: bool, col: ProcSort) -> bool {
+/// Fills one cell of a process's row; returns the response of its chevron
+/// (a tree row with children), so a click toggles it. `accent` is the guide
+/// level that belongs to the focused row.
+fn process_cell(
+    ui: &mut Ui,
+    p: &ProcessInfo,
+    r: &TreeRow,
+    look: &TreeLook,
+    accent: Option<u16>,
+    col: ProcSort,
+) -> Option<egui::Response> {
     let palette = crate::theme::palette_of(ui);
     match col {
         ProcSort::Pid => {
@@ -2393,14 +2654,45 @@ fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, tree: bool, col: Proc
                 .on_hover_text(user);
         }
         ProcSort::Name => {
-            let mut clicked = false;
+            let tree = look.tree;
+            // The cell's room, out to the row's edges (the cell margin), so
+            // the guides of one row meet the next row's.
+            let cell = ui.max_rect();
+            let margin = f32::from(table::CELL_MARGIN.top);
+            let row = egui::Rect::from_min_max(
+                egui::pos2(cell.left(), cell.top() - margin),
+                egui::pos2(cell.right(), cell.bottom() + margin),
+            );
+            let painter = ui.painter().clone();
+            if tree && look.focus_parent == Some(p.pid) {
+                painter.rect_filled(row, 2.0, palette.accent.gamma_multiply(0.10));
+            }
+            if tree {
+                let weak = palette.border;
+                let strong = palette.accent.gamma_multiply(0.8);
+                for (level, a, b) in guide_lines(r, cell.left(), row.top(), row.bottom()) {
+                    let color = if accent == Some(level) { strong } else { weak };
+                    // 1-pixel lines on pixel centres stay crisp.
+                    let a = egui::pos2(
+                        painter.round_to_pixel_center(a.x),
+                        painter.round_to_pixel_center(a.y),
+                    );
+                    let b = egui::pos2(
+                        painter.round_to_pixel_center(b.x),
+                        painter.round_to_pixel_center(b.y),
+                    );
+                    let width = 1.0 / ui.ctx().pixels_per_point();
+                    painter.line_segment([a, b], egui::Stroke::new(width, color));
+                }
+            }
+            let mut toggle = None;
             ui.spacing_mut().item_spacing.x = 2.0;
             if tree && r.has_children {
                 ui.add_space(indent_of(r.depth));
-                clicked = table::disclosure(ui, r.expanded);
+                toggle = Some(chevron(ui, r.expanded));
             } else {
                 // A leaf's name starts where its siblings' names do (the
-                // triangle is followed by the item spacing).
+                // chevron is followed by the item spacing).
                 let spacing = if tree {
                     ui.spacing().item_spacing.x
                 } else {
@@ -2423,12 +2715,18 @@ fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, tree: bool, col: Proc
             } else {
                 name.clone()
             };
-            ui.add(Label::new(RichText::new(name).color(color)).truncate())
-                .on_hover_text(hover);
-            return clicked;
+            let mut text = egui::text::LayoutJob::default();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            text.append(&name, 0.0, egui::TextFormat::simple(font.clone(), color));
+            let shown = tree_name(p, r, tree);
+            if let Some(count) = shown.strip_prefix(name.as_str()) {
+                text.append(count, 0.0, egui::TextFormat::simple(font, palette.muted));
+            }
+            ui.add(Label::new(text).truncate()).on_hover_text(hover);
+            return toggle;
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -2593,13 +2891,13 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, [7, 10, 11, 12, 13], "each process exactly once");
         assert_eq!(
-            rows[0],
-            TreeRow {
-                pid: 7,
-                depth: 0,
-                has_children: false,
-                expanded: true
-            }
+            (
+                rows[0].pid,
+                rows[0].depth,
+                rows[0].has_children,
+                rows[0].expanded
+            ),
+            (7, 0, false, true)
         );
         assert!(
             rows.iter()
@@ -3053,30 +3351,27 @@ mod tests {
     #[test]
     fn deep_trees_indent_at_most_six_levels_and_leaf_roots_line_up() {
         assert_eq!(indent_of(0), 0.0);
-        assert_eq!(indent_of(3), 30.0);
-        assert_eq!(indent_of(6), 60.0);
-        assert_eq!(indent_of(40), 60.0);
+        assert_eq!(indent_of(3), 48.0);
+        assert_eq!(indent_of(6), 96.0);
+        assert_eq!(indent_of(40), 96.0);
         // In the tree a root without children starts its name where a root
         // with children does (after the triangle's room).
         let leaf = TreeRow {
             pid: 1,
-            depth: 0,
-            has_children: false,
-            expanded: false,
+            ..Default::default()
         };
         let parent = TreeRow {
             pid: 2,
-            depth: 0,
             has_children: true,
             expanded: true,
+            ..Default::default()
         };
         assert_eq!(name_offset(&leaf, true), name_offset(&parent, true));
         assert_eq!(name_offset(&leaf, false), 0.0, "no room without the tree");
         let deep = TreeRow {
             pid: 3,
             depth: 30,
-            has_children: false,
-            expanded: false,
+            ..Default::default()
         };
         assert_eq!(
             name_offset(&deep, true),
@@ -3958,5 +4253,215 @@ mod tests {
         assert!(missing_reason(DeviceKind::Research, true).contains("ended"));
         assert_eq!(cpu_ms_text(4280), "4.28 s");
         assert_eq!(cpu_ms_text(723_500), "12 min 3.50 s");
+    }
+
+    // ---- The tree's look and keys ----
+
+    /// (pid, depth, last, rails, children) of each row.
+    fn shape(rows: &[TreeRow]) -> Vec<(u32, u16, bool, u64, u32)> {
+        rows.iter()
+            .map(|r| (r.pid, r.depth, r.last, r.rails, r.children))
+            .collect()
+    }
+
+    #[test]
+    fn the_tree_knows_last_siblings_and_which_rails_go_on() {
+        let list = family();
+        let rows = build_tree(
+            &list,
+            &all_open(&list),
+            key(ProcSort::Pid),
+            &Default::default(),
+        );
+        assert_eq!(
+            shape(&rows),
+            [
+                (1, 0, true, 0, 2),
+                (300, 1, false, 0, 3),
+                (1700, 2, false, 0b1, 0),
+                (4021, 2, false, 0b1, 1),
+                (5000, 3, true, 0b11, 0),
+                (4100, 2, true, 0b1, 0),
+                (612, 1, true, 0, 0),
+            ]
+        );
+        // Collapsed: the children are counted, not shown.
+        let open: BTreeSet<u32> = [1].into();
+        let rows = build_tree(&list, &open, key(ProcSort::Pid), &Default::default());
+        assert_eq!(
+            shape(&rows),
+            [
+                (1, 0, true, 0, 2),
+                (300, 1, false, 0, 3),
+                (612, 1, true, 0, 0)
+            ]
+        );
+        assert!(!rows[1].expanded);
+        // A filter keeps the match and its parents: each the last one kept.
+        let filter = ProcessFilter {
+            text: "helper".into(),
+            app: None,
+        };
+        let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
+        assert_eq!(
+            shape(&rows),
+            [
+                (1, 0, true, 0, 1),
+                (300, 1, true, 0, 1),
+                (4021, 2, true, 0, 1),
+                (5000, 3, true, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn guides_draw_rails_and_an_elbow_into_each_row() {
+        let x = |k: f32| 10.0 + k * INDENT + INDENT / 2.0;
+        let row = |depth, last, rails| TreeRow {
+            pid: 1,
+            depth,
+            last,
+            rails,
+            ..Default::default()
+        };
+        // A root has no guides.
+        assert!(guide_lines(&row(0, true, 0), 10.0, 0.0, 20.0).is_empty());
+        // 5000: rails at levels 0 and 1, then └ at level 2.
+        let g = guide_lines(&row(3, true, 0b11), 10.0, 0.0, 20.0);
+        assert!(g.contains(&(0, egui::pos2(x(0.0), 0.0), egui::pos2(x(0.0), 20.0))));
+        assert!(g.contains(&(1, egui::pos2(x(1.0), 0.0), egui::pos2(x(1.0), 20.0))));
+        assert!(g.contains(&(2, egui::pos2(x(2.0), 0.0), egui::pos2(x(2.0), 10.0))));
+        assert!(
+            g.iter()
+                .any(|(l, a, b)| *l == 2 && a.y == 10.0 && b.y == 10.0 && a.x == x(2.0))
+        );
+        // 4021: a rail at level 0 and ├ (full height) at level 1; no rail
+        // where the ancestor was the last child.
+        let g = guide_lines(&row(2, false, 0b1), 10.0, 0.0, 20.0);
+        assert!(g.contains(&(1, egui::pos2(x(1.0), 0.0), egui::pos2(x(1.0), 20.0))));
+        assert_eq!(g.iter().filter(|(l, ..)| *l == 0).count(), 1);
+        let g = guide_lines(&row(2, false, 0), 10.0, 0.0, 20.0);
+        assert!(g.iter().all(|(l, ..)| *l != 0));
+        // A row deeper than the indent cap draws within the shown levels.
+        let deep = guide_lines(&row(40, false, u64::MAX), 10.0, 0.0, 20.0);
+        assert!(deep.iter().all(|(l, ..)| *l < MAX_INDENT));
+        assert!(deep.iter().any(|(l, ..)| *l == MAX_INDENT - 1));
+    }
+
+    #[test]
+    fn the_focused_row_lights_its_childrens_guides() {
+        let list = family();
+        let parent_of = |pid: u32| list.iter().find(|p| p.pid == pid).map(|p| p.ppid);
+        // Focus on zygote (300, depth 1): its descendants' level-1 guides.
+        let focus = Some((300, 1));
+        assert_eq!(accent_level(4021, 2, focus, &parent_of), Some(1));
+        assert_eq!(accent_level(5000, 3, focus, &parent_of), Some(1));
+        assert_eq!(accent_level(612, 1, focus, &parent_of), None, "a sibling");
+        assert_eq!(accent_level(300, 1, focus, &parent_of), None, "itself");
+        assert_eq!(accent_level(5000, 3, None, &parent_of), None);
+    }
+
+    #[test]
+    fn a_collapsed_parent_shows_its_child_count() {
+        let p = pp(300, 1, "root", "zygote64");
+        let collapsed = TreeRow {
+            pid: 300,
+            has_children: true,
+            children: 3,
+            ..Default::default()
+        };
+        assert_eq!(tree_name(&p, &collapsed, true), "zygote64 (3)");
+        let open = TreeRow {
+            expanded: true,
+            ..collapsed
+        };
+        assert_eq!(tree_name(&p, &open, true), "zygote64");
+        assert_eq!(
+            tree_name(&p, &collapsed, false),
+            "zygote64",
+            "not in the list"
+        );
+    }
+
+    fn tree_view(ctx: &egui::Context) -> ProcessesView {
+        let mut v = loaded();
+        v.set_tree(true);
+        for _ in 0..3 {
+            pass(ctx, &mut v, vec![]);
+        }
+        v
+    }
+
+    #[test]
+    fn the_chevron_toggles_its_row() {
+        let ctx = egui::Context::default();
+        let mut v = tree_view(&ctx);
+        assert!(v.expanded.contains(&300));
+        let at = v
+            .chevrons
+            .iter()
+            .find(|(pid, _)| *pid == 300)
+            .map(|(_, r)| *r)
+            .expect("a chevron on zygote64");
+        assert!(at.width() >= INDENT, "a decent hit area: {at:?}");
+        click(&ctx, &mut v, at.center());
+        assert!(!v.expanded.contains(&300));
+        pass(&ctx, &mut v, vec![]);
+        assert!(
+            v.chevrons.iter().all(|(pid, _)| *pid != 1700),
+            "leaves have no chevron"
+        );
+    }
+
+    #[test]
+    fn expand_all_and_collapse_all() {
+        let ctx = egui::Context::default();
+        let mut v = tree_view(&ctx);
+        let button = |v: &ProcessesView, name: &str| {
+            v.toolbar
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let at = button(&v, "Collapse all").center();
+        click(&ctx, &mut v, at);
+        assert!(v.expanded.is_empty());
+        pass(&ctx, &mut v, vec![]);
+        assert_eq!(v.shown.len(), 1, "only init shows");
+        let at = button(&v, "Expand all").center();
+        click(&ctx, &mut v, at);
+        assert_eq!(v.expanded, [1, 300, 4021].into());
+        // Without the tree they are off.
+        v.set_tree(false);
+        pass(&ctx, &mut v, vec![]);
+        assert!(v.toolbar.iter().all(|(n, _)| *n != "Expand all"));
+    }
+
+    #[test]
+    fn left_and_right_walk_the_tree() {
+        let ctx = egui::Context::default();
+        let mut v = tree_view(&ctx);
+        v.nav.focused = true;
+        v.selected_pid = Some(300);
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowLeft)]);
+        assert!(!v.expanded.contains(&300), "← collapses an open row");
+        assert_eq!(v.selected_pid, Some(300));
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowLeft)]);
+        assert_eq!(v.selected_pid, Some(1), "← again goes to the parent");
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowRight)]);
+        assert_eq!(
+            v.selected_pid,
+            Some(300),
+            "→ on an open row: its first child"
+        );
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowRight)]);
+        assert!(v.expanded.contains(&300), "→ expands a closed row");
+        assert_eq!(v.selected_pid, Some(300));
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowRight)]);
+        assert_eq!(v.selected_pid, Some(1700));
+        // A leaf: → does nothing.
+        pass(&ctx, &mut v, vec![press_key(egui::Key::ArrowRight)]);
+        assert_eq!(v.selected_pid, Some(1700));
     }
 }
