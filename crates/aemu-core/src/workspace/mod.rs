@@ -30,6 +30,7 @@ pub use plan::{
     AvdFacts, CaVariants, DeviceMatch, IDENTITY_INSTALLS_CA, PROXY_INSTALLS_CA, ReopenFacts,
     ReopenPlan, ReopenStep, StepKind, build_plan, install_step_for, proxy_step_for,
 };
+pub(crate) use reopen::CancelReason;
 pub use reopen::{REOPEN_BOOT_LIMIT, StepState};
 pub use store::*;
 
@@ -258,9 +259,13 @@ impl fmt::Debug for WorkspaceCommand {
 /// Handles a workspace command in the background (file work on a blocking
 /// thread); a failure becomes `Event::Error`.
 pub(crate) fn handle(core: &SharedCore, cmd: WorkspaceCommand) {
+    // A reopen's ticket is taken now, before the task: a close or stop
+    // handled right after this command still reaches it.
+    let ticket = matches!(cmd, WorkspaceCommand::Reopen { .. })
+        .then(|| core.open_workspaces.reopens.ticket());
     let c = core.clone();
     tokio::spawn(async move {
-        if let Err(e) = run(&c, cmd).await {
+        if let Err(e) = run_ticketed(&c, cmd, ticket).await {
             c.error(e);
         }
     });
@@ -282,7 +287,17 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|e| Err(WorkspaceError::Io(e.to_string())))
 }
 
+#[cfg(test)]
 async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> {
+    run_ticketed(core, cmd, None).await
+}
+
+/// Runs a workspace command, with a reopen's ticket when [`handle`] took one.
+async fn run_ticketed(
+    core: &SharedCore,
+    cmd: WorkspaceCommand,
+    ticket: Option<Result<reopen::ReopenTicket, WorkspaceError>>,
+) -> Result<(), UserError> {
     match cmd {
         WorkspaceCommand::List => {}
         WorkspaceCommand::Create {
@@ -438,10 +453,12 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
             target,
             choices,
         } => {
-            reopen::reopen(core, id, target, &choices, REOPEN_BOOT_LIMIT).await?;
+            let ticket = ticket.unwrap_or_else(|| core.open_workspaces.reopens.ticket());
+            reopen::reopen(core, id, target, &choices, REOPEN_BOOT_LIMIT, ticket).await?;
         }
         WorkspaceCommand::Close { device } => {
-            unlink(core, &device);
+            // Only the link ends; the window and its proxy stay.
+            unlink(core, &device, CancelReason::Unlinked);
         }
     }
     emit_list(core).await;
@@ -516,10 +533,11 @@ pub(crate) async fn show_traffic(
 }
 
 /// Ends the link of the workspace open on `device`, if any, and says so
-/// (`Event::WorkspaceClosed`). Whether there was one.
-fn unlink(core: &SharedCore, device: &str) -> bool {
+/// (`Event::WorkspaceClosed`). Whether there was one. `why` says whether
+/// the window stays (a workspace Close) or the device went.
+fn unlink(core: &SharedCore, device: &str, why: CancelReason) -> bool {
     // A reopen still running on the device does nothing more.
-    core.open_workspaces.reopens.cancel(device);
+    core.open_workspaces.reopens.cancel(device, why);
     let closed = core.open_workspaces.close(device).is_some();
     if closed {
         core.emit(Event::WorkspaceClosed {
@@ -537,7 +555,7 @@ pub(crate) fn quit(core: &Core) {
 /// The device's window closed or the device was deleted: the link of the
 /// workspace open on it ends (the workspace stays), and the list follows.
 pub(crate) fn device_closed(core: &SharedCore, device: &str) {
-    if unlink(core, device) {
+    if unlink(core, device, CancelReason::DeviceGone) {
         let c = core.clone();
         tokio::spawn(async move { emit_list(&c).await });
     }

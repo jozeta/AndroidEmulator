@@ -1163,23 +1163,25 @@ async fn delete_proxy_keys(adb: &aemu_adb::Adb, serial: &str) -> Result<(), Stri
 }
 
 /// `ProxyCommand::Enable`: turns the device's proxy on and sends its state
-/// (with the refusal, which is also returned).
-pub(crate) async fn enable_now(core: &SharedCore, device: &str) -> Result<(), UserError> {
+/// (with the refusal, which is also returned). Whether it switched the
+/// proxy on (false: it was on already).
+pub(crate) async fn enable_now(core: &SharedCore, device: &str) -> Result<bool, UserError> {
     let r = enable(core, device).await;
     emit_state(core, device, r.as_ref().err().cloned());
     core.proxy.wake.notify_one();
     r
 }
 
-async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
+async fn enable(core: &SharedCore, device: &str) -> Result<bool, UserError> {
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
     let title = "Couldn't turn the proxy on";
     if core.proxy.closing.load(Ordering::SeqCst) {
         return Err(uerr(title, "The app is quitting.", ""));
     }
+    // Decided under the op lock: on already means this call changed nothing.
     if core.proxy.is_on(device) {
-        return Ok(());
+        return Ok(false);
     }
     // Every proxy start begins with Remove HSTS off: a switch left on by a
     // proxy-off that failed half-way must not strip unseen.
@@ -1254,7 +1256,7 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
     if research && core.settings().proxy.block_quic {
         block_quic(core, device).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Blocks QUIC on a device whose proxy is on (its op lock held). The record
