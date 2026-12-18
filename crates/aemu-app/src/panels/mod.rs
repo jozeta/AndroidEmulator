@@ -1126,6 +1126,7 @@ impl Tools {
                 .viewer_content(&path, bytes.into_inner(), truncated),
             // Nothing asks for pages yet: the paged viewer takes them.
             ToolUpdate::FilePages { .. } => {}
+            ToolUpdate::FileProperties(_) | ToolUpdate::FilePropertiesFailed { .. } => {}
             ToolUpdate::Recent {
                 dir,
                 minutes,

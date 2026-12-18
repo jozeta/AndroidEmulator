@@ -23,11 +23,13 @@ mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;
 pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
 mod fileread;
+mod props;
 pub use access::{AccessKind, access_kind};
 pub use fileread::{
     EDIT_CAP, FileFacts, FileType, HEX_PAGE, MAX_FACT_BYTES, MAX_PAGES_PER_READ, VIEW_CAP,
     file_type,
 };
+pub use props::{FileProperties, FolderTotals, Hashes, MAX_TOTAL_ITEMS};
 mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
@@ -351,6 +353,14 @@ pub enum ToolCommand {
         first: u64,
         count: u32,
     },
+    /// Reads an item's properties: facts, type from its first 4 KiB, and on
+    /// request its hashes (files) and totals (folders); answers
+    /// `FileProperties`, or `FilePropertiesFailed`.
+    FileProperties {
+        path: String,
+        hashes: bool,
+        totals: bool,
+    },
     /// Lists the files under a folder changed in the last `minutes` (1 to
     /// 10 080); answers `Recent`.
     RecentFiles {
@@ -608,6 +618,13 @@ pub enum ToolUpdate {
         first: u64,
         bytes: crate::Content<Vec<u8>>,
         total: u64,
+    },
+    /// The answer of `FileProperties`.
+    FileProperties(Box<FileProperties>),
+    /// `FileProperties` of `path` failed.
+    FilePropertiesFailed {
+        path: String,
+        error: UserError,
     },
     /// The answer of `RecentFiles`: the files under `dir` changed in the
     /// last `minutes`, newest first.
@@ -1243,6 +1260,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ReadFile { path } | ToolCommand::ReadPages { path, .. } => Some(path.clone()),
         _ => None,
     };
+    let props_path = match &cmd {
+        ToolCommand::FileProperties { path, .. } => Some(path.clone()),
+        _ => None,
+    };
     let adb = ticket.adb();
     let is_adb = adb.is_some();
     let shell_epoch = ticket.epoch;
@@ -1374,6 +1395,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                         error,
                     }]
                 }
+                Err(error) if props_path.is_some() => vec![ToolUpdate::FilePropertiesFailed {
+                    path: props_path.unwrap_or_default(),
+                    error,
+                }],
                 Err(error) if read_path.is_some() => vec![ToolUpdate::FileReadFailed {
                     path: read_path.unwrap_or_default(),
                     error,
@@ -1506,6 +1531,11 @@ async fn run(
         ToolCommand::ReadPages { path, first, count } => {
             fileread::read_pages(core, id, &path, first, count).await
         }
+        ToolCommand::FileProperties {
+            path,
+            hashes,
+            totals,
+        } => props::file_properties(core, id, &path, hashes, totals).await,
         ToolCommand::RecentFiles { dir, minutes } => {
             search::recent_files(core, id, &dir, minutes).await
         }

@@ -28,9 +28,9 @@ pub const MAX_PAGES_PER_READ: u32 = 16;
 pub const MAX_FACT_BYTES: usize = 4096;
 
 /// The longest the facts of a file may take to come.
-const FACTS_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const FACTS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most output the facts script may give (three facts and the marker).
-const FACTS_OUTPUT_CAP: usize = 64 * 1024;
+pub(crate) const FACTS_OUTPUT_CAP: usize = 64 * 1024;
 /// The longest a read of the viewer's part of a file, or of its pages, may
 /// take.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(60);
@@ -280,7 +280,7 @@ pub(crate) fn parse_facts(out: &[u8]) -> Result<FileFacts, BadFacts> {
 /// The device script that reads the start of a file: `$1` is the path (after
 /// `--` it can't be an option), `$2` the byte count, `$3` the marker printed
 /// only when `head` succeeded (`$0` is the placeholder `sh`).
-const FILE_HEAD_SCRIPT: &str = r#"head -c "$2" -- "$1" && printf %s "$3""#;
+pub(crate) const FILE_HEAD_SCRIPT: &str = r#"head -c "$2" -- "$1" && printf %s "$3""#;
 
 /// The `exec-out` arguments that read the first `cap` bytes of `path` (see
 /// [`FILE_HEAD_SCRIPT`]).
@@ -359,7 +359,7 @@ pub(crate) fn parse_pages(mut body: Vec<u8>, count: u32) -> Result<(u64, Vec<u8>
 
 /// The first line of a device's error answer, plain, for a failure's
 /// details.
-fn error_line(out: &[u8]) -> String {
+pub(crate) fn error_line(out: &[u8]) -> String {
     let head = out.get(..out.len().min(400)).unwrap_or_default();
     String::from_utf8_lossy(head)
         .lines()

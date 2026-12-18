@@ -4436,3 +4436,239 @@ fn remembered_shell_history_has_its_own_file_and_opting_out_deletes_it() {
     assert!(!file.exists(), "opting out deletes the shell history too");
     h.quit(true);
 }
+
+/// The facts of `path` (a regular file of 5 bytes, or a folder).
+fn path_facts_rule(path: &str, folder: bool) -> AdbRule {
+    let stat = if folder {
+        "4096/directory/771/system/system/1700000000"
+    } else {
+        "5/regular file/660/u0_a123/u0_a123/1700000000"
+    };
+    AdbRule::ok(
+        &format!("*exec-out*\"'sh' '-c' 'f=\"*\"'{path}' '\"*"),
+        &format!("{stat}\0u:object_r:app_data_file:s0\0\0"),
+    )
+    .then(PRINT_MARKER)
+}
+
+fn script_rule(start: &str, out: &str) -> AdbRule {
+    AdbRule::ok(&format!("*exec-out*\"'sh' '-c' '{start}\"*"), out).then(PRINT_MARKER)
+}
+
+fn hash_rule(tool: &str, path: &str, out: &str) -> AdbRule {
+    AdbRule::ok(&format!("*\"'{tool}' '{path}' '\"*"), out).then(PRINT_MARKER)
+}
+
+fn properties(h: &mut Harness, id: &str, path: &str, hashes: bool, totals: bool) -> ToolUpdate {
+    tool(
+        h,
+        id,
+        ToolCommand::FileProperties {
+            path: path.into(),
+            hashes,
+            totals,
+        },
+    );
+    h.wait_tool(id, any_update)
+}
+
+fn the_properties(u: ToolUpdate) -> FileProperties {
+    match u {
+        ToolUpdate::FileProperties(p) => *p,
+        other => panic!("expected FileProperties, got {other:?}"),
+    }
+}
+
+#[test]
+fn file_properties_have_facts_type_and_hashes() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/a", false),
+        head_script_rule("PK\x03\x04rest").then(PRINT_MARKER),
+        hash_rule(
+            "md5sum",
+            "/sdcard/a",
+            "d41d8cd98f00b204e9800998ecf8427e  /sdcard/a\n",
+        ),
+        hash_rule(
+            "sha1sum",
+            "/sdcard/a",
+            &format!("{}  /sdcard/a\n", "1".repeat(40)),
+        ),
+        hash_rule(
+            "sha256sum",
+            "/sdcard/a",
+            &format!("{}  /sdcard/a\n", "2".repeat(64)),
+        ),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/a", true, true));
+    assert_eq!(p.path, "/sdcard/a");
+    assert_eq!(p.facts.size, 5);
+    assert_eq!(p.head_type, FileType::Zip);
+    assert_eq!(p.facts.file_type, FileType::Zip);
+    assert_eq!(p.access, AccessKind::Root);
+    let hs = p.hashes.expect("hashes");
+    assert_eq!(hs.md5, "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(hs.sha1, "1".repeat(40));
+    assert_eq!(hs.sha256, "2".repeat(64));
+    assert_eq!(p.hashes_error, None);
+    assert_eq!(p.totals, None, "a file has no totals");
+    assert!(!log_text(&h).contains("find"), "{}", log_text(&h));
+    h.quit(true);
+}
+
+#[test]
+fn file_properties_hashes_error_names_the_tool() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/a", false),
+        head_script_rule("x").then(PRINT_MARKER),
+        // 31 digits.
+        hash_rule(
+            "md5sum",
+            "/sdcard/a",
+            "d41d8cd98f00b204e9800998ecf8427  /sdcard/a\n",
+        ),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/a", true, false));
+    assert_eq!(p.hashes, None);
+    assert_eq!(p.hashes_error.as_deref(), Some("md5sum gave no hash"));
+    assert_eq!(p.head_type, FileType::Text, "the rest still came");
+    h.quit(true);
+}
+
+#[test]
+fn folder_has_no_hashes() {
+    let mut h = Harness::new();
+    h.with_adb(&[path_facts_rule("/sdcard/d", true)]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", true, false));
+    assert_eq!(p.hashes, None);
+    assert!(p.hashes_error.is_some());
+    assert_eq!(p.head_type, FileType::Unknown);
+    let log = log_text(&h);
+    assert!(
+        !log.contains("md5sum") && !log.contains("'head -c"),
+        "{log}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn totals_capped_at_one_million() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/d", true),
+        script_rule("find", "1000001"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    let t = p.totals.expect("totals");
+    assert_eq!((t.items, t.items_capped, t.kib), (1_000_000, true, None));
+    assert_eq!(p.totals_error, None);
+    assert!(!log_text(&h).contains("du -sk"), "no du over the cap");
+    h.quit(true);
+}
+
+#[test]
+fn totals_run_du_below_cap() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/d", true),
+        script_rule("find", " 42\n"),
+        script_rule("du -sk", "128\t.\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    let t = p.totals.expect("totals");
+    assert_eq!((t.items, t.items_capped, t.kib), (42, false, Some(128)));
+    assert_eq!(p.totals_error, None);
+    assert!(log_text(&h).contains("du -sk"));
+    h.quit(true);
+}
+
+#[test]
+fn totals_keep_the_count_when_du_gives_nothing() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        path_facts_rule("/sdcard/d", true),
+        script_rule("find", "7"),
+        script_rule("du -sk", "du: bad\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let p = the_properties(properties(&mut h, &id, "/sdcard/d", false, true));
+    let t = p.totals.expect("totals");
+    assert_eq!((t.items, t.kib), (7, None));
+    assert_eq!(p.totals_error.as_deref(), Some("du gave no size"));
+    h.quit(true);
+}
+
+#[test]
+fn properties_of_hostile_names() {
+    let mut h = Harness::new();
+    h.with_adb(&[facts_rule()]);
+    let id = h.running(DeviceKind::Research);
+    for bad in ["-x", "a\nb", "/sdcard/a\nb"] {
+        match properties(&mut h, &id, bad, true, true) {
+            ToolUpdate::FilePropertiesFailed { path, .. } => assert_eq!(path, bad),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert!(!log_text(&h).contains("exec-out"), "refused before adb");
+    let p = the_properties(properties(&mut h, &id, "/sdcard/it's", false, false));
+    assert_eq!(p.path, "/sdcard/it's");
+    // One argument: adb's own quoting of the quote.
+    assert!(
+        log_text(&h).contains("'/sdcard/it'\\''s'"),
+        "{}",
+        log_text(&h)
+    );
+    h.quit(true);
+}
+
+#[test]
+fn play_store_app_data_uses_run_as() {
+    let mut h = Harness::new();
+    let path = "/data/data/com.x/files/a";
+    h.with_adb(&[
+        path_facts_rule(path, false),
+        head_script_rule("hi").then(PRINT_MARKER),
+        hash_rule("md5sum", path, &format!("{}  x\n", "3".repeat(32))),
+        hash_rule("sha1sum", path, &format!("{}  x\n", "3".repeat(40))),
+        hash_rule("sha256sum", path, &format!("{}  x\n", "3".repeat(64))),
+    ]);
+    let id = h.running(DeviceKind::PlayStore);
+    let p = the_properties(properties(&mut h, &id, path, true, false));
+    assert_eq!(p.access, AccessKind::RunAs("com.x".into()));
+    assert!(p.hashes.is_some(), "{:?}", p.hashes_error);
+    let log = log_text(&h);
+    assert!(
+        log.contains("exec-out 'run-as' 'com.x' 'sh' '-c' '[ -f"),
+        "{log}"
+    );
+    assert!(
+        log.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'f=$(stat"),
+        "{log}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn properties_fail_when_the_item_is_missing() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(
+        "*exec-out*\"'sh' '-c' 'f=\"*",
+        "stat: /sdcard/x: No such file or directory\n",
+    )]);
+    let id = h.running(DeviceKind::Research);
+    match properties(&mut h, &id, "/sdcard/x", true, true) {
+        ToolUpdate::FilePropertiesFailed { path, error } => {
+            assert_eq!(path, "/sdcard/x");
+            assert!(error.details.contains("No such file"), "{error:?}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
