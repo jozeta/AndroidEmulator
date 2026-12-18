@@ -568,12 +568,21 @@ pub fn copy_text(
     (out, copied, total)
 }
 
+/// How far past [`MAX_MATCH_TEXT`] the secrets of a text are looked for. A
+/// snippet's window reaches [`SNIPPET_CHARS`] characters (4 bytes at most
+/// each) past a match, which ends by the cut, and a secret crossing the cut
+/// (a PEM key whose header lies before it) needs room to end past the
+/// window, its closing line included: four windows' worth covers both.
+const SECRET_SCAN_MARGIN: usize = 4 * SNIPPET_CHARS * 4;
+
 /// The secrets of `text` as sorted byte ranges, found in its first
-/// [`MAX_MATCH_TEXT`] bytes (the part matching reads), so a huge text costs
-/// at most one bounded scan. A snippet's own window is scanned again when
-/// it is cut, so a secret inside it is hidden wherever it lies.
+/// [`MAX_MATCH_TEXT`] bytes (the part matching reads) plus
+/// [`SECRET_SCAN_MARGIN`], so a huge text costs at most one bounded scan and
+/// a secret crossing the cut is hidden where a window shows it. A snippet's
+/// own window is scanned again when it is cut, so a secret inside it is
+/// hidden wherever it lies.
 fn text_secrets(text: &str) -> Vec<(usize, usize)> {
-    let mut limit = text.len().min(MAX_MATCH_TEXT);
+    let mut limit = text.len().min(MAX_MATCH_TEXT + SECRET_SCAN_MARGIN);
     while !text.is_char_boundary(limit) {
         limit -= 1;
     }
@@ -1218,10 +1227,36 @@ mod tests {
         let s = Snippet::of(&text, start..start + 6);
         let (count, longest) = scans();
         assert_eq!(count, 1, "one whole-text scan");
-        assert!(longest <= MAX_MATCH_TEXT, "{longest}");
+        assert!(longest <= MAX_MATCH_TEXT + SECRET_SCAN_MARGIN, "{longest}");
         let shown = s.shown(false);
         assert!(!shown.text.contains("AKIA"), "{}", shown.text);
         assert_eq!(shown.text.get(shown.mark.unwrap()), Some("NEEDLE"));
+    }
+
+    #[test]
+    fn a_private_key_across_the_scan_cut_shows_none_of_its_text() {
+        // Final review A M4: a PEM key's header lies far before the match
+        // (outside the snippet's own scan), the match sits just before the
+        // 1 MiB cut, and the key goes on past it: the characters after the
+        // cut that reach the window must be hidden too.
+        let header = "-----BEGIN PRIVATE KEY-----\n"; // secret-scan:allow
+        let mut text = "a ".repeat((MAX_MATCH_TEXT - 600) / 2);
+        text.push_str(header);
+        while text.len() < MAX_MATCH_TEXT - 20 {
+            text.push('b');
+        }
+        let start = text.len();
+        text.push_str("NEEDLE");
+        while text.len() < MAX_MATCH_TEXT {
+            text.push('c');
+        }
+        text.push_str(&"Q".repeat(400));
+        text.push_str("\n-----END PRIVATE KEY-----\n");
+        let s = Snippet::of(&text, start..start + 6);
+        let shown = s.shown(false);
+        let rest = shown.text.replace(REDACTED, "");
+        assert!(!rest.contains(['b', 'c', 'Q']), "{}", shown.text);
+        assert!(shown.inside_secret);
     }
 
     #[test]

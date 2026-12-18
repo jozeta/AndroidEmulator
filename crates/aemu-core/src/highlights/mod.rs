@@ -208,7 +208,10 @@ impl HighlightSettings {
     pub fn words_to_save(&self) -> Vec<&HighlightWord> {
         let mut kept: Vec<&HighlightWord> = Vec::new();
         for w in &self.words {
+            // The look is checked again: the flag alone depends on every
+            // caller having set it.
             if w.session_only
+                || looks_secret(&w.pattern)
                 || shape_problem(w).is_some()
                 || kept.iter().any(|k| k.key_parts() == w.key_parts())
             {
@@ -638,6 +641,21 @@ mod tests {
         let shown = format!("{w:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("19"), "{shown}");
+    }
+
+    #[test]
+    fn words_to_save_leave_out_a_secret_look_without_the_flag() {
+        // Final review A M5: never written, even when a caller built the
+        // list without marking the word session-only.
+        let secret = word("AKIAABCDEFGHIJKLMNOP", false, false); // secret-scan:allow
+        assert!(!secret.session_only);
+        let s = HighlightSettings::with_words(vec![secret, word("token", false, false)]);
+        let saved: Vec<&str> = s
+            .words_to_save()
+            .iter()
+            .map(|w| w.pattern.as_str())
+            .collect();
+        assert_eq!(saved, ["token"]);
     }
 
     #[test]
