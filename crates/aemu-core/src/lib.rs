@@ -257,8 +257,9 @@ pub use traces::{
 };
 pub use transform::{DecodeKind, Decoded, MAX_DECODED, decode};
 pub use ui_state::{
-    AppsUi, DeviceUiState, FilesUi, FridaUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
-    UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
+    AppsUi, DeviceUiState, FilesSearchUi, FilesUi, FridaUi, LogcatUi, MAX_UI_STATE_BYTES,
+    ProcessesUi, TrafficUi, UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver,
+    UiStateStore, WindowUi,
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;

@@ -1126,6 +1126,7 @@ impl Tools {
                 .viewer_content(&path, bytes.into_inner(), truncated),
             // Nothing asks for pages yet: the paged viewer takes them.
             ToolUpdate::FilePages { .. } => {}
+            ToolUpdate::FileSearch { .. } | ToolUpdate::FileStrings { .. } => {}
             ToolUpdate::FileProperties(_) | ToolUpdate::FilePropertiesFailed { .. } => {}
             // The viewer's Save and Restore backup take these (a later task).
             ToolUpdate::FileSaved { .. }

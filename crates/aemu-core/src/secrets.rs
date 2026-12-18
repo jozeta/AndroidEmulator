@@ -69,6 +69,12 @@ pub const SECRET_RULES: &[SecretRule] = &[
         case_insensitive: false,
     },
     SecretRule {
+        id: "github-token",
+        label: "GitHub token",
+        pattern: "gh[pousr]_[A-Za-z0-9]{36}",
+        case_insensitive: false,
+    },
+    SecretRule {
         id: "private-key",
         label: "Private key block",
         pattern: "-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----",
@@ -308,6 +314,16 @@ mod tests {
     }
 
     #[test]
+    fn github_tokens_are_found() {
+        for prefix in ["ghp", "gho", "ghu", "ghs", "ghr"] {
+            let t = format!("x {prefix}_{}", "aB3".repeat(12)); // secret-scan:allow
+            assert_eq!(rules_of(&t), vec!["github-token"], "{prefix}");
+        }
+        assert!(rules_of(&format!("ghp_{}", "a".repeat(35))).is_empty());
+        assert!(rules_of(&format!("GHP_{}", "a".repeat(36))).is_empty());
+    }
+
+    #[test]
     fn private_key_header_is_found() {
         assert_eq!(
             rules_of("-----BEGIN RSA PRIVATE KEY-----"), // secret-scan:allow
@@ -536,7 +552,7 @@ mod tests {
 
     #[test]
     fn pem_rule_is_not_in_secret_rules() {
-        assert_eq!(SECRET_RULES.len(), 7);
+        assert_eq!(SECRET_RULES.len(), 8);
         assert!(SECRET_RULES.iter().all(|r| !r.pattern.contains("END")));
         assert!(SECRET_RULES.iter().all(|r| r.pattern != PEM_BLOCK));
         let args = grep_args();
@@ -566,6 +582,7 @@ mod tests {
             "id AKIAABCDEFGHIJKLMNOP",         // secret-scan:allow
             "-----BEGIN RSA PRIVATE KEY-----", // secret-scan:allow
             "mail jane.doe@example.com now",
+            "key ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", // secret-scan:allow
             "just some text with an @ sign",
             "PASSWORD: Swordfish99", // secret-scan:allow
             ESCAPED_ASSIGNMENTS[0],

@@ -312,6 +312,8 @@ impl FilesView {
             sort: Some(format!("{:?}", self.sort)),
             descending: Some(self.descending),
             show_columns: Some(self.show_columns),
+            search: None,
+            columns: None,
         }
     }
 
@@ -2529,6 +2531,8 @@ mod tests {
             sort: Some("Size".into()),
             descending: Some(true),
             show_columns: Some(true),
+            search: None,
+            columns: None,
         };
         // A kept folder is asked for when the tab first opens.
         let mut v = FilesView::default();

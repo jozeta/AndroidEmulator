@@ -166,7 +166,7 @@ fn excerpt(text: &str, at: usize) -> String {
 }
 
 /// Said when a search would start in `/`, `/proc`, `/sys` or `/dev`.
-fn root_refused() -> UserError {
+pub(super) fn root_refused() -> UserError {
     uerr(
         "Pick a folder with app or user files",
         "A search doesn't run on /, /proc, /sys or /dev.",

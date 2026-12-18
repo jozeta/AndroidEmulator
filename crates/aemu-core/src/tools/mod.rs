@@ -44,6 +44,8 @@ mod save;
 pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest};
 pub(crate) use save::{Sweeps as EditSweeps, on_device_up as save_on_device_up};
 mod search;
+mod searchcmd;
+mod streamread;
 pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
 pub(crate) use shell::ShellMsg;
@@ -236,6 +238,20 @@ pub mod keys {
     pub fn is_db_copy(key: &str) -> bool {
         key.starts_with(DB_COPY_KEY)
     }
+    /// A Search in files (`SearchFiles`).
+    pub fn search_files() -> String {
+        "search-files".to_string()
+    }
+    /// A strings scan of a file (`FileStrings`).
+    pub fn file_strings() -> String {
+        "file-strings".to_string()
+    }
+    /// Whether `key` is a search's (the secret search, Search in files, a
+    /// strings scan): stopped by `CancelAction` only, never answering once
+    /// stopped.
+    pub fn is_search(key: &str) -> bool {
+        key == super::SEARCH_KEY || key == "search-files" || key == "file-strings"
+    }
     /// Whether `key` is a file transfer's (the transfer strip shows it).
     pub fn is_transfer(key: &str) -> bool {
         key.starts_with("pull:")
@@ -380,6 +396,24 @@ pub enum ToolCommand {
     SearchSecrets {
         dir: String,
     },
+    /// Searches a folder (with its subfolders) or one file for `spec`: the
+    /// device streams it as `tar`, scanned on the host. Answers
+    /// `FileSearch` batches, the last with `done`; `CancelAction` with
+    /// `keys::search_files()` stops it (a stopped search answers nothing
+    /// more). `request` comes back in every answer.
+    SearchFiles {
+        spec: crate::FileSearchSpec,
+        request: u64,
+    },
+    /// Lists the strings (ASCII and UTF-16 LE, at least `min_len`
+    /// characters) of a file streamed from the device; answers
+    /// `FileStrings` batches, the last with `done`. Stopped by
+    /// `CancelAction` with `keys::file_strings()`.
+    FileStrings {
+        path: String,
+        min_len: usize,
+        request: u64,
+    },
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
@@ -521,6 +555,8 @@ impl ToolCommand {
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
             ToolCommand::SearchSecrets { .. } => SEARCH_KEY.to_string(),
+            ToolCommand::SearchFiles { .. } => keys::search_files(),
+            ToolCommand::FileStrings { .. } => keys::file_strings(),
             ToolCommand::KillProcess(pid) => keys::kill(*pid),
             ToolCommand::FileOp(op) => match op {
                 FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
@@ -565,6 +601,8 @@ impl ToolCommand {
                 | ToolCommand::ExportAppData(_)
                 | ToolCommand::AnalyzeApp(..)
                 | ToolCommand::SearchSecrets { .. }
+                | ToolCommand::SearchFiles { .. }
+                | ToolCommand::FileStrings { .. }
                 | ToolCommand::PullDatabase(_)
                 | ToolCommand::BackupApp(_)
         )
@@ -675,6 +713,23 @@ pub enum ToolUpdate {
         dir: String,
         findings: Vec<SecretFinding>,
         truncated: bool,
+    },
+    /// Matches of `SearchFiles` `request`, in batches of at most 200 in
+    /// stream order; the last update has `done` (the stats, with why it
+    /// stopped early if it did) and may have no matches.
+    FileSearch {
+        request: u64,
+        matches: crate::Content<Vec<crate::FileMatch>>,
+        done: Option<crate::SearchStats>,
+    },
+    /// Strings of `FileStrings` `request`, in offset order per batch; the
+    /// last update has `done`, and `more` when the list was cut (at
+    /// `MAX_STRING_RUNS` strings or 1 GiB read).
+    FileStrings {
+        request: u64,
+        runs: crate::Content<Vec<crate::StringRun>>,
+        done: bool,
+        more: bool,
     },
     /// `ReadFile` of `path` failed. It carries the path so that the viewer
     /// only takes a failure of the file it waits for.
@@ -1178,7 +1233,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                             .filter(|(_, t)| {
                                 keys::is_db_copy(&t.key)
                                     || backup::is_backup_key(&t.key)
-                                    || t.key == SEARCH_KEY
+                                    || keys::is_search(&t.key)
                             })
                             .map(|(e, _)| *e)
                             .collect();
@@ -1208,13 +1263,13 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             cancel_registered(
                 core,
                 &id,
-                |key| key != SEARCH_KEY && !backup::is_backup_key(key),
+                |key| !keys::is_search(key) && !backup::is_backup_key(key),
                 "Cancelled",
             );
             return;
         }
         ToolCommand::CancelAction(key) => {
-            let note = if key == SEARCH_KEY {
+            let note = if key == SEARCH_KEY || *key == keys::search_files() {
                 "Search stopped"
             } else if backup::is_backup_key(key) {
                 "Backup stopped"
@@ -1501,7 +1556,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     });
                     // Cancelled: the cancel already said so.
                     ended = false;
-                    if action_key.as_deref() == Some(SEARCH_KEY) {
+                    if action_key.as_deref().is_some_and(keys::is_search) {
                         // A stopped search never answers.
                         return;
                     }
@@ -1612,6 +1667,14 @@ async fn run(
             search::recent_files(core, id, &dir, minutes).await
         }
         ToolCommand::SearchSecrets { dir } => search::search_secrets(core, id, &dir).await,
+        ToolCommand::SearchFiles { spec, request } => {
+            searchcmd::search_files(core, id, spec, request).await
+        }
+        ToolCommand::FileStrings {
+            path,
+            min_len,
+            request,
+        } => searchcmd::file_strings(core, id, &path, min_len, request).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,

@@ -65,6 +65,18 @@ impl Size for Vec<String> {
     }
 }
 
+impl Size for Vec<crate::FileMatch> {
+    fn size(&self) -> String {
+        format!("{} matches", self.len())
+    }
+}
+
+impl Size for Vec<crate::StringRun> {
+    fn size(&self) -> String {
+        format!("{} strings", self.len())
+    }
+}
+
 impl<T: Size> fmt::Debug for Content<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<{}>", self.0.size())

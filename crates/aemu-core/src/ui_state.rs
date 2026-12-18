@@ -220,6 +220,45 @@ pub struct FilesUi {
     pub descending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_columns: Option<bool>,
+    /// The last Search in files query (its pattern and filters are dropped
+    /// when they hold a secret).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<FilesSearchUi>,
+    /// The optional columns shown, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+}
+
+/// The Files tab's last Search in files query, as plain values (the tab
+/// maps them back to a search and drops what it doesn't know).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesSearchUi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// The kind's name (`"text"`, `"regex"`, `"hex"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Match case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub case: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole_word: Option<bool>,
+    /// The encodings' names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encodings: Option<Vec<String>>,
+    /// The include and exclude globs as typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    /// In bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_file: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_binary: Option<bool>,
 }
 
 /// The Frida tab's choices (never a token or anything from the device).
@@ -318,6 +357,19 @@ impl DeviceUiState {
         cut_opt(&mut self.processes.sort, MAX_NAME);
         cut_opt(&mut self.files.path, MAX_TEXT);
         cut_opt(&mut self.files.sort, MAX_NAME);
+        if let Some(s) = &mut self.files.search {
+            for text in [&mut s.pattern, &mut s.include, &mut s.exclude] {
+                without_secret(text);
+                cut_opt(text, MAX_TEXT);
+            }
+            cut_opt(&mut s.kind, MAX_NAME);
+            if let Some(e) = &mut s.encodings {
+                cut_list(e);
+            }
+        }
+        if let Some(c) = &mut self.files.columns {
+            cut_list(c);
+        }
         cut_opt(&mut self.frida.trace_filter, MAX_TEXT);
         if let Some(p) = &mut self.frida.presets {
             cut_list(p);
@@ -879,6 +931,98 @@ mod tests {
         let mut want = sample();
         want.traffic.query = None;
         assert_eq!(loaded, want);
+    }
+
+    fn search_sample() -> FilesSearchUi {
+        FilesSearchUi {
+            pattern: Some("needle".into()),
+            kind: Some("regex".into()),
+            case: Some(true),
+            whole_word: Some(false),
+            encodings: Some(vec!["utf8".into(), "utf16be".into()]),
+            include: Some("*.xml, *.json".into()),
+            exclude: Some("!*.so".into()),
+            max_depth: Some(3),
+            largest_file: Some(1024),
+            skip_binary: Some(true),
+        }
+    }
+
+    #[test]
+    fn ui_state_search_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = sample();
+        s.files.search = Some(search_sample());
+        s.files.columns = Some(vec!["size".into(), "modified".into()]);
+        store.save("Pixel_9", &s).unwrap();
+        assert_eq!(store.load("Pixel_9"), s);
+        // Not set: not written.
+        let text = serde_json::to_string(&FilesUi::default()).unwrap();
+        assert_eq!(text, "{}");
+        // Long texts and lists are cut.
+        let mut s = sample();
+        let mut search = search_sample();
+        search.pattern = Some("p".repeat(MAX_TEXT + 10));
+        search.include = Some("i".repeat(MAX_TEXT + 10));
+        search.exclude = Some("e".repeat(MAX_TEXT + 10));
+        search.encodings = Some(vec!["utf8".into(); MAX_LIST + 3]);
+        s.files.search = Some(search);
+        s.files.columns = Some(vec!["c".repeat(MAX_NAME + 5); MAX_LIST + 3]);
+        store.save("Pixel_9", &s).unwrap();
+        let back = store.load("Pixel_9");
+        let search = back.files.search.unwrap();
+        assert_eq!(search.pattern.map(|p| p.len()), Some(MAX_TEXT));
+        assert_eq!(search.include.map(|p| p.len()), Some(MAX_TEXT));
+        assert_eq!(search.exclude.map(|p| p.len()), Some(MAX_TEXT));
+        assert_eq!(search.encodings.map(|e| e.len()), Some(MAX_LIST));
+        let columns = back.files.columns.unwrap();
+        assert_eq!(columns.len(), MAX_LIST);
+        assert!(columns.iter().all(|c| c.len() == MAX_NAME));
+    }
+
+    #[test]
+    fn ui_state_search_drops_secret_pattern() {
+        let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"); // secret-scan:allow
+        assert_eq!(token.len(), 40);
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        for field in ["pattern", "include", "exclude"] {
+            let mut s = sample();
+            let mut search = search_sample();
+            match field {
+                "pattern" => search.pattern = Some(token.clone()),
+                "include" => search.include = Some(format!("*.txt, {token}")),
+                _ => search.exclude = Some(token.clone()),
+            }
+            s.files.search = Some(search);
+            // On save.
+            store.save("Pixel_9", &s).unwrap();
+            let path = dir.path().join("ui").join("Pixel_9.json");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains(&token), "{field}: {text}");
+            let loaded = store.load("Pixel_9").files.search.unwrap();
+            let mut want = search_sample();
+            match field {
+                "pattern" => want.pattern = None,
+                "include" => want.include = None,
+                _ => want.exclude = None,
+            }
+            assert_eq!(loaded, want, "{field}");
+            // On load: a hand-edited file with the token.
+            let json =
+                format!(r#"{{"files": {{"search": {{"{field}": "{token}", "case": true}}}}}}"#);
+            std::fs::write(&path, json).unwrap();
+            let loaded = store.load("Pixel_9").files.search.unwrap();
+            assert_eq!(
+                loaded,
+                FilesSearchUi {
+                    case: Some(true),
+                    ..FilesSearchUi::default()
+                },
+                "{field}"
+            );
+        }
     }
 
     #[test]
