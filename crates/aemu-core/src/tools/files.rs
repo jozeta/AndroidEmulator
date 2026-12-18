@@ -552,14 +552,22 @@ pub(crate) async fn resolve_item(
     }
 }
 
-/// Deletes, renames or creates one item. Names and paths are checked before
-/// anything is sent; the device sees each of them as one argument.
-pub(crate) async fn file_op(
-    core: &SharedCore,
-    id: &str,
-    req: FileOpRequest,
-) -> Result<Vec<ToolUpdate>, UserError> {
-    let parent = req.parent();
+/// What a [`FileOpRequest`] does on the device, once its names and paths
+/// were checked.
+#[derive(Debug)]
+pub(crate) struct OpPlan {
+    /// The device change.
+    pub(crate) op: FsOp,
+    /// The item it changes (its access decides `run-as`).
+    pub(crate) at: String,
+    /// The notice when it worked.
+    pub(crate) summary: String,
+    /// The verb of a failure's title ("Couldn't <verb> <name>").
+    pub(crate) verb: &'static str,
+}
+
+/// Checks `req`'s path and names and says what it does; nothing is sent.
+pub(crate) fn op_plan(req: FileOpRequest) -> Result<OpPlan, UserError> {
     let (op, at, summary, verb) = match req {
         FileOpRequest::Delete(path) => {
             validate_remote_path(&path).map_err(|_| bad_path())?;
@@ -597,7 +605,43 @@ pub(crate) async fn file_op(
                 "create the folder",
             )
         }
+        FileOpRequest::NewFile { parent, name } => {
+            validate_remote_path(&parent).map_err(|_| bad_path())?;
+            if !valid_entry_name(&name) {
+                return Err(bad_name());
+            }
+            let path = join(&parent, &name);
+            let summary = format!("Created the file {}", name_for_text(&path));
+            (
+                FsOp::NewFile(path.clone()),
+                path,
+                summary,
+                "create the file",
+            )
+        }
     };
+    Ok(OpPlan {
+        op,
+        at,
+        summary,
+        verb,
+    })
+}
+
+/// Deletes, renames or creates one item. Names and paths are checked before
+/// anything is sent; the device sees each of them as one argument.
+pub(crate) async fn file_op(
+    core: &SharedCore,
+    id: &str,
+    req: FileOpRequest,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    let parent = req.parent();
+    let OpPlan {
+        op,
+        at,
+        summary,
+        verb,
+    } = op_plan(req)?;
     let t = target(core, id).await?;
     let prefix = DataAccess::for_path(&t, &at).prefix();
     match t.adb.fs_op(&t.serial, &prefix, op).await {
@@ -616,71 +660,6 @@ pub(crate) async fn file_op(
             e.to_string(),
         )),
     }
-}
-
-/// How much of a file the viewer reads.
-pub(crate) const VIEW_CAP: usize = 4 * 1024 * 1024;
-/// The longest a read of the viewer's part of a file may take.
-const VIEW_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The device script that reads the start of a file: `$1` is the path (after
-/// `--` it can't be an option), `$2` the byte count, `$3` the marker printed
-/// only when `head` succeeded (`$0` is the placeholder `sh`).
-const FILE_HEAD_SCRIPT: &str = r#"head -c "$2" -- "$1" && printf %s "$3""#;
-
-/// The `exec-out` arguments that read the first `cap` bytes of `path` (see
-/// [`FILE_HEAD_SCRIPT`]).
-fn file_head_args<'a>(path: &'a str, cap: &'a str, marker: &'a str) -> Vec<&'a str> {
-    vec!["sh", "-c", FILE_HEAD_SCRIPT, "sh", path, cap, marker]
-}
-
-/// Reads the first [`VIEW_CAP`] bytes of `path` for the viewer, as the
-/// access that fits the path (`run-as` inside an app's data on Play Store).
-pub(crate) async fn read_file(
-    core: &SharedCore,
-    id: &str,
-    path: &str,
-) -> Result<Vec<ToolUpdate>, UserError> {
-    validate_remote_path(path).map_err(|_| bad_path())?;
-    let t = target(core, id).await?;
-    // One byte more than shown: a file of exactly the cap isn't "cut".
-    let cap = (VIEW_CAP + 1).to_string();
-    let marker = fresh_marker();
-    let argv = DataAccess::for_path(&t, path).wrap(&file_head_args(path, &cap, &marker));
-    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let name = name_for_text(path);
-    let out = t
-        .adb
-        .exec_out_bytes(&t.serial, &args, VIEW_CAP + 1 + marker.len(), VIEW_TIMEOUT)
-        .await
-        .map_err(|e| {
-            uerr(
-                format!("Couldn't open {name}"),
-                "Try again in a moment.",
-                e.to_string(),
-            )
-        })?;
-    let Some(mut bytes) = read_marked(out.bytes.clone(), &marker) else {
-        // What came is the device's error message, not the file.
-        let head = &out.bytes[..out.bytes.len().min(400)];
-        let line = String::from_utf8_lossy(head)
-            .lines()
-            .next()
-            .map(|l| aemu_adb::sanitize_line(l, false))
-            .unwrap_or_default();
-        return Err(uerr(
-            format!("Couldn't open {name}"),
-            "The device couldn't read that file. Check that it exists, isn't a folder, and may be read.",
-            line,
-        ));
-    };
-    let truncated = bytes.len() > VIEW_CAP;
-    bytes.truncate(VIEW_CAP);
-    Ok(vec![ToolUpdate::FileContent {
-        path: path.to_owned(),
-        truncated,
-        bytes: bytes.into(),
-    }])
 }
 
 pub(crate) async fn pull(
@@ -952,7 +931,7 @@ mod tests {
         let path = file.to_str().unwrap();
         let parent = dir.path().to_str().unwrap();
         let cat = file_cat_args(path, "MK");
-        let head = file_head_args(path, "3", "MK");
+        let head = super::super::fileread::file_head_args(path, "3", "MK");
         let tar = folder_tar_args(parent, "./f.txt");
         for args in [&cat[..], &head[..], &tar[..]] {
             assert_eq!(&args[..2], ["sh", "-c"], "{args:?}");

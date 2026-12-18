@@ -1120,9 +1120,12 @@ impl Tools {
                 path,
                 bytes,
                 truncated,
+                ..
             } => self
                 .files
                 .viewer_content(&path, bytes.into_inner(), truncated),
+            // Nothing asks for pages yet: the paged viewer takes them.
+            ToolUpdate::FilePages { .. } => {}
             ToolUpdate::Recent {
                 dir,
                 minutes,
@@ -2520,6 +2523,8 @@ mod tests {
             path: "/sdcard/f0".into(),
             bytes: b"hello".to_vec().into(),
             truncated: false,
+            facts: aemu_core::FileFacts::default(),
+            sha256: None,
         });
         let v = t.files.viewer.as_mut().expect("viewer open");
         v.settle();
@@ -2549,6 +2554,8 @@ mod tests {
             path: "/sdcard/f0".into(),
             bytes: b"late".to_vec().into(),
             truncated: false,
+            facts: aemu_core::FileFacts::default(),
+            sha256: None,
         });
         let v = t.files.viewer.as_mut().expect("viewer open");
         v.settle();

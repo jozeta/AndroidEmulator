@@ -22,6 +22,12 @@ pub use clipboard::{
 mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;
 pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
+mod fileread;
+pub use access::{AccessKind, access_kind};
+pub use fileread::{
+    EDIT_CAP, FileFacts, FileType, HEX_PAGE, MAX_FACT_BYTES, MAX_PAGES_PER_READ, VIEW_CAP,
+    file_type,
+};
 mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
@@ -139,6 +145,9 @@ pub enum FileOpRequest {
     Rename { path: String, new_name: String },
     /// Creates the folder `name` inside `parent`.
     NewFolder { parent: String, name: String },
+    /// Creates the empty file `name` inside `parent`; never replaces an
+    /// existing item.
+    NewFile { parent: String, name: String },
 }
 
 impl FileOpRequest {
@@ -148,7 +157,9 @@ impl FileOpRequest {
             FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
                 files::parent_of(path)
             }
-            FileOpRequest::NewFolder { parent, .. } => parent.clone(),
+            FileOpRequest::NewFolder { parent, .. } | FileOpRequest::NewFile { parent, .. } => {
+                parent.clone()
+            }
         }
     }
 }
@@ -327,9 +338,18 @@ pub enum ToolCommand {
     /// on the device); answers `ItemResolved`, or a failure when the place is
     /// outside the app and user storage.
     ResolveItem(String),
-    /// Reads the first 4 MiB of a file for the viewer; answers `FileContent`.
+    /// Reads a file's facts and its first 4 MiB for the viewer; answers
+    /// `FileContent`, or `FileReadFailed`.
     ReadFile {
         path: String,
+    },
+    /// Reads `count` pages (1 to `MAX_PAGES_PER_READ`, `HEX_PAGE` bytes
+    /// each) of a file from page `first`, for the read-only paged viewer;
+    /// answers `FilePages`, or `FileReadFailed`.
+    ReadPages {
+        path: String,
+        first: u64,
+        count: u32,
     },
     /// Lists the files under a folder changed in the last `minutes` (1 to
     /// 10 080); answers `Recent`.
@@ -463,7 +483,8 @@ impl ToolCommand {
                 FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
                     keys::file_op(path)
                 }
-                FileOpRequest::NewFolder { parent, name } => {
+                FileOpRequest::NewFolder { parent, name }
+                | FileOpRequest::NewFile { parent, name } => {
                     keys::file_op(&format!("{}/{name}", parent.trim_end_matches('/')))
                 }
             },
@@ -570,12 +591,23 @@ pub enum ToolUpdate {
         parent: String,
         summary: String,
     },
-    /// The answer of `ReadFile`: the file's first bytes (at most 4 MiB);
-    /// `truncated` says the file is longer.
+    /// The answer of `ReadFile`: the file's facts and its first bytes (at
+    /// most 4 MiB); `truncated` says the file is longer. `sha256` (lower-case
+    /// hex) is only there when the whole file came.
     FileContent {
         path: String,
+        facts: FileFacts,
         bytes: crate::Content<Vec<u8>>,
         truncated: bool,
+        sha256: Option<String>,
+    },
+    /// The answer of `ReadPages`: the bytes from page `first` on (shorter
+    /// at the end of the file), and the file's size when they were read.
+    FilePages {
+        path: String,
+        first: u64,
+        bytes: crate::Content<Vec<u8>>,
+        total: u64,
     },
     /// The answer of `RecentFiles`: the files under `dir` changed in the
     /// last `minutes`, newest first.
@@ -1208,7 +1240,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         _ => None,
     };
     let read_path = match &cmd {
-        ToolCommand::ReadFile { path } => Some(path.clone()),
+        ToolCommand::ReadFile { path } | ToolCommand::ReadPages { path, .. } => Some(path.clone()),
         _ => None,
     };
     let adb = ticket.adb();
@@ -1470,7 +1502,10 @@ async fn run(
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
         ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,
-        ToolCommand::ReadFile { path } => files::read_file(core, id, &path).await,
+        ToolCommand::ReadFile { path } => fileread::read_file(core, id, &path).await,
+        ToolCommand::ReadPages { path, first, count } => {
+            fileread::read_pages(core, id, &path, first, count).await
+        }
         ToolCommand::RecentFiles { dir, minutes } => {
             search::recent_files(core, id, &dir, minutes).await
         }
@@ -1567,8 +1602,10 @@ mod tests {
         let updates = [
             ToolUpdate::FileContent {
                 path: "/sdcard/a".into(),
+                facts: FileFacts::default(),
                 bytes: secret.as_bytes().to_vec().into(),
                 truncated: false,
+                sha256: None,
             },
             ToolUpdate::ShellData {
                 session: ShellId(0),

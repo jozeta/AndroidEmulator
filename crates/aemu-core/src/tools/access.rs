@@ -16,15 +16,38 @@ pub(crate) enum DataAccess {
     RunAs(String),
 }
 
+/// Who reads a device path, for the viewer's Properties: the same rule as
+/// `DataAccess::for_path` (see [`access_kind`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessKind {
+    /// adbd runs as root.
+    Root,
+    /// The shell user.
+    Shell,
+    /// `run-as <package>`, inside that app's private data.
+    RunAs(String),
+}
+
+/// How `path` is reached on a device where adbd runs as root (`root`) or
+/// not: root everywhere, else `run-as` inside an app's private data folder
+/// and the shell user elsewhere.
+pub fn access_kind(root: bool, path: &str) -> AccessKind {
+    if root {
+        return AccessKind::Root;
+    }
+    match app_data_package(path) {
+        Some(package) => AccessKind::RunAs(package.to_owned()),
+        None => AccessKind::Shell,
+    }
+}
+
 impl DataAccess {
     /// The access that fits `path` on this target.
     pub(crate) fn for_path(t: &Target, path: &str) -> DataAccess {
-        if t.root {
-            return DataAccess::Root;
-        }
-        match app_data_package(path) {
-            Some(package) => DataAccess::RunAs(package.to_owned()),
-            None => DataAccess::Shell,
+        match access_kind(t.root, path) {
+            AccessKind::Root => DataAccess::Root,
+            AccessKind::Shell => DataAccess::Shell,
+            AccessKind::RunAs(package) => DataAccess::RunAs(package),
         }
     }
 
@@ -144,6 +167,62 @@ mod tests {
             DataAccess::for_path(&t, "/data/data/com.a/../com.b/x"),
             DataAccess::RunAs("com.a".into())
         );
+    }
+
+    /// `access_kind` gives what `DataAccess::for_path` gives, for every path
+    /// of the four tables above.
+    #[test]
+    fn access_kind_matches_data_access() {
+        let tables: [(bool, &[&str]); 4] = [
+            (true, &["/data/data/com.x/a", "/sdcard/a", "/system/bin"]),
+            (
+                false,
+                &[
+                    "/data/data/com.x/databases/a.db",
+                    "/data/user/0/com.x/files",
+                    "/data/data/com.x",
+                ],
+            ),
+            (
+                false,
+                &["/sdcard/a", "/data/local/tmp/a", "/data", "/data/data"],
+            ),
+            (
+                false,
+                &[
+                    "/data/data/../x",
+                    "/data/data/-r/a",
+                    "/data/data/a b/c",
+                    "/data/user/x/com.x/a",
+                    "/data/user/10/com.x/a",
+                    "/data//data/com.x",
+                    "/data/user/0",
+                    "/data/data/nodots/a",
+                ],
+            ),
+        ];
+        for (root, paths) in tables {
+            let kind = if root {
+                DeviceKind::Research
+            } else {
+                DeviceKind::PlayStore
+            };
+            let t = target(kind, root);
+            for p in paths {
+                let want = match DataAccess::for_path(&t, p) {
+                    DataAccess::Root => AccessKind::Root,
+                    DataAccess::Shell => AccessKind::Shell,
+                    DataAccess::RunAs(pkg) => AccessKind::RunAs(pkg),
+                };
+                assert_eq!(access_kind(root, p), want, "{p}");
+            }
+        }
+        assert_eq!(access_kind(true, "/data/data/com.x/a"), AccessKind::Root);
+        assert_eq!(
+            access_kind(false, "/data/data/com.x/a"),
+            AccessKind::RunAs("com.x".into())
+        );
+        assert_eq!(access_kind(false, "/sdcard/a"), AccessKind::Shell);
     }
 
     #[test]
