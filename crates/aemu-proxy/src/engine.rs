@@ -891,15 +891,22 @@ async fn accept_loop(l: AcceptLoop) {
         }
         let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
         let at = Instant::now();
+        // (Only looked up: a wrong address finds nothing.)
+        let local = client
+            .local_addr()
+            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], l.port)));
+        // The handle is kept before anyone hears of the accept, so
+        // `device_side_open` can answer for every accept it is asked about.
+        let client = DeviceSide {
+            _handle: engine.clients.add(conn, &client),
+            io: client,
+        };
         let sent = l.accept_tx.try_send(AcceptEvent {
             device: l.device.clone(),
             conn,
             client: peer,
             port: l.port,
-            // (Only looked up: a wrong address finds nothing.)
-            local: client
-                .local_addr()
-                .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], l.port))),
+            local,
             at,
         });
         if sent.is_err() {
@@ -908,10 +915,6 @@ async fn accept_loop(l: AcceptLoop) {
         active.fetch_add(1, Ordering::SeqCst);
         total.fetch_add(1, Ordering::SeqCst);
         let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
-        let client = DeviceSide {
-            _handle: engine.clients.add(conn, &client),
-            io: client,
-        };
         tokio::spawn(relay(
             client,
             l.inner_addr,

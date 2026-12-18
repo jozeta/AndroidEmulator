@@ -4,6 +4,12 @@ use std::io;
 
 /// A second, nonblocking handle to the same connected TCP socket (the
 /// socket stays open while either handle is).
+///
+/// On Unix the handle is a `dup` of the descriptor, which shares the open
+/// file description and so its status flags: setting it nonblocking makes
+/// the original socket nonblocking too. Callers pass a socket that already
+/// is (a tokio one), so nothing changes for them; a blocking socket would
+/// not stay blocking.
 #[cfg(unix)]
 pub fn tcp_handle(socket: &impl std::os::fd::AsFd) -> io::Result<std::net::TcpStream> {
     let handle = std::net::TcpStream::from(socket.as_fd().try_clone_to_owned()?);

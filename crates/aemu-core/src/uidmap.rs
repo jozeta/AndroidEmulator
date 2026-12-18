@@ -33,8 +33,14 @@
 //!   - the first read of the mapper or of a new run.
 //!
 //!   It stays blind until the next complete read.
-//! - An accept decided more than [`SETTLE_SLACK`] after its window is
-//!   unknown.
+//! - An accept decided more than [`SETTLE_SLACK`] after its window gets
+//!   nothing from these rules (reads may have come and gone unseen); the
+//!   proof below can still name it, since each read's clues are kept with
+//!   when that read completed.
+//! - A device app whose real server's port equals the listener's port
+//!   (its connection to that server is a row to the port at another
+//!   address) blocks its neighbours' windows the same way: it fails toward
+//!   `unknown`, never toward a wrong app.
 //!
 //! What a waiting accept may need (two windows before the oldest) is kept.
 //!
@@ -64,7 +70,10 @@
 //! `unknown` whatever the rules say. When that can't be told (no pid, an
 //! error, or a connection that ended first), the proof also needs the
 //! window's count and no blind span: every accept in the window must have
-//! a device socket there. Ownerless sockets don't block it. A read of a new run proves nothing; reads that disagree (or
+//! a device socket there. Ownerless sockets don't block it. A read of a new
+//! run (a snapshot load or a reboot) proves nothing for an accept from an
+//! earlier run, neither the first read of that run nor any later one: each
+//! accept keeps the run it was taken in. Reads that disagree (or
 //! show no such socket) make it `unknown`, as does a window rule naming
 //! another uid. A connection that ended first is never proven: a socket
 //! already closed shows no owner, and another app's short connection looks
@@ -535,6 +544,12 @@ struct Pending {
     /// with when that read completed (at most [`MAX_CLUES`]).
     clues: Vec<(Instant, Clue)>,
     tie: Tie,
+    /// The device's run read last when it was accepted (`None`: before the
+    /// first read, which sets it). Only reads of that run give it clues: a
+    /// later run's tables can't hold its socket. An accept taken just after
+    /// a load, before its new run was read, gets no proof (never a wrong
+    /// one).
+    run: Option<u64>,
 }
 
 /// What the proof says about one accept.
@@ -628,6 +643,7 @@ impl DeviceMapper {
                 at: e.at,
                 clues: Vec::new(),
                 tie,
+                run: self.run,
             });
         }
         if !events.is_empty() {
@@ -665,7 +681,8 @@ impl DeviceMapper {
             None => self.corr.blind_from(self.created.min(now)),
             Some(_) if new_run => {
                 // Another run of the device: nothing seen holds, and no
-                // waiting accept's socket can be in this one.
+                // waiting accept's socket can be in this one or any later
+                // read of it (each keeps its own run).
                 self.corr.forget_sockets();
                 self.corr
                     .blind_from(self.last_complete.unwrap_or(now).min(now));
@@ -678,6 +695,9 @@ impl DeviceMapper {
             Some(_) => {}
         }
         self.run = Some(run);
+        for p in &mut self.pending {
+            p.run.get_or_insert(run);
+        }
         self.corr.set_ports(&guest.ports());
         let fit = self.corr.observe(&sockets, done);
         if complete && fit {
@@ -685,7 +705,7 @@ impl DeviceMapper {
             self.last_complete = Some(done);
             if !new_run {
                 for p in &mut self.pending {
-                    if p.at <= start && p.clues.len() < MAX_CLUES {
+                    if p.run == Some(run) && p.at <= start && p.clues.len() < MAX_CLUES {
                         p.clues.push((done, self.corr.clue(&sockets, p.port, p.at)));
                     }
                 }
@@ -1782,6 +1802,56 @@ mod tests {
         g.run = 2;
         let mut m = mapper(t);
         let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_later_read_of_a_new_run_proves_nothing_for_an_earlier_accept() {
+        // Final review A I1: notes holds an idle keep-alive connection (1,
+        // tied to the device, still open); a fast snapshot load replaces the
+        // guest, and chat connects in a burst (2, 3). The second read of the
+        // new run shows only chat's fresh socket: it says nothing about a
+        // connection from before the load.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[1, 2, 3]);
+        g.owned = [(1, true)].into();
+        let mut m = mapper(t);
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
+        g.run = 2;
+        g.sockets = vec![to_proxy(50001, 10191)];
+        for (conn, at) in [(2, ms(t, 300)), (3, ms(t, 600))] {
+            g.clock = at;
+            out.extend(rt.block_on(m.accept(&mut g, &[accept(conn, at)], at)));
+        }
+        out.extend(rt.block_on(m.settle(&mut g, t + WINDOW)));
+        assert_eq!(g.socket_reads, 3);
+        assert_eq!(out, [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_proof_against_the_window_rule_names_nothing() {
+        // Final review A M6: the read at the accept shows notes on key
+        // 50000 (the proof's only counted clue). A later read, too recent to
+        // count as a clue, shows chat on that key with a new inode (re-dated)
+        // and a second chat socket: the window rule names chat, the proof
+        // notes. They disagree, so even a tied, open connection is unknown.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = two_apps(vec![to_proxy(50000, 10190)], t, &[1]);
+        g.owned = [(1, true)].into();
+        let mut m = mapper(t);
+        let mut out = rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
+        let later = ms(t, 1500);
+        let reused = GuestSocket {
+            inode: 777,
+            ..to_proxy(50000, 10191)
+        };
+        g.sockets = vec![reused, to_proxy(50001, 10191)];
+        g.clock = later;
+        out.extend(rt.block_on(m.accept(&mut g, &[accept(2, later)], later)));
+        out.extend(rt.block_on(m.settle(&mut g, t + WINDOW)));
+        assert_eq!(g.socket_reads, 2);
         assert_eq!(out, [(1, "unknown".into())]);
     }
 
