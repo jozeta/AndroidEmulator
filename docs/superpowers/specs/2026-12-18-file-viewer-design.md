@@ -241,10 +241,10 @@ download feature".
 - No toolbar button for either; both also work by dragging files from Finder onto the list
   (upload), where egui supports it.
 
-### Owner's change (2026-12-18): no Back button
+### Owner's change (2026-12-18): no Back or Forward buttons
 
-The owner, verbatim: "remove the back button". The Files toolbar loses its Back button (Up covers
-going to the parent folder). The history stays reachable from the keyboard and mouse (Cmd+[ on
-macOS, Alt+Left on Windows, and the mouse's back button), so Forward stays, enabled after one of
-those. Designer's call: the "Back" button of the database-copy wait line is a Cancel, and is renamed
-"Cancel".
+The owner, verbatim: "remove the back button", then "and forward". The Files toolbar loses its Back
+and Forward buttons; Up covers going to the parent folder. Designer's call: the history stays
+reachable from the keyboard and mouse only (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right on
+Windows, and the mouse's back and forward buttons), and the "Back" button of the database-copy wait
+line is a Cancel, renamed "Cancel".
