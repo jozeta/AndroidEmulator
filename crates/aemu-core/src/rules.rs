@@ -21,6 +21,7 @@ use aemu_proxy::{
     Rule, RuleError, RuleSet, RuleSide, RuleTarget, ScopeFn, Side, canonical_reason,
     parse_request_head, parse_response_head, rule_body,
 };
+use aemu_sdk::UserError;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,6 +98,13 @@ pub(crate) struct Switch {
     wanted: AtomicU64,
     /// One rules change at a time (a save, a switch, a recompile).
     op: tokio::sync::Mutex<()>,
+}
+
+impl Switch {
+    /// Whether the rules apply now.
+    pub(crate) fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
 }
 
 /// How many refused rules a message names.
@@ -208,7 +216,7 @@ pub(crate) fn loaded(values: Vec<toml::Value>, warnings: &mut Vec<String>) -> Ve
 
 fn emit_state(core: &SharedCore, error: Option<aemu_sdk::UserError>) {
     core.emit(Event::RulesState {
-        on: core.proxy.rules.on.load(Ordering::SeqCst),
+        on: core.proxy.rules.is_on(),
         count: enabled(&core.settings().match_replace.rules),
         error,
     });
@@ -218,7 +226,9 @@ fn emit_state(core: &SharedCore, error: Option<aemu_sdk::UserError>) {
 pub(crate) fn handle(core: &SharedCore, cmd: RulesCommand) {
     match cmd {
         RulesCommand::SetRules(rules) => {
-            tokio::spawn(set_rules(core.clone(), rules));
+            // A refusal is sent as `Event::RulesState`.
+            let c = core.clone();
+            tokio::spawn(async move { set_rules(c, rules).await.ok() });
         }
         RulesCommand::SetOn(on) => {
             let ticket = core.proxy.rules.wanted.fetch_add(1, Ordering::SeqCst) + 1;
@@ -289,21 +299,22 @@ async fn set_on(core: SharedCore, on: bool, ticket: u64) {
 }
 
 /// Checks and saves new rules, and applies them at once while the switch
-/// is on. Refused rules are not saved.
-async fn set_rules(core: SharedCore, rules: Vec<Rule>) {
+/// is on. Refused rules are not saved: the refusal is sent as
+/// `Event::RulesState`'s error and returned. The switch is never changed.
+pub(crate) async fn set_rules(core: SharedCore, rules: Vec<Rule>) -> Result<(), UserError> {
+    let refused = |e: UserError| {
+        emit_state(&core, Some(e.clone()));
+        Err(e)
+    };
     let _op = core.proxy.rules.op.lock().await;
     let set = match compile_blocking(rules.clone()).await {
         Ok(set) => set,
         Err(problem) => {
-            emit_state(
-                &core,
-                Some(uerr(
-                    "Couldn't use these rules",
-                    "Change the rule and try again.",
-                    problem,
-                )),
-            );
-            return;
+            return refused(uerr(
+                "Couldn't use these rules",
+                "Change the rule and try again.",
+                problem,
+            ));
         }
     };
     {
@@ -318,15 +329,11 @@ async fn set_rules(core: SharedCore, rules: Vec<Rule>) {
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string()));
             if let Err(details) = saved {
-                emit_state(
-                    &core,
-                    Some(uerr(
-                        "Couldn't save the rules",
-                        "Check that the app's data folder is writable.",
-                        details,
-                    )),
-                );
-                return;
+                return refused(uerr(
+                    "Couldn't save the rules",
+                    "Check that the app's data folder is writable.",
+                    details,
+                ));
             }
             core.settings
                 .lock()
@@ -335,7 +342,7 @@ async fn set_rules(core: SharedCore, rules: Vec<Rule>) {
                 .rules = rules;
         }
     }
-    if core.proxy.rules.on.load(Ordering::SeqCst) {
+    if core.proxy.rules.is_on() {
         core.proxy.set_rules(Some(Arc::new(set)));
     }
     // Every window lists the saved rules (also one opened later).
@@ -343,6 +350,7 @@ async fn set_rules(core: SharedCore, rules: Vec<Rule>) {
         rules: core.settings().match_replace.rules,
     }));
     emit_state(&core, None);
+    Ok(())
 }
 
 /// One side of a message as the tester shows it: the start line, the

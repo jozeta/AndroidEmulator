@@ -236,24 +236,10 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::LoadSnapshot { id, name } => {
             let client = core.client(&id)?;
             let c = core.clone();
-            background(core, async move {
-                client
-                    .load_snapshot(&name)
-                    .await
-                    .map_err(|e| snapshot_error("load", e))?;
-                // The snapshot brings its own adbd (often not root yet).
-                crate::tools::adbd_restarted(&c, &id);
-                // The snapshot brings its own sensor and Android settings.
-                supervisor::send_input_quiet(&c, &id, Input::SyncRotation);
-                // ... and its own certificate store state and proxy setting.
-                crate::certs::on_device_up(&c, &id);
-                crate::proxy::on_device_up(&c, &id);
-                // ... and Frida processes of its own time.
-                crate::frida::on_device_up(&c, &id);
-                crate::chrome_fix::on_device_up(&c, &id);
-                crate::timeline::on_device_change(&c, &id);
-                Ok(())
-            });
+            background(
+                core,
+                async move { load_snapshot(&c, client, &id, &name).await },
+            );
         }
         Command::DeleteSnapshot { id, name } => {
             if crate::state::is_active(&core.state_of(&id)) {
@@ -314,6 +300,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             // The app sends it when the device's window closes.
             crate::proxy::window_closed(core, &id);
             crate::frida::window_closed(core, &id);
+            // ... and its workspace link ends.
+            crate::workspace::device_closed(core, &id);
         }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));
@@ -359,6 +347,32 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         // Handled by the command loop.
         Command::Quit => {}
     }
+    Ok(())
+}
+
+/// Loads snapshot `name` on running device `id` (through its gRPC
+/// `client`), then refreshes what the snapshot brings back with it.
+pub(crate) async fn load_snapshot(
+    core: &SharedCore,
+    client: aemu_emulator::EmulatorClient,
+    id: &str,
+    name: &str,
+) -> Result<(), UserError> {
+    client
+        .load_snapshot(name)
+        .await
+        .map_err(|e| snapshot_error("load", e))?;
+    // The snapshot brings its own adbd (often not root yet).
+    crate::tools::adbd_restarted(core, id);
+    // The snapshot brings its own sensor and Android settings.
+    supervisor::send_input_quiet(core, id, Input::SyncRotation);
+    // ... and its own certificate store state and proxy setting.
+    crate::certs::on_device_up(core, id);
+    crate::proxy::on_device_up(core, id);
+    // ... and Frida processes of its own time.
+    crate::frida::on_device_up(core, id);
+    crate::chrome_fix::on_device_up(core, id);
+    crate::timeline::on_device_change(core, id);
     Ok(())
 }
 

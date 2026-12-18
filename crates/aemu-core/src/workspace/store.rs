@@ -126,13 +126,14 @@ impl OpenWorkspaces {
     /// Opens workspace `id` of `store` on `device`; refused (`Busy`) when
     /// the device has a workspace open, the workspace is open elsewhere, or
     /// another change of it runs (its turn is held while it opens, so a
-    /// Delete can't remove it meanwhile). Returns the link's epoch.
-    #[allow(dead_code)] // Reopening (a later task) opens links.
+    /// Delete can't remove it meanwhile). The link starts without a mark,
+    /// in the live store's epoch `store_epoch`. Returns the link's epoch.
     pub(crate) fn open(
         &self,
         store: &WorkspaceStore,
         device: &str,
         id: &WorkspaceId,
+        store_epoch: u64,
     ) -> Result<u64, WorkspaceError> {
         let _turn = store.lock(id)?;
         store.folder(id)?;
@@ -154,7 +155,7 @@ impl OpenWorkspaces {
                 id: id.clone(),
                 epoch,
                 saved_through: None,
-                saved_epoch: 0,
+                saved_epoch: store_epoch,
                 saved_above: std::collections::BTreeSet::new(),
             },
         );
@@ -182,7 +183,6 @@ impl OpenWorkspaces {
     }
 
     /// Ends `device`'s link.
-    #[allow(dead_code)] // The device window's close (a later task) ends it.
     pub(crate) fn close(&self, device: &str) -> Option<OpenLink> {
         self.parts.forget(device);
         self.links().remove(device)
@@ -1201,7 +1201,7 @@ mod tests {
         let (_d, _p, store) = setup();
         let m = store.create("Open", plain()).unwrap();
         let open = OpenWorkspaces::default();
-        open.open(&store, "research_1", &m.id).unwrap();
+        open.open(&store, "research_1", &m.id, 0).unwrap();
         assert_eq!(open.device_of(&m.id).as_deref(), Some("research_1"));
         assert!(matches!(
             store.delete_closed(&m.id, &open),
@@ -1210,8 +1210,8 @@ mod tests {
         assert!(store.dir_of(&m.id).is_dir());
         // One workspace per device and one device per workspace.
         let other = store.create("Other", plain()).unwrap();
-        assert!(open.open(&store, "research_1", &other.id).is_err());
-        assert!(open.open(&store, "play_1", &m.id).is_err());
+        assert!(open.open(&store, "research_1", &other.id, 0).is_err());
+        assert!(open.open(&store, "play_1", &m.id, 0).is_err());
         // An operation in progress makes another one wait its turn.
         {
             let _held = store.lock(&m.id).unwrap();
@@ -1373,7 +1373,7 @@ mod tests {
             // A Delete (or any change) holds the turn: no open meanwhile.
             let _held = store.lock(&m.id).unwrap();
             assert!(matches!(
-                open.open(&store, "research_1", &m.id),
+                open.open(&store, "research_1", &m.id, 0),
                 Err(WorkspaceError::Busy(_))
             ));
         }
@@ -1381,7 +1381,7 @@ mod tests {
         // A deleted workspace can't be opened.
         store.delete(&m.id).unwrap();
         assert!(matches!(
-            open.open(&store, "research_1", &m.id),
+            open.open(&store, "research_1", &m.id, 0),
             Err(WorkspaceError::NotFound)
         ));
         assert_eq!(open.device_of(&m.id), None);

@@ -227,10 +227,10 @@ pub use workspace::{
     ExportPreview, FridaPlanEntry, IdentityRef, ImportReport, MAX_CAPTURE_BYTES, MAX_CAPTURE_PARTS,
     MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
     MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace,
-    NotesText, ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind, StoredWorkspace,
-    TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
-    WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy,
-    WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
+    NotesText, REOPEN_BOOT_LIMIT, ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind,
+    StepState, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION,
+    WorkspaceCommand, WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin,
+    WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
     check_name as check_workspace_name, install_step_for, is_part_name, is_snapshot_name,
 };
 
@@ -614,6 +614,23 @@ pub enum Event {
     WorkspaceImported(ImportReport),
     /// What opening a workspace would do (after `WorkspaceCommand::Plan`).
     WorkspacePlan(ReopenPlan),
+    /// How step `step` of a reopen of workspace `id` went (after
+    /// `WorkspaceCommand::Reopen`, in plan order).
+    WorkspaceStep {
+        id: String,
+        step: StepKind,
+        state: StepState,
+    },
+    /// Workspace `id` (named `name`) is open on device `device` now.
+    WorkspaceOpened {
+        device: String,
+        id: String,
+        name: String,
+    },
+    /// The workspace open on device `device` is no longer open on it.
+    WorkspaceClosed {
+        device: String,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,

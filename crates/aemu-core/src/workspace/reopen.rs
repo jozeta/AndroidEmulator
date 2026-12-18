@@ -1,0 +1,1063 @@
+//! Running a reopen (decision 5): the plan is made again from the current
+//! facts, and only the steps the user ticked that the fresh plan still
+//! allows run, in the plan's order. A step that fails makes the device
+//! steps after it skip, with the reason; the saved traffic is still shown.
+//!
+//! With a device, the workspace is linked to it before the first step (so
+//! Save works at once). Nothing here turns on the Match & Replace switch,
+//! Intercept or Remove HSTS.
+
+use std::time::Duration;
+
+use aemu_sdk::UserError;
+
+use super::plan::workspace_identity;
+use super::{
+    FreshPlan, ReopenPlan, StepKind, WorkspaceError, WorkspaceId, WorkspaceManifest,
+    WorkspaceScripts, blocking, emit_list, fresh_plan, install_step_for, parse_id, werr,
+};
+use crate::state::SharedCore;
+use crate::{Event, RunState};
+
+/// How long a reopen waits for the device to run after its Boot step.
+pub const REOPEN_BOOT_LIMIT: Duration = Duration::from_secs(180);
+/// How often the Boot step looks at the device's state.
+const BOOT_POLL: Duration = Duration::from_millis(250);
+
+/// How a step of a reopen went (`Event::WorkspaceStep`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepState {
+    Running,
+    Done,
+    /// Not run, with the reason.
+    Skipped(String),
+    /// Run and failed, with the reason.
+    Failed(String),
+}
+
+/// A ticked step that the fresh plan no longer has.
+pub(crate) const STEP_GONE: &str =
+    "This step no longer applies; open the workspace again to see what it would do";
+/// A ticked CA install whose identity isn't the one the fresh plan names.
+pub(crate) const CA_CHANGED: &str =
+    "The certificate this step would install has changed; open the workspace again to see it";
+/// A device step on a device that doesn't run.
+pub(crate) const NOT_RUNNING: &str = "The device isn't running";
+/// The start of the reason device steps skip after a failure.
+pub(crate) const EARLIER_FAILED: &str = "Not run because an earlier step failed";
+
+/// What running a step does: the core in the app, a fake in tests.
+pub(crate) trait StepRunner {
+    /// The device's state now.
+    fn state(&self, device: &str) -> RunState;
+    /// Starts the stopped device (from `snapshot` when there is one).
+    async fn start(&self, device: &str, snapshot: Option<String>) -> Result<(), String>;
+    /// Runs every step but Boot; `device` is the plan's target.
+    async fn run(&self, step: &StepKind, device: Option<&str>) -> Result<(), String>;
+    /// Says how a step went.
+    fn report(&self, step: &StepKind, state: StepState);
+}
+
+/// What happens to one step of the fresh plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pick {
+    Run,
+    /// Not ticked: nothing is said.
+    NotChosen,
+    /// Ticked but not run: said with this state.
+    Refused(StepState),
+}
+
+/// Whether `a` and `b` are the same step of a plan (a CA install is one
+/// step whichever identity it names).
+fn same_step(a: &StepKind, b: &StepKind) -> bool {
+    match (a, b) {
+        (StepKind::InstallCa { .. }, StepKind::InstallCa { .. }) => true,
+        _ => a == b,
+    }
+}
+
+/// The steps that change the device: after a failure, those that follow
+/// are skipped.
+fn device_step(kind: &StepKind) -> bool {
+    matches!(
+        kind,
+        StepKind::Identity
+            | StepKind::Boot { .. }
+            | StepKind::LoadSnapshot(_)
+            | StepKind::InstallCa { .. }
+            | StepKind::ProxyOn
+    )
+}
+
+/// The steps that need the device running.
+fn needs_running(kind: &StepKind) -> bool {
+    matches!(
+        kind,
+        StepKind::LoadSnapshot(_) | StepKind::InstallCa { .. } | StepKind::ProxyOn
+    )
+}
+
+/// The fresh plan's steps as `choices` run them, in plan order, then the
+/// ticked steps the plan no longer has. A step runs only when it is ticked
+/// and enabled in the fresh plan; a CA install also only when it names the
+/// identity the fresh plan installs, given whether its Identity step runs.
+fn picks(plan: &ReopenPlan, choices: &[StepKind]) -> Vec<(StepKind, Pick)> {
+    let identity_runs = choices.contains(&StepKind::Identity)
+        && plan
+            .steps
+            .iter()
+            .any(|s| s.kind == StepKind::Identity && s.enabled.is_ok());
+    let mut out: Vec<(StepKind, Pick)> = plan
+        .steps
+        .iter()
+        .map(|s| {
+            let step = match s.kind {
+                StepKind::InstallCa { .. } => {
+                    install_step_for(plan, identity_runs).unwrap_or_else(|| s.clone())
+                }
+                _ => s.clone(),
+            };
+            let chosen = choices.iter().find(|c| same_step(c, &step.kind));
+            let pick = match (chosen, &step.enabled) {
+                (None, _) => Pick::NotChosen,
+                (Some(_), Err(reason)) => Pick::Refused(StepState::Skipped(reason.clone())),
+                (Some(c), Ok(())) if *c != step.kind => {
+                    Pick::Refused(StepState::Failed(CA_CHANGED.to_owned()))
+                }
+                (Some(_), Ok(())) => Pick::Run,
+            };
+            (step.kind, pick)
+        })
+        .collect();
+    for c in choices {
+        if !plan.steps.iter().any(|s| same_step(&s.kind, c)) && !out.iter().any(|(k, _)| k == c) {
+            out.push((
+                c.clone(),
+                Pick::Refused(StepState::Skipped(STEP_GONE.to_owned())),
+            ));
+        }
+    }
+    out
+}
+
+/// Starts the device unless it runs or starts already, then waits until it
+/// runs, looking every [`BOOT_POLL`], for at most `limit`.
+async fn boot<R: StepRunner>(
+    r: &R,
+    device: &str,
+    snapshot: Option<String>,
+    limit: Duration,
+) -> Result<(), String> {
+    match r.state(device) {
+        RunState::Running => return Ok(()),
+        RunState::Stopping => {
+            return Err(
+                "The device is stopping; open the workspace again when it has stopped".to_owned(),
+            );
+        }
+        // Started already: never a second start.
+        RunState::Starting | RunState::Booting => {}
+        RunState::Stopped | RunState::Failed(_) => r.start(device, snapshot).await?,
+    }
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match r.state(device) {
+            RunState::Running => return Ok(()),
+            RunState::Stopped | RunState::Stopping => {
+                return Err("The device stopped before it finished starting".to_owned());
+            }
+            RunState::Failed(why) => return Err(format!("The device couldn't start: {why}")),
+            RunState::Starting | RunState::Booting => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "The device didn't finish starting within {} seconds",
+                limit.as_secs()
+            ));
+        }
+        tokio::time::sleep(BOOT_POLL).await;
+    }
+}
+
+/// Runs the steps of `plan` (made from fresh facts) that `choices` tick and
+/// it allows, in its order, saying how each went. A failure makes the
+/// device steps after it skip, with its reason; the traffic step still
+/// runs. The Boot step waits at most `limit` for the device to run.
+pub(crate) async fn run_steps<R: StepRunner>(
+    r: &R,
+    plan: &ReopenPlan,
+    choices: &[StepKind],
+    limit: Duration,
+) {
+    let device = plan.target.as_deref();
+    let mut halted: Option<String> = None;
+    for (kind, pick) in picks(plan, choices) {
+        match pick {
+            Pick::NotChosen => continue,
+            Pick::Refused(state) => {
+                r.report(&kind, state);
+                continue;
+            }
+            Pick::Run => {}
+        }
+        if device_step(&kind) {
+            if let Some(why) = &halted {
+                r.report(&kind, StepState::Skipped(why.clone()));
+                continue;
+            }
+            let Some(d) = device else {
+                r.report(&kind, StepState::Skipped(super::plan::CHOOSE_DEVICE.into()));
+                continue;
+            };
+            if needs_running(&kind) && r.state(d) != RunState::Running {
+                r.report(&kind, StepState::Skipped(NOT_RUNNING.to_owned()));
+                continue;
+            }
+        }
+        r.report(&kind, StepState::Running);
+        let result = match (&kind, device) {
+            (StepKind::Boot { snapshot }, Some(d)) => boot(r, d, snapshot.clone(), limit).await,
+            _ => r.run(&kind, device).await,
+        };
+        match result {
+            Ok(()) => r.report(&kind, StepState::Done),
+            Err(why) => {
+                halted = Some(format!("{EARLIER_FAILED}: {why}"));
+                r.report(&kind, StepState::Failed(why));
+            }
+        }
+    }
+}
+
+/// A user error as one line for a step's state.
+fn reason(e: &UserError) -> String {
+    if e.details.is_empty() {
+        e.title.clone()
+    } else {
+        format!("{}: {}", e.title, e.details)
+    }
+}
+
+/// The steps as the app runs them.
+struct CoreRunner<'a> {
+    core: &'a SharedCore,
+    workspace: WorkspaceId,
+    manifest: WorkspaceManifest,
+    scripts: WorkspaceScripts,
+    /// The workspace's identity (its id) when it may be used here.
+    identity: Option<String>,
+}
+
+impl CoreRunner<'_> {
+    fn device<'d>(&self, device: Option<&'d str>) -> Result<&'d str, UserError> {
+        device.ok_or_else(|| werr("Couldn't open the workspace", &no_device()))
+    }
+
+    async fn run_step(&self, step: &StepKind, device: Option<&str>) -> Result<(), UserError> {
+        let core = self.core;
+        match step {
+            StepKind::Upstream => {
+                // Only the upstream fields change, through the settings'
+                // own checks; the upstream CA file stays as it is.
+                let mut next = core.settings();
+                let p = &self.manifest.proxy;
+                let (host, port) = p.upstream.clone().unzip();
+                next.proxy.upstream_host = host;
+                next.proxy.upstream_port = port;
+                next.proxy.accept_invalid_upstream = p.accept_invalid_upstream;
+                crate::components::update_settings(core.clone(), next).await
+            }
+            // The switch stays as it is (off unless the user turned it on).
+            StepKind::Rules => {
+                crate::rules::set_rules(core.clone(), self.scripts.rules.clone()).await
+            }
+            // Intercept stays off.
+            StepKind::Intercept => {
+                crate::intercept::set_settings(core.clone(), self.scripts.intercept.clone()).await
+            }
+            StepKind::Identity => {
+                let d = self.device(device)?;
+                let Some(identity) = &self.identity else {
+                    return Err(werr(
+                        "Couldn't use the certificate identity",
+                        &WorkspaceError::Refused(
+                            "The workspace's certificate identity can't be used here".into(),
+                        ),
+                    ));
+                };
+                crate::certs::assign_for_reopen(core, d, identity).await
+            }
+            StepKind::LoadSnapshot(name) => {
+                let d = self.device(device)?;
+                let client = core.client(d)?;
+                crate::commands::load_snapshot(core, client, d, name).await
+            }
+            StepKind::InstallCa {
+                identity: Some(identity),
+            } => crate::certs::install_for_reopen(core, self.device(device)?, identity).await,
+            StepKind::InstallCa { identity: None } => Err(werr(
+                "Couldn't install the certificate",
+                &WorkspaceError::Refused("This device has no usable certificate identity".into()),
+            )),
+            StepKind::ProxyOn => crate::proxy::enable_now(core, self.device(device)?).await,
+            StepKind::ShowTraffic(part) => super::show_traffic(core, &self.workspace, part).await,
+            // Run by `boot`.
+            StepKind::Boot { .. } => Ok(()),
+        }
+    }
+}
+
+fn no_device() -> WorkspaceError {
+    WorkspaceError::Refused(super::plan::CHOOSE_DEVICE.into())
+}
+
+impl StepRunner for CoreRunner<'_> {
+    fn state(&self, device: &str) -> RunState {
+        self.core.state_of(device)
+    }
+
+    async fn start(&self, device: &str, snapshot: Option<String>) -> Result<(), String> {
+        crate::supervisor::start_device(self.core, device, false, snapshot, false)
+            .map_err(|e| reason(&e))
+    }
+
+    async fn run(&self, step: &StepKind, device: Option<&str>) -> Result<(), String> {
+        self.run_step(step, device).await.map_err(|e| reason(&e))
+    }
+
+    fn report(&self, step: &StepKind, state: StepState) {
+        self.core.emit(Event::WorkspaceStep {
+            id: self.workspace.to_string(),
+            step: step.clone(),
+            state,
+        });
+    }
+}
+
+/// `WorkspaceCommand::Reopen`: links workspace `id` to the fresh plan's
+/// device (refused when either is taken), then runs the steps `choices`
+/// tick that the fresh plan allows. The Boot step waits at most `limit`.
+pub(crate) async fn reopen(
+    core: &SharedCore,
+    id: String,
+    target: Option<String>,
+    choices: &[StepKind],
+    limit: Duration,
+) -> Result<(), UserError> {
+    let title = "Couldn't open the workspace";
+    let wid = parse_id(&id).map_err(|e| werr(title, &e))?;
+    let FreshPlan {
+        plan,
+        manifest,
+        scripts,
+        facts,
+    } = fresh_plan(core, id.clone(), target, title).await?;
+    match plan.target.clone() {
+        Some(device) => {
+            // No mark: every flow of the device counts as not saved yet.
+            let epoch = core.proxy.live_store().version().0;
+            let (w, d) = (wid.clone(), device.clone());
+            blocking(core, move |c| {
+                c.open_workspaces
+                    .open(&c.workspaces, &d, &w, epoch)
+                    .map(drop)
+            })
+            .await
+            .map_err(|e| werr(title, &e))?;
+            core.emit(Event::WorkspaceOpened {
+                device,
+                id: id.clone(),
+                name: plan.name.clone(),
+            });
+            emit_list(core).await;
+        }
+        None if core.open_workspaces.device_of(&wid).is_some() => {
+            return Err(werr(
+                title,
+                &WorkspaceError::Busy("This workspace is open on another device".into()),
+            ));
+        }
+        None => {}
+    }
+    let identity = workspace_identity(&manifest, &facts)
+        .and_then(Result::ok)
+        .map(|i| i.id.to_string());
+    let runner = CoreRunner {
+        core,
+        workspace: wid,
+        manifest,
+        scripts,
+        identity,
+    };
+    run_steps(&runner, &plan, choices, limit).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::*;
+    use crate::workspace::{NewWorkspace, ReopenStep, WorkspaceCommand, WorkspaceProxy};
+    use crate::{InterceptSettings, MatchMode, Rule, RuleSide, RuleTarget};
+    use aemu_avd::{AvdMeta, DeviceKind, FormFactor};
+    use aemu_platform::AppPaths;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    // ---- The order of steps, with a fake runner ----
+
+    /// A device and a log of what ran. `start` moves the device to
+    /// `boots_to` after `polls` looks at its state.
+    struct Fake {
+        state: Mutex<RunState>,
+        /// The state the device reaches, and the looks until then.
+        pending: Mutex<Option<(RunState, u32)>>,
+        boots_to: RunState,
+        fail: Vec<StepKind>,
+        calls: Mutex<Vec<String>>,
+        reports: Mutex<Vec<(StepKind, StepState)>>,
+    }
+
+    impl Fake {
+        fn new(state: RunState, boots_to: RunState) -> Fake {
+            Fake {
+                state: Mutex::new(state),
+                pending: Mutex::new(None),
+                boots_to,
+                fail: Vec::new(),
+                calls: Mutex::default(),
+                reports: Mutex::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn reports(&self) -> Vec<(StepKind, StepState)> {
+            self.reports.lock().unwrap().clone()
+        }
+
+        /// The last state said for `kind`.
+        fn last(&self, kind: &StepKind) -> Option<StepState> {
+            self.reports()
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == kind)
+                .map(|(_, s)| s)
+        }
+    }
+
+    impl StepRunner for Fake {
+        fn state(&self, _device: &str) -> RunState {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some((to, polls)) = pending.as_mut() {
+                if *polls == 0 {
+                    *self.state.lock().unwrap() = to.clone();
+                    *pending = None;
+                } else {
+                    *polls -= 1;
+                }
+            }
+            self.state.lock().unwrap().clone()
+        }
+
+        async fn start(&self, device: &str, snapshot: Option<String>) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("start {device} {snapshot:?}"));
+            *self.state.lock().unwrap() = RunState::Starting;
+            *self.pending.lock().unwrap() = Some((self.boots_to.clone(), 3));
+            Ok(())
+        }
+
+        async fn run(&self, step: &StepKind, device: Option<&str>) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{step:?} {device:?}"));
+            if self.fail.contains(step) {
+                return Err(format!("{step:?} broke"));
+            }
+            Ok(())
+        }
+
+        fn report(&self, step: &StepKind, state: StepState) {
+            self.reports.lock().unwrap().push((step.clone(), state));
+        }
+    }
+
+    const DEV: &str = "research_1";
+
+    fn ca(id: &str) -> StepKind {
+        StepKind::InstallCa {
+            identity: Some(id.into()),
+        }
+    }
+
+    fn step(kind: StepKind, enabled: Result<(), String>) -> ReopenStep {
+        ReopenStep {
+            kind,
+            text: String::new(),
+            checked: true,
+            enabled,
+            note: None,
+            depends_on: None,
+        }
+    }
+
+    fn traffic() -> StepKind {
+        StepKind::ShowTraffic("t-first".into())
+    }
+
+    /// Every kind of step, enabled, for `DEV`.
+    fn full_plan() -> ReopenPlan {
+        ReopenPlan {
+            workspace: "00112233aabbccdd".into(),
+            name: "Bank app test".into(),
+            target: Some(DEV.into()),
+            device: crate::workspace::DeviceMatch::Same,
+            candidates: Vec::new(),
+            steps: [
+                StepKind::Upstream,
+                StepKind::Rules,
+                StepKind::Intercept,
+                StepKind::Identity,
+                StepKind::Boot { snapshot: None },
+                ca("lab"),
+                StepKind::ProxyOn,
+                traffic(),
+            ]
+            .into_iter()
+            .map(|k| step(k, Ok(())))
+            .collect(),
+            ca_variants: None,
+        }
+    }
+
+    fn all_choices() -> Vec<StepKind> {
+        full_plan()
+            .steps
+            .into_iter()
+            .map(|s| s.kind)
+            .rev()
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_runs_steps_in_order() {
+        let fake = Fake::new(RunState::Stopped, RunState::Running);
+        // Ticks in any order run in the plan's.
+        run_steps(&fake, &full_plan(), &all_choices(), REOPEN_BOOT_LIMIT).await;
+        let dev = format!("{:?}", Some(DEV));
+        assert_eq!(
+            fake.calls(),
+            vec![
+                format!("Upstream {dev}"),
+                format!("Rules {dev}"),
+                format!("Intercept {dev}"),
+                format!("Identity {dev}"),
+                format!("start {DEV} None"),
+                format!("{:?} {dev}", ca("lab")),
+                format!("ProxyOn {dev}"),
+                format!("{:?} {dev}", traffic()),
+            ]
+        );
+        // Each says Running, then Done, in that order.
+        let reports = fake.reports();
+        assert_eq!(reports.len(), 16);
+        for (i, pair) in reports.chunks(2).enumerate() {
+            assert_eq!(pair[0].0, full_plan().steps[i].kind);
+            assert_eq!(pair[0].1, StepState::Running);
+            assert_eq!(pair[1], (pair[0].0.clone(), StepState::Done));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchecked_steps_are_not_run() {
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(
+            &fake,
+            &full_plan(),
+            &[traffic(), StepKind::Rules],
+            REOPEN_BOOT_LIMIT,
+        )
+        .await;
+        let dev = format!("{:?}", Some(DEV));
+        assert_eq!(
+            fake.calls(),
+            vec![format!("Rules {dev}"), format!("{:?} {dev}", traffic())]
+        );
+        // Nothing is said about the steps left unticked.
+        assert!(
+            fake.reports()
+                .iter()
+                .all(|(k, _)| *k == StepKind::Rules || *k == traffic()),
+            "{:?}",
+            fake.reports()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_step_in_fresh_plan_is_not_run_even_if_chosen() {
+        let mut plan = full_plan();
+        let gone = "The certificate identity Lab CA isn't on this computer";
+        for s in plan.steps.iter_mut() {
+            match s.kind {
+                StepKind::Upstream => s.enabled = Err(super::super::plan::CHOOSE_DEVICE.into()),
+                StepKind::Identity => s.enabled = Err(gone.into()),
+                _ => {}
+            }
+        }
+        // A stale dialog ticked them all, and a step the plan no longer has.
+        let mut choices = all_choices();
+        choices.push(StepKind::LoadSnapshot("clean_start".into()));
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(&fake, &plan, &choices, REOPEN_BOOT_LIMIT).await;
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("Upstream") || c.starts_with("Identity")),
+            "{calls:?}"
+        );
+        assert!(!calls.iter().any(|c| c.starts_with("LoadSnapshot")));
+        assert_eq!(
+            fake.last(&StepKind::Upstream),
+            Some(StepState::Skipped(super::super::plan::CHOOSE_DEVICE.into()))
+        );
+        assert_eq!(
+            fake.last(&StepKind::Identity),
+            Some(StepState::Skipped(gone.into()))
+        );
+        assert_eq!(
+            fake.last(&StepKind::LoadSnapshot("clean_start".into())),
+            Some(StepState::Skipped(STEP_GONE.into()))
+        );
+        // The others still ran.
+        assert!(calls.iter().any(|c| c.starts_with("Rules")));
+        assert!(calls.iter().any(|c| c.starts_with("ProxyOn")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ca_install_runs_only_the_identity_the_fresh_plan_names() {
+        // The fresh plan installs "lab" with the Identity step, "own"
+        // without it.
+        let mut plan = full_plan();
+        let at = plan
+            .steps
+            .iter()
+            .position(|s| matches!(s.kind, StepKind::InstallCa { .. }))
+            .unwrap();
+        plan.steps[at].depends_on = Some(3);
+        plan.ca_variants = Some(Box::new(crate::workspace::CaVariants {
+            with_identity: step(ca("lab"), Ok(())),
+            without_identity: step(ca("own"), Ok(())),
+        }));
+        // Identity unticked: the install of "own" the dialog showed runs.
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(&fake, &plan, &[ca("own")], REOPEN_BOOT_LIMIT).await;
+        assert_eq!(
+            fake.calls(),
+            vec![format!("{:?} {:?}", ca("own"), Some(DEV))]
+        );
+        // A stale tick naming "lab" without the Identity step installs
+        // nothing: never another identity than the one ticked.
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(&fake, &plan, &[ca("lab")], REOPEN_BOOT_LIMIT).await;
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert_eq!(
+            fake.last(&ca("own")),
+            Some(StepState::Failed(CA_CHANGED.into()))
+        );
+        // With the Identity step ticked, "lab" is the one.
+        let fake = Fake::new(RunState::Running, RunState::Running);
+        run_steps(
+            &fake,
+            &plan,
+            &[StepKind::Identity, ca("lab")],
+            REOPEN_BOOT_LIMIT,
+        )
+        .await;
+        assert_eq!(
+            fake.calls(),
+            vec![
+                format!("Identity {:?}", Some(DEV)),
+                format!("{:?} {:?}", ca("lab"), Some(DEV))
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boot_timeout_skips_device_steps_with_reason() {
+        // The device never gets past Starting.
+        let fake = Fake::new(RunState::Stopped, RunState::Starting);
+        let limit = Duration::from_secs(5);
+        let before = tokio::time::Instant::now();
+        run_steps(&fake, &full_plan(), &all_choices(), limit).await;
+        assert!(tokio::time::Instant::now() - before >= limit);
+        let boot = StepKind::Boot { snapshot: None };
+        let Some(StepState::Failed(why)) = fake.last(&boot) else {
+            panic!("{:?}", fake.reports());
+        };
+        assert!(
+            why.contains("didn't finish starting within 5 seconds"),
+            "{why}"
+        );
+        for k in [ca("lab"), StepKind::ProxyOn] {
+            let Some(StepState::Skipped(r)) = fake.last(&k) else {
+                panic!("{k:?}: {:?}", fake.reports());
+            };
+            assert!(r.starts_with(EARLIER_FAILED) && r.contains(&why), "{r}");
+        }
+        // Neither ran; the saved traffic is still shown.
+        let calls = fake.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("InstallCa") || c.starts_with("ProxyOn"))
+        );
+        assert_eq!(fake.last(&traffic()), Some(StepState::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_boot_keeps_traffic_step() {
+        let fake = Fake::new(RunState::Stopped, RunState::Failed("exited early".into()));
+        run_steps(&fake, &full_plan(), &all_choices(), REOPEN_BOOT_LIMIT).await;
+        let Some(StepState::Failed(why)) = fake.last(&StepKind::Boot { snapshot: None }) else {
+            panic!("{:?}", fake.reports());
+        };
+        assert!(why.contains("exited early"), "{why}");
+        assert!(matches!(
+            fake.last(&StepKind::ProxyOn),
+            Some(StepState::Skipped(_))
+        ));
+        assert!(fake.calls().iter().any(|c| c.starts_with("ShowTraffic")));
+        assert_eq!(fake.last(&traffic()), Some(StepState::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_starting_device_is_waited_for_not_started_again() {
+        let fake = Fake::new(RunState::Starting, RunState::Running);
+        *fake.pending.lock().unwrap() = Some((RunState::Running, 5));
+        run_steps(
+            &fake,
+            &full_plan(),
+            &[StepKind::Boot { snapshot: None }, StepKind::ProxyOn],
+            REOPEN_BOOT_LIMIT,
+        )
+        .await;
+        let calls = fake.calls();
+        assert!(!calls.iter().any(|c| c.starts_with("start")), "{calls:?}");
+        assert_eq!(
+            fake.last(&StepKind::Boot { snapshot: None }),
+            Some(StepState::Done)
+        );
+        assert_eq!(fake.last(&StepKind::ProxyOn), Some(StepState::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_step_skips_the_device_steps_after_it() {
+        let mut fake = Fake::new(RunState::Running, RunState::Running);
+        fake.fail = vec![StepKind::Identity];
+        run_steps(&fake, &full_plan(), &all_choices(), REOPEN_BOOT_LIMIT).await;
+        assert!(matches!(
+            fake.last(&StepKind::Identity),
+            Some(StepState::Failed(_))
+        ));
+        for k in [
+            StepKind::Boot { snapshot: None },
+            ca("lab"),
+            StepKind::ProxyOn,
+        ] {
+            assert!(
+                matches!(fake.last(&k), Some(StepState::Skipped(ref r)) if r.starts_with(EARLIER_FAILED)),
+                "{k:?}"
+            );
+        }
+        assert_eq!(fake.last(&traffic()), Some(StepState::Done));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_steps_skip_on_a_device_that_doesnt_run() {
+        let fake = Fake::new(RunState::Stopped, RunState::Running);
+        // Boot unticked: the device stays stopped.
+        run_steps(
+            &fake,
+            &full_plan(),
+            &[ca("lab"), StepKind::ProxyOn],
+            REOPEN_BOOT_LIMIT,
+        )
+        .await;
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert_eq!(
+            fake.last(&StepKind::ProxyOn),
+            Some(StepState::Skipped(NOT_RUNNING.into()))
+        );
+    }
+
+    // ---- With the core ----
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        core: SharedCore,
+        events: std::sync::mpsc::Receiver<Event>,
+    }
+
+    fn fake_avd(home: &Path, id: &str) {
+        std::fs::create_dir_all(home.join(format!("{id}.avd"))).unwrap();
+        std::fs::write(home.join(format!("{id}.ini")), "path=ignored\n").unwrap();
+        std::fs::write(
+            home.join(format!("{id}.avd")).join("config.ini"),
+            "avd.ini.displayname=Pixel 8 (Research)\ntarget=android-36\nabi.type=arm64-v8a\n",
+        )
+        .unwrap();
+        let meta = AvdMeta {
+            kind: DeviceKind::Research,
+            profile_id: "pixel_8".into(),
+            form_factor: FormFactor::Phone,
+            last_used: None,
+            ca_installed: false,
+            chrome_fix: None,
+        };
+        std::fs::write(
+            home.join(format!("{id}.avd")).join("aemu.toml"),
+            meta.to_toml().unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn fx() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        fake_avd(&paths.avd_home, DEV);
+        fake_avd(&paths.avd_home, "research_2");
+        let (core, events) = crate::test_core(paths);
+        Fx {
+            _dir: dir,
+            core,
+            events,
+        }
+    }
+
+    fn rule() -> Rule {
+        Rule {
+            name: "rewrite".into(),
+            enabled: true,
+            side: RuleSide::Request,
+            target: RuleTarget::HeaderLine,
+            mode: MatchMode::Literal,
+            find: "a".into(),
+            replace: "b".into(),
+            scope: String::new(),
+        }
+    }
+
+    impl Fx {
+        /// A workspace recorded on `DEV`, changed by `edit`.
+        fn workspace(&self, name: &str, edit: impl FnOnce(&mut NewWorkspace)) -> String {
+            let avds = aemu_avd::list_avds(&self.core.paths.avd_home);
+            let mut init = super::super::new_workspace_from(
+                &self.core.settings(),
+                &avds,
+                Some(DEV),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            edit(&mut init);
+            self.core
+                .workspaces
+                .create(name, init)
+                .unwrap()
+                .id
+                .to_string()
+        }
+
+        async fn reopen(
+            &self,
+            id: &str,
+            target: Option<&str>,
+            choices: Vec<StepKind>,
+        ) -> Result<(), UserError> {
+            super::super::run(
+                &self.core,
+                WorkspaceCommand::Reopen {
+                    id: id.into(),
+                    target: target.map(str::to_owned),
+                    choices,
+                },
+            )
+            .await
+        }
+
+        fn events(&self) -> Vec<Event> {
+            self.events.try_iter().collect()
+        }
+    }
+
+    fn steps_of(events: &[Event]) -> Vec<(StepKind, StepState)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::WorkspaceStep { step, state, .. } => Some((step.clone(), state.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rules_switch_and_intercept_stay_off_after_reopen() {
+        let f = fx();
+        let intercept = InterceptSettings {
+            pause_when: "host:bank.example".into(),
+            ..InterceptSettings::default()
+        };
+        let id = f.workspace("Bank", |w| {
+            w.scripts.rules = vec![rule()];
+            w.scripts.intercept = intercept.clone();
+        });
+        f.reopen(&id, None, vec![StepKind::Rules, StepKind::Intercept])
+            .await
+            .unwrap();
+        let settings = f.core.settings();
+        assert_eq!(settings.match_replace.rules, vec![rule()]);
+        assert_eq!(settings.intercept, intercept);
+        assert!(!f.core.proxy.rules.is_on());
+        assert!(!f.core.proxy.intercept.is_on(DEV));
+        assert!(!f.core.proxy.strips_hsts(DEV));
+        let events = f.events();
+        assert_eq!(
+            steps_of(&events),
+            vec![
+                (StepKind::Rules, StepState::Running),
+                (StepKind::Rules, StepState::Done),
+                (StepKind::Intercept, StepState::Running),
+                (StepKind::Intercept, StepState::Done),
+            ]
+        );
+        // Linked before the first step, with the live store's epoch.
+        let opened = events
+            .iter()
+            .position(|e| matches!(e, Event::WorkspaceOpened { device, .. } if device == DEV))
+            .expect("opened");
+        let first_step = events
+            .iter()
+            .position(|e| matches!(e, Event::WorkspaceStep { .. }))
+            .unwrap();
+        assert!(opened < first_step);
+        let link = f.core.open_workspaces.link(DEV).unwrap();
+        assert_eq!(link.id.as_str(), id);
+        assert_eq!(link.saved_through, None);
+        assert_eq!(link.saved_epoch, f.core.proxy.live_store().version().0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_step_keeps_the_ca_path() {
+        let f = fx();
+        // A real CA file as the upstream CA.
+        let keys = std::sync::Arc::new(aemu_platform::MemoryKeyStore::new());
+        let mut certs =
+            aemu_certs::CertStore::open(&f._dir.path().join("other-certs"), keys).unwrap();
+        let ca_id = certs.create("Burp").unwrap();
+        let ca_file = f._dir.path().join("burp.pem");
+        std::fs::write(&ca_file, certs.cert_pem(&ca_id).unwrap()).unwrap();
+        f.core.settings.lock().unwrap().proxy.upstream_ca = Some(ca_file.clone());
+        let id = f.workspace("Bank", |w| {
+            w.proxy = WorkspaceProxy {
+                on: false,
+                upstream: Some(("127.0.0.1".into(), 8080)),
+                accept_invalid_upstream: true,
+                block_quic: true,
+            };
+        });
+        f.reopen(&id, None, vec![StepKind::Upstream]).await.unwrap();
+        let p = f.core.settings().proxy;
+        assert_eq!(p.upstream_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(p.upstream_port, Some(8080));
+        assert!(p.accept_invalid_upstream);
+        assert_eq!(p.upstream_ca, Some(ca_file));
+        assert_eq!(
+            steps_of(&f.events()).last(),
+            Some(&(StepKind::Upstream, StepState::Done))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn second_workspace_on_device_is_refused() {
+        let f = fx();
+        let a = f.workspace("A", |_| {});
+        let b = f.workspace("B", |_| {});
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        // Another workspace on the same device.
+        let e = f.reopen(&b, Some(DEV), Vec::new()).await.unwrap_err();
+        assert!(e.next_step.contains("Close the workspace"), "{e:?}");
+        // The same workspace on another device.
+        let e = f
+            .reopen(&a, Some("research_2"), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(e.next_step.contains("open on another device"), "{e:?}");
+        // ... or without one.
+        let e = f.reopen(&a, Some("gone"), Vec::new()).await.unwrap_err();
+        assert!(e.next_step.contains("open on another device"), "{e:?}");
+        assert_eq!(
+            f.core.open_workspaces.link(DEV).map(|l| l.id.to_string()),
+            Some(a)
+        );
+        assert!(f.core.open_workspaces.link("research_2").is_none());
+        // Nothing of B ran.
+        assert!(
+            !f.events()
+                .iter()
+                .any(|e| matches!(e, Event::WorkspaceStep { id, .. } if *id == b))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn link_ends_when_window_closes() {
+        let f = fx();
+        let a = f.workspace("A", |_| {});
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        assert!(f.core.open_workspaces.link(DEV).is_some());
+        crate::commands::handle(&f.core, crate::Command::CloseStream(DEV.into()));
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+        assert!(
+            f.events()
+                .iter()
+                .any(|e| matches!(e, Event::WorkspaceClosed { device } if device == DEV))
+        );
+        // It can be opened again.
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        // ... and closed by its own command.
+        super::super::run(&f.core, WorkspaceCommand::Close { device: DEV.into() })
+            .await
+            .unwrap();
+        assert!(f.core.open_workspaces.link(DEV).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_device_ends_link_keeps_workspace() {
+        let f = fx();
+        let a = f.workspace("A", |_| {});
+        f.reopen(&a, None, Vec::new()).await.unwrap();
+        crate::devices::delete(&f.core, DEV).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while f.core.open_workspaces.link(DEV).is_some() {
+            assert!(std::time::Instant::now() < deadline, "the link stayed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!f.core.paths.avd_home.join(format!("{DEV}.ini")).exists());
+        let wid = WorkspaceId::parse(&a).unwrap();
+        assert_eq!(f.core.workspaces.load(&wid).unwrap().name, "A");
+        assert!(
+            f.events()
+                .iter()
+                .any(|e| matches!(e, Event::WorkspaceClosed { device } if device == DEV))
+        );
+    }
+}

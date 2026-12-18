@@ -8,6 +8,7 @@ mod import;
 mod model;
 mod parts;
 mod plan;
+mod reopen;
 mod store;
 
 use std::collections::HashSet;
@@ -23,12 +24,13 @@ use crate::state::{Core, SharedCore, uerr};
 pub use bundle::{ExportOptions, ExportPreview};
 pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
-pub(crate) use parts::flows_changed;
+pub(crate) use parts::{CAPTURES_DIR, flows_changed};
 pub use parts::{SaveReport, UnsavedCounts};
 pub use plan::{
     AvdFacts, CaVariants, DeviceMatch, ReopenFacts, ReopenPlan, ReopenStep, StepKind, build_plan,
     install_step_for,
 };
+pub use reopen::{REOPEN_BOOT_LIMIT, StepState};
 pub use store::*;
 
 /// A workspace as the library shows it.
@@ -118,6 +120,23 @@ pub enum WorkspaceCommand {
     Plan {
         id: String,
         target: Option<String>,
+    },
+    /// Open workspace `id` on device `target` (or its recorded device):
+    /// the plan is made again from the current facts, and of its steps only
+    /// those in `choices` (the user's ticks) that it still allows run, in
+    /// its order (each answered with `Event::WorkspaceStep`). Refused while
+    /// the workspace is open on a device or the device has another one
+    /// open; with a device, the link is made first
+    /// (`Event::WorkspaceOpened`).
+    Reopen {
+        id: String,
+        target: Option<String>,
+        choices: Vec<StepKind>,
+    },
+    /// End the link of the workspace open on device `device`
+    /// (`Event::WorkspaceClosed`).
+    Close {
+        device: String,
     },
 }
 
@@ -217,6 +236,20 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("Plan")
                 .field("id", &len(id))
                 .field("target", &target.as_deref().map(len))
+                .finish(),
+            WorkspaceCommand::Reopen {
+                id,
+                target,
+                choices,
+            } => f
+                .debug_struct("Reopen")
+                .field("id", &len(id))
+                .field("target", &target.as_deref().map(len))
+                .field("choices", &choices.len())
+                .finish(),
+            WorkspaceCommand::Close { device } => f
+                .debug_struct("Close")
+                .field("device", &len(device))
                 .finish(),
         }
     }
@@ -352,14 +385,7 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
         }
         WorkspaceCommand::OpenTraffic { id, part } => {
             let wid = parse_id(&id).map_err(|e| werr("Couldn't open the traffic recording", &e))?;
-            let (file, report, traces) = parts::open_traffic(core, &wid, &part).await?;
-            core.emit(Event::SessionLoaded {
-                file,
-                flows: report.flows,
-                skipped: report.skipped + traces.left_out,
-                traces: traces.traces,
-                trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
-            });
+            show_traffic(core, &wid, &part).await?;
             return Ok(());
         }
         WorkspaceCommand::ExportPreview(id) => {
@@ -402,42 +428,112 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
             core.emit(Event::WorkspaceImported(report));
         }
         WorkspaceCommand::Plan { id, target } => {
-            let title = "Couldn't prepare to open the workspace";
-            let identities = crate::certs::store(core, |s| Ok(s.list().to_vec()))
-                .await
-                .map_err(|e| {
-                    uerr(
-                        title,
-                        "The certificate identities couldn't be read; check them under \
-                         Certificates, then try again.",
-                        e.to_string(),
-                    )
-                })?;
-            let settings = core.settings();
-            let shared = core.clone();
-            let plan = blocking(core, move |c| {
-                let wid = parse_id(&id)?;
-                let manifest = c.workspaces.load(&wid)?;
-                let scripts = c.workspaces.scripts(&wid)?;
-                let kept = plan::kept_pem_sha256(&c.workspaces, &wid);
-                let facts = plan::gather_facts(c, &settings, identities, kept, |d| {
-                    crate::proxy::is_on(&shared, d)
-                });
-                Ok(plan::build_plan(
-                    &manifest,
-                    &scripts,
-                    &facts,
-                    target.as_deref(),
-                ))
-            })
-            .await
-            .map_err(|e| werr(title, &e))?;
-            core.emit(Event::WorkspacePlan(plan));
+            let fresh =
+                fresh_plan(core, id, target, "Couldn't prepare to open the workspace").await?;
+            core.emit(Event::WorkspacePlan(fresh.plan));
             return Ok(());
+        }
+        WorkspaceCommand::Reopen {
+            id,
+            target,
+            choices,
+        } => {
+            reopen::reopen(core, id, target, &choices, REOPEN_BOOT_LIMIT).await?;
+        }
+        WorkspaceCommand::Close { device } => {
+            unlink(core, &device);
         }
     }
     emit_list(core).await;
     Ok(())
+}
+
+/// A plan made from the current facts, with what it was made from.
+pub(crate) struct FreshPlan {
+    pub plan: ReopenPlan,
+    pub manifest: WorkspaceManifest,
+    pub scripts: WorkspaceScripts,
+    pub facts: ReopenFacts,
+}
+
+/// The plan for opening workspace `id` on `target` (or its recorded
+/// device), from the facts as they are now (read on a blocking thread).
+/// A failure is reported under `title`.
+pub(crate) async fn fresh_plan(
+    core: &SharedCore,
+    id: String,
+    target: Option<String>,
+    title: &str,
+) -> Result<FreshPlan, UserError> {
+    let identities = crate::certs::store(core, |s| Ok(s.list().to_vec()))
+        .await
+        .map_err(|e| {
+            uerr(
+                title,
+                "The certificate identities couldn't be read; check them under \
+                 Certificates, then try again.",
+                e.to_string(),
+            )
+        })?;
+    let settings = core.settings();
+    let shared = core.clone();
+    blocking(core, move |c| {
+        let wid = parse_id(&id)?;
+        let manifest = c.workspaces.load(&wid)?;
+        let scripts = c.workspaces.scripts(&wid)?;
+        let kept = plan::kept_pem_sha256(&c.workspaces, &wid);
+        let facts = plan::gather_facts(c, &settings, identities, kept, |d| {
+            crate::proxy::is_on(&shared, d)
+        });
+        let plan = plan::build_plan(&manifest, &scripts, &facts, target.as_deref());
+        Ok(FreshPlan {
+            plan,
+            manifest,
+            scripts,
+            facts,
+        })
+    })
+    .await
+    .map_err(|e| werr(title, &e))
+}
+
+/// Shows traffic part `part` of workspace `id` as the session (answered
+/// as Open session is, with `Event::SessionLoaded`).
+pub(crate) async fn show_traffic(
+    core: &SharedCore,
+    id: &WorkspaceId,
+    part: &str,
+) -> Result<(), UserError> {
+    let (file, report, traces) = parts::open_traffic(core, id, part).await?;
+    core.emit(Event::SessionLoaded {
+        file,
+        flows: report.flows,
+        skipped: report.skipped + traces.left_out,
+        traces: traces.traces,
+        trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
+    });
+    Ok(())
+}
+
+/// Ends the link of the workspace open on `device`, if any, and says so
+/// (`Event::WorkspaceClosed`). Whether there was one.
+fn unlink(core: &SharedCore, device: &str) -> bool {
+    let closed = core.open_workspaces.close(device).is_some();
+    if closed {
+        core.emit(Event::WorkspaceClosed {
+            device: device.to_owned(),
+        });
+    }
+    closed
+}
+
+/// The device's window closed or the device was deleted: the link of the
+/// workspace open on it ends (the workspace stays), and the list follows.
+pub(crate) fn device_closed(core: &SharedCore, device: &str) {
+    if unlink(core, device) {
+        let c = core.clone();
+        tokio::spawn(async move { emit_list(&c).await });
+    }
 }
 
 /// Sends `Event::Workspaces` (read on a blocking thread).

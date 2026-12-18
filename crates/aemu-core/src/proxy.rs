@@ -475,11 +475,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
     let c = core.clone();
     match cmd {
         ProxyCommand::Enable(device) => {
-            tokio::spawn(async move {
-                let r = enable(&c, &device).await;
-                emit_state(&c, &device, r.err());
-                c.proxy.wake.notify_one();
-            });
+            tokio::spawn(async move { enable_now(&c, &device).await.ok() });
         }
         ProxyCommand::Disable(device) => {
             tokio::spawn(async move {
@@ -1164,6 +1160,15 @@ async fn delete_proxy_keys(adb: &aemu_adb::Adb, serial: &str) -> Result<(), Stri
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+/// `ProxyCommand::Enable`: turns the device's proxy on and sends its state
+/// (with the refusal, which is also returned).
+pub(crate) async fn enable_now(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let r = enable(core, device).await;
+    emit_state(core, device, r.as_ref().err().cloned());
+    core.proxy.wake.notify_one();
+    r
 }
 
 async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {

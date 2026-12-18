@@ -278,8 +278,12 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
         });
         drop(guard);
         match result {
-            // A later device with the same id must not inherit its choice.
-            Ok(()) => crate::certs::forget_device(&c, &id).await,
+            Ok(()) => {
+                // Its workspace stays, unlinked ("Device missing").
+                crate::workspace::device_closed(&c, &id);
+                // A later device with the same id must not inherit its choice.
+                crate::certs::forget_device(&c, &id).await;
+            }
             Err(e) => c.error(e),
         }
         c.emit_devices();

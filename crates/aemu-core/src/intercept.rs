@@ -27,6 +27,7 @@ use crate::settings::InterceptSettings;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_emulator::RunState;
 use aemu_proxy::{HeldId, InterceptConfig, PauseFacts, PauseWhen, Side, Verdict};
+use aemu_sdk::UserError;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -142,6 +143,12 @@ impl Switches {
 
     fn snapshot(&self) -> HashSet<String> {
         self.on().clone()
+    }
+
+    /// Whether Intercept is on for `device`.
+    #[cfg(test)]
+    pub(crate) fn is_on(&self, device: &str) -> bool {
+        self.on().contains(device)
     }
 }
 
@@ -350,25 +357,26 @@ pub(crate) fn handle(core: &SharedCore, cmd: InterceptCommand) {
         InterceptCommand::Drop { device, id } => decide(device, id, Verdict::Drop),
         InterceptCommand::ForwardAll(device) => hub.forward_all(&device),
         InterceptCommand::SetSettings(s) => {
-            tokio::spawn(set_settings(core.clone(), s));
+            let c = core.clone();
+            tokio::spawn(async move {
+                if let Err(e) = set_settings(c.clone(), s).await {
+                    c.error(e);
+                }
+            });
         }
     }
 }
 
 /// Validates, saves and applies new settings (to every device with
-/// Intercept on; held items stay held).
-async fn set_settings(core: SharedCore, s: InterceptSettings) {
-    let cfg = match config(&s) {
-        Ok(cfg) => cfg,
-        Err(problem) => {
-            core.error(uerr(
-                "Couldn't use these Intercept settings",
-                "Change the value and try again.",
-                problem,
-            ));
-            return;
-        }
-    };
+/// Intercept on; held items stay held). Never turns Intercept on.
+pub(crate) async fn set_settings(core: SharedCore, s: InterceptSettings) -> Result<(), UserError> {
+    let cfg = config(&s).map_err(|problem| {
+        uerr(
+            "Couldn't use these Intercept settings",
+            "Change the value and try again.",
+            problem,
+        )
+    })?;
     // One settings write at a time; only `intercept` is changed, so
     // whatever else changed meanwhile stays.
     let _writing = core.settings_write.lock().await;
@@ -381,12 +389,11 @@ async fn set_settings(core: SharedCore, s: InterceptSettings) {
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
         if let Err(details) = saved {
-            core.error(uerr(
+            return Err(uerr(
                 "Couldn't save the Intercept settings",
                 "Check that the app's data folder is writable.",
                 details,
             ));
-            return;
         }
         core.settings
             .lock()
@@ -401,6 +408,7 @@ async fn set_settings(core: SharedCore, s: InterceptSettings) {
         }
     }
     core.emit(Event::InterceptSettings(s));
+    Ok(())
 }
 
 /// Sends `Event::InterceptChanged` for each device with Intercept on (and

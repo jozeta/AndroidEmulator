@@ -930,7 +930,7 @@ mod tests {
             .create("Assessment", new_workspace())
             .unwrap();
         core.open_workspaces
-            .open(&core.workspaces, DEV, &m.id)
+            .open(&core.workspaces, DEV, &m.id, 0)
             .unwrap();
         Fx {
             _dir: dir,

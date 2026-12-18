@@ -165,9 +165,21 @@ fn refused(what: &str) -> UserError {
     )
 }
 
-/// The canonical path of a capture file the UI named, if it is a regular
-/// `.pcap` file (not a link) directly inside the captures folder.
-pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<PathBuf, UserError> {
+/// Where a checked capture file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Directly inside `AppPaths::captures`.
+    Captures,
+    /// A workspace's copy, directly inside `<workspaces>/<id>/captures/`.
+    Workspace,
+}
+
+/// The canonical path of a capture file the UI named, and where it is, if
+/// it is a regular `.pcap` file (not a link) directly inside the captures
+/// folder or directly inside a workspace's `captures` folder (a workspace
+/// folder with a valid id, directly inside `AppPaths::workspaces`). Both
+/// are compared after canonicalising, so no link leads out of them.
+pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<(PathBuf, Place), UserError> {
     if path.extension().is_none_or(|e| e != EXT) {
         return Err(refused("not a .pcap file"));
     }
@@ -175,12 +187,27 @@ pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<PathBuf, UserErro
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(refused("not a plain file"));
     }
-    let dir = std::fs::canonicalize(&paths.captures).map_err(|_| refused("no captures folder"))?;
     let real = std::fs::canonicalize(path).map_err(|_| refused("it doesn't exist"))?;
-    if real.parent() != Some(dir.as_path()) {
-        return Err(refused("it isn't in the captures folder"));
+    let parent = real.parent();
+    if let Ok(dir) = std::fs::canonicalize(&paths.captures)
+        && parent == Some(dir.as_path())
+    {
+        return Ok((real, Place::Captures));
     }
-    Ok(real)
+    if let Ok(root) = std::fs::canonicalize(&paths.workspaces)
+        && let Some(folder) = parent
+        && folder.file_name() == Some(std::ffi::OsStr::new(crate::workspace::CAPTURES_DIR))
+        && let Some(workspace) = folder.parent()
+        && workspace.parent() == Some(root.as_path())
+        && workspace
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(crate::workspace::WorkspaceId::parse)
+            .is_some()
+    {
+        return Ok((real, Place::Workspace));
+    }
+    Err(refused("it isn't in the captures folder"))
 }
 
 /// Which captures devices may be writing now.
@@ -315,8 +342,15 @@ pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
             }
         }
         CaptureCommand::Summarize(path) => {
-            let real = checked(&core.paths, &path).and_then(|real| {
-                match busy_reason(&core.paths.captures, &in_use(core), &real, "summarise") {
+            // A workspace's copy is never written by a device.
+            let real = checked(&core.paths, &path).and_then(|(real, place)| {
+                let busy = match place {
+                    Place::Captures => {
+                        busy_reason(&core.paths.captures, &in_use(core), &real, "summarise")
+                    }
+                    Place::Workspace => None,
+                };
+                match busy {
                     Some(e) => Err(e),
                     None => Ok(real),
                 }
@@ -327,7 +361,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
             }
         }
         CaptureCommand::Reveal(path) => match checked(&core.paths, &path) {
-            Ok(real) => {
+            Ok((real, _)) => {
                 if !aemu_platform::reveal_in_file_manager(&real) {
                     failed(
                         core,
@@ -350,7 +384,20 @@ pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
 
 fn delete(core: &SharedCore, path: PathBuf) {
     let real = match checked(&core.paths, &path) {
-        Ok(real) => real,
+        Ok((real, Place::Captures)) => real,
+        // The workspace lists it: removing the file alone would leave the
+        // manifest naming a part that is gone.
+        Ok((_, Place::Workspace)) => {
+            return failed(
+                core,
+                path,
+                uerr(
+                    "Couldn't delete the capture",
+                    "Remove it from the workspace instead.",
+                    "",
+                ),
+            );
+        }
         Err(e) => return failed(core, path, e),
     };
     let Some(name) = real.file_name().map(|n| n.to_os_string()) else {
@@ -564,6 +611,136 @@ mod tests {
         r.extend_from_slice(&(frame.len() as u32).to_le_bytes());
         r.extend_from_slice(&frame);
         r
+    }
+
+    const WS: &str = "00112233aabbccdd";
+
+    /// A workspace capture `c-first.pcap` (a header and one record) in a
+    /// core's data folder.
+    fn workspace_capture() -> (
+        tempfile::TempDir,
+        crate::state::SharedCore,
+        mpsc::Receiver<Event>,
+        PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let dir = paths.workspaces.join(WS).join("captures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("c-first.pcap");
+        let mut bytes = header();
+        bytes.extend(record());
+        std::fs::write(&file, bytes).unwrap();
+        let (core, events) = crate::test_core(paths);
+        (tmp, core, events, file)
+    }
+
+    fn next_capture_event(events: &mpsc::Receiver<Event>) -> Event {
+        loop {
+            let e = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(
+                e,
+                Event::CaptureSummary { .. } | Event::CaptureFailed { .. }
+            ) {
+                return e;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_capture_summarizes() {
+        let (_tmp, core, events, file) = workspace_capture();
+        handle(&core, CaptureCommand::Summarize(file.clone()));
+        let e = tokio::task::spawn_blocking(move || next_capture_event(&events))
+            .await
+            .unwrap();
+        let Event::CaptureSummary { path, summary } = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(path, file);
+        assert_eq!(summary.packets, 1);
+        // Shown in the file manager through the same check.
+        assert!(checked(&core.paths, &file).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_capture_delete_refused() {
+        let (_tmp, core, events, file) = workspace_capture();
+        handle(&core, CaptureCommand::Delete(file.clone()));
+        let e = tokio::task::spawn_blocking(move || next_capture_event(&events))
+            .await
+            .unwrap();
+        let Event::CaptureFailed { path, error } = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!(path, file);
+        assert_eq!(error.next_step, "Remove it from the workspace instead.");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn capture_outside_workspace_folder_still_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let pcap = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, header()).unwrap();
+            p.to_path_buf()
+        };
+        let ws = paths.workspaces.join(WS);
+        let good = pcap(&ws.join("captures").join("c-first.pcap"));
+        assert_eq!(checked(&paths, &good).unwrap().1, Place::Workspace);
+        let bad = [
+            // Not a workspace id.
+            pcap(
+                &paths
+                    .workspaces
+                    .join("not-an-id")
+                    .join("captures")
+                    .join("c-a.pcap"),
+            ),
+            pcap(
+                &paths
+                    .workspaces
+                    .join("0011223344556677")
+                    .join("traffic")
+                    .join("c-a.pcap"),
+            ),
+            // Not directly in its captures folder.
+            pcap(&ws.join("c-a.pcap")),
+            pcap(&ws.join("captures").join("sub").join("c-a.pcap")),
+            pcap(&paths.workspaces.join("captures").join("c-a.pcap")),
+            // Outside the data folder.
+            pcap(
+                &tmp.path()
+                    .join("elsewhere")
+                    .join(WS)
+                    .join("captures")
+                    .join("c-a.pcap"),
+            ),
+        ];
+        for path in &bad {
+            assert!(checked(&paths, path).is_err(), "{}", path.display());
+        }
+        // A link to a capture elsewhere, and a workspace's captures folder
+        // that is a link to elsewhere, are refused too.
+        #[cfg(unix)]
+        {
+            let link = ws.join("captures").join("c-link.pcap");
+            std::os::unix::fs::symlink(&bad[5], &link).unwrap();
+            assert!(checked(&paths, &link).is_err());
+            let other = paths.workspaces.join("8899aabbccddeeff");
+            std::fs::create_dir_all(&other).unwrap();
+            std::os::unix::fs::symlink(bad[5].parent().unwrap(), other.join("captures")).unwrap();
+            let through = other.join("captures").join("c-a.pcap");
+            assert!(through.exists());
+            assert!(checked(&paths, &through).is_err());
+        }
+        // The captures folder itself still works.
+        let own = pcap(&paths.captures.join("Phone-20261216-101112.pcap"));
+        assert_eq!(checked(&paths, &own).unwrap().1, Place::Captures);
     }
 
     #[tokio::test(flavor = "current_thread")]

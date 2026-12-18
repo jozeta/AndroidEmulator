@@ -233,7 +233,7 @@ fn rules_text(workspace: usize, current: usize) -> String {
 
 /// The local identity the workspace's kept certificate is, if any: `Ok`
 /// when it may be used, else the reason.
-fn workspace_identity<'a>(
+pub(crate) fn workspace_identity<'a>(
     m: &WorkspaceManifest,
     f: &'a ReopenFacts,
 ) -> Option<Result<&'a Identity, String>> {

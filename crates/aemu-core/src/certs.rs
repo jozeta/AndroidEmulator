@@ -199,13 +199,7 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             let r = assign_device(core, &device, identity).await;
             let changed = r.is_ok();
             report(core, Some(&device), r);
-            emit_identities(core).await;
-            if changed && core.state_of(&device) == RunState::Running {
-                spawn_unattended(core, &device);
-            }
-            if changed {
-                crate::proxy::identities_changed(core);
-            }
+            after_assign(core, &device, changed).await;
         }
         CertCommand::Rotate(id) => {
             let r = rotate(core, id).await;
@@ -344,7 +338,7 @@ async fn verify(core: &SharedCore, device: &str) -> Result<(), UserError> {
         ),
         Some(Ok(true)) => {
             if devices::find_avd(core, device)?.meta.kind == DeviceKind::Research {
-                device_task_noted(core, device, Apply::CheckOnly, Some(VERIFIED)).await?;
+                device_task_noted(core, device, Apply::CheckOnly, Some(VERIFIED), None).await?;
             } else {
                 emit_status(
                     core,
@@ -697,6 +691,77 @@ async fn assign_device(
     })
     .await
 }
+
+/// After an `AssignDevice`: the list is sent again and, when it `changed`,
+/// a running device and the proxy follow the new choice.
+async fn after_assign(core: &SharedCore, device: &str, changed: bool) {
+    emit_identities(core).await;
+    if changed && core.state_of(device) == RunState::Running {
+        spawn_unattended(core, device);
+    }
+    if changed {
+        crate::proxy::identities_changed(core);
+    }
+}
+
+/// A workspace reopen's Identity step: `AssignDevice` with `identity`
+/// (refused unless it is active), its failure returned.
+pub(crate) async fn assign_for_reopen(
+    core: &SharedCore,
+    device: &str,
+    identity: &str,
+) -> Result<(), UserError> {
+    let r = assign_device(core, device, Some(identity.to_owned())).await;
+    after_assign(core, device, r.is_ok()).await;
+    r
+}
+
+/// A workspace reopen's CA install: installs exactly identity `identity`'s
+/// certificate on `device` and records the install, as `Install` does,
+/// waiting for the device task. Refused, with nothing installed, when the
+/// device no longer uses that identity (checked again under the device's
+/// certificate lock) or it is gone, revoked or rotated: another identity
+/// is never installed in its place.
+pub(crate) async fn install_for_reopen(
+    core: &SharedCore,
+    device: &str,
+    identity: &str,
+) -> Result<(), UserError> {
+    let title = "Couldn't install the certificate";
+    let again = "Open the workspace again to see which certificate it would install.";
+    if identity_for(&core.settings(), device) != Some(identity) {
+        return Err(uerr(title, again, OTHER_IDENTITY));
+    }
+    let list = list(core).await.map_err(|e| cert_error(title, &e))?;
+    match list.iter().find(|i| i.id.as_str() == identity) {
+        None => {
+            return Err(uerr(
+                title,
+                again,
+                "The certificate identity no longer exists",
+            ));
+        }
+        Some(i) if i.status == IdentityStatus::Revoked => {
+            return Err(uerr(title, again, "The certificate identity was revoked"));
+        }
+        Some(i) if i.status == IdentityStatus::Rotated => {
+            return Err(uerr(
+                title,
+                again,
+                "The certificate identity was replaced by a newer one",
+            ));
+        }
+        Some(_) => {}
+    }
+    install_identity(core, device).await?;
+    // Recorded only once that identity is installed: a refusal leaves no
+    // record that would install another one after the next boot.
+    device_task_noted(core, device, Apply::Always, None, Some(identity)).await?;
+    record_install(core, device).await
+}
+
+/// Why a reopen's CA install was refused after its identity changed.
+const OTHER_IDENTITY: &str = "The device now uses another certificate identity";
 
 async fn rotate(core: &SharedCore, id: String) -> Result<(), UserError> {
     let title = "Couldn't rotate the identity";
@@ -1083,15 +1148,18 @@ fn known_certs(s: &CertStore) -> Vec<Known> {
 /// Checks a device's trust and, as `apply` says, installs its identity's
 /// certificate (removing ours that it shouldn't hold), then reports it.
 async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), UserError> {
-    device_task_noted(core, id, apply, None).await
+    device_task_noted(core, id, apply, None, None).await
 }
 
 /// [`device_task`] whose report carries `note` (when nothing else is said).
+/// With `expect`, refused before anything is done unless the device's
+/// identity (read under the lock) is exactly that one and active.
 async fn device_task_noted(
     core: &SharedCore,
     id: &str,
     apply: Apply,
     note: Option<&str>,
+    expect: Option<&str>,
 ) -> Result<(), UserError> {
     let lock = device_lock(core, id);
     let _one = lock.lock().await;
@@ -1099,6 +1167,15 @@ async fn device_task_noted(
     // Unattended: decided now, from the record read under the lock.
     let apply = unattended(&avd, apply);
     let identity = identity_for(&core.settings(), id).map(str::to_owned);
+    if let Some(want) = expect
+        && identity.as_deref() != Some(want)
+    {
+        return Err(uerr(
+            "Couldn't install the certificate",
+            "Open the workspace again to see which certificate it would install.",
+            OTHER_IDENTITY,
+        ));
+    }
     if avd.meta.kind == DeviceKind::PlayStore {
         if apply == Apply::Always {
             return Err(play_store_install());
@@ -1126,6 +1203,13 @@ async fn device_task_noted(
             .iter()
             .find(|k| k.id.as_str() == i && k.status == IdentityStatus::Active)
     });
+    if expect.is_some() && mine.is_none() {
+        return Err(uerr(
+            "Couldn't install the certificate",
+            "Open the workspace again to see which certificate it would install.",
+            "The certificate identity is no longer active",
+        ));
+    }
     let mut detail = match (&identity, mine) {
         (Some(_), Some(_)) if note.is_some() => note.map(str::to_owned),
         (None, _) => Some("No certificate identity is chosen for this device".to_owned()),
