@@ -40,7 +40,9 @@ pub const MAX_CLASS_DEFS: usize = 65_536;
 /// one file has at most 65,536 of each), and real apps' containers fit; a
 /// full container (64 files at every cap) is cut here (parts shared by many
 /// classes are read once), and the classes past the cut are marked
-/// incomplete with [`NOTE_ITEM_CAP`].
+/// incomplete with [`NOTE_ITEM_CAP`]. The cap is raised to the input's size
+/// when that is larger, so distinct data (each item at least a byte) never
+/// reaches it; only parts read at overlapping offsets can.
 pub const MAX_DEX_ITEMS: usize = 1 << 22;
 /// Deepest nesting of encoded arrays and annotations in one encoded array,
 /// the outer array included.

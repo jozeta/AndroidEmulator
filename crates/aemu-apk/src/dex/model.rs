@@ -22,18 +22,22 @@
 //! - **Bounded:** table sizes are capped before anything is read; string
 //!   bytes scanned and kept are charged against a budget of the file's size;
 //!   class items are charged against [`MAX_DEX_ITEMS`] for the whole file or
-//!   container. Interface lists, class data and static values are read once
-//!   per offset and shared (`Arc`) by every class and file that points at
-//!   them, as strings with the same offset are decoded once (`Arc<str>`).
+//!   container (or the input's size, if larger, so distinct data can't
+//!   reach it). Interface lists and class data are read once per offset and
+//!   shared (`Arc`) by every class and file that points at them, as strings
+//!   with the same offset are decoded once (`Arc<str>`). Static values are
+//!   checked once per offset and not kept: [`Dex::static_values`] decodes
+//!   them on request.
 //!   Nothing recurses on input depth.
 //! - **Memory:** what the model keeps is charged before it is allocated, by
 //!   the capacity it holds (lists grow only as items are read, a memo entry
 //!   is charged with its hash table's slack), for the whole file or
 //!   container, in two pools. Decoded strings and proto lists get room per
 //!   declared entry (at most one entry per input byte) plus the input's size
-//!   for text, so a file within the caps is always modelled. Class parts get
-//!   [`MODEL_PER_BYTE`] times the input plus [`MODEL_SLACK`] plus memo room
-//!   per declared class; past that, classes stay listed by name with
+//!   for text, so a file within the caps is always modelled. Class parts
+//!   (class data and interfaces, at most a few bytes kept per input byte)
+//!   get [`MODEL_PER_BYTE`] times the input plus [`MODEL_SLACK`] plus memo
+//!   room per declared class; past that, classes stay listed by name with
 //!   `complete` false and the file gets [`NOTE_MEMORY_CAP`]. A string table
 //!   past the container's limit on string ids isn't decoded ahead: its
 //!   strings are read on request ([`NOTE_STRINGS_UNCHECKED`]).
@@ -237,8 +241,9 @@ pub struct ClassDef {
     /// data keeps what was read before the damage, with `complete` false.
     /// Shared, as the interfaces are.
     pub data: Option<Arc<ClassData>>,
-    /// Shared, as the interfaces are.
-    pub static_values: Arc<[EncodedValue]>,
+    /// Where the static values are (0 for none), checked when the file was
+    /// parsed and decoded on request by [`Dex::static_values`].
+    pub static_values_off: u32,
     /// False when a cap or damage left part of the class unread; the file's
     /// notes say which.
     pub complete: bool,
@@ -298,7 +303,8 @@ struct Shared {
     lists: HashMap<usize, ListInfo>,
     interfaces: HashMap<u32, Part<Arc<[u32]>>>,
     class_data: HashMap<u32, Part<Arc<ClassData>>>,
-    static_values: HashMap<u32, Part<Arc<[EncodedValue]>>>,
+    /// Static values checked (not kept), by offset.
+    static_values: HashMap<u32, Part<()>>,
     /// Strings of tables not decoded ahead, read on request.
     lazy: Mutex<Lazy>,
 }
@@ -310,15 +316,16 @@ struct Shared {
 struct Lazy {
     strings: HashMap<u32, Arc<str>>,
     left: u64,
+    used: u64,
 }
 
 /// What strings read on request may spend in all: one file's strings at
-/// their cap, and the input's size for their text.
+/// their cap, and the input's size each for bytes scanned and text kept.
 fn lazy_budget(len: usize) -> u64 {
     let len = len as u64;
     (STRING_OVERHEAD as u64)
         .saturating_mul(len.min(MAX_DEX_STRINGS as u64))
-        .saturating_add(len)
+        .saturating_add(len.saturating_mul(2))
         .saturating_add(STRING_SLACK)
 }
 
@@ -330,7 +337,7 @@ fn class_data_memo(s: &mut Shared) -> &mut HashMap<u32, Part<Arc<ClassData>>> {
     &mut s.class_data
 }
 
-fn static_values_memo(s: &mut Shared) -> &mut HashMap<u32, Part<Arc<[EncodedValue]>>> {
+fn static_values_memo(s: &mut Shared) -> &mut HashMap<u32, Part<()>> {
     &mut s.static_values
 }
 
@@ -414,9 +421,15 @@ impl Dex {
     }
 
     /// Bytes of model memory charged while parsing, for the whole container
-    /// up to this file; at most [`Dex::model_limit`].
+    /// up to this file (at most [`Dex::model_limit`]), plus the container's
+    /// strings read on request so far.
     pub fn model_bytes(&self) -> u64 {
-        self.model
+        let lazy = self
+            .shared
+            .lazy
+            .lock()
+            .map_or_else(|e| e.into_inner().used, |l| l.used);
+        self.model.saturating_add(lazy)
     }
 
     /// The model memory the container was allowed up to this file: the
@@ -496,6 +509,7 @@ impl Dex {
             return None;
         }
         lazy.left -= cost;
+        lazy.used = lazy.used.saturating_add(cost);
         let s: Arc<str> = Arc::from(decoded.text);
         lazy.strings.insert(off, Arc::clone(&s));
         Some(s)
@@ -570,9 +584,7 @@ impl Dex {
         let interfaces = shared_part(&self.shared.interfaces, interfaces_off, &mut complete)
             .unwrap_or_else(|| Arc::from([]));
         let data = shared_part(&self.shared.class_data, class_data_off, &mut complete);
-        let static_values =
-            shared_part(&self.shared.static_values, static_values_off, &mut complete)
-                .unwrap_or_else(|| Arc::from([]));
+        shared_part(&self.shared.static_values, static_values_off, &mut complete);
         Some(ClassDef {
             class,
             access,
@@ -580,9 +592,21 @@ impl Dex {
             interfaces,
             source_file,
             data,
-            static_values,
+            static_values_off,
             complete,
         })
+    }
+
+    /// A class's static values, decoded on request within the value caps
+    /// (at most [`MAX_ENCODED_VALUES`]); empty for none, or when they are
+    /// damaged or over the caps (the class is then incomplete).
+    pub fn static_values(&self, class: &ClassDef) -> Vec<EncodedValue> {
+        if class.static_values_off == 0 {
+            return Vec::new();
+        }
+        let mut budget = Budget::new(self.data().len());
+        read_static_values(self.data(), class.static_values_off, &mut budget, true)
+            .unwrap_or_default()
     }
 
     /// Every class definition, in table order (see [`Dex::class_def`]).
@@ -856,7 +880,9 @@ impl Budget {
             scan_left: room,
             text_left: room,
             strings_left: MAX_CONTAINER_STRINGS,
-            items_left: MAX_DEX_ITEMS,
+            // Parts are read once per offset, so distinct data (each item
+            // at least a byte) can't reach a cap of the input's size.
+            items_left: MAX_DEX_ITEMS.max(len as usize),
             lists_left: room,
             ids: Pool::new(room),
             parts: Pool::new(
@@ -949,6 +975,7 @@ pub fn parse_dex(bytes: Arc<[u8]>) -> Result<Vec<Dex>, ApkError> {
     shared.lazy = Mutex::new(Lazy {
         strings: HashMap::new(),
         left: lazy_budget(bytes.len()),
+        used: 0,
     });
     let shared = Arc::new(shared);
     for dex in &mut out {
@@ -1448,16 +1475,11 @@ fn read_classes(
                 2,
                 data,
                 static_values_off,
+                // Checked once, not kept: they are decoded on request.
                 |b| {
-                    Ok(match read_static_values(data, static_values_off, b) {
-                        Ok(values) => Part {
-                            value: Arc::from(values),
-                            cut: None,
-                        },
-                        Err(why) => Part {
-                            value: Arc::from([]),
-                            cut: Some(why),
-                        },
+                    Ok(Part {
+                        value: (),
+                        cut: read_static_values(data, static_values_off, b, false).err(),
                     })
                 },
             );
@@ -1637,11 +1659,13 @@ struct Frame {
 
 /// The `encoded_array_item` at `off`, decoded with an explicit stack: at
 /// most `MAX_VALUE_DEPTH` levels and `MAX_ENCODED_VALUES` values, each value
-/// (kept or skipped) charged as a class item.
+/// (kept or skipped) charged as a class item. Without `keep` it is only
+/// checked (and answers an empty list).
 fn read_static_values(
     data: &[u8],
     off: u32,
     budget: &mut Budget,
+    keep: bool,
 ) -> Result<Vec<EncodedValue>, Cut> {
     let mut r = Reader::new(data, CLASS_DATA).at(off as usize)?;
     let n = r.uleb128()?;
@@ -1650,7 +1674,7 @@ fn read_static_values(
         return Err(Cut::Damaged);
     }
     let mut stack = vec![Frame {
-        items: Some(Vec::new()),
+        items: keep.then(Vec::new),
         want: n as usize,
         left: n,
         annotation: false,
@@ -1669,7 +1693,7 @@ fn read_static_values(
                         push_kept(kept, EncodedValue::Array(items), parent.want, budget)?;
                     }
                 }
-                (None, None) => return Err(Cut::Damaged),
+                (None, None) => return Ok(Vec::new()),
                 (None, Some(_)) => {}
             }
             continue;
@@ -1991,7 +2015,7 @@ mod tests {
         assert_eq!(c.superclass, Some(3));
         assert_eq!(*c.interfaces, [4]);
         assert_eq!(c.source_file, Some(1));
-        assert_eq!(*c.static_values, [EncodedValue::Int(7)]);
+        assert_eq!(d.static_values(c), [EncodedValue::Int(7)]);
         assert!(c.complete);
         let data = c.data.as_ref().unwrap();
         assert_eq!(
@@ -2455,7 +2479,8 @@ mod tests {
         };
         let d = with_values(nested_arrays(MAX_VALUE_DEPTH));
         let defs = d.class_defs();
-        let mut v: &[EncodedValue] = &defs[0].static_values;
+        let values = d.static_values(&defs[0]);
+        let mut v: &[EncodedValue] = &values;
         for _ in 1..MAX_VALUE_DEPTH {
             let [EncodedValue::Array(inner)] = v else {
                 panic!("{v:?}")
@@ -2468,7 +2493,7 @@ mod tests {
         let d = with_values(nested_arrays(MAX_VALUE_DEPTH + 1));
         let c = &d.class_defs()[0];
         assert!(!c.complete);
-        assert!(c.static_values.is_empty());
+        assert!(d.static_values(c).is_empty());
         assert!(d.notes().contains(&NOTE_STATIC_VALUES));
         // The rest of the class is still read.
         assert!(c.data.is_some());
@@ -2496,7 +2521,7 @@ mod tests {
         let d = with_values(raw);
         use EncodedValue::*;
         assert_eq!(
-            d.class_defs()[0].static_values.to_vec(),
+            d.static_values(&d.class_defs()[0]),
             vec![
                 Byte(-1),
                 Short(-32768),
@@ -2528,7 +2553,7 @@ mod tests {
         ] {
             let d = with_values(bad.clone());
             assert!(!d.class_defs()[0].complete, "{bad:?}");
-            assert!(d.class_defs()[0].static_values.is_empty());
+            assert!(d.static_values(&d.class_defs()[0]).is_empty());
         }
     }
 
@@ -2829,11 +2854,16 @@ mod tests {
         }
         let len = v.len() as u32;
         put32(&mut v, 0x20, len);
+        let file = v.len();
         let mut d = one(v);
         d.tables.strings = (n, new_table);
         Arc::get_mut(&mut d.shared).unwrap().strings.clear();
+        let before = d.model_bytes();
         let total: usize = (0..n).filter_map(|i| d.string(i)).map(|s| s.len()).sum();
         assert!(total < 32 << 20, "{total}");
+        // What was read on request counts in the model's size.
+        assert!(d.model_bytes() > before + total as u64);
+        assert!(d.model_bytes() <= before + lazy_budget(file));
         // A string read on request is kept and shared.
         let again = d.string(0).unwrap();
         assert!(Arc::ptr_eq(&again, &d.string(0).unwrap()));
@@ -2883,6 +2913,85 @@ mod tests {
         assert!(defs[..bad].iter().all(|c| !c.complete));
         assert!(defs[bad].complete);
         assert_eq!(defs[bad].data.as_ref().unwrap().direct_methods.len(), 1);
+    }
+
+    /// `decoys` classes, then one real class with a direct method.
+    fn decoys_then_real(decoys: usize) -> DexSpec {
+        let mut spec = many_classes(decoys + 1);
+        spec.strings.push("V".into());
+        spec.strings.push("m".into());
+        let v_str = spec.strings.len() as u32 - 2;
+        spec.types.push(v_str);
+        spec.protos.push(ProtoSpec {
+            shorty: v_str,
+            ret: spec.types.len() as u32 - 1,
+            params: vec![],
+        });
+        spec.methods.push((decoys as _, 0, v_str + 1));
+        spec.classes[decoys].direct_methods = vec![MethodSpec {
+            method: 0,
+            access: 1,
+            code: None,
+        }];
+        spec
+    }
+
+    /// The real class after the decoys is read in full.
+    fn assert_real_kept(d: &Dex, decoys: usize) {
+        let last = d.class_def(decoys as u32).unwrap();
+        assert!(last.complete, "{:?}", d.notes());
+        assert_eq!(last.data.as_ref().unwrap().direct_methods.len(), 1);
+        assert!(d.complete(), "{:?}", d.notes());
+    }
+
+    #[test]
+    fn distinct_interface_lists_dont_spend_the_item_cap() {
+        // 65 decoys each list 65 000 distinct interfaces of their own
+        // (about 8.5 MB, 4.2 M items in all, past the fixed cap).
+        let decoys = 65;
+        let mut spec = decoys_then_real(decoys);
+        for (k, c) in spec.classes.iter_mut().take(decoys).enumerate() {
+            c.interfaces = (0..65_000u32)
+                .map(|i| ((i + k as u32) % 65_000) as u16)
+                .collect();
+        }
+        let d = one(spec.write());
+        assert_real_kept(&d, decoys);
+        assert_eq!(d.class_def(64).unwrap().interfaces.len(), 65_000);
+    }
+
+    #[test]
+    fn distinct_null_arrays_dont_spend_the_parts_pool() {
+        // 64 decoys each hold their own array of 65 536 nulls (one byte
+        // each, 24 bytes each if kept): half of an input padded with
+        // unused bytes, past eight bytes kept per input byte.
+        let decoys = 64;
+        let mut spec = decoys_then_real(decoys);
+        let mut raw = uleb(65_536);
+        raw.extend(std::iter::repeat_n(0x1e, 65_536));
+        for c in spec.classes.iter_mut().take(decoys) {
+            c.static_values = Some(raw.clone());
+        }
+        let mut v = spec.write();
+        v.extend(std::iter::repeat_n(0u8, decoys * raw.len()));
+        let len = v.len() as u32;
+        put32(&mut v, 0x20, len);
+        let d = one(v);
+        assert_real_kept(&d, decoys);
+        // Decoded on request, not kept.
+        assert_eq!(d.static_values(&d.class_def(0).unwrap()).len(), 65_536);
+        assert!(
+            d.model_bytes() < d.bytes().len() as u64,
+            "{}",
+            d.model_bytes()
+        );
+    }
+
+    #[test]
+    fn lazy_string_budget_covers_scan_and_text() {
+        // Bytes scanned and text kept are each up to the input's size.
+        let len = 1_000u64;
+        assert!(lazy_budget(len as usize) >= 2 * len + len * STRING_OVERHEAD as u64 + STRING_SLACK);
     }
 
     #[test]
@@ -3035,9 +3144,11 @@ mod tests {
         assert!(d.complete(), "{:?}", d.notes());
         let defs = d.class_defs();
         assert_eq!(defs.len(), n);
-        assert!(defs.iter().all(|c| c.complete
-            && c.static_values.len() == 65_536
-            && Arc::ptr_eq(&c.static_values, &defs[0].static_values)));
+        assert!(
+            defs.iter()
+                .all(|c| c.complete && c.static_values_off == defs[0].static_values_off)
+        );
+        assert_eq!(d.static_values(&defs[0]).len(), 65_536);
         // One array's worth of memory and work, not 64.
         let one_array = 65_536 * std::mem::size_of::<EncodedValue>() as u64;
         assert!(
@@ -3245,11 +3356,30 @@ mod tests {
 
     #[test]
     fn classes_past_the_item_cap_stay_listed() {
-        // 64 decoys of 65 536 fields each spend the 4 M items.
-        let d = one(decoy_spec(64).write());
-        assert_listed(&d, 64);
-        assert!(d.notes().contains(&NOTE_ITEM_CAP));
-        assert!(d.class_defs()[..64].iter().all(|c| c.complete));
+        // 128 decoys point their interfaces two bytes apart into one run of
+        // `01 00` bytes: each reads a list of 65 537 entries, 8.4 M items in
+        // all from about 2 MB (padded so memory isn't what runs out).
+        let decoys = 128;
+        let mut spec = many_classes(decoys + 16);
+        for c in spec.classes.iter_mut().skip(decoys) {
+            c.static_values = Some(vec![0x01, 0x04, 0x07]);
+        }
+        let mut v = spec.write();
+        let run = v.len() as u32;
+        for _ in 0..65_537 + decoys {
+            v.extend([0x01, 0x00]);
+        }
+        v.extend(std::iter::repeat_n(0u8, 2 << 20));
+        let len = v.len() as u32;
+        put32(&mut v, 0x20, len);
+        let classes = get32(&v, 0x64) as usize;
+        for k in 0..decoys {
+            put32(&mut v, classes + 32 * k + 12, run + 2 * k as u32);
+        }
+        let d = one(v);
+        assert_listed(&d, decoys);
+        assert!(d.notes().contains(&NOTE_ITEM_CAP), "{:?}", d.notes());
+        assert!(d.class_defs()[0].complete);
     }
 
     #[test]
