@@ -91,11 +91,20 @@ pub trait HexSource {
     fn cancel_search(&mut self, file: &HexFile);
     /// List the strings of `file` (ASCII and UTF-16 LE, at least `min_len`
     /// characters; the Files viewer asks `FileStrings`) and hand them, in
-    /// offset order, to [`HexView::strings_arrived`]. As with a search, after
+    /// offset order, to [`HexView::strings_arrived`] (or say why it stopped
+    /// to [`HexView::strings_failed`]). As with a search, after
     /// [`HexSource::cancel_strings`] the host drops the cancelled list's runs.
-    fn strings(&mut self, file: &HexFile, min_len: usize);
-    /// Stop the strings list that runs for `file`.
-    fn cancel_strings(&mut self, file: &HexFile);
+    /// Called only when [`HexSource::supports_strings`]; does nothing by
+    /// default.
+    fn strings(&mut self, _file: &HexFile, _min_len: usize) {}
+    /// Stop the strings list that runs for `file`. Does nothing by default.
+    fn cancel_strings(&mut self, _file: &HexFile) {}
+    /// Whether [`HexSource::strings`] lists a paged file's strings. False by
+    /// default: the Strings panel of a paged view then says they aren't
+    /// available (an in-memory view lists its own).
+    fn supports_strings(&self) -> bool {
+        false
+    }
 }
 
 /// The source of an in-memory view: it never asks for anything.
@@ -105,8 +114,6 @@ impl HexSource for NoSource {
     fn request_page(&mut self, _file: &HexFile, _page: u64) {}
     fn search(&mut self, _file: &HexFile, _needle: &HexNeedle, _from: u64) {}
     fn cancel_search(&mut self, _file: &HexFile) {}
-    fn strings(&mut self, _file: &HexFile, _min_len: usize) {}
-    fn cancel_strings(&mut self, _file: &HexFile) {}
 }
 
 /// What the user did in the view this pass.
@@ -150,6 +157,8 @@ pub struct StringsState {
     running: bool,
     /// The bytes were edited since the list was made.
     stale: bool,
+    /// Why a paged list stopped before its end.
+    stopped: Option<&'static str>,
     /// Where each string's row was drawn last pass, by offset.
     drawn: Vec<(u64, Rect)>,
 }
@@ -165,6 +174,7 @@ impl Default for StringsState {
             more: false,
             running: false,
             stale: false,
+            stopped: None,
             drawn: Vec::new(),
         }
     }
@@ -401,6 +411,8 @@ pub struct SearchState {
     more: bool,
     /// A paged search still runs.
     running: bool,
+    /// Why a paged search stopped before its end.
+    stopped: Option<&'static str>,
     /// The hit Next and Previous move from.
     current: Option<usize>,
 }
@@ -422,7 +434,7 @@ impl fmt::Debug for SearchState {
 
 impl SearchState {
     /// "No hits", "1 hit", "12 hits", "10 000+ hits" past the cap; "so far"
-    /// while a search runs. Empty before the first Find.
+    /// while a search runs or after it failed. Empty before the first Find.
     fn count_text(&self) -> String {
         if self.needle.is_none() {
             return String::new();
@@ -437,7 +449,7 @@ impl SearchState {
                 n => format!("{} hits", grouped(n as u64)),
             }
         };
-        if self.running {
+        if self.running || self.stopped.is_some() {
             format!("{text} so far")
         } else {
             text
@@ -824,6 +836,25 @@ impl HexView {
         self.copy.ready_for = None;
     }
 
+    /// The running search couldn't go on: it ends, the hits so far stay,
+    /// and the reason shows as small text (the count keeps "so far").
+    /// Ignored when no search runs.
+    pub fn search_failed(&mut self, reason: &'static str) {
+        if self.search.running {
+            self.search.running = false;
+            self.search.stopped = Some(reason);
+        }
+    }
+
+    /// The running strings list couldn't go on: it ends, the runs so far
+    /// stay, and the reason shows as small text. Ignored when no list runs.
+    pub fn strings_failed(&mut self, reason: &'static str) {
+        if self.strings.running {
+            self.strings.running = false;
+            self.strings.stopped = Some(reason);
+        }
+    }
+
     /// Hits of the running search, in order; `done` when it ended, `more`
     /// when it found more than `MAX_HEX_HITS`. Ignored when no search runs.
     pub fn search_hits(&mut self, hits: &[u64], done: bool, more: bool) {
@@ -871,6 +902,9 @@ impl HexView {
     /// here for an in-memory view, through the source for a paged one
     /// (stopping a list that still runs).
     pub fn list_strings(&mut self, src: &mut dyn HexSource) {
+        if !self.can_list_strings(src) {
+            return;
+        }
         let min = match parse_min_len(&self.strings.min_text) {
             Ok(n) => n,
             Err(e) => {
@@ -884,6 +918,7 @@ impl HexView {
         self.strings.runs.clear();
         self.strings.more = false;
         self.strings.stale = false;
+        self.strings.stopped = None;
         self.strings.listed = true;
         let mut runs = Vec::new();
         let cut = self
@@ -899,6 +934,12 @@ impl HexView {
                 self.strings.running = true;
             }
         }
+    }
+
+    /// An in-memory view lists its own strings; a paged one only through
+    /// a source that supports it.
+    fn can_list_strings(&self, src: &dyn HexSource) -> bool {
+        self.is_local() || src.supports_strings()
     }
 
     fn stop_strings(&mut self, src: &mut dyn HexSource) {
@@ -1053,6 +1094,7 @@ impl HexView {
         self.search.hits.clear();
         self.search.more = false;
         self.search.current = None;
+        self.search.stopped = None;
         let local = self
             .local()
             .map(|bytes| find_in(bytes, &needle, MAX_HEX_HITS));
@@ -1323,6 +1365,7 @@ impl HexView {
         let Some(buf) = &mut self.edit else {
             return Ok(());
         };
+        let version = buf.version();
         let i = usize::try_from(at).map_err(|_| super::hexbuf::GROW_REFUSED)?;
         match self.column {
             Column::Hex => {
@@ -1333,14 +1376,14 @@ impl HexView {
                 if low {
                     buf.overwrite_nibble(i, false, d)?;
                     self.low_nibble = false;
-                    self.after_edit(at + 1);
+                    self.typed(version, at + 1);
                 } else {
                     if insert {
                         buf.insert(i, &[d << 4])?;
                     } else {
                         buf.overwrite_nibble(i, true, d)?;
                     }
-                    self.after_edit(at);
+                    self.typed(version, at);
                     self.low_nibble = true;
                 }
             }
@@ -1354,10 +1397,21 @@ impl HexView {
                     buf.overwrite_byte(i, c as u8)?;
                 }
                 self.low_nibble = false;
-                self.after_edit(at + 1);
+                self.typed(version, at + 1);
             }
         }
         Ok(())
+    }
+
+    /// After a typed character: `after_edit` when the bytes changed since
+    /// `version`. When they didn't (a value typed over itself) only the
+    /// cursor moves, so hits and copies stay.
+    fn typed(&mut self, version: u64, at: u64) {
+        if self.edit.as_ref().map(HexBuf::version) == Some(version) {
+            self.place(at);
+        } else {
+            self.after_edit(at);
+        }
     }
 
     /// Delete or Backspace: a selection of more than one byte goes;
@@ -1580,6 +1634,9 @@ impl HexView {
         if let Some(e) = self.search.error {
             note(ui, e, true);
         }
+        if let Some(reason) = self.search.stopped {
+            note(ui, &format!("Stopped: {reason}"), true);
+        }
         if let Some(e) = self.edit_note {
             note(ui, e, true);
         }
@@ -1661,6 +1718,7 @@ impl HexView {
     fn strings_panel(&mut self, ui: &mut Ui, id: Id, src: &mut dyn HexSource) {
         let p = theme::palette_of(ui);
         let open = self.strings.open;
+        let can_list = self.can_list_strings(&*src);
         let mut jump = None;
         let mut drawn = Vec::new();
         let out = CollapsingHeader::new("Strings")
@@ -1679,7 +1737,9 @@ impl HexView {
                         if ui.button("Stop").clicked() {
                             self.stop_strings(src);
                         }
-                    } else if ui.button("List strings").clicked() || enter {
+                    } else if ui.add_enabled(can_list, Button::new("List strings")).clicked()
+                        || (enter && can_list)
+                    {
                         self.list_strings(src);
                     }
                 });
@@ -1692,8 +1752,14 @@ impl HexView {
                     "ASCII and UTF-16 runs at least this long (2 to 64 characters); click one to select it",
                     false,
                 );
+                if !can_list {
+                    small(ui, "Strings aren't available for this file", false);
+                }
                 if let Some(e) = self.strings.error {
                     small(ui, e, true);
+                }
+                if let Some(reason) = self.strings.stopped {
+                    small(ui, &format!("Stopped: {reason}"), true);
                 }
                 if self.strings.listed {
                     let n = self.strings.runs.len() as u64;
@@ -1701,7 +1767,7 @@ impl HexView {
                         1 => "1 string".to_string(),
                         n => format!("{} strings", grouped(n)),
                     };
-                    if self.strings.running {
+                    if self.strings.running || self.strings.stopped.is_some() {
                         status.push_str(" so far");
                     }
                     small(ui, &status, false);
@@ -2116,6 +2182,23 @@ mod tests {
         fn cancel_strings(&mut self, _file: &HexFile) {
             self.strings_cancels += 1;
         }
+        fn supports_strings(&self) -> bool {
+            true
+        }
+    }
+
+    /// A source with only the three methods M6's workbench implements.
+    #[derive(Default)]
+    struct ThreeMethods {
+        pages: Vec<u64>,
+    }
+
+    impl HexSource for ThreeMethods {
+        fn request_page(&mut self, _file: &HexFile, page: u64) {
+            self.pages.push(page);
+        }
+        fn search(&mut self, _file: &HexFile, _needle: &HexNeedle, _from: u64) {}
+        fn cancel_search(&mut self, _file: &HexFile) {}
     }
 
     impl Recorder {
@@ -3023,5 +3106,127 @@ mod tests {
         view.list_strings(&mut rec);
         assert_eq!(rec.strings, vec![2, 64]);
         assert!(view.strings.error.is_some());
+    }
+
+    #[test]
+    fn three_method_source_compiles() {
+        let ctx = egui::Context::default();
+        let mut src = ThreeMethods::default();
+        assert!(!src.supports_strings());
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        pass(&ctx, &mut view, &mut src, vec![]);
+        assert_eq!(src.pages, vec![0]);
+        // The defaults do nothing.
+        src.strings(&file(), 4);
+        src.cancel_strings(&file());
+    }
+
+    #[test]
+    fn strings_need_source_support() {
+        let ctx = egui::Context::default();
+        let mut src = ThreeMethods::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        view.strings.open = true;
+        let (_, drawn) = pass(&ctx, &mut view, &mut src, vec![]);
+        assert!(
+            drawn.contains("Strings aren't available for this file"),
+            "{drawn}"
+        );
+        view.list_strings(&mut src);
+        assert!(!view.strings.running, "nothing was asked for");
+        assert!(!view.strings.listed);
+        // A source that lists strings, and an in-memory view, have them.
+        let mut rec = Recorder::default();
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(!drawn.contains("aren't available"), "{drawn}");
+        view.list_strings(&mut rec);
+        assert_eq!(rec.strings, vec![4]);
+        let mut local = HexView::in_memory(file(), b"hello".to_vec());
+        local.strings.open = true;
+        let (_, drawn) = pass(&ctx, &mut local, &mut NoSource, vec![]);
+        assert!(!drawn.contains("aren't available"), "{drawn}");
+        local.list_strings(&mut NoSource);
+        assert_eq!(local.strings.runs.len(), 1);
+    }
+
+    #[test]
+    fn strings_failed_keeps_runs_and_shows_reason() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        view.strings.open = true;
+        view.list_strings(&mut rec);
+        view.strings_arrived(
+            vec![StringRun {
+                offset: 10,
+                utf16: false,
+                text: "first".into(),
+                cut: false,
+            }],
+            false,
+            false,
+        );
+        view.strings_failed("Permission denied");
+        assert!(!view.strings.running);
+        assert_eq!(view.strings.runs.len(), 1);
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(drawn.contains("Stopped: Permission denied"), "{drawn}");
+        assert!(drawn.contains("first"), "{drawn}");
+        assert!(drawn.contains("List strings"), "{drawn}");
+        // A new list forgets the reason; a failure with no list running is
+        // ignored.
+        view.list_strings(&mut rec);
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(!drawn.contains("Stopped:"), "{drawn}");
+        view.strings_arrived(Vec::new(), true, false);
+        view.strings_failed("late");
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(!drawn.contains("Stopped:"), "{drawn}");
+    }
+
+    #[test]
+    fn search_failed_shows_reason() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        view.search.text = "de ad".into();
+        view.find(&mut rec);
+        view.search_hits(&[100], false, false);
+        view.search_failed("No such file");
+        assert!(!view.search.running);
+        assert_eq!(view.search.hits, vec![100]);
+        assert_eq!(view.search.count_text(), "1 hit so far");
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(drawn.contains("Stopped: No such file"), "{drawn}");
+        assert!(!drawn.contains("Stop\n"), "no Stop button: {drawn}");
+        // Hits after the failure are dropped; a new Find forgets the reason.
+        view.search_hits(&[200], true, false);
+        assert_eq!(view.search.hits, vec![100]);
+        view.find(&mut rec);
+        view.search_hits(&[5], true, false);
+        assert_eq!(view.search.count_text(), "1 hit");
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(!drawn.contains("Stopped:"), "{drawn}");
+    }
+
+    #[test]
+    fn same_nibble_keeps_hits_and_copy() {
+        let ctx = egui::Context::default();
+        let mut view = editing(b"\xa0bcabc".to_vec());
+        view.search.mode = NeedleMode::Text;
+        view.search.text = "bc".into();
+        view.find(&mut NoSource);
+        assert_eq!(view.search.hits, vec![1, 4]);
+        view.jump_to(0, 1);
+        view.copy_selection(CopyKind::Hex, &mut NoSource).unwrap();
+        let (action, drawn) = pass(&ctx, &mut view, &mut NoSource, typed("a"));
+        assert_eq!(action, None, "nothing changed");
+        assert_eq!(view.search.hits, vec![1, 4]);
+        assert!(drawn.contains("Copied 1 byte as hex"), "{drawn}");
+        assert!(view.low_nibble, "the cursor still moves to the low nibble");
+        // A different digit is an edit.
+        pass(&ctx, &mut view, &mut NoSource, typed("1"));
+        assert_eq!(edited(&view)[0], 0xa1);
+        assert!(view.search.hits.is_empty());
     }
 }
