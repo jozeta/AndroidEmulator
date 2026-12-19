@@ -61,10 +61,14 @@ const HEX_CHARS: usize = 16 * 3;
 /// Where a paged view's bytes and search hits come from.
 pub trait HexSource {
     /// Read page `page` (`HEX_PAGE` bytes from `page * HEX_PAGE`) and hand it
-    /// to [`HexView::page_arrived`].
+    /// to [`HexView::page_arrived`], or say why it couldn't to
+    /// [`HexView::page_failed`].
     fn request_page(&mut self, file: &HexFile, page: u64);
     /// Search the file from offset `from` and hand the hits, in order, to
-    /// [`HexView::search_hits`] (at most `MAX_HEX_HITS`).
+    /// [`HexView::search_hits`] (at most `MAX_HEX_HITS`). The view always
+    /// searches from 0 for now. Hits carry no search id: after
+    /// [`HexSource::cancel_search`] the host must drop every hit of the
+    /// cancelled search instead of handing it on, or it joins the next one.
     fn search(&mut self, file: &HexFile, needle: &HexNeedle, from: u64);
     /// Stop the search that runs for `file`.
     fn cancel_search(&mut self, file: &HexFile);
@@ -121,6 +125,9 @@ struct CachedPage {
 pub struct PageCache {
     pages: Vec<CachedPage>,
     pending: Vec<u64>,
+    /// Pages whose read failed, with the reason (at most `MAX_PAGES`); they
+    /// are asked for again only by Retry or a Copy.
+    failed: Vec<(u64, &'static str)>,
     tick: u64,
 }
 
@@ -128,9 +135,10 @@ impl fmt::Debug for PageCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PageCache(pages: {}, pending: {})",
+            "PageCache(pages: {}, pending: {}, failed: {})",
             self.pages.len(),
-            self.pending.len()
+            self.pending.len(),
+            self.failed.len()
         )
     }
 }
@@ -159,6 +167,7 @@ impl PageCache {
 
     fn insert(&mut self, page: u64, bytes: Vec<u8>) {
         self.pending.retain(|p| *p != page);
+        self.failed.retain(|(p, _)| *p != page);
         self.tick += 1;
         let used = self.tick;
         if let Some(p) = self.pages.iter_mut().find(|p| p.index == page) {
@@ -178,9 +187,34 @@ impl PageCache {
         });
     }
 
-    /// Neither kept nor asked for.
+    /// Why `page` couldn't be read, if its last read failed.
+    fn failed(&self, page: u64) -> Option<&'static str> {
+        self.failed
+            .iter()
+            .find(|(p, _)| *p == page)
+            .map(|(_, r)| *r)
+    }
+
+    /// `page` couldn't be read: no longer waited for, not asked again by
+    /// itself. The oldest failure is forgotten past `MAX_PAGES`.
+    fn fail(&mut self, page: u64, reason: &'static str) {
+        self.pending.retain(|p| *p != page);
+        self.pages.retain(|p| p.index != page);
+        self.failed.retain(|(p, _)| *p != page);
+        self.failed.push((page, reason));
+        if self.failed.len() > MAX_PAGES {
+            self.failed.remove(0);
+        }
+    }
+
+    /// Forgets that `page` failed, so it can be asked for again.
+    fn clear_failed(&mut self, page: u64) {
+        self.failed.retain(|(p, _)| *p != page);
+    }
+
+    /// Neither kept, asked for nor failed.
     fn wants(&self, page: u64) -> bool {
-        !self.contains(page) && !self.pending.contains(&page)
+        !self.contains(page) && !self.pending.contains(&page) && self.failed(page).is_none()
     }
 
     /// Notes that `page` was asked for; the oldest request is forgotten past
@@ -265,6 +299,9 @@ fn grouped(n: u64) -> String {
 /// A copy of a paged selection waiting for its pages.
 struct PendingCopy {
     range: Range<u64>,
+    /// The cursor when the copy started: a copy whose selection or cursor
+    /// changed since never reaches the clipboard.
+    cursor: u64,
     kind: CopyKind,
     /// Each page's part of the selection, by page.
     parts: BTreeMap<u64, Vec<u8>>,
@@ -277,6 +314,8 @@ struct CopyState {
     pending: Option<PendingCopy>,
     /// Text ready for the clipboard (a paged copy whose pages came in).
     ready: Option<String>,
+    /// The selection and cursor `ready` was made for.
+    ready_for: Option<(Range<u64>, u64)>,
 }
 
 impl fmt::Debug for CopyState {
@@ -301,6 +340,8 @@ struct Drawn {
     /// The scroll offset and the view's height.
     offset: f32,
     view: f32,
+    /// The Retry buttons under the view, by page.
+    retry: Vec<(u64, Rect)>,
 }
 
 /// The hex view widget. See the module docs.
@@ -354,18 +395,24 @@ pub fn goto_field_id(id: Id) -> Id {
 /// The ASCII column of a row: `0x20`–`0x7e` as themselves, every other byte
 /// as `.`, a byte not read yet as `·`.
 pub fn ascii_column(bytes: &[Option<u8>]) -> String {
+    ascii_column_with(bytes, '·')
+}
+
+/// As [`ascii_column`], with `missing` for a byte not read.
+fn ascii_column_with(bytes: &[Option<u8>], missing: char) -> String {
     bytes
         .iter()
         .map(|b| match b {
             Some(b @ 0x20..=0x7e) => char::from(*b),
             Some(_) => '.',
-            None => '·',
+            None => missing,
         })
         .collect()
 }
 
-/// The hex column of a row: two groups of 8, `··` for a byte not read yet.
-fn hex_column(bytes: &[Option<u8>]) -> String {
+/// The hex column of a row: two groups of 8, `missing` for a byte not read
+/// (`··` while it loads, `--` when its read failed).
+fn hex_column(bytes: &[Option<u8>], missing: &str) -> String {
     let mut out = String::with_capacity(HEX_CHARS);
     for (i, b) in bytes.iter().enumerate() {
         if i > 0 {
@@ -376,7 +423,7 @@ fn hex_column(bytes: &[Option<u8>]) -> String {
         }
         match b {
             Some(b) => out.push_str(&format!("{b:02x}")),
-            None => out.push_str("··"),
+            None => out.push_str(missing),
         }
     }
     out
@@ -475,15 +522,66 @@ impl HexView {
     }
 
     /// A page the source read. A page past the end is dropped, and one
-    /// longer than a page (or than the file) is cut.
+    /// longer than a page (or than the file) is cut. One shorter than that
+    /// (`HEX_PAGE`, or exactly what is left for the last page) counts as a
+    /// failed read ("Short read").
     pub fn page_arrived(&mut self, page: u64, mut bytes: Vec<u8>) {
         if self.memory.is_some() || page >= self.total.div_ceil(HEX_PAGE) {
             return;
         }
         let left = self.total - page * HEX_PAGE;
-        bytes.truncate(left.min(HEX_PAGE) as usize);
+        let expected = left.min(HEX_PAGE);
+        if (bytes.len() as u64) < expected {
+            self.page_failed(page, "Short read");
+            return;
+        }
+        bytes.truncate(expected as usize);
         self.feed_copy(page, &bytes);
         self.pages.insert(page, bytes);
+    }
+
+    /// The source couldn't read `page`: its rows say so under the view with
+    /// a Retry button, and a Copy waiting for it ends with the reason.
+    pub fn page_failed(&mut self, page: u64, reason: &'static str) {
+        if self.memory.is_some() || page >= self.total.div_ceil(HEX_PAGE) {
+            return;
+        }
+        self.pages.fail(page, reason);
+        if self
+            .copy
+            .pending
+            .as_ref()
+            .is_some_and(|c| pages_of(&c.range).contains(&page))
+        {
+            self.copy.pending = None;
+            self.copy.note = Some((self.failed_text(page, reason), true));
+        }
+    }
+
+    /// "Couldn't read bytes at 0x...: <reason>".
+    fn failed_text(&self, page: u64, reason: &str) -> String {
+        let width = offset_digits(self.total);
+        format!(
+            "Couldn't read bytes at 0x{:0width$x}: {reason}",
+            page.saturating_mul(HEX_PAGE)
+        )
+    }
+
+    /// The middle of the Retry button for `page`, if it was drawn.
+    fn retry_pos(&self, page: u64) -> Option<Pos2> {
+        self.drawn
+            .retry
+            .iter()
+            .find(|(p, _)| *p == page)
+            .map(|(_, r)| r.center())
+    }
+
+    /// A Copy in flight, or one ready, no longer belongs to the selection.
+    fn drop_copy(&mut self) {
+        if self.copy.pending.take().is_some() || self.copy.ready.take().is_some() {
+            self.copy.note = None;
+        }
+        self.copy.ready_for = None;
     }
 
     /// Hits of the running search, in order; `done` when it ended, `more`
@@ -526,6 +624,7 @@ impl HexView {
     }
 
     fn select(&mut self, offset: u64, len: u64) {
+        self.drop_copy();
         if self.total == 0 {
             self.cursor = 0;
             self.anchor = 0;
@@ -544,6 +643,9 @@ impl HexView {
     fn move_cursor(&mut self, to: u64, extend: bool) {
         if self.total == 0 {
             return;
+        }
+        if to.min(self.total - 1) != self.cursor || !extend {
+            self.drop_copy();
         }
         let to = to.min(self.total - 1);
         if !extend {
@@ -722,6 +824,7 @@ impl HexView {
         }
         let mut pending = PendingCopy {
             range: range.clone(),
+            cursor: self.cursor,
             kind,
             parts: BTreeMap::new(),
         };
@@ -742,6 +845,8 @@ impl HexView {
             return finish_copy(&pending).map(Some);
         }
         for page in missing {
+            // A Copy asks again for a page whose read failed.
+            self.pages.clear_failed(page);
             if self.pages.wants(page) {
                 src.request_page(&self.file, page);
                 self.pages.asked(page);
@@ -769,6 +874,7 @@ impl HexView {
             self.copy.note = Some(match finish_copy(pending) {
                 Ok(text) => {
                     self.copy.ready = Some(text);
+                    self.copy.ready_for = Some((pending.range.clone(), pending.cursor));
                     (copied_note(len, kind), false)
                 }
                 Err(e) => (e.to_string(), true),
@@ -780,7 +886,12 @@ impl HexView {
     /// Draws the view; the selection's change, if any.
     pub fn show(&mut self, ui: &mut Ui, id: Id, src: &mut dyn HexSource) -> Option<HexAction> {
         let before = self.selection.clone();
-        if let Some(text) = self.copy.ready.take() {
+        let made_for = self.copy.ready_for.take();
+        if let Some(text) = self.copy.ready.take()
+            && made_for.is_some_and(|(range, cursor)| {
+                self.selection.as_ref() == Some(&range) && self.cursor == cursor
+            })
+        {
             ui.ctx().copy_text(text);
         }
         if ui.ctx().text_edit_focused() {
@@ -1000,6 +1111,13 @@ impl HexView {
         if let Some(y) = offset {
             area = area.vertical_scroll_offset(y);
         }
+        // Room under the rows for a line per failed page shown last pass.
+        let failed_before = self.failed_shown(&self.drawn.rows);
+        if !failed_before.is_empty() {
+            let line = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let room = ui.available_height() - failed_before.len() as f32 * line;
+            area = area.max_height(room.max(row_h));
+        }
         let mut drawn = Vec::new();
         let mut pressed = false;
         let out = ui
@@ -1013,7 +1131,7 @@ impl HexView {
                             ui.interact(rect, id.with(("row", row)), Sense::click_and_drag());
                         pressed |= resp.is_pointer_button_down_on();
                         let start = row * ROW;
-                        let end = (start + ROW).min(self.total);
+                        let end = start.saturating_add(ROW).min(self.total);
                         if self.memory.is_none() {
                             for page in [start / HEX_PAGE, (end - 1) / HEX_PAGE] {
                                 if self.pages.wants(page) {
@@ -1024,6 +1142,10 @@ impl HexView {
                         }
                         let bytes: Vec<Option<u8>> =
                             (start..end).map(|at| self.byte_at(at)).collect();
+                        // A row lies in one page (`HEX_PAGE` is a multiple of 16).
+                        let failed = self.pages.failed(start / HEX_PAGE).is_some();
+                        let (hex_missing, ascii_missing) =
+                            if failed { ("--", ' ') } else { ("··", '·') };
                         let painter = ui.painter();
                         for (i, at) in (start..end).enumerate() {
                             let hx = rect.left() + (hex_x + hex_char(i)) as f32 * cw;
@@ -1063,14 +1185,14 @@ impl HexView {
                         painter.text(
                             at_col(hex_x),
                             Align2::LEFT_CENTER,
-                            hex_column(&bytes),
+                            hex_column(&bytes, hex_missing),
                             font.clone(),
                             p.text,
                         );
                         painter.text(
                             at_col(ascii_x),
                             Align2::LEFT_CENTER,
-                            ascii_column(&bytes),
+                            ascii_column_with(&bytes, ascii_missing),
                             font.clone(),
                             p.text,
                         );
@@ -1087,11 +1209,47 @@ impl HexView {
             ascii_x,
             offset: out.state.clamped_offset().y,
             view: out.inner_rect.height(),
+            retry: Vec::new(),
         };
+        self.failed_lines(ui, src);
         if pressed {
             self.pointer_select(ui);
         }
         self.move_window(ui, rows_total, max_base);
+    }
+
+    /// The failed pages among `rows`, in order, with their reasons.
+    fn failed_shown(&self, rows: &[(u64, Rect)]) -> Vec<(u64, &'static str)> {
+        let mut out: Vec<(u64, &'static str)> = Vec::new();
+        for (row, _) in rows {
+            let page = row.saturating_mul(ROW) / HEX_PAGE;
+            if let Some(reason) = self.pages.failed(page)
+                && out.last().is_none_or(|(p, _)| *p != page)
+            {
+                out.push((page, reason));
+            }
+        }
+        out
+    }
+
+    /// A small line under the rows for each failed page shown, with Retry.
+    fn failed_lines(&mut self, ui: &mut Ui, src: &mut dyn HexSource) {
+        let warn = theme::palette_of(ui).warn_text;
+        for (page, reason) in self.failed_shown(&self.drawn.rows) {
+            let text = self.failed_text(page, reason);
+            ui.horizontal(|ui| {
+                ui.add(Label::new(RichText::new(text).small().color(warn)).wrap());
+                let retry = ui.button("Retry");
+                self.drawn.retry.push((page, retry.rect));
+                if retry.clicked() {
+                    self.pages.clear_failed(page);
+                    if self.pages.wants(page) {
+                        src.request_page(&self.file, page);
+                        self.pages.asked(page);
+                    }
+                }
+            });
+        }
     }
 
     /// The scroll offset that shows the cursor's row, moving the window
@@ -1277,6 +1435,17 @@ mod tests {
         src: &mut dyn HexSource,
         events: Vec<Event>,
     ) -> (Option<HexAction>, String) {
+        let (action, text, _) = pass_full(ctx, view, src, events);
+        (action, text)
+    }
+
+    /// As `pass`, with the texts put on the clipboard.
+    fn pass_full(
+        ctx: &egui::Context,
+        view: &mut HexView,
+        src: &mut dyn HexSource,
+        events: Vec<Event>,
+    ) -> (Option<HexAction>, String, Vec<String>) {
         let mut action = None;
         let mut input = testing::input((700.0, 400.0), events);
         input.focused = true;
@@ -1288,7 +1457,16 @@ mod tests {
         for s in &output.shapes {
             collect_text(&s.shape, &mut text);
         }
-        (action, text)
+        let copies = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        (action, text, copies)
     }
 
     fn key(k: Key, modifiers: Modifiers) -> Event {
@@ -1654,5 +1832,151 @@ mod tests {
             !shown.contains("secret") && !shown.contains("/data/local"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn failed_page_shows_reason_and_retry_requests_again() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        pass(&ctx, &mut view, &mut rec, vec![]);
+        assert_eq!(rec.pages, vec![0]);
+        view.page_failed(0, "Permission denied");
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(
+            drawn.contains("Couldn't read bytes at 0x00000000: Permission denied"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("Retry"), "{drawn}");
+        assert!(!drawn.contains("··"), "{drawn}");
+        pass(&ctx, &mut view, &mut rec, vec![]);
+        assert_eq!(
+            rec.pages,
+            vec![0],
+            "a failed page isn't asked again by itself"
+        );
+        let at = view.retry_pos(0).expect("a Retry button for page 0");
+        let [down, up] = testing::click_at(at);
+        pass(&ctx, &mut view, &mut rec, down);
+        pass(&ctx, &mut view, &mut rec, up);
+        assert_eq!(rec.pages, vec![0, 0], "Retry asks for the page again");
+        view.page_arrived(0, vec![0x41; HEX_PAGE as usize]);
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(!drawn.contains("Couldn't read"), "{drawn}");
+        assert!(drawn.contains("41 41"), "{drawn}");
+    }
+
+    #[test]
+    fn short_page_counts_as_failed() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        pass(&ctx, &mut view, &mut rec, vec![]);
+        view.page_arrived(0, vec![1; 100]);
+        assert!(!view.pages.contains(0));
+        assert_eq!(view.pages.failed(0), Some("Short read"));
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert!(
+            drawn.contains("Couldn't read bytes at 0x00000000: Short read"),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn last_page_may_be_short() {
+        let mut view = HexView::paged(file(), HEX_PAGE + 20);
+        view.page_arrived(1, vec![7; 20]);
+        assert!(view.pages.contains(1));
+        assert_eq!(view.byte_at(HEX_PAGE + 19), Some(7));
+        let mut short = HexView::paged(file(), HEX_PAGE + 20);
+        short.page_arrived(1, vec![7; 19]);
+        assert!(!short.pages.contains(1));
+        assert_eq!(short.pages.failed(1), Some("Short read"));
+    }
+
+    #[test]
+    fn copy_waiting_on_failed_page_reports_it() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 4 * HEX_PAGE);
+        view.jump_to(HEX_PAGE - 2, 4);
+        assert_eq!(view.copy_selection(CopyKind::Hex, &mut rec), Ok(None));
+        view.page_arrived(0, vec![0x11; HEX_PAGE as usize]);
+        view.page_failed(1, "No such file");
+        assert!(view.copy.pending.is_none());
+        assert_eq!(
+            view.copy.note,
+            Some((
+                "Couldn't read bytes at 0x00010000: No such file".to_string(),
+                true
+            ))
+        );
+        let (_, drawn, copies) = pass_full(&ctx, &mut view, &mut rec, vec![]);
+        assert!(drawn.contains("Couldn't read bytes at 0x00010000: No such file"));
+        assert!(copies.is_empty());
+    }
+
+    #[test]
+    fn stale_copy_never_writes_clipboard() {
+        let ctx = egui::Context::default();
+        let page = |v: &mut HexView| {
+            v.page_arrived(0, vec![0x11; HEX_PAGE as usize]);
+            v.page_arrived(1, vec![0x22; HEX_PAGE as usize]);
+        };
+        // The control: an unchanged selection is copied when its pages come.
+        let mut view = HexView::paged(file(), 4 * HEX_PAGE);
+        view.jump_to(HEX_PAGE - 2, 4);
+        assert_eq!(view.copy_selection(CopyKind::Hex, &mut NoSource), Ok(None));
+        page(&mut view);
+        let (_, _, copies) = pass_full(&ctx, &mut view, &mut NoSource, vec![]);
+        assert_eq!(copies, vec!["11 11 22 22".to_string()]);
+        // The selection changed while the pages were on their way.
+        let mut view = HexView::paged(file(), 4 * HEX_PAGE);
+        view.jump_to(HEX_PAGE - 2, 4);
+        assert_eq!(view.copy_selection(CopyKind::Hex, &mut NoSource), Ok(None));
+        view.jump_to(10, 2);
+        page(&mut view);
+        let (_, drawn, copies) = pass_full(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(copies.is_empty(), "{copies:?}");
+        assert!(!drawn.contains("Copied"), "{drawn}");
+        // The cursor moved after the pages came, before the next pass.
+        let mut view = HexView::paged(file(), 4 * HEX_PAGE);
+        view.jump_to(HEX_PAGE - 2, 4);
+        assert_eq!(view.copy_selection(CopyKind::Hex, &mut NoSource), Ok(None));
+        page(&mut view);
+        view.move_cursor(HEX_PAGE + 1, true);
+        let (_, _, copies) = pass_full(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(copies.is_empty(), "{copies:?}");
+    }
+
+    #[test]
+    fn huge_total_does_not_panic() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), u64::MAX);
+        pass(&ctx, &mut view, &mut rec, vec![]);
+        view.jump_to(u64::MAX, 1);
+        pass(&ctx, &mut view, &mut rec, vec![]);
+        let (_, drawn) = pass(&ctx, &mut view, &mut rec, vec![]);
+        assert_eq!(view.cursor, u64::MAX - 1);
+        assert!(drawn.contains("0xfffffffffffffff0"), "{drawn}");
+        let last = (u64::MAX - 1) / HEX_PAGE;
+        assert_eq!(rec.pages.last(), Some(&last));
+        view.page_arrived(last, vec![9; (u64::MAX - last * HEX_PAGE) as usize]);
+        assert_eq!(view.byte_at(u64::MAX - 1), Some(9));
+        view.keys = true;
+        pass(
+            &ctx,
+            &mut view,
+            &mut rec,
+            vec![key(Key::End, Modifiers::NONE)],
+        );
+        pass(
+            &ctx,
+            &mut view,
+            &mut rec,
+            vec![key(Key::Home, Modifiers::NONE)],
+        );
+        assert_eq!(view.cursor, 0);
     }
 }
