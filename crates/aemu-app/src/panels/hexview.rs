@@ -18,19 +18,31 @@
 //! Cmd/Ctrl+L goes to the Go to field; those keys are consumed, so they reach
 //! nothing else. The window that hosts the view keeps its keys off the device
 //! while [`HexView::has_keys`].
+//!
+//! Editing is opt-in: [`HexView::enable_editing`] turns it on for an
+//! in-memory view only (a paged view and M6's workbench stay read-only). The
+//! bytes then live in a [`HexBuf`] with our own undo. While the view has the
+//! keyboard, hex digits (hex column) or characters (ASCII column) overwrite
+//! or insert at the cursor, Delete and Backspace remove bytes, Insert switches
+//! the mode, Cmd/Ctrl+Z undoes and Shift+Cmd/Ctrl+Z or Ctrl+Y redoes; every
+//! one of those keys, and the typed text, is consumed.
+//!
+//! Under the toolbar: a collapsible Inspector (the values at the cursor) and
+//! Strings (ASCII and UTF-16 runs; a click jumps to one).
 #![expect(
     dead_code,
     reason = "the viewer (file viewer Task 16) and M6's workbench call the rest"
 )]
 
+use super::hexbuf::HexBuf;
 use crate::theme;
 use aemu_core::{
-    CopyForm, HEX_PAGE, HexFile, HexNeedle, MAX_COPY, MAX_HEX_HITS, copy_as, find_in,
-    needle_problem,
+    CopyForm, HEX_PAGE, HexFile, HexNeedle, MAX_COPY, MAX_HEX_HITS, MAX_STRING_RUNS, StringRun,
+    copy_as, find_in, inspect, needle_problem, strings_in,
 };
 use egui::{
-    Align2, Button, FontId, Id, Key, Label, Modifiers, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, TextEdit, TextStyle, Ui, scroll_area::ScrollSource, vec2,
+    Align2, Button, CollapsingHeader, Event, FontId, Grid, Id, Key, Label, Modifiers, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, TextStyle, Ui, scroll_area::ScrollSource, vec2,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -52,6 +64,11 @@ const NOT_HEX: &str = "Use hex digits like 0a, or ?? for any byte";
 const TOO_LONG: &str = "At most 256 bytes";
 const OVER_COPY: &str = "Selection is over 1 MiB";
 const NO_SELECTION: &str = "Select bytes to copy them";
+const MIN_LEN_HELP: &str = "Type a length from 2 to 64";
+const HEX_DIGITS_ONLY: &str = "Type hex digits 0–9 and a–f here";
+const ASCII_ONLY: &str = "Type characters from space to ~ here";
+/// The strings' minimum length to start with.
+const DEFAULT_MIN_LEN: usize = 4;
 
 // Columns, in characters: the offset ("0x" and its digits), a gap, the hex
 // bytes in two groups of 8, a gap, the ASCII column.
@@ -72,6 +89,13 @@ pub trait HexSource {
     fn search(&mut self, file: &HexFile, needle: &HexNeedle, from: u64);
     /// Stop the search that runs for `file`.
     fn cancel_search(&mut self, file: &HexFile);
+    /// List the strings of `file` (ASCII and UTF-16 LE, at least `min_len`
+    /// characters; the Files viewer asks `FileStrings`) and hand them, in
+    /// offset order, to [`HexView::strings_arrived`]. As with a search, after
+    /// [`HexSource::cancel_strings`] the host drops the cancelled list's runs.
+    fn strings(&mut self, file: &HexFile, min_len: usize);
+    /// Stop the strings list that runs for `file`.
+    fn cancel_strings(&mut self, file: &HexFile);
 }
 
 /// The source of an in-memory view: it never asks for anything.
@@ -81,6 +105,8 @@ impl HexSource for NoSource {
     fn request_page(&mut self, _file: &HexFile, _page: u64) {}
     fn search(&mut self, _file: &HexFile, _needle: &HexNeedle, _from: u64) {}
     fn cancel_search(&mut self, _file: &HexFile) {}
+    fn strings(&mut self, _file: &HexFile, _min_len: usize) {}
+    fn cancel_strings(&mut self, _file: &HexFile) {}
 }
 
 /// What the user did in the view this pass.
@@ -88,8 +114,134 @@ impl HexSource for NoSource {
 pub enum HexAction {
     /// The selection changed (by mouse, key or a search hit).
     Selected(Range<u64>),
-    /// The bytes were edited (editing comes with `HexBuf`).
+    /// The bytes were edited (or an edit undone or redone).
     Changed,
+}
+
+/// The column typing goes to in an editable view: the one last clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Column {
+    #[default]
+    Hex,
+    Ascii,
+}
+
+/// One editing key of a pass, in the order typed.
+enum EditKey {
+    Text(String),
+    Undo,
+    Redo,
+    Backspace,
+    Delete,
+    ToggleMode,
+}
+
+/// The Strings panel's state.
+pub struct StringsState {
+    open: bool,
+    min_text: String,
+    error: Option<&'static str>,
+    runs: Vec<StringRun>,
+    /// A list was made (or asked for) since the panel last changed.
+    listed: bool,
+    /// The list was cut at `MAX_STRING_RUNS` (or by the source's cap).
+    more: bool,
+    /// A paged list still runs.
+    running: bool,
+    /// The bytes were edited since the list was made.
+    stale: bool,
+    /// Where each string's row was drawn last pass, by offset.
+    drawn: Vec<(u64, Rect)>,
+}
+
+impl Default for StringsState {
+    fn default() -> Self {
+        StringsState {
+            open: false,
+            min_text: DEFAULT_MIN_LEN.to_string(),
+            error: None,
+            runs: Vec::new(),
+            listed: false,
+            more: false,
+            running: false,
+            stale: false,
+            drawn: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for StringsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "StringsState(open: {}, runs: {}, more: {}, running: {})",
+            self.open,
+            self.runs.len(),
+            self.more,
+            self.running
+        )
+    }
+}
+
+/// What an event does in an editable view that has the keyboard: `None`
+/// when it isn't the view's, `Some(None)` when the view takes it without an
+/// edit (a typing key's press, whose text comes as its own event, or a
+/// release).
+fn edit_key(e: &Event) -> Option<Option<EditKey>> {
+    match e {
+        Event::Text(t) => Some(Some(EditKey::Text(t.clone()))),
+        Event::Key {
+            key,
+            pressed,
+            modifiers: m,
+            ..
+        } => {
+            let command = m.command || m.mac_cmd;
+            let edit = match key {
+                Key::Z if command && m.shift => EditKey::Redo,
+                Key::Z if command => EditKey::Undo,
+                Key::Y if (command || m.ctrl) && !m.shift => EditKey::Redo,
+                Key::Insert if !command => EditKey::ToggleMode,
+                Key::Backspace if !command => EditKey::Backspace,
+                Key::Delete if !command => EditKey::Delete,
+                k if is_typing_key(*k, *m) => return Some(None),
+                _ => return None,
+            };
+            Some(pressed.then_some(edit))
+        }
+        _ => None,
+    }
+}
+
+/// Keys that type a character: with no Cmd, Ctrl or Alt they belong to an
+/// editable view that has the keyboard, never to anything behind it.
+fn is_typing_key(key: Key, mods: Modifiers) -> bool {
+    if mods.command || mods.ctrl || mods.mac_cmd || mods.alt {
+        return false;
+    }
+    key.name().chars().count() == 1
+        || matches!(
+            key,
+            Key::Space
+                | Key::Colon
+                | Key::Comma
+                | Key::Minus
+                | Key::Period
+                | Key::Plus
+                | Key::Equals
+                | Key::Semicolon
+                | Key::Backslash
+                | Key::Slash
+                | Key::Pipe
+                | Key::Questionmark
+                | Key::Exclamationmark
+                | Key::OpenBracket
+                | Key::CloseBracket
+                | Key::OpenCurlyBracket
+                | Key::CloseCurlyBracket
+                | Key::Backtick
+                | Key::Quote
+        )
 }
 
 /// How Find reads what is typed.
@@ -111,7 +263,17 @@ pub enum CopyKind {
     Hex,
     /// The bytes as UTF-8 text (invalid sequences replaced).
     Text,
+    /// One of Copy as…'s forms.
+    As(CopyForm),
 }
+
+/// Copy as…'s entries.
+const COPY_FORMS: [(CopyForm, &str); 4] = [
+    (CopyForm::Hex, "Hex"),
+    (CopyForm::Base64, "Base64"),
+    (CopyForm::CArray, "C array"),
+    (CopyForm::PythonBytes, "Python bytes"),
+];
 
 struct CachedPage {
     index: u64,
@@ -368,6 +530,18 @@ pub struct HexView {
     /// A scroll offset to set next pass (after the window moved).
     pending_offset: Option<f32>,
     drawn: Drawn,
+    /// The bytes being edited (`memory` moves here when editing is on).
+    edit: Option<HexBuf>,
+    /// Typing inserts instead of overwriting.
+    insert_mode: bool,
+    /// Where typing goes.
+    column: Column,
+    /// The cursor's byte has its high nibble typed; the low one is next.
+    low_nibble: bool,
+    /// Why the last key couldn't edit.
+    edit_note: Option<&'static str>,
+    inspector_open: bool,
+    strings: StringsState,
 }
 
 impl fmt::Debug for HexView {
@@ -383,6 +557,9 @@ impl fmt::Debug for HexView {
             .field("search", &self.search)
             .field("copy", &self.copy)
             .field("keys", &self.keys)
+            .field("edit", &self.edit)
+            .field("insert_mode", &self.insert_mode)
+            .field("strings", &self.strings)
             .finish()
     }
 }
@@ -458,13 +635,17 @@ fn copy_text(bytes: &[u8], kind: CopyKind) -> Result<String, &'static str> {
     match kind {
         CopyKind::Hex => copy_as(bytes, CopyForm::Hex).map_err(|_| OVER_COPY),
         CopyKind::Text => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        CopyKind::As(form) => copy_as(bytes, form).map_err(|_| OVER_COPY),
     }
 }
 
 fn copied_note(len: u64, kind: CopyKind) -> String {
     let what = match kind {
-        CopyKind::Hex => "hex",
+        CopyKind::Hex | CopyKind::As(CopyForm::Hex) => "hex",
         CopyKind::Text => "text",
+        CopyKind::As(CopyForm::Base64) => "Base64",
+        CopyKind::As(CopyForm::CArray) => "a C array",
+        CopyKind::As(CopyForm::PythonBytes) => "Python bytes",
     };
     match len {
         1 => format!("Copied 1 byte as {what}"),
@@ -511,6 +692,13 @@ impl HexView {
             base_row: 0,
             pending_offset: None,
             drawn: Drawn::default(),
+            edit: None,
+            insert_mode: false,
+            column: Column::Hex,
+            low_nibble: false,
+            edit_note: None,
+            inspector_open: false,
+            strings: StringsState::default(),
         }
     }
 
@@ -521,12 +709,64 @@ impl HexView {
         view
     }
 
+    /// Lets the user edit the bytes. Only an in-memory view can be edited;
+    /// for a paged view this does nothing (M6's workbench never calls it).
+    pub fn enable_editing(&mut self) {
+        if let Some(bytes) = self.memory.take() {
+            self.edit = Some(HexBuf::new(bytes));
+        }
+    }
+
+    /// Editing is on.
+    pub fn is_editable(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// The bytes were edited since they were opened or marked saved.
+    pub fn is_dirty(&self) -> bool {
+        self.edit.as_ref().is_some_and(HexBuf::is_dirty)
+    }
+
+    /// The edited bytes, when editing is on.
+    pub fn edited_bytes(&self) -> Option<&[u8]> {
+        self.edit.as_ref().map(HexBuf::bytes)
+    }
+
+    /// The bytes as they are now were saved: no longer dirty.
+    pub fn mark_saved(&mut self) {
+        if let Some(buf) = &mut self.edit {
+            buf.mark_saved();
+        }
+    }
+
+    /// The whole file, for an in-memory view (edited or not).
+    fn local(&self) -> Option<&[u8]> {
+        match &self.edit {
+            Some(buf) => Some(buf.bytes()),
+            None => self.memory.as_deref(),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        self.memory.is_some() || self.edit.is_some()
+    }
+
+    /// The last place the cursor can stand: the last byte, or just past it
+    /// in an editable view (to append). `None` for an empty read-only view.
+    fn last_pos(&self) -> Option<u64> {
+        if self.is_editable() {
+            Some(self.total)
+        } else {
+            self.total.checked_sub(1)
+        }
+    }
+
     /// A page the source read. A page past the end is dropped, and one
     /// longer than a page (or than the file) is cut. One shorter than that
     /// (`HEX_PAGE`, or exactly what is left for the last page) counts as a
     /// failed read ("Short read").
     pub fn page_arrived(&mut self, page: u64, mut bytes: Vec<u8>) {
-        if self.memory.is_some() || page >= self.total.div_ceil(HEX_PAGE) {
+        if self.is_local() || page >= self.total.div_ceil(HEX_PAGE) {
             return;
         }
         let left = self.total - page * HEX_PAGE;
@@ -543,7 +783,7 @@ impl HexView {
     /// The source couldn't read `page`: its rows say so under the view with
     /// a Retry button, and a Copy waiting for it ends with the reason.
     pub fn page_failed(&mut self, page: u64, reason: &'static str) {
-        if self.memory.is_some() || page >= self.total.div_ceil(HEX_PAGE) {
+        if self.is_local() || page >= self.total.div_ceil(HEX_PAGE) {
             return;
         }
         self.pages.fail(page, reason);
@@ -606,6 +846,77 @@ impl HexView {
         }
     }
 
+    /// Strings of the running list, in offset order; `done` when it ended,
+    /// `more` when the source cut it. Ignored when no list runs. At most
+    /// `MAX_STRING_RUNS` are kept.
+    pub fn strings_arrived(&mut self, runs: Vec<StringRun>, done: bool, more: bool) {
+        if !self.strings.running {
+            return;
+        }
+        let total = self.total;
+        let room = MAX_STRING_RUNS.saturating_sub(self.strings.runs.len());
+        let mut fresh: Vec<StringRun> = runs.into_iter().filter(|r| r.offset < total).collect();
+        if fresh.len() > room {
+            fresh.truncate(room);
+            self.strings.more = true;
+        }
+        self.strings.runs.append(&mut fresh);
+        self.strings.more |= more;
+        if done {
+            self.strings.running = false;
+        }
+    }
+
+    /// Lists the strings with the minimum length typed (clamped to 2–64):
+    /// here for an in-memory view, through the source for a paged one
+    /// (stopping a list that still runs).
+    pub fn list_strings(&mut self, src: &mut dyn HexSource) {
+        let min = match parse_min_len(&self.strings.min_text) {
+            Ok(n) => n,
+            Err(e) => {
+                self.strings.error = Some(e);
+                return;
+            }
+        };
+        self.strings.error = None;
+        self.strings.min_text = min.to_string();
+        self.stop_strings(src);
+        self.strings.runs.clear();
+        self.strings.more = false;
+        self.strings.stale = false;
+        self.strings.listed = true;
+        let mut runs = Vec::new();
+        let cut = self
+            .local()
+            .map(|bytes| strings_in(bytes, 0, min, &mut runs, MAX_STRING_RUNS));
+        match cut {
+            Some(cut) => {
+                self.strings.runs = runs;
+                self.strings.more = cut;
+            }
+            None => {
+                src.strings(&self.file, min);
+                self.strings.running = true;
+            }
+        }
+    }
+
+    fn stop_strings(&mut self, src: &mut dyn HexSource) {
+        if self.strings.running {
+            src.cancel_strings(&self.file);
+            self.strings.running = false;
+        }
+    }
+
+    /// The middle of the drawn row of the string at `offset`.
+    fn string_pos(&self, offset: u64) -> Option<Pos2> {
+        self.strings
+            .drawn
+            .iter()
+            .find(|(o, _)| *o == offset)
+            .map(|(_, r)| r.center())
+    }
+
     /// Moves the cursor to `offset` (clamped to the file) and selects `len`
     /// bytes from there (none for 0), scrolled into view.
     pub fn jump_to(&mut self, offset: u64, len: u64) {
@@ -625,43 +936,59 @@ impl HexView {
 
     fn select(&mut self, offset: u64, len: u64) {
         self.drop_copy();
-        if self.total == 0 {
+        self.low_nibble = false;
+        let Some(last) = self.last_pos() else {
             self.cursor = 0;
             self.anchor = 0;
             self.selection = None;
             return;
-        }
-        let at = offset.min(self.total - 1);
+        };
+        let at = offset.min(last);
         self.cursor = at;
         self.anchor = at;
-        self.selection = (len > 0).then(|| at..at.saturating_add(len).min(self.total));
+        self.selection =
+            (len > 0 && at < self.total).then(|| at..at.saturating_add(len).min(self.total));
         self.reveal = true;
     }
 
     /// Moves the cursor to `to`; `extend` selects from the anchor to it,
     /// otherwise the byte at `to` alone is selected.
     fn move_cursor(&mut self, to: u64, extend: bool) {
-        if self.total == 0 {
+        let Some(last) = self.last_pos() else {
             return;
-        }
-        if to.min(self.total - 1) != self.cursor || !extend {
+        };
+        let to = to.min(last);
+        if to != self.cursor || !extend {
             self.drop_copy();
         }
-        let to = to.min(self.total - 1);
+        self.low_nibble = false;
         if !extend {
             self.anchor = to;
         }
         let (lo, hi) = (self.anchor.min(to), self.anchor.max(to));
-        self.selection = Some(lo..hi + 1);
+        // The place after the last byte (editable views) selects nothing.
+        let end = hi.saturating_add(1).min(self.total);
+        self.selection = (lo < end).then_some(lo..end);
         self.cursor = to;
         self.search.current = None;
+    }
+
+    /// Puts the cursor on `at` after an edit (keeping the nibble state),
+    /// selecting that byte, scrolled into view.
+    fn place(&mut self, at: u64) {
+        let at = at.min(self.last_pos().unwrap_or(0));
+        self.cursor = at;
+        self.anchor = at;
+        self.selection = (at < self.total).then(|| at..at + 1);
+        self.search.current = None;
+        self.reveal = true;
     }
 
     fn byte_at(&mut self, at: u64) -> Option<u8> {
         if at >= self.total {
             return None;
         }
-        if let Some(bytes) = &self.memory {
+        if let Some(bytes) = self.local() {
             return bytes.get(usize::try_from(at).ok()?).copied();
         }
         let page = self.pages.get(at / HEX_PAGE)?;
@@ -677,8 +1004,9 @@ impl HexView {
         Some(Pos2::new(x, rect.center().y))
     }
 
-    /// The byte under `pos`, from the rows drawn last pass (clamped to them).
-    fn byte_under(&self, pos: Pos2) -> Option<u64> {
+    /// The byte under `pos`, from the rows drawn last pass (clamped to them),
+    /// and its column.
+    fn byte_under(&self, pos: Pos2) -> Option<(u64, Column)> {
         let d = &self.drawn;
         let (first, last) = (d.rows.first()?, d.rows.last()?);
         let (row, rect) = d
@@ -700,7 +1028,12 @@ impl HexView {
             0
         };
         let at = row * ROW + (i as u64).min(ROW - 1);
-        Some(at.min(self.total.saturating_sub(1)))
+        let column = if col >= d.ascii_x {
+            Column::Ascii
+        } else {
+            Column::Hex
+        };
+        Some((at.min(self.last_pos().unwrap_or(0)), column))
     }
 
     /// Runs Find with what is typed: here for an in-memory view, through
@@ -720,8 +1053,10 @@ impl HexView {
         self.search.hits.clear();
         self.search.more = false;
         self.search.current = None;
-        if let Some(bytes) = &self.memory {
-            let (hits, more) = find_in(bytes, &needle, MAX_HEX_HITS);
+        let local = self
+            .local()
+            .map(|bytes| find_in(bytes, &needle, MAX_HEX_HITS));
+        if let Some((hits, more)) = local {
             self.search.hits = hits;
             self.search.more = more;
             self.search.running = false;
@@ -816,7 +1151,7 @@ impl HexView {
         if range.end - range.start > MAX_COPY as u64 {
             return Err(OVER_COPY);
         }
-        if let Some(bytes) = &self.memory {
+        if let Some(bytes) = self.local() {
             let from = usize::try_from(range.start).map_err(|_| OVER_COPY)?;
             let to = usize::try_from(range.end).map_err(|_| OVER_COPY)?;
             let part = bytes.get(from..to).ok_or(NO_SELECTION)?;
@@ -883,9 +1218,11 @@ impl HexView {
         }
     }
 
-    /// Draws the view; the selection's change, if any.
+    /// Draws the view; `Changed` when the bytes were edited this pass,
+    /// otherwise the selection's change, if any.
     pub fn show(&mut self, ui: &mut Ui, id: Id, src: &mut dyn HexSource) -> Option<HexAction> {
         let before = self.selection.clone();
+        let version = self.edit.as_ref().map(HexBuf::version);
         let made_for = self.copy.ready_for.take();
         if let Some(text) = self.copy.ready.take()
             && made_for.is_some_and(|(range, cursor)| {
@@ -902,10 +1239,150 @@ impl HexView {
         }
         self.toolbar(ui, id, src);
         self.notes(ui);
+        self.inspector(ui, id);
+        self.strings_panel(ui, id, src);
         self.rows(ui, id, src);
+        if self.edit.as_ref().map(HexBuf::version) != version {
+            return Some(HexAction::Changed);
+        }
         match &self.selection {
             Some(r) if self.selection != before => Some(HexAction::Selected(r.clone())),
             _ => None,
+        }
+    }
+
+    /// Applies the editing keys of this pass, in order.
+    fn apply_edits(&mut self, keys: Vec<EditKey>) {
+        for key in keys {
+            let Some(buf) = &mut self.edit else {
+                return;
+            };
+            let before = buf.version();
+            let result = match key {
+                EditKey::Undo => {
+                    if let Some(at) = buf.undo() {
+                        self.low_nibble = false;
+                        self.after_edit(at as u64);
+                    }
+                    Ok(())
+                }
+                EditKey::Redo => {
+                    if let Some(at) = buf.redo() {
+                        self.low_nibble = false;
+                        self.after_edit(at as u64);
+                    }
+                    Ok(())
+                }
+                EditKey::ToggleMode => {
+                    self.insert_mode = !self.insert_mode;
+                    self.low_nibble = false;
+                    Ok(())
+                }
+                EditKey::Backspace => {
+                    self.delete_key(true);
+                    Ok(())
+                }
+                EditKey::Delete => {
+                    self.delete_key(false);
+                    Ok(())
+                }
+                EditKey::Text(text) => text.chars().try_for_each(|c| self.type_char(c)),
+            };
+            match result {
+                Ok(()) => {
+                    if self.edit.as_ref().map(HexBuf::version) != Some(before) {
+                        self.edit_note = None;
+                    }
+                }
+                Err(e) => self.edit_note = Some(e),
+            }
+        }
+    }
+
+    /// The bytes changed: the size, the old hits and copies, a strings list
+    /// made before; the cursor goes to `at`.
+    fn after_edit(&mut self, at: u64) {
+        if let Some(buf) = &self.edit {
+            self.total = buf.bytes().len() as u64;
+        }
+        self.search.hits.clear();
+        self.search.needle = None;
+        self.search.more = false;
+        self.drop_copy();
+        if self.strings.listed {
+            self.strings.stale = true;
+        }
+        self.place(at);
+    }
+
+    /// One typed character at the cursor.
+    fn type_char(&mut self, c: char) -> Result<(), &'static str> {
+        let at = self.cursor;
+        let insert = self.insert_mode;
+        let low = self.low_nibble;
+        let Some(buf) = &mut self.edit else {
+            return Ok(());
+        };
+        let i = usize::try_from(at).map_err(|_| super::hexbuf::GROW_REFUSED)?;
+        match self.column {
+            Column::Hex => {
+                let Some(d) = c.to_digit(16) else {
+                    return Err(HEX_DIGITS_ONLY);
+                };
+                let d = d as u8;
+                if low {
+                    buf.overwrite_nibble(i, false, d)?;
+                    self.low_nibble = false;
+                    self.after_edit(at + 1);
+                } else {
+                    if insert {
+                        buf.insert(i, &[d << 4])?;
+                    } else {
+                        buf.overwrite_nibble(i, true, d)?;
+                    }
+                    self.after_edit(at);
+                    self.low_nibble = true;
+                }
+            }
+            Column::Ascii => {
+                if !(' '..='~').contains(&c) {
+                    return Err(ASCII_ONLY);
+                }
+                if insert {
+                    buf.insert(i, &[c as u8])?;
+                } else {
+                    buf.overwrite_byte(i, c as u8)?;
+                }
+                self.low_nibble = false;
+                self.after_edit(at + 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete or Backspace: a selection of more than one byte goes;
+    /// otherwise the byte at the cursor (Delete) or before it (Backspace).
+    fn delete_key(&mut self, back: bool) {
+        let cursor = self.cursor;
+        let range = match self.selection.clone() {
+            Some(r) if r.end - r.start > 1 => r,
+            _ if back => match cursor.checked_sub(1) {
+                Some(b) => b..cursor,
+                None => return,
+            },
+            _ => cursor..cursor.saturating_add(1),
+        };
+        let (Ok(from), Ok(to)) = (usize::try_from(range.start), usize::try_from(range.end)) else {
+            return;
+        };
+        let Some(buf) = &mut self.edit else {
+            return;
+        };
+        let before = buf.version();
+        buf.delete(from..to);
+        if buf.version() != before {
+            self.low_nibble = false;
+            self.after_edit(range.start);
         }
     }
 
@@ -940,6 +1417,8 @@ impl HexView {
             (Key::End, Step::End),
         ];
         let mut moves = Vec::new();
+        let mut edits = Vec::new();
+        let editing = self.is_editable();
         let (goto, escape) = ui.input_mut(|i| {
             let goto = i.consume_key(Modifiers::COMMAND, Key::L);
             let escape = i.consume_key(Modifiers::NONE, Key::Escape);
@@ -950,10 +1429,20 @@ impl HexView {
                     moves.extend(std::iter::repeat_n((step, extend), n));
                 }
             }
+            if editing {
+                i.events.retain(|e| match edit_key(e) {
+                    Some(Some(k)) => {
+                        edits.push(k);
+                        false
+                    }
+                    Some(None) => false,
+                    None => true,
+                });
+            }
             (goto, escape)
         });
         for (step, extend) in moves {
-            let last = self.total.saturating_sub(1);
+            let last = self.last_pos().unwrap_or(0);
             let to = match step {
                 Step::Back(n) => self.cursor.saturating_sub(n),
                 Step::On(n) => self.cursor.saturating_add(n).min(last),
@@ -963,6 +1452,7 @@ impl HexView {
             self.move_cursor(to, extend);
             self.reveal = true;
         }
+        self.apply_edits(edits);
         if goto {
             ui.memory_mut(|m| m.request_focus(goto_field_id(id)));
         }
@@ -1040,6 +1530,40 @@ impl HexView {
                     ui.ctx().copy_text(text);
                 }
             }
+            ui.add_enabled_ui(can_copy, |ui| {
+                ui.menu_button("Copy as…", |ui| {
+                    for (form, label) in COPY_FORMS {
+                        if ui.button(label).clicked() {
+                            if let Ok(Some(text)) = self.copy_selection(CopyKind::As(form), src) {
+                                ui.ctx().copy_text(text);
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if self.is_editable() {
+                ui.separator();
+                for (insert, label) in [(false, "Overwrite"), (true, "Insert")] {
+                    if ui
+                        .selectable_label(self.insert_mode == insert, label)
+                        .clicked()
+                    {
+                        self.insert_mode = insert;
+                        self.low_nibble = false;
+                    }
+                }
+                let (undo, redo) = self
+                    .edit
+                    .as_ref()
+                    .map_or((false, false), |b| (b.can_undo(), b.can_redo()));
+                if ui.add_enabled(undo, Button::new("Undo")).clicked() {
+                    self.apply_edits(vec![EditKey::Undo]);
+                }
+                if ui.add_enabled(redo, Button::new("Redo")).clicked() {
+                    self.apply_edits(vec![EditKey::Redo]);
+                }
+            }
         });
     }
 
@@ -1055,6 +1579,25 @@ impl HexView {
         }
         if let Some(e) = self.search.error {
             note(ui, e, true);
+        }
+        if let Some(e) = self.edit_note {
+            note(ui, e, true);
+        }
+        if self.is_editable() {
+            let mode = if self.insert_mode {
+                "Insert"
+            } else {
+                "Overwrite"
+            };
+            let column = match self.column {
+                Column::Hex => "hex digits go to the hex column",
+                Column::Ascii => "characters go to the ASCII column",
+            };
+            note(
+                ui,
+                &format!("{mode}: {column} (click the other column to switch)"),
+                false,
+            );
         }
         let can_copy = self.selection.as_ref().is_some_and(|r| r.start < r.end);
         match &self.copy.note {
@@ -1078,8 +1621,146 @@ impl HexView {
         note(ui, &place, false);
     }
 
+    /// The collapsible Inspector: the values of the bytes at the cursor.
+    fn inspector(&mut self, ui: &mut Ui, id: Id) {
+        let muted = theme::palette_of(ui).muted;
+        let open = self.inspector_open;
+        let out = CollapsingHeader::new("Inspector")
+            .id_salt(id.with("inspector"))
+            .open(Some(open))
+            .show(ui, |ui| {
+                let at = self.cursor;
+                let bytes: Vec<u8> = (at..at.saturating_add(8))
+                    .map_while(|a| self.byte_at(a))
+                    .collect();
+                let values = inspect(&bytes);
+                Grid::new(id.with("inspector-grid"))
+                    .num_columns(6)
+                    .spacing([12.0, 2.0])
+                    .show(ui, |ui| {
+                        for (i, (name, value)) in values.rows.iter().enumerate() {
+                            ui.label(RichText::new(*name).small().color(muted));
+                            ui.label(RichText::new(value).monospace());
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                let note = format!(
+                    "At 0x{at:x}; LE is little endian, BE big endian; Unix time reads LE; — means too few bytes are there"
+                );
+                ui.add(Label::new(RichText::new(note).small().color(muted)).wrap());
+            });
+        if out.header_response.clicked() {
+            self.inspector_open = !open;
+        }
+    }
+
+    /// The collapsible Strings panel: the minimum length, List strings or
+    /// Stop, and the runs with their offsets; a click on one selects it.
+    fn strings_panel(&mut self, ui: &mut Ui, id: Id, src: &mut dyn HexSource) {
+        let p = theme::palette_of(ui);
+        let open = self.strings.open;
+        let mut jump = None;
+        let mut drawn = Vec::new();
+        let out = CollapsingHeader::new("Strings")
+            .id_salt(id.with("strings"))
+            .open(Some(open))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Minimum length");
+                    let field = ui.add(
+                        TextEdit::singleline(&mut self.strings.min_text)
+                            .id(id.with("strings-min"))
+                            .desired_width(40.0),
+                    );
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if self.strings.running {
+                        if ui.button("Stop").clicked() {
+                            self.stop_strings(src);
+                        }
+                    } else if ui.button("List strings").clicked() || enter {
+                        self.list_strings(src);
+                    }
+                });
+                let small = |ui: &mut Ui, text: &str, problem: bool| {
+                    let color = if problem { p.warn_text } else { p.muted };
+                    ui.add(Label::new(RichText::new(text).small().color(color)).wrap());
+                };
+                small(
+                    ui,
+                    "ASCII and UTF-16 runs at least this long (2 to 64 characters); click one to select it",
+                    false,
+                );
+                if let Some(e) = self.strings.error {
+                    small(ui, e, true);
+                }
+                if self.strings.listed {
+                    let n = self.strings.runs.len() as u64;
+                    let mut status = match n {
+                        1 => "1 string".to_string(),
+                        n => format!("{} strings", grouped(n)),
+                    };
+                    if self.strings.running {
+                        status.push_str(" so far");
+                    }
+                    small(ui, &status, false);
+                }
+                if self.strings.more {
+                    let cut = format!(
+                        "Showing the first {} strings; the rest were left out",
+                        grouped(MAX_STRING_RUNS as u64)
+                    );
+                    small(ui, &cut, true);
+                }
+                if self.strings.stale {
+                    small(
+                        ui,
+                        "The bytes changed since this list was made; list again",
+                        true,
+                    );
+                }
+                if self.strings.runs.is_empty() {
+                    return;
+                }
+                let width = offset_digits(self.total);
+                let row_h = ui.text_style_height(&TextStyle::Monospace) + 4.0;
+                ScrollArea::vertical()
+                    .id_salt(id.with("strings-list"))
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_h, self.strings.runs.len(), |ui, range| {
+                        for run in self.strings.runs.get(range).unwrap_or_default() {
+                            let kind = if run.utf16 { "UTF-16" } else { "ASCII " };
+                            let more = if run.cut { "…" } else { "" };
+                            let text = format!(
+                                "0x{:0width$x}  {kind}  {}{more}",
+                                run.offset, run.text
+                            );
+                            let resp = ui.add(
+                                Label::new(RichText::new(text).monospace())
+                                    .truncate()
+                                    .sense(Sense::click()),
+                            );
+                            drawn.push((run.offset, resp.rect));
+                            if resp.clicked() {
+                                let unit = if run.utf16 { 2 } else { 1 };
+                                jump = Some((run.offset, run.text.chars().count() as u64 * unit));
+                            }
+                        }
+                    });
+            });
+        if out.header_response.clicked() {
+            self.strings.open = !open;
+        }
+        self.strings.drawn = drawn;
+        if let Some((offset, len)) = jump {
+            self.jump_to(offset, len);
+        }
+    }
+
     fn rows(&mut self, ui: &mut Ui, id: Id, src: &mut dyn HexSource) {
-        if self.total == 0 {
+        if self.total == 0 && !self.is_editable() {
             let muted = theme::palette_of(ui).muted;
             ui.label(RichText::new("This file is empty.").color(muted));
             return;
@@ -1087,7 +1768,9 @@ impl HexView {
         let font: FontId = TextStyle::Monospace.resolve(ui.style());
         let (cw, line_h) = ui.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
         let row_h = (line_h + 2.0).round();
-        let rows_total = self.total.div_ceil(ROW);
+        // An editable view has a place after the last byte, to append.
+        let slots = self.total + u64::from(self.is_editable());
+        let rows_total = slots.div_ceil(ROW);
         let max_base = rows_total.saturating_sub(WINDOW_ROWS);
         self.base_row = self.base_row.min(max_base);
         let mut offset = self.pending_offset.take();
@@ -1103,7 +1786,16 @@ impl HexView {
 
         let p = theme::palette_of(ui);
         let sel_fill = ui.visuals().selection.bg_fill;
-        let cursor_stroke = Stroke::new(1.0, p.accent);
+        let thin = Stroke::new(1.0, p.accent);
+        let thick = Stroke::new(2.0, p.accent);
+        // In an editable view the column typing goes to has the thick
+        // cursor, and only the low digit once the high one was typed.
+        let (hex_stroke, ascii_stroke) = match (self.is_editable(), self.column) {
+            (true, Column::Hex) => (thick, thin),
+            (true, Column::Ascii) => (thin, thick),
+            (false, _) => (thin, thin),
+        };
+        let low_nibble = self.low_nibble;
         let mut area = ScrollArea::both()
             .id_salt(id.with("rows"))
             .auto_shrink([false, false])
@@ -1132,7 +1824,7 @@ impl HexView {
                         pressed |= resp.is_pointer_button_down_on();
                         let start = row * ROW;
                         let end = start.saturating_add(ROW).min(self.total);
-                        if self.memory.is_none() {
+                        if !self.is_local() {
                             for page in [start / HEX_PAGE, (end - 1) / HEX_PAGE] {
                                 if self.pages.wants(page) {
                                     src.request_page(&self.file, page);
@@ -1147,7 +1839,8 @@ impl HexView {
                         let (hex_missing, ascii_missing) =
                             if failed { ("--", ' ') } else { ("··", '·') };
                         let painter = ui.painter();
-                        for (i, at) in (start..end).enumerate() {
+                        let cells_end = start.saturating_add(ROW).min(slots);
+                        for (i, at) in (start..cells_end).enumerate() {
                             let hx = rect.left() + (hex_x + hex_char(i)) as f32 * cw;
                             let ax = rect.left() + (ascii_x + i) as f32 * cw;
                             let cells = [
@@ -1163,13 +1856,14 @@ impl HexView {
                                 }
                             }
                             if at == self.cursor {
-                                for c in cells {
-                                    painter.rect_stroke(
-                                        c,
-                                        0.0,
-                                        cursor_stroke,
-                                        egui::StrokeKind::Inside,
-                                    );
+                                let [mut hex_cell, ascii_cell] = cells;
+                                if low_nibble {
+                                    hex_cell.min.x += cw;
+                                }
+                                for (c, stroke) in
+                                    [(hex_cell, hex_stroke), (ascii_cell, ascii_stroke)]
+                                {
+                                    painter.rect_stroke(c, 0.0, stroke, egui::StrokeKind::Inside);
                                 }
                             }
                         }
@@ -1284,11 +1978,12 @@ impl HexView {
                 i.modifiers.shift,
             )
         });
-        let Some(at) = pos.and_then(|p| self.byte_under(p)) else {
+        let Some((at, column)) = pos.and_then(|p| self.byte_under(p)) else {
             return;
         };
         if pressed {
             self.keys = true;
+            self.column = column;
             self.move_cursor(at, shift);
         } else {
             self.move_cursor(at, true);
@@ -1326,6 +2021,16 @@ fn finish_copy(pending: &PendingCopy) -> Result<String, &'static str> {
         return Err("Part of the selection couldn't be read");
     }
     copy_text(&bytes, pending.kind)
+}
+
+/// The strings' minimum length typed: digits, clamped to 2–64 (so a huge
+/// number is 64).
+pub fn parse_min_len(text: &str) -> Result<usize, &'static str> {
+    let t = text.trim();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+        return Err(MIN_LEN_HELP);
+    }
+    Ok(t.parse::<u64>().map_or(64, |n| n.clamp(2, 64) as usize))
 }
 
 /// An offset typed into Go to: `0x` and hex digits, or decimal digits;
@@ -1382,6 +2087,7 @@ pub fn parse_needle(text: &str, mode: NeedleMode) -> Result<HexNeedle, &'static 
 mod tests {
     use super::*;
     use crate::panels::table::testing;
+    use aemu_core::EDIT_CAP;
     use egui::{Event, Key, Modifiers, epaint::Shape};
 
     /// A source that records what the view asked for.
@@ -1390,6 +2096,8 @@ mod tests {
         pages: Vec<u64>,
         searches: Vec<u64>,
         cancels: usize,
+        strings: Vec<usize>,
+        strings_cancels: usize,
     }
 
     impl HexSource for Recorder {
@@ -1402,11 +2110,21 @@ mod tests {
         fn cancel_search(&mut self, _file: &HexFile) {
             self.cancels += 1;
         }
+        fn strings(&mut self, _file: &HexFile, min_len: usize) {
+            self.strings.push(min_len);
+        }
+        fn cancel_strings(&mut self, _file: &HexFile) {
+            self.strings_cancels += 1;
+        }
     }
 
     impl Recorder {
         fn calls(&self) -> usize {
-            self.pages.len() + self.searches.len() + self.cancels
+            self.pages.len()
+                + self.searches.len()
+                + self.cancels
+                + self.strings.len()
+                + self.strings_cancels
         }
     }
 
@@ -1978,5 +2696,332 @@ mod tests {
             vec![key(Key::Home, Modifiers::NONE)],
         );
         assert_eq!(view.cursor, 0);
+    }
+
+    /// The events of typing `text`: a key press (for letters and digits)
+    /// and the text, as a platform sends them.
+    fn typed(text: &str) -> Vec<Event> {
+        let mut out = Vec::new();
+        for c in text.chars() {
+            if let Some(k) = Key::from_name(&c.to_ascii_uppercase().to_string()) {
+                out.push(key(k, Modifiers::NONE));
+            }
+            out.push(Event::Text(c.to_string()));
+        }
+        out
+    }
+
+    /// An editable in-memory view of `bytes` that has the keyboard, the
+    /// cursor on byte 0 of the hex column.
+    fn editing(bytes: Vec<u8>) -> HexView {
+        let mut view = HexView::in_memory(file(), bytes);
+        view.enable_editing();
+        view.keys = true;
+        view
+    }
+
+    fn edited(view: &HexView) -> &[u8] {
+        view.edit.as_ref().expect("editing is on").bytes()
+    }
+
+    #[test]
+    fn paged_view_cannot_edit() {
+        let ctx = egui::Context::default();
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), 3 * HEX_PAGE);
+        view.enable_editing();
+        assert!(!view.is_editable());
+        view.page_arrived(0, vec![0; HEX_PAGE as usize]);
+        view.keys = true;
+        let (action, drawn) = pass(&ctx, &mut view, &mut rec, typed("a"));
+        assert_eq!(action, None);
+        assert_eq!(view.byte_at(0), Some(0));
+        assert!(!drawn.contains("Overwrite"), "{drawn}");
+        // An in-memory view is read-only until editing is turned on.
+        let mut view = HexView::in_memory(file(), vec![0; 4]);
+        view.keys = true;
+        let (action, drawn) = pass(&ctx, &mut view, &mut NoSource, typed("a"));
+        assert_eq!(action, None);
+        assert_eq!(view.byte_at(0), Some(0));
+        assert!(!drawn.contains("Overwrite"), "{drawn}");
+    }
+
+    #[test]
+    fn edit_marks_changed_action() {
+        let ctx = egui::Context::default();
+        let mut view = HexView::in_memory(file(), vec![0; 32]);
+        view.enable_editing();
+        assert!(view.is_editable());
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(
+            drawn.contains("Overwrite") && drawn.contains("Insert"),
+            "{drawn}"
+        );
+        let at = view.byte_pos(0).expect("byte 0 is drawn");
+        let [down, up] = testing::click_at(at);
+        pass(&ctx, &mut view, &mut NoSource, down);
+        pass(&ctx, &mut view, &mut NoSource, up);
+        assert!(view.has_keys());
+        // The typed key and its text go to the view, nowhere else.
+        let mut left = Vec::new();
+        let mut action = None;
+        let mut input = testing::input((700.0, 400.0), typed("a"));
+        input.focused = true;
+        let mut output = ctx.run_ui(input, |ui| {
+            action = view.show(ui, Id::unique("hex"), &mut NoSource);
+            left = ui.input(|i| i.events.clone());
+        });
+        output.textures_delta.clear();
+        assert!(left.is_empty(), "the typing was consumed: {left:?}");
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(edited(&view)[0], 0xa0);
+        assert_eq!(view.cursor, 0, "the low nibble is next");
+        let (action, _) = pass(&ctx, &mut view, &mut NoSource, typed("b"));
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(edited(&view)[0], 0xab);
+        assert_eq!(view.cursor, 1);
+        assert!(view.is_dirty());
+        // A key that isn't a hex digit changes nothing.
+        let (action, _) = pass(&ctx, &mut view, &mut NoSource, typed("g"));
+        assert_eq!(action, None);
+        // Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z.
+        let (action, _) = pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::Z, Modifiers::COMMAND)],
+        );
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(edited(&view)[0], 0xa0);
+        let (action, _) = pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)],
+        );
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(edited(&view)[0], 0xab);
+        // The ASCII column takes characters.
+        view.column = Column::Ascii;
+        view.jump_to(4, 1);
+        let (action, _) = pass(&ctx, &mut view, &mut NoSource, typed("Hi"));
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(&edited(&view)[4..6], b"Hi");
+        assert_eq!(view.cursor, 6);
+        // Backspace and Delete remove bytes.
+        let (action, _) = pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::Backspace, Modifiers::NONE)],
+        );
+        assert_eq!(action, Some(HexAction::Changed));
+        assert_eq!(edited(&view).len(), 31);
+        assert_eq!(view.cursor, 5);
+        view.jump_to(0, 4);
+        pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::Delete, Modifiers::NONE)],
+        );
+        assert_eq!(edited(&view).len(), 27, "the selection went");
+        assert_eq!(view.total, 27);
+        assert_eq!(&edited(&view)[0..1], b"H");
+    }
+
+    #[test]
+    fn insert_mode_shifts_offsets_in_the_view() {
+        let ctx = egui::Context::default();
+        let mut view = editing(b"abcdef".to_vec());
+        view.search.mode = NeedleMode::Text;
+        view.search.text = "cd".into();
+        view.find(&mut NoSource);
+        assert_eq!(view.search.hits, vec![2]);
+        view.insert_mode = true;
+        view.column = Column::Ascii;
+        view.jump_to(2, 1);
+        pass(&ctx, &mut view, &mut NoSource, typed("Z"));
+        assert_eq!(edited(&view), b"abZcdef");
+        assert_eq!((view.cursor, view.total), (3, 7));
+        assert!(view.search.hits.is_empty(), "old hits no longer fit");
+        // Hex digits in insert mode: a new byte, then its low nibble.
+        view.column = Column::Hex;
+        pass(&ctx, &mut view, &mut NoSource, typed("4"));
+        assert_eq!(edited(&view), b"abZ@cdef");
+        pass(&ctx, &mut view, &mut NoSource, typed("1"));
+        assert_eq!(edited(&view), b"abZAcdef");
+        assert_eq!(view.cursor, 4);
+        // The cursor can stand after the last byte, to append.
+        pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::End, Modifiers::NONE)],
+        );
+        assert_eq!(view.cursor, 8);
+        view.column = Column::Ascii;
+        pass(&ctx, &mut view, &mut NoSource, typed("!"));
+        assert_eq!(edited(&view), b"abZAcdef!");
+        // Insert toggles the mode.
+        pass(
+            &ctx,
+            &mut view,
+            &mut NoSource,
+            vec![key(Key::Insert, Modifiers::NONE)],
+        );
+        assert!(!view.insert_mode);
+    }
+
+    #[test]
+    fn growth_past_4_mib_refused_with_note() {
+        let ctx = egui::Context::default();
+        let mut view = editing(vec![0; EDIT_CAP]);
+        view.insert_mode = true;
+        let (action, drawn) = pass(&ctx, &mut view, &mut NoSource, typed("a"));
+        assert_eq!(action, None);
+        assert!(
+            drawn.contains("Files over 4 MiB can't grow here"),
+            "{drawn}"
+        );
+        assert_eq!(view.total, EDIT_CAP as u64);
+        assert!(!view.is_dirty());
+    }
+
+    #[test]
+    fn inspector_shows_cursor_values() {
+        let ctx = egui::Context::default();
+        let mut view = HexView::in_memory(file(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("Inspector"), "{drawn}");
+        assert!(!drawn.contains("int16 LE"), "closed at first: {drawn}");
+        view.inspector_open = true;
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("int16 LE"), "{drawn}");
+        assert!(drawn.contains("513"), "{drawn}");
+        assert!(drawn.contains("16909060"), "{drawn}");
+        view.jump_to(1, 1);
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("770"), "{drawn}");
+        // A paged view with the page not in shows dashes, not old values.
+        let mut paged = HexView::paged(file(), 3 * HEX_PAGE);
+        paged.inspector_open = true;
+        let (_, drawn) = pass(&ctx, &mut paged, &mut Recorder::default(), vec![]);
+        assert!(
+            drawn.contains("int16 LE") && drawn.contains('\u{2014}'),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn copy_as_python() {
+        let ctx = egui::Context::default();
+        let mut view = HexView::in_memory(file(), b"\x00A\xff".to_vec());
+        view.jump_to(0, 3);
+        assert_eq!(
+            view.copy_selection(CopyKind::As(CopyForm::PythonBytes), &mut NoSource),
+            Ok(Some("b'\\x00\\x41\\xff'".to_string()))
+        );
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("Copied 3 bytes as Python bytes"), "{drawn}");
+        assert!(drawn.contains("Copy as…"), "{drawn}");
+        assert_eq!(
+            view.copy_selection(CopyKind::As(CopyForm::CArray), &mut NoSource),
+            Ok(Some("{ 0x00, 0x41, 0xff }".to_string()))
+        );
+        assert_eq!(
+            view.copy_selection(CopyKind::As(CopyForm::Base64), &mut NoSource),
+            Ok(Some("AEH/".to_string()))
+        );
+        // A paged view copies the form once the pages are in.
+        let mut paged = HexView::paged(file(), 2 * HEX_PAGE);
+        paged.jump_to(HEX_PAGE - 1, 2);
+        assert_eq!(
+            paged.copy_selection(CopyKind::As(CopyForm::PythonBytes), &mut NoSource),
+            Ok(None)
+        );
+        paged.page_arrived(0, vec![0x11; HEX_PAGE as usize]);
+        paged.page_arrived(1, vec![0x22; HEX_PAGE as usize]);
+        assert_eq!(paged.copy.ready.as_deref(), Some("b'\\x11\\x22'"));
+    }
+
+    #[test]
+    fn strings_jump_on_click() {
+        let ctx = egui::Context::default();
+        let mut bytes = vec![0u8; 64];
+        bytes[0x20..0x2b].copy_from_slice(b"hello world");
+        let mut view = HexView::in_memory(file(), bytes);
+        view.strings.open = true;
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("List strings"), "{drawn}");
+        view.list_strings(&mut NoSource);
+        let (_, drawn) = pass(&ctx, &mut view, &mut NoSource, vec![]);
+        assert!(drawn.contains("hello world"), "{drawn}");
+        assert!(drawn.contains("0x00000020"), "{drawn}");
+        let at = view.string_pos(0x20).expect("the string's row is drawn");
+        let [down, up] = testing::click_at(at);
+        pass(&ctx, &mut view, &mut NoSource, down);
+        let (action, _) = pass(&ctx, &mut view, &mut NoSource, up);
+        assert_eq!(action, Some(HexAction::Selected(0x20..0x2b)));
+        assert_eq!(view.cursor, 0x20);
+
+        // A paged view asks its source and takes the runs it answers.
+        let mut rec = Recorder::default();
+        let mut paged = HexView::paged(file(), 3 * HEX_PAGE);
+        paged.strings.open = true;
+        paged.list_strings(&mut rec);
+        assert_eq!(rec.strings, vec![4]);
+        let run = StringRun {
+            offset: HEX_PAGE + 3,
+            utf16: true,
+            text: "wide".into(),
+            cut: false,
+        };
+        paged.strings_arrived(vec![run], false, false);
+        let (_, drawn) = pass(&ctx, &mut paged, &mut rec, vec![]);
+        assert!(drawn.contains("wide") && drawn.contains("Stop"), "{drawn}");
+        paged.strings_arrived(Vec::new(), true, true);
+        let (_, drawn) = pass(&ctx, &mut paged, &mut rec, vec![]);
+        assert!(drawn.contains("50 000"), "the cut says so: {drawn}");
+        let at = paged.string_pos(HEX_PAGE + 3).expect("drawn");
+        let [down, up] = testing::click_at(at);
+        pass(&ctx, &mut paged, &mut rec, down);
+        pass(&ctx, &mut paged, &mut rec, up);
+        assert_eq!(paged.selection, Some(HEX_PAGE + 3..HEX_PAGE + 11));
+        // Runs that come when no list was asked for are dropped.
+        paged.strings_arrived(
+            vec![StringRun {
+                offset: 1,
+                utf16: false,
+                text: "late".into(),
+                cut: false,
+            }],
+            true,
+            false,
+        );
+        assert_eq!(paged.strings.runs.len(), 1);
+    }
+
+    #[test]
+    fn strings_min_length_bounds() {
+        assert_eq!(parse_min_len("1"), Ok(2));
+        assert_eq!(parse_min_len("99"), Ok(64));
+        assert_eq!(parse_min_len(" 8 "), Ok(8));
+        assert_eq!(parse_min_len("99999999999999999999999"), Ok(64));
+        assert!(parse_min_len("").is_err());
+        assert!(parse_min_len("abc").is_err());
+        let mut rec = Recorder::default();
+        let mut view = HexView::paged(file(), HEX_PAGE);
+        view.strings.min_text = "1".into();
+        view.list_strings(&mut rec);
+        view.strings.min_text = "99".into();
+        view.list_strings(&mut rec);
+        assert_eq!(rec.strings, vec![2, 64]);
+        assert_eq!(rec.strings_cancels, 1, "a new list stops the one running");
+        assert_eq!(view.strings.min_text, "64");
+        view.strings.min_text = "x".into();
+        view.list_strings(&mut rec);
+        assert_eq!(rec.strings, vec![2, 64]);
+        assert!(view.strings.error.is_some());
     }
 }
