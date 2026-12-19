@@ -27,6 +27,7 @@ pub mod finding_explain;
 pub mod findings;
 pub mod frida;
 pub mod h2tab;
+pub mod hexview;
 pub mod highlight;
 pub mod highlights;
 pub mod imagepreview;
