@@ -1299,6 +1299,53 @@ mod tests {
         }
     }
 
+    fn renames(out: &[Command]) -> Vec<(&str, &str)> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd:
+                        aemu_core::ToolCommand::FileOp(aemu_core::FileOpRequest::Rename {
+                            path,
+                            new_name,
+                        }),
+                    ..
+                } => Some((path.as_str(), new_name.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Names are compared without case (storage may not tell "b" from
+    /// "B"), as T1's paste conflicts are.
+    #[test]
+    fn rename_to_case_variant_of_other_name_refused() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", listing(&["a.txt", "B.txt"]));
+        let mut out = vec![];
+        v.apply("d", super::RowAction::Rename("a.txt".into()), &mut out);
+        v.apply("d", super::RowAction::RenameTo("b.txt".into()), &mut out);
+        assert!(renames(&out).is_empty(), "{out:?}");
+        let edit = v.rename.as_ref().expect("the field stays open");
+        assert_eq!(edit.taken.as_deref(), Some("b.txt"));
+        assert_eq!(
+            super::name_taken_text("b.txt"),
+            "An item named b.txt is already in this folder."
+        );
+    }
+
+    #[test]
+    fn rename_own_case_change_allowed() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", listing(&["a.txt", "B.txt"]));
+        let mut out = vec![];
+        v.apply("d", super::RowAction::Rename("a.txt".into()), &mut out);
+        v.apply("d", super::RowAction::RenameTo("A.txt".into()), &mut out);
+        assert_eq!(renames(&out), [("/sdcard/a.txt", "A.txt")]);
+        assert!(v.rename.is_none());
+    }
+
     #[test]
     fn hostile_names_are_drawn_plain_in_the_list() {
         let mut v = FilesView::default();

@@ -724,11 +724,17 @@ impl FilesView {
             }
             RowAction::RenameTo(new_name) => {
                 // A name already in the folder is refused before anything
-                // is sent; the field stays open and says so.
-                let taken = self
-                    .listing
-                    .as_ref()
-                    .is_some_and(|l| l.entries.iter().any(|e| e.name == new_name));
+                // is sent; the field stays open and says so. Names are
+                // compared without case (storage may not tell them apart,
+                // as T1's paste conflicts rule), and the item's own entry
+                // doesn't count, so "a.txt" may become "A.txt".
+                let own = self.rename.as_ref().map(|e| e.name.as_str());
+                let wanted = new_name.to_lowercase();
+                let taken = self.listing.as_ref().is_some_and(|l| {
+                    l.entries
+                        .iter()
+                        .any(|e| Some(e.name.as_str()) != own && e.name.to_lowercase() == wanted)
+                });
                 if taken {
                     if let Some(edit) = self.rename.as_mut() {
                         edit.taken = Some(new_name);
