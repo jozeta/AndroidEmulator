@@ -59,6 +59,11 @@ const EDIT_TRIGGER_DEPTH: i32 = 32;
 /// object's SQL; user SQL is still refused past [`MAX_SQL_LEN`] before it
 /// reaches SQLite.
 pub const EDIT_SQL_LENGTH: i32 = 1 << 20;
+/// The edit mode's `SQLITE_LIMIT_VDBE_OP`: far above what a real app's
+/// statements and triggers compile to, far below SQLite's default, so a
+/// compile bomb (which the time limit can't stop while preparing) ends
+/// sooner.
+pub const EDIT_VDBE_OP: i32 = 25_000_000;
 /// Why a database whose schema holds longer SQL isn't opened for editing.
 pub const SCHEMA_TOO_LONG: &str =
     "An object in this database's schema is longer than 1 MiB of SQL, so it can't be edited here.";
@@ -280,8 +285,8 @@ impl Database {
     /// - triggers may nest [`EDIT_TRIGGER_DEPTH`] deep;
     /// - SQL may be up to [`EDIT_SQL_LENGTH`];
     /// - the limits that bind the schema's parse (expression depth, columns,
-    ///   function arguments, compound selects, program size) stay at SQLite's
-    ///   defaults.
+    ///   function arguments, compound selects) stay at SQLite's defaults;
+    /// - a compiled program may have up to [`EDIT_VDBE_OP`] operations.
     ///
     /// A hot `-journal` beside it is rolled back as it opens; one that names
     /// a super-journal is refused.
@@ -437,7 +442,9 @@ impl Database {
         // still held to `MAX_SQL_LEN` before it reaches SQLite. (Preparing
         // the box's SQL under the read limits would also compile the
         // schema's triggers and views under them, refusing edits the app
-        // itself makes, so it isn't done.)
+        // itself makes, so it isn't done.) The program size gets a fixed
+        // edit cap instead of SQLite's default, so a compile bomb (which the
+        // time limit can't stop) ends sooner.
         if !edit {
             for (limit, value) in [
                 (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
@@ -448,6 +455,10 @@ impl Database {
             ] {
                 db.conn.set_limit(limit, value).map_err(open_err)?;
             }
+        } else {
+            db.conn
+                .set_limit(Limit::SQLITE_LIMIT_VDBE_OP, EDIT_VDBE_OP)
+                .map_err(open_err)?;
         }
         Ok(db)
     }

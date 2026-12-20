@@ -159,8 +159,8 @@ pub fn leading_keyword(sql: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{
-        CELL_FILE_CAP, Cell, Database, EDIT_SQL_LENGTH, Fail, OpenMode, QUERY_TIMEOUT,
-        SCHEMA_TOO_LONG, SUPER_JOURNAL, SUPER_JOURNAL_MAGIC, SqlError,
+        CELL_FILE_CAP, Cell, Database, EDIT_SQL_LENGTH, EDIT_VDBE_OP, Fail, OpenMode,
+        QUERY_TIMEOUT, SCHEMA_TOO_LONG, SUPER_JOURNAL, SUPER_JOURNAL_MAGIC, SqlError,
     };
     use rusqlite::limits::Limit;
     use std::path::{Path, PathBuf};
@@ -598,7 +598,6 @@ mod tests {
             Limit::SQLITE_LIMIT_COLUMN,
             Limit::SQLITE_LIMIT_FUNCTION_ARG,
             Limit::SQLITE_LIMIT_COMPOUND_SELECT,
-            Limit::SQLITE_LIMIT_VDBE_OP,
         ] {
             assert_eq!(
                 db.conn.limit(limit).unwrap(),
@@ -627,6 +626,42 @@ mod tests {
         // User SQL keeps the text cap.
         let long = format!("SELECT '{}'", "x".repeat(crate::MAX_SQL_LEN));
         assert_eq!(db.query(&long), Err(SqlError::TooLong));
+    }
+
+    /// A chain of views, each reading the one below twice, compiles to a
+    /// program that doubles with every level; preparing can't be stopped by
+    /// the time limit, so the program size cap ends it.
+    #[test]
+    fn compile_bomb_stops_at_edit_program_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        assert_eq!(
+            db.conn.limit(Limit::SQLITE_LIMIT_VDBE_OP).unwrap(),
+            EDIT_VDBE_OP
+        );
+        let terms: Vec<String> = (0..400).map(|i| format!("a*{i}")).collect();
+        db.query(&format!(
+            "CREATE VIEW v0 AS SELECT {} AS a FROM t",
+            terms.join("+")
+        ))
+        .unwrap();
+        for level in 1..=15 {
+            let below = level - 1;
+            db.query(&format!(
+                "CREATE VIEW v{level} AS SELECT a FROM v{below} UNION ALL SELECT a FROM v{below}"
+            ))
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let r = db.query("SELECT count(*) FROM v15");
+        assert!(r.is_err(), "{r:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // The connection still works afterwards.
+        assert_eq!(
+            db.query("SELECT count(*) FROM v2").unwrap().rows,
+            vec![vec![Cell::Int(4)]]
+        );
     }
 
     #[test]
