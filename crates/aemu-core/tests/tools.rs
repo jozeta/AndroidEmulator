@@ -5080,6 +5080,23 @@ fn plan_refuses_two_apps() {
     h.quit(true);
 }
 
+/// A check the device couldn't answer comes back on the plan itself (a
+/// refusal the question shows), never as a generic failure another tool's
+/// question could mistake for its own.
+#[test]
+fn plan_check_failure_answers_as_refusal() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'sh' '/sdcard/b' 'a'\"*", "").exit(1)]);
+    let id = h.running(DeviceKind::Research);
+    let (existing, refusal) = paste_plan(&mut h, &id, &["/sdcard/x/a"], "/sdcard/b");
+    assert!(existing.is_empty());
+    assert_eq!(
+        refusal.as_deref(),
+        Some("Couldn't check the folder. Try again in a moment.")
+    );
+    h.quit(true);
+}
+
 #[test]
 fn plan_refuses_too_many_items() {
     let mut h = Harness::new();

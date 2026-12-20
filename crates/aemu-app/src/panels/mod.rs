@@ -1101,8 +1101,6 @@ impl Tools {
         match update {
             ToolUpdate::Failed(e) => {
                 self.adb.clipboard.failed();
-                // A paste check that failed: its question goes.
-                self.files.paste_failed();
                 self.frida.tool_failed();
                 self.set_notice(Message::error(e));
             }

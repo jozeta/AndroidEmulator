@@ -757,8 +757,13 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
         .then(|| TWO_APPS.to_owned())
 }
 
+/// The refusal of a paste whose check the device couldn't answer.
+pub const PASTE_CHECK_FAILED: &str = "Couldn't check the folder. Try again in a moment.";
+
 /// Answers `PastePlan`: the names that already exist in `dest`, or why the
-/// paste can't be done. Nothing is changed.
+/// paste can't be done. Nothing is changed. Every failure, the check's
+/// own included, comes back on the plan as its refusal (never as a generic
+/// `Failed`, which carries no request and would be anyone's).
 pub(crate) async fn paste_plan(
     core: &SharedCore,
     id: &str,
@@ -766,13 +771,16 @@ pub(crate) async fn paste_plan(
     dest: String,
     mode: PasteMode,
 ) -> Result<ToolUpdate, UserError> {
-    let t = target(core, id).await?;
     let plan = |existing: Vec<String>, refusal: Option<String>| ToolUpdate::PastePlan {
         dest: dest.clone(),
         mode,
         items: items.clone(),
         existing,
         refusal,
+    };
+    let t = match target(core, id).await {
+        Ok(t) => t,
+        Err(e) => return Ok(plan(Vec::new(), Some(e.title))),
     };
     if let Some(reason) = paste_precheck(&t, &items, &dest) {
         return Ok(plan(Vec::new(), Some(reason)));
@@ -786,11 +794,7 @@ pub(crate) async fn paste_plan(
         Ok(existing) => Ok(plan(existing, None)),
         Err(e) => match paste_refusal(&e) {
             Some(reason) => Ok(plan(Vec::new(), Some(reason))),
-            None => Err(uerr(
-                "Couldn't check the folder",
-                "Try again in a moment.",
-                e.to_string(),
-            )),
+            None => Ok(plan(Vec::new(), Some(PASTE_CHECK_FAILED.to_owned()))),
         },
     }
 }

@@ -4315,6 +4315,35 @@ mod tests {
         );
     }
 
+    /// ⌘X marks for a move (its paths on the host clipboard, so the ⌘V
+    /// that follows arrives as a Paste); the ⌘V asks to move, and nothing
+    /// reaches the device.
+    #[test]
+    fn cmd_x_then_cmd_v_in_the_files_list_asks_to_move() {
+        let ctx = Context::default();
+        let (w, wide) = files_listed(&ctx);
+        lock(&w.state)
+            .tools
+            .files
+            .nav
+            .click(2, egui::Modifiers::NONE);
+        let (out, _) = pass_in(&ctx, &w, vec![egui::Event::Cut], 1.3, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        let events = vec![egui::Event::Paste("/sdcard/b.txt".into())];
+        let (out, _) = pass_in(&ctx, &w, events, 1.4, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::PastePlan { dest, items, mode: aemu_core::PasteMode::Move },
+                    ..
+                } if dest == "/sdcard" && items == &["/sdcard/b.txt".to_owned()]
+            )),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn files_dropped_without_paths_say_so() {
         let ctx = Context::default();

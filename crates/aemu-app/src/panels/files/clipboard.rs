@@ -1,7 +1,8 @@
 //! Cut, Copy and Paste of device files (plan decisions 7 and 8). Cut and
-//! Copy mark the selected items in this window (never across devices); ⌘C
-//! (and the menu's Copy) also puts their paths on the host clipboard as
-//! plain text, one per line. Paste asks the device first (`PastePlan`:
+//! Copy mark the selected items in this window (never across devices); both
+//! (keys and menu) also put their paths on the host clipboard as plain
+//! text, one per line (the ⌘V that follows a ⌘X needs text there to reach
+//! the app at all). Paste asks the device first (`PastePlan`:
 //! which names exist, or why it can't be done), then a confirm names the
 //! items, the folder and what would be replaced; nothing is written before
 //! the click. A move's marks are gone once its paste is sent, and every
@@ -106,8 +107,8 @@ fn verb(mode: PasteMode) -> &'static str {
 }
 
 impl FilesView {
-    /// Marks `names` (entries of the folder on show) for a Paste; a Copy
-    /// also puts their paths on the host clipboard, one per line.
+    /// Marks `names` (entries of the folder on show) for a Paste, and puts
+    /// their paths on the host clipboard, one per line.
     pub(super) fn mark_items(
         &mut self,
         ctx: &egui::Context,
@@ -119,10 +120,10 @@ impl FilesView {
             return;
         }
         let items: Vec<String> = names.iter().map(|n| join(&self.shown, n)).collect();
-        if mode == PasteMode::Copy {
-            // The user's own copy: the paths as they are, plain text.
-            ctx.copy_text(items.join("\n"));
-        }
+        // The user's own Cut or Copy: the paths as they are, plain text.
+        // (On a Cut too, so the host clipboard holds text and the ⌘V that
+        // follows reaches the app.)
+        ctx.copy_text(items.join("\n"));
         let n = items.len();
         let noun = if n == 1 { "item" } else { "items" };
         self.list_note = Some(match mode {
@@ -247,18 +248,6 @@ impl FilesView {
                 existing: existing.to_vec(),
             },
         };
-    }
-
-    /// A tool failed: a paste still being checked is dropped (the notice
-    /// says why).
-    pub fn paste_failed(&mut self) {
-        if self
-            .paste
-            .as_ref()
-            .is_some_and(|a| a.step == PasteStep::Checking)
-        {
-            self.paste = None;
-        }
     }
 
     /// The paste question: "Copy 2 items to …?" with the items named and
@@ -438,7 +427,11 @@ mod tests {
         let (mut v, ctx) = two_selected();
         let (out, copied) = pass_copied(&ctx, &mut v, key_with(Key::X, Modifiers::COMMAND));
         assert!(tools_of(&out).is_empty(), "Cut only marks: {out:?}");
-        assert_eq!(copied, None, "Cut leaves the host clipboard alone");
+        assert_eq!(
+            copied.as_deref(),
+            Some("/sdcard/a.log\n/sdcard/b.txt"),
+            "the paths are on the host clipboard, so the ⌘V that follows arrives"
+        );
         let clip = v.clipboard.as_ref().expect("marked");
         assert_eq!(clip.mode, PasteMode::Move);
         assert_eq!(clip.items, two_items());
@@ -496,6 +489,70 @@ mod tests {
         v.nav.click(0, Modifiers::NONE);
         let (_, copied) = pass_copied(&ctx, &mut v, vec![egui::Event::Copy]);
         assert_eq!(copied, None);
+    }
+
+    #[test]
+    fn cut_shortcut_also_copies_paths_text() {
+        let (mut v, ctx) = two_selected();
+        let (_, copied) = pass_copied(&ctx, &mut v, vec![egui::Event::Cut]);
+        assert_eq!(copied.as_deref(), Some("/sdcard/a.log\n/sdcard/b.txt"));
+        assert_eq!(v.clipboard.as_ref().map(|c| c.mode), Some(PasteMode::Move));
+        // The key itself does the same.
+        v.nav.click(1, Modifiers::NONE);
+        let (_, copied) = pass_copied(&ctx, &mut v, key_with(Key::X, Modifiers::COMMAND));
+        assert_eq!(copied.as_deref(), Some("/sdcard/alpha"));
+        assert_eq!(v.clipboard.as_ref().map(|c| c.mode), Some(PasteMode::Move));
+    }
+
+    #[test]
+    fn other_tool_failure_keeps_pending_paste() {
+        use aemu_core::{ToolUpdate, UserError};
+        let mut t = crate::panels::Tools {
+            files: mixed_view(),
+            ..Default::default()
+        };
+        let ctx = settled(&mut t.files);
+        t.files.nav.click(3, Modifiers::NONE);
+        t.files.nav.click(4, Modifiers::COMMAND);
+        pass(&ctx, &mut t.files, vec![egui::Event::Copy]);
+        into_alpha(&ctx, &mut t.files);
+        let out = pass(&ctx, &mut t.files, vec![egui::Event::Paste("x".into())]);
+        assert_eq!(plans(&out).len(), 1);
+        // Another tool fails while the device is asked.
+        t.apply(ToolUpdate::Failed(UserError {
+            title: "Couldn't read the clipboard".into(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+        assert!(t.files.paste.is_some(), "the paste is still asked");
+        t.apply(ToolUpdate::PastePlan {
+            dest: "/sdcard/alpha".into(),
+            mode: PasteMode::Copy,
+            items: two_items(),
+            existing: vec![],
+            refusal: None,
+        });
+        assert!(has_text(
+            &ctx,
+            &mut t.files,
+            "Copy 2 items to /sdcard/alpha?"
+        ));
+        // The check's own failure comes on its answer: a refusal with Close.
+        t.files.paste = None;
+        pass(&ctx, &mut t.files, vec![egui::Event::Paste("x".into())]);
+        t.apply(ToolUpdate::PastePlan {
+            dest: "/sdcard/alpha".into(),
+            mode: PasteMode::Copy,
+            items: two_items(),
+            existing: vec![],
+            refusal: Some("Couldn't check the folder. Try again in a moment.".into()),
+        });
+        assert!(has_text(
+            &ctx,
+            &mut t.files,
+            "Couldn't check the folder. Try again in a moment."
+        ));
+        assert!(has_text(&ctx, &mut t.files, "Close"));
     }
 
     #[test]
@@ -664,13 +721,5 @@ mod tests {
         v.paste_plan("/sdcard/alpha", PasteMode::Move, &two_items(), &[], None);
         click_text(&ctx, &mut v, "Move");
         assert!(v.clipboard.is_none());
-        // A failed check drops the question (the notice says why).
-        let (mut v, ctx) = two_selected();
-        pass(&ctx, &mut v, vec![egui::Event::Copy]);
-        into_alpha(&ctx, &mut v);
-        pass(&ctx, &mut v, vec![egui::Event::Paste("x".into())]);
-        assert!(v.paste.is_some());
-        v.paste_failed();
-        assert!(v.paste.is_none());
     }
 }
