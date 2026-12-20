@@ -5,17 +5,17 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
-pub(crate) const NO_INDEX: u32 = u32::MAX;
+pub const NO_INDEX: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ProtoSpec {
+pub struct ProtoSpec {
     pub shorty: u32,
     pub ret: u32,
     pub params: Vec<u16>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TrySpec {
+pub struct TrySpec {
     pub start: u32,
     pub count: u16,
     /// Index into `CodeSpec::handlers`.
@@ -23,13 +23,13 @@ pub(crate) struct TrySpec {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct HandlerSpec {
+pub struct HandlerSpec {
     pub catches: Vec<(u32, u32)>,
     pub catch_all: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CodeSpec {
+pub struct CodeSpec {
     pub registers: u16,
     pub ins: u16,
     pub outs: u16,
@@ -44,14 +44,14 @@ pub(crate) struct CodeSpec {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MethodSpec {
+pub struct MethodSpec {
     pub method: u32,
     pub access: u32,
     pub code: Option<CodeSpec>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ClassSpec {
+pub struct ClassSpec {
     pub class: u32,
     pub access: u32,
     pub superclass: u32,
@@ -93,7 +93,7 @@ impl Default for ClassSpec {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DexSpec {
+pub struct DexSpec {
     /// 35 to 41 (written as `035` …).
     pub version: u16,
     pub strings: Vec<String>,
@@ -131,7 +131,7 @@ impl Default for DexSpec {
     }
 }
 
-pub(crate) fn uleb(mut v: u32) -> Vec<u8> {
+pub fn uleb(mut v: u32) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let b = (v & 0x7f) as u8;
@@ -144,7 +144,7 @@ pub(crate) fn uleb(mut v: u32) -> Vec<u8> {
     }
 }
 
-pub(crate) fn sleb(mut v: i32) -> Vec<u8> {
+pub fn sleb(mut v: i32) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
         let b = (v & 0x7f) as u8;
@@ -160,7 +160,7 @@ pub(crate) fn sleb(mut v: i32) -> Vec<u8> {
 
 /// MUTF-8: NUL as `C0 80`, supplementary characters as two 3-byte
 /// surrogates.
-pub(crate) fn mutf8(s: &str) -> Vec<u8> {
+pub fn mutf8(s: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for u in s.encode_utf16() {
         match u {
@@ -197,7 +197,7 @@ fn put16(v: &mut [u8], at: usize, x: u16) {
 impl DexSpec {
     /// The file, standing alone (035 to 040) or as the first file of a
     /// one-file container (041).
-    pub(crate) fn write(&self) -> Vec<u8> {
+    pub fn write(&self) -> Vec<u8> {
         let mut v = self.write_at(0);
         if self.version >= 41 {
             let n = v.len() as u32;
@@ -209,7 +209,7 @@ impl DexSpec {
     /// One logical file whose header starts at `base` in its container;
     /// every offset is from the container's start. `container_size` is left
     /// 0 for `container` to fill in.
-    pub(crate) fn write_at(&self, base: u32) -> Vec<u8> {
+    pub fn write_at(&self, base: u32) -> Vec<u8> {
         let header = if self.version >= 41 { 0x78 } else { 0x70 };
         let ns = self.strings.len();
         let nt = self.types.len();
@@ -486,7 +486,7 @@ impl DexSpec {
 
 /// A `041` container of these files, each header's `header_offset` and
 /// `container_size` set.
-pub(crate) fn container(specs: &[DexSpec]) -> Vec<u8> {
+pub fn container(specs: &[DexSpec]) -> Vec<u8> {
     let mut out = Vec::new();
     for s in specs {
         let mut s = s.clone();

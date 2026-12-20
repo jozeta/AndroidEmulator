@@ -45,6 +45,8 @@ zip = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+# The test DEX and ELF writers for the workbench tests.
+aemu-apk = { path = "../aemu-apk", features = ["test-writers"] }
 aemu-testkit = { path = "../aemu-testkit" }
 reqwest = { workspace = true }
 # Paused time for the coalescing test (a tokio feature, no new crate).

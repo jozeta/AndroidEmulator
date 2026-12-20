@@ -11,15 +11,15 @@
 use std::collections::HashMap;
 
 /// The virtual address of file offset 0.
-pub(crate) const BASE: u64 = 0x4000;
+pub const BASE: u64 = 0x4000;
 
-pub(crate) const STT_OBJECT: u8 = 1;
-pub(crate) const STT_FUNC: u8 = 2;
-pub(crate) const STB_LOCAL: u8 = 0;
-pub(crate) const STB_GLOBAL: u8 = 1;
+pub const STT_OBJECT: u8 = 1;
+pub const STT_FUNC: u8 = 2;
+pub const STB_LOCAL: u8 = 0;
+pub const STB_GLOBAL: u8 = 1;
 
 #[derive(Clone, Debug)]
-pub(crate) struct TSym {
+pub struct TSym {
     pub name: String,
     pub value: u64,
     pub size: u64,
@@ -30,7 +30,7 @@ pub(crate) struct TSym {
 
 impl TSym {
     /// A defined global function.
-    pub(crate) fn func(name: &str, value: u64, size: u64) -> TSym {
+    pub fn func(name: &str, value: u64, size: u64) -> TSym {
         TSym {
             name: name.to_string(),
             value,
@@ -42,7 +42,7 @@ impl TSym {
     }
 
     /// A defined global object.
-    pub(crate) fn object(name: &str, value: u64, size: u64) -> TSym {
+    pub fn object(name: &str, value: u64, size: u64) -> TSym {
         TSym {
             kind: STT_OBJECT,
             ..TSym::func(name, value, size)
@@ -50,7 +50,7 @@ impl TSym {
     }
 
     /// An undefined global function.
-    pub(crate) fn import(name: &str) -> TSym {
+    pub fn import(name: &str) -> TSym {
         TSym {
             shndx: 0,
             ..TSym::func(name, 0, 0)
@@ -58,7 +58,7 @@ impl TSym {
     }
 
     /// A defined local function.
-    pub(crate) fn local(name: &str, value: u64) -> TSym {
+    pub fn local(name: &str, value: u64) -> TSym {
         TSym {
             bind: STB_LOCAL,
             ..TSym::func(name, value, 4)
@@ -67,14 +67,14 @@ impl TSym {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Hash {
+pub enum Hash {
     Sysv,
     Gnu,
     None,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Spec {
+pub struct Spec {
     pub class64: bool,
     pub machine: u16,
     pub dynsyms: Vec<TSym>,
@@ -108,7 +108,7 @@ impl Default for Spec {
     }
 }
 
-pub(crate) struct Built {
+pub struct Built {
     pub bytes: Vec<u8>,
     /// Section name -> offset of its header (empty without section headers).
     pub headers: HashMap<String, usize>,
@@ -118,15 +118,15 @@ pub(crate) struct Built {
 }
 
 impl Built {
-    pub(crate) fn put_u16(&mut self, at: usize, v: u16) {
+    pub fn put_u16(&mut self, at: usize, v: u16) {
         self.bytes[at..at + 2].copy_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn put_u32(&mut self, at: usize, v: u32) {
+    pub fn put_u32(&mut self, at: usize, v: u32) {
         self.bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn put_word(&mut self, at: usize, v: u64) {
+    pub fn put_word(&mut self, at: usize, v: u64) {
         if self.class64 {
             self.bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
         } else {
@@ -135,33 +135,33 @@ impl Built {
     }
 
     /// The header offset of section `name`.
-    pub(crate) fn header(&self, name: &str) -> usize {
+    pub fn header(&self, name: &str) -> usize {
         self.headers[name]
     }
 
     /// Where `sh_link` sits in section `name`'s header.
-    pub(crate) fn link_at(&self, name: &str) -> usize {
+    pub fn link_at(&self, name: &str) -> usize {
         self.header(name) + if self.class64 { 40 } else { 24 }
     }
 
     /// Where `sh_entsize` sits in section `name`'s header.
-    pub(crate) fn entsize_at(&self, name: &str) -> usize {
+    pub fn entsize_at(&self, name: &str) -> usize {
         self.header(name) + if self.class64 { 56 } else { 36 }
     }
 
     /// Where `sh_offset` sits in section `name`'s header.
-    pub(crate) fn offset_at(&self, name: &str) -> usize {
+    pub fn offset_at(&self, name: &str) -> usize {
         self.header(name) + if self.class64 { 24 } else { 16 }
     }
 
     /// Where `sh_size` sits in section `name`'s header.
-    pub(crate) fn size_at(&self, name: &str) -> usize {
+    pub fn size_at(&self, name: &str) -> usize {
         self.header(name) + if self.class64 { 32 } else { 20 }
     }
 
     /// Where `p_offset` sits in program header `i` (0 and 1 are the two
     /// `PT_LOAD`s, 2 is `PT_DYNAMIC`).
-    pub(crate) fn poffset_at(&self, i: usize) -> usize {
+    pub fn poffset_at(&self, i: usize) -> usize {
         if self.class64 {
             64 + 56 * i + 8
         } else {
@@ -170,7 +170,7 @@ impl Built {
     }
 
     /// Where `p_filesz` sits in program header `i`.
-    pub(crate) fn pfilesz_at(&self, i: usize) -> usize {
+    pub fn pfilesz_at(&self, i: usize) -> usize {
         if self.class64 {
             64 + 56 * i + 32
         } else {
@@ -179,7 +179,7 @@ impl Built {
     }
 
     /// Where `p_flags` sits in program header `i`.
-    pub(crate) fn pflags_at(&self, i: usize) -> usize {
+    pub fn pflags_at(&self, i: usize) -> usize {
         if self.class64 {
             64 + 56 * i + 4
         } else {
@@ -188,22 +188,22 @@ impl Built {
     }
 
     /// Where `e_shentsize` sits.
-    pub(crate) fn shentsize_at(&self) -> usize {
+    pub fn shentsize_at(&self) -> usize {
         if self.class64 { 58 } else { 46 }
     }
 
     /// Where `e_shstrndx` sits.
-    pub(crate) fn shstrndx_at(&self) -> usize {
+    pub fn shstrndx_at(&self) -> usize {
         if self.class64 { 62 } else { 50 }
     }
 
     /// Where `e_shnum` sits.
-    pub(crate) fn shnum_at(&self) -> usize {
+    pub fn shnum_at(&self) -> usize {
         if self.class64 { 60 } else { 48 }
     }
 
     /// The contents of section `name`: (file offset, size).
-    pub(crate) fn blob(&self, name: &str) -> (usize, usize) {
+    pub fn blob(&self, name: &str) -> (usize, usize) {
         self.blobs[name]
     }
 }
@@ -310,7 +310,7 @@ struct Sec {
     entsize: u64,
 }
 
-pub(crate) fn build(spec: &Spec) -> Built {
+pub fn build(spec: &Spec) -> Built {
     let class64 = spec.class64;
     let mut w = W {
         out: Vec::new(),

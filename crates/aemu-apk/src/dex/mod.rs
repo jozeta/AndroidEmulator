@@ -12,8 +12,9 @@ mod model;
 mod mutf8;
 mod opcodes;
 mod smali;
-#[cfg(test)]
-pub(crate) mod testdex;
+#[cfg(any(test, feature = "test-writers"))]
+#[doc(hidden)]
+pub mod testdex;
 mod xref;
 
 pub use cfg::MAX_BLOCKS_PER_METHOD;

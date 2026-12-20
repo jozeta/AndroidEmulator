@@ -1,0 +1,1071 @@
+//! Workbench code, strings, xrefs and native requests (M6 T11).
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+
+use super::*;
+use crate::Event;
+use crate::state::SharedCore;
+use aemu_apk::testdex::{ClassSpec, CodeSpec, DexSpec, MethodSpec, ProtoSpec};
+use aemu_apk::testelf;
+use aemu_platform::AppPaths;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
+
+/// A fake AWS key id (the AWS docs' example form). secret-scan:allow
+const FAKE_KEY: &str = "AKIAIOSFODNN7EXAMPLE"; // secret-scan:allow
+
+struct Env {
+    dir: tempfile::TempDir,
+    core: SharedCore,
+    rx: Receiver<Event>,
+}
+
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path().join("data"));
+    paths.ensure_dirs().unwrap();
+    let (core, rx) = crate::test_core(paths);
+    Env { dir, core, rx }
+}
+
+// ---- a DEX built by name (as the xref tests build theirs) ----
+
+#[derive(Default)]
+struct B {
+    spec: DexSpec,
+}
+
+fn shorty_char(desc: &str) -> char {
+    match desc.chars().next().unwrap() {
+        '[' => 'L',
+        c => c,
+    }
+}
+
+impl B {
+    fn s(&mut self, text: &str) -> u32 {
+        if let Some(i) = self.spec.strings.iter().position(|x| x == text) {
+            return i as u32;
+        }
+        self.spec.strings.push(text.to_string());
+        (self.spec.strings.len() - 1) as u32
+    }
+
+    fn t(&mut self, desc: &str) -> u32 {
+        let s = self.s(desc);
+        if let Some(i) = self.spec.types.iter().position(|x| *x == s) {
+            return i as u32;
+        }
+        self.spec.types.push(s);
+        (self.spec.types.len() - 1) as u32
+    }
+
+    fn proto(&mut self, ret: &str, params: &[&str]) -> u16 {
+        let mut shorty = String::new();
+        shorty.push(shorty_char(ret));
+        for p in params {
+            shorty.push(shorty_char(p));
+        }
+        let spec = ProtoSpec {
+            shorty: self.s(&shorty),
+            ret: self.t(ret),
+            params: params.iter().map(|p| self.t(p) as u16).collect(),
+        };
+        self.spec.protos.push(spec);
+        (self.spec.protos.len() - 1) as u16
+    }
+
+    fn m(&mut self, class: &str, name: &str, ret: &str, params: &[&str]) -> u16 {
+        let c = self.t(class) as u16;
+        let p = self.proto(ret, params);
+        let n = self.s(name);
+        self.spec.methods.push((c, p, n));
+        (self.spec.methods.len() - 1) as u16
+    }
+
+    fn f(&mut self, class: &str, name: &str, ty: &str) -> u16 {
+        let c = self.t(class) as u16;
+        let t = self.t(ty) as u16;
+        let n = self.s(name);
+        self.spec.fields.push((c, t, n));
+        (self.spec.fields.len() - 1) as u16
+    }
+
+    /// A class defining `methods` (method id, instructions), each ending
+    /// in `return-void`.
+    fn class(&mut self, desc: &str, methods: Vec<(u16, Vec<u16>)>) -> usize {
+        let class = self.t(desc);
+        let mut direct: Vec<MethodSpec> = methods
+            .into_iter()
+            .map(|(m, mut insns)| {
+                insns.push(0x000e);
+                MethodSpec {
+                    method: u32::from(m),
+                    access: 1,
+                    code: Some(CodeSpec {
+                        registers: 4,
+                        ins: 0,
+                        outs: 4,
+                        insns,
+                        ..CodeSpec::default()
+                    }),
+                }
+            })
+            .collect();
+        direct.sort_by_key(|m| m.method);
+        self.spec.classes.push(ClassSpec {
+            class,
+            direct_methods: direct,
+            ..ClassSpec::default()
+        });
+        self.spec.classes.len() - 1
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.spec.write()
+    }
+}
+
+fn invoke_static(m: u16) -> Vec<u16> {
+    vec![0x0071, m, 0x0000]
+}
+
+fn const_string(s: u32) -> Vec<u16> {
+    vec![0x001a, s as u16]
+}
+
+const VERIFY: &str = "Lcom/example/app/Util;->verify(Ljava/lang/String;)Z";
+
+/// `classes.dex`: `com.example.app.Main` (run, check, third), `Util`
+/// (verify) and `com.example.net.Client` (send, plus a static field set to
+/// a string), and many strings.
+fn main_dex(extra: &[String]) -> Vec<u8> {
+    let mut b = B::default();
+    let hello = b.s("hello world");
+    let key = b.s(&format!("aws {FAKE_KEY}"));
+    let verify = b.m(
+        "Lcom/example/app/Util;",
+        "verify",
+        "Z",
+        &["Ljava/lang/String;"],
+    );
+    let run = b.m("Lcom/example/app/Main;", "run", "V", &[]);
+    let check = b.m("Lcom/example/app/Main;", "check", "Z", &[]);
+    let third = b.m("Lcom/example/app/Main;", "third", "V", &[]);
+    let send = b.m("Lcom/example/net/Client;", "send", "V", &[]);
+    let mut run_code = vec![0x0000];
+    run_code.extend(const_string(hello));
+    run_code.extend(const_string(key));
+    b.class(
+        "Lcom/example/app/Main;",
+        vec![
+            (run, run_code),
+            (check, invoke_static(verify)),
+            (third, vec![]),
+        ],
+    );
+    b.class("Lcom/example/app/Util;", vec![(verify, vec![])]);
+    let field = b.f("Lcom/example/net/Client;", "URL", "Ljava/lang/String;");
+    let url = b.s("https://static.example");
+    let c = b.class("Lcom/example/net/Client;", vec![(send, vec![])]);
+    b.spec.classes[c].static_fields = vec![(u32::from(field), 0x19)];
+    b.spec.classes[c].static_values = Some(vec![0x01, 0x17, url as u8]);
+    for s in extra {
+        b.s(s);
+    }
+    b.bytes()
+}
+
+/// `classes2.dex`: `com.other.Two` with `go`.
+fn second_dex() -> Vec<u8> {
+    let mut b = B::default();
+    let from = b.s("from two");
+    let go = b.m("Lcom/other/Two;", "go", "V", &[]);
+    b.class("Lcom/other/Two;", vec![(go, const_string(from))]);
+    b.bytes()
+}
+
+const LIB_BASE: u64 = testelf::BASE;
+
+/// An AArch64 library with three exports (one a JNI method) and strings.
+fn lib_so() -> Vec<u8> {
+    let spec = testelf::Spec {
+        dynsyms: vec![
+            testelf::TSym::func("fn_a", LIB_BASE + 0x100, 16),
+            testelf::TSym::func("Java_com_example_app_Main_nativeCall", LIB_BASE + 0x110, 8),
+            testelf::TSym::object("table", LIB_BASE + 0x118, 8),
+            testelf::TSym::import("strlen"),
+        ],
+        rodata: b"zzz native text\0second native\0".to_vec(),
+        ..testelf::Spec::default()
+    };
+    testelf::build(&spec).bytes
+}
+
+fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in files {
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(false);
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn app_apk(extra: &[String]) -> Vec<u8> {
+    zip_bytes(&[
+        ("classes.dex", &main_dex(extra)),
+        ("classes2.dex", &second_dex()),
+        ("lib/arm64-v8a/libfoo.so", &lib_so()),
+    ])
+}
+
+fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// The next workbench update for `request`, within 30 s.
+fn next_for(rx: &Receiver<Event>, request: u64) -> WorkbenchUpdate {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Event::Workbench {
+                request: r, update, ..
+            }) if r == request => return update,
+            Ok(_) => {}
+            Err(e) => panic!("no workbench update for request {request}: {e}"),
+        }
+    }
+}
+
+/// The answer to `request` and how many `Progress` notes came first.
+fn answer_counting(rx: &Receiver<Event>, request: u64) -> (WorkbenchUpdate, usize) {
+    let mut progress = 0;
+    loop {
+        match next_for(rx, request) {
+            WorkbenchUpdate::Progress(_) => progress += 1,
+            other => return (other, progress),
+        }
+    }
+}
+
+fn answer(rx: &Receiver<Event>, request: u64) -> WorkbenchUpdate {
+    answer_counting(rx, request).0
+}
+
+/// Opens `bytes` as a local APK: the session and its APK label.
+async fn open(env: &Env, bytes: &[u8], request: u64) -> (WorkbenchId, String) {
+    let path = write_file(env.dir.path(), &format!("in-{request}.apk"), bytes);
+    run(
+        &env.core,
+        WorkbenchCommand::Open {
+            source: WorkbenchSource::File(path),
+            request,
+        },
+    )
+    .await;
+    loop {
+        let (id, update) = match env.rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::Workbench {
+                id,
+                request: r,
+                update,
+            } if r == request => (id, update),
+            _ => continue,
+        };
+        match update {
+            WorkbenchUpdate::Progress(_) => {}
+            WorkbenchUpdate::Opened { apks, .. } => return (id, apks[0].clone()),
+            other => panic!("not opened: {other:?}"),
+        }
+    }
+}
+
+async fn ask(env: &Env, cmd: WorkbenchCommand, request: u64) -> WorkbenchUpdate {
+    run(&env.core, cmd).await;
+    answer(&env.rx, request)
+}
+
+fn failed_title(u: &WorkbenchUpdate) -> String {
+    match u {
+        WorkbenchUpdate::Failed(e) => e.title.clone(),
+        other => panic!("not failed: {other:?}"),
+    }
+}
+
+fn text_search(text: &str, case_sensitive: bool) -> CodeSearch {
+    CodeSearch {
+        query: CodeQuery::Text {
+            text: text.into(),
+            case_sensitive,
+        },
+        kinds: SearchKinds::ALL,
+    }
+}
+
+async fn search(env: &Env, id: WorkbenchId, search: CodeSearch, request: u64) -> WorkbenchUpdate {
+    ask(
+        env,
+        WorkbenchCommand::Search {
+            id,
+            search,
+            request,
+        },
+        request,
+    )
+    .await
+}
+
+fn results(u: WorkbenchUpdate) -> CodeResults {
+    match u {
+        WorkbenchUpdate::SearchResults(r) => r,
+        other => panic!("not results: {other:?}"),
+    }
+}
+
+async fn code(env: &Env, cmd: WorkbenchCommand, request: u64) -> SmaliText {
+    match ask(env, cmd, request).await {
+        WorkbenchUpdate::Code(t) => t,
+        other => panic!("not code: {other:?}"),
+    }
+}
+
+fn class_view(id: WorkbenchId, class: &str, view: CodeView, request: u64) -> WorkbenchCommand {
+    WorkbenchCommand::ClassView {
+        id,
+        class: class.into(),
+        view,
+        methods: 0..64,
+        request,
+    }
+}
+
+// ---- code views ----
+
+#[tokio::test]
+async fn packages_and_classes_paged() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let packages = match ask(&env, WorkbenchCommand::Packages { id, request: 2 }, 2).await {
+        WorkbenchUpdate::Packages { packages, notes } => {
+            assert!(notes.is_empty(), "{notes:?}");
+            packages
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        packages,
+        vec![
+            ("com.example.app".to_string(), 2),
+            ("com.example.net".to_string(), 1),
+            ("com.other".to_string(), 1),
+        ]
+    );
+    let page = |from, n, request| WorkbenchCommand::Classes {
+        id,
+        package: "com.example.app".into(),
+        from,
+        n,
+        request,
+    };
+    let rows = match ask(&env, page(0, 1, 3), 3).await {
+        WorkbenchUpdate::Classes(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "com.example.app.Main");
+    assert_eq!(rows[0].key, "Lcom/example/app/Main;");
+    assert_eq!(rows[0].methods, 3);
+    assert!(rows[0].dex.ends_with("classes.dex"), "{}", rows[0].dex);
+    let rows = match ask(&env, page(1, 10, 4), 4).await {
+        WorkbenchUpdate::Classes(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "com.example.app.Util");
+    let rows = match ask(&env, page(2, 10, 5), 5).await {
+        WorkbenchUpdate::Classes(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn class_smali_pages_methods() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let cmd = WorkbenchCommand::ClassView {
+        id,
+        class: "Lcom/example/app/Main;".into(),
+        view: CodeView::Smali,
+        methods: 0..1,
+        request: 2,
+    };
+    let t = code(&env, cmd, 2).await;
+    assert!(t.text.starts_with(".class"), "{}", t.text);
+    assert_eq!(t.text.matches(".method").count(), 1);
+    assert!(t.more_methods);
+    assert_eq!(t.lines.len(), t.text.lines().count());
+    let cmd = WorkbenchCommand::ClassView {
+        id,
+        class: "Lcom/example/app/Main;".into(),
+        view: CodeView::Smali,
+        methods: 1..3,
+        request: 3,
+    };
+    let t = code(&env, cmd, 3).await;
+    assert_eq!(t.text.matches(".method").count(), 2);
+    assert!(!t.more_methods);
+    let missing = ask(&env, class_view(id, "Lnope;", CodeView::Smali, 4), 4).await;
+    assert_eq!(failed_title(&missing), "That class isn't in this app");
+}
+
+#[tokio::test]
+async fn method_javalike_has_header() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let cmd = |view, request| WorkbenchCommand::MethodView {
+        id,
+        method: "Lcom/example/app/Main;->check()Z".into(),
+        view,
+        request,
+    };
+    let t = code(&env, cmd(CodeView::JavaLike, 2), 2).await;
+    assert!(t.text.starts_with(aemu_apk::JAVALIKE_HEADER), "{}", t.text);
+    assert!(t.text.contains("check"), "{}", t.text);
+    let t = code(&env, cmd(CodeView::Smali, 3), 3).await;
+    assert!(t.text.contains(".method public check()Z"), "{}", t.text);
+    assert!(t.text.contains("invoke-static"), "{}", t.text);
+    let bad = WorkbenchCommand::MethodView {
+        id,
+        method: "Lcom/example/app/Main;->nope()V".into(),
+        view: CodeView::Smali,
+        request: 4,
+    };
+    assert_eq!(
+        failed_title(&ask(&env, bad, 4).await),
+        "That method isn't in this app"
+    );
+}
+
+#[tokio::test]
+async fn code_hex_view_points_at_code_item() {
+    let env = env();
+    let dex = main_dex(&[]);
+    let apk = zip_bytes(&[("classes.dex", &dex)]);
+    let (id, label) = open(&env, &apk, 1).await;
+    let cmd = WorkbenchCommand::MethodView {
+        id,
+        method: "Lcom/example/app/Main;->check()Z".into(),
+        view: CodeView::Hex,
+        request: 2,
+    };
+    let (file, offset, len) = match ask(&env, cmd, 2).await {
+        WorkbenchUpdate::CodeAt { file, offset, len } => (file, offset, len),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(file, HexFile::Entry(entry_key(&label, "classes.dex")));
+    let at = offset as usize;
+    // registers 4, ins 0, outs 4, no tries; insns_size 4 (invoke + return).
+    assert_eq!(&dex[at..at + 2], &4u16.to_le_bytes());
+    let insns = u32::from_le_bytes(dex[at + 12..at + 16].try_into().unwrap());
+    assert_eq!(insns, 4);
+    assert_eq!(len, 16 + 2 * u64::from(insns));
+    assert_eq!(dex[at + 16], 0x71, "invoke-static starts the code");
+}
+
+// ---- search ----
+
+#[tokio::test]
+async fn search_kinds_and_modes() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let r = results(search(&env, id, text_search("HELLO", false), 2).await);
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].kind, CodeKind::String);
+    assert_eq!(r.hits[0].snippet, "hello world");
+    assert_eq!(r.hits[0].matches, vec![0..5]);
+    assert!(matches!(&r.hits[0].key, Some(aemu_apk::XrefTarget::Str(s)) if s == "hello world"));
+    let r = results(search(&env, id, text_search("HELLO", true), 3).await);
+    assert!(r.hits.is_empty());
+    let r = results(search(&env, id, text_search("Util", false), 4).await);
+    let kinds: Vec<CodeKind> = r.hits.iter().map(|h| h.kind).collect();
+    assert!(kinds.contains(&CodeKind::Class), "{kinds:?}");
+    assert!(kinds.contains(&CodeKind::Method), "{kinds:?}");
+    let only_classes = CodeSearch {
+        query: CodeQuery::Text {
+            text: "Util".into(),
+            case_sensitive: false,
+        },
+        kinds: SearchKinds {
+            strings: false,
+            classes: true,
+            methods: false,
+            resources: false,
+            native: false,
+        },
+    };
+    let r = results(search(&env, id, only_classes, 5).await);
+    assert!(r.hits.iter().all(|h| h.kind == CodeKind::Class));
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].snippet, "com.example.app.Util");
+    let regex = CodeSearch {
+        query: CodeQuery::Regex("fro[m] t.o".into()),
+        kinds: SearchKinds::ALL,
+    };
+    let r = results(search(&env, id, regex, 6).await);
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].snippet, "from two");
+    let native = CodeSearch {
+        query: CodeQuery::Text {
+            text: "second native".into(),
+            case_sensitive: true,
+        },
+        kinds: SearchKinds::ALL,
+    };
+    let r = results(search(&env, id, native, 7).await);
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].kind, CodeKind::NativeString);
+    assert!(r.hits[0].place.contains("libfoo.so"), "{}", r.hits[0].place);
+}
+
+#[tokio::test]
+async fn bad_regex_message() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let bad = CodeSearch {
+        query: CodeQuery::Regex("(unclosed".into()),
+        kinds: SearchKinds::ALL,
+    };
+    let u = search(&env, id, bad, 2).await;
+    assert_eq!(failed_title(&u), "That regular expression isn't valid");
+    let empty = search(&env, id, text_search("", false), 3).await;
+    assert_eq!(failed_title(&empty), "Type something to search for");
+}
+
+#[tokio::test]
+async fn pattern_over_1_kib_refused() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let long = "a".repeat(MAX_PATTERN_BYTES + 1);
+    let u = search(&env, id, text_search(&long, false), 2).await;
+    assert_eq!(failed_title(&u), "The search text is longer than 1 KiB");
+    let u = search(
+        &env,
+        id,
+        CodeSearch {
+            query: CodeQuery::Regex(long),
+            kinds: SearchKinds::ALL,
+        },
+        3,
+    )
+    .await;
+    assert_eq!(failed_title(&u), "The search text is longer than 1 KiB");
+    let ok = "a".repeat(MAX_PATTERN_BYTES);
+    results(search(&env, id, text_search(&ok, false), 4).await);
+}
+
+#[tokio::test]
+async fn secrets_query_keeps_only_matches() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let q = CodeSearch {
+        query: CodeQuery::Secrets,
+        kinds: SearchKinds::ALL,
+    };
+    let r = results(search(&env, id, q, 2).await);
+    assert_eq!(r.hits.len(), 1, "{:?}", r.hits);
+    let hit = &r.hits[0];
+    assert_eq!(hit.kind, CodeKind::String);
+    let key_at = hit.snippet.find(FAKE_KEY).unwrap();
+    assert_eq!(hit.secrets, vec![key_at..key_at + FAKE_KEY.len()]);
+    assert_eq!(hit.matches, hit.secrets);
+}
+
+#[tokio::test]
+async fn hits_cap_with_more() {
+    let env = env();
+    let extra: Vec<String> = (0..MAX_CODE_HITS + 50)
+        .map(|i| format!("item-{i:05}"))
+        .collect();
+    let (id, _) = open(&env, &app_apk(&extra), 1).await;
+    let r = results(search(&env, id, text_search("item-", false), 2).await);
+    assert_eq!(r.hits.len(), MAX_CODE_HITS);
+    assert!(r.more);
+    let r = results(search(&env, id, text_search("item-0000", false), 3).await);
+    assert_eq!(r.hits.len(), 10);
+    assert!(!r.more);
+}
+
+#[tokio::test]
+async fn snippet_and_secret_ranges() {
+    let env = env();
+    let long = format!("{}{FAKE_KEY} \u{1b}[0m{}", "x".repeat(600), "y".repeat(600));
+    let control = "a\u{202e}b\tneedle".to_string();
+    let (id, _) = open(&env, &app_apk(&[long, control]), 1).await;
+    let r = results(search(&env, id, text_search("akia", false), 2).await);
+    let hit = r
+        .hits
+        .iter()
+        .find(|h| h.snippet.contains("xxx"))
+        .expect("the long string");
+    assert!(hit.snippet.chars().count() <= MAX_SNIPPET_CHARS);
+    assert!(hit.start_cut);
+    assert!(hit.end_cut);
+    let at = hit.snippet.find(FAKE_KEY).unwrap();
+    assert_eq!(hit.matches, vec![at..at + 4]);
+    assert_eq!(hit.secrets, vec![at..at + FAKE_KEY.len()]);
+    // The escape after the key shows as its picture, never raw.
+    assert!(!hit.snippet.contains('\u{1b}'));
+    assert!(hit.snippet.contains('\u{241b}'));
+
+    let r = results(search(&env, id, text_search("needle", false), 3).await);
+    assert_eq!(r.hits.len(), 1);
+    let hit = &r.hits[0];
+    // The override is dropped and the tab shown as its picture; the range
+    // still covers the word in the cleaned text.
+    assert_eq!(hit.snippet, "ab\u{2409}needle");
+    let m = hit.matches[0].clone();
+    assert_eq!(&hit.snippet[m], "needle");
+}
+
+// ---- xrefs ----
+
+#[tokio::test]
+async fn xrefs_built_once_with_progress() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let ask_xrefs = |request| WorkbenchCommand::Xrefs {
+        id,
+        target: aemu_apk::XrefTarget::Method(VERIFY.into()),
+        request,
+    };
+    run(&env.core, ask_xrefs(2)).await;
+    let (u, progress) = answer_counting(&env.rx, 2);
+    assert!(progress >= 1);
+    let WorkbenchUpdate::Xrefs {
+        sites,
+        more,
+        partial,
+    } = u
+    else {
+        panic!("{u:?}")
+    };
+    assert!(!more);
+    assert!(partial.is_empty(), "{partial:?}");
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].site, "Lcom/example/app/Main;->check()Z");
+    assert!(!sites[0].on_field);
+    assert_eq!(sites[0].offset, 0);
+    assert_eq!(sites[0].kind, aemu_apk::XrefUse::Call);
+    run(&env.core, ask_xrefs(3)).await;
+    let (u, progress) = answer_counting(&env.rx, 3);
+    assert_eq!(progress, 0);
+    assert!(matches!(u, WorkbenchUpdate::Xrefs { .. }));
+    let s = session(&env.core, id).unwrap();
+    assert_eq!(code::xref_builds(&s), 1);
+}
+
+#[tokio::test]
+async fn smali_link_query_round_trip_and_field_sites() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let t = code(
+        &env,
+        class_view(id, "Lcom/example/app/Main;", CodeView::Smali, 2),
+        2,
+    )
+    .await;
+    let (line, target) = t
+        .lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| match &l.link {
+            Some(link @ aemu_apk::LinkTarget::Str(s)) if s == "hello world" => {
+                Some((i, xref_target(link).unwrap()))
+            }
+            _ => None,
+        })
+        .expect("a string link");
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target,
+            request: 3,
+        },
+        3,
+    )
+    .await;
+    let WorkbenchUpdate::Xrefs { sites, .. } = u else {
+        panic!("{u:?}")
+    };
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].site, "Lcom/example/app/Main;->run()V");
+    assert_eq!(Some(sites[0].offset), t.lines[line].offset);
+
+    // A static initial value's site is its field, and says so.
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Str("https://static.example".into()),
+            request: 4,
+        },
+        4,
+    )
+    .await;
+    let WorkbenchUpdate::Xrefs { sites, .. } = u else {
+        panic!("{u:?}")
+    };
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].on_field);
+    assert_eq!(
+        sites[0].site,
+        "Lcom/example/net/Client;->URL:Ljava/lang/String;"
+    );
+}
+
+#[tokio::test]
+async fn xref_partial_notes_forwarded() {
+    let env = env();
+    let mut b = B::default();
+    let m = b.m("Lbad/A;", "go", "V", &[]);
+    // A string index far past the table.
+    b.class("Lbad/A;", vec![(m, vec![0x001a, 0x7fff])]);
+    let apk = zip_bytes(&[("classes.dex", &b.bytes())]);
+    let (id, _) = open(&env, &apk, 1).await;
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Class("Lbad/A;".into()),
+            request: 2,
+        },
+        2,
+    )
+    .await;
+    let WorkbenchUpdate::Xrefs { partial, .. } = u else {
+        panic!("{u:?}")
+    };
+    assert!(
+        partial.iter().any(|p| p.contains("bad index")),
+        "{partial:?}"
+    );
+}
+
+// ---- native ----
+
+async fn native_rows(
+    env: &Env,
+    id: WorkbenchId,
+    lib: &str,
+    view: NativeViewKind,
+    from: usize,
+    n: usize,
+    request: u64,
+) -> NativeRows {
+    let cmd = WorkbenchCommand::NativeView {
+        id,
+        lib: lib.into(),
+        view,
+        from,
+        n,
+        request,
+    };
+    match ask(env, cmd, request).await {
+        WorkbenchUpdate::NativeRows(rows) => rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn native_views_paged() {
+    let env = env();
+    let (id, label) = open(&env, &app_apk(&[]), 1).await;
+    let (libs, notes) = match ask(&env, WorkbenchCommand::NativeLibs { id, request: 2 }, 2).await {
+        WorkbenchUpdate::Native { libs, notes } => (libs, notes),
+        other => panic!("{other:?}"),
+    };
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(libs.len(), 1);
+    let lib = &libs[0];
+    assert_eq!(lib.key, entry_key(&label, "lib/arm64-v8a/libfoo.so"));
+    assert_eq!(lib.abi, "arm64-v8a");
+    assert_eq!(lib.exports, 3);
+    assert_eq!(lib.jni, 1);
+    assert!(lib.error.is_none());
+
+    let rows = native_rows(&env, id, &lib.key, NativeViewKind::Exports, 0, 2, 3).await;
+    assert_eq!(rows.total, 3);
+    assert_eq!(rows.rows.len(), 2);
+    assert!(!rows.unreadable);
+    let rest = native_rows(&env, id, &lib.key, NativeViewKind::Exports, 2, 10, 4).await;
+    assert_eq!(rest.rows.len(), 1);
+    let jni = rows
+        .rows
+        .iter()
+        .chain(rest.rows.iter())
+        .find(|r| r.name.starts_with("Java_"))
+        .unwrap();
+    assert!(
+        jni.detail.contains("com.example.app.Main"),
+        "{}",
+        jni.detail
+    );
+
+    let imports = native_rows(&env, id, &lib.key, NativeViewKind::Imports, 0, 10, 5).await;
+    assert!(imports.rows.iter().any(|r| r.name == "strlen"));
+
+    let strings = native_rows(&env, id, &lib.key, NativeViewKind::Strings, 0, 100, 6).await;
+    let addrs: Vec<u64> = strings.rows.iter().map(|r| r.addr).collect();
+    let mut sorted = addrs.clone();
+    sorted.sort_unstable();
+    assert_eq!(addrs, sorted, "strings in address order");
+    assert!(strings.rows.iter().any(|r| r.name == "second native"));
+
+    let sections = native_rows(&env, id, &lib.key, NativeViewKind::Sections, 0, 100, 7).await;
+    assert!(sections.rows.iter().any(|r| r.name == ".rodata"));
+
+    let missing = ask(
+        &env,
+        WorkbenchCommand::NativeView {
+            id,
+            lib: "nope".into(),
+            view: NativeViewKind::Symbols,
+            from: 0,
+            n: 1,
+            request: 8,
+        },
+        8,
+    )
+    .await;
+    assert_eq!(failed_title(&missing), "That library isn't in this app");
+}
+
+#[tokio::test]
+async fn disassemble_by_symbol_and_address() {
+    let env = env();
+    let (id, label) = open(&env, &app_apk(&[]), 1).await;
+    let lib = entry_key(&label, "lib/arm64-v8a/libfoo.so");
+    let dis = |start, request| WorkbenchCommand::Disassemble {
+        id,
+        lib: lib.clone(),
+        start,
+        request,
+    };
+    let by_symbol = match ask(&env, dis(DisasmStart::Symbol("fn_a".into()), 2), 2).await {
+        WorkbenchUpdate::Disasm(d) => d,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(by_symbol.start, LIB_BASE + 0x100);
+    assert_eq!(by_symbol.lines.len(), 4);
+    let by_address = match ask(&env, dis(DisasmStart::Address(LIB_BASE + 0x100), 3), 3).await {
+        WorkbenchUpdate::Disasm(d) => d,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(by_address.start, by_symbol.start);
+    assert_eq!(by_address.lines, by_symbol.lines);
+    let bad = ask(&env, dis(DisasmStart::Symbol("nope".into()), 4), 4).await;
+    assert!(matches!(bad, WorkbenchUpdate::Failed(_)), "{bad:?}");
+}
+
+// ---- caches, summary, limits ----
+
+#[tokio::test]
+async fn resident_dex_bytes_capped_and_reloaded() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    // Room for one DEX file at a time, never two.
+    let weights = code::dex_weights(&s);
+    assert_eq!(weights.len(), 2);
+    let one = weights.iter().copied().max().unwrap();
+    let least = weights.iter().copied().min().unwrap();
+    let cap = one + least / 2;
+    assert!(weights.iter().sum::<u64>() > cap);
+    code::set_resident_cap(&s, cap);
+    let main = |request| class_view(id, "Lcom/example/app/Main;", CodeView::Smali, request);
+    let two = |request| class_view(id, "Lcom/other/Two;", CodeView::Smali, request);
+    code(&env, main(2), 2).await;
+    assert!(code::resident_bytes(&s) <= cap);
+    let before = code::dex_loads(&s);
+    code(&env, two(3), 3).await;
+    assert!(code::resident_bytes(&s) <= cap);
+    code(&env, main(4), 4).await;
+    assert!(code::resident_bytes(&s) <= cap);
+    assert_eq!(code::dex_loads(&s), before + 2, "each switch re-reads");
+    // Within the cap, a second view is served from memory.
+    code(&env, main(5), 5).await;
+    assert_eq!(code::dex_loads(&s), before + 2);
+}
+
+#[tokio::test]
+async fn summary_counts() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let u = ask(&env, WorkbenchCommand::Summary { id, request: 2 }, 2).await;
+    let WorkbenchUpdate::Summary(sum) = u else {
+        panic!("{u:?}")
+    };
+    assert_eq!(sum.dex_files, 2);
+    assert_eq!(sum.classes, 4);
+    assert_eq!(sum.methods, 6);
+    assert_eq!(sum.libs, 1);
+    assert_eq!(sum.jni_exports, 1);
+    assert_eq!(sum.likely_secrets, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_build_answers_busy() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let hook_gate = Arc::clone(&gate);
+    let entered_tx = Mutex::new(entered_tx);
+    set_build_hook(
+        &env.core,
+        Some(Arc::new(move |_: &str| {
+            let _ = entered_tx.lock().unwrap().send(());
+            hook_gate.wait();
+        })),
+    );
+    let core = env.core.clone();
+    let xrefs = tokio::spawn(async move {
+        run(
+            &core,
+            WorkbenchCommand::Xrefs {
+                id,
+                target: aemu_apk::XrefTarget::Method(VERIFY.into()),
+                request: 2,
+            },
+        )
+        .await;
+    });
+    entered_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let u = search(&env, id, text_search("hello", false), 3).await;
+    assert_eq!(failed_title(&u), "Still building; try again in a moment");
+    set_build_hook(&env.core, None);
+    gate.wait();
+    xrefs.await.unwrap();
+    assert!(matches!(answer(&env.rx, 2), WorkbenchUpdate::Xrefs { .. }));
+    // Free again: the next build runs.
+    results(search(&env, id, text_search("hello", false), 4).await);
+}
+
+#[tokio::test]
+async fn closed_session_answers_failed() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    for (request, cmd) in [
+        (2, WorkbenchCommand::Packages { id, request: 2 }),
+        (3, WorkbenchCommand::Summary { id, request: 3 }),
+        (4, WorkbenchCommand::NativeLibs { id, request: 4 }),
+        (5, WorkbenchCommand::Manifest { id, request: 5 }),
+    ] {
+        let u = ask(&env, cmd, request).await;
+        assert_eq!(failed_title(&u), "This workbench is closed");
+    }
+}
+
+// ---- nothing from results reaches the log ----
+
+/// Every field of every event and span, as text.
+struct Capture(Arc<Mutex<String>>);
+
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut Fields(&mut self.0.lock().unwrap()));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Fields(&mut self.0.lock().unwrap()));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Fields(&mut self.0.lock().unwrap()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_logged_from_results() {
+    let log = Arc::new(Mutex::new(String::new()));
+    // Global: the requests run on blocking threads. No other test sets one.
+    tracing::subscriber::set_global_default(Capture(Arc::clone(&log))).unwrap();
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let secrets = CodeSearch {
+        query: CodeQuery::Secrets,
+        kinds: SearchKinds::ALL,
+    };
+    let r = results(search(&env, id, secrets, 2).await);
+    assert_eq!(r.hits.len(), 1);
+    results(search(&env, id, text_search("AKIA", true), 3).await);
+    code(
+        &env,
+        class_view(id, "Lcom/example/app/Main;", CodeView::JavaLike, 4),
+        4,
+    )
+    .await;
+    ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Str(format!("aws {FAKE_KEY}")),
+            request: 5,
+        },
+        5,
+    )
+    .await;
+    ask(&env, WorkbenchCommand::Summary { id, request: 6 }, 6).await;
+    // Debug output of results shows lengths only.
+    let shown = format!("{r:?} {:?}", r.hits[0]);
+    assert!(!shown.contains("AKIA"), "{shown}");
+    let logged = log.lock().unwrap().clone();
+    assert!(!logged.contains("AKIA"), "{logged}");
+    assert!(!logged.contains("EXAMPLE"), "{logged}");
+}
+
+#[tokio::test]
+async fn manifest_and_resources_answer_without_those_files() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let u = ask(&env, WorkbenchCommand::Manifest { id, request: 2 }, 2).await;
+    assert_eq!(failed_title(&u), "Couldn't read the manifest");
+    let u = ask(
+        &env,
+        WorkbenchCommand::Resources {
+            id,
+            from: 0,
+            n: 10,
+            request: 3,
+        },
+        3,
+    )
+    .await;
+    assert!(matches!(u, WorkbenchUpdate::Resources(rows) if rows.is_empty()));
+}

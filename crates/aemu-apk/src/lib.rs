@@ -28,8 +28,9 @@ mod permtable;
 mod report;
 mod resolve;
 mod strings;
-#[cfg(test)]
-pub(crate) mod testelf;
+#[cfg(any(test, feature = "test-writers"))]
+#[doc(hidden)]
+pub mod testelf;
 #[cfg(test)]
 pub(crate) mod testxml;
 
@@ -37,6 +38,10 @@ pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_fac
 pub use arsc::{MAX_BAG_ITEMS, MAX_RES_STRINGS, ResString, ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use codeindex::{CodeEntry, CodeIndex, CodeKind, MAX_INDEX_TEXT, build_code_index};
+/// The test DEX writer (tests and the `test-writers` feature only).
+#[cfg(any(test, feature = "test-writers"))]
+#[doc(hidden)]
+pub use dex::testdex;
 pub use dex::{
     ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, CallSiteValues, DebugInfo,
     LineInfo, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MAX_STR_KEY_TEXT,

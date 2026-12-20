@@ -1,0 +1,509 @@
+//! The workbench's native libraries (decisions 22 and 23 of the M6 plan):
+//! the list (every `lib/<abi>/*.so`, parsed once per session as a heavy
+//! build), paged sections, symbols, imports, exports and strings, and one
+//! function's disassembly per request.
+//!
+//! - **Libraries are named by their entry key** (`entry_key(apk, entry)`).
+//!   A library's bytes are read again from the session's APK copy for each
+//!   strings scan or disassembly (at most `MAX_SO_BYTES`), never kept.
+//! - **Strings** (`native_strings`, sorted by address for the view) and the
+//!   disassembler's `DisasmStrings` are kept per library of this session,
+//!   at most [`MAX_CACHED_LIBS`] (least recently used out), keyed by the
+//!   library's entry key, so one library's strings never annotate another.
+//! - **Unreadable is not empty:** a view whose table couldn't be read says
+//!   `unreadable`, with the library's notes.
+//! - **Disassembly** runs on a blocking thread inside `catch_unwind`; every
+//!   text it returns (instructions, notes, names) is made plain.
+#![deny(clippy::indexing_slicing)]
+
+use super::code::{CodeState, ensure, guarded, lock, on_session, plain};
+use super::session::Session;
+use super::{WorkbenchId, WorkbenchUpdate, entry_key};
+use crate::state::{SharedCore, uerr};
+use aemu_apk::{
+    Disasm, DisasmStart, DisasmStrings, ElfInfo, MAX_SO_BYTES, NativeLib, SymKind, native_strings,
+};
+use aemu_sdk::UserError;
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Most rows one `NativeView` request answers.
+pub const MAX_NATIVE_ROWS: usize = 10_000;
+/// Most libraries whose strings are kept per session.
+pub const MAX_CACHED_LIBS: usize = 8;
+
+/// Which table of a library a `NativeView` pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeViewKind {
+    Sections,
+    Symbols,
+    Imports,
+    Exports,
+    Strings,
+}
+
+/// One library of the list. `key` names it in `NativeView` and
+/// `Disassemble`; the texts are plain. `error` says why it wasn't read
+/// (its counts are then 0). The `*_unreadable` flags mean "unknown", never
+/// "none".
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeLibRow {
+    pub key: String,
+    pub apk: String,
+    pub abi: String,
+    pub file: String,
+    pub size: u64,
+    pub error: Option<String>,
+    pub exports: u32,
+    pub imports: u32,
+    pub jni: u32,
+    pub jni_onload: bool,
+    pub needed: u32,
+    pub truncated: bool,
+    pub sections_unreadable: bool,
+    pub symbols_unreadable: bool,
+    pub plt_unreadable: bool,
+    pub notes: Vec<String>,
+}
+
+impl fmt::Debug for NativeLibRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "NativeLibRow(key: {} bytes, size: {}, error: {}, exports: {}, imports: {}, jni: {}, notes: {})",
+            self.key.len(),
+            self.size,
+            self.error.is_some(),
+            self.exports,
+            self.imports,
+            self.jni,
+            self.notes.len()
+        )
+    }
+}
+
+/// One row of a library table: an address (0 where none), a size, a name
+/// and a detail line, all plain.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeRow {
+    pub addr: u64,
+    pub size: u64,
+    pub name: String,
+    pub detail: String,
+}
+
+impl fmt::Debug for NativeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "NativeRow({:#x}, size: {}, name: {} bytes, detail: {} bytes)",
+            self.addr,
+            self.size,
+            self.name.len(),
+            self.detail.len()
+        )
+    }
+}
+
+/// A page of a library table: `total` rows in all; `unreadable` when the
+/// table couldn't be read (then no rows); `truncated` when something was
+/// left out; the library's notes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeRows {
+    pub kind: NativeViewKind,
+    pub total: usize,
+    pub rows: Vec<NativeRow>,
+    pub unreadable: bool,
+    pub truncated: bool,
+    pub notes: Vec<String>,
+}
+
+impl fmt::Debug for NativeRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "NativeRows({:?}, total: {}, {} rows, unreadable: {}, truncated: {}, {} notes)",
+            self.kind,
+            self.total,
+            self.rows.len(),
+            self.unreadable,
+            self.truncated,
+            self.notes.len()
+        )
+    }
+}
+
+/// The session's libraries, parsed once.
+pub(crate) struct NativeList {
+    pub(super) libs: Vec<NativeLib>,
+    notes: Vec<String>,
+}
+
+/// One library's strings: for the Strings view (by address) and for the
+/// disassembler's notes.
+pub(crate) struct LibStrings {
+    sorted: Vec<(u64, String)>,
+    unreadable: bool,
+    truncated: bool,
+    disasm: DisasmStrings,
+}
+
+/// The strings of the libraries used last, by entry key.
+#[derive(Default)]
+pub(crate) struct LibStringsCache {
+    libs: Vec<(String, Arc<LibStrings>, u64)>,
+    tick: u64,
+}
+
+pub(super) fn native_slot(c: &CodeState) -> &Mutex<Option<Arc<NativeList>>> {
+    &c.native
+}
+
+/// Reads every library of the session's APKs (blocking).
+pub(super) fn build_list(s: &Session) -> Result<NativeList, UserError> {
+    let apks = s.apk_files();
+    let list: Vec<(String, &Path)> = apks
+        .iter()
+        .map(|(label, path)| (label.clone(), path.as_path()))
+        .collect();
+    let (libs, notes) = guarded(|| aemu_apk::native_libs(&list))?;
+    Ok(NativeList {
+        libs,
+        notes: notes.iter().map(|n| plain(n)).collect(),
+    })
+}
+
+/// The session's library list, read first when needed (a heavy build).
+pub(super) async fn list(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+) -> Result<Arc<NativeList>, UserError> {
+    ensure(
+        core,
+        s,
+        at,
+        native_slot,
+        "Reading the native libraries (first time only)",
+        |s, _: Instant| build_list(s),
+    )
+    .await
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn lib_row(lib: &NativeLib) -> NativeLibRow {
+    let mut row = NativeLibRow {
+        key: entry_key(&lib.apk, &lib.entry),
+        apk: plain(&lib.apk),
+        abi: plain(&lib.abi),
+        file: plain(&lib.file),
+        size: lib.size,
+        error: None,
+        exports: 0,
+        imports: 0,
+        jni: 0,
+        jni_onload: false,
+        needed: 0,
+        truncated: false,
+        sections_unreadable: false,
+        symbols_unreadable: false,
+        plt_unreadable: false,
+        notes: Vec::new(),
+    };
+    match &lib.info {
+        Ok(info) => {
+            row.exports = count(info.exports().count());
+            row.imports = count(info.imports().count());
+            row.jni = count(info.exports().filter(|s| s.jni.is_some()).count());
+            row.jni_onload = info.has_jni_onload();
+            row.needed = count(info.needed.len());
+            row.truncated = info.truncated;
+            row.sections_unreadable = info.sections_unreadable;
+            row.symbols_unreadable = info.symbols_unreadable;
+            row.plt_unreadable = info.plt_unreadable;
+            row.notes = info.notes.iter().map(|n| plain(n)).collect();
+        }
+        Err(why) => row.error = Some(plain(why)),
+    }
+    row
+}
+
+/// Answers `NativeLibs`.
+pub(super) async fn libs(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+) -> Result<WorkbenchUpdate, UserError> {
+    let list = list(core, s, at).await?;
+    Ok(WorkbenchUpdate::Native {
+        libs: list.libs.iter().map(lib_row).collect(),
+        notes: list.notes.clone(),
+    })
+}
+
+fn no_lib() -> UserError {
+    uerr("That library isn't in this app", "", "")
+}
+
+/// The library `key` names and its parsed model.
+fn find_lib<'a>(
+    list: &'a NativeList,
+    key: &str,
+) -> Result<(&'a NativeLib, &'a ElfInfo), UserError> {
+    let lib = list
+        .libs
+        .iter()
+        .find(|l| entry_key(&l.apk, &l.entry) == key)
+        .ok_or_else(no_lib)?;
+    match &lib.info {
+        Ok(info) => Ok((lib, info)),
+        Err(why) => Err(uerr("This library couldn't be read", "", plain(why))),
+    }
+}
+
+/// The library's bytes, read again from its APK copy.
+pub(super) fn lib_bytes(s: &Session, lib: &NativeLib) -> Result<Vec<u8>, UserError> {
+    let failed = |e: &aemu_apk::ApkError| {
+        uerr(
+            "Couldn't read this library",
+            "Close the workbench window and open it again.",
+            e.to_string(),
+        )
+    };
+    let apks = s.apk_files();
+    let (_, path) = apks
+        .iter()
+        .find(|(label, _)| *label == lib.apk)
+        .ok_or_else(no_lib)?;
+    let mut apk = aemu_apk::open_apk(path).map_err(|e| failed(&e))?;
+    apk.read_entry(&lib.entry, MAX_SO_BYTES)
+        .map_err(|e| failed(&e))
+}
+
+/// Library `key`'s strings: kept, or scanned now (from `bytes` when the
+/// caller has them).
+fn lib_strings(
+    s: &Session,
+    key: &str,
+    lib: &NativeLib,
+    info: &ElfInfo,
+    bytes: Option<&[u8]>,
+) -> Result<Arc<LibStrings>, UserError> {
+    {
+        let mut c = lock(&s.code.lib_strings);
+        c.tick += 1;
+        let tick = c.tick;
+        if let Some(entry) = c.libs.iter_mut().find(|(k, _, _)| k == key) {
+            entry.2 = tick;
+            return Ok(Arc::clone(&entry.1));
+        }
+    }
+    let read;
+    let bytes = match bytes {
+        Some(b) => b,
+        None => {
+            read = lib_bytes(s, lib)?;
+            read.as_slice()
+        }
+    };
+    let found = guarded(|| native_strings(bytes, info))?;
+    let mut sorted = found.strings.clone();
+    sorted.sort_by_key(|(addr, _)| *addr);
+    let strings = Arc::new(LibStrings {
+        sorted,
+        unreadable: found.unreadable,
+        truncated: found.truncated,
+        disasm: guarded(|| DisasmStrings::from_native(found, info))?,
+    });
+    let mut c = lock(&s.code.lib_strings);
+    c.tick += 1;
+    let tick = c.tick;
+    c.libs.retain(|(k, _, _)| k != key);
+    c.libs.push((key.to_string(), Arc::clone(&strings), tick));
+    while c.libs.len() > MAX_CACHED_LIBS {
+        let Some((oldest, _)) = c.libs.iter().enumerate().min_by_key(|(_, e)| e.2) else {
+            break;
+        };
+        c.libs.swap_remove(oldest);
+    }
+    Ok(strings)
+}
+
+fn sym_kind(kind: SymKind) -> &'static str {
+    match kind {
+        SymKind::Func => "function",
+        SymKind::IFunc => "indirect function",
+        SymKind::Object => "object",
+        SymKind::Other => "other",
+    }
+}
+
+fn symbol_row(sym: &aemu_apk::Symbol) -> NativeRow {
+    let mut detail = format!(
+        "{}, {}{}{}",
+        sym_kind(sym.kind),
+        if sym.global { "global" } else { "local" },
+        if sym.defined { "" } else { ", undefined" },
+        if sym.from_symtab { ", .symtab" } else { "" },
+    );
+    if let Some(jni) = &sym.jni {
+        detail.push_str(&format!(", JNI {}.{}", jni.class, jni.method));
+        if let Some(sig) = &jni.signature {
+            detail.push_str(sig);
+        }
+    }
+    NativeRow {
+        addr: sym.value,
+        size: sym.size,
+        name: plain(&sym.name),
+        detail: plain(&detail),
+    }
+}
+
+/// Rows `from..from + n` of `rows` (an iterator over the whole table) and
+/// the table's length.
+fn page(rows: impl Iterator<Item = NativeRow>, from: usize, n: usize) -> (usize, Vec<NativeRow>) {
+    let mut total = 0usize;
+    let mut out = Vec::new();
+    let n = n.min(MAX_NATIVE_ROWS);
+    for row in rows {
+        if total >= from && out.len() < n {
+            out.push(row);
+        }
+        total += 1;
+    }
+    (total, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_rows(
+    s: &Session,
+    key: &str,
+    lib: &NativeLib,
+    info: &ElfInfo,
+    kind: NativeViewKind,
+    from: usize,
+    n: usize,
+) -> Result<NativeRows, UserError> {
+    let mut truncated = info.truncated;
+    let (unreadable, (total, rows)) = match kind {
+        NativeViewKind::Sections => (
+            info.sections_unreadable,
+            page(
+                info.sections.iter().map(|sec| NativeRow {
+                    addr: sec.addr,
+                    size: sec.size,
+                    name: plain(&sec.name),
+                    detail: format!(
+                        "type {:#x}, flags {:#x}, offset {:#x}",
+                        sec.kind, sec.flags, sec.offset
+                    ),
+                }),
+                from,
+                n,
+            ),
+        ),
+        NativeViewKind::Symbols => (
+            info.symbols_unreadable,
+            page(info.symbols.iter().map(symbol_row), from, n),
+        ),
+        NativeViewKind::Exports => (
+            info.symbols_unreadable,
+            page(info.exports().map(symbol_row), from, n),
+        ),
+        NativeViewKind::Imports => (
+            info.symbols_unreadable,
+            page(
+                info.needed
+                    .iter()
+                    .map(|lib| NativeRow {
+                        addr: 0,
+                        size: 0,
+                        name: plain(lib),
+                        detail: "needed library".to_string(),
+                    })
+                    .chain(info.imports().map(symbol_row)),
+                from,
+                n,
+            ),
+        ),
+        NativeViewKind::Strings => {
+            let strings = lib_strings(s, key, lib, info, None)?;
+            truncated |= strings.truncated;
+            (
+                strings.unreadable,
+                page(
+                    strings.sorted.iter().map(|(addr, text)| NativeRow {
+                        addr: *addr,
+                        size: text.len() as u64,
+                        name: plain(text),
+                        detail: String::new(),
+                    }),
+                    from,
+                    n,
+                ),
+            )
+        }
+    };
+    Ok(NativeRows {
+        kind,
+        total: if unreadable { 0 } else { total },
+        rows: if unreadable { Vec::new() } else { rows },
+        unreadable,
+        truncated,
+        notes: info.notes.iter().map(|n| plain(n)).collect(),
+    })
+}
+
+/// Answers `NativeView`.
+pub(super) async fn view(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    key: String,
+    kind: NativeViewKind,
+    from: usize,
+    n: usize,
+) -> Result<WorkbenchUpdate, UserError> {
+    let list = list(core, s, at).await?;
+    on_session(s, move |s| {
+        let (lib, info) = find_lib(&list, &key)?;
+        view_rows(s, &key, lib, info, kind, from, n).map(WorkbenchUpdate::NativeRows)
+    })
+    .await
+}
+
+fn plain_disasm(mut d: Disasm) -> Disasm {
+    for line in &mut d.lines {
+        line.bytes = plain(&line.bytes);
+        line.text = plain(&line.text);
+        line.note = line.note.as_deref().map(plain);
+    }
+    d.notes = d.notes.iter().map(|n| plain(n)).collect();
+    d
+}
+
+/// Answers `Disassemble`: one function of library `key`.
+pub(super) async fn disasm(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    key: String,
+    start: DisasmStart,
+) -> Result<WorkbenchUpdate, UserError> {
+    let list = list(core, s, at).await?;
+    on_session(s, move |s| {
+        let (lib, info) = find_lib(&list, &key)?;
+        let bytes = lib_bytes(s, lib)?;
+        let strings = lib_strings(s, &key, lib, info, Some(&bytes))?;
+        let d = guarded(|| aemu_apk::disassemble_with(&bytes, info, start, &strings.disasm))?
+            .map_err(|why| uerr("Couldn't disassemble that", plain(&why), ""))?;
+        Ok(WorkbenchUpdate::Disasm(plain_disasm(d)))
+    })
+    .await
+}

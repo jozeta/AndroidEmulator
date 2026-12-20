@@ -14,6 +14,10 @@ iced-x86 = { workspace = true }
 yaxpeax-arch = { workspace = true }
 yaxpeax-arm = { workspace = true }
 
+[features]
+# The test DEX and ELF writers, for other crates' tests only (never shipped).
+test-writers = []
+
 [dev-dependencies]
 # Only the ignored test that regenerates `permtable.rs` reads XML with it.
 quick-xml = { workspace = true }

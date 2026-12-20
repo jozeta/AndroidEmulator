@@ -90,6 +90,8 @@ pub(crate) struct Session {
     inflating: Mutex<Option<Arc<AtomicBool>>>,
     /// The cancel flag of this workbench's search (one at a time).
     pub(crate) search: Mutex<Option<Arc<AtomicBool>>>,
+    /// The code, strings, xref and native caches (T11).
+    pub(crate) code: super::code::CodeState,
 }
 
 fn apk_error(e: &ApkError) -> UserError {
@@ -325,6 +327,7 @@ impl Session {
             inflate_turn: tokio::sync::Mutex::new(()),
             inflating: Mutex::default(),
             search: Mutex::default(),
+            code: super::code::CodeState::default(),
         })
     }
 
@@ -394,6 +397,34 @@ impl Session {
         let n: usize = rest.strip_prefix("\0#")?.parse().ok()?;
         let r = self.rows.get(n)?;
         (!r.utf8 && self.label(r) == label).then_some(n)
+    }
+
+    /// Each APK's label and copy, in order.
+    pub(crate) fn apk_files(&self) -> Vec<(String, PathBuf)> {
+        self.apks
+            .iter()
+            .map(|a| (a.label.clone(), a.path.clone()))
+            .collect()
+    }
+
+    /// The rows the DEX browser reads (`classes*.dex`, and entries with the
+    /// DEX magic), each with its place (`<label>!/<name>`, raw text) and
+    /// its exact key.
+    pub(crate) fn dex_rows(&self) -> Vec<(usize, String, String)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.dex)
+            .map(|(i, r)| {
+                let label = self.label(r);
+                (i, format!("{label}!/{}", r.name), Self::key(label, r, i))
+            })
+            .collect()
+    }
+
+    /// Whether Close or quit closed the session.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// The stated size of `row`.

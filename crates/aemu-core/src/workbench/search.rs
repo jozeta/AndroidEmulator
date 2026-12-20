@@ -1,0 +1,585 @@
+//! The workbench's Strings search and "Find likely secrets" (decision 14 of
+//! the M6 plan) over the session's code index: every DEX string, class and
+//! method, every resource string value (T4's `build_code_index`) and every
+//! native library's strings (added here), built once per session as its
+//! heavy build.
+//!
+//! - **Queries:** a substring (case-insensitive unless asked), a regular
+//!   expression (the `regex` crate: linear time, 1 MiB size limits), each
+//!   at most [`MAX_PATTERN_BYTES`] and never one that matches empty text,
+//!   or the secret rules (`secrets::scan_all`).
+//! - **Results:** at most [`MAX_CODE_HITS`] hits (`more` past it), each
+//!   with a plain snippet of at most [`MAX_SNIPPET_CHARS`] characters around
+//!   its first match, the match ranges and the secret ranges inside the
+//!   snippet (byte ranges of the snippet as returned, after it was made
+//!   plain), never a copy of a secret elsewhere. Strings and classes carry
+//!   their xref key for Find uses, within [`MAX_HIT_KEY_BYTES`] per answer.
+//! - **Time:** the search checks its 30 s limit as it goes and answers what
+//!   it found with a note.
+//! - Nothing from the index or the results is logged; `Debug` shows
+//!   lengths.
+#![deny(clippy::indexing_slicing)]
+
+use super::code::{CodeState, ensure, ensure_inline, guarded, on_session, plain};
+use super::session::Session;
+use super::{WorkbenchId, WorkbenchUpdate};
+use crate::state::{SharedCore, uerr};
+use aemu_apk::{CodeEntry, CodeKind, MAX_STR_KEY_TEXT, XrefTarget, build_code_index};
+use aemu_sdk::UserError;
+use regex::{Regex, RegexBuilder};
+use std::fmt;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Most hits one search answers.
+pub const MAX_CODE_HITS: usize = 2_000;
+/// Longest search text or expression, in bytes.
+pub const MAX_PATTERN_BYTES: usize = 1 << 10;
+/// Longest snippet, in characters.
+pub const MAX_SNIPPET_CHARS: usize = 512;
+/// Most bytes of xref keys one answer carries.
+pub const MAX_HIT_KEY_BYTES: usize = 16 << 20;
+/// How much of a snippet comes before its first match, in characters.
+const LEAD_CHARS: usize = 128;
+/// Most match (or secret) ranges kept per hit.
+const MAX_RANGES: usize = 64;
+/// The regex engine's size limits.
+const REGEX_LIMIT: usize = 1 << 20;
+/// The longest one search runs.
+const SEARCH_LIMIT: Duration = Duration::from_secs(30);
+/// Entries searched between two looks at the clock.
+const TIME_EVERY: usize = 1_024;
+/// Most bytes of native strings the index takes, over every library.
+const MAX_NATIVE_INDEX_TEXT: usize = 64 << 20;
+
+/// Which kinds of entries a search looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchKinds {
+    pub strings: bool,
+    pub classes: bool,
+    pub methods: bool,
+    pub resources: bool,
+    pub native: bool,
+}
+
+impl SearchKinds {
+    pub const ALL: SearchKinds = SearchKinds {
+        strings: true,
+        classes: true,
+        methods: true,
+        resources: true,
+        native: true,
+    };
+
+    fn wants(&self, kind: CodeKind) -> bool {
+        match kind {
+            CodeKind::String => self.strings,
+            CodeKind::Class => self.classes,
+            CodeKind::Method => self.methods,
+            CodeKind::Resource => self.resources,
+            CodeKind::NativeString => self.native,
+        }
+    }
+}
+
+/// What a search looks for.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CodeQuery {
+    Text {
+        text: String,
+        case_sensitive: bool,
+    },
+    Regex(String),
+    /// The secret rules ("Find likely secrets").
+    Secrets,
+}
+
+impl fmt::Debug for CodeQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CodeQuery::Text {
+                text,
+                case_sensitive,
+            } => write!(
+                f,
+                "Text({} bytes, case_sensitive: {case_sensitive})",
+                text.len()
+            ),
+            CodeQuery::Regex(p) => write!(f, "Regex({} bytes)", p.len()),
+            CodeQuery::Secrets => write!(f, "Secrets"),
+        }
+    }
+}
+
+/// A search: its query and the kinds it looks at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeSearch {
+    pub query: CodeQuery,
+    pub kinds: SearchKinds,
+}
+
+/// One hit. `snippet` is plain text; `matches` and `secrets` are byte
+/// ranges of it. `start_cut`/`end_cut` say the entry goes on before or
+/// after the snippet. `key` is the xref query for Find uses (strings and
+/// classes; raw, never shown).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodeHit {
+    pub kind: CodeKind,
+    pub snippet: String,
+    pub place: String,
+    pub defined: bool,
+    pub matches: Vec<Range<usize>>,
+    pub secrets: Vec<Range<usize>>,
+    pub start_cut: bool,
+    pub end_cut: bool,
+    pub key: Option<XrefTarget>,
+}
+
+impl fmt::Debug for CodeHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CodeHit({:?}, snippet: {} bytes, place: {} bytes, matches: {}, secrets: {}, key: {:?})",
+            self.kind,
+            self.snippet.len(),
+            self.place.len(),
+            self.matches.len(),
+            self.secrets.len(),
+            self.key
+        )
+    }
+}
+
+/// A search's answer: the hits in index order, `more` when there were
+/// more than [`MAX_CODE_HITS`] (or the time limit stopped it), and notes
+/// (plain) on what the index or the search left out.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct CodeResults {
+    pub hits: Vec<CodeHit>,
+    pub more: bool,
+    pub notes: Vec<String>,
+}
+
+impl fmt::Debug for CodeResults {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "CodeResults({} hits, more: {}, {} notes)",
+            self.hits.len(),
+            self.more,
+            self.notes.len()
+        )
+    }
+}
+
+/// The workbench's counts, for its Summary and the App report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchSummary {
+    pub dex_files: u32,
+    pub classes: u32,
+    pub methods: u32,
+    pub libs: u32,
+    pub jni_exports: u32,
+    /// Index entries the secret rules match.
+    pub likely_secrets: u32,
+}
+
+/// The session's search index.
+pub(crate) struct SearchIndex {
+    entries: Vec<CodeEntry>,
+    notes: Vec<String>,
+    dex_files: u32,
+    classes: u32,
+    methods: u32,
+    likely_secrets: u32,
+}
+
+fn search_slot(c: &CodeState) -> &Mutex<Option<Arc<SearchIndex>>> {
+    &c.search
+}
+
+fn bad(title: &str) -> UserError {
+    uerr(title, "Change the search text.", "")
+}
+
+/// What a search matches with.
+enum Matcher {
+    Regex(Regex),
+    Secrets,
+}
+
+impl Matcher {
+    fn new(query: &CodeQuery) -> Result<Matcher, UserError> {
+        let (pattern, case_insensitive) = match query {
+            CodeQuery::Secrets => return Ok(Matcher::Secrets),
+            CodeQuery::Text {
+                text,
+                case_sensitive,
+            } => {
+                if text.len() > MAX_PATTERN_BYTES {
+                    return Err(bad("The search text is longer than 1 KiB"));
+                }
+                (regex::escape(text), !case_sensitive)
+            }
+            CodeQuery::Regex(p) => {
+                if p.len() > MAX_PATTERN_BYTES {
+                    return Err(bad("The search text is longer than 1 KiB"));
+                }
+                (p.clone(), false)
+            }
+        };
+        if pattern.is_empty() {
+            return Err(bad("Type something to search for"));
+        }
+        let re = RegexBuilder::new(&pattern)
+            .case_insensitive(case_insensitive)
+            .size_limit(REGEX_LIMIT)
+            .dfa_size_limit(REGEX_LIMIT)
+            .build()
+            .map_err(|e| {
+                // The error text quotes the pattern: say only what is wrong.
+                let why = match e {
+                    regex::Error::CompiledTooBig(_) => "The expression is too large.",
+                    _ => "Check the expression's syntax.",
+                };
+                uerr("That regular expression isn't valid", why, "")
+            })?;
+        if re.is_match("") {
+            return Err(bad("That expression matches empty text"));
+        }
+        Ok(Matcher::Regex(re))
+    }
+
+    /// The first match in `text`, if any.
+    fn first(&self, text: &str) -> Option<Range<usize>> {
+        match self {
+            Matcher::Regex(re) => re.find(text).map(|m| m.range()),
+            Matcher::Secrets => crate::secrets::scan_all(text, 1)
+                .0
+                .first()
+                .map(|h| h.start..h.end),
+        }
+    }
+}
+
+// ---- the index ----
+
+/// Adds each native library's strings to `index` (one library read at a
+/// time), within `MAX_NATIVE_INDEX_TEXT`.
+fn add_native(s: &Session, index: &mut aemu_apk::CodeIndex, deadline: Instant) {
+    let list = match ensure_inline(s, super::native::native_slot, || {
+        super::native::build_list(s)
+    }) {
+        Ok(list) => list,
+        Err(e) => {
+            index.notes.push(format!("Native libraries: {}", e.title));
+            return;
+        }
+    };
+    let mut text = 0usize;
+    for lib in &list.libs {
+        let Ok(info) = &lib.info else { continue };
+        if Instant::now() > deadline || text >= MAX_NATIVE_INDEX_TEXT {
+            index.notes.push(
+                "Native strings: not every library's strings were indexed (size or time limit)."
+                    .to_string(),
+            );
+            return;
+        }
+        let Ok(bytes) = super::native::lib_bytes(s, lib) else {
+            index.notes.push(format!(
+                "{}!/{}: couldn't be read again",
+                lib.apk, lib.entry
+            ));
+            continue;
+        };
+        let Ok(found) = guarded(|| aemu_apk::native_strings(&bytes, info)) else {
+            continue;
+        };
+        if found.unreadable {
+            index.notes.push(format!(
+                "{}!/{}: the strings are unreadable",
+                lib.apk, lib.entry
+            ));
+        }
+        for (addr, string) in found.strings {
+            let place = format!("{}!/{} @{addr:#x}", lib.apk, lib.entry);
+            let more = string.len().saturating_add(place.len());
+            if text.saturating_add(more) > MAX_NATIVE_INDEX_TEXT {
+                break;
+            }
+            text += more;
+            index.entries.push(CodeEntry {
+                kind: CodeKind::NativeString,
+                text: string,
+                place,
+                defined: true,
+            });
+        }
+    }
+}
+
+fn build_index(s: &Session, deadline: Instant) -> Result<SearchIndex, UserError> {
+    let apks = s.apk_files();
+    let list: Vec<(String, &Path)> = apks
+        .iter()
+        .map(|(label, path)| (label.clone(), path.as_path()))
+        .collect();
+    let mut index = guarded(|| build_code_index(&list))?;
+    add_native(s, &mut index, deadline);
+    let likely = index
+        .entries
+        .iter()
+        .filter(|e| !crate::secrets::scan_all(&e.text, 1).0.is_empty())
+        .count();
+    let mut notes = Vec::new();
+    if index.truncated {
+        notes.push("The index stopped at its size limit; some code isn't searched.".to_string());
+    }
+    notes.extend(index.notes.iter().map(|n| plain(n)));
+    index.entries.shrink_to_fit();
+    Ok(SearchIndex {
+        entries: index.entries,
+        notes,
+        dex_files: index.dex_files,
+        classes: index.classes,
+        methods: index.methods,
+        likely_secrets: u32::try_from(likely).unwrap_or(u32::MAX),
+    })
+}
+
+async fn search_index(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+) -> Result<Arc<SearchIndex>, UserError> {
+    ensure(
+        core,
+        s,
+        at,
+        search_slot,
+        "Indexing the app's code and strings (first time only)",
+        build_index,
+    )
+    .await
+}
+
+// ---- hits ----
+
+/// The snippet window around a match starting at `at`: up to
+/// `LEAD_CHARS` characters before it, `MAX_SNIPPET_CHARS` in all.
+fn window(text: &str, at: usize) -> Range<usize> {
+    let before = text.get(..at).unwrap_or_default();
+    let start = before
+        .char_indices()
+        .rev()
+        .nth(LEAD_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    let rest = text.get(start..).unwrap_or_default();
+    let end = rest
+        .char_indices()
+        .nth(MAX_SNIPPET_CHARS)
+        .map_or(text.len(), |(i, _)| start + i);
+    start..end
+}
+
+/// `raw` made plain one character at a time through `sanitize_line`, with
+/// each list of byte ranges of `raw` moved onto the plain text.
+fn plain_with_ranges(raw: &str, lists: [&[Range<usize>]; 2]) -> (String, [Vec<Range<usize>>; 2]) {
+    let mut out = String::with_capacity(raw.len());
+    // (raw offset, plain offset) at each character start, then the end.
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(raw.len().min(4 * MAX_SNIPPET_CHARS));
+    let mut buf = [0u8; 4];
+    for (i, c) in raw.char_indices() {
+        map.push((i, out.len()));
+        out.push_str(&aemu_adb::sanitize_line(c.encode_utf8(&mut buf), false));
+    }
+    map.push((raw.len(), out.len()));
+    let at = |off: usize| {
+        let i = map.partition_point(|&(r, _)| r < off);
+        map.get(i).map_or(out.len(), |&(_, p)| p)
+    };
+    let moved = lists.map(|list| {
+        list.iter()
+            .map(|r| at(r.start)..at(r.end))
+            .filter(|r| r.start < r.end)
+            .collect()
+    });
+    (out, moved)
+}
+
+/// `ranges` of the whole text clipped to `win`, relative to it.
+fn clip(ranges: &[Range<usize>], win: &Range<usize>) -> Vec<Range<usize>> {
+    ranges
+        .iter()
+        .filter(|r| r.start < win.end && r.end > win.start)
+        .map(|r| r.start.max(win.start) - win.start..r.end.min(win.end) - win.start)
+        .collect()
+}
+
+fn hit(e: &CodeEntry, first: &Range<usize>, matcher: &Matcher, keys: &mut usize) -> CodeHit {
+    let win = window(&e.text, first.start);
+    let raw = e.text.get(win.clone()).unwrap_or_default();
+    let secrets_all: Vec<Range<usize>> = crate::secrets::scan_all(&e.text, MAX_RANGES)
+        .0
+        .into_iter()
+        .map(|h| h.start..h.end)
+        .collect();
+    let secrets = clip(&secrets_all, &win);
+    let matches = match matcher {
+        Matcher::Regex(re) => {
+            let mut found: Vec<Range<usize>> = re
+                .find_iter(raw)
+                .map(|m| m.range())
+                .filter(|r| !r.is_empty())
+                .take(MAX_RANGES)
+                .collect();
+            if found.is_empty() {
+                // The match runs past the window: show what of it fits.
+                found = clip(std::slice::from_ref(first), &win);
+            }
+            found
+        }
+        Matcher::Secrets => secrets.clone(),
+    };
+    let (snippet, [matches, secrets]) = plain_with_ranges(raw, [&matches, &secrets]);
+    let key = match e.kind {
+        CodeKind::String if e.text.len() <= MAX_STR_KEY_TEXT => {
+            Some(XrefTarget::Str(e.text.clone()))
+        }
+        CodeKind::Class => Some(XrefTarget::Class(format!("L{};", e.text.replace('.', "/")))),
+        _ => None,
+    }
+    .filter(|k| {
+        let len = match k {
+            XrefTarget::Str(t) | XrefTarget::Class(t) => t.len(),
+            XrefTarget::Method(t) | XrefTarget::Field(t) => t.len(),
+        };
+        let fits = keys.saturating_add(len) <= MAX_HIT_KEY_BYTES;
+        if fits {
+            *keys += len;
+        }
+        fits
+    });
+    CodeHit {
+        kind: e.kind,
+        snippet,
+        place: plain(&e.place),
+        defined: e.defined,
+        matches,
+        secrets,
+        start_cut: win.start > 0,
+        end_cut: win.end < e.text.len(),
+        key,
+    }
+}
+
+fn find(
+    index: &SearchIndex,
+    kinds: SearchKinds,
+    matcher: &Matcher,
+    deadline: Instant,
+) -> CodeResults {
+    let mut out = CodeResults {
+        notes: index.notes.clone(),
+        ..CodeResults::default()
+    };
+    let mut keys = 0usize;
+    for (i, e) in index.entries.iter().enumerate() {
+        if i % TIME_EVERY == 0 && Instant::now() > deadline {
+            out.more = true;
+            out.notes.insert(
+                0,
+                format!(
+                    "The search stopped after {} seconds; not every entry was searched.",
+                    SEARCH_LIMIT.as_secs()
+                ),
+            );
+            break;
+        }
+        if !kinds.wants(e.kind) {
+            continue;
+        }
+        let Some(first) = matcher.first(&e.text) else {
+            continue;
+        };
+        if out.hits.len() == MAX_CODE_HITS {
+            out.more = true;
+            break;
+        }
+        out.hits.push(hit(e, &first, matcher, &mut keys));
+    }
+    out
+}
+
+/// Answers a `Search`: the query is checked first, then the index built if
+/// needed, then searched on a blocking thread.
+pub(super) async fn run(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    search: CodeSearch,
+) -> Result<WorkbenchUpdate, UserError> {
+    let matcher = Matcher::new(&search.query)?;
+    let index = search_index(core, s, at).await?;
+    let kinds = search.kinds;
+    on_session(s, move |_| {
+        let deadline = Instant::now() + SEARCH_LIMIT - Duration::from_secs(1);
+        Ok(WorkbenchUpdate::SearchResults(find(
+            &index, kinds, &matcher, deadline,
+        )))
+    })
+    .await
+}
+
+/// Answers `Summary`: the code index's counts and the native list's.
+pub(super) async fn summary(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+) -> Result<WorkbenchUpdate, UserError> {
+    let index = search_index(core, s, at).await?;
+    let native = super::native::list(core, s, at).await?;
+    let libs = u32::try_from(native.libs.len()).unwrap_or(u32::MAX);
+    let jni = native
+        .libs
+        .iter()
+        .filter_map(|l| l.info.as_ref().ok())
+        .map(|info| info.exports().filter(|s| s.jni.is_some()).count())
+        .sum::<usize>();
+    Ok(WorkbenchUpdate::Summary(WorkbenchSummary {
+        dex_files: index.dex_files,
+        classes: index.classes,
+        methods: index.methods,
+        libs,
+        jni_exports: u32::try_from(jni).unwrap_or(u32::MAX),
+        likely_secrets: index.likely_secrets,
+    }))
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::single_range_in_vec_init)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_and_ranges_follow_characters() {
+        let text = format!("{}é{}", "a".repeat(200), "b".repeat(600));
+        let w = window(&text, 202);
+        assert_eq!(text[w.clone()].chars().count(), MAX_SNIPPET_CHARS);
+        assert_eq!(text[w.start..].chars().take(LEAD_CHARS).last(), Some('é'));
+        let (out, [m, _]) = plain_with_ranges("x\u{202e}\u{7}é", [&[1..7], &[]]);
+        assert_eq!(out, "x\u{2407}é");
+        assert_eq!(&out[m[0].clone()], "\u{2407}é");
+    }
+
+    #[test]
+    fn empty_matching_expressions_refused() {
+        for p in ["a*", "^", "(x|)"] {
+            let e = Matcher::new(&CodeQuery::Regex(p.into())).err().unwrap();
+            assert_eq!(e.title, "That expression matches empty text");
+        }
+    }
+}

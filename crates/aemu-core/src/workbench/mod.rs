@@ -13,7 +13,12 @@
 //! and file bytes are hostile and never logged; `Debug` shows lengths only.
 #![deny(clippy::indexing_slicing)]
 
+mod code;
+#[cfg(test)]
+mod code_tests;
 pub(crate) mod hex;
+mod native;
+mod search;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -26,11 +31,28 @@ use aemu_sdk::UserError;
 use session::{Session, SessionApk};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+pub use aemu_apk::{
+    Arch, CodeKind, Disasm, DisasmLine, DisasmStart, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
+    MAX_XREF_RESULTS, SmaliText, XrefTarget, XrefUse,
+};
+pub use code::{
+    BUILD_LIMIT, ClassRow, CodeView, MAX_CODE_ROWS, MAX_INDEXED_CLASSES, MAX_RESIDENT_DEX,
+    MAX_RESOURCE_ROWS, MAX_XREF_INPUT, REQUEST_LIMIT, ResourceRow, XrefRow, xref_target,
+};
+pub use native::{
+    MAX_CACHED_LIBS, MAX_NATIVE_ROWS, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
+};
+pub use search::{
+    CodeHit, CodeQuery, CodeResults, CodeSearch, MAX_CODE_HITS, MAX_HIT_KEY_BYTES,
+    MAX_PATTERN_BYTES, MAX_SNIPPET_CHARS, SearchKinds, WorkbenchSummary,
+};
 
 /// The most workbenches open at once.
 pub const MAX_WORKBENCHES: usize = 4;
@@ -129,6 +151,80 @@ pub enum WorkbenchCommand {
     },
     /// Stops this workbench's search (it ends with `SearchHits { done }`).
     CancelSearch(WorkbenchId),
+    /// The base APK's manifest as XML text: `Manifest`.
+    Manifest { id: WorkbenchId, request: u64 },
+    /// Resource values `from..from + n` (at most `MAX_CODE_ROWS`):
+    /// `Resources`.
+    Resources {
+        id: WorkbenchId,
+        from: usize,
+        n: usize,
+        request: u64,
+    },
+    /// Every package with its class count: `Packages` (builds the class
+    /// index the first time).
+    Packages { id: WorkbenchId, request: u64 },
+    /// Classes `from..from + n` of `package` (a Java name, `""` for the
+    /// default package): `Classes`.
+    Classes {
+        id: WorkbenchId,
+        package: String,
+        from: usize,
+        n: usize,
+        request: u64,
+    },
+    /// Class `class` (its descriptor, `ClassRow::key`) with its methods in
+    /// `methods` (at most `MAX_METHODS_PER_REQUEST`): `Code`, or `CodeAt`
+    /// for the first method with code from `methods.start`.
+    ClassView {
+        id: WorkbenchId,
+        class: String,
+        view: CodeView,
+        methods: Range<usize>,
+        request: u64,
+    },
+    /// One method by its key (`Lcls;->name(params)ret`): `Code` or
+    /// `CodeAt`.
+    MethodView {
+        id: WorkbenchId,
+        method: String,
+        view: CodeView,
+        request: u64,
+    },
+    /// Searches the code index (built the first time): `SearchResults`.
+    Search {
+        id: WorkbenchId,
+        search: CodeSearch,
+        request: u64,
+    },
+    /// Who uses `target` (the xref index is built the first time, with a
+    /// `Progress` note): `Xrefs`.
+    Xrefs {
+        id: WorkbenchId,
+        target: XrefTarget,
+        request: u64,
+    },
+    /// The native libraries: `Native`.
+    NativeLibs { id: WorkbenchId, request: u64 },
+    /// Rows `from..from + n` of one table of library `lib`
+    /// (`NativeLibRow::key`): `NativeRows`.
+    NativeView {
+        id: WorkbenchId,
+        lib: String,
+        view: NativeViewKind,
+        from: usize,
+        n: usize,
+        request: u64,
+    },
+    /// One function of library `lib`: `Disasm`.
+    Disassemble {
+        id: WorkbenchId,
+        lib: String,
+        start: DisasmStart,
+        request: u64,
+    },
+    /// The counts for the summary and the App report: `Summary`.
+    Summary { id: WorkbenchId, request: u64 },
 }
 
 impl fmt::Debug for WorkbenchCommand {
@@ -168,6 +264,99 @@ impl fmt::Debug for WorkbenchCommand {
                 id.0
             ),
             WorkbenchCommand::CancelSearch(id) => write!(f, "CancelSearch({})", id.0),
+            WorkbenchCommand::Manifest { id, request } => {
+                write!(f, "Manifest({}, request: {request})", id.0)
+            }
+            WorkbenchCommand::Resources {
+                id,
+                from,
+                n,
+                request,
+            } => write!(f, "Resources({}, {from}+{n}, request: {request})", id.0),
+            WorkbenchCommand::Packages { id, request } => {
+                write!(f, "Packages({}, request: {request})", id.0)
+            }
+            WorkbenchCommand::Classes {
+                id,
+                package,
+                from,
+                n,
+                request,
+            } => write!(
+                f,
+                "Classes({}, package: {} bytes, {from}+{n}, request: {request})",
+                id.0,
+                package.len()
+            ),
+            WorkbenchCommand::ClassView {
+                id,
+                class,
+                view,
+                methods,
+                request,
+            } => write!(
+                f,
+                "ClassView({}, class: {} bytes, {view:?}, {methods:?}, request: {request})",
+                id.0,
+                class.len()
+            ),
+            WorkbenchCommand::MethodView {
+                id,
+                method,
+                view,
+                request,
+            } => write!(
+                f,
+                "MethodView({}, method: {} bytes, {view:?}, request: {request})",
+                id.0,
+                method.len()
+            ),
+            WorkbenchCommand::Search {
+                id,
+                search,
+                request,
+            } => write!(f, "Search({}, {search:?}, request: {request})", id.0),
+            WorkbenchCommand::Xrefs {
+                id,
+                target,
+                request,
+            } => write!(f, "Xrefs({}, {target:?}, request: {request})", id.0),
+            WorkbenchCommand::NativeLibs { id, request } => {
+                write!(f, "NativeLibs({}, request: {request})", id.0)
+            }
+            WorkbenchCommand::NativeView {
+                id,
+                lib,
+                view,
+                from,
+                n,
+                request,
+            } => write!(
+                f,
+                "NativeView({}, lib: {} bytes, {view:?}, {from}+{n}, request: {request})",
+                id.0,
+                lib.len()
+            ),
+            WorkbenchCommand::Disassemble {
+                id,
+                lib,
+                start,
+                request,
+            } => {
+                let start = match start {
+                    DisasmStart::Symbol(name) => format!("symbol of {} bytes", name.len()),
+                    DisasmStart::Address(a) => format!("{a:#x}"),
+                };
+                write!(
+                    f,
+                    "Disassemble({}, lib: {} bytes, {start}, request: {request})",
+                    id.0,
+                    lib.len()
+                )
+            }
+            WorkbenchCommand::Summary { id, request } => {
+                write!(f, "Summary({}, request: {request})", id.0)
+            }
         }
     }
 }
@@ -248,6 +437,42 @@ pub enum WorkbenchUpdate {
         more: bool,
     },
     Failed(UserError),
+    /// The manifest as XML text (plain) and whether it was cut.
+    Manifest(String, bool),
+    Resources(Vec<ResourceRow>),
+    /// (package, class count) in name order, and the class index's notes
+    /// (plain: DEX files that couldn't be read, caps).
+    Packages {
+        packages: Vec<(String, u32)>,
+        notes: Vec<String>,
+    },
+    Classes(Vec<ClassRow>),
+    /// Smali or Java-like text (plain), one `LineInfo` per line.
+    Code(SmaliText),
+    /// Where a code item is, for the hex view (open `file` with `HexOpen`
+    /// first).
+    CodeAt {
+        file: HexFile,
+        offset: u64,
+        len: u64,
+    },
+    SearchResults(CodeResults),
+    /// An xref answer: at most `MAX_XREF_RESULTS` sites, `more` past it,
+    /// and why it may miss uses (plain).
+    Xrefs {
+        sites: Vec<XrefRow>,
+        more: bool,
+        partial: Vec<String>,
+    },
+    /// The native libraries and the list's notes (plain).
+    Native {
+        libs: Vec<NativeLibRow>,
+        notes: Vec<String>,
+    },
+    NativeRows(NativeRows),
+    /// One function's disassembly (plain).
+    Disasm(Disasm),
+    Summary(WorkbenchSummary),
 }
 
 impl fmt::Debug for WorkbenchUpdate {
@@ -287,6 +512,46 @@ impl fmt::Debug for WorkbenchUpdate {
                 hits.len()
             ),
             WorkbenchUpdate::Failed(e) => write!(f, "Failed({} bytes)", e.title.len()),
+            WorkbenchUpdate::Manifest(text, cut) => {
+                write!(f, "Manifest({} bytes, cut: {cut})", text.len())
+            }
+            WorkbenchUpdate::Resources(rows) => write!(f, "Resources({} rows)", rows.len()),
+            WorkbenchUpdate::Packages { packages, notes } => write!(
+                f,
+                "Packages({} packages, {} notes)",
+                packages.len(),
+                notes.len()
+            ),
+            WorkbenchUpdate::Classes(rows) => write!(f, "Classes({} rows)", rows.len()),
+            WorkbenchUpdate::Code(t) => write!(f, "Code({t:?})"),
+            WorkbenchUpdate::CodeAt { file, offset, len } => {
+                write!(f, "CodeAt({file:?}, offset: {offset}, len: {len})")
+            }
+            WorkbenchUpdate::SearchResults(r) => write!(f, "SearchResults({r:?})"),
+            WorkbenchUpdate::Xrefs {
+                sites,
+                more,
+                partial,
+            } => write!(
+                f,
+                "Xrefs({} sites, more: {more}, {} notes)",
+                sites.len(),
+                partial.len()
+            ),
+            WorkbenchUpdate::Native { libs, notes } => {
+                write!(f, "Native({} libs, {} notes)", libs.len(), notes.len())
+            }
+            WorkbenchUpdate::NativeRows(rows) => write!(f, "{rows:?}"),
+            WorkbenchUpdate::Disasm(d) => write!(
+                f,
+                "Disasm({:?}, start: {:#x}, {} lines, cut: {}, {} notes)",
+                d.arch,
+                d.start,
+                d.lines.len(),
+                d.cut,
+                d.notes.len()
+            ),
+            WorkbenchUpdate::Summary(s) => write!(f, "{s:?}"),
         }
     }
 }
@@ -310,6 +575,11 @@ pub fn split_entry_key(key: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 pub(crate) type OpenHook = Arc<dyn Fn(&CancellationToken) + Send + Sync>;
 
+/// Runs at the start of each heavy build's blocking job, with its note
+/// (tests hold a build there).
+#[cfg(test)]
+pub(crate) type BuildHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The open sessions, those opening, and whether the app quits.
 pub(crate) struct Workbenches {
     inner: Mutex<Inner>,
@@ -317,6 +587,8 @@ pub(crate) struct Workbenches {
     open_limit: Mutex<Duration>,
     #[cfg(test)]
     open_hook: Mutex<Option<OpenHook>>,
+    #[cfg(test)]
+    build_hook: Mutex<Option<BuildHook>>,
 }
 
 impl Default for Workbenches {
@@ -327,6 +599,8 @@ impl Default for Workbenches {
             open_limit: Mutex::new(OPEN_LIMIT),
             #[cfg(test)]
             open_hook: Mutex::default(),
+            #[cfg(test)]
+            build_hook: Mutex::default(),
         }
     }
 }
@@ -353,6 +627,24 @@ pub(crate) fn set_open_hook(core: &SharedCore, hook: Option<OpenHook>) {
         .open_hook
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_build_hook(core: &SharedCore, hook: Option<BuildHook>) {
+    *core
+        .workbenches
+        .build_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn build_hook(core: &SharedCore) -> Option<BuildHook> {
+    core.workbenches
+        .build_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[cfg(test)]
@@ -553,6 +845,7 @@ pub(crate) async fn run(core: &SharedCore, cmd: WorkbenchCommand) {
             }
         }
         WorkbenchCommand::CancelSearch(id) => cancel_search(core, id),
+        other => code::run(core, other).await,
     }
 }
 
