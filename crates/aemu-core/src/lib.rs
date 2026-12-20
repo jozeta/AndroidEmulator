@@ -238,7 +238,8 @@ pub use tlsreject::{
 pub use tools::{
     AccessKind, CHANGED_ON_DEVICE, EDIT_CAP, FileFacts, FileProperties, FileType, FolderTotals,
     HEX_PAGE, Hashes, MAX_FACT_BYTES, MAX_PAGES_PER_READ, MAX_TOTAL_ITEMS, STAGING_PREFIX,
-    SaveRequest, VIEW_CAP, access_kind, file_type, valid_package_name, valid_permission,
+    SaveRequest, VIEW_CAP, access_kind, file_type, save_needs_root, valid_package_name,
+    valid_permission,
 };
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,

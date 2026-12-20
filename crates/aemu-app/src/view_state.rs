@@ -193,6 +193,9 @@ pub struct ViewState {
     pub settings: Option<Settings>,
     /// Saved settings that only apply after a restart (the adb port).
     pub restart_required: bool,
+    /// The backups of edited files: total bytes and count, once Settings
+    /// asked (`None` while it waits).
+    pub file_backups: Option<(u64, u64)>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -265,6 +268,7 @@ impl ViewState {
         ViewState {
             settings: None,
             restart_required: false,
+            file_backups: None,
             view: None,
             refresh: Refresh::Loading,
             devices: vec![],
@@ -746,8 +750,8 @@ impl ViewState {
                 self.links.insert(device, WorkspaceLink { id, name });
             }
             Event::WorkspaceNotice(text) => self.push_message(Message::info(text)),
-            // For the Settings backups row (the viewer tasks show it).
-            Event::FileBackups { .. } => {}
+            // The Settings backups row.
+            Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
             }

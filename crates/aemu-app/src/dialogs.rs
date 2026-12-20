@@ -13,6 +13,11 @@ use egui::{ComboBox, DragValue, Id, Modal, RichText, TextEdit, Ui};
 
 /// Shown under the upstream proxy when it isn't on this computer.
 pub const NON_LOOPBACK: &str = "Traffic will go to another computer";
+/// Settings' row of the backups the file viewer keeps before a save.
+pub const BACKUPS_TITLE: &str = "Backups of edited files";
+/// Delete all…'s confirm.
+pub const DELETE_BACKUPS_QUESTION: &str =
+    "Delete every backup of edited files? This can't be undone.";
 
 /// The upstream proxy presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +213,8 @@ pub struct SettingsDraft {
     /// The settings last checked and the answer (checking reads the
     /// upstream CA file, so it runs only when the draft changed).
     checked: Option<(Settings, Result<(), String>)>,
+    /// The backups row's Delete all… asks (not a setting).
+    confirm_delete_backups: bool,
     /// How many checks ran (tests).
     #[cfg(test)]
     checks: usize,
@@ -229,6 +236,7 @@ impl SettingsDraft {
             intercept: s.intercept.clone(),
             match_replace: s.match_replace.clone(),
             checked: None,
+            confirm_delete_backups: false,
             #[cfg(test)]
             checks: 0,
         }
@@ -292,12 +300,14 @@ pub fn after_close(dialog: Dialog, settings: Option<&Settings>) -> Option<Dialog
 }
 
 /// Shows the open dialog. Returns true when it should close.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     dialog: &mut Dialog,
     components: &ComponentsDialogView,
     certs: &CertsData,
     restart_required: bool,
+    backups: Option<(u64, u64)>,
     devices: &[DeviceSummary],
     actions: &mut Vec<Action>,
 ) -> bool {
@@ -311,7 +321,7 @@ pub fn show(
         ui.set_width(width);
         match dialog {
             Dialog::Certificates(s) => certs_settings::show(ui, s, certs, actions),
-            Dialog::Settings(draft) => settings(ui, draft, restart_required, actions),
+            Dialog::Settings(draft) => settings(ui, draft, restart_required, backups, actions),
             Dialog::About => about(ui),
             Dialog::Components => components_view::show(ui, components, actions),
             Dialog::Clone {
@@ -347,6 +357,7 @@ fn settings(
     ui: &mut Ui,
     draft: &mut SettingsDraft,
     restart_required: bool,
+    backups: Option<(u64, u64)>,
     actions: &mut Vec<Action>,
 ) -> bool {
     ui.heading("Settings");
@@ -431,6 +442,8 @@ fn settings(
         manage = true;
     }
     ui.add_space(8.0);
+    backups_section(ui, draft, backups, actions);
+    ui.add_space(8.0);
     proxy_section(ui, &mut draft.proxy);
     let check = draft.check();
     if let Err(reason) = &check {
@@ -449,6 +462,61 @@ fn settings(
         }
     });
     close || manage
+}
+
+/// Settings → Backups of edited files: their total size and count (asked
+/// when Settings opens) and Delete all…, which asks first.
+fn backups_section(
+    ui: &mut Ui,
+    draft: &mut SettingsDraft,
+    backups: Option<(u64, u64)>,
+    actions: &mut Vec<Action>,
+) {
+    ui.label(RichText::new(BACKUPS_TITLE).strong());
+    muted(
+        ui,
+        "Before the first save of an edited device file, the file viewer keeps its original \
+         here, in owner-only files in the app's data folder (at most 200 files and 1 GiB per \
+         device; the oldest go first). They are never part of a workspace export.",
+    );
+    let any = match backups {
+        None => {
+            ui.label("Counting…");
+            false
+        }
+        Some((_, 0)) => {
+            ui.label("No backups");
+            false
+        }
+        Some((bytes, 1)) => {
+            ui.label(format!("{} in 1 file", format_bytes(bytes)));
+            true
+        }
+        Some((bytes, files)) => {
+            ui.label(format!("{} in {files} files", format_bytes(bytes)));
+            true
+        }
+    };
+    if draft.confirm_delete_backups {
+        ui.label(DELETE_BACKUPS_QUESTION);
+        ui.horizontal(|ui| {
+            // The destructive choice is not the accent button.
+            if ui.button("Delete all").clicked() {
+                actions.push(Action::Send(Command::FileBackups(
+                    aemu_core::BackupsCommand::DeleteAll,
+                )));
+                draft.confirm_delete_backups = false;
+            }
+            if primary_button(ui, true, "Cancel").clicked() {
+                draft.confirm_delete_backups = false;
+            }
+        });
+    } else if ui
+        .add_enabled(any, egui::Button::new("Delete all…"))
+        .clicked()
+    {
+        draft.confirm_delete_backups = true;
+    }
 }
 
 /// Settings → Proxy: the upstream proxy (a preset or host and port), an
@@ -771,7 +839,7 @@ mod tests {
             let mut actions = vec![];
             let mut close = false;
             let mut output = ctx.run_ui(input((600.0, 1600.0), events), |ui| {
-                close = settings(ui, &mut draft, false, &mut actions);
+                close = settings(ui, &mut draft, false, None, &mut actions);
             });
             output.textures_delta.clear();
             let at = output.shapes.iter().find_map(|c| match &c.shape {
@@ -827,7 +895,7 @@ mod tests {
         for _ in 0..2 {
             let mut actions = vec![];
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                settings(ui, draft, false, &mut actions);
+                settings(ui, draft, false, None, &mut actions);
             });
             output.textures_delta.clear();
             texts = output
@@ -840,6 +908,48 @@ mod tests {
                 .collect();
         }
         texts
+    }
+
+    #[test]
+    fn settings_shows_backup_usage_and_delete_all_confirms() {
+        use crate::workspaces::testing::{click, texts};
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft::from_settings(&Settings::default());
+        // Asked when Settings opens: waiting for the answer.
+        let t = texts(&ctx, |ui| {
+            settings(ui, &mut draft, false, None, &mut vec![]);
+        });
+        assert!(t.iter().any(|s| s == BACKUPS_TITLE), "{t:?}");
+        assert!(t.iter().any(|s| s == "Counting…"), "{t:?}");
+        let usage = Some((3 * 1024 * 1024, 4));
+        let t = texts(&ctx, |ui| {
+            settings(ui, &mut draft, false, usage, &mut vec![]);
+        });
+        assert!(t.iter().any(|s| s == "3.0 MB in 4 files"), "{t:?}");
+        // Delete all… asks first.
+        let mut actions = vec![];
+        click(&ctx, "Delete all…", |ui| {
+            settings(ui, &mut draft, false, usage, &mut actions);
+        });
+        assert!(actions.is_empty());
+        let t = texts(&ctx, |ui| {
+            settings(ui, &mut draft, false, usage, &mut vec![]);
+        });
+        assert!(t.iter().any(|s| s == DELETE_BACKUPS_QUESTION), "{t:?}");
+        click(&ctx, "Delete all", |ui| {
+            settings(ui, &mut draft, false, usage, &mut actions);
+        });
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Send(Command::FileBackups(
+                aemu_core::BackupsCommand::DeleteAll
+            ))]
+        ));
+        // No backups: nothing to delete.
+        let t = texts(&ctx, |ui| {
+            settings(ui, &mut draft, false, Some((0, 0)), &mut vec![]);
+        });
+        assert!(t.iter().any(|s| s == "No backups"), "{t:?}");
     }
 
     #[test]

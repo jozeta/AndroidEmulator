@@ -20,6 +20,9 @@ mod decode;
 mod facts;
 mod open;
 mod paged;
+pub mod save;
+#[cfg(test)]
+mod save_tests;
 #[cfg(test)]
 mod tests;
 
@@ -154,6 +157,9 @@ pub struct ViewerOut {
     pub database: Option<String>,
     /// Show this file picker.
     pub pick: Option<Pick>,
+    /// Read the file again from the device (Reload after a conflict, or a
+    /// restored backup).
+    pub reload: bool,
 }
 
 /// The id of the viewer's text editor in the Files tab of device `id`.
@@ -534,6 +540,11 @@ enum State {
 
 /// One open file.
 pub struct Viewer {
+    /// The device's id (the commands' `id`).
+    id: String,
+    /// The device's name (the Save dialogs name it) and kind.
+    device_name: String,
+    device_kind: DeviceKind,
     path: String,
     how: OpenAs,
     /// Where to go once the file is open.
@@ -554,6 +565,8 @@ pub struct Viewer {
     /// A widget of the viewer had the keyboard after the last pass (an
     /// Escape then only leaves it, it doesn't go back to the list).
     had_keys: bool,
+    /// Save, its dialogs and Restore backup….
+    save: save::SaveFlow,
 }
 
 impl std::fmt::Debug for Viewer {
@@ -595,6 +608,9 @@ impl Viewer {
             cmd: ToolCommand::ReadFile { path: path.clone() },
         });
         Viewer {
+            id: id.to_owned(),
+            device_name: String::new(),
+            device_kind: DeviceKind::Research,
             facts: FactsStrip::new(path.clone()),
             path,
             how,
@@ -608,6 +624,7 @@ impl Viewer {
             pick: None,
             sha256: None,
             had_keys: false,
+            save: save::SaveFlow::default(),
         }
     }
 
@@ -829,14 +846,7 @@ impl Viewer {
         }
     }
 
-    /// The edits differ from the file as opened.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Save and the unsaved-edit prompts (file viewer Task 17) ask"
-        )
-    )]
+    /// The edits differ from the file as opened (or as last saved).
     pub fn is_dirty(&self) -> bool {
         match &self.state {
             State::Ready(r) => r.is_dirty(),
@@ -846,10 +856,6 @@ impl Viewer {
 
     /// The bytes the file would be written as (`None` for a file that
     /// can't be edited here: still loading, failed or paged).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Save (file viewer Task 17) writes them")
-    )]
     pub fn current_bytes(&self) -> Option<Result<Vec<u8>, EncodeError>> {
         match &self.state {
             State::Ready(r) => Some(r.current_bytes()),
@@ -988,8 +994,19 @@ impl Viewer {
         out: &mut Vec<Command>,
     ) -> ViewerOut {
         let mut vo = ViewerOut::default();
+        self.device_kind = device;
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
         let keys_before = self.had_keys || self.has_keys() || ui.ctx().text_edit_focused();
+        // A dialog had the keys: Escape closes it, not the viewer.
+        let dialog_before = self.save.showing();
+        // ⌘S while the viewer has the keyboard is its Save (the window
+        // leaves the key here; elsewhere it is the screenshot).
+        if keys_before
+            && !dialog_before
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S))
+        {
+            self.ask_save();
+        }
         if self.poll() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
@@ -1011,8 +1028,8 @@ impl Viewer {
                 });
             }
             State::Failed => muted(ui, "The file couldn't be opened."),
-            State::Ready(_) => self.ready_ui(ui, id, device, hl),
-            State::Paged(_) => self.paged_ui(ui, id, device, hl),
+            State::Ready(_) => self.ready_ui(ui, id, device, hl, out),
+            State::Paged(_) => self.paged_ui(ui, id, device, hl, out),
         }
         let mut cmds = self.facts.take_commands();
         if let State::Paged(p) = &mut self.state {
@@ -1022,11 +1039,13 @@ impl Viewer {
             id: id.to_string(),
             cmd,
         }));
+        self.save_dialogs(ui.ctx(), out);
         if std::mem::take(&mut self.database) {
             vo.database = Some(self.path.clone());
         }
         vo.pick = self.pick.take();
-        if escape && !keys_before {
+        vo.reload = std::mem::take(&mut self.save.reload);
+        if escape && !keys_before && !dialog_before && !self.save.showing() {
             vo.back = true;
         }
         self.had_keys = self.has_keys() || ui.ctx().text_edit_focused();
@@ -1035,8 +1054,9 @@ impl Viewer {
 
     /// The "⋯" menu: every item is there; one that can't run says why in
     /// small text under it.
-    fn menu(&mut self, ui: &mut Ui) {
+    fn menu(&mut self, ui: &mut Ui, out: &mut Vec<Command>) {
         let sqlite = self.is_sqlite();
+        let blocked = self.write_blocked();
         ui.menu_button("⋯", |ui| {
             if ui.button("Download…").clicked() {
                 self.download();
@@ -1048,8 +1068,16 @@ impl Viewer {
                 self.facts.open();
                 ui.close();
             }
-            ui.add_enabled(false, Button::new("Restore backup…"));
-            small(ui, "No backups of this file yet");
+            if ui
+                .add_enabled(blocked.is_none(), Button::new(save::RESTORE_BACKUP))
+                .clicked()
+            {
+                self.open_restore(out);
+                ui.close();
+            }
+            if let Some(reason) = &blocked {
+                small(ui, reason);
+            }
             if ui
                 .add_enabled(sqlite, Button::new("Open in Database browser"))
                 .clicked()
@@ -1061,6 +1089,23 @@ impl Viewer {
                 small(ui, "Only for SQLite databases");
             }
         });
+    }
+
+    /// Save…, Decode and the "⋯" menu; why Save can't be used, and what
+    /// the last save did, as small text under them.
+    fn tools_row(&mut self, ui: &mut Ui, out: &mut Vec<Command>) {
+        let mut blocked = None;
+        ui.horizontal_wrapped(|ui| {
+            blocked = self.save_button(ui);
+            self.decode_toggle(ui);
+            self.menu(ui, out);
+        });
+        if let Some(reason) = &blocked {
+            small(ui, reason);
+        }
+        if let Some(note) = self.save_note() {
+            small(ui, note);
+        }
     }
 
     fn decode_toggle(&mut self, ui: &mut Ui) {
@@ -1092,7 +1137,14 @@ impl Viewer {
         }
     }
 
-    fn ready_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, hl: &Highlighter) {
+    fn ready_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        hl: &Highlighter,
+        out: &mut Vec<Command>,
+    ) {
         let path = self.path.clone();
         let mut reopen_latin1 = false;
         let mut reopen_detected = false;
@@ -1155,10 +1207,7 @@ impl Viewer {
                 self.selection = None;
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            self.decode_toggle(ui);
-            self.menu(ui);
-        });
+        self.tools_row(ui, out);
         let State::Ready(r) = &mut self.state else {
             return;
         };
@@ -1231,7 +1280,14 @@ impl Viewer {
         }
     }
 
-    fn paged_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, hl: &Highlighter) {
+    fn paged_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        hl: &Highlighter,
+        out: &mut Vec<Command>,
+    ) {
         {
             let State::Paged(p) = &mut self.state else {
                 return;
@@ -1242,10 +1298,7 @@ impl Viewer {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            self.decode_toggle(ui);
-            self.menu(ui);
-        });
+        self.tools_row(ui, out);
         small(ui, PAGED_NOTE);
         if self.is_sqlite() {
             ui.horizontal_wrapped(|ui| {
@@ -1520,6 +1573,16 @@ impl Viewer {
 
     pub fn open_facts(&mut self) {
         self.facts.open();
+    }
+
+    /// Replaces the editable text (one undo step), as typing would.
+    pub fn set_text(&mut self, text: &str) {
+        if let State::Ready(r) = &mut self.state
+            && let Some(ed) = r.editor.as_mut()
+        {
+            ed.replace_text(text.to_owned());
+            r.text_changes += 1;
+        }
     }
 }
 

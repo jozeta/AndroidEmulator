@@ -7,7 +7,9 @@ use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
 use super::table::{self, Col, Spec, mono};
+use super::viewer::save::{AfterEdits, EditsPrompt, EditsState};
 use super::viewer::{BuildSlot, FileContentParts, OpenAs, Viewer};
+use super::workspace::PromptChoice;
 use super::{Busy, focus_ring};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
@@ -298,6 +300,12 @@ pub struct FilesView {
     /// What a jump found when its folder arrived (its file was gone);
     /// shown until another folder is asked for.
     pub arrival_note: Option<&'static str>,
+    /// The prompt before something closes the viewer's unsaved edits; the
+    /// device window draws it (and asks it before closing).
+    pub edits_prompt: Option<EditsPrompt>,
+    /// The device's name and kind (the viewer's Save dialogs name it).
+    pub device_name: String,
+    device_kind: Option<DeviceKind>,
 }
 
 impl FilesView {
@@ -629,17 +637,183 @@ impl FilesView {
         }
     }
 
-    /// Opens the file `name` of the folder on show in the viewer.
+    /// Opens the file `name` of the folder on show in the viewer (after
+    /// asking about unsaved edits).
     pub fn view(&mut self, id: &str, name: &str, out: &mut Vec<Command>) {
         let path = join(&self.shown, name);
-        self.viewer = Some(Viewer::open(
-            id,
-            path,
-            OpenAs::Auto,
-            None,
-            &self.builds,
-            out,
-        ));
+        self.open_asking(id, path, out);
+    }
+
+    /// Opens `path` in the viewer, unless the open one has unsaved edits:
+    /// then the prompt asks first, and opens it after.
+    fn open_asking(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
+        if !self.ask_edits(AfterEdits::Open(path.clone())) {
+            self.open_viewer(id, path, out);
+        }
+    }
+
+    /// Opens `path` in the viewer at once.
+    fn open_viewer(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
+        let mut v = Viewer::open(id, path, OpenAs::Auto, None, &self.builds, out);
+        v.set_device(
+            &self.device_name,
+            self.device_kind.unwrap_or(DeviceKind::Research),
+        );
+        self.viewer = Some(v);
+    }
+
+    /// The name of the viewer's file when it has unsaved edits.
+    pub fn unsaved_edit(&self) -> Option<String> {
+        self.viewer.as_ref()?.unsaved_name()
+    }
+
+    fn edits_prompt_for(&self, then: AfterEdits) -> Option<EditsPrompt> {
+        self.viewer.as_ref()?.edits_prompt(then)
+    }
+
+    /// Asks about the viewer's unsaved edits before `then`: whether it
+    /// asks (or already does, for something else), so `then` waits.
+    pub fn ask_edits(&mut self, then: AfterEdits) -> bool {
+        if self.edits_prompt.is_some() {
+            return true;
+        }
+        self.edits_prompt = self.edits_prompt_for(then);
+        self.edits_prompt.is_some()
+    }
+
+    /// Back in the viewer: it closes, after asking about unsaved edits.
+    pub fn close_viewer(&mut self) {
+        if !self.ask_edits(AfterEdits::CloseFile) {
+            self.viewer = None;
+        }
+    }
+
+    /// A choice in the unsaved-edit prompt. Save sends the save (the
+    /// prompt names the file and the device) and waits for it; Discard
+    /// drops the edits and goes on; Cancel calls it off. Closing or
+    /// opening a file is done here; what is left for the window is
+    /// returned.
+    pub fn edits_choice(
+        &mut self,
+        id: &str,
+        choice: PromptChoice,
+        out: &mut Vec<Command>,
+    ) -> Option<AfterEdits> {
+        let prompt = self.edits_prompt.as_mut()?;
+        match choice {
+            PromptChoice::Save => {
+                if prompt.state != EditsState::Asking {
+                    return None;
+                }
+                match self.viewer.as_mut().map(|v| v.save_now(false, out)) {
+                    Some(Ok(request)) => prompt.state = EditsState::Saving(request),
+                    Some(Err(reason)) => prompt.blocked = Some(reason),
+                    None => {
+                        let then = self.edits_prompt.take()?.then;
+                        return self.after_edits(id, then, out);
+                    }
+                }
+                None
+            }
+            PromptChoice::Discard => {
+                let then = self.edits_prompt.take()?.then;
+                self.viewer = None;
+                self.after_edits(id, then, out)
+            }
+            PromptChoice::Cancel => {
+                self.edits_prompt = None;
+                None
+            }
+        }
+    }
+
+    /// The prompt's Save ended clean: what was waiting goes on (closing or
+    /// opening a file here; the rest is returned for the window).
+    pub fn take_edits_done(&mut self, id: &str, out: &mut Vec<Command>) -> Option<AfterEdits> {
+        if self.edits_prompt.as_ref()?.state != EditsState::Saved {
+            return None;
+        }
+        let then = self.edits_prompt.take()?.then;
+        self.after_edits(id, then, out)
+    }
+
+    fn after_edits(
+        &mut self,
+        id: &str,
+        then: AfterEdits,
+        out: &mut Vec<Command>,
+    ) -> Option<AfterEdits> {
+        match then {
+            AfterEdits::CloseFile => {
+                self.viewer = None;
+                None
+            }
+            AfterEdits::Open(path) => {
+                self.open_viewer(id, path, out);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// An answer to a save, a restore or a backups list: the viewer takes
+    /// its own, and the unsaved-edit prompt waiting for that save goes on
+    /// (saved) or is called off (the viewer shows why).
+    pub fn save_update(&mut self, update: &aemu_core::ToolUpdate) {
+        use aemu_core::ToolUpdate as U;
+        let Some(v) = self.viewer.as_mut() else {
+            return;
+        };
+        let (request, ok) = match update {
+            U::FileSaved {
+                path,
+                request,
+                sha256,
+                pruned,
+                ..
+            } => {
+                if !v.saved(path, *request, sha256) {
+                    return;
+                }
+                v.pruned(*pruned);
+                (*request, true)
+            }
+            U::SaveConflict { path, request } => {
+                if !v.conflict(path, *request) {
+                    return;
+                }
+                (*request, false)
+            }
+            U::SaveFailed {
+                path,
+                request,
+                error,
+                touched,
+            } => {
+                if !v.save_failed(path, *request, error, *touched) {
+                    return;
+                }
+                (*request, false)
+            }
+            U::Backups { path, list } => {
+                v.backups(path, list.clone());
+                return;
+            }
+            _ => return,
+        };
+        if self
+            .edits_prompt
+            .as_ref()
+            .is_some_and(|p| p.state == EditsState::Saving(request))
+        {
+            if ok {
+                if let Some(p) = self.edits_prompt.as_mut() {
+                    p.state = EditsState::Saved;
+                }
+            } else {
+                self.edits_prompt = None;
+            }
+        }
     }
 
     /// The facts and first bytes of a file arrived for the viewer (one
@@ -700,17 +874,9 @@ impl FilesView {
     }
 
     /// Opens the file at the full device path `path` (a find result) in the
-    /// viewer.
+    /// viewer (after asking about unsaved edits).
     pub fn open_found(&mut self, id: &str, path: &str, out: &mut Vec<Command>) {
-        let path = path.to_owned();
-        self.viewer = Some(Viewer::open(
-            id,
-            path,
-            OpenAs::Auto,
-            None,
-            &self.builds,
-            out,
-        ));
+        self.open_asking(id, path.to_owned(), out);
     }
 
     /// Reading `path` failed: the viewer waiting for it stops waiting, and
@@ -816,6 +982,8 @@ impl FilesView {
             rows_hl: std::mem::take(&mut self.rows_hl),
             marks: std::mem::take(&mut self.marks),
             hl: self.hl.take(),
+            device_name: std::mem::take(&mut self.device_name),
+            device_kind: self.device_kind,
             ..FilesView::default()
         };
     }
@@ -863,17 +1031,24 @@ impl FilesView {
         if self.database_ui(ui, id, busy, out) {
             return;
         }
+        self.device_kind = Some(device);
         if let Some(viewer) = self.viewer.as_mut() {
             let hl = self
                 .hl
                 .clone()
                 .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+            viewer.set_device(&self.device_name, device);
             let vo = viewer.ui(ui, id, device, &hl, out);
             if let Some(p) = vo.pick {
                 *pick = Some(p);
             }
-            if vo.back {
-                self.viewer = None;
+            if vo.reload {
+                // Reload (its own confirm) or a restored backup: the
+                // device's file again, the edits dropped.
+                let path = viewer.path().to_owned();
+                self.open_viewer(id, path, out);
+            } else if vo.back {
+                self.close_viewer();
             } else if let Some(remote) = vo.database {
                 // "Open in Database browser": the browser shows instead of
                 // the viewer and Back returns to it.
@@ -2740,5 +2915,149 @@ mod tests {
         list_in(&mut v, "/sdcard/c", &many);
         assert_eq!(v.rows_hl.entries(), MAX_FILE_ENTRIES);
         assert_eq!(matched_dirs(&v), ["/sdcard/c".to_string()].into());
+    }
+
+    /// A Files tab viewing `/sdcard/a.txt` ("hello\n") on "Pixel 9", its
+    /// text edited when `dirty`.
+    fn viewing_edited(dirty: bool) -> FilesView {
+        let mut v = FilesView {
+            device_name: "Pixel 9".into(),
+            ..FilesView::default()
+        };
+        v.open_found("d", "/sdcard/a.txt", &mut vec![]);
+        v.viewer_content(FileContentParts {
+            path: "/sdcard/a.txt".into(),
+            facts: aemu_core::FileFacts::default(),
+            bytes: b"hello\n".to_vec(),
+            truncated: false,
+            sha256: Some(aemu_core::sha256_hex(b"hello\n")),
+        });
+        let viewer = v.viewer.as_mut().expect("viewer");
+        viewer.settle();
+        if dirty {
+            viewer.set_text("edited\n");
+        }
+        v
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn viewed(v: &FilesView) -> Option<&str> {
+        v.viewer.as_ref().map(Viewer::path)
+    }
+
+    #[test]
+    fn closing_dirty_file_asks() {
+        // No edits: Back closes it.
+        let mut v = viewing_edited(false);
+        assert_eq!(v.unsaved_edit(), None);
+        v.close_viewer();
+        assert!(v.viewer.is_none());
+        assert!(v.edits_prompt.is_none());
+        // Edits: asked first; the file stays open.
+        let mut v = viewing_edited(true);
+        assert_eq!(v.unsaved_edit().as_deref(), Some("a.txt"));
+        v.close_viewer();
+        assert_eq!(viewed(&v), Some("/sdcard/a.txt"));
+        let p = v.edits_prompt.as_ref().expect("asked");
+        assert_eq!(p.then, AfterEdits::CloseFile);
+        assert_eq!(p.path, "/sdcard/a.txt");
+        assert_eq!(p.device, "Pixel 9");
+        // Cancel: nothing changes.
+        let mut out = vec![];
+        assert_eq!(v.edits_choice("d", PromptChoice::Cancel, &mut out), None);
+        assert!(out.is_empty());
+        assert!(v.edits_prompt.is_none());
+        assert!(v.viewer.as_ref().is_some_and(Viewer::is_dirty));
+        // Back (Escape) in the viewer asks too.
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v, vec![]);
+        pass(&ctx, &mut v, vec![key(egui::Key::Escape)]);
+        assert!(v.edits_prompt.is_some(), "Back asks");
+        assert!(v.viewer.is_some());
+        // Save: the file is written first, and closes once it is saved.
+        let mut out = vec![];
+        assert_eq!(v.edits_choice("d", PromptChoice::Save, &mut out), None);
+        let request = match tools_of(&out)[..] {
+            [ToolCommand::SaveFile(r)] => {
+                assert_eq!(r.bytes.as_slice(), b"edited\n");
+                assert!(r.backup);
+                r.request
+            }
+            _ => panic!("one save: {out:?}"),
+        };
+        assert!(v.viewer.is_some(), "open while it saves");
+        v.save_update(&aemu_core::ToolUpdate::FileSaved {
+            path: "/sdcard/a.txt".into(),
+            request,
+            sha256: aemu_core::sha256_hex(b"edited\n"),
+            backup: None,
+            pruned: 0,
+        });
+        assert_eq!(v.take_edits_done("d", &mut vec![]), None, "closed here");
+        assert!(v.viewer.is_none());
+        assert!(v.edits_prompt.is_none());
+        // A failed save calls the close off; the viewer says why.
+        let mut v = viewing_edited(true);
+        v.close_viewer();
+        let mut out = vec![];
+        v.edits_choice("d", PromptChoice::Save, &mut out);
+        let request = match tools_of(&out)[..] {
+            [ToolCommand::SaveFile(r)] => r.request,
+            _ => panic!("one save: {out:?}"),
+        };
+        v.save_update(&aemu_core::ToolUpdate::SaveConflict {
+            path: "/sdcard/a.txt".into(),
+            request,
+        });
+        assert!(v.edits_prompt.is_none());
+        assert_eq!(v.take_edits_done("d", &mut vec![]), None);
+        assert!(v.viewer.as_ref().is_some_and(Viewer::is_dirty));
+    }
+
+    #[test]
+    fn opening_another_file_asks() {
+        let mut v = viewing_edited(true);
+        let mut out = vec![];
+        v.open_found("d", "/sdcard/b.txt", &mut out);
+        assert!(out.is_empty(), "nothing read yet: {out:?}");
+        assert_eq!(viewed(&v), Some("/sdcard/a.txt"));
+        assert_eq!(
+            v.edits_prompt.as_ref().map(|p| p.then.clone()),
+            Some(AfterEdits::Open("/sdcard/b.txt".into()))
+        );
+        // Discard: the other file opens, nothing is written.
+        let mut out = vec![];
+        assert_eq!(v.edits_choice("d", PromptChoice::Discard, &mut out), None);
+        assert_eq!(viewed(&v), Some("/sdcard/b.txt"));
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ReadFile { path }] if path == "/sdcard/b.txt"),
+            "{out:?}"
+        );
+        // No edits: it opens at once.
+        let mut v = viewing_edited(false);
+        v.open_found("d", "/sdcard/b.txt", &mut vec![]);
+        assert_eq!(viewed(&v), Some("/sdcard/b.txt"));
+        assert!(v.edits_prompt.is_none());
+    }
+
+    #[test]
+    fn discard_closes_without_saving() {
+        let mut v = viewing_edited(true);
+        v.close_viewer();
+        let mut out = vec![];
+        assert_eq!(v.edits_choice("d", PromptChoice::Discard, &mut out), None);
+        assert!(out.is_empty(), "nothing written: {out:?}");
+        assert!(v.viewer.is_none());
+        assert!(v.edits_prompt.is_none());
+        assert_eq!(v.unsaved_edit(), None);
     }
 }

@@ -13,6 +13,7 @@ use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::panels::saved_text;
 use crate::panels::traffic::HeldPull;
+use crate::panels::viewer::save::{DeviceAction, EditSave};
 use crate::panels::workspace::{self, PromptChoice, PromptStep, QuitPrompt, QuitRow};
 use crate::pickers;
 use crate::shortcuts::{self, ShortcutAction};
@@ -140,16 +141,206 @@ pub struct App {
     quit_gate: QuitGate,
 }
 
-/// Whether a quit may go on: open workspaces with unsaved items are asked
-/// about first ([`QuitPrompt`]), once per quit.
+/// Whether a quit may go on: files with unsaved edits are asked about
+/// first ([`EditsQuit`]), then open workspaces with unsaved items
+/// ([`QuitPrompt`]), each once per quit.
 #[derive(Debug, Default)]
 struct QuitGate {
     prompt: Option<QuitPrompt>,
     /// The unsaved items were asked about for this quit.
     checked: bool,
+    edits: Option<EditsQuit>,
+    /// The unsaved edits were asked about for this quit (saved or
+    /// discarded).
+    edits_checked: bool,
+}
+
+/// A file with unsaved edits in a device window, at quit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditRow {
+    device: String,
+    /// The device's name and the file's full path (untrusted, drawn plain).
+    device_name: String,
+    path: String,
+}
+
+/// The quit's question about unsaved edits (Save, Quit without saving,
+/// Cancel), and the saves that run after Save.
+#[derive(Debug)]
+struct EditsQuit {
+    rows: Vec<EditRow>,
+    /// The devices whose save hasn't ended.
+    waiting: BTreeSet<String>,
+    /// Which saves didn't end clean (their windows say why): the quit
+    /// stops until Quit anyway or Cancel.
+    error: Option<String>,
+}
+
+/// The device a library command that ends a device run is for (Stop,
+/// Restart, Delete): its window asks about unsaved edits first.
+pub(crate) fn edits_device(cmd: &Command) -> Option<&str> {
+    DeviceAction::of(cmd).map(|(id, _)| id)
+}
+
+/// The commands a dialog needs when it opens: Settings asks for the
+/// backups' total size and count.
+fn dialog_commands(d: &Dialog) -> Vec<Command> {
+    match d {
+        Dialog::Settings(_) => vec![Command::FileBackups(aemu_core::BackupsCommand::Usage)],
+        _ => vec![],
+    }
+}
+
+/// A row's line: "a.txt on Pixel 9: /sdcard/a.txt".
+fn edit_row_line(r: &EditRow) -> String {
+    let path = aemu_core::sanitize_line(&r.path, false);
+    let name = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&path);
+    format!(
+        "{name} on {}: {path}",
+        aemu_core::sanitize_line(&r.device_name, false)
+    )
+}
+
+/// The quit's unsaved-edit prompt; the choice made in this pass.
+fn edits_quit_body(ui: &mut Ui, p: &EditsQuit) -> Option<PromptChoice> {
+    let mut choice = None;
+    ui.set_max_width(440.0);
+    let saving = !p.waiting.is_empty();
+    if p.error.is_some() && !saving {
+        ui.heading("Not everything was saved");
+    } else {
+        ui.heading("Save your edits first?");
+    }
+    for r in &p.rows {
+        ui.add(egui::Label::new(edit_row_line(r)).wrap());
+    }
+    widgets::muted(
+        ui,
+        "Save writes each file to its device (the original is kept as a backup first). \
+         Quitting without saving loses the edits.",
+    );
+    if let Some(e) = &p.error {
+        let color = theme::palette_of(ui).bad_text;
+        ui.add(egui::Label::new(RichText::new(e.as_str()).color(color)).wrap());
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if p.error.is_none() {
+            let label = if saving { "Saving…" } else { "Save and quit" };
+            if widgets::primary_button(ui, !saving, label).clicked() {
+                choice = Some(PromptChoice::Save);
+            }
+        }
+        let quit = if p.error.is_some() {
+            "Quit anyway"
+        } else {
+            "Quit without saving"
+        };
+        if ui.add_enabled(!saving, egui::Button::new(quit)).clicked() {
+            choice = Some(PromptChoice::Discard);
+        }
+        if ui.button("Cancel").clicked() {
+            choice = Some(PromptChoice::Cancel);
+        }
+    });
+    choice
 }
 
 impl QuitGate {
+    /// A quit request, before the workspaces: whether it goes on now.
+    /// `rows` lists the files with unsaved edits now; it runs only when the
+    /// gate asks.
+    fn allows_edits(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<EditRow>) -> bool {
+        if self.edits.is_some() {
+            return false;
+        }
+        if self.edits_checked || self.checked || stopping {
+            return true;
+        }
+        let rows = rows();
+        if rows.is_empty() {
+            return true;
+        }
+        self.edits = Some(EditsQuit {
+            rows,
+            waiting: BTreeSet::new(),
+            error: None,
+        });
+        false
+    }
+
+    /// A choice in the unsaved-edit prompt; `save` gives the commands that
+    /// save a device's file. Returns whether the quit goes on now.
+    fn choose_edits(
+        &mut self,
+        choice: PromptChoice,
+        mut save: impl FnMut(&str) -> Vec<Command>,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        let Some(e) = &mut self.edits else {
+            return false;
+        };
+        match choice {
+            PromptChoice::Save => {
+                if e.waiting.is_empty() && e.error.is_none() {
+                    for r in &e.rows {
+                        e.waiting.insert(r.device.clone());
+                        out.extend(save(&r.device));
+                    }
+                }
+                false
+            }
+            PromptChoice::Discard => {
+                self.edits = None;
+                self.edits_checked = true;
+                true
+            }
+            PromptChoice::Cancel => {
+                self.edits = None;
+                false
+            }
+        }
+    }
+
+    /// The saves after "Save and quit", as each window says (`status`):
+    /// whether the quit goes on now (every one saved clean).
+    fn feed_edits(&mut self, status: impl Fn(&str) -> EditSave) -> bool {
+        let Some(e) = &mut self.edits else {
+            return false;
+        };
+        if e.waiting.is_empty() {
+            return false;
+        }
+        let mut failed = vec![];
+        e.waiting.retain(|d| match status(d) {
+            EditSave::Saving => true,
+            EditSave::Clean => false,
+            EditSave::Failed => {
+                failed.push(d.clone());
+                false
+            }
+        });
+        if !failed.is_empty() {
+            let names: Vec<String> = e
+                .rows
+                .iter()
+                .filter(|r| failed.contains(&r.device))
+                .map(edit_row_line)
+                .collect();
+            e.error = Some(format!(
+                "Not saved: {}. Its window says why.",
+                names.join("; ")
+            ));
+        }
+        if e.waiting.is_empty() && e.error.is_none() {
+            self.edits = None;
+            self.edits_checked = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// A quit request: whether it goes on now. `rows` counts each open
     /// workspace's unsaved items now; it runs only when the gate asks.
     fn allows(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<QuitRow>) -> bool {
@@ -199,6 +390,8 @@ impl QuitGate {
             }
             PromptStep::Cancelled => {
                 self.prompt = None;
+                // The next quit asks about unsaved edits again.
+                self.edits_checked = false;
                 false
             }
         }
@@ -604,6 +797,26 @@ impl App {
         // Unsaved items of an open workspace are asked about first
         // (counted now).
         let stopping = self.state.quit.is_stopping() || self.state.quit.is_ready();
+        let windows = &self.windows;
+        let edits = || {
+            windows
+                .iter()
+                .filter_map(|(device, w)| {
+                    let (device_name, path) = w.unsaved_edit_at()?;
+                    Some(EditRow {
+                        device: device.clone(),
+                        device_name,
+                        path,
+                    })
+                })
+                .collect()
+        };
+        if !self.quit_gate.allows_edits(stopping, edits) {
+            self.library_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
         let probe = self.core.unsaved_probe();
         let links = &self.state.links;
         if !self
@@ -641,6 +854,57 @@ impl App {
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
         if self.quit_gate.feed(&saves) {
+            self.request_quit(ctx);
+        }
+    }
+
+    /// The saves of "Save and quit" for unsaved edits: the quit goes on
+    /// once each window's file is saved.
+    fn feed_edits_prompt(&mut self, ctx: &egui::Context) {
+        if self
+            .quit_gate
+            .edits
+            .as_ref()
+            .is_none_or(|e| e.waiting.is_empty())
+        {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let windows = &self.windows;
+        let status = |d: &str| windows.get(d).map_or(EditSave::Clean, |w| w.edit_save());
+        if self.quit_gate.feed_edits(status) {
+            self.request_quit(ctx);
+        }
+    }
+
+    /// The quit prompt about unsaved edits in the device windows.
+    fn show_edits_quit_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.quit_gate.edits else {
+            return;
+        };
+        let mut choice = None;
+        let modal = Modal::new(Id::unique("viewer-edits-quit")).show(ctx, |ui| {
+            choice = edits_quit_body(ui, prompt);
+        });
+        if choice.is_none() && modal.should_close() && prompt.waiting.is_empty() {
+            choice = Some(PromptChoice::Cancel);
+        }
+        let Some(choice) = choice else {
+            return;
+        };
+        let mut out = vec![];
+        let windows = &self.windows;
+        let save = |d: &str| {
+            windows
+                .get(d)
+                .map(|w| w.save_edit_now())
+                .unwrap_or_default()
+        };
+        let proceed = self.quit_gate.choose_edits(choice, save, &mut out);
+        for command in out {
+            self.send(command);
+        }
+        if proceed {
             self.request_quit(ctx);
         }
     }
@@ -691,6 +955,17 @@ impl App {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Send(command) => {
+                // Stop, Restart or Delete of a device whose viewer has
+                // unsaved edits: its window asks first, and sends it after.
+                if let Some(id) = edits_device(&command)
+                    && let Some(w) = self.windows.get(id)
+                    && w.hold_for_edits(&command)
+                {
+                    let viewport = crate::device_window::viewport_for(id);
+                    ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+                    ctx.request_repaint_of(viewport);
+                    return;
+                }
                 if let Command::StartDevice { id, .. } = &command {
                     self.open_when_running.insert(id.clone());
                 }
@@ -704,7 +979,16 @@ impl App {
                 self.send(command);
             }
             Action::OpenDevice(id) => self.open_window(ctx, &id),
-            Action::Dialog(d) => self.dialog = Some(*d),
+            Action::Dialog(d) => {
+                for command in dialog_commands(&d) {
+                    self.send(command);
+                }
+                if matches!(*d, Dialog::Settings(_)) {
+                    // Counted again: the answer replaces it.
+                    self.state.file_backups = None;
+                }
+                self.dialog = Some(*d);
+            }
             Action::RefreshComponents => {
                 self.state.begin_refresh();
                 self.send(Command::RefreshComponents);
@@ -917,6 +1201,7 @@ impl App {
             &components,
             &certs,
             restart_required,
+            self.state.file_backups,
             &self.state.devices,
             actions,
         ) {
@@ -1113,6 +1398,7 @@ impl eframe::App for App {
     /// frames keep flowing to the device windows.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.feed_edits_prompt(ctx);
         self.feed_quit_prompt(ctx);
         self.handle_close_request(ctx);
         self.sync_windows(ctx);
@@ -1206,6 +1492,7 @@ impl eframe::App for App {
         self.show_import_report(&ctx, &mut actions);
         self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
+        self.show_edits_quit_prompt(&ctx);
         self.show_quit_prompt(&ctx);
         for action in actions {
             self.apply(&ctx, action);
@@ -1333,6 +1620,94 @@ mod tests {
             "Quit anyway"
         );
         assert!(gate.allows(false, || panic!("checked")));
+    }
+
+    fn edit_row() -> Vec<EditRow> {
+        vec![EditRow {
+            device: "a".into(),
+            device_name: "Pixel 9".into(),
+            path: "/sdcard/a.txt".into(),
+        }]
+    }
+
+    #[test]
+    fn quit_gate_counts_unsaved_edit() {
+        use crate::panels::viewer::save::EditSave;
+        // Nothing edited: the quit goes on.
+        let mut gate = QuitGate::default();
+        assert!(gate.allows_edits(false, Vec::new));
+        // An unsaved edit: asked first, once.
+        let mut gate = QuitGate::default();
+        assert!(!gate.allows_edits(false, edit_row));
+        assert!(gate.edits.is_some());
+        assert!(!gate.allows_edits(false, || panic!("asked once")));
+        let t = crate::workspaces::testing::texts(&egui::Context::default(), |ui| {
+            if let Some(p) = &gate.edits {
+                edits_quit_body(ui, p);
+            }
+        });
+        assert!(
+            t.iter().any(|s| s == "a.txt on Pixel 9: /sdcard/a.txt"),
+            "{t:?}"
+        );
+        // Cancel: no quit.
+        assert!(!gate.choose_edits(PromptChoice::Cancel, |_| panic!("no save"), &mut vec![]));
+        assert!(gate.edits.is_none());
+        // Discard: the quit goes on (to the workspaces' question).
+        assert!(!gate.allows_edits(false, edit_row));
+        assert!(gate.choose_edits(PromptChoice::Discard, |_| panic!("no save"), &mut vec![]));
+        assert!(gate.allows_edits(false, || panic!("checked")));
+        // A quit already stopping isn't asked about.
+        assert!(QuitGate::default().allows_edits(true, || panic!("not counted")));
+        // Save: each file is saved; the quit waits for every save.
+        let mut gate = QuitGate::default();
+        gate.allows_edits(false, edit_row);
+        let mut out = vec![];
+        let save = |d: &str| {
+            vec![Command::Tool {
+                id: d.to_owned(),
+                cmd: aemu_core::ToolCommand::CancelTransfer,
+            }]
+        };
+        assert!(!gate.choose_edits(PromptChoice::Save, save, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(!gate.feed_edits(|_| EditSave::Saving));
+        assert!(gate.feed_edits(|_| EditSave::Clean));
+        assert!(gate.edits.is_none());
+        // A save that fails stops the quit until Quit anyway or Cancel.
+        let mut gate = QuitGate::default();
+        gate.allows_edits(false, edit_row);
+        gate.choose_edits(PromptChoice::Save, save, &mut vec![]);
+        assert!(!gate.feed_edits(|_| EditSave::Failed));
+        assert!(gate.edits.as_ref().is_some_and(|e| e.error.is_some()));
+        assert!(gate.choose_edits(PromptChoice::Discard, |_| panic!("no save"), &mut vec![]));
+        // The workspaces' prompt cancelled: the next quit asks again.
+        let mut gate = QuitGate::default();
+        gate.allows_edits(false, edit_row);
+        gate.choose_edits(PromptChoice::Discard, |_| vec![], &mut vec![]);
+        assert!(!gate.allows(false, || unsaved_rows(|_| unsaved(3), &links())));
+        gate.choose(PromptChoice::Cancel, &mut vec![]);
+        assert!(!gate.allows_edits(false, edit_row));
+    }
+
+    #[test]
+    fn library_stop_and_delete_are_held_for_edits() {
+        assert_eq!(edits_device(&Command::StopDevice("d".into())), Some("d"));
+        assert_eq!(edits_device(&Command::DeleteDevice("d".into())), Some("d"));
+        assert_eq!(edits_device(&Command::RestartDevice("d".into())), Some("d"));
+        assert_eq!(edits_device(&Command::Screenshot("d".into())), None);
+    }
+
+    #[test]
+    fn settings_opened_asks_for_backup_usage() {
+        let settings = Dialog::Settings(Box::new(crate::dialogs::SettingsDraft::from_settings(
+            &aemu_core::Settings::default(),
+        )));
+        assert!(matches!(
+            dialog_commands(&settings).as_slice(),
+            [Command::FileBackups(aemu_core::BackupsCommand::Usage)]
+        ));
+        assert!(dialog_commands(&Dialog::About).is_empty());
     }
 
     /// The file choice writes keys as files in the given folder. Only

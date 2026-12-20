@@ -22,8 +22,9 @@
 //! Keys (plan decision 6; ⌘ on macOS, Ctrl elsewhere), while the editor or
 //! one of its fields has the focus: F Find, Alt+F Replace, G / Shift+G next
 //! and previous match, L Go to line, Z / Shift+Z undo and redo (also
-//! Ctrl+Y). ⌘L is claimed ([`shortcuts::claim_keys`]) only while the
-//! editor has the focus, so elsewhere it stays Library. A focused editor is
+//! Ctrl+Y). ⌘L and ⌘S are claimed ([`shortcuts::claim_keys`]) only while
+//! the editor has the focus, so elsewhere they stay Library and Screenshot;
+//! ⌘S is left for the host (the file viewer's Save). A focused editor is
 //! a focused text field, so the device window keeps every key off the
 //! device. Nothing here logs; `Debug` shows lengths only.
 #![cfg_attr(
@@ -70,8 +71,9 @@ const LONG_LINE: usize = 10_000;
 const PIECE: usize = 64 * 1024;
 /// The most secrets marked in one text; past it a note says so.
 pub const MAX_SECRET_MARKS: usize = 10_000;
-/// The ⌘ keys the editor keeps while it has the focus.
-const CLAIMED: &[Key] = &[Key::L];
+/// The ⌘ keys the editor keeps while it has the focus: L Go to line, and
+/// S, which its host (the file viewer) takes as Save.
+const CLAIMED: &[Key] = &[Key::L, Key::S];
 
 /// What a pass of the editor did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -182,6 +184,11 @@ impl History {
 
     fn dirty(&self) -> bool {
         self.clean_at != Some(self.undo.len())
+    }
+
+    /// The text as it is now was saved: it is the clean state from now on.
+    fn mark_clean(&mut self) {
+        self.clean_at = Some(self.undo.len());
     }
 }
 
@@ -628,9 +635,15 @@ impl TextEditor {
         self.read_only
     }
 
-    /// The text differs from the one opened.
+    /// The text differs from the one opened (or last saved).
     pub fn is_dirty(&self) -> bool {
         self.history.dirty()
+    }
+
+    /// The text as it is now was saved: no longer dirty (undo still
+    /// reaches the earlier text, which is dirty again).
+    pub fn mark_saved(&mut self) {
+        self.history.mark_clean();
     }
 
     /// Selects line `line` (1 is the first; 0 counts as 1, past the end is

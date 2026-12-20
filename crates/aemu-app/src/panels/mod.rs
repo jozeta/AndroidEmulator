@@ -438,6 +438,15 @@ impl Tools {
     }
 
     pub fn open(&mut self, kind: PanelKind) {
+        // Leaving the Files tab with unsaved edits in its viewer asks first.
+        if self.panel == Some(PanelKind::Files)
+            && kind != PanelKind::Files
+            && self
+                .files
+                .ask_edits(viewer::save::AfterEdits::LeaveTab(kind))
+        {
+            return;
+        }
         if self.panel != Some(kind) {
             self.release_keys();
             // A result of another tab doesn't follow to this one; an error
@@ -623,6 +632,46 @@ impl Tools {
     pub fn click_tab(&mut self, kind: PanelKind) {
         self.open(kind);
         self.focus_input = matches!(kind, PanelKind::Adb | PanelKind::Shell);
+    }
+
+    /// The name of the file the viewer has unsaved edits of (the window,
+    /// the library's Stop and Delete, and the quit ask about it).
+    pub fn unsaved_edit(&self) -> Option<String> {
+        self.files.unsaved_edit()
+    }
+
+    /// A choice in the unsaved-edit prompt; leaving the Files tab is done
+    /// here, and what is left for the window (closing it, a device command)
+    /// is returned.
+    pub fn edits_choice(
+        &mut self,
+        id: &str,
+        choice: workspace::PromptChoice,
+        out: &mut Vec<Command>,
+    ) -> Option<viewer::save::AfterEdits> {
+        let then = self.files.edits_choice(id, choice, out)?;
+        self.after_edits(then)
+    }
+
+    /// The prompt's Save ended clean: what waited goes on (see
+    /// [`Tools::edits_choice`]).
+    pub fn take_edits_done(
+        &mut self,
+        id: &str,
+        out: &mut Vec<Command>,
+    ) -> Option<viewer::save::AfterEdits> {
+        let then = self.files.take_edits_done(id, out)?;
+        self.after_edits(then)
+    }
+
+    fn after_edits(&mut self, then: viewer::save::AfterEdits) -> Option<viewer::save::AfterEdits> {
+        match then {
+            viewer::save::AfterEdits::LeaveTab(kind) => {
+                self.open(kind);
+                None
+            }
+            other => Some(other),
+        }
     }
 
     /// Whether a panel list has the keyboard (a row was clicked).
@@ -1176,12 +1225,14 @@ impl Tools {
                 // The viewer's facts say why under the hashes.
                 self.files.viewer_properties_failed(&path, &error.title);
             }
-            // The viewer's Save and Restore backup take these (a later task).
+            // The viewer's Save and Restore backup (its dialogs say how it
+            // went), and the unsaved-edit prompt waiting for a save.
             ToolUpdate::FileSaved { .. }
             | ToolUpdate::SaveConflict { .. }
             | ToolUpdate::SaveFailed { .. }
-            | ToolUpdate::Backups { .. }
-            | ToolUpdate::BackupContent { .. } => {}
+            | ToolUpdate::Backups { .. } => self.files.save_update(&update),
+            // Compare (a later task) takes the backup's bytes.
+            ToolUpdate::BackupContent { .. } => {}
             ToolUpdate::Recent {
                 dir,
                 minutes,
@@ -2585,6 +2636,57 @@ mod tests {
         let v = t.files.viewer.as_mut().expect("viewer open");
         v.settle();
         assert_eq!(v.kind(), Some(aemu_core::ViewKind::Text));
+    }
+
+    /// Tools on the Files tab viewing `/sdcard/f0`, its text edited.
+    fn edited_viewer(dirty: bool) -> Tools {
+        let mut t = Tools::default();
+        t.open(PanelKind::Files);
+        t.files.open_found("d", "/sdcard/f0", &mut vec![]);
+        t.apply(ToolUpdate::FileContent {
+            path: "/sdcard/f0".into(),
+            bytes: b"hello".to_vec().into(),
+            truncated: false,
+            facts: aemu_core::FileFacts::default(),
+            sha256: Some(aemu_core::sha256_hex(b"hello")),
+        });
+        let v = t.files.viewer.as_mut().expect("viewer open");
+        v.settle();
+        if dirty {
+            v.set_text("edited");
+        }
+        t
+    }
+
+    #[test]
+    fn leaving_files_tab_asks() {
+        let mut t = edited_viewer(true);
+        assert_eq!(t.unsaved_edit().as_deref(), Some("f0"));
+        t.open(PanelKind::Logcat);
+        assert_eq!(t.panel, Some(PanelKind::Files), "asked first");
+        assert_eq!(
+            t.files.edits_prompt.as_ref().map(|p| p.then.clone()),
+            Some(viewer::save::AfterEdits::LeaveTab(PanelKind::Logcat))
+        );
+        // Cancel: it stays on Files with the edits.
+        assert_eq!(
+            t.edits_choice("d", workspace::PromptChoice::Cancel, &mut vec![]),
+            None
+        );
+        assert_eq!(t.panel, Some(PanelKind::Files));
+        assert!(t.unsaved_edit().is_some());
+        // Discard: the tab changes and the edits go.
+        t.open(PanelKind::Logcat);
+        assert_eq!(
+            t.edits_choice("d", workspace::PromptChoice::Discard, &mut vec![]),
+            None
+        );
+        assert_eq!(t.panel, Some(PanelKind::Logcat));
+        assert_eq!(t.unsaved_edit(), None);
+        // No edits: the tab changes at once.
+        let mut t = edited_viewer(false);
+        t.open(PanelKind::Logcat);
+        assert_eq!(t.panel, Some(PanelKind::Logcat));
     }
 
     #[test]

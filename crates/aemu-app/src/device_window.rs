@@ -9,7 +9,10 @@
 //! while the lock is held and sent after it is released.
 
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
-use crate::panels::workspace::{self, ClosePrompt, PromptStep, TabRequest, WorkspaceLink};
+use crate::panels::viewer::save::{self as viewer_save, AfterEdits, DeviceAction, EditSave};
+use crate::panels::workspace::{
+    self, ClosePrompt, PromptChoice, PromptStep, TabRequest, WorkspaceLink,
+};
 use crate::panels::{
     self, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, Tools, drop_commands, plan_drop,
     window_size_with_panel,
@@ -944,6 +947,60 @@ impl DeviceWindow {
         lock(&self.state).closed
     }
 
+    /// The name of the file the viewer has unsaved edits of.
+    #[cfg(test)]
+    pub fn unsaved_edit(&self) -> Option<String> {
+        lock(&self.state).tools.unsaved_edit()
+    }
+
+    /// The device's name and the full path of the file the viewer has
+    /// unsaved edits of (the quit prompt names both).
+    pub fn unsaved_edit_at(&self) -> Option<(String, String)> {
+        let st = lock(&self.state);
+        st.tools.unsaved_edit()?;
+        let path = st.tools.files.viewer.as_ref()?.path().to_owned();
+        Some((st.device.display_name.clone(), path))
+    }
+
+    /// The library's Stop, Restart or Delete of this device (`cmd`) while
+    /// the viewer has unsaved edits: the window asks first (Save, Discard,
+    /// Cancel) and sends `cmd` after. Returns whether it was held.
+    pub fn hold_for_edits(&self, cmd: &Command) -> bool {
+        let Some((id, action)) = DeviceAction::of(cmd) else {
+            return false;
+        };
+        if id != self.id {
+            return false;
+        }
+        lock(&self.state)
+            .tools
+            .files
+            .ask_edits(AfterEdits::Device(action))
+    }
+
+    /// The quit's "Save": the viewer's edits are saved now (the quit
+    /// prompt named the file and the device); the commands to send.
+    pub fn save_edit_now(&self) -> Vec<Command> {
+        let mut out = vec![];
+        let mut st = lock(&self.state);
+        let files = &mut st.tools.files;
+        // A prompt already asking (a close or Stop waiting) is saved too.
+        if files.edits_prompt.is_some() || files.ask_edits(AfterEdits::Nothing) {
+            files.edits_choice(&self.id, PromptChoice::Save, &mut out);
+        }
+        out
+    }
+
+    /// How the viewer's edits stand (the quit waits for a save).
+    pub fn edit_save(&self) -> EditSave {
+        lock(&self.state)
+            .tools
+            .files
+            .viewer
+            .as_ref()
+            .map_or(EditSave::Clean, crate::panels::viewer::Viewer::edit_save)
+    }
+
     /// Restores the device's saved view settings from `store` and saves
     /// them there as they change.
     pub fn with_ui_store(self, store: aemu_core::UiStateStore) -> Self {
@@ -1329,29 +1386,35 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     if std::mem::take(&mut st.unlink_after_save) {
         end_workspace_link(id, out);
     }
+    if st.tools.files.device_name != st.device.display_name {
+        st.tools.files.device_name = st.device.display_name.clone();
+    }
+    // The unsaved-edit prompt's Save ended clean: what waited goes on.
+    if let Some(then) = st.tools.take_edits_done(id, out) {
+        run_after_edits(&ctx, id, st, then, out);
+    }
     if ctx.input(|i| i.viewport().close_requested()) {
-        if st.asking_close {
+        if st.asking_close || st.tools.files.edits_prompt.is_some() {
             // A prompt shows already.
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        } else if let Some(prompt) = workspace_close_prompt(id, st) {
-            // Counted now: unsaved flows are never lost without asking.
+        } else if st.tools.files.ask_edits(AfterEdits::CloseWindow) {
+            // Unsaved edits first, then the workspace's unsaved items.
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            st.close_prompt = Some(prompt);
-            st.asking_close = true;
-        } else if close_needs_confirmation(&st.device.state) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            st.asking_close = true;
         } else {
-            close_window(&ctx, st);
+            if !begin_close(&ctx, id, st) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
         }
     }
+    // A prompt about unsaved edits holds the keys like the close prompts.
+    let asking = st.asking_close || st.tools.files.edits_prompt.is_some();
     st.tools.workspace.device = id.to_owned();
     if let Some(due) = st.tools.workspace.poll(std::time::Instant::now(), out) {
         ctx.request_repaint_after(due);
     }
     // Shortcuts first, so their keys reach neither a widget nor the device.
     // A focused text field keeps its own ⌘ keys.
-    let shortcut = if st.asking_close {
+    let shortcut = if asking {
         None
     } else if terminal_focused(&ctx, id) {
         // The terminal keeps every Ctrl+letter where Ctrl is the command key.
@@ -1365,7 +1428,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         // The file viewer's hex view has the keyboard: ⌘L is its Go to
         // while it has it (Library again once it lets go), and its editing
         // keys stay with it.
-        ctx.input_mut(|i| shortcuts::take_in_text(i, &[egui::Key::L]))
+        ctx.input_mut(|i| shortcuts::take_in_text(i, &[egui::Key::L, egui::Key::S]))
     } else {
         ctx.input_mut(shortcuts::take)
     };
@@ -1389,14 +1452,13 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // only leaves the field and must not also reach the device as Back.
     let escape_left_field = st.text_was_focused && ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let text_focused = ctx.text_edit_focused() || terminal_focused(&ctx, id) || escape_left_field;
-    let keys_to_device =
-        !text_focused && !popup_open && !st.asking_close && !st.tools.has_list_keys();
+    let keys_to_device = !text_focused && !popup_open && !asking && !st.tools.has_list_keys();
     let running = st.device.state == RunState::Running;
-    if running && !popup_open && !st.asking_close {
+    if running && !popup_open && !asking {
         keep_keyboard_on_screen(&ctx, id, text_focused);
     }
     // A touch can't stay down while the pointer is elsewhere.
-    let pointer_blocked = popup_open || st.asking_close || notice_close_press(&ctx, st);
+    let pointer_blocked = popup_open || asking || notice_close_press(&ctx, st);
     upload_frame(&ctx, id, st, out);
 
     st.tools.traffic.running = running;
@@ -1527,6 +1589,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     if st.asking_close {
         close_dialog(&ctx, id, st, out);
     }
+    edits_dialog(&ctx, id, st, out);
     for request in st.tools.take_window_requests() {
         match request {
             TabRequest::NewFromDevice => {
@@ -1571,15 +1634,76 @@ fn workspace_close_prompt(id: &str, st: &WindowState) -> Option<ClosePrompt> {
     ClosePrompt::for_counts(Some(link), counts)
 }
 
-/// The Close button of a stopped or failed device: the workspace's
-/// unsaved flows are asked about first.
+/// The Close button of a stopped or failed device: unsaved edits, then
+/// the workspace's unsaved flows, are asked about first.
 fn close_stopped(ctx: &Context, id: &str, st: &mut WindowState) {
-    match workspace_close_prompt(id, st) {
-        Some(prompt) => {
-            st.close_prompt = Some(prompt);
-            st.asking_close = true;
+    if st.tools.files.ask_edits(AfterEdits::CloseWindow) {
+        return;
+    }
+    begin_close(ctx, id, st);
+}
+
+/// The window's close after unsaved edits: the workspace's unsaved items
+/// are asked about (counted now), then a running device's question.
+/// Returns whether the window closed now.
+fn begin_close(ctx: &Context, id: &str, st: &mut WindowState) -> bool {
+    if let Some(prompt) = workspace_close_prompt(id, st) {
+        // Counted now: unsaved flows are never lost without asking.
+        st.close_prompt = Some(prompt);
+        st.asking_close = true;
+        false
+    } else if close_needs_confirmation(&st.device.state) {
+        st.asking_close = true;
+        false
+    } else {
+        close_window(ctx, st);
+        true
+    }
+}
+
+/// The unsaved-edit prompt, when one waits; handles its choice.
+fn edits_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let Some(prompt) = &st.tools.files.edits_prompt else {
+        return;
+    };
+    if let Some(choice) = viewer_save::edits_prompt_ui(ctx, id, prompt) {
+        edits_chosen(ctx, id, st, choice, out);
+    }
+}
+
+/// A choice in the unsaved-edit prompt: Save writes the file first (what
+/// waits goes on once it is saved), Discard goes on now, Cancel calls it
+/// off.
+fn edits_chosen(
+    ctx: &Context,
+    id: &str,
+    st: &mut WindowState,
+    choice: PromptChoice,
+    out: &mut Vec<Command>,
+) {
+    if let Some(then) = st.tools.edits_choice(id, choice, out) {
+        run_after_edits(ctx, id, st, then, out);
+    }
+}
+
+/// What waited for the unsaved edits.
+fn run_after_edits(
+    ctx: &Context,
+    id: &str,
+    st: &mut WindowState,
+    then: AfterEdits,
+    out: &mut Vec<Command>,
+) {
+    match then {
+        AfterEdits::CloseWindow => {
+            begin_close(ctx, id, st);
         }
-        None => close_window(ctx, st),
+        AfterEdits::Device(action) => out.push(action.command(id)),
+        // Done by the Files tab, or nothing left to do.
+        AfterEdits::CloseFile
+        | AfterEdits::Open(_)
+        | AfterEdits::LeaveTab(_)
+        | AfterEdits::Nothing => {}
     }
 }
 
@@ -3928,7 +4052,7 @@ mod tests {
             facts: aemu_core::FileFacts::default(),
             bytes: bytes.to_vec().into(),
             truncated: false,
-            sha256: None,
+            sha256: Some(aemu_core::sha256_hex(bytes)),
         });
         lock(&w.state)
             .tools
@@ -4044,6 +4168,219 @@ mod tests {
         pass_in(&ctx, &w, vec![], 1.4, wide, None);
         pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.5, wide, None);
         assert!(w.take_library_shown(), "without the keys ⌘L is Library");
+    }
+
+    fn screenshot_sent(out: &[Command]) -> bool {
+        out.iter().any(|c| matches!(c, Command::Screenshot(_)))
+    }
+
+    fn asking_save(w: &DeviceWindow) -> bool {
+        lock(&w.state)
+            .tools
+            .files
+            .viewer
+            .as_ref()
+            .is_some_and(crate::panels::viewer::Viewer::is_asking_save)
+    }
+
+    #[test]
+    fn cmd_s_in_a_focused_editor_opens_the_save_confirm() {
+        let ctx = Context::default();
+        let (w, wide, _) = focused_editor(&ctx);
+        let (out, _) = pass_in(&ctx, &w, command_key(egui::Key::S, false), 1.3, wide, None);
+        assert!(!screenshot_sent(&out), "{out:?}");
+        assert!(asking_save(&w), "⌘S is the editor's Save");
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.35, wide, None);
+        assert!(text_rect(&output, "Save a.bin on d?").is_some());
+        // The hex view with the keyboard too.
+        let ctx = Context::default();
+        let (w, wide) = hex_with_the_keys(&ctx);
+        let (out, _) = pass_in(&ctx, &w, command_key(egui::Key::S, false), 1.3, wide, None);
+        assert!(!screenshot_sent(&out), "{out:?}");
+        assert!(asking_save(&w), "⌘S is the hex view's Save");
+    }
+
+    /// A running window viewing `/sdcard/a.bin` with its text edited,
+    /// linked to workspace "Bank app" with 3 unsaved flows; the probe
+    /// counts its calls.
+    fn edited_linked_window(ctx: &Context) -> (DeviceWindow, Vec2, Arc<Mutex<usize>>) {
+        let (w, wide) = viewing(ctx, b"abc");
+        set_viewer_text(&w, "abcd");
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let probe: UnsavedProbe = Arc::new(move |_: &str| {
+            *counted.lock().unwrap() += 1;
+            Some(aemu_core::UnsavedCounts {
+                flows: 3,
+                ..Default::default()
+            })
+        });
+        lock(&w.state).unsaved_probe = Some(probe);
+        assert!(w.set_workspace_link(Some(WorkspaceLink {
+            id: "0123456789abcdef".into(),
+            name: "Bank app".into(),
+        })));
+        (w, wide, calls)
+    }
+
+    fn set_viewer_text(w: &DeviceWindow, text: &str) {
+        lock(&w.state)
+            .tools
+            .files
+            .viewer
+            .as_mut()
+            .expect("viewer")
+            .set_text(text);
+    }
+
+    fn edits_then(w: &DeviceWindow) -> Option<AfterEdits> {
+        lock(&w.state)
+            .tools
+            .files
+            .edits_prompt
+            .as_ref()
+            .map(|p| p.then.clone())
+    }
+
+    #[test]
+    fn window_close_asks_before_workspace_prompt() {
+        let ctx = Context::default();
+        let (w, wide, calls) = edited_linked_window(&ctx);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, wide)),
+            time: Some(1.3),
+            ..Default::default()
+        };
+        let vp = input.viewports.entry(ViewportId::ROOT).or_default();
+        vp.focused = Some(true);
+        vp.events.push(egui::ViewportEvent::Close);
+        let mut output = ctx.run_ui(input, |ui| {
+            draw(ui, &w.id, &mut lock(&w.state), &mut vec![]);
+        });
+        output.textures_delta.clear();
+        assert!(cancels_close(&output));
+        assert_eq!(edits_then(&w), Some(AfterEdits::CloseWindow));
+        assert!(lock(&w.state).close_prompt.is_none(), "edits first");
+        assert_eq!(*calls.lock().unwrap(), 0, "the workspace isn't asked yet");
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.31, wide, None);
+        assert!(text_rect(&output, "Save your edits to a.bin?").is_some());
+        // Discard: the workspace prompt comes next.
+        let mut out = vec![];
+        edits_chosen(
+            &ctx,
+            "d",
+            &mut lock(&w.state),
+            PromptChoice::Discard,
+            &mut out,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert!(lock(&w.state).tools.files.viewer.is_none());
+        assert!(lock(&w.state).close_prompt.is_some(), "then the workspace");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!w.is_closed());
+        // Cancel at the edits: nothing else is asked.
+        let ctx = Context::default();
+        let (w, wide, calls) = edited_linked_window(&ctx);
+        assert!(
+            lock(&w.state)
+                .tools
+                .files
+                .ask_edits(AfterEdits::CloseWindow)
+        );
+        let mut out = vec![];
+        edits_chosen(
+            &ctx,
+            "d",
+            &mut lock(&w.state),
+            PromptChoice::Cancel,
+            &mut out,
+        );
+        run_pass(&ctx, &w, vec![], 1.4, wide, None);
+        assert!(lock(&w.state).close_prompt.is_none());
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert!(!w.is_closed());
+        assert!(w.unsaved_edit().is_some());
+    }
+
+    #[test]
+    fn quit_save_also_saves_a_prompt_already_asking() {
+        let ctx = Context::default();
+        let (w, _) = viewing(&ctx, b"abc");
+        set_viewer_text(&w, "abcd");
+        assert!(w.hold_for_edits(&Command::StopDevice("d".into())));
+        let out = w.save_edit_now();
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool {
+                    cmd: aemu_core::ToolCommand::SaveFile(_),
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+        assert_eq!(w.edit_save(), EditSave::Saving);
+    }
+
+    #[test]
+    fn stop_and_delete_ask() {
+        // No edits: nothing is held.
+        let ctx = Context::default();
+        let (w, wide) = viewing(&ctx, b"abc");
+        assert_eq!(w.unsaved_edit(), None);
+        assert!(!w.hold_for_edits(&Command::StopDevice("d".into())));
+        // Stop with edits: asked; Discard sends the Stop.
+        set_viewer_text(&w, "abcd");
+        assert_eq!(w.unsaved_edit().as_deref(), Some("a.bin"));
+        assert!(w.hold_for_edits(&Command::StopDevice("d".into())));
+        assert_eq!(edits_then(&w), Some(AfterEdits::Device(DeviceAction::Stop)));
+        run_pass(&ctx, &w, vec![], 1.29, wide, None);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.3, wide, None);
+        assert!(text_rect(&output, "Save your edits to a.bin?").is_some());
+        let mut out = vec![];
+        edits_chosen(
+            &ctx,
+            "d",
+            &mut lock(&w.state),
+            PromptChoice::Discard,
+            &mut out,
+        );
+        assert!(
+            matches!(out.as_slice(), [Command::StopDevice(id)] if id == "d"),
+            "{out:?}"
+        );
+        // Delete with Save: the file is saved first, then the Delete goes.
+        let ctx = Context::default();
+        let (w, wide) = viewing(&ctx, b"abc");
+        set_viewer_text(&w, "abcd");
+        assert!(w.hold_for_edits(&Command::DeleteDevice("d".into())));
+        let mut out = vec![];
+        edits_chosen(&ctx, "d", &mut lock(&w.state), PromptChoice::Save, &mut out);
+        let request = out
+            .iter()
+            .find_map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::SaveFile(r),
+                    ..
+                } => Some(r.request),
+                _ => None,
+            })
+            .expect("saved first");
+        assert!(!out.iter().any(|c| matches!(c, Command::DeleteDevice(_))));
+        w.apply_tool(ToolUpdate::FileSaved {
+            path: "/sdcard/a.bin".into(),
+            request,
+            sha256: aemu_core::sha256_hex(b"abcd"),
+            backup: None,
+            pruned: 0,
+        });
+        let (out, _) = pass_in(&ctx, &w, vec![], 1.4, wide, None);
+        assert!(
+            out.iter()
+                .any(|c| matches!(c, Command::DeleteDevice(id) if id == "d")),
+            "{out:?}"
+        );
+        assert_eq!(edits_then(&w), None);
     }
 
     fn inner_sizes(viewport: &[ViewportCommand]) -> Vec<Vec2> {

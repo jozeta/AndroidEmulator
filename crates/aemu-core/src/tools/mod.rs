@@ -41,7 +41,7 @@ pub use flow::Credit;
 mod logcat;
 mod processes;
 mod save;
-pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest};
+pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest, save_needs_root};
 pub(crate) use save::{Sweeps as EditSweeps, on_device_up as save_on_device_up};
 mod search;
 mod searchcmd;

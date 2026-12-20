@@ -1,0 +1,425 @@
+//! Save, conflict, failure and Restore backup in the viewer (file viewer
+//! Task 17).
+
+use super::save::{
+    BACKUP_FIRST, OVERWRITE_ANYWAY, READ_ONLY, RELOAD, RELOAD_QUESTION, RESTORE_BACKUP,
+    RESTORE_CONFIRM, ROOT_ONLY,
+};
+use super::*;
+use crate::workspaces::testing::{click, texts};
+use aemu_core::{
+    BackupId, BackupInfo, CHANGED_ON_DEVICE, FileFacts, OffsetDateTime, SaveRequest, UserError,
+    sha256_hex,
+};
+use egui::Context;
+
+const ID: &str = "d";
+const PATH: &str = "/sdcard/notes/a.txt";
+
+/// A viewer of `bytes` at `path` on "Pixel 9", the whole file read.
+fn viewer_with(path: &str, bytes: &[u8], facts: FileFacts) -> Viewer {
+    let mut out = Vec::new();
+    let mut v = Viewer::open(
+        ID,
+        path.into(),
+        OpenAs::Auto,
+        None,
+        &BuildSlot::default(),
+        &mut out,
+    );
+    v.set_device("Pixel 9", DeviceKind::Research);
+    v.content(FileContentParts {
+        path: path.into(),
+        facts,
+        bytes: bytes.to_vec(),
+        truncated: false,
+        sha256: Some(sha256_hex(bytes)),
+    });
+    v.settle();
+    v
+}
+
+fn viewer(bytes: &[u8]) -> Viewer {
+    viewer_with(PATH, bytes, FileFacts::default())
+}
+
+/// One pass of `v` on a device of `kind`: what it asked of the tab.
+fn draw(ui: &mut egui::Ui, v: &mut Viewer, kind: DeviceKind, out: &mut Vec<Command>) -> ViewerOut {
+    v.ui(ui, ID, kind, &Highlighter::empty(), out)
+}
+
+/// The texts drawn (the second pass: a modal shows from its second).
+fn shown(ctx: &Context, v: &mut Viewer, kind: DeviceKind) -> Vec<String> {
+    texts(ctx, |ui| {
+        draw(ui, v, kind, &mut vec![]);
+    });
+    texts(ctx, |ui| {
+        draw(ui, v, kind, &mut vec![]);
+    })
+}
+
+fn has(t: &[String], s: &str) -> bool {
+    t.iter().any(|x| x == s)
+}
+
+fn saves(out: &[Command]) -> Vec<&SaveRequest> {
+    out.iter()
+        .filter_map(|c| match c {
+            Command::Tool {
+                cmd: ToolCommand::SaveFile(r),
+                ..
+            } => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Clicks `text` in the viewer; returns the commands and whether a reload
+/// was asked for.
+fn click_text(ctx: &Context, v: &mut Viewer, text: &str) -> (Vec<Command>, bool) {
+    let mut out = Vec::new();
+    let mut reload = false;
+    click(ctx, text, |ui| {
+        reload |= draw(ui, v, DeviceKind::Research, &mut out).reload;
+    });
+    (out, reload)
+}
+
+/// Asks to save and confirms: the request sent.
+fn confirmed(ctx: &Context, v: &mut Viewer) -> SaveRequest {
+    v.ask_save();
+    let (out, _) = click_text(ctx, v, "Save");
+    let s = saves(&out);
+    assert_eq!(s.len(), 1, "{out:?}");
+    s[0].clone()
+}
+
+fn err(title: &str) -> UserError {
+    UserError {
+        title: title.into(),
+        next_step: "Free some space on the device.".into(),
+        details: String::new(),
+    }
+}
+
+#[test]
+fn save_confirm_names_file_and_device() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.ask_save();
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, "Save a.txt on Pixel 9?"), "{t:?}");
+    assert!(has(&t, PATH), "the full path: {t:?}");
+    assert!(has(&t, "Save") && has(&t, "Cancel"), "{t:?}");
+    // Cancel sends nothing and closes it.
+    let (out, _) = click_text(&ctx, &mut v, "Cancel");
+    assert!(saves(&out).is_empty());
+    assert!(!v.is_asking_save());
+}
+
+#[test]
+fn first_save_mentions_backup_later_not() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.ask_save();
+    assert!(has(
+        &shown(&ctx, &mut v, DeviceKind::Research),
+        BACKUP_FIRST
+    ));
+    v.cancel_save();
+    let first = confirmed(&ctx, &mut v);
+    assert!(first.backup);
+    assert!(v.saved(PATH, first.request, &sha256_hex(b"hello\n")));
+    v.ask_save();
+    assert!(!has(
+        &shown(&ctx, &mut v, DeviceKind::Research),
+        BACKUP_FIRST
+    ));
+    v.cancel_save();
+    let second = confirmed(&ctx, &mut v);
+    assert!(!second.backup, "only the first write keeps a backup");
+    assert_ne!(first.request, second.request);
+}
+
+#[test]
+fn save_sends_request_with_opened_hash_and_bytes() {
+    let ctx = Context::default();
+    // Mixed line endings and a BOM: no edits writes the same bytes.
+    let bytes = b"\xEF\xBB\xBFa\r\nb\nc\r\n";
+    let mut v = viewer(bytes);
+    let r = confirmed(&ctx, &mut v);
+    assert_eq!(r.path, PATH);
+    assert_eq!(r.bytes.as_slice(), bytes);
+    assert_eq!(r.opened_sha256, sha256_hex(bytes));
+    assert!(!r.overwrite_changed);
+    assert_eq!(r.pinned, vec![PATH.to_owned()]);
+    // The edits are what is written.
+    let mut v = viewer(b"hello\n");
+    v.set_text("hello world\n");
+    let r = confirmed(&ctx, &mut v);
+    assert_eq!(r.bytes.as_slice(), b"hello world\n");
+    assert_eq!(r.opened_sha256, sha256_hex(b"hello\n"));
+    // Saved: the hash of the next save is the new one, and the edits are
+    // no longer edits.
+    assert!(v.saved(PATH, r.request, &sha256_hex(b"hello world\n")));
+    assert!(!v.is_dirty());
+    let r2 = confirmed(&ctx, &mut v);
+    assert_eq!(r2.opened_sha256, sha256_hex(b"hello world\n"));
+}
+
+#[test]
+fn save_disabled_reasons_are_visible_text() {
+    let ctx = Context::default();
+    // A link.
+    let facts = FileFacts {
+        link_target: Some("/data/x/real.txt".into()),
+        ..FileFacts::default()
+    };
+    let mut v = viewer_with("/sdcard/link.txt", b"x", facts);
+    let reason = "This is a link to /data/x/real.txt; open the target to edit it";
+    assert!(
+        has(&shown(&ctx, &mut v, DeviceKind::Research), reason),
+        "under the Save button"
+    );
+    v.ask_save();
+    assert!(has(&shown(&ctx, &mut v, DeviceKind::Research), reason));
+    let (out, _) = click_text(&ctx, &mut v, "Save");
+    assert!(saves(&out).is_empty(), "disabled");
+    // A Play Store system path; the same path on a Research device saves.
+    let mut v = viewer_with(
+        "/system/etc/hosts",
+        b"127.0.0.1 localhost\n",
+        FileFacts::default(),
+    );
+    assert!(has(&shown(&ctx, &mut v, DeviceKind::PlayStore), ROOT_ONLY));
+    assert!(!has(&shown(&ctx, &mut v, DeviceKind::Research), ROOT_ONLY));
+    // An app's data on a Play Store device goes through run-as.
+    let mut v = viewer_with(
+        "/data/data/com.x/shared_prefs/a.xml",
+        b"<map/>",
+        FileFacts::default(),
+    );
+    assert!(!has(&shown(&ctx, &mut v, DeviceKind::PlayStore), ROOT_ONLY));
+    // A file over 4 MiB is read-only.
+    let mut out = Vec::new();
+    let mut v = Viewer::open(
+        ID,
+        "/sdcard/big.bin".into(),
+        OpenAs::Auto,
+        None,
+        &BuildSlot::default(),
+        &mut out,
+    );
+    v.set_device("Pixel 9", DeviceKind::Research);
+    v.content(FileContentParts {
+        path: "/sdcard/big.bin".into(),
+        facts: FileFacts::default(),
+        bytes: vec![0; 16],
+        truncated: true,
+        sha256: None,
+    });
+    assert!(has(&shown(&ctx, &mut v, DeviceKind::Research), READ_ONLY));
+    // Latin-1 text with a character above U+00FF: T4's error, with its line.
+    let mut v = viewer(b"caf\xE9\n");
+    v.reopen_latin1();
+    v.set_text("caf\u{e9}\n\u{3a9}\n");
+    v.ask_save();
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    let want = "Line 2: The character at byte 6 can't be written as Latin-1.";
+    assert!(has(&t, want), "{t:?}");
+    let (out, _) = click_text(&ctx, &mut v, "Save");
+    assert!(saves(&out).is_empty(), "disabled");
+}
+
+#[test]
+fn conflict_offers_three_choices() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.set_text("mine\n");
+    let r = confirmed(&ctx, &mut v);
+    v.conflict(PATH, r.request);
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, CHANGED_ON_DEVICE), "{t:?}");
+    for choice in [OVERWRITE_ANYWAY, RELOAD, "Cancel"] {
+        assert!(has(&t, choice), "{choice}: {t:?}");
+    }
+    // An answer for another request or file changes nothing.
+    let mut w = viewer(b"x");
+    w.conflict(PATH, r.request + 100);
+    w.conflict("/sdcard/other", r.request);
+    assert!(!has(
+        &shown(&ctx, &mut w, DeviceKind::Research),
+        CHANGED_ON_DEVICE
+    ));
+    // Overwrite anyway writes the edits over the device's version.
+    let (out, _) = click_text(&ctx, &mut v, OVERWRITE_ANYWAY);
+    let s = saves(&out);
+    assert_eq!(s.len(), 1, "{out:?}");
+    assert!(s[0].overwrite_changed);
+    assert_eq!(s[0].bytes.as_slice(), b"mine\n");
+    // Cancel keeps the edits and writes nothing.
+    v.conflict(PATH, s[0].request);
+    let (out, _) = click_text(&ctx, &mut v, "Cancel");
+    assert!(saves(&out).is_empty());
+    assert!(v.is_dirty());
+}
+
+#[test]
+fn reload_needs_its_own_confirm() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.set_text("mine\n");
+    let r = confirmed(&ctx, &mut v);
+    v.conflict(PATH, r.request);
+    let (_, reload) = click_text(&ctx, &mut v, RELOAD);
+    assert!(!reload, "asked first");
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, RELOAD_QUESTION), "{t:?}");
+    assert!(!has(&t, CHANGED_ON_DEVICE));
+    // Cancel keeps the edits.
+    click_text(&ctx, &mut v, "Cancel");
+    assert!(v.is_dirty());
+    assert!(!has(
+        &shown(&ctx, &mut v, DeviceKind::Research),
+        RELOAD_QUESTION
+    ));
+    // Reload after the confirm.
+    let r = confirmed(&ctx, &mut v);
+    v.conflict(PATH, r.request);
+    click_text(&ctx, &mut v, RELOAD);
+    let (_, reload) = click_text(&ctx, &mut v, RELOAD);
+    assert!(reload);
+}
+
+#[test]
+fn failure_keeps_edits_and_offers_restore() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.set_text("mine\n");
+    let r = confirmed(&ctx, &mut v);
+    v.save_failed(PATH, r.request, &err("Couldn't save a.txt"), true);
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, "Couldn't save a.txt"), "{t:?}");
+    assert!(has(&t, "Free some space on the device."), "{t:?}");
+    assert!(has(&t, RESTORE_BACKUP), "touched: {t:?}");
+    assert!(v.is_dirty(), "the edits stay open");
+    assert_eq!(v.editor().map(TextEditor::text), Some("mine\n"));
+    let (out, _) = click_text(&ctx, &mut v, RESTORE_BACKUP);
+    assert!(
+        out.iter().any(|c| matches!(c,
+            Command::Tool { cmd: ToolCommand::ListBackups { path }, .. } if path == PATH)),
+        "{out:?}"
+    );
+    // Untouched: no Restore offered.
+    let mut v = viewer(b"hello\n");
+    let r = confirmed(&ctx, &mut v);
+    v.save_failed(PATH, r.request, &err("Couldn't save a.txt"), false);
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, "Couldn't save a.txt"));
+    assert!(!has(&t, RESTORE_BACKUP), "{t:?}");
+}
+
+fn backup(stamp: &str, unix: i64, size: u64) -> BackupInfo {
+    BackupInfo {
+        id: BackupId::new(&format!("{stamp}-_sdcard_notes_a.txt-0123abcd")).expect("id"),
+        path: PATH.into(),
+        size,
+        sha256: "0".repeat(64),
+        made: OffsetDateTime::from_unix_timestamp(unix).expect("time"),
+    }
+}
+
+#[test]
+fn restore_lists_newest_first_and_confirms() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    let mut out = Vec::new();
+    v.open_restore(&mut out);
+    assert!(
+        out.iter().any(|c| matches!(c,
+            Command::Tool { cmd: ToolCommand::ListBackups { path }, .. } if path == PATH)),
+        "{out:?}"
+    );
+    // 2026-12-17 09:00:00 and 2026-12-18 10:30:00 UTC, oldest given first.
+    let older = backup("20261217T090000000Z", 1_797_498_000, 1536);
+    let newer = backup("20261218T103000000Z", 1_797_589_800, 12);
+    v.backups(PATH, vec![older.clone(), newer.clone()]);
+    v.backups("/sdcard/other", vec![]);
+    shown(&ctx, &mut v, DeviceKind::Research);
+    let at = crate::workspaces::testing::pass(&ctx, vec![], |ui| {
+        draw(ui, &mut v, DeviceKind::Research, &mut vec![]);
+    });
+    let y = |s: &str| {
+        at.iter()
+            .find(|(t, _)| t.contains(s))
+            .unwrap_or_else(|| panic!("{s} drawn: {at:?}"))
+            .1
+            .top()
+    };
+    assert!(y("2026-12-18 10:30:00") < y("2026-12-17 09:00:00"));
+    assert!(at.iter().any(|(t, _)| t.contains("1.5 KB")));
+    // Restore… asks first, naming the file and the device.
+    let (out, _) = click_text(&ctx, &mut v, "Restore…");
+    assert!(out.is_empty(), "{out:?}");
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, "Write this backup over a.txt on Pixel 9?"), "{t:?}");
+    assert!(has(&t, PATH), "{t:?}");
+    let (out, _) = click_text(&ctx, &mut v, RESTORE_CONFIRM);
+    let restore = out.iter().find_map(|c| match c {
+        Command::Tool {
+            cmd:
+                ToolCommand::RestoreBackup {
+                    path,
+                    id,
+                    pinned,
+                    request,
+                },
+            ..
+        } => Some((path.clone(), id.clone(), pinned.clone(), *request)),
+        _ => None,
+    });
+    let (path, id, pinned, request) = restore.expect("RestoreBackup sent");
+    assert_eq!(path, PATH);
+    assert_eq!(id, newer.id, "the newest, listed first");
+    assert_eq!(pinned, vec![PATH.to_owned()]);
+    // Restored: the viewer loads the device's file again.
+    assert!(v.saved(PATH, request, &"1".repeat(64)));
+    let mut reload = false;
+    crate::workspaces::testing::pass(&ctx, vec![], |ui| {
+        reload |= draw(ui, &mut v, DeviceKind::Research, &mut vec![]).reload;
+    });
+    assert!(reload);
+    // No backups: said so.
+    let mut v = viewer(b"hello\n");
+    v.open_restore(&mut vec![]);
+    v.backups(PATH, vec![]);
+    let t = shown(&ctx, &mut v, DeviceKind::Research);
+    assert!(has(&t, super::save::NO_BACKUPS), "{t:?}");
+}
+
+#[test]
+fn save_prompt_texts_of_the_edits_prompt() {
+    // The unsaved-edit prompt names the full path and the device, like the
+    // Save confirm, since its Save writes.
+    let ctx = Context::default();
+    let p = super::save::EditsPrompt::new(
+        "a.txt".into(),
+        PATH.into(),
+        "Pixel 9".into(),
+        super::save::AfterEdits::CloseFile,
+        None,
+        true,
+    );
+    let mut choice = None;
+    let t = texts(&ctx, |ui| {
+        choice = super::save::edits_prompt_body(ui, &p);
+    });
+    assert!(has(&t, "Save your edits to a.txt?"), "{t:?}");
+    assert!(has(&t, PATH), "{t:?}");
+    assert!(t.iter().any(|s| s.contains("Pixel 9")), "{t:?}");
+    assert!(has(&t, BACKUP_FIRST));
+    for b in ["Save", "Discard", "Cancel"] {
+        assert!(has(&t, b), "{b}: {t:?}");
+    }
+    assert_eq!(choice, None);
+}

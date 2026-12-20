@@ -256,6 +256,32 @@ fn shared_storage(path: &str) -> bool {
     under && !app_owned
 }
 
+/// Whether only root can save `path` (the viewer's disabled reason), by the
+/// route [`save_on`] takes: on a device where adbd runs as root (`root`)
+/// every path is tried; without it, shared storage is written as the shell
+/// user, an app's private data through `run-as` (which the device refuses
+/// for an app that isn't debuggable), and `/data/local/tmp` as the shell
+/// user who owns it. Everything else, `Android/data` and `Android/obb`
+/// and paths with empty, `.` or `..` parts included, needs root.
+pub fn save_needs_root(root: bool, path: &str) -> bool {
+    if root || shared_storage(path) {
+        return false;
+    }
+    match super::access::access_kind(false, path) {
+        super::access::AccessKind::RunAs(_) => false,
+        super::access::AccessKind::Root | super::access::AccessKind::Shell => !in_local_tmp(path),
+    }
+}
+
+/// Inside `/data/local/tmp` (not the folder itself), with no empty, `.` or
+/// `..` part.
+fn in_local_tmp(path: &str) -> bool {
+    path.strip_prefix("/data/local/tmp/").is_some_and(|rest| {
+        rest.split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+    })
+}
+
 /// Lower-case hex SHA-256.
 fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -2258,5 +2284,35 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         let left = store.list(DEVICE, "/sdcard/other");
         assert_eq!(left.len(), 1, "the pinned file's newest backup stays");
         assert_eq!(left[0].id, other.id);
+    }
+
+    /// The viewer's disabled reason agrees with the route a save takes:
+    /// without root only shared storage, `/data/local/tmp` (the shell
+    /// user's) and an app's private data (`run-as`) can be written.
+    #[test]
+    fn save_needs_root_follows_the_save_route() {
+        for path in [
+            "/sdcard/a.txt",
+            "/storage/emulated/0/Download/a",
+            "/data/local/tmp/a",
+            "/data/data/com.x/shared_prefs/a.xml",
+            "/data/user/0/com.x/files/a",
+        ] {
+            assert!(!save_needs_root(false, path), "{path}");
+            assert!(!save_needs_root(true, path), "{path}");
+        }
+        for path in [
+            "/system/etc/hosts",
+            "/data/system/packages.xml",
+            "/sdcard/Android/data/com.x/a",
+            "/sdcard/Android/obb/com.x/a",
+            "/sdcard/../system/a",
+            "/data/local/tmp/../../system/a",
+            "/data/local/tmpx/a",
+            "/data/local/tmp",
+        ] {
+            assert!(save_needs_root(false, path), "{path}");
+            assert!(!save_needs_root(true, path), "{path}");
+        }
     }
 }
