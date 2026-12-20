@@ -1346,8 +1346,11 @@ fn plt_from_section<'a>(
 /// `PT_LOAD` segment, executable ones included (`from_segments`), each with
 /// its virtual address from its segment. Section names decide nothing, so
 /// renaming sections or moving `.rodata` into an executable segment hides
-/// nothing. File ranges are read once: a range two segments share is read
-/// for the first (by file offset) only. Only when no `PT_LOAD` starts in the
+/// nothing. The non-executable segments are read first and the executable
+/// ones after, so reaching a cap costs code runs rather than data strings.
+/// File ranges are read once: a range several segments share is read for
+/// the first data segment holding it, else the first code segment (by file
+/// offset). Only when no `PT_LOAD` starts in the
 /// file are the sections named `.rodata`, `.data.rel.ro` and `.data` read
 /// instead; when those can't be read either, the result is `unreadable`,
 /// never a silent empty list. At most `MAX_NATIVE_STRINGS` strings and
@@ -1355,12 +1358,18 @@ fn plt_from_section<'a>(
 /// `MAX_NATIVE_STRING_LEN`; at most the file's length is scanned in all.
 pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> NativeStrings {
     let starts_in_file = |offset: u64| usize::try_from(offset).is_ok_and(|o| o < bytes.len());
-    let segs: Vec<(u64, u64, u64)> = info
-        .segments
-        .iter()
-        .filter(|s| s.filesz > 0 && starts_in_file(s.offset))
-        .map(|s| (s.vaddr, s.offset, s.filesz))
-        .collect();
+    let readable = |exec: bool| -> Vec<(u64, u64, u64)> {
+        info.segments
+            .iter()
+            .filter(|s| s.exec == exec && s.filesz > 0 && starts_in_file(s.offset))
+            .map(|s| (s.vaddr, s.offset, s.filesz))
+            .collect()
+    };
+    // Data first, then code minus the bytes data already covers, so the
+    // caps cost code runs rather than data strings.
+    let data = once_each(readable(false));
+    let code = without(once_each(readable(true)), &data);
+    let segs: Vec<(u64, u64, u64)> = data.into_iter().chain(code).collect();
     let (areas, from_segments) = if segs.is_empty() {
         let named = info
             .sections
@@ -1374,7 +1383,7 @@ pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> NativeStrings {
             .collect();
         (once_each(named), false)
     } else {
-        (once_each(segs), true)
+        (segs, true)
     };
     if areas.is_empty() {
         return NativeStrings {
@@ -1406,6 +1415,41 @@ fn once_each(mut areas: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
         }
         out.push((vaddr.wrapping_add(start - offset), start, end - start));
         covered = end;
+    }
+    out
+}
+
+/// `areas` minus the file bytes `taken` covers. Both are sorted by offset
+/// and disjoint (as `once_each` gives them), so one pass over each does it.
+fn without(areas: Vec<(u64, u64, u64)>, taken: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)> {
+    let mut out = Vec::with_capacity(areas.len());
+    let mut t = taken.iter().peekable();
+    for (vaddr, offset, size) in areas {
+        let end = offset.saturating_add(size);
+        let mut start = offset;
+        // Skip the taken ranges that end before this area.
+        while t
+            .peek()
+            .is_some_and(|&&(_, o, s)| o.saturating_add(s) <= start)
+        {
+            t.next();
+        }
+        let mut rest = t.clone();
+        while start < end {
+            match rest.peek() {
+                Some(&&(_, o, s)) if o < end => {
+                    if o > start {
+                        out.push((vaddr.wrapping_add(start - offset), start, o - start));
+                    }
+                    start = start.max(o.saturating_add(s));
+                    rest.next();
+                }
+                _ => {
+                    out.push((vaddr.wrapping_add(start - offset), start, end - start));
+                    start = end;
+                }
+            }
+        }
     }
     out
 }
@@ -2191,6 +2235,47 @@ mod tests {
                 .strings
                 .contains(&(BASE + data as u64, "secret1".to_string()))
         );
+    }
+
+    #[test]
+    fn data_segments_scanned_before_code() {
+        // More names in the R+X segment (.dynstr) than the string cap, ahead
+        // of the data in file order: the cap costs code runs, not data.
+        let mut spec = basic(true);
+        spec.dynsyms = (0..MAX_NATIVE_STRINGS + 100)
+            .map(|i| TSym::func(&format!("sym{i:06}"), i as u64, 4))
+            .collect();
+        spec.plt.clear();
+        let built = build(&spec);
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        assert!(strings.truncated);
+        let (ro, _) = built.blob(".rodata");
+        let (data, _) = built.blob(".data");
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + ro as u64 + 4, "hello".to_string()))
+        );
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + data as u64, "secret1".to_string()))
+        );
+        // A code segment overlapping the data one doesn't take its bytes:
+        // the data is still scanned first and once.
+        let mut built = build(&spec);
+        let at = built.pfilesz_at(0);
+        let len = built.bytes.len() as u64;
+        built.put_word(at, len);
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        let secrets = strings
+            .strings
+            .iter()
+            .filter(|(_, s)| s == "secret1")
+            .count();
+        assert_eq!(secrets, 1);
     }
 
     #[test]
