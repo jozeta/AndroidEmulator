@@ -369,9 +369,10 @@ impl HexSource for PagedSource {
     }
 
     fn cancel_search(&mut self, _file: &HexFile) {
-        if self.search.take().is_some() {
+        // Its own stop: a Search in files of the panel keeps running.
+        if let Some(request) = self.search.take() {
             self.commands
-                .push(ToolCommand::CancelAction(keys::search_files()));
+                .push(ToolCommand::CancelAction(keys::search_files_for(request)));
         }
     }
 

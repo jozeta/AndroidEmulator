@@ -19,7 +19,7 @@ mod menus;
 mod pathbar;
 mod props;
 mod recent;
-mod search;
+pub(crate) mod search;
 
 #[cfg(test)]
 use list::COLUMNS;
@@ -1100,6 +1100,8 @@ impl FilesView {
         );
         panel.set_clip_rect(rect.intersect(ui.clip_rect()));
         panel.separator();
+        // One switch for every excerpt the panel shows.
+        panel.horizontal(|ui| self.search.show_secret_ui(ui));
         let groups =
             usize::from(self.search.results.is_some()) + usize::from(self.find.has_results());
         let share = rect.height() / groups.max(1) as f32;
@@ -1110,7 +1112,8 @@ impl FilesView {
             }
             let left = (rect.bottom() - panel.cursor().top()).max(40.0);
             if let Some(super::find::FindAction::Open(path)) =
-                self.find.results_ui(&mut panel, id, left)
+                self.find
+                    .results_ui(&mut panel, id, left, self.search.show_secret)
             {
                 action = action.or(Some(search::ResultAction::Path(path)));
             }

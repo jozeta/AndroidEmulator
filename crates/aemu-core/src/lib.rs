@@ -250,8 +250,8 @@ pub use tools::{
     MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT, NOT_INCLUDED, OpenPort,
     PUSH_KEY, PackageInfo, PasteMode, PermKind, Permission, ProcessDetail, ProcessInfo,
     ProcessProperties, RecentEntry, RecentListing, SAVE_LOG_KEY, SCRIPT_CAP, SEARCH_KEY,
-    SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime, keys,
-    log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
+    SEARCH_STOPPED, SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime,
+    keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
 };
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,

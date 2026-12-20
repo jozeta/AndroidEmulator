@@ -3587,6 +3587,71 @@ fn a_refused_search_or_strings_list_still_ends_its_request() {
     h.quit(true);
 }
 
+/// Each Search in files has its own stop: stopping one answers it with
+/// its end ("Stopped"), and the other keeps running until its own stop.
+#[test]
+fn cancelled_search_answers_stopped() {
+    let mut h = Harness::new();
+    // The resolve step waits, so both searches are still running.
+    h.with_adb(&[AdbRule::ok("*exec-out*", "").then("sleep 3")]);
+    let id = h.running(DeviceKind::Research);
+    for request in [51, 52] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::SearchFiles {
+                spec: FileSearchSpec {
+                    root: "/sdcard".into(),
+                    pattern: "needle".into(),
+                    ..FileSearchSpec::default()
+                },
+                request,
+            },
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    tool(
+        &h,
+        &id,
+        ToolCommand::CancelAction(keys::search_files_for(51)),
+    );
+    let stopped = |request: u64| move |u: &ToolUpdate| matches!(u, ToolUpdate::FileSearch { request: r, .. } if *r == request);
+    match h.wait_tool(&id, stopped(51)) {
+        ToolUpdate::FileSearch {
+            done: Some(stats),
+            matches,
+            ..
+        } => {
+            assert!(matches.is_empty());
+            assert_eq!(stats.stopped, Some(SEARCH_STOPPED));
+        }
+        other => panic!("expected the stopped search's end, got {other:?}"),
+    }
+    // Only 51's action ended; 52 still runs: the next answer is a probe's.
+    match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ActionEnded(_))) {
+        ToolUpdate::ActionEnded(key) => assert_eq!(key, keys::search_files_for(51)),
+        other => panic!("{other:?}"),
+    }
+    tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
+    let next = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(next, ToolUpdate::FileReadFailed { .. }),
+        "{next:?}"
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::CancelAction(keys::search_files_for(52)),
+    );
+    match h.wait_tool(&id, stopped(52)) {
+        ToolUpdate::FileSearch {
+            done: Some(stats), ..
+        } => assert_eq!(stats.stopped, Some(SEARCH_STOPPED)),
+        other => panic!("expected the second search's end, got {other:?}"),
+    }
+    h.quit(true);
+}
+
 // ---- Files: recently modified, and the secret search ----
 
 /// The answer of a search of `dir`: the script's first frame names the

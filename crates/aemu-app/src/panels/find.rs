@@ -3,8 +3,9 @@
 //! search (the Search window's Secrets preset), with `find_access`, which
 //! says whether a folder can be searched on this device. Paths and excerpts
 //! come from the device: plain labels only, cut to length. An excerpt is the
-//! secret in its context and is drawn only in the findings list: never in a
-//! notice, a hover text or a file.
+//! secret in its context and is drawn only in the findings list, hidden
+//! until "Show secret text" is on: never in a notice, a hover text or a
+//! file. Why a row can't be opened is said in its row, never only on hover.
 
 use super::lines::fixed_row;
 use crate::model::format_bytes;
@@ -19,6 +20,11 @@ use egui::{Button, Label, RichText, ScrollArea, TextStyle, Ui};
 pub const PRESETS: [(&str, u32); 3] = [("5 min", 5), ("1 h", 60), ("1 day", 1440)];
 /// Characters of a path shown in a row.
 const PATH_LIMIT: usize = 120;
+/// Said in a recent file's row whose name isn't certain.
+pub const UNREADABLE_NAME: &str =
+    "the device printed this name in a form that can't be read for sure";
+/// Said in a finding's row whose name can't be opened.
+pub const UNOPENABLE_NAME: &str = "this name can't be shown or opened safely";
 /// Shown for a finding the host rules can't confirm.
 const LIKELY_LABEL: &str = "Likely secret (start of a long line)";
 /// Shown on Play Store devices where nothing of `/data` is readable as a whole.
@@ -133,8 +139,15 @@ impl FindView {
         self.recent.is_some() || self.secrets.is_some()
     }
 
-    /// The lists, each at most `height` high, with their Clear buttons.
-    pub fn results_ui(&mut self, ui: &mut Ui, id: &str, height: f32) -> Option<FindAction> {
+    /// The lists, each at most `height` high, with their Clear buttons; the
+    /// findings' excerpts show only with `show_secret`.
+    pub fn results_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        height: f32,
+        show_secret: bool,
+    ) -> Option<FindAction> {
         let mut action = None;
         let mut clear_recent = false;
         let mut clear_secrets = false;
@@ -154,7 +167,9 @@ impl FindView {
                     muted(ui, secrets_summary(s));
                     clear_secrets = ui.small_button("Clear").clicked();
                 });
-                action = action.take().or(secret_list(ui, id, s, height));
+                action = action
+                    .take()
+                    .or(secret_list(ui, id, s, height, show_secret));
             }
         });
         if clear_recent {
@@ -233,19 +248,7 @@ fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult, height: f32) -> Option<F
         .auto_shrink([false, true])
         .show_rows(ui, row_height, r.listing.entries.len(), |ui, range| {
             for e in &r.listing.entries[range] {
-                let usable = e.entry.exact;
-                let row = recent_row(ui, e);
-                if !usable {
-                    row.on_disabled_hover_text(
-                        "The device printed this name in a form that can't be read for sure.",
-                    );
-                } else if row
-                    .on_hover_text(format!(
-                        "Open {} in the viewer",
-                        truncate(&sanitize_line(&e.path, false), PATH_LIMIT)
-                    ))
-                    .clicked()
-                {
+                if recent_row(ui, e).clicked() && e.entry.exact {
                     action = Some(FindAction::Open(e.path.clone()));
                 }
             }
@@ -253,19 +256,29 @@ fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult, height: f32) -> Option<F
     action
 }
 
-/// One recent file: time, size and path, as a frameless button.
+/// One recent file: time, size and path, as a frameless button (one whose
+/// name isn't certain is off and says why in its text).
 fn recent_row(ui: &mut Ui, e: &aemu_core::RecentEntry) -> egui::Response {
-    let text = format!(
+    let mut text = format!(
         "{}  {}  {}",
         e.entry.modified,
         format_bytes(e.entry.size.unwrap_or(0)),
         truncate(&sanitize_line(&e.path, false), PATH_LIMIT)
     );
+    if !e.entry.exact {
+        text = format!("{text} ({UNREADABLE_NAME})");
+    }
     ui.add_enabled(e.entry.exact, Button::new(text).frame(false).truncate())
 }
 
 /// The rows of the findings: rule, path and line, and the excerpt below.
-fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult, height: f32) -> Option<FindAction> {
+fn secret_list(
+    ui: &mut Ui,
+    id: &str,
+    s: &SecretResult,
+    height: f32,
+    show_secret: bool,
+) -> Option<FindAction> {
     let mut action = None;
     let row_height = secret_row_height(ui);
     ScrollArea::vertical()
@@ -275,7 +288,9 @@ fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult, height: f32) -> Option<F
         .show_rows(ui, row_height, s.findings.len(), |ui, range| {
             for f in &s.findings[range] {
                 let top_down = egui::Layout::top_down(egui::Align::Min);
-                if fixed_row(ui, row_height, top_down, |ui| secret_row(ui, f)) {
+                if fixed_row(ui, row_height, top_down, |ui| {
+                    secret_row(ui, f, show_secret)
+                }) {
                     action = Some(FindAction::Open(f.path.clone()));
                 }
             }
@@ -285,24 +300,26 @@ fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult, height: f32) -> Option<F
 
 /// One finding: rule, path and line (a button that opens the file), and the
 /// excerpt below. True when it was clicked.
-fn secret_row(ui: &mut Ui, f: &SecretFinding) -> bool {
-    let head = format!(
+fn secret_row(ui: &mut Ui, f: &SecretFinding, show_secret: bool) -> bool {
+    let mut head = format!(
         "{} · {}:{}",
         rule_label(f.rule),
         truncate(&sanitize_line(&f.path, false), PATH_LIMIT),
         f.line
     );
+    if !f.openable {
+        head = format!("{head} ({UNOPENABLE_NAME})");
+    }
     // No hover text: the path is the only thing a row says twice, and the
     // excerpt must not be copied anywhere else.
     let row = ui.add_enabled(f.openable, Button::new(head).frame(false).truncate());
-    ui.add(Label::new(RichText::new(&f.excerpt).monospace().small()).truncate());
-    if !f.openable {
-        row.on_disabled_hover_text(
-            "This file's name has characters that can't be shown or opened safely.",
-        );
-        return false;
-    }
-    row.clicked()
+    let excerpt = if show_secret {
+        sanitize_line(&f.excerpt, false)
+    } else {
+        crate::panels::files::search::REDACTED_EXCERPT.to_owned()
+    };
+    ui.add(Label::new(RichText::new(excerpt).monospace().small()).truncate());
+    f.openable && row.clicked()
 }
 
 #[cfg(test)]
@@ -310,6 +327,68 @@ mod tests {
     use super::super::files::FilesView;
     use super::*;
     use aemu_core::{Command, DeviceKind, SecretFinding, ToolCommand};
+
+    /// Why a row can't be opened is drawn as text, never only on hover.
+    #[test]
+    fn recent_and_secret_reasons_are_text() {
+        let recent = RecentResult {
+            dir: "/sdcard".into(),
+            minutes: 60,
+            listing: RecentListing {
+                entries: vec![aemu_core::RecentEntry {
+                    path: "/sdcard/odd".into(),
+                    entry: aemu_core::FileEntry {
+                        name: "odd".into(),
+                        display_name: "odd".into(),
+                        kind: aemu_core::FileKind::File,
+                        size: Some(1),
+                        mode: "-rw-r--r--".into(),
+                        owner: "u0_a1".into(),
+                        group: "u0_a1".into(),
+                        context: None,
+                        modified: "2026-12-15 10:00".into(),
+                        link_target: None,
+                        exact: false,
+                    },
+                }],
+                truncated: false,
+                hidden: 0,
+            },
+        };
+        let secrets = SecretResult {
+            dir: "/sdcard".into(),
+            findings: vec![SecretFinding {
+                path: "/sdcard/a\u{1b}".into(),
+                openable: false,
+                line: 1,
+                rule: LIKELY_RULE,
+                excerpt: "x".into(),
+            }],
+            truncated: false,
+        };
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            recent_list(ui, "d", &recent, 200.0);
+            secret_list(ui, "d", &secrets, 200.0, false);
+        });
+        out.textures_delta.clear();
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                texts.push(t.galley.text().to_owned());
+            }
+        }
+        let all = texts.join("\n");
+        assert!(all.contains(UNREADABLE_NAME), "{all}");
+        assert!(all.contains(UNOPENABLE_NAME), "{all}");
+    }
 
     #[test]
     fn recent_view_has_presets_5_60_1440_minutes() {
@@ -467,7 +546,7 @@ mod tests {
                 if list == "recent" {
                     recent_list(ui, "d", &recent, 260.0);
                 } else {
-                    secret_list(ui, "d", &secrets, 260.0);
+                    secret_list(ui, "d", &secrets, 260.0, true);
                 }
             });
             out.textures_delta.clear();
@@ -506,7 +585,7 @@ mod tests {
         );
         let mut action = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            action = v.results_ui(ui, "d", 260.0);
+            action = v.results_ui(ui, "d", 260.0, false);
         });
         output.textures_delta.clear();
         assert!(action.is_none());

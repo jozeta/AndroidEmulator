@@ -411,8 +411,12 @@ fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// "Stopped at 2 000 matches" for a limit, "Stopped: <why>" otherwise.
+/// "Stopped at 2 000 matches" for a limit, "Stopped: <why>" otherwise
+/// ("Search stopped" when the user stopped it).
 fn stopped_text(why: &str) -> String {
+    if why == aemu_core::SEARCH_STOPPED {
+        return STOPPED_BY_YOU.to_owned();
+    }
     let limit = why.starts_with(|c: char| c.is_ascii_digit())
         || why.ends_with("limit")
         || why.ends_with("read through");
@@ -489,10 +493,11 @@ impl SearchView {
                 cmd: ToolCommand::CancelAction(key),
             })
         };
+        // Its own stop: the viewer's search keeps running.
         if let Some(r) = self.results.as_mut().filter(|r| r.running) {
             r.running = false;
             r.stopped_by_user = true;
-            cancel(keys::search_files());
+            cancel(keys::search_files_for(r.request));
         }
         if busy.is(SEARCH_KEY) {
             cancel(SEARCH_KEY.to_owned());
@@ -620,6 +625,14 @@ impl SearchView {
         out
     }
 
+    /// "Show secret text" for the whole results panel (the matches and the
+    /// secret search's findings): one switch, per window, never kept.
+    pub fn show_secret_ui(&mut self, ui: &mut Ui) {
+        if crate::widgets::switch(ui, self.show_secret, SHOW_SECRET, true).clicked() {
+            self.show_secret = !self.show_secret;
+        }
+    }
+
     /// Save as CSV: the file goes to the exports folder.
     pub fn save_csv_command(&self) -> ToolCommand {
         ToolCommand::SaveText {
@@ -716,7 +729,6 @@ impl SearchView {
         let r = self.results.as_ref()?;
         let mut clear = false;
         let mut stop = false;
-        let mut toggle = false;
         let mut copy = false;
         let mut save = false;
         let any = !r.matches.is_empty();
@@ -727,7 +739,6 @@ impl SearchView {
                 ui.spinner();
                 stop = ui.small_button("Stop").clicked();
             }
-            toggle = crate::widgets::switch(ui, self.show_secret, SHOW_SECRET, true).clicked();
             copy = ui
                 .add_enabled(any, Button::new("Copy results").small())
                 .clicked();
@@ -764,9 +775,6 @@ impl SearchView {
                 id: id.to_owned(),
                 cmd: self.save_csv_command(),
             });
-        }
-        if toggle {
-            self.show_secret = !self.show_secret;
         }
         if stop {
             self.stop(id, busy, out);
@@ -1395,7 +1403,7 @@ mod tests {
         let mut out = vec![];
         v.stop("d", &Busy::default(), &mut out);
         assert!(
-            matches!(&tools(&out)[..], [ToolCommand::CancelAction(k)] if *k == keys::search_files()),
+            matches!(&tools(&out)[..], [ToolCommand::CancelAction(k)] if *k == keys::search_files_for(request)),
             "{out:?}"
         );
         assert!(!v.results.as_ref().unwrap().running);
@@ -1412,6 +1420,43 @@ mod tests {
             matches!(&tools(&out)[..], [ToolCommand::CancelAction(k)] if k == SEARCH_KEY),
             "{out:?}"
         );
+    }
+
+    /// The Secrets preset's findings follow the same switch: hidden until
+    /// "Show secret text", which shows with them alone too.
+    #[test]
+    fn secret_findings_follow_show_secret_text() {
+        let mut v = mixed_view();
+        v.find.set_secrets(
+            "/sdcard".into(),
+            vec![aemu_core::SecretFinding {
+                path: "/sdcard/a.log".into(),
+                openable: true,
+                line: 3,
+                rule: aemu_core::LIKELY_RULE,
+                excerpt: "password=hunter2-hunter2".into(),
+            }],
+            false,
+        );
+        let ctx = settled(&mut v);
+        let drawn = |ctx: &egui::Context, v: &mut FilesView| -> String {
+            texts_of(ctx, v)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let all = drawn(&ctx, &mut v);
+        assert!(!all.contains("hunter2"), "{all}");
+        assert!(all.contains(REDACTED_EXCERPT), "{all}");
+        click_text(&ctx, &mut v, SHOW_SECRET);
+        assert!(v.search.show_secret);
+        let all = drawn(&ctx, &mut v);
+        assert!(all.contains("hunter2"), "{all}");
+        // Never kept.
+        let mut again = FilesView::default();
+        again.restore_ui(&v.ui_state());
+        assert!(!again.search.show_secret);
     }
 
     #[test]

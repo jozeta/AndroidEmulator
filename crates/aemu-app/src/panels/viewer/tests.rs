@@ -645,7 +645,7 @@ fn a_failed_search_ends_and_late_hits_of_a_cancelled_one_are_dropped() {
     assert!(src.search_request().is_none());
     assert!(matches!(
         &src.take_commands()[..],
-        [ToolCommand::CancelAction(k)] if *k == aemu_core::keys::search_files()
+        [ToolCommand::CancelAction(k)] if *k == aemu_core::keys::search_files_for(first)
     ));
     assert!(src.search_answer(first, &[], None).is_none(), "cancelled");
     src.search(&file, &needle, 0);
@@ -663,6 +663,85 @@ fn a_failed_search_ends_and_late_hits_of_a_cancelled_one_are_dropped() {
         })
     ));
     assert!(src.search_request().is_none());
+}
+
+/// A viewer hex search and a Search in files search, both running: their
+/// request numbers and stop keys.
+fn both_searching() -> (
+    PagedSource,
+    crate::panels::files::search::SearchView,
+    u64,
+    u64,
+) {
+    let mut src = PagedSource::new("/x/big".into());
+    let file = src.file();
+    src.search(&file, &aemu_core::HexNeedle::Bytes(vec![Some(0xde)]), 0);
+    let viewer = src.search_request().expect("asked");
+    src.take_commands();
+    let mut panel = crate::panels::files::search::SearchView::default();
+    panel.open("/sdcard".into(), false);
+    panel.form.pattern = "needle".into();
+    assert!(panel.start("d", &mut vec![]));
+    let own = panel.results.as_ref().map(|r| r.request).expect("running");
+    (src, panel, viewer, own)
+}
+
+fn a_hit() -> aemu_core::FileMatch {
+    aemu_core::FileMatch {
+        path: "/sdcard/a".into(),
+        openable: true,
+        offset: 0,
+        line: Some(1),
+        encoding: aemu_core::SearchEncoding::Utf8,
+        excerpt: "needle".into(),
+        hit: 0..6,
+        secret: false,
+    }
+}
+
+#[test]
+fn panel_stop_leaves_viewer_search_running() {
+    let (mut src, mut panel, viewer, own) = both_searching();
+    let mut out = vec![];
+    panel.stop("d", &crate::panels::Busy::default(), &mut out);
+    let keys: Vec<&String> = out
+        .iter()
+        .filter_map(|c| match c {
+            aemu_core::Command::Tool {
+                cmd: ToolCommand::CancelAction(k),
+                ..
+            } => Some(k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [&aemu_core::keys::search_files_for(own)]);
+    assert_ne!(keys[0], &aemu_core::keys::search_files_for(viewer));
+    // The viewer's search still runs and takes its answers.
+    assert_eq!(src.search_request(), Some(viewer));
+    let stats = SearchStats::default();
+    assert!(src.search_answer(viewer, &[], Some(&stats)).is_some());
+}
+
+#[test]
+fn viewer_stop_leaves_panel_search_running() {
+    let (mut src, mut panel, viewer, own) = both_searching();
+    let file = src.file();
+    src.cancel_search(&file);
+    assert!(matches!(
+        &src.take_commands()[..],
+        [ToolCommand::CancelAction(k)]
+            if *k == aemu_core::keys::search_files_for(viewer)
+                && *k != aemu_core::keys::search_files_for(own)
+    ));
+    // The core answers the stopped one with its end: the panel ignores it.
+    let stopped = SearchStats {
+        stopped: Some(aemu_core::SEARCH_STOPPED),
+        ..SearchStats::default()
+    };
+    panel.update(viewer, &[], Some(&stopped));
+    assert!(panel.results.as_ref().is_some_and(|r| r.running));
+    panel.update(own, &[a_hit()], None);
+    assert_eq!(panel.results.as_ref().map(|r| r.matches.len()), Some(1));
 }
 
 // ---- Moved from the viewer of before ----

@@ -247,10 +247,16 @@ pub mod keys {
     pub fn is_db_copy(key: &str) -> bool {
         key.starts_with(DB_COPY_KEY)
     }
-    /// A Search in files (`SearchFiles`).
-    pub fn search_files() -> String {
-        "search-files".to_string()
+    /// Search in files `request` (`SearchFiles`): one key per request, so
+    /// stopping one search (the viewer's, the panel's) leaves the others.
+    pub fn search_files_for(request: u64) -> String {
+        format!("{SEARCH_FILES_PREFIX}{request}")
     }
+    /// The request of a Search in files key.
+    pub fn search_request(key: &str) -> Option<u64> {
+        key.strip_prefix(SEARCH_FILES_PREFIX)?.parse().ok()
+    }
+    const SEARCH_FILES_PREFIX: &str = "search-files:";
     /// A strings scan of a file (`FileStrings`).
     pub fn file_strings() -> String {
         "file-strings".to_string()
@@ -259,7 +265,7 @@ pub mod keys {
     /// strings scan): stopped by `CancelAction` only, never answering once
     /// stopped.
     pub fn is_search(key: &str) -> bool {
-        key == super::SEARCH_KEY || key == "search-files" || key == "file-strings"
+        key == super::SEARCH_KEY || search_request(key).is_some() || key == "file-strings"
     }
     /// Whether `key` is a file transfer's (the transfer strip shows it).
     pub fn is_transfer(key: &str) -> bool {
@@ -309,8 +315,63 @@ fn cancel_registered(core: &SharedCore, id: &str, wanted: impl Fn(&str) -> bool,
         {
             task.abort();
         }
+        // A stopped Search in files still ends its request, so its asker
+        // never waits.
+        if let Some(request) = keys::search_request(&t.key) {
+            emit(core, id, request_end(request, false, SEARCH_STOPPED));
+        }
         emit(core, id, ToolUpdate::ActionEnded(t.key));
     }
+}
+
+/// Why a Search in files ended early when its asker stopped it.
+pub const SEARCH_STOPPED: &str = "Stopped";
+
+/// The last answer of a search (`strings`: a strings list) `request` that
+/// ended early for `reason`.
+fn request_end(request: u64, strings: bool, reason: &'static str) -> ToolUpdate {
+    if strings {
+        ToolUpdate::FileStrings {
+            request,
+            runs: Vec::new().into(),
+            done: true,
+            more: false,
+            stopped: Some(reason),
+        }
+    } else {
+        ToolUpdate::FileSearch {
+            request,
+            matches: Vec::new().into(),
+            done: Some(crate::SearchStats {
+                stopped: Some(reason),
+                ..crate::SearchStats::default()
+            }),
+        }
+    }
+}
+
+/// The answers of a long command refused because device `id` left before
+/// it was registered: the refusal, a search's end (`ends`) and the end of
+/// its action `key`.
+fn not_live_updates(
+    id: &str,
+    analysis: Option<u64>,
+    ends: Option<(u64, bool)>,
+    key: String,
+) -> Vec<ToolUpdate> {
+    let refusal = not_running(id);
+    let mut out = vec![match analysis {
+        Some(rid) => ToolUpdate::AppReportFailed {
+            id: rid,
+            reason: refusal,
+        },
+        None => ToolUpdate::Failed(refusal),
+    }];
+    if let Some((request, strings)) = ends {
+        out.push(request_end(request, strings, REQUEST_REFUSED));
+    }
+    out.push(ToolUpdate::ActionEnded(key));
+    out
 }
 
 /// A request for a tool on one device. Paths on the device are absolute.
@@ -429,8 +490,9 @@ pub enum ToolCommand {
     /// Searches a folder (with its subfolders) or one file for `spec`: the
     /// device streams it as `tar`, scanned on the host. Answers
     /// `FileSearch` batches, the last with `done`; `CancelAction` with
-    /// `keys::search_files()` stops it (a stopped search answers nothing
-    /// more). `request` comes back in every answer.
+    /// `keys::search_files_for(request)` stops it, and it then answers once
+    /// more: its end, stopped with [`SEARCH_STOPPED`]. `request` comes back
+    /// in every answer.
     SearchFiles {
         spec: crate::FileSearchSpec,
         request: u64,
@@ -596,7 +658,7 @@ impl ToolCommand {
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
             ToolCommand::SearchSecrets { .. } => SEARCH_KEY.to_string(),
-            ToolCommand::SearchFiles { .. } => keys::search_files(),
+            ToolCommand::SearchFiles { request, .. } => keys::search_files_for(*request),
             ToolCommand::FileStrings { .. } => keys::file_strings(),
             ToolCommand::KillProcess(pid) => keys::kill(*pid),
             ToolCommand::FileOp(op) => match op {
@@ -1357,7 +1419,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             return;
         }
         ToolCommand::CancelAction(key) => {
-            let note = if key == SEARCH_KEY || *key == keys::search_files() {
+            let note = if key == SEARCH_KEY || keys::search_request(key).is_some() {
                 "Search stopped"
             } else if backup::is_backup_key(key) {
                 "Backup stopped"
@@ -1515,20 +1577,11 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 );
             }
             None => {
-                // Answered like any refusal, and the action ends.
-                let refusal = not_running(&id);
-                emit(
-                    &core,
-                    &id,
-                    match analysis {
-                        Some(rid) => ToolUpdate::AppReportFailed {
-                            id: rid,
-                            reason: refusal,
-                        },
-                        None => ToolUpdate::Failed(refusal),
-                    },
-                );
-                emit(&core, &id, ToolUpdate::ActionEnded(key));
+                // Answered like any refusal (a search's request ends too),
+                // and the action ends.
+                for u in not_live_updates(&id, analysis, ends_request, key) {
+                    emit(&core, &id, u);
+                }
                 return;
             }
         }
@@ -1639,25 +1692,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 }],
                 Err(e) if ends_request.is_some() => {
                     let (request, strings) = ends_request.unwrap_or_default();
-                    let end = if strings {
-                        ToolUpdate::FileStrings {
-                            request,
-                            runs: Vec::new().into(),
-                            done: true,
-                            more: false,
-                            stopped: Some(REQUEST_REFUSED),
-                        }
-                    } else {
-                        ToolUpdate::FileSearch {
-                            request,
-                            matches: Vec::new().into(),
-                            done: Some(crate::SearchStats {
-                                stopped: Some(REQUEST_REFUSED),
-                                ..crate::SearchStats::default()
-                            }),
-                        }
-                    };
-                    vec![ToolUpdate::Failed(e), end]
+                    vec![
+                        ToolUpdate::Failed(e),
+                        request_end(request, strings, REQUEST_REFUSED),
+                    ]
                 }
                 Err(e) => vec![match listed_path {
                     Some(path) => ToolUpdate::FilesFailed { path, error: e },
@@ -1893,6 +1931,53 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command refused because the device left before it was registered
+    /// still ends its request, with the refusal's reason.
+    #[test]
+    fn not_live_refusal_ends_search() {
+        let ups = not_live_updates("d", None, Some((7, false)), keys::search_files_for(7));
+        assert!(
+            matches!(&ups[0], ToolUpdate::Failed(e) if e.title == not_running("d").title),
+            "{ups:?}"
+        );
+        assert!(
+            ups.iter().any(|u| matches!(u,
+                ToolUpdate::FileSearch { request: 7, done: Some(s), .. }
+                    if s.stopped == Some(REQUEST_REFUSED))),
+            "{ups:?}"
+        );
+        assert!(
+            matches!(ups.last(), Some(ToolUpdate::ActionEnded(k)) if *k == keys::search_files_for(7))
+        );
+        let ups = not_live_updates("d", None, Some((8, true)), keys::file_strings());
+        assert!(
+            ups.iter().any(|u| matches!(
+                u,
+                ToolUpdate::FileStrings {
+                    request: 8,
+                    done: true,
+                    stopped: Some(_),
+                    ..
+                }
+            )),
+            "{ups:?}"
+        );
+        // Another command: the refusal and its end only.
+        let ups = not_live_updates("d", None, None, "pull:/a".into());
+        assert_eq!(ups.len(), 2, "{ups:?}");
+    }
+
+    #[test]
+    fn search_keys_are_one_per_request() {
+        assert_ne!(keys::search_files_for(1), keys::search_files_for(2));
+        assert!(keys::is_search(&keys::search_files_for(1)));
+        let cmd = ToolCommand::SearchFiles {
+            spec: crate::FileSearchSpec::default(),
+            request: 9,
+        };
+        assert_eq!(cmd.action_key(), Some(keys::search_files_for(9)));
+    }
 
     #[test]
     fn download_is_one_transfer_key() {

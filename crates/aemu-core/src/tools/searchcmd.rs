@@ -1464,7 +1464,7 @@ mod tests {
             }
             .action_key()
             .as_deref(),
-            Some("search-files")
+            Some("search-files:1")
         );
     }
 }

@@ -24,6 +24,8 @@ pub(super) const MENU_HINT: &str =
 const OTHER_KIND: &str = "This kind of item can't be opened or downloaded.";
 /// Why Compare is off for anything but a regular file.
 const FILES_ONLY: &str = "Only regular files can be compared";
+/// Why Search in this file… is off for anything but a regular file.
+const SEARCH_FILES_ONLY: &str = "Only regular files can be searched";
 /// Why Download… waits.
 const DOWNLOADING: &str = "A download is running; one at a time.";
 /// Under Download… when a folder is chosen (decision 13).
@@ -256,7 +258,12 @@ fn file_menu(ui: &mut Ui, f: &Facts, entry: &FileEntry, items: &mut MenuLog) -> 
     if menu_item(ui, "Compare with…", comparable, items) {
         picked = Some(MenuAction::CompareWith(name.clone()));
     }
-    if menu_item(ui, "Search in this file…", comparable, items) {
+    let searchable = one.and(usable(entry)).and(if entry.kind == FileKind::File {
+        Ok(())
+    } else {
+        Err(SEARCH_FILES_ONLY)
+    });
+    if menu_item(ui, "Search in this file…", searchable, items) {
         picked = Some(MenuAction::Search(join(&f.folder, &name), true));
     }
     // T18's pair: mark one file, then compare another with it.
@@ -1012,6 +1019,28 @@ mod tests {
             } if p == "/sdcard")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn search_in_this_file_has_its_own_reason() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing(
+            "/sdcard",
+            DirListing {
+                entries: vec![entry("fifo", FileKind::Other, None, "2026-12-15 10:02")],
+                truncated: false,
+                hidden: 0,
+            },
+        );
+        let ctx = settled(&mut v);
+        let at = row_at(&v, 1);
+        right_click(&ctx, &mut v, at);
+        assert_eq!(
+            item(&v, "Search in this file…").reason,
+            Some(SEARCH_FILES_ONLY)
+        );
+        assert_eq!(item(&v, "Compare with…").reason, Some(FILES_ONLY));
     }
 
     #[test]
