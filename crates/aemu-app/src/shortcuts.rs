@@ -224,6 +224,21 @@ pub fn take_in_terminal(input: &mut egui::InputState) -> Option<ShortcutAction> 
     action
 }
 
+/// [`take`], except the ⌘ keys (without Shift) in `owned`: those stay in
+/// the pass for the view on show to use (the Files browser's ⌘L and ⌘R
+/// while no text field has the keyboard). Every other shortcut works and is
+/// removed as in [`take`].
+pub fn take_except(input: &mut egui::InputState, owned: &[Key]) -> Option<ShortcutAction> {
+    let kept = |e: &egui::Event| of_event(e).is_some_and(|s| !s.shift && owned.contains(&s.key));
+    let action = input.events.iter().find_map(|e| {
+        let s = of_event(e).filter(|_| !kept(e))?;
+        let repeat = matches!(e, egui::Event::Key { repeat: true, .. });
+        (!repeat || repeats(s)).then_some(s.action)
+    });
+    input.events.retain(|e| of_event(e).is_none() || kept(e));
+    action
+}
+
 /// [`matched`], and removes every shortcut key event of this pass (key
 /// repeats included) so none of them reaches a widget or the device.
 pub fn take(input: &mut egui::InputState) -> Option<ShortcutAction> {

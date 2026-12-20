@@ -1,6 +1,16 @@
 //! The Files tab: browse the device's folders, pull a file or folder to the
 //! exports folder, push files from the computer. File names and link
 //! targets come from the device: plain, truncated labels only.
+//!
+//! Laid out like a desktop file browser: a toolbar (the breadcrumb path
+//! bar, Refresh, the name filter and the "⋯" folder menu), the places
+//! beside the list ([`places`]), and a status bar under it ([`status`]).
+//! The history is on the keyboard and the mouse's back and forward buttons
+//! only.
+
+mod pathbar;
+pub mod places;
+pub mod status;
 
 use super::database::DbView;
 use super::highlights::{self, ListedRow, RowLister, RowSource};
@@ -18,7 +28,10 @@ use aemu_core::{
     Command, DeviceKind, DirListing, FileEntry, FileKind, FileOpRequest, HighlightSource,
     Highlighter, JumpTarget, MAX_ITEMS, ToolCommand, protected_path, valid_entry_name,
 };
-use egui::{Button, Id, Key, Label, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use egui::{
+    Align, Button, Id, Key, Label, Layout, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder,
+    pos2, vec2,
+};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -122,12 +135,41 @@ const BAD_NAME: &str = "Use a name without / or control characters, up to 255 by
 const PROTECTED: &str = "Outside app and user storage — use the Shell tab for system files";
 /// Most characters of a path typed into the path field.
 const PATH_LIMIT: usize = 4096;
+/// Most characters of the name filter.
+const FILTER_LIMIT: usize = 255;
 /// Shown under the header on Play Store devices.
 pub const PLAY_STORE_NOTE: &str = "No root on Play Store devices: some folders can't be read.";
+/// The ⌘ keys (without Shift) the browser uses itself while it shows and
+/// no text field has the keyboard (plan decision 6): ⌘L edits the path and
+/// ⌘R reads the folder again; elsewhere they are Library and Rotate.
+pub const BROWSER_KEYS: &[Key] = &[Key::L, Key::R];
+/// The panel width from which the places are a sidebar (a row above the
+/// list in a narrower one).
+const SIDEBAR_FROM: f32 = 560.0;
+/// The sidebar's width.
+const SIDEBAR_WIDTH: f32 = 150.0;
+/// The panel width from which the toolbar is one line.
+const ONE_LINE_FROM: f32 = 460.0;
+/// The name filter's width on a one-line toolbar.
+const FILTER_WIDTH: f32 = 140.0;
+/// Why a folder action waits.
+const OPEN_A_FOLDER: &str = "Open a folder first.";
 
 /// The id of the path field of device `device`'s Files tab.
 pub fn path_id(device: &str) -> Id {
     Id::unique(("files-path", device))
+}
+
+/// The id of the name filter of device `device`'s Files tab.
+pub fn filter_id(device: &str) -> Id {
+    Id::unique(("files-filter", device))
+}
+
+/// Whether `entry` shows under the name filter `lower` (already lower
+/// case): a case-insensitive part of its shown name (plan decision 16).
+/// ".." always shows.
+pub fn name_shown(lower: &str, entry: &FileEntry) -> bool {
+    lower.is_empty() || entry.name == ".." || entry.display_name.to_lowercase().contains(lower)
 }
 
 /// The folder the tab opens in: the shared storage, where users look, on
@@ -255,7 +297,8 @@ pub struct FilesView {
     how: Move,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
-    /// The Find section: files changed lately and the secret search.
+    /// The Find section (opened from the folder menu): files changed
+    /// lately and the secret search.
     pub find: super::find::FindView,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
@@ -277,6 +320,16 @@ pub struct FilesView {
     edit_raw: String,
     /// Why the path field's text was not taken (until the next folder opens).
     path_refused: Option<&'static str>,
+    /// The path bar shows the path field instead of the breadcrumb.
+    path_editing: bool,
+    /// The path field takes the keyboard (and its text is selected) at the
+    /// next pass.
+    focus_path: bool,
+    /// The name filter's text (cleared when another folder shows).
+    pub filter: String,
+    /// Where the breadcrumb's empty end was drawn (tests click it).
+    #[cfg(test)]
+    pub path_end: Option<egui::Rect>,
     /// The first folder has been asked for.
     started: bool,
     /// The folder on show is to be asked for again at the next pass.
@@ -393,10 +446,12 @@ impl FilesView {
         }
     }
 
+    #[cfg(test)]
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }
 
+    #[cfg(test)]
     pub fn can_go_forward(&self) -> bool {
         !self.forward.is_empty()
     }
@@ -436,6 +491,7 @@ impl FilesView {
         self.arrival_note = None;
         self.set_edit(&path);
         self.path_refused = None;
+        self.path_editing = false;
         self.path.clone_from(&path);
         self.loading = true;
         self.started = true;
@@ -477,7 +533,12 @@ impl FilesView {
         let keep = (self.shown == path)
             .then(|| self.selected_entry().map(|e| e.name.clone()))
             .flatten();
-        self.nav.selected = None;
+        // Rows are chosen again in the new order (by name below).
+        self.nav.restore(Default::default(), None, None);
+        if self.shown != path {
+            // Another folder: the name filter starts empty.
+            self.filter.clear();
+        }
         self.scroll_top |= self.shown != path;
         self.shown = path.to_string();
         self.rows_hl.refresh(
@@ -517,17 +578,71 @@ impl FilesView {
         }
     }
 
-    /// Puts the entries in the order of the sort; the selected entry stays
-    /// selected.
+    /// Puts the entries that pass the name filter in the order of the sort;
+    /// the chosen entries stay chosen (those the filter hides are dropped).
     fn resort(&mut self) {
-        let selected = self.selected_index();
+        let index = |r: Option<usize>| r.and_then(|r| self.order.get(r).copied());
+        let selected = index(self.nav.selected);
+        let anchor = index(self.nav.anchor());
+        let chosen: Vec<usize> = self
+            .nav
+            .selection()
+            .iter()
+            .filter_map(|&r| self.order.get(r).copied())
+            .collect();
         let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
-        let mut order: Vec<usize> = (0..entries.len()).collect();
+        let lower = self.filter.to_lowercase();
+        let mut order: Vec<usize> = (0..entries.len())
+            .filter(|&i| name_shown(&lower, &entries[i]))
+            .collect();
         order.sort_by(|&a, &b| {
             compare_entries(&entries[a], &entries[b], self.sort, self.descending)
         });
-        self.nav.selected = selected.and_then(|i| order.iter().position(|&o| o == i));
+        let row = |i: usize| order.iter().position(|&o| o == i);
+        let selection = chosen.into_iter().filter_map(row).collect();
+        let selected = selected.and_then(row);
+        let anchor = anchor.and_then(row);
+        self.nav.restore(selection, selected, anchor);
         self.order = order;
+    }
+
+    /// Sets the name filter (the field's text) and shows what passes it.
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter = text.chars().take(FILTER_LIMIT).collect();
+        self.resort();
+    }
+
+    /// The entries chosen in the list (one after a plain click).
+    pub fn chosen_entries(&self) -> Vec<&FileEntry> {
+        let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
+        (0..self.order.len())
+            .filter(|&r| self.nav.is_selected(r))
+            .filter_map(|r| self.order.get(r).and_then(|&i| entries.get(i)))
+            .collect()
+    }
+
+    /// The status bar's parts for the folder on show on `device`.
+    pub fn status_parts(&self, device: DeviceKind) -> Vec<String> {
+        let folder = if self.shown.is_empty() {
+            &self.path
+        } else {
+            &self.shown
+        };
+        match &self.listing {
+            Some(l) => status::parts(
+                self.order.len(),
+                l.entries.len(),
+                &self.chosen_entries(),
+                device,
+                folder,
+            ),
+            None => vec![status::access_text(device, folder)],
+        }
+    }
+
+    /// Whether the folder list shows (not the viewer or the database).
+    pub fn browser_shows(&self) -> bool {
+        self.viewer.is_none() && self.database.is_none() && self.db_wait.is_none()
     }
 
     /// The index in `listing` of the selected entry.
@@ -984,13 +1099,13 @@ impl FilesView {
                 self.db_wait = None;
             } else {
                 wait.armed = true;
-                let mut back = false;
+                let mut cancel = false;
                 ui.horizontal_wrapped(|ui| {
-                    back = ui.button("Back").clicked();
+                    cancel = ui.button("Cancel").clicked();
                     ui.spinner();
                     muted(ui, "Copying the database…");
                 });
-                if back {
+                if cancel {
                     // A copy that still comes is closed again.
                     self.db_wait = None;
                 }
@@ -1126,122 +1241,87 @@ impl FilesView {
             }
             return;
         }
+        self.browser(ui, id, device, busy, pick, out);
+    }
+
+    /// The keys and mouse buttons the browser takes this pass (plan
+    /// decision 6). While no text field has the keyboard: ⌘L edits the
+    /// path, F5 and ⌘R read the folder again, ⌘[ and ⌘] walk the history;
+    /// Alt+Left and Alt+Right too, and Backspace goes up, but only while
+    /// the list has the keyboard (else they are the device's keys). The mouse's back and forward
+    /// buttons work over the tab. Each key taken is consumed, so it reaches
+    /// neither a widget nor the device.
+    fn browser_keys(&self, ui: &Ui) -> BrowserKeys {
+        let ctx = ui.ctx();
+        let mut k = BrowserKeys::default();
+        if !ctx.text_edit_focused() {
+            let list = self.nav.focused;
+            ctx.input_mut(|i| {
+                let cmd = egui::Modifiers::COMMAND;
+                k.edit_path = i.consume_key(cmd, Key::L);
+                k.refresh = i.consume_key(cmd, Key::R);
+                k.refresh |= i.consume_key(egui::Modifiers::NONE, Key::F5);
+                k.back = i.consume_key(cmd, Key::OpenBracket);
+                k.forward = i.consume_key(cmd, Key::CloseBracket);
+                if list {
+                    k.back |= i.consume_key(egui::Modifiers::ALT, Key::ArrowLeft);
+                    k.forward |= i.consume_key(egui::Modifiers::ALT, Key::ArrowRight);
+                    k.up = i.consume_key(egui::Modifiers::NONE, Key::Backspace);
+                }
+            });
+        }
+        let area = ui.max_rect();
+        ctx.input(|i| {
+            if i.pointer.interact_pos().is_some_and(|p| area.contains(p)) {
+                k.back |= i.pointer.button_pressed(egui::PointerButton::Extra1);
+                k.forward |= i.pointer.button_pressed(egui::PointerButton::Extra2);
+            }
+        });
+        k
+    }
+
+    /// The folder browser: the toolbar, the places beside the list (above
+    /// it in a narrow panel) and the status bar under both.
+    fn browser(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        busy: &Busy,
+        pick: &mut Option<Pick>,
+        out: &mut Vec<Command>,
+    ) {
+        let keys = self.browser_keys(ui);
         let mut target = None;
-        let mut back = false;
-        let mut forward = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.can_go_back(), Button::new("Back"))
-                .clicked()
-            {
-                back = true;
+        if keys.refresh {
+            target = Some(self.path.clone());
+        }
+        if keys.up && !self.path.trim_end_matches('/').is_empty() {
+            target = Some(parent(&self.path));
+        }
+        if keys.edit_path {
+            self.begin_path_edit();
+        }
+        let bar = self.toolbar(ui, id, busy);
+        if bar.refresh {
+            target = Some(self.path.clone());
+        }
+        if bar.path.target.is_some() {
+            target = bar.path.target;
+        }
+        if bar.path.refused.is_some() {
+            self.path_refused = bar.path.refused;
+        }
+        match bar.menu {
+            Some(FolderAction::NewFolder) => {
+                self.confirm_delete = None;
+                self.rename = None;
+                self.new_folder = Some(NameEdit::default());
             }
-            if ui
-                .add_enabled(self.can_go_forward(), Button::new("Forward"))
-                .clicked()
-            {
-                forward = true;
-            }
-            if ui.button("Up").clicked() {
-                target = Some(parent(&self.path));
-            }
-            if ui.button("Refresh").clicked() {
-                target = Some(self.path.clone());
-            }
-            if self.loading {
-                ui.spinner();
-            }
-        });
-        // Each part of the path is a button.
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (label, path) in crumbs(&self.path) {
-                if ui.small_button(truncate(&label, 24)).clicked() {
-                    target = Some(path);
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let can_create = self.listing.is_some() && !self.loading;
-            let button = ui.add_enabled(can_create, Button::new("New folder").small());
-            if can_create {
-                if button
-                    .on_hover_text("Creates a folder in the folder on show")
-                    .clicked()
-                {
-                    self.confirm_delete = None;
-                    self.rename = None;
-                    self.new_folder = Some(NameEdit::default());
-                }
-            } else {
-                button.on_disabled_hover_text("Open a folder first.");
-            }
-            ui.toggle_value(&mut self.show_columns, "Columns")
-                .on_hover_text("Show mode, owner, group and SELinux label");
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (label, path, needs_root) in QUICK_LINKS {
-                let allowed = !needs_root || device == DeviceKind::Research;
-                let button = ui.add_enabled(allowed, Button::new(label).small());
-                if !allowed {
-                    button.on_disabled_hover_text("Needs root: use a Research device.");
-                } else if button.on_hover_text(path).clicked() {
-                    target = Some(path.to_string());
-                }
-            }
-            if let Some(package) = self.app_context.as_deref() {
-                for link in super::context::context_links(package, device, self.app_debuggable) {
-                    let button = ui.add_enabled(link.enabled, Button::new(link.label).small());
-                    let button = match (link.note, link.enabled) {
-                        (Some(n), false) => button.on_disabled_hover_text(n),
-                        (Some(n), true) => button.on_hover_text(format!("{}\n{n}", link.path)),
-                        (None, _) => button.on_hover_text(&link.path),
-                    };
-                    if button.clicked() {
-                        target = Some(link.path);
-                    }
-                }
-            }
-        });
-        let mut refused = None;
-        ui.horizontal(|ui| {
-            let field = ui.add(
-                TextEdit::singleline(&mut self.edit)
-                    .id(path_id(id))
-                    .hint_text("Folder on the device")
-                    .char_limit(PATH_LIMIT)
-                    .desired_width((ui.available_width() - 110.0).max(100.0)),
-            );
-            if field.changed() {
-                self.edit_changed();
-            }
-            if field.lost_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter))
-                && !self.edit.is_empty()
-            {
-                match self.submitted_path() {
-                    Ok(path) => target = Some(path),
-                    Err(reason) => refused = Some(reason),
-                }
-            }
-            let pushing = busy.is(aemu_core::PUSH_KEY);
-            let push = ui.add_enabled(
-                self.listing.is_some() && !pushing,
-                Button::new("Push files…"),
-            );
-            if let Some(remote_dir) = self.push_folder() {
-                if push.clicked() {
-                    *pick = Some(Pick::Push { remote_dir });
-                }
-            } else {
-                push.on_disabled_hover_text("Open a folder first.");
-            }
-            if pushing {
-                ui.spinner();
-            }
-        });
-        if refused.is_some() {
-            self.path_refused = refused;
+            Some(FolderAction::Upload(remote_dir)) => *pick = Some(Pick::Push { remote_dir }),
+            Some(FolderAction::Find) => self.find.open = true,
+            Some(FolderAction::Row(action)) => self.apply(id, action, out),
+            None => {}
         }
         if let Some(reason) = self.path_refused {
             muted(ui, reason);
@@ -1252,26 +1332,193 @@ impl FilesView {
         if device == DeviceKind::PlayStore {
             muted(ui, PLAY_STORE_NOTE);
         }
-        let access = super::find::find_access(
-            device,
-            &self.shown,
-            self.app_context.as_deref(),
-            self.app_debuggable,
-        );
-        let folder = self.listing.is_some().then(|| self.shown.clone());
-        let found = self.find.ui(ui, id, folder.as_deref(), access, busy, out);
-        if let Some(super::find::FindAction::Open(path)) = found {
-            self.open_found(id, &path, out);
-            return;
+        ui.add_space(2.0);
+        // The body: the places and the list, the status bar under them.
+        let status_height = ui.spacing().interact_size.y;
+        let body = ui.available_rect_before_wrap();
+        let list_bottom = (body.bottom() - status_height).max(body.top());
+        let places = places::places(device, self.app_context.as_deref(), self.app_debuggable);
+        let sidebar = body.width() >= SIDEBAR_FROM;
+        let mut main_rect = Rect::from_min_max(body.min, pos2(body.right(), list_bottom));
+        if sidebar {
+            let side_rect =
+                Rect::from_min_max(body.min, pos2(body.left() + SIDEBAR_WIDTH, list_bottom));
+            let mut side = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(side_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            side.set_clip_rect(side_rect.intersect(ui.clip_rect()));
+            let shown = self.shown.as_str();
+            egui::ScrollArea::vertical()
+                .id_salt(("files-places", id))
+                .auto_shrink([false, false])
+                .show(&mut side, |ui| {
+                    if let Some(t) = places::sidebar(ui, &places, shown) {
+                        target = Some(t);
+                    }
+                });
+            let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            ui.painter()
+                .vline(side_rect.right() + 6.0, side_rect.y_range(), stroke);
+            main_rect.min.x = side_rect.right() + 12.0;
         }
-        ui.add_space(4.0);
-        if back {
+        let mut main = ui.new_child(
+            UiBuilder::new()
+                .max_rect(main_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        if !sidebar && let Some(t) = places::row(&mut main, &places, &self.shown) {
+            target = Some(t);
+        }
+        if self.find.open {
+            let access = super::find::find_access(
+                device,
+                &self.shown,
+                self.app_context.as_deref(),
+                self.app_debuggable,
+            );
+            let folder = self.listing.is_some().then(|| self.shown.clone());
+            let found = self
+                .find
+                .ui(&mut main, id, folder.as_deref(), access, busy, out);
+            if let Some(super::find::FindAction::Open(path)) = found {
+                self.open_found(id, &path, out);
+                ui.allocate_rect(body, Sense::hover());
+                return;
+            }
+            main.add_space(4.0);
+        }
+        if keys.back {
             self.go_back(id, out);
-        } else if forward {
+        } else if keys.forward {
             self.go_forward(id, out);
         } else if let Some(next) = target {
             self.go(id, next, out);
         }
+        self.list_ui(&mut main, id, busy, out);
+        let status_rect = Rect::from_min_max(pos2(body.left(), list_bottom), body.max);
+        let mut status_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(status_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        status::bar(&mut status_ui, &self.status_parts(device));
+        ui.allocate_rect(body, Sense::hover());
+    }
+
+    /// The toolbar: Refresh, the path bar, the name filter and the "⋯"
+    /// folder menu, on one line in a wide panel (the path bar on its own
+    /// line in a narrow one).
+    fn toolbar(&mut self, ui: &mut Ui, id: &str, busy: &Busy) -> ToolbarOut {
+        let mut t = ToolbarOut::default();
+        let pushing = busy.is(aemu_core::PUSH_KEY);
+        let gap = ui.spacing().item_spacing.x;
+        let menu_width = 28.0 + gap + if pushing { 22.0 } else { 0.0 };
+        if ui.available_width() >= ONE_LINE_FROM {
+            ui.horizontal(|ui| {
+                t.refresh = ui.button("Refresh").clicked();
+                let path_width =
+                    (ui.available_width() - FILTER_WIDTH - menu_width - 2.0 * gap).max(80.0);
+                t.path = self.path_bar(ui, id, path_width);
+                self.filter_field(ui, id, FILTER_WIDTH);
+                t.menu = self.folder_menu(ui, busy);
+                if pushing {
+                    ui.spinner();
+                }
+            });
+        } else {
+            let width = ui.available_width();
+            t.path = self.path_bar(ui, id, width);
+            ui.horizontal(|ui| {
+                t.refresh = ui.button("Refresh").clicked();
+                let filter_width = (ui.available_width() - menu_width - gap).max(60.0);
+                self.filter_field(ui, id, filter_width);
+                t.menu = self.folder_menu(ui, busy);
+                if pushing {
+                    ui.spinner();
+                }
+            });
+        }
+        t
+    }
+
+    /// The name filter (plan decision 16): the list shows the names that
+    /// hold its text, in any case.
+    fn filter_field(&mut self, ui: &mut Ui, id: &str, width: f32) {
+        let mut text = self.filter.clone();
+        let field = ui.add(
+            TextEdit::singleline(&mut text)
+                .id(filter_id(id))
+                .hint_text("Filter names")
+                .char_limit(FILTER_LIMIT)
+                .desired_width(width),
+        );
+        if field.changed() {
+            self.set_filter(&text);
+        }
+    }
+
+    /// The "⋯" folder menu. Until the row and folder menus replace it, it
+    /// holds what left the toolbar: New folder, Upload…, Find in this
+    /// folder, the extra columns, and Compare for the selected file. A
+    /// disabled item says why in small text under it.
+    fn folder_menu(&mut self, ui: &mut Ui, busy: &Busy) -> Option<FolderAction> {
+        let mut action = None;
+        let can_create = self.listing.is_some() && !self.loading;
+        let pushing = busy.is(aemu_core::PUSH_KEY);
+        let upload_to = self.push_folder().filter(|_| !pushing);
+        let selected = self.selected_entry().cloned();
+        let folder = self.shown.clone();
+        let mark = self.compare_mark.clone();
+        let mut columns = self.show_columns;
+        ui.menu_button("⋯", |ui| {
+            if ui
+                .add_enabled(can_create, Button::new("New folder"))
+                .clicked()
+            {
+                action = Some(FolderAction::NewFolder);
+                ui.close();
+            }
+            if !can_create {
+                muted(ui, OPEN_A_FOLDER);
+            }
+            let upload = ui.add_enabled(upload_to.is_some(), Button::new("Upload…"));
+            if let Some(dir) = upload_to.clone()
+                && upload.clicked()
+            {
+                action = Some(FolderAction::Upload(dir));
+                ui.close();
+            }
+            if pushing {
+                muted(ui, "Uploading…");
+            } else if upload_to.is_none() {
+                muted(ui, OPEN_A_FOLDER);
+            }
+            if ui.button("Find in this folder").clicked() {
+                action = Some(FolderAction::Find);
+                ui.close();
+            }
+            ui.separator();
+            ui.checkbox(&mut columns, "Show more columns");
+            muted(ui, "Mode, owner, group and SELinux label");
+            ui.separator();
+            match &selected {
+                Some(entry) => {
+                    if let Some(a) = compare_items(ui, &folder, entry, mark.as_deref()) {
+                        action = Some(FolderAction::Row(a));
+                    }
+                }
+                None => muted(ui, "Select a file to compare it."),
+            }
+        });
+        self.show_columns = columns;
+        action
+    }
+
+    /// The list part of the browser: a new folder's name, the folder's
+    /// notes and confirmations, the action bar and the table.
+    fn list_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
         if let Some(edit) = self.new_folder.as_mut() {
             let mut answer = None;
             ui.horizontal_wrapped(|ui| {
@@ -1556,37 +1803,8 @@ impl FilesView {
                     action = Some(RowAction::CopyPath(entry.name.clone()));
                     ui.close();
                 }
-                let this = join(folder, &entry.name);
-                let markable = plain && entry.kind == FileKind::File;
-                if ui
-                    .add_enabled(markable, Button::new("Mark for Compare"))
-                    .clicked()
-                {
-                    action = Some(RowAction::MarkCompare(entry.name.clone()));
-                    ui.close();
-                }
-                match self.compare_mark.as_deref() {
-                    Some(mark) if mark != this => {
-                        if ui
-                            .add_enabled(markable, Button::new("Compare with the marked file"))
-                            .clicked()
-                        {
-                            action = Some(RowAction::CompareMarked(entry.name.clone()));
-                            ui.close();
-                        }
-                        muted(
-                            ui,
-                            format!(
-                                "Marked: {}",
-                                aemu_core::sanitize_line(&truncate(mark, 80), false)
-                            ),
-                        );
-                    }
-                    Some(_) => muted(ui, "This is the marked file: mark another to compare"),
-                    None => muted(ui, "Mark a file, then pick another to compare them"),
-                }
-                if !markable {
-                    muted(ui, "Only regular files can be compared");
+                if let Some(a) = compare_items(ui, folder, &entry, self.compare_mark.as_deref()) {
+                    action = Some(a);
                 }
             })
             .response
@@ -1617,6 +1835,79 @@ impl FilesView {
         }
         action
     }
+}
+
+/// The keys and mouse buttons of one pass of the browser.
+#[derive(Debug, Default, Clone, Copy)]
+struct BrowserKeys {
+    up: bool,
+    back: bool,
+    forward: bool,
+    refresh: bool,
+    edit_path: bool,
+}
+
+/// What the toolbar asked for in one pass.
+#[derive(Default)]
+struct ToolbarOut {
+    path: pathbar::PathBarOut,
+    refresh: bool,
+    menu: Option<FolderAction>,
+}
+
+/// An item of the "⋯" folder menu.
+enum FolderAction {
+    NewFolder,
+    /// Upload files into this folder (the file picker asks which).
+    Upload(String),
+    /// Show the Find section.
+    Find,
+    /// Compare's items, for the selected file.
+    Row(RowAction),
+}
+
+/// "Mark for Compare" and "Compare with the marked file" for `entry` of
+/// `folder`, with what is marked (and why an item is off) in small text.
+fn compare_items(
+    ui: &mut Ui,
+    folder: &str,
+    entry: &FileEntry,
+    mark: Option<&str>,
+) -> Option<RowAction> {
+    let mut action = None;
+    let this = join(folder, &entry.name);
+    let markable = is_usable(entry) && entry.kind == FileKind::File;
+    if ui
+        .add_enabled(markable, Button::new("Mark for Compare"))
+        .clicked()
+    {
+        action = Some(RowAction::MarkCompare(entry.name.clone()));
+        ui.close();
+    }
+    match mark {
+        Some(mark) if mark != this => {
+            if ui
+                .add_enabled(markable, Button::new("Compare with the marked file"))
+                .clicked()
+            {
+                action = Some(RowAction::CompareMarked(entry.name.clone()));
+                ui.close();
+            }
+            muted(
+                ui,
+                format!(
+                    "Marked: {}",
+                    aemu_core::sanitize_line(&truncate(mark, 80), false)
+                ),
+            );
+        }
+        Some(_) => muted(ui, "This is the marked file: mark another to compare"),
+        None => muted(ui, "Mark a file, then pick another to compare them"),
+    }
+    if !markable {
+        muted(ui, "Only regular files can be compared");
+    }
+    action
 }
 
 /// What opening an entry does: a folder or link opens, a file shows in the
@@ -2511,7 +2802,11 @@ mod tests {
                 pass_with(&ctx, &mut v, width, &Busy::default(), vec![]);
             }
             let t = v.last_table.as_ref().expect("a table");
-            assert!(t.rect.right() <= width + 0.5, "{width}: the table fits");
+            assert!(
+                t.rect.right() <= width + 0.5,
+                "{width}: the table fits {:?}",
+                t.rect
+            );
             for &col in &t.visible {
                 let h = t.header[col];
                 assert!(
@@ -3239,5 +3534,432 @@ mod tests {
         assert!(v.viewer.is_none());
         assert!(v.edits_prompt.is_none());
         assert_eq!(v.unsaved_edit(), None);
+    }
+
+    // ---- The layout: toolbar, path bar, places, status bar, history keys.
+
+    /// One pass of the tab on `device`, `width` wide; returns the commands,
+    /// the file picker asked for and every text drawn with its place.
+    fn drawn_pass(
+        ctx: &egui::Context,
+        v: &mut FilesView,
+        width: f32,
+        device: DeviceKind,
+        busy: &Busy,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, Option<Pick>, Vec<(String, egui::Rect)>) {
+        let mut out = vec![];
+        let mut pick = None;
+        let mut output = ctx.run_ui(
+            crate::panels::table::testing::input((width, 600.0), events),
+            |ui| {
+                v.ui(ui, "d", device, busy, &mut pick, &mut out);
+            },
+        );
+        output.textures_delta.clear();
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push((
+                    t.galley.text().to_owned(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                )),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = vec![];
+        for c in &output.shapes {
+            walk(&c.shape, &mut texts);
+        }
+        (out, pick, texts)
+    }
+
+    /// The texts drawn by one pass of the tab (700 wide, Research).
+    fn texts_of(ctx: &egui::Context, v: &mut FilesView) -> Vec<(String, egui::Rect)> {
+        let busy = Busy::default();
+        drawn_pass(ctx, v, 700.0, DeviceKind::Research, &busy, vec![]).2
+    }
+
+    /// Where `text` is drawn (panics when it isn't).
+    fn place_of(texts: &[(String, egui::Rect)], text: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(t, _)| t == text)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| {
+                let all: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+                panic!("{text:?} is drawn: {all:?}")
+            })
+    }
+
+    /// Clicks the text `text` of the tab; returns the commands and the
+    /// picker asked for.
+    fn click_text(
+        ctx: &egui::Context,
+        v: &mut FilesView,
+        text: &str,
+    ) -> (Vec<Command>, Option<Pick>) {
+        let at = place_of(&texts_of(ctx, v), text).center();
+        let busy = Busy::default();
+        let [press, release] = crate::panels::table::testing::click_at(at);
+        let (mut out, mut pick, _) = drawn_pass(ctx, v, 700.0, DeviceKind::Research, &busy, press);
+        let (more, p, _) = drawn_pass(ctx, v, 700.0, DeviceKind::Research, &busy, release);
+        out.extend(more);
+        pick = pick.or(p);
+        (out, pick)
+    }
+
+    /// A key pressed and released with `modifiers`.
+    fn key_with(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        vec![event(true), event(false)]
+    }
+
+    /// The folders asked for in `out`.
+    fn listed(out: &[Command]) -> Vec<&str> {
+        tools_of(out)
+            .into_iter()
+            .filter_map(|c| match c {
+                ToolCommand::ListFiles(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn toolbar_has_no_back_forward_up_or_new_folder() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        let texts = texts_of(&ctx, &mut v);
+        let has = |label: &str| texts.iter().any(|(t, _)| t == label);
+        for gone in [
+            "Back",
+            "Forward",
+            "Up",
+            "New folder",
+            "Push files…",
+            "Upload…",
+            "Columns",
+            "Find",
+        ] {
+            assert!(!has(gone), "{gone:?} is drawn");
+        }
+        for kept in ["Refresh", "⋯", "Filter names"] {
+            assert!(has(kept), "{kept:?} is not drawn");
+        }
+    }
+
+    #[test]
+    fn history_keys_and_mouse_buttons_walk_back_and_forward() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", listing(&["a"]));
+        v.go("d", "/sdcard/a".into(), &mut vec![]);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        let ctx = settled(&mut v);
+        let cmd = egui::Modifiers::COMMAND;
+        let out = pass(&ctx, &mut v, key_with(Key::OpenBracket, cmd));
+        assert_eq!(listed(&out), ["/sdcard"], "⌘[ goes back");
+        v.set_listing("/sdcard", listing(&["a"]));
+        let out = pass(&ctx, &mut v, key_with(Key::CloseBracket, cmd));
+        assert_eq!(listed(&out), ["/sdcard/a"], "⌘] goes forward");
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        // Alt+arrows are the list's while it has the keyboard (else the
+        // device's).
+        let out = pass(&ctx, &mut v, key_with(Key::ArrowLeft, egui::Modifiers::ALT));
+        assert!(listed(&out).is_empty(), "{out:?}");
+        v.nav.focused = true;
+        let out = pass(&ctx, &mut v, key_with(Key::ArrowLeft, egui::Modifiers::ALT));
+        assert_eq!(listed(&out), ["/sdcard"], "Alt+Left goes back");
+        v.set_listing("/sdcard", listing(&["a"]));
+        let out = pass(
+            &ctx,
+            &mut v,
+            key_with(Key::ArrowRight, egui::Modifiers::ALT),
+        );
+        assert_eq!(listed(&out), ["/sdcard/a"], "Alt+Right goes forward");
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        // The mouse's back and forward buttons over the tab.
+        let at = egui::pos2(350.0, 300.0);
+        let mouse = |button, pressed| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let extra1 = egui::PointerButton::Extra1;
+        let extra2 = egui::PointerButton::Extra2;
+        let out = pass(
+            &ctx,
+            &mut v,
+            vec![egui::Event::PointerMoved(at), mouse(extra1, true)],
+        );
+        pass(&ctx, &mut v, vec![mouse(extra1, false)]);
+        assert_eq!(listed(&out), ["/sdcard"], "mouse back");
+        v.set_listing("/sdcard", listing(&["a"]));
+        let out = pass(&ctx, &mut v, vec![mouse(extra2, true)]);
+        pass(&ctx, &mut v, vec![mouse(extra2, false)]);
+        assert_eq!(listed(&out), ["/sdcard/a"], "mouse forward");
+    }
+
+    /// Up left the toolbar: Backspace in the list goes up (plan decision 6),
+    /// and only while the list has the keyboard.
+    #[test]
+    fn backspace_in_the_list_goes_up() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard/a".into(), &mut vec![]);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        let ctx = settled(&mut v);
+        let backspace = || key_with(Key::Backspace, egui::Modifiers::NONE);
+        assert!(listed(&pass(&ctx, &mut v, backspace())).is_empty());
+        v.nav.focused = true;
+        assert_eq!(listed(&pass(&ctx, &mut v, backspace())), ["/sdcard"]);
+        v.set_listing("/sdcard", listing(&["a"]));
+        v.go("d", "/".into(), &mut vec![]);
+        v.set_listing("/", listing(&["sdcard"]));
+        v.nav.focused = true;
+        assert!(
+            listed(&pass(&ctx, &mut v, backspace())).is_empty(),
+            "the root has nothing above it"
+        );
+    }
+
+    #[test]
+    fn refresh_keys_reload() {
+        let mut v = shown_view(&["a", "b"]);
+        let ctx = settled(&mut v);
+        let out = pass(&ctx, &mut v, key_with(Key::F5, egui::Modifiers::NONE));
+        assert_eq!(listed(&out), ["/sdcard"], "F5");
+        v.set_listing("/sdcard", listing(&["a", "b"]));
+        let out = pass(&ctx, &mut v, key_with(Key::R, egui::Modifiers::COMMAND));
+        assert_eq!(listed(&out), ["/sdcard"], "⌘R");
+        v.set_listing("/sdcard", listing(&["a", "b"]));
+        // The Refresh button does the same.
+        let (out, _) = click_text(&ctx, &mut v, "Refresh");
+        assert_eq!(listed(&out), ["/sdcard"], "Refresh");
+        v.set_listing("/sdcard", listing(&["a", "b"]));
+        // A text field with the keyboard keeps its keys.
+        ctx.memory_mut(|m| m.request_focus(filter_id("d")));
+        pass(&ctx, &mut v, vec![]);
+        let out = pass(&ctx, &mut v, key_with(Key::F5, egui::Modifiers::NONE));
+        assert!(listed(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn breadcrumb_click_goes_and_end_click_edits() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard/Download/x".into(), &mut vec![]);
+        v.set_listing("/sdcard/Download/x", listing(&["a"]));
+        let ctx = settled(&mut v);
+        let (out, _) = click_text(&ctx, &mut v, "Download");
+        assert_eq!(listed(&out), ["/sdcard/Download"]);
+        v.set_listing("/sdcard/Download", listing(&["x"]));
+        pass(&ctx, &mut v, vec![]);
+        assert!(!v.path_editing());
+        let end = v.path_end.expect("the breadcrumb's end is drawn");
+        assert!(end.width() >= 24.0, "{end:?}");
+        click(&ctx, &mut v, end.center());
+        assert!(v.path_editing(), "the end click edits the path");
+        pass(&ctx, &mut v, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(path_id("d"))));
+        // Escape returns to the breadcrumb.
+        pass(&ctx, &mut v, key_with(Key::Escape, egui::Modifiers::NONE));
+        pass(&ctx, &mut v, vec![]);
+        assert!(!v.path_editing());
+        assert!(!ctx.memory(|m| m.has_focus(path_id("d"))));
+    }
+
+    #[test]
+    fn cmd_l_focuses_path_field() {
+        let mut v = shown_view(&["a"]);
+        let ctx = settled(&mut v);
+        pass(&ctx, &mut v, key_with(Key::L, egui::Modifiers::COMMAND));
+        assert!(v.path_editing());
+        pass(&ctx, &mut v, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(path_id("d"))));
+        // The path on show is selected: typing replaces it, Enter goes.
+        pass(
+            &ctx,
+            &mut v,
+            vec![egui::Event::Text("/data/local/tmp".into())],
+        );
+        let out = pass(&ctx, &mut v, key_with(Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(listed(&out), ["/data/local/tmp"]);
+        assert!(!v.path_editing());
+    }
+
+    #[test]
+    fn places_show_disabled_reason_as_text() {
+        let busy = Busy::default();
+        for width in [420.0, 700.0] {
+            let mut v = shown_view(&["a"]);
+            v.app_context = Some("com.example.app".into());
+            v.app_debuggable = Some(false);
+            let ctx = egui::Context::default();
+            let mut texts = vec![];
+            for _ in 0..3 {
+                texts = drawn_pass(&ctx, &mut v, width, DeviceKind::PlayStore, &busy, vec![]).2;
+            }
+            let says = |part: &str| texts.iter().any(|(t, _)| t.contains(part));
+            assert!(says(places::NEEDS_ROOT), "{width}: App data says why");
+            assert!(
+                says(crate::panels::context::DATA_NOT_DEBUGGABLE),
+                "{width}: the app's data folder says why"
+            );
+            for label in [
+                "Storage",
+                "Download",
+                "tmp",
+                "App data",
+                "This app's storage",
+            ] {
+                assert!(says(label), "{width}: {label}");
+            }
+        }
+        let p = places::places(DeviceKind::PlayStore, None, None);
+        let app_data = p.iter().find(|p| p.label == "App data").expect("App data");
+        assert!(!app_data.enabled && app_data.note == Some(places::NEEDS_ROOT));
+        let r = places::places(DeviceKind::Research, None, None);
+        assert!(r.iter().all(|p| p.enabled && p.note.is_none()));
+    }
+
+    #[test]
+    fn status_counts_items_and_selected_size() {
+        let mut v = FilesView::default();
+        let mut l = listing(&["a.bin", "b.bin", "c.bin"]);
+        for e in &mut l.entries {
+            e.size = Some(1024 * 1024);
+        }
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", l);
+        assert_eq!(
+            v.status_parts(DeviceKind::Research),
+            ["3 items", "Read as root"]
+        );
+        v.nav.click(0, egui::Modifiers::NONE);
+        v.nav.click(1, egui::Modifiers::COMMAND);
+        assert_eq!(
+            v.status_parts(DeviceKind::Research),
+            ["3 items", "2 selected, 2.0 MB", "Read as root"]
+        );
+        // The bar draws them.
+        let ctx = settled(&mut v);
+        let texts = texts_of(&ctx, &mut v);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("2 selected, 2.0 MB")),
+            "drawn"
+        );
+        // Folders have no size: "M selected" alone.
+        let mut v = mixed_view();
+        v.nav.click(0, egui::Modifiers::NONE);
+        assert_eq!(v.status_parts(DeviceKind::Research)[1], "1 selected");
+        assert_eq!(status::items_text(1, 1), "1 item");
+    }
+
+    #[test]
+    fn status_names_access_run_as() {
+        let play = DeviceKind::PlayStore;
+        assert_eq!(
+            status::access_text(play, "/data/data/com.x/files"),
+            "Read as com.x (run-as)"
+        );
+        assert_eq!(
+            status::access_text(play, "/sdcard"),
+            "Read as the shell user"
+        );
+        assert_eq!(
+            status::access_text(DeviceKind::Research, "/data/data/com.x"),
+            "Read as root"
+        );
+        let mut v = FilesView::default();
+        v.go("d", "/data/data/com.x".into(), &mut vec![]);
+        v.set_listing("/data/data/com.x", listing(&["files"]));
+        assert_eq!(
+            v.status_parts(play).last().map(String::as_str),
+            Some("Read as com.x (run-as)")
+        );
+    }
+
+    #[test]
+    fn name_filter_hides_rows_but_not_dotdot() {
+        let mut v = FilesView::default();
+        let mut l = listing(&["..", "alpha", "Beta.txt", "gamma.log"]);
+        l.entries[0].kind = FileKind::Dir;
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", l.clone());
+        v.set_filter("BET");
+        assert_eq!(v.shown_names(), ["..", "Beta.txt"]);
+        assert_eq!(v.status_parts(DeviceKind::Research)[0], "2 of 4 items");
+        v.set_filter("");
+        assert_eq!(v.shown_names().len(), 4);
+        // Typed into the field.
+        let ctx = settled(&mut v);
+        ctx.memory_mut(|m| m.request_focus(filter_id("d")));
+        pass(&ctx, &mut v, vec![]);
+        pass(&ctx, &mut v, vec![egui::Event::Text("GAM".into())]);
+        assert_eq!(v.shown_names(), ["..", "gamma.log"]);
+        // Another folder starts unfiltered.
+        v.go("d", "/sdcard/x".into(), &mut vec![]);
+        v.set_listing("/sdcard/x", l);
+        assert!(v.filter.is_empty());
+        assert_eq!(v.shown_names().len(), 4);
+    }
+
+    #[test]
+    fn database_wait_button_says_cancel() {
+        let mut v = shown_view(&["a.db"]);
+        v.open_database("d", "/sdcard/a.db".into(), &mut vec![]);
+        let mut busy = Busy::default();
+        busy.start(aemu_core::keys::db_copy("/sdcard/a.db"));
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            texts = drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, vec![]).2;
+        }
+        assert!(texts.iter().all(|(t, _)| t != "Back"), "no Back");
+        let at = place_of(&texts, "Cancel").center();
+        let [press, release] = crate::panels::table::testing::click_at(at);
+        drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, press);
+        drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, release);
+        assert_eq!(v.database_waiting(), None, "Cancel stops waiting");
+    }
+
+    /// Until the row and folder menus come, the "⋯" button holds what left
+    /// the toolbar: New folder, Upload, Find, the extra columns and Compare.
+    #[test]
+    fn folder_menu_keeps_the_moved_actions_reachable() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        click_text(&ctx, &mut v, "⋯");
+        let (_, _) = click_text(&ctx, &mut v, "New folder");
+        assert!(v.new_folder.is_some(), "New folder asks for a name");
+        v.new_folder = None;
+        click_text(&ctx, &mut v, "⋯");
+        let (_, pick) = click_text(&ctx, &mut v, "Upload…");
+        assert!(
+            matches!(&pick, Some(Pick::Push { remote_dir }) if remote_dir == "/sdcard"),
+            "{pick:?}"
+        );
+        click_text(&ctx, &mut v, "⋯");
+        click_text(&ctx, &mut v, "Find in this folder");
+        assert!(v.find.open);
+        pass(&ctx, &mut v, vec![]);
+        let texts = texts_of(&ctx, &mut v);
+        assert!(texts.iter().any(|(t, _)| t == "Modified in the last"));
+        click_text(&ctx, &mut v, "⋯");
+        click_text(&ctx, &mut v, "Show more columns");
+        assert!(v.show_columns);
+        // Compare acts on the selected file.
+        v.nav.click(3, egui::Modifiers::NONE);
+        pass(&ctx, &mut v, vec![]);
+        click_text(&ctx, &mut v, "⋯");
+        click_text(&ctx, &mut v, "Mark for Compare");
+        assert_eq!(v.compare_mark.as_deref(), Some("/sdcard/b.txt"));
     }
 }

@@ -696,6 +696,13 @@ impl Tools {
                 .is_some_and(viewer::Viewer::has_keys)
     }
 
+    /// The Files tab shows its folder list (not the viewer or a database):
+    /// its ⌘L and ⌘R are the browser's while no text field has the
+    /// keyboard.
+    pub fn files_browser_shows(&self) -> bool {
+        self.panel == Some(PanelKind::Files) && self.files.browser_shows()
+    }
+
     /// Gives the keyboard back to the device screen.
     pub fn release_keys(&mut self) {
         self.apps.nav.release();
@@ -2104,9 +2111,28 @@ mod tests {
         assert!((area - bottom).abs() <= 1.0, "{bottom} {area}");
     }
 
+    /// The Files browser fills its room down to the status bar: with a
+    /// notice the room ends above the notice's strip, so the status bar
+    /// moves up with it and is never covered (the rest stays put).
+    #[test]
+    fn the_files_status_bar_stays_above_a_notice() {
+        let plain = filled(|_| {}, PanelKind::Files);
+        assert_eq!(plain.0, plain.1, "the browser fills its room");
+        let (tools, with_info) = drawn(
+            |t| t.apply(ToolUpdate::Done("Opened a.b".into())),
+            PanelKind::Files,
+        );
+        assert!(tools.strip_height > 0.0);
+        assert!(
+            (with_info.0 - (plain.0 - tools.strip_height)).abs() <= 0.5,
+            "{with_info:?} {}",
+            tools.strip_height
+        );
+    }
+
     #[test]
     fn a_notice_floats_over_the_tab_and_moves_nothing() {
-        for kind in [PanelKind::Logcat, PanelKind::Apps, PanelKind::Files] {
+        for kind in [PanelKind::Logcat, PanelKind::Apps] {
             let plain = filled(|_| {}, kind);
             let with_info = filled(|t| t.apply(ToolUpdate::Done("Opened a.b".into())), kind);
             let with_error = filled(

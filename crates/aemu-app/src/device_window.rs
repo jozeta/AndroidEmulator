@@ -1437,6 +1437,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         // while it has it (Library again once it lets go), and its editing
         // keys stay with it.
         ctx.input_mut(|i| shortcuts::take_in_text(i, &[egui::Key::L, egui::Key::S]))
+    } else if st.panel_visible && st.tools.files_browser_shows() {
+        // The Files list shows: ⌘L edits its path and ⌘R reads the folder
+        // again (plan decision 6); Library and Rotate stay on the toolbar.
+        ctx.input_mut(|i| shortcuts::take_except(i, crate::panels::files::BROWSER_KEYS))
     } else {
         ctx.input_mut(shortcuts::take)
     };
@@ -4140,6 +4144,118 @@ mod tests {
         assert!(!lock(&w.state).tools.has_list_keys());
         let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::ArrowDown)], 1.4, wide, None);
         assert!(reaches_device(&out), "{out:?}");
+    }
+
+    /// The Files tab of a running window showing `/sdcard` with two files.
+    fn files_listed(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let (w, wide) = settled_panel(ctx, PanelKind::Files);
+        let file = |name: &str| aemu_core::FileEntry {
+            name: name.into(),
+            display_name: name.into(),
+            kind: aemu_core::FileKind::File,
+            size: Some(10),
+            mode: "-rw-r--r--".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            context: None,
+            modified: "2026-12-15 10:02".into(),
+            link_target: None,
+            exact: true,
+        };
+        w.apply_tool(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: aemu_core::DirListing {
+                entries: vec![file("a.txt"), file("b.txt")],
+                truncated: false,
+                hidden: 0,
+            },
+        });
+        for i in 0..2 {
+            pass_in(ctx, &w, vec![], 1.1 + f64::from(i) * 0.01, wide, None);
+        }
+        (w, wide)
+    }
+
+    fn files_listed_in(out: &[Command]) -> Vec<String> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::ListFiles(p),
+                    ..
+                } => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_keys_never_reach_device() {
+        let ctx = Context::default();
+        let (w, wide) = files_listed(&ctx);
+        // A row was clicked: the list has the keyboard.
+        lock(&w.state)
+            .tools
+            .files
+            .nav
+            .click(0, egui::Modifiers::NONE);
+        let alt_left = egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::ALT,
+        };
+        let events = vec![
+            key(egui::Key::ArrowDown),
+            key(egui::Key::ArrowUp),
+            egui::Event::Text("a".into()),
+            alt_left,
+            key(egui::Key::F5),
+        ];
+        let (out, _) = pass_in(&ctx, &w, events, 1.3, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        // ⌘L: the path field takes the keyboard; typing in it stays there.
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.4, wide, None);
+        assert!(!w.take_library_shown(), "⌘L edits the path here");
+        assert!(lock(&w.state).tools.files.path_editing());
+        pass_in(&ctx, &w, vec![], 1.45, wide, None);
+        assert!(ctx.text_edit_focused());
+        let typing = vec![
+            egui::Event::Text("/data".into()),
+            key(egui::Key::ArrowLeft),
+            key(egui::Key::ArrowRight),
+            key(egui::Key::Backspace),
+        ];
+        let (out, _) = pass_in(&ctx, &w, typing, 1.5, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Enter)], 1.6, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        assert_eq!(files_listed_in(&out), ["/dat"]);
+    }
+
+    #[test]
+    fn cmd_r_and_cmd_l_are_the_files_lists_else_rotate_and_library() {
+        let ctx = Context::default();
+        let (w, wide) = files_listed(&ctx);
+        let (out, _) = pass_in(&ctx, &w, command_key(egui::Key::R, false), 1.3, wide, None);
+        assert_eq!(files_listed_in(&out), ["/sdcard"], "⌘R reads the folder");
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Rotate(_))),
+            "{out:?}"
+        );
+        // With the viewer on show they are Rotate and Library again.
+        lock(&w.state)
+            .tools
+            .files
+            .open_found("d", "/sdcard/a.txt", &mut vec![]);
+        pass_in(&ctx, &w, vec![], 1.4, wide, None);
+        let (out, _) = pass_in(&ctx, &w, command_key(egui::Key::R, false), 1.5, wide, None);
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Rotate(_))),
+            "{out:?}"
+        );
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.6, wide, None);
+        assert!(w.take_library_shown());
     }
 
     #[test]
@@ -7012,14 +7128,18 @@ mod tests {
         let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
         at(vec![], 1.01);
         at(vec![], 1.02);
-        let field = ctx
-            .read_response(crate::panels::files::path_id("d"))
-            .expect("path field drawn")
-            .rect
+        // A click on the breadcrumb's empty end makes it the path field.
+        let end = lock(&w.state)
+            .tools
+            .files
+            .path_end
+            .expect("breadcrumb drawn")
             .center();
-        at(vec![egui::Event::PointerMoved(field)], 1.1);
-        at(vec![click(field, true)], 1.11);
-        at(vec![click(field, false)], 1.12);
+        at(vec![egui::Event::PointerMoved(end)], 1.1);
+        at(vec![click(end, true)], 1.11);
+        at(vec![click(end, false)], 1.12);
+        at(vec![], 1.125);
+        assert!(ctx.memory(|m| m.has_focus(crate::panels::files::path_id("d"))));
         let out = at(vec![egui::Event::Text("x".into())], 1.13);
         assert!(texts(&out).is_empty(), "typed into the field: {out:?}");
         let out = at(vec![key(egui::Key::Enter)], 1.2);

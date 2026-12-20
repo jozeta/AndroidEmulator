@@ -12,7 +12,7 @@ use aemu_core::{
     Command, DeviceKind, LIKELY_RULE, MAX_FINDINGS, MAX_RECENT_MINUTES, RecentListing, SEARCH_KEY,
     SECRET_RULES, SecretFinding, ToolCommand, sanitize_line,
 };
-use egui::{Button, CollapsingHeader, Label, RichText, ScrollArea, TextEdit, TextStyle, Ui};
+use egui::{Button, Label, RichText, ScrollArea, TextEdit, TextStyle, Ui};
 
 /// The quick choices of "Modified in the last": label and minutes.
 pub const PRESETS: [(&str, u32); 3] = [("5 min", 5), ("1 h", 60), ("1 day", 1440)];
@@ -102,6 +102,9 @@ pub struct FindView {
     custom: String,
     recent: Option<RecentResult>,
     secrets: Option<SecretResult>,
+    /// The section shows above the list (the folder menu's "Find in this
+    /// folder" opens it, and results that arrive do).
+    pub open: bool,
 }
 
 impl Default for FindView {
@@ -110,6 +113,7 @@ impl Default for FindView {
             custom: "30".to_owned(),
             recent: None,
             secrets: None,
+            open: false,
         }
     }
 }
@@ -124,6 +128,7 @@ pub enum FindAction {
 impl FindView {
     /// The files changed lately arrived.
     pub fn set_recent(&mut self, dir: String, minutes: u32, listing: RecentListing) {
+        self.open = true;
         self.recent = Some(RecentResult {
             dir,
             minutes,
@@ -133,6 +138,7 @@ impl FindView {
 
     /// The search's findings arrived.
     pub fn set_secrets(&mut self, dir: String, findings: Vec<SecretFinding>, truncated: bool) {
+        self.open = true;
         self.secrets = Some(SecretResult {
             dir,
             findings,
@@ -157,16 +163,27 @@ impl FindView {
         busy: &Busy,
         out: &mut Vec<Command>,
     ) -> Option<FindAction> {
-        CollapsingHeader::new("Find")
-            .id_salt(("find", id))
-            .default_open(false)
-            .show(ui, |ui| {
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.strong("Find in this folder");
+            close = ui.small_button("Close").clicked();
+        });
+        if close {
+            // Results stay until Clear or the device stops.
+            self.open = false;
+            return None;
+        }
+        ui.push_id(("find", id), |ui| {
                 let mut action = None;
                 let reason = match (folder, access) {
                     (None, _) => Some("Open a folder first."),
                     (Some(_), Err(why)) => Some(why),
                     (Some(_), Ok(())) => None,
                 };
+                if let Some(why) = reason {
+                    // Said here, not only on hover.
+                    muted(ui, why);
+                }
                 let looking = busy.is(aemu_core::FIND_RECENT_KEY);
                 let searching = busy.is(aemu_core::SEARCH_KEY);
                 let ask = |cmd: ToolCommand, out: &mut Vec<Command>| {
@@ -275,8 +292,7 @@ impl FindView {
                 }
                 action
             })
-            .body_returned
-            .flatten()
+            .inner
     }
 }
 
