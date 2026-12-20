@@ -5,11 +5,17 @@
 //! charged against a budget. Not modelled: annotations, local-variable debug
 //! entries and hidden-API flags.
 
+mod insn;
 mod model;
 mod mutf8;
+mod opcodes;
 #[cfg(test)]
 pub(crate) mod testdex;
 
+pub use insn::{
+    Decoded, Insn, MAX_DECODE_NOTES, MAX_INSNS_PER_METHOD, MAX_PAYLOAD_ENTRIES, Payload, Regs,
+    decode_method,
+};
 pub use model::{
     CatchHandler, ClassData, ClassDef, CodeItem, Dex, EncodedField, EncodedMethod, EncodedValue,
     FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK, MethodRef, NO_INDEX,
@@ -17,6 +23,7 @@ pub use model::{
     NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT, NOTE_STRINGS_UNCHECKED,
     NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
 };
+pub use opcodes::{Format, IndexKind, OPCODES, OpInfo, UNUSED_NAME, is_unused, op_info};
 
 /// Most DEX files one APK, or one `041` container, is read for.
 pub const MAX_DEX_FILES: usize = 64;

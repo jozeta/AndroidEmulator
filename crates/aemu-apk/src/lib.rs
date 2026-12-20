@@ -31,14 +31,16 @@ pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_fac
 pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use dex::{
-    CatchHandler, ClassData, ClassDef, CodeItem, Dex, EncodedField, EncodedMethod, EncodedValue,
-    FieldRef, MAX_CATCH_HANDLERS, MAX_CLASS_DEFS, MAX_DEBUG_LINES, MAX_DEX_BYTES, MAX_DEX_FIELDS,
-    MAX_DEX_FILES, MAX_DEX_ITEMS, MAX_DEX_METHODS, MAX_DEX_PROTOS, MAX_DEX_STRINGS, MAX_DEX_TYPES,
-    MAX_ENCODED_VALUES, MAX_PROTO_PARAMS, MAX_VALUE_DEPTH, MODEL_PER_BYTE, MODEL_SLACK, MethodRef,
-    NO_INDEX, NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP, NOTE_MEMORY_CAP,
-    NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT, NOTE_STRINGS_UNCHECKED,
-    NOTE_TRAILING_BYTES, ProtoRef, TryItem, has_dex_magic, is_dex_name, java_class_name, java_type,
-    parse_dex,
+    CatchHandler, ClassData, ClassDef, CodeItem, Decoded, Dex, EncodedField, EncodedMethod,
+    EncodedValue, FieldRef, Format, IndexKind, Insn, MAX_CATCH_HANDLERS, MAX_CLASS_DEFS,
+    MAX_DEBUG_LINES, MAX_DECODE_NOTES, MAX_DEX_BYTES, MAX_DEX_FIELDS, MAX_DEX_FILES, MAX_DEX_ITEMS,
+    MAX_DEX_METHODS, MAX_DEX_PROTOS, MAX_DEX_STRINGS, MAX_DEX_TYPES, MAX_ENCODED_VALUES,
+    MAX_INSNS_PER_METHOD, MAX_PAYLOAD_ENTRIES, MAX_PROTO_PARAMS, MAX_VALUE_DEPTH, MODEL_PER_BYTE,
+    MODEL_SLACK, MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH,
+    NOTE_ITEM_CAP, NOTE_MEMORY_CAP, NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT,
+    NOTE_STRINGS_UNCHECKED, NOTE_TRAILING_BYTES, OPCODES, OpInfo, Payload, ProtoRef, Regs, TryItem,
+    UNUSED_NAME, decode_method, has_dex_magic, is_dex_name, is_unused, java_class_name, java_type,
+    op_info, parse_dex,
 };
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
