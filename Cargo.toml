@@ -36,7 +36,7 @@ crc32fast = "1"
 # rusqlite's `load_extension` feature there is no Rust API to load one, but the
 # bundled build still compiles loading in: aemu-sqlite switches it off on each
 # connection and its authorizer refuses the `load_extension` SQL function.
-rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "functions", "hooks", "limits"] }
 sha1 = "0.11"
 # xz-compressed Frida release assets (aemu-sdk), decoded with a memory limit.
 # Without default features: no encoder, no lzip, no unsafe `optimization`.

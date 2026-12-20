@@ -1,4 +1,6 @@
-//! Read-only, capped access to a SQLite database pulled from the device.
+//! Capped access to a SQLite database pulled from the device: read-only
+//! ([`Database::open`]) or, on a private edit copy, read-write under a write
+//! authorizer ([`Database::open_edit`]).
 //!
 //! The file is untrusted: it is opened read-only (on the private copy the
 //! caller pulled, never on the device), its header is checked first, and every
@@ -12,17 +14,25 @@
 //! names are made plain text and capped before they leave the crate.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod authz;
 mod csv;
+mod schema;
 mod worker;
 
+pub use authz::leading_keyword;
 pub use csv::{csv_len, csv_text, to_csv};
-pub use worker::{DbReply, DbRequest, DbResponse, DbWorker};
+pub use schema::{
+    BROWSE_ONLY, CheckResult, ColumnDetail, DbInfo, Editable, ForeignKey, IndexDetail,
+    MAX_CREATE_SQL, ObjectKind, READ_ONLY_NO_KEY, READ_ONLY_VIEW, READ_ONLY_VIRTUAL, SchemaObject,
+    TableStructure, android_only, android_only_query,
+};
+pub use worker::{DbReply, DbRequest, DbResponse, DbWorker, EditPaths};
 
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
@@ -33,6 +43,17 @@ use rusqlite::{Connection, ErrorCode, InterruptHandle, OpenFlags, Statement};
 
 /// Time one call may run before it is stopped.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time a maintenance call (checkpoint, integrity and quick checks, Undo's
+/// rebuild, Export database) may run.
+pub const MAINT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes of a cell the editor loads whole; larger ones are only replaced
+/// from a file or set to NULL.
+pub const CELL_EDIT_CAP: usize = 4 << 20;
+/// Largest value an edit copy holds (a cell set from a file): the edit
+/// mode's `SQLITE_LIMIT_LENGTH`.
+pub const CELL_FILE_CAP: usize = 64 << 20;
+/// Trigger nesting the edit mode allows (recursive triggers stay off).
+const EDIT_TRIGGER_DEPTH: i32 = 32;
 /// Rows a query returns at most.
 pub const MAX_QUERY_ROWS: usize = 10_000;
 /// Rows a table page returns at most.
@@ -95,6 +116,15 @@ pub enum SqlError {
     Other(String),
 }
 
+/// How a [`Database`] was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Browsing: read-only, only queries that read run.
+    ReadOnly,
+    /// A private edit copy: read-write under the write authorizer.
+    Edit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableKind {
     Table,
@@ -145,6 +175,8 @@ struct Guard {
     /// Nanoseconds after `base` when the running call must stop; 0 = none.
     deadline: AtomicU64,
     timed_out: AtomicBool,
+    /// Why the edit authorizer refused the running call, for its message.
+    refusal: Mutex<Option<&'static str>>,
 }
 
 impl Guard {
@@ -192,7 +224,7 @@ fn authorize(ctx: &AuthContext<'_>) -> Authorization {
 }
 
 /// Why a call failed inside [`Database::run`].
-enum Fail {
+pub(crate) enum Fail {
     Sqlite(rusqlite::Error),
     Own(SqlError),
 }
@@ -203,12 +235,14 @@ impl From<rusqlite::Error> for Fail {
     }
 }
 
-/// A SQLite database opened read-only. Not `Sync`: use it from one thread
-/// ([`DbWorker`] runs one on its own thread).
+/// A SQLite database, opened read-only or as an edit copy. Not `Sync`: use
+/// it from one thread ([`DbWorker`] runs one on its own thread).
 pub struct Database {
     conn: Connection,
     guard: Arc<Guard>,
     timeout: Duration,
+    mode: OpenMode,
+    path: PathBuf,
 }
 
 impl Database {
@@ -220,10 +254,50 @@ impl Database {
 
     /// As [`Database::open`] with another time limit per call.
     pub fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Database, SqlError> {
+        Self::open_inner(path, timeout, OpenMode::ReadOnly)
+    }
+
+    /// Opens the private edit copy at `path` read-write (never creating it):
+    /// triggers on but not recursive, `trusted_schema` off, defensive on,
+    /// foreign keys off until [`Database::set_foreign_keys`], user SQL under
+    /// the write authorizer and keyword gate, and the read mode's limits but
+    /// for values up to [`CELL_FILE_CAP`] and triggers [`EDIT_TRIGGER_DEPTH`]
+    /// deep. A hot `-journal` beside it is rolled back as it opens.
+    pub fn open_edit(path: &Path, timeout: Duration) -> Result<Database, SqlError> {
+        Self::open_inner(path, timeout, OpenMode::Edit)
+    }
+
+    /// How this database was opened.
+    pub fn mode(&self) -> OpenMode {
+        self.mode
+    }
+
+    /// Turns `PRAGMA foreign_keys` on or off ("Enforce foreign keys"); edit
+    /// mode only.
+    pub fn set_foreign_keys(&self, on: bool) -> Result<(), SqlError> {
+        if self.mode != OpenMode::Edit {
+            return Err(SqlError::Denied(BROWSE_ONLY.into()));
+        }
+        let sql = if on {
+            "PRAGMA foreign_keys=ON"
+        } else {
+            "PRAGMA foreign_keys=OFF"
+        };
+        self.run(false, |conn| Ok(run_pragma(conn, sql)?))
+    }
+
+    fn open_inner(path: &Path, timeout: Duration, mode: OpenMode) -> Result<Database, SqlError> {
         check_file(path)?;
+        let edit = mode == OpenMode::Edit;
         // No SQLITE_OPEN_NOFOLLOW: it refuses a link anywhere in the path
         // (macOS's /var is one); `check_file` refuses a link as the file.
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        // Without SQLITE_OPEN_CREATE the edit mode never makes a file.
+        let access = if edit {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let open_err = |e: rusqlite::Error| SqlError::Open(plain_message(&e.to_string()));
         let mut conn = Connection::open_with_flags(path, flags).map_err(open_err)?;
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
@@ -231,7 +305,7 @@ impl Database {
         for (config, on) in [
             (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
             (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
-            (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, edit),
             (DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false),
             (DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA, false),
             (DbConfig::SQLITE_DBCONFIG_DQS_DML, false),
@@ -246,14 +320,21 @@ impl Database {
             base: Instant::now(),
             deadline: AtomicU64::new(0),
             timed_out: AtomicBool::new(false),
+            refusal: Mutex::new(None),
         });
         let g = Arc::clone(&guard);
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if g.restricted.load(Ordering::SeqCst) {
-                authorize(&ctx)
-            } else {
-                Authorization::Allow
+            if !g.restricted.load(Ordering::SeqCst) {
+                return Authorization::Allow;
             }
+            if !edit {
+                return authorize(&ctx);
+            }
+            let decision = authz::authorize_edit(&ctx);
+            if decision != Authorization::Allow {
+                *lock(&g.refusal) = authz::edit_refusal(&ctx);
+            }
+            decision
         }))
         .map_err(open_err)?;
         let g = Arc::clone(&guard);
@@ -263,20 +344,27 @@ impl Database {
             conn,
             guard,
             timeout,
+            mode,
+            path: path.to_path_buf(),
         };
         let opened = db.run(false, |conn| {
-            for pragma in [
-                "PRAGMA query_only=ON",
+            let mode_pragmas: &[&str] = if edit {
+                &["PRAGMA recursive_triggers=OFF", "PRAGMA foreign_keys=OFF"]
+            } else {
+                &["PRAGMA query_only=ON"]
+            };
+            for pragma in mode_pragmas.iter().chain(&[
                 "PRAGMA trusted_schema=OFF",
                 "PRAGMA cell_size_check=ON",
                 "PRAGMA temp_store=MEMORY",
                 "PRAGMA mmap_size=0",
-            ] {
+            ]) {
                 run_pragma(conn, pragma)?;
             }
             run_pragma(conn, &format!("PRAGMA hard_heap_limit={HEAP_LIMIT}"))?;
             // Reads the header and the whole schema now, so a damaged file
-            // fails here and not at the first query.
+            // fails here and not at the first query (and the edit mode rolls
+            // a hot journal back here).
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
             Ok(())
         });
@@ -292,16 +380,21 @@ impl Database {
         // statement run from now on.
         // Several cap the work one opcode can do, which the progress handler
         // can't interrupt (see `worker::ANSWER_DEADLINE` for the last layer).
+        let (value_len, trigger_depth) = if edit {
+            (CELL_FILE_CAP as i32, EDIT_TRIGGER_DEPTH)
+        } else {
+            (MAX_VALUE_LEN, 1)
+        };
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_LEN as i32),
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
             (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
-            (Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_LEN),
+            (Limit::SQLITE_LIMIT_LENGTH, value_len),
             (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
             (Limit::SQLITE_LIMIT_FUNCTION_ARG, 16),
             (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
             (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
-            (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 1),
+            (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, trigger_depth),
             (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
         ] {
             db.conn.set_limit(limit, value).map_err(open_err)?;
@@ -394,14 +487,28 @@ impl Database {
         })
     }
 
-    /// Runs one read-only statement of user SQL: at most [`MAX_SQL_LEN`]
-    /// bytes, under the authorizer, the time limit and [`MAX_QUERY_ROWS`].
+    /// Runs one statement of user SQL: at most [`MAX_SQL_LEN`] bytes, under
+    /// the authorizer, the time limit and [`MAX_QUERY_ROWS`]. Read-only, only
+    /// a query that reads runs. In edit mode the keyword gate goes first, and
+    /// a statement without result columns runs to its end and answers with
+    /// no columns.
     pub fn query(&self, sql: &str) -> Result<QueryResult, SqlError> {
         if sql.len() > MAX_SQL_LEN {
             return Err(SqlError::TooLong);
         }
         if sql.trim().is_empty() {
             return Err(SqlError::Syntax("There is no SQL to run.".into()));
+        }
+        if self.mode == OpenMode::Edit {
+            authz::gate(sql)?;
+            return self.run(true, |conn| {
+                let mut stmt = conn.prepare(sql)?;
+                if stmt.column_count() == 0 {
+                    stmt.raw_execute()?;
+                    return Ok(QueryResult::default());
+                }
+                collect(&mut stmt, [], MAX_QUERY_ROWS)
+            });
         }
         self.run(true, |conn| {
             let mut stmt = conn.prepare(sql)?;
@@ -424,13 +531,24 @@ impl Database {
 
     /// Runs `f` with the time limit, and with the authorizer checking user
     /// SQL when `restricted` (our own schema statements run unrestricted).
-    fn run<T>(
+    pub(crate) fn run<T>(
         &self,
         restricted: bool,
         f: impl FnOnce(&Connection) -> Result<T, Fail>,
     ) -> Result<T, SqlError> {
-        let limit = u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.run_for(self.timeout, restricted, f)
+    }
+
+    /// As [`Database::run`] with another time limit (maintenance calls).
+    pub(crate) fn run_for<T>(
+        &self,
+        timeout: Duration,
+        restricted: bool,
+        f: impl FnOnce(&Connection) -> Result<T, Fail>,
+    ) -> Result<T, SqlError> {
+        let limit = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         let deadline = nanos_since(self.guard.base).saturating_add(limit).max(1);
+        *lock(&self.guard.refusal) = None;
         self.guard.timed_out.store(false, Ordering::Relaxed);
         self.guard.restricted.store(restricted, Ordering::SeqCst);
         self.guard.deadline.store(deadline, Ordering::Relaxed);
@@ -444,18 +562,21 @@ impl Database {
     }
 
     fn map_error(&self, e: rusqlite::Error) -> SqlError {
-        let (code, message) = match &e {
-            rusqlite::Error::SqliteFailure(err, msg) => (
-                Some(err.code),
-                msg.clone().unwrap_or_else(|| err.to_string()),
-            ),
-            rusqlite::Error::SqlInputError { error, msg, .. } => (Some(error.code), msg.clone()),
-            rusqlite::Error::MultipleStatement => {
-                return SqlError::Syntax("Run one statement at a time.".into());
-            }
-            other => (None, other.to_string()),
-        };
+        if matches!(e, rusqlite::Error::MultipleStatement) {
+            return SqlError::Syntax("Run one statement at a time.".into());
+        }
+        let (code, message) = error_parts(&e);
+        if let Some(name) = schema::android_name(&message) {
+            return SqlError::Other(android_only_query(&name));
+        }
         let message = plain_message(&message);
+        // The edit authorizer's refusal names its reason (a refused function
+        // fails with a generic code, so the message tells it apart).
+        let refused = code == Some(ErrorCode::AuthorizationForStatementDenied)
+            || message.contains("not authorized");
+        if refused && let Some(reason) = *lock(&self.guard.refusal) {
+            return SqlError::Denied(reason.into());
+        }
         match code {
             Some(ErrorCode::OperationInterrupted) => {
                 if self.guard.timed_out.load(Ordering::Relaxed) {
@@ -468,6 +589,9 @@ impl Database {
                 SqlError::Denied(message)
             }
             Some(ErrorCode::TooBig) if message.contains("statement too long") => SqlError::TooLong,
+            Some(ErrorCode::TooBig) if self.mode == OpenMode::Edit => {
+                SqlError::Other("A value in the result is too big to show (over 64 MiB).".into())
+            }
             Some(ErrorCode::TooBig) => {
                 SqlError::Other("A value in the result is too big to show (over 16 MiB).".into())
             }
@@ -485,10 +609,26 @@ impl Database {
     }
 }
 
+/// A rusqlite error's SQLite code and message (raw: untrusted).
+pub(crate) fn error_parts(e: &rusqlite::Error) -> (Option<ErrorCode>, String) {
+    match e {
+        rusqlite::Error::SqliteFailure(err, msg) => (
+            Some(err.code),
+            msg.clone().unwrap_or_else(|| err.to_string()),
+        ),
+        rusqlite::Error::SqlInputError { error, msg, .. } => (Some(error.code), msg.clone()),
+        other => (None, other.to_string()),
+    }
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Real names and kinds of the tables and views, by name (our own statement:
 /// run it unrestricted). A name that isn't valid UTF-8 can't be named back
 /// in a request, so it is left out rather than failing the whole list.
-fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, TableKind)>> {
+pub(crate) fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, TableKind)>> {
     let mut stmt = conn.prepare(
         "SELECT name, type = 'view' FROM main.sqlite_master
          WHERE type IN ('table', 'view') AND typeof(name) = 'text'
@@ -515,7 +655,10 @@ fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, TableKind)>> {
 
 /// Real column names and declared types of a table or view (our own
 /// statement: run it unrestricted). Works them out without running a view.
-fn raw_columns(conn: &Connection, raw_table: &str) -> rusqlite::Result<Vec<(String, String)>> {
+pub(crate) fn raw_columns(
+    conn: &Connection,
+    raw_table: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare("SELECT name, type FROM pragma_table_info(?1, 'main') LIMIT ?2")?;
     let rows = stmt.query_map((raw_table, MAX_COLUMNS as i64), |row| {
         Ok((text_of(row.get_ref(0)?), text_of(row.get_ref(1)?)))
@@ -525,7 +668,7 @@ fn raw_columns(conn: &Connection, raw_table: &str) -> rusqlite::Result<Vec<(Stri
 
 /// The real name of the table or view listed as `shown`; the first one wins
 /// when two names read the same once made plain.
-fn find_table(conn: &Connection, shown: &str) -> Result<String, Fail> {
+pub(crate) fn find_table(conn: &Connection, shown: &str) -> Result<String, Fail> {
     raw_tables(conn)?
         .into_iter()
         .map(|(name, _)| name)
@@ -548,16 +691,19 @@ fn check_file(path: &Path) -> Result<(), SqlError> {
     if meta.len() == 0 {
         return Err(SqlError::Open("the file is empty.".into()));
     }
-    // SQLite opens `<name>-wal` beside the file by itself: it must be a
-    // regular file too, never a link out of the private folder.
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    if let Ok(wal_meta) = std::fs::symlink_metadata(&wal)
-        && !wal_meta.file_type().is_file()
-    {
-        return Err(SqlError::Open(
-            "the write-ahead log beside it is not a regular file.".into(),
-        ));
+    // SQLite opens `<name>-wal` and `<name>-journal` beside the file by
+    // itself: each must be a regular file too, never a link out of the
+    // private folder.
+    for (suffix, what) in [("-wal", "write-ahead log"), ("-journal", "journal")] {
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(suffix);
+        if let Ok(meta) = std::fs::symlink_metadata(&beside)
+            && !meta.file_type().is_file()
+        {
+            return Err(SqlError::Open(format!(
+                "the {what} beside it is not a regular file."
+            )));
+        }
     }
     let mut header = [0u8; 100];
     let read = std::fs::File::open(path)
@@ -596,7 +742,7 @@ fn disable_load_extension(conn: &Connection) -> Result<(), SqlError> {
 }
 
 /// Runs a pragma, ignoring any row it returns.
-fn run_pragma(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+pub(crate) fn run_pragma(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     while rows.next()?.is_some() {}
@@ -605,7 +751,7 @@ fn run_pragma(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
 
 /// Reads at most `max_rows` rows (and [`MAX_RESULT_BYTES`] of cells, see
 /// [`cell_cost`]).
-fn collect<P: rusqlite::Params>(
+pub(crate) fn collect<P: rusqlite::Params>(
     stmt: &mut Statement<'_>,
     params: P,
     max_rows: usize,
@@ -665,7 +811,7 @@ fn cell_of(value: ValueRef<'_>) -> Cell {
 }
 
 /// A value as plain text whatever its type (for schema rows).
-fn text_of(value: ValueRef<'_>) -> String {
+pub(crate) fn text_of(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
             String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TEXT)]).into_owned()
@@ -677,7 +823,7 @@ fn text_of(value: ValueRef<'_>) -> String {
 }
 
 /// `name` as a double-quoted SQL identifier.
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -711,7 +857,7 @@ pub fn is_invisible_format(c: char) -> bool {
 /// Untrusted text made plain: invisible format characters dropped, control
 /// characters shown as their control picture (tab, line feed and carriage
 /// return kept when `keep_breaks`), cut to at most `max` bytes with `…`.
-fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
+pub(crate) fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
     let mut out = String::with_capacity(text.len().min(max));
     let mut cut = false;
     for c in text.chars().filter(|c| !is_invisible_format(*c)) {
@@ -736,7 +882,7 @@ fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
 
 /// Bytes of text (maybe not UTF-8) made plain; only the first `max` bytes are
 /// decoded, so a huge value costs no more than a small one.
-fn plain_bytes(bytes: &[u8], max: usize, keep_breaks: bool) -> String {
+pub(crate) fn plain_bytes(bytes: &[u8], max: usize, keep_breaks: bool) -> String {
     let mut end = bytes.len().min(max);
     // Back off to a character boundary when the cut splits one.
     if end < bytes.len() {
@@ -752,12 +898,12 @@ fn plain_bytes(bytes: &[u8], max: usize, keep_breaks: bool) -> String {
     }
 }
 
-fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     plain(name, MAX_NAME, false)
 }
 
 /// An error message as one plain line of at most [`MAX_MESSAGE`] characters.
-fn plain_message(message: &str) -> String {
+pub(crate) fn plain_message(message: &str) -> String {
     let line = plain(message, message.len(), false);
     if line.chars().count() <= MAX_MESSAGE {
         return line;

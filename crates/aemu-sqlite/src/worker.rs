@@ -1,14 +1,41 @@
 //! A database on its own thread, so the UI never waits for SQLite.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use rusqlite::InterruptHandle;
 
-use crate::{Database, QUERY_TIMEOUT, QueryResult, SqlError, TableInfo};
+use crate::{
+    CheckResult, Database, DbInfo, MAINT_TIMEOUT, QUERY_TIMEOUT, QueryResult, SchemaObject,
+    SqlError, TableInfo, TableStructure,
+};
+
+/// The files of an edit copy: the working database, the pristine baseline
+/// it was copied from, and the folder of stored change values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditPaths {
+    pub work: PathBuf,
+    pub baseline: PathBuf,
+    pub values: PathBuf,
+}
+
+impl fmt::Debug for EditPaths {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |p: &Path| p.as_os_str().len();
+        f.debug_struct("EditPaths")
+            .field("work_len", &len(&self.work))
+            .field("baseline_len", &len(&self.baseline))
+            .field("values_len", &len(&self.values))
+            .finish()
+    }
+}
+
+/// Free bytes on the disk holding a path.
+pub type FreeSpace = fn(&Path) -> std::io::Result<u64>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbRequest {
@@ -30,6 +57,24 @@ pub enum DbRequest {
         ticket: u64,
         table: String,
     },
+    Schema {
+        ticket: u64,
+        count_rows: bool,
+    },
+    Structure {
+        ticket: u64,
+        table: String,
+    },
+    Info {
+        ticket: u64,
+    },
+    QuickCheck {
+        ticket: u64,
+    },
+    SetForeignKeys {
+        ticket: u64,
+        on: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +82,11 @@ pub enum DbReply {
     Tables(Result<Vec<TableInfo>, SqlError>),
     Rows(Result<QueryResult, SqlError>),
     Count(Result<u64, SqlError>),
+    Schema(Result<Vec<SchemaObject>, SqlError>),
+    Structure(Result<TableStructure, SqlError>),
+    Info(Result<DbInfo, SqlError>),
+    Check(Result<CheckResult, SqlError>),
+    Done(Result<(), SqlError>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +101,22 @@ impl DbRequest {
             DbRequest::Tables { ticket }
             | DbRequest::Page { ticket, .. }
             | DbRequest::Query { ticket, .. }
-            | DbRequest::Count { ticket, .. } => *ticket,
+            | DbRequest::Count { ticket, .. }
+            | DbRequest::Schema { ticket, .. }
+            | DbRequest::Structure { ticket, .. }
+            | DbRequest::Info { ticket }
+            | DbRequest::QuickCheck { ticket }
+            | DbRequest::SetForeignKeys { ticket, .. } => *ticket,
+        }
+    }
+
+    /// How long the handle waits for this request's answer before giving
+    /// the worker up: [`ANSWER_DEADLINE`], or twice the maintenance limit
+    /// and 2 s for a check that runs under [`MAINT_TIMEOUT`].
+    pub fn answer_deadline(&self) -> Duration {
+        match self {
+            DbRequest::QuickCheck { .. } => 2 * MAINT_TIMEOUT + Duration::from_secs(2),
+            _ => ANSWER_DEADLINE,
         }
     }
 
@@ -60,6 +125,11 @@ impl DbRequest {
             DbRequest::Tables { .. } => ReplyKind::Tables,
             DbRequest::Page { .. } | DbRequest::Query { .. } => ReplyKind::Rows,
             DbRequest::Count { .. } => ReplyKind::Count,
+            DbRequest::Schema { .. } => ReplyKind::Schema,
+            DbRequest::Structure { .. } => ReplyKind::Structure,
+            DbRequest::Info { .. } => ReplyKind::Info,
+            DbRequest::QuickCheck { .. } => ReplyKind::Check,
+            DbRequest::SetForeignKeys { .. } => ReplyKind::Done,
         }
     }
 }
@@ -70,6 +140,11 @@ enum ReplyKind {
     Tables,
     Rows,
     Count,
+    Schema,
+    Structure,
+    Info,
+    Check,
+    Done,
 }
 
 /// How long the handle waits for the running request's answer before giving
@@ -96,11 +171,23 @@ type Handler = fn(&Database, DbRequest) -> DbResponse;
 /// Settings a test can shorten or replace.
 struct WorkerOptions {
     timeout: Duration,
+    /// The wait for an [`ANSWER_DEADLINE`] request; a request with a longer
+    /// [`DbRequest::answer_deadline`] gets the difference on top.
     answer_deadline: Duration,
     abandoned: &'static AtomicUsize,
     /// Opens the database instead of `Database::open_with_timeout`.
     open: Option<OpenFn>,
     handler: Handler,
+    /// The edit copy's files, for an edit worker.
+    edit: Option<EditContext>,
+}
+
+/// What an edit worker keeps beside its database: the copy's files and how
+/// to ask for free disk space (Undo's rebuild uses both).
+#[allow(dead_code)] // Read by Undo's rebuild (plan Task 4).
+struct EditContext {
+    paths: EditPaths,
+    free_space: FreeSpace,
 }
 
 impl WorkerOptions {
@@ -111,6 +198,7 @@ impl WorkerOptions {
             abandoned,
             open: None,
             handler: handle,
+            edit: None,
         }
     }
 }
@@ -119,8 +207,9 @@ impl WorkerOptions {
 struct Shared {
     /// The open database's interrupt handle, while there is one.
     interrupt: Mutex<Option<InterruptHandle>>,
-    /// When the request running now started.
-    running: Mutex<Option<Instant>>,
+    /// When the request running now started, and how long its answer may
+    /// take.
+    running: Mutex<Option<(Instant, Duration)>>,
     /// The handle was dropped or gave up: the thread stops before the next
     /// request.
     closed: AtomicBool,
@@ -159,11 +248,11 @@ impl Drop for Finished {
 /// Marks the thread busy (opening the database or running a request) for
 /// the answer deadline, and clears the mark when the work ends, a panic
 /// included, so a dead thread is never taken for a stuck one.
-struct Busy<'a>(&'a Mutex<Option<Instant>>);
+struct Busy<'a>(&'a Mutex<Option<(Instant, Duration)>>);
 
 impl<'a> Busy<'a> {
-    fn start(running: &'a Mutex<Option<Instant>>) -> Self {
-        *lock(running) = Some(Instant::now());
+    fn start(running: &'a Mutex<Option<(Instant, Duration)>>, deadline: Duration) -> Self {
+        *lock(running) = Some((Instant::now(), deadline));
         Busy(running)
     }
 }
@@ -184,9 +273,9 @@ enum State {
 
 /// A [`Database`] on its own thread. Requests run in order; [`DbWorker::poll`]
 /// collects the answers without waiting. A request that doesn't answer within
-/// [`ANSWER_DEADLINE`] is answered with [`ABANDONED_MESSAGE`] and the worker
-/// is given up (its thread is never joined). Dropping the handle stops the
-/// running statement and ends the thread.
+/// its [`DbRequest::answer_deadline`] is answered with [`ABANDONED_MESSAGE`]
+/// and the worker is given up (its thread is never joined). Dropping the
+/// handle stops the running statement and ends the thread.
 pub struct DbWorker {
     requests: mpsc::Sender<DbRequest>,
     responses: mpsc::Receiver<DbResponse>,
@@ -195,7 +284,6 @@ pub struct DbWorker {
     /// Requests sent to the thread and not answered yet.
     pending: Mutex<VecDeque<(u64, ReplyKind)>>,
     state: Mutex<State>,
-    answer_deadline: Duration,
     shared: Arc<Shared>,
 }
 
@@ -209,6 +297,17 @@ impl DbWorker {
             path,
             WorkerOptions::new(QUERY_TIMEOUT, ANSWER_DEADLINE, &ABANDONED),
         )
+    }
+
+    /// Starts a thread that opens the edit copy `paths.work` with
+    /// [`Database::open_edit`]; otherwise as [`DbWorker::spawn`].
+    /// `free_space` tells the free bytes of a disk (for Undo's rebuild).
+    pub fn spawn_edit(paths: EditPaths, free_space: FreeSpace) -> DbWorker {
+        let mut options = WorkerOptions::new(QUERY_TIMEOUT, ANSWER_DEADLINE, &ABANDONED);
+        let work = paths.work.clone();
+        options.open = Some(Box::new(move || Database::open_edit(&work, QUERY_TIMEOUT)));
+        options.edit = Some(EditContext { paths, free_space });
+        Self::spawn_with_options(PathBuf::new(), options)
     }
 
     fn spawn_with_options(path: PathBuf, options: WorkerOptions) -> DbWorker {
@@ -232,10 +331,15 @@ impl DbWorker {
                 .open
                 .unwrap_or_else(|| Box::new(move || Database::open_with_timeout(&path, timeout)));
             let handler = options.handler;
+            let edit = options.edit;
+            let base = options.answer_deadline;
             let started = std::thread::Builder::new()
                 .name("aemu-sqlite".into())
                 .stack_size(STACK_SIZE)
-                .spawn(move || serve(open, handler, request_rx, out, thread_shared));
+                .spawn(move || {
+                    let _edit = edit;
+                    serve(open, handler, base, request_rx, out, thread_shared)
+                });
             match started {
                 Ok(_) => State::Running,
                 Err(_) => {
@@ -252,7 +356,6 @@ impl DbWorker {
             local: Mutex::new(Vec::new()),
             pending: Mutex::new(VecDeque::new()),
             state: Mutex::new(state),
-            answer_deadline: options.answer_deadline,
             shared,
         }
     }
@@ -309,7 +412,7 @@ impl DbWorker {
             let running = lock(&self.shared.running);
             // Marked while the thread is inside the request (it clears
             // `running` under this lock), so it sees the mark when it ends.
-            let stuck = running.is_some_and(|start| start.elapsed() > self.answer_deadline);
+            let stuck = running.is_some_and(|(start, limit)| start.elapsed() > limit);
             if stuck {
                 self.shared.abandoned.store(true, Ordering::SeqCst);
                 self.shared.abandoned_count.fetch_add(1, Ordering::SeqCst);
@@ -364,6 +467,7 @@ impl Drop for DbWorker {
 fn serve(
     open: OpenFn,
     handler: Handler,
+    base_deadline: Duration,
     requests: mpsc::Receiver<DbRequest>,
     out: mpsc::Sender<DbResponse>,
     shared: Arc<Shared>,
@@ -371,7 +475,7 @@ fn serve(
     let _finished = Finished(Arc::clone(&shared));
     // A schema load that never ends is given up like a stuck request.
     let db = {
-        let _busy = Busy::start(&shared.running);
+        let _busy = Busy::start(&shared.running, base_deadline);
         open()
     };
     if let Ok(db) = &db {
@@ -387,8 +491,9 @@ fn serve(
         if shared.closed.load(Ordering::SeqCst) {
             break;
         }
+        let deadline = base_deadline + req.answer_deadline().saturating_sub(ANSWER_DEADLINE);
         let response = {
-            let _busy = Busy::start(&shared.running);
+            let _busy = Busy::start(&shared.running, deadline);
             match &db {
                 Ok(db) => handler(db, req),
                 Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
@@ -420,6 +525,11 @@ fn handle(db: &Database, req: DbRequest) -> DbResponse {
         )),
         DbRequest::Query { sql, .. } => DbReply::Rows(db.query(&sql)),
         DbRequest::Count { table, .. } => DbReply::Count(db.count(&table)),
+        DbRequest::Schema { count_rows, .. } => DbReply::Schema(db.schema(count_rows)),
+        DbRequest::Structure { table, .. } => DbReply::Structure(db.structure(&table)),
+        DbRequest::Info { .. } => DbReply::Info(db.info()),
+        DbRequest::QuickCheck { .. } => DbReply::Check(db.quick_check()),
+        DbRequest::SetForeignKeys { on, .. } => DbReply::Done(db.set_foreign_keys(on)),
     };
     DbResponse { ticket, reply }
 }
@@ -429,6 +539,11 @@ fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
         ReplyKind::Tables => DbReply::Tables(Err(err)),
         ReplyKind::Rows => DbReply::Rows(Err(err)),
         ReplyKind::Count => DbReply::Count(Err(err)),
+        ReplyKind::Schema => DbReply::Schema(Err(err)),
+        ReplyKind::Structure => DbReply::Structure(Err(err)),
+        ReplyKind::Info => DbReply::Info(Err(err)),
+        ReplyKind::Check => DbReply::Check(Err(err)),
+        ReplyKind::Done => DbReply::Done(Err(err)),
     };
     DbResponse { ticket, reply }
 }
@@ -782,6 +897,99 @@ mod tests {
         }
         assert!(done.load(Ordering::SeqCst));
         assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn edit_worker_answers_schema_structure_info_and_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = sample(dir.path());
+        let paths = EditPaths {
+            work: work.clone(),
+            baseline: dir.path().join("base.db"),
+            values: dir.path().join("values"),
+        };
+        assert!(!format!("{paths:?}").contains("app.db"));
+        let worker = DbWorker::spawn_edit(paths, |_| Ok(u64::MAX));
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: true,
+        });
+        worker.send(DbRequest::Structure {
+            ticket: 2,
+            table: "t".into(),
+        });
+        worker.send(DbRequest::Info { ticket: 3 });
+        worker.send(DbRequest::QuickCheck { ticket: 4 });
+        worker.send(DbRequest::SetForeignKeys {
+            ticket: 5,
+            on: true,
+        });
+        worker.send(DbRequest::Query {
+            ticket: 6,
+            sql: "UPDATE t SET a = a + 10".into(),
+        });
+        let got = wait_for(&worker, 6, Duration::from_secs(5));
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert!(
+            matches!(&got[0], DbResponse { ticket: 1, reply: DbReply::Schema(Ok(o)) }
+                if o.len() == 1 && o[0].count == Some(2)
+                    && o[0].edit == crate::Editable::Rowid { alias: "rowid" }),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], DbResponse { ticket: 2, reply: DbReply::Structure(Ok(s)) } if s.columns.len() == 1)
+        );
+        assert!(matches!(
+            &got[2],
+            DbResponse {
+                ticket: 3,
+                reply: DbReply::Info(Ok(_))
+            }
+        ));
+        assert!(matches!(&got[3], DbResponse { ticket: 4, reply: DbReply::Check(Ok(c)) } if c.ok));
+        assert_eq!(
+            got[4],
+            DbResponse {
+                ticket: 5,
+                reply: DbReply::Done(Ok(()))
+            }
+        );
+        assert!(matches!(
+            &got[5],
+            DbResponse {
+                ticket: 6,
+                reply: DbReply::Rows(Ok(_))
+            }
+        ));
+        drop(worker);
+        let db = Database::open(&work).unwrap();
+        assert_eq!(
+            db.query("SELECT sum(a) FROM t").unwrap().rows,
+            vec![vec![crate::Cell::Int(23)]]
+        );
+    }
+
+    #[test]
+    fn a_long_request_waits_for_its_own_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let abandoned = counter(0);
+        let mut options = WorkerOptions::new(
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+            abandoned,
+        );
+        options.handler = |db, req| {
+            std::thread::sleep(Duration::from_millis(600));
+            handle(db, req)
+        };
+        let worker = DbWorker::spawn_with_options(sample(dir.path()), options);
+        worker.send(DbRequest::QuickCheck { ticket: 1 });
+        let got = wait_for(&worker, 1, Duration::from_secs(3));
+        assert!(
+            matches!(&got[..], [DbResponse { ticket: 1, reply: DbReply::Check(Ok(c)) }] if c.ok),
+            "{got:?}"
+        );
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
     }
 
     #[test]
