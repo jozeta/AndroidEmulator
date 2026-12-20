@@ -36,16 +36,17 @@
 
 use super::hexbuf::{GROW_REFUSED, MAX_UNDO_BYTES, MAX_UNDO_STEPS};
 use super::highlight::{Lang, Span, line_job, spans_capped};
-use super::logbuffer::{Hit, hits_of};
+use super::logbuffer::Hit;
 use crate::shortcuts;
 use crate::theme::{self, Palette};
 use crate::widgets::text_menu_button;
 use aemu_core::{
-    EDIT_CAP, FindError, FindQuery, FindResult, Highlighter, SCAN_LIMIT, find_all,
-    is_invisible_format,
+    EDIT_CAP, FindError, FindQuery, FindResult, Highlighter, SECRET_RULES, find_all,
+    is_invisible_format, scan_all,
 };
 use egui::text::{CCursor, CCursorRange, CharIndex, LayoutJob};
 use egui::text_edit::TextEditState;
+use egui::util::undoer::{Settings as UndoSettings, Undoer};
 use egui::{
     Align, Align2, Galley, Id, Key, Label, Modifiers, Popup, RichText, ScrollArea, Sense,
     TextBuffer, TextEdit, TextStyle, Ui, vec2,
@@ -64,12 +65,11 @@ pub const COLOURS_STOP: &str = "Colours stop after the first 1 MiB";
 /// A text with a line longer than this opens with Wrap on.
 const LONG_LINE: usize = 10_000;
 /// The text is coloured in pieces of about this size (cut at a line break
-/// where there is one), so the secret and Highlights matching is bounded per
-/// piece and covers the whole text.
+/// where there is one), so the Highlights matching is bounded per piece and
+/// covers the whole text.
 const PIECE: usize = 64 * 1024;
-/// Secret windows overlap by this much, so a secret across a window's edge
-/// is still found.
-const SECRET_OVERLAP: usize = 512;
+/// The most secrets marked in one text; past it a note says so.
+pub const MAX_SECRET_MARKS: usize = 10_000;
 /// The ⌘ keys the editor keeps while it has the focus.
 const CLAIMED: &[Key] = &[Key::L];
 
@@ -293,8 +293,8 @@ struct LayoutCache {
     /// Per row of the galley, its line number, or 0 for a wrapped row.
     row_lines: Vec<u32>,
     lines: u32,
-    /// The syntax colours stopped early.
-    cut: bool,
+    /// What the colours and secret marking left out.
+    cut: Cuts,
 }
 
 /// The Find bar's state.
@@ -387,11 +387,20 @@ impl fmt::Debug for TextEditor {
     }
 }
 
+/// What stopped early in a job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cuts {
+    /// The syntax colours ([`COLOURS_STOP`]).
+    pub colours: bool,
+    /// The secret marking, at [`MAX_SECRET_MARKS`].
+    pub secrets: bool,
+}
+
 /// The colours of `text` as `lang`, as one job of plain text in `font`:
 /// the secret look first, then the Highlights marks of `hl`, then the
-/// syntax colours over the first [`MAX_EDITOR_SYNTAX`] bytes. The flag says
-/// the syntax colours stopped early. The job's text has the same characters
-/// as `text`, the hidden ones drawn visible ([`visible`]).
+/// syntax colours over the first [`MAX_EDITOR_SYNTAX`] bytes. [`Cuts`] says
+/// what stopped early. The job's text has the same characters as `text`,
+/// the hidden ones drawn visible ([`visible`]).
 pub fn editor_job(
     text: &str,
     lang: Lang,
@@ -399,9 +408,10 @@ pub fn editor_job(
     font: &egui::FontId,
     color: egui::Color32,
     p: &Palette,
-) -> (LayoutJob, bool) {
-    let (spans, cut) = spans_capped(text, lang, MAX_EDITOR_SYNTAX);
-    let hits = secret_hits(text);
+) -> (LayoutJob, Cuts) {
+    let (spans, colours) = spans_capped(text, lang, MAX_EDITOR_SYNTAX);
+    let (hits, secrets) = secret_hits(text);
+    let cut = Cuts { colours, secrets };
     let mut job = LayoutJob::default();
     let (mut si, mut hi) = (0, 0);
     let mut from = 0;
@@ -490,36 +500,32 @@ fn clip_hits(hits: &[Hit], hi: &mut usize, from: usize, end: usize) -> Vec<Hit> 
     out
 }
 
-/// Every secret in `text`, in order and not overlapping: the shared rules
-/// over windows of `SCAN_LIMIT` bytes that overlap by [`SECRET_OVERLAP`],
-/// so the whole text is checked (`scan` alone looks at the first 4 KiB).
-fn secret_hits(text: &str) -> Vec<Hit> {
-    let mut all = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let end = floor_boundary(text, start + SCAN_LIMIT);
-        let end = if end <= start { text.len() } else { end };
-        let window = text.get(start..end).unwrap_or("");
-        all.extend(hits_of(window).into_iter().map(|h| Hit {
-            start: h.start + start,
-            end: h.end + start,
-            label: h.label,
-        }));
-        if end >= text.len() {
-            break;
-        }
-        let next = floor_boundary(text, end.saturating_sub(SECRET_OVERLAP));
-        start = if next > start { next } else { end };
-    }
-    all.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
-    let mut out: Vec<Hit> = Vec::new();
-    for h in all {
-        match out.last_mut() {
-            Some(last) if h.start < last.end => last.end = last.end.max(h.end),
-            _ => out.push(h),
-        }
-    }
-    out
+/// Every secret in `text`, in order and not overlapping, at most
+/// [`MAX_SECRET_MARKS`]: the shared rules over the whole text in one pass
+/// each (`scan_all`; no windows, so none is lost at an edge, and no
+/// per-window cap). The flag says the cap cut.
+fn secret_hits(text: &str) -> (Vec<Hit>, bool) {
+    let (hits, cut) = scan_all(text, MAX_SECRET_MARKS);
+    let hits = hits
+        .into_iter()
+        .map(|h| Hit {
+            start: h.start,
+            end: h.end,
+            label: SECRET_RULES
+                .iter()
+                .find(|r| r.id == h.rule)
+                .map_or("Secret", |r| r.label),
+        })
+        .collect();
+    (hits, cut)
+}
+
+/// The note shown when secret marking stopped at [`MAX_SECRET_MARKS`].
+fn secrets_cut_note() -> String {
+    format!(
+        "Secret marking stopped after {}",
+        matches_text(MAX_SECRET_MARKS, false)
+    )
 }
 
 /// `s` with each hidden character replaced by one visible character: C0
@@ -956,7 +962,9 @@ impl TextEditor {
             (false, false)
         };
         if replace || find {
-            if let Some(sel) = self.selected_text(ui) {
+            // Only the text's own selection seeds the pattern; from a field
+            // of the bar the keys just go to the Find field.
+            if in_text && let Some(sel) = self.selected_text(ui) {
                 self.find.pattern = sel;
             }
             self.open_find(replace || (self.find.open && self.find.replace));
@@ -1036,8 +1044,11 @@ impl TextEditor {
         });
         // A text past the cap is known before its layout; a tokenizer that
         // ran out of steps is known after it (the layout asks for a repaint).
-        if self.text.len() > MAX_EDITOR_SYNTAX || self.cache.cut {
+        if self.text.len() > MAX_EDITOR_SYNTAX || self.cache.cut.colours {
             small_note(ui, COLOURS_STOP);
+        }
+        if self.cache.cut.secrets {
+            small_note(ui, &secrets_cut_note());
         }
         if self.refused.get() {
             small_note(
@@ -1121,16 +1132,25 @@ impl TextEditor {
         hl: &Highlighter,
     ) -> (bool, Option<Range<usize>>) {
         let ctx = ui.ctx().clone();
+        // egui's TextEdit keeps its own undo copies of the whole text (up to
+        // 100). Ours is the only undo, so its undoer may keep none: with
+        // `max_undos` 0 every copy it takes is dropped at once. (It still
+        // clones the text to compare while the field has the keyboard; that
+        // is inside egui's event handling and can't be turned off.)
+        let mut state = TextEditState::load(&ctx, ids.edit).unwrap_or_default();
+        state.set_undoer(Undoer::with_settings(UndoSettings {
+            max_undos: 0,
+            ..UndoSettings::default()
+        }));
         if let Some(p) = &self.pending {
-            let mut state = TextEditState::load(&ctx, ids.edit).unwrap_or_default();
             let a = CCursor::new(chars_before(&self.text, p.range.start));
             let z = CCursor::new(chars_before(&self.text, p.range.end));
             state.cursor.set_char_range(Some(CCursorRange::two(a, z)));
-            state.store(&ctx, ids.edit);
             self.selected = Some(p.range.clone());
-            if p.focus {
-                ctx.memory_mut(|m| m.request_focus(ids.edit));
-            }
+        }
+        state.store(&ctx, ids.edit);
+        if self.pending.as_ref().is_some_and(|p| p.focus) {
+            ctx.memory_mut(|m| m.request_focus(ids.edit));
         }
         let font = TextStyle::Monospace.resolve(ui.style());
         let digit = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
@@ -1545,7 +1565,7 @@ mod tests {
         let text = format!("a = 1\ntoken = \"{TOKEN}\"\n");
         let font = egui::FontId::monospace(12.0);
         let (job, cut) = editor_job(&text, Lang::Ini, &hl, &font, DARK.text, &DARK);
-        assert!(!cut);
+        assert_eq!(cut, Cuts::default());
         assert_eq!(job.text, text);
         let at = text.find(TOKEN).unwrap();
         let section = job
@@ -1611,7 +1631,7 @@ mod tests {
         let text = line.repeat(2 * 1024 * 1024 / line.len());
         let font = egui::FontId::monospace(12.0);
         let (job, cut) = editor_job(&text, Lang::Json, &hl, &font, DARK.text, &DARK);
-        assert!(cut);
+        assert!(cut.colours && !cut.secrets);
         let past: Vec<_> = job
             .sections
             .iter()
@@ -1700,17 +1720,129 @@ mod tests {
         assert_eq!(matches_text(100_000, true), "100 000+ matches");
     }
 
+    /// Whether every byte of `range` is drawn with the secret look.
+    fn all_secret(job: &LayoutJob, range: Range<usize>) -> bool {
+        job.sections
+            .iter()
+            .filter(|s| s.byte_range.start.0 < range.end && s.byte_range.end.0 > range.start)
+            .all(|s| s.format.background == DARK.warn)
+    }
+
+    #[test]
+    fn many_secrets_in_one_window_all_marked() {
+        let hl = Highlighter::empty();
+        let tokens: Vec<String> = (0..40).map(|i| format!("ghp_{i:036}")).collect(); // secret-scan:allow
+        let text = tokens.join(" ");
+        assert!(text.len() < 4096, "one 4 KiB window");
+        let font = egui::FontId::monospace(12.0);
+        let (job, _) = editor_job(&text, Lang::Plain, &hl, &font, DARK.text, &DARK);
+        for t in &tokens {
+            let at = text.find(t.as_str()).unwrap();
+            assert!(all_secret(&job, at..at + t.len()), "token at {at}");
+        }
+    }
+
+    #[test]
+    fn secret_across_window_edge_marked() {
+        let hl = Highlighter::empty();
+        // A JSON Web Token longer than a 4 KiB window, from inside the first
+        // window to past the second.
+        let jwt = format!(
+            "eyJ{}.{}.{}",
+            "a".repeat(5000),
+            "b".repeat(20),
+            "c".repeat(10)
+        ); // secret-scan:allow
+        let text = format!("{} {jwt} end", "x".repeat(3990));
+        let font = egui::FontId::monospace(12.0);
+        let (job, _) = editor_job(&text, Lang::Plain, &hl, &font, DARK.text, &DARK);
+        let at = text.find("eyJ").unwrap();
+        assert!(all_secret(&job, at..at + jwt.len()));
+    }
+
+    #[test]
+    fn secret_marking_cap_says_so() {
+        let ctx = Context::default();
+        let hl = Highlighter::empty();
+        let text: String = (0..10_001).map(|i| format!("ghp_{i:036}\n")).collect(); // secret-scan:allow
+        let mut ed = TextEditor::new(text, Lang::Plain, false);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        let (_, drawn) = pass(&ctx, &mut ed, &hl, vec![]);
+        assert!(
+            drawn.contains("Secret marking stopped after 10 000 matches"),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn egui_undoer_keeps_no_copies() {
+        let ctx = Context::default();
+        let hl = Highlighter::empty();
+        let mut ed = TextEditor::new("abc".into(), Lang::Plain, false);
+        focused(&ctx, &mut ed, &hl);
+        for c in ["x", "y", "z"] {
+            pass(&ctx, &mut ed, &hl, vec![Event::Text(c.into())]);
+            pass(&ctx, &mut ed, &hl, vec![]);
+        }
+        assert_eq!(ed.text(), "abcxyz");
+        let state = TextEditState::load(&ctx, edit_id(Id::unique(ID))).unwrap();
+        let undoer = format!("{:?}", state.undoer());
+        assert!(undoer.contains("undo count: 0"), "{undoer}");
+        assert!(undoer.contains("redo count: 0"), "{undoer}");
+        // Our own undo still works.
+        ed.undo();
+        assert_eq!(ed.text(), "abcxy");
+    }
+
+    #[test]
+    fn find_shortcut_in_find_field_keeps_pattern() {
+        let ctx = Context::default();
+        let hl = Highlighter::empty();
+        let mut ed = TextEditor::new("hello world".into(), Lang::Plain, false);
+        ed.open_find(false);
+        ed.find.pattern = "zz".into();
+        pass(&ctx, &mut ed, &hl, vec![]);
+        // The Find field has the keyboard with its own text selected.
+        let find = Ids::new(Id::unique(ID)).find;
+        ctx.memory_mut(|m| m.request_focus(find));
+        let mut state = TextEditState::load(&ctx, find).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(2))));
+        state.store(&ctx, find);
+        pass(&ctx, &mut ed, &hl, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert_eq!(ed.find.pattern, "zz");
+        let replace = Modifiers::COMMAND | Modifiers::ALT;
+        pass(&ctx, &mut ed, &hl, vec![key(Key::F, replace)]);
+        assert_eq!(ed.find.pattern, "zz");
+        assert!(ed.find.replace);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(find));
+        // From the text itself, a short selection seeds the pattern.
+        ed.go_to_offset(0);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        ed.pending = Some(Pending {
+            range: 0..5,
+            reveal: false,
+            focus: true,
+        });
+        pass(&ctx, &mut ed, &hl, vec![]);
+        pass(&ctx, &mut ed, &hl, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert_eq!(ed.find.pattern, "hello");
+    }
+
     #[test]
     fn secrets_past_the_first_4_kib_and_across_pieces_are_found() {
         let text = format!("{}\nk = {TOKEN}\n", "x".repeat(200_000));
-        let hits = secret_hits(&text);
+        let (hits, _) = secret_hits(&text);
         let at = text.find(TOKEN).unwrap();
         assert!(hits.iter().any(|h| h.start <= at && at < h.end), "{hits:?}");
-        // One long line: the token straddles a 4 KiB window's edge.
+        // One long line: the token is past the first 4 KiB.
         let text = format!("{}{TOKEN}", "y ".repeat(2040));
         let at = text.find(TOKEN).unwrap();
         assert!(
             secret_hits(&text)
+                .0
                 .iter()
                 .any(|h| h.start <= at && h.end >= at + TOKEN.len())
         );

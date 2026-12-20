@@ -187,6 +187,45 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
     out
 }
 
+/// Every secret-looking range in the whole of `text` (no [`SCAN_LIMIT`], no
+/// windows, so no match is lost at a window's edge), sorted by start and
+/// merged like [`scan`]'s, at most `max_hits` of them. The flag says the cap
+/// cut: the ranges kept are then the first ones, in text order. Each rule is
+/// one linear pass of the regex engine.
+pub fn scan_all(text: &str, max_hits: usize) -> (Vec<SecretHit>, bool) {
+    let c = compiled();
+    let mut all: Vec<SecretHit> = Vec::new();
+    let mut cut = false;
+    for idx in c.set.matches(text).iter() {
+        let (Some(rule), Some(re)) = (SECRET_RULES.get(idx), c.regexes.get(idx)) else {
+            continue;
+        };
+        let before = all.len();
+        all.extend(re.find_iter(text).take(max_hits + 1).map(|m| SecretHit {
+            rule: rule.id,
+            start: m.start(),
+            end: m.end(),
+        }));
+        // A rule past the cap: its later matches all start after the kept
+        // ones, so the first `max_hits` overall are still right.
+        cut |= all.len() - before > max_hits;
+    }
+    all.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+    let mut out: Vec<SecretHit> = Vec::new();
+    for h in all {
+        if let Some(last) = out.last_mut().filter(|l| h.start < l.end) {
+            last.end = last.end.max(h.end);
+            continue;
+        }
+        if out.len() == max_hits {
+            cut = true;
+            break;
+        }
+        out.push(h);
+    }
+    (out, cut)
+}
+
 /// The id of every rule that matches anywhere in `text`, each once, in
 /// rule order. Unlike [`scan`] there is no length or hit cap: one pass of
 /// the compiled rule set, linear in the length of `text`.
@@ -285,6 +324,23 @@ mod tests {
         for w in redaction_ranges(touching).windows(2) {
             assert!(w[0].1 <= w[1].0);
         }
+    }
+
+    #[test]
+    fn scan_all_covers_the_whole_text_with_one_total_cap() {
+        let tokens: String = (0..40).map(|i| format!("ghp_{i:036} ")).collect(); // secret-scan:allow
+        let (hits, cut) = scan_all(&tokens, 1000);
+        assert_eq!(hits.len(), 40);
+        assert!(!cut);
+        let far = format!("{}AKIAABCDEFGHIJKLMNOP", "x ".repeat(100_000)); // secret-scan:allow
+        let (hits, _) = scan_all(&far, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].start, 200_000);
+        let (hits, cut) = scan_all(&tokens, 5);
+        assert!(cut);
+        assert_eq!(hits.len(), 5);
+        assert!(hits.windows(2).all(|w| w[0].end <= w[1].start));
+        assert_eq!(hits[0].start, 0);
     }
 
     #[test]
