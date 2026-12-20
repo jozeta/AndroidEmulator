@@ -20,6 +20,7 @@ pub mod clipboard;
 pub mod compare;
 pub mod context;
 pub mod database;
+pub mod editor;
 pub mod endpoints;
 pub mod files;
 pub mod find;

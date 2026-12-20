@@ -1,5 +1,5 @@
-//! Smali: comments, directives, instructions, labels, type descriptors,
-//! strings and numbers.
+//! Smali: comments, directives (`.method`), instructions, registers (`v0`,
+//! `p1`), labels (`:cond_0`), type descriptors, strings and numbers.
 
 use super::super::highlight::{Out, Role};
 use super::{Cur, Steps, is_number, is_space, quoted_end};
@@ -48,15 +48,12 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             c.emit(e, Role::Keyword);
             first = false;
         } else if is_part(ch) {
-            // A `->` ends the word.
-            let mut e = c.i;
-            while is_part(c.at(e)) && !(c.at(e) == b'-' && c.at(e + 1) == b'>') {
-                e += 1;
-            }
-            let e = e.max(c.i + 1);
+            let e = word_end(&c, c.i).max(c.i + 1);
             let w = c.slice(c.i, e);
             let role = if first {
                 Role::Keyword
+            } else if is_register(w) {
+                Role::AttrName
             } else if is_number(w) || is_literal_number(w) {
                 Role::Number
             } else if is_descriptor(w) {
@@ -71,6 +68,25 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             first = false;
         }
     }
+}
+
+/// The end of the word at `from`: a run of word bytes that a `->` ends.
+/// Every byte looked at is paid for (through [`Cur::run`]).
+fn word_end(c: &Cur, from: usize) -> usize {
+    let mut e = from;
+    loop {
+        e = c.run(e, |x| is_part(x) && x != b'-');
+        if c.at(e) == b'-' && c.at(e + 1) != b'>' {
+            e += 1;
+        } else {
+            return e;
+        }
+    }
+}
+
+/// A register: `v` (local) or `p` (parameter) and a number (`v0`, `p12`).
+fn is_register(w: &[u8]) -> bool {
+    matches!(w, [b'v' | b'p', rest @ ..] if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
 }
 
 /// `0x1F`, `-0x1L`, `5s` and the like: a number with a type suffix.

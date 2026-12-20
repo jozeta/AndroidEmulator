@@ -10,10 +10,19 @@
 
 mod clike;
 mod css;
-mod data;
+mod detect;
+mod ini;
+mod markdown;
 mod shell;
 mod smali;
 mod sql;
+mod yaml;
+
+#[allow(
+    unused_imports,
+    reason = "the file viewer (file viewer Task 16) picks the format"
+)]
+pub use detect::detect_lang;
 
 use super::highlight::{Lang, Out, Role};
 use std::cell::Cell;
@@ -70,9 +79,9 @@ pub(super) fn tokenize(text: &str, lang: Lang, out: &mut Out, steps: &mut Steps)
         Lang::Css => css::scan(text, out, steps),
         Lang::Sql => sql::scan(text, out, steps),
         Lang::Shell => shell::scan(text, out, steps),
-        Lang::Yaml => data::yaml(text, out, steps),
-        Lang::Ini => data::ini(text, out, steps),
-        Lang::Markdown => data::markdown(text, out, steps),
+        Lang::Yaml => yaml::scan(text, out, steps),
+        Lang::Ini => ini::scan(text, out, steps),
+        Lang::Markdown => markdown::scan(text, out, steps),
         Lang::Smali => smali::scan(text, out, steps),
         Lang::Plain | Lang::Html | Lang::Xml | Lang::Json | Lang::HttpHead => {
             out.push(0, text.len(), Role::Plain);
@@ -218,6 +227,45 @@ impl<'a> Cur<'a> {
         if end > self.i {
             self.emit(end, role);
         }
+    }
+}
+
+/// Bare values that YAML and INI colour as literals.
+const LITERALS: &[&str] = &[
+    "true", "false", "null", "yes", "no", "on", "off", "True", "False", "Null", "Yes", "No", "On",
+    "Off", "TRUE", "FALSE", "NULL", "~",
+];
+
+/// A blank inside a line (space or tab).
+pub(super) fn is_blank(c: u8) -> bool {
+    matches!(c, b' ' | b'\t')
+}
+
+/// Whether the byte at `k` ends a token: a blank, or the line's end `le`.
+pub(super) fn gap(c: &Cur, k: usize, le: usize) -> bool {
+    k >= le || is_blank(c.at(k))
+}
+
+/// Runs `line` for each line of the text with the cursor at its start;
+/// `line` gets the line's end and leaves the cursor anywhere up to it. The
+/// newline is then taken as plain text.
+pub(super) fn each_line(c: &mut Cur, mut line: impl FnMut(&mut Cur, usize)) {
+    while !c.done() {
+        let le = c.line_end(c.i);
+        line(c, le);
+        c.put(le, Role::Plain);
+        c.put(le + 1, Role::Plain);
+    }
+}
+
+/// A colour for a bare value: number, literal or nothing.
+pub(super) fn scalar_role(w: &[u8]) -> Role {
+    if is_number(w) {
+        Role::Number
+    } else if in_list(LITERALS, w) {
+        Role::Literal
+    } else {
+        Role::Plain
     }
 }
 

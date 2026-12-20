@@ -496,7 +496,8 @@ pub fn by_line(text: &str, spans: &[Span]) -> Vec<Vec<Span>> {
 /// the line), its secret hits and its highlight `marks` (ranges into the
 /// line, from `hl`). Where they meet, the secret look wins (it keeps the
 /// Logcat look), then the highlight's background and text colour, then the
-/// syntax colour.
+/// syntax colour. `colors` and `hits` are in order and don't overlap (as
+/// `spans` and `hits_of` make them), so the line is walked once.
 #[expect(
     clippy::too_many_arguments,
     reason = "the line, its three kinds of pieces, the matcher, the font and the colours"
@@ -535,6 +536,7 @@ pub fn line_job(
     let mut job = LayoutJob::default();
     let mut ci = 0;
     let mut ri = 0;
+    let mut hi = 0;
     for w in cuts.windows(2) {
         let (a, z) = (w[0], w[1]);
         while ri < runs.len() && runs[ri].0.end <= a {
@@ -544,7 +546,11 @@ pub fn line_job(
             .get(ri)
             .filter(|(r, _)| r.start <= a)
             .and_then(|(_, word)| run_background(hl, *word));
-        let format = if hits.iter().any(|h| h.start <= a && a < h.end) {
+        while hi < hits.len() && hits[hi].end <= a {
+            hi += 1;
+        }
+        let secret = hits.get(hi).is_some_and(|h| h.start <= a && a < h.end);
+        let format = if secret {
             TextFormat {
                 color: p.on_accent,
                 background: p.warn,

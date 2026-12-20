@@ -170,14 +170,41 @@ fn edits_text(s: &Shortcut) -> bool {
 /// [`take`] while a text field has the keyboard: the app's commands (⌘D,
 /// ⌘L, ⌘I, ⌘/, ...) work as in any desktop app; the ⌘ keys that edit text
 /// (⌘⌫, ⌘↑, ⌘↓) stay with the field, and so do plain typing and ⌘C/V/X/A.
-pub fn take_in_text(input: &mut egui::InputState) -> Option<ShortcutAction> {
+///
+/// `owned` are the keys the focused widget claims ([`claimed_keys`]): their
+/// ⌘ shortcuts (without Shift) stay the widget's too.
+pub fn take_in_text(input: &mut egui::InputState, owned: &[Key]) -> Option<ShortcutAction> {
+    let claimed = |e: &egui::Event| of_event(e).is_some_and(|s| !s.shift && owned.contains(&s.key));
     let action = input.events.iter().find_map(|e| {
-        let s = of_event(e).filter(|s| !edits_text(s))?;
+        let s = of_event(e).filter(|s| !edits_text(s) && !claimed(e))?;
         let repeat = matches!(e, egui::Event::Key { repeat: true, .. });
         (!repeat || repeats(s)).then_some(s.action)
     });
-    input.events.retain(|e| of_event(e).is_none_or(edits_text));
+    input
+        .events
+        .retain(|e| of_event(e).is_none_or(edits_text) || claimed(e));
     action
+}
+
+/// The ⌘ keys a widget uses itself (the text editor's ⌘L, Go to line).
+#[derive(Clone, Copy)]
+struct Claimed(&'static [Key]);
+
+/// The widget `id` uses `keys` with ⌘ itself while it has the focus; when
+/// it hasn't, they stay the app's shortcuts (⌘L is Library). Called each
+/// pass the widget is drawn.
+pub fn claim_keys(ctx: &egui::Context, id: egui::Id, keys: &'static [Key]) {
+    ctx.data_mut(|d| d.insert_temp(id, Claimed(keys)));
+}
+
+/// The keys the focused widget claims ([`claim_keys`]); none when nothing
+/// has the focus or the focused widget claims none.
+pub fn claimed_keys(ctx: &egui::Context) -> &'static [Key] {
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return &[];
+    };
+    ctx.data(|d| d.get_temp::<Claimed>(focused))
+        .map_or(&[], |c| c.0)
 }
 
 /// [`take_in_text`] while the Shell tab's terminal has the keyboard. Where
@@ -236,21 +263,45 @@ mod tests {
     fn app_commands_work_in_a_text_field_but_text_editing_keys_stay_the_fields() {
         let mut i = input_with(vec![command_key(Key::D), command_key(Key::Backspace)]);
         assert_eq!(
-            take_in_text(&mut i),
+            take_in_text(&mut i, &[]),
             Some(ShortcutAction::Tool(Tool::Tools))
         );
         // The ⌘D is taken; the field's own ⌘⌫ is left in the events.
         assert_eq!(i.events.len(), 1);
         let mut i = input_with(vec![command_key(Key::ArrowUp)]);
-        assert_eq!(take_in_text(&mut i), None);
+        assert_eq!(take_in_text(&mut i, &[]), None);
         assert_eq!(i.events.len(), 1);
         let mut i = input_with(vec![command_key(Key::C), command_key(Key::V)]);
         assert_eq!(
-            take_in_text(&mut i),
+            take_in_text(&mut i, &[]),
             None,
             "copy and paste are not shortcuts"
         );
         assert_eq!(i.events.len(), 2);
+    }
+
+    #[test]
+    fn a_focused_widget_keeps_the_command_keys_it_claims() {
+        let mut i = input_with(vec![command_key(Key::L), command_key(Key::D)]);
+        assert_eq!(
+            take_in_text(&mut i, &[Key::L]),
+            Some(ShortcutAction::Tool(Tool::Tools)),
+            "⌘L is the widget's, ⌘D still the app's"
+        );
+        assert_eq!(i.events.len(), 1);
+        let mut i = input_with(vec![command_key(Key::L)]);
+        assert_eq!(
+            take_in_text(&mut i, &[]),
+            Some(ShortcutAction::Tool(Tool::Library)),
+            "unclaimed, ⌘L opens the Library"
+        );
+        // A claim counts only while its widget has the focus.
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("w");
+        claim_keys(&ctx, id, &[Key::L]);
+        assert!(claimed_keys(&ctx).is_empty());
+        ctx.memory_mut(|m| m.request_focus(id));
+        assert_eq!(claimed_keys(&ctx), [Key::L]);
     }
 
     #[test]

@@ -427,3 +427,96 @@ fn realistic_text_is_not_cut_by_the_budget() {
         assert!(!cut, "{lang:?}");
     }
 }
+
+#[test]
+fn yaml_anchors_aliases_tags_and_document_markers() {
+    let got = roles("---\nbase: &b {x: 1}\nuse: *b\nt: !!str 5\n", Lang::Yaml);
+    assert!(got.contains(&("---", Role::Special)), "{got:?}");
+    assert!(got.contains(&("base", Role::Key)), "{got:?}");
+    assert!(got.contains(&("&b", Role::Special)), "{got:?}");
+    assert!(got.contains(&("*b", Role::Special)), "{got:?}");
+    assert!(got.contains(&("!!str", Role::Special)), "{got:?}");
+    assert!(got.contains(&("1", Role::Number)), "{got:?}");
+}
+
+#[test]
+fn ini_properties_colons_and_bang_comments() {
+    assert_eq!(
+        roles("! c\nkey: v\n# h\na.b=true\n", Lang::Ini),
+        [
+            ("! c", Role::Comment),
+            ("key", Role::Key),
+            (":", Role::Punct),
+            ("# h", Role::Comment),
+            ("a.b", Role::Key),
+            ("=", Role::Punct),
+            ("true", Role::Literal),
+        ]
+    );
+}
+
+#[test]
+fn smali_registers_and_labels() {
+    let got = roles(
+        "    if-eqz p1, :cond_0\n    move v10, p0\n    :cond_0\n    .end method\n",
+        Lang::Smali,
+    );
+    assert!(got.contains(&("if-eqz", Role::Keyword)), "{got:?}");
+    assert!(got.contains(&("p1", Role::AttrName)), "{got:?}");
+    assert!(got.contains(&("v10", Role::AttrName)), "{got:?}");
+    assert!(got.contains(&("p0", Role::AttrName)), "{got:?}");
+    assert_eq!(
+        got.iter()
+            .filter(|p| **p == (":cond_0", Role::Special))
+            .count(),
+        2,
+        "{got:?}"
+    );
+    assert!(got.contains(&(".end", Role::Keyword)), "{got:?}");
+    // A word that only starts like a register is not one.
+    let got = roles("    const v0x, vx\n", Lang::Smali);
+    assert!(!got.iter().any(|p| p.1 == Role::AttrName), "{got:?}");
+}
+
+#[test]
+fn markdown_emphasis_markers_and_links_as_text() {
+    let got = roles(
+        "a **b** _c_ [site](http://x) ~~d~~ snake_case_word ![i](p.png)",
+        Lang::Markdown,
+    );
+    assert_eq!(
+        got,
+        [
+            ("**", Role::Type),
+            ("**", Role::Type),
+            ("_", Role::Type),
+            ("_", Role::Type),
+            ("[site]", Role::Key),
+            ("(http://x)", Role::Str),
+            ("~~", Role::Type),
+            ("~~", Role::Type),
+            ("![i]", Role::Key),
+            ("(p.png)", Role::Str),
+        ]
+    );
+    // A bracket with nothing after it, or never closed, is text.
+    assert!(
+        roles("[a] b [c", Lang::Markdown)
+            .iter()
+            .all(|p| p.1 != Role::Str)
+    );
+}
+
+#[test]
+fn markdown_links_and_emphasis_stay_linear() {
+    for piece in ["[", "[]", "[a](", "](", "*", "_a", "~~", "![", "`*", "[a]("] {
+        linear(&piece.repeat(1 << 18), Lang::Markdown);
+    }
+}
+
+#[test]
+fn smali_long_words_stay_linear() {
+    linear(&"v".repeat(1 << 20), Lang::Smali);
+    linear(&"a-".repeat(1 << 19), Lang::Smali);
+    linear(&"v1-".repeat(1 << 18), Lang::Smali);
+}

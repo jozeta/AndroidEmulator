@@ -1357,8 +1357,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         // The terminal keeps every Ctrl+letter where Ctrl is the command key.
         ctx.input_mut(shortcuts::take_in_terminal)
     } else if ctx.text_edit_focused() {
-        // App commands work in a text field too; its own ⌘ keys stay its.
-        ctx.input_mut(shortcuts::take_in_text)
+        // App commands work in a text field too; its own ⌘ keys stay its,
+        // and so do the ones the focused widget claims (the editor's ⌘L).
+        let owned = shortcuts::claimed_keys(&ctx);
+        ctx.input_mut(|i| shortcuts::take_in_text(i, owned))
     } else {
         ctx.input_mut(shortcuts::take)
     };
@@ -3906,6 +3908,58 @@ mod tests {
                 .any(|c| matches!(c, ViewportCommand::Visible(true))),
             "{viewport:?}"
         );
+    }
+
+    /// A text editor drawn in `ctx` with the keyboard (the viewer's, which
+    /// the Files tab hosts from file viewer Task 16 on).
+    fn focused_editor(ctx: &Context) -> egui::Id {
+        use crate::panels::editor::{TextEditor, edit_id};
+        let mut ed = TextEditor::new("abc".into(), crate::panels::highlight::Lang::Plain, false);
+        let hl = aemu_core::Highlighter::empty();
+        let id = egui::Id::unique("files-editor");
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ed.show(ui, id, &hl);
+            });
+            output.textures_delta.clear();
+            ctx.memory_mut(|m| m.request_focus(edit_id(id)));
+        }
+        assert!(ctx.text_edit_focused());
+        edit_id(id)
+    }
+
+    #[test]
+    fn editor_keys_never_reach_device() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        focused_editor(&ctx);
+        // (Escape leaves a field before the pass begins; the window's
+        // `escape_left_field` rule covers it once the editor is drawn in it.)
+        let events = vec![
+            egui::Event::Text("x".into()),
+            key(egui::Key::ArrowDown),
+            key(egui::Key::Backspace),
+            key(egui::Key::Enter),
+            key(egui::Key::Tab),
+        ];
+        let (out, _) = pass_at(&ctx, &w, events, 1.0);
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Key { .. } | Command::Text { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn cmd_l_is_the_focused_editors_else_the_library() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let edit = focused_editor(&ctx);
+        pass_at(&ctx, &w, command_key(egui::Key::L, false), 1.0);
+        assert!(!w.take_library_shown(), "⌘L is the editor's Go to line");
+        ctx.memory_mut(|m| m.surrender_focus(edit));
+        pass_at(&ctx, &w, command_key(egui::Key::L, false), 1.1);
+        assert!(w.take_library_shown(), "without the editor ⌘L is Library");
     }
 
     fn inner_sizes(viewport: &[ViewportCommand]) -> Vec<Vec2> {
