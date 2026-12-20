@@ -18,13 +18,17 @@ mod axml;
 mod bytes;
 mod codeindex;
 mod dex;
+mod elf;
 mod manifest;
+mod native;
 mod nsc;
 mod permissions;
 mod permtable;
 mod report;
 mod resolve;
 mod strings;
+#[cfg(test)]
+pub(crate) mod testelf;
 #[cfg(test)]
 pub(crate) mod testxml;
 
@@ -57,6 +61,12 @@ pub use dex::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
     XrefSite, XrefTarget, XrefUse, build_xrefs,
 };
+pub use elf::{
+    ElfClass, ElfInfo, JniName, MAX_ELF_MODEL_BYTES, MAX_ELF_NOTES, MAX_LIBS,
+    MAX_NATIVE_STRING_BYTES, MAX_NATIVE_STRING_LEN, MAX_NATIVE_STRINGS, MAX_NEEDED, MAX_SECTIONS,
+    MAX_SO_BYTES, MAX_SYMBOL_NAME, MAX_SYMBOLS, PltSlot, Section, Segment, SymKind, Symbol,
+    SymbolSource, decode_jni, native_strings, parse_elf,
+};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
     MAX_ACTIONS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_FILTER_CATEGORIES, MAX_FILTER_DATA,
@@ -65,6 +75,7 @@ pub use manifest::{
     NOTE_ORDER, PathKind, PathPermission, PathSpec, Protection, ProtectionBase, UsesPermission,
     link_examples, manifest_from_xml,
 };
+pub use native::{MAX_NATIVE_MODEL_BYTES, NativeLib, native_libs};
 pub use nsc::{
     DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
     NetworkSecurityConfig, PinSet, parse_nsc,
