@@ -61,6 +61,7 @@ The app reaches everything through `aemu-core` re-exports.
 
 ## Starting state and branch
 
+- The file viewer plan (`docs/superpowers/plans/2026-12-18-file-viewer.md`) ran after Task 2; resume at Task 3.
 - Create branch `m6-app-testing-toolkit` after M5's release task (1.3.0) **and** the owner's Highlights feature have landed. At writing time M5 is at 9d03c5f with its release task still open. Branch from whatever commit holds both, in the same worktree, and say which in the first task report. The last task bumps to **1.4.0**: minor, new features; session and workspace files are unchanged. If Highlights took 1.4.0, take the next minor and say so.
 - **Before each task, read the current code of the files it modifies.** The names written here as existing come from 9d03c5f:
 
@@ -548,10 +549,10 @@ These are the rulings the owner's scope and `CLAUDE.md` leave open. Each is reve
 - Consumes: `report_for`'s pull path, `RemoveOnDrop`, `new_private_dir`, `free_space`, `MIN_FREE_DISK`, `open_apk`, T2 `has_dex_magic`.
 - Produces:
   - **The shared pull:** `pub(crate) async fn pull_app(core, t, package) -> Result<PulledApp, UserError>` (`report_for` uses it too, unchanged).
-  - **Sessions:** `pub struct WorkbenchId(pub u64)`, `pub enum WorkbenchSource { App { device: String, package: String }, File(PathBuf) }`. `pub enum WorkbenchCommand { Open { source, request }, Close(WorkbenchId), Tree { id, from: usize, n: usize, request }, HexPage { id, file: HexFile, page: u64, request }, HexOpen { id, entry: String, request }, HexSearch { id, file: HexFile, needle: HexNeedle, from: u64, request }, CancelSearch(WorkbenchId) }`, with `pub enum HexFile { Apk(String /* apk name */), Entry(String) }` and `pub enum HexNeedle { Bytes(Vec<Option<u8>>), Utf8(String), Utf16le(String) }`. They are answered by `Event::Workbench { id, request, update: WorkbenchUpdate }`.
+  - **Sessions:** `pub struct WorkbenchId(pub u64)`, `pub enum WorkbenchSource { App { device: String, package: String }, File(PathBuf) }`. `pub enum WorkbenchCommand { Open { source, request }, Close(WorkbenchId), Tree { id, from: usize, n: usize, request }, HexPage { id, file: HexFile, page: u64, request }, HexOpen { id, entry: String, request }, HexSearch { id, file: HexFile, needle: HexNeedle, from: u64, request }, CancelSearch(WorkbenchId) }`, with the existing `aemu_core::hexdata::{HexFile, HexNeedle}`; add the variants `HexFile::Apk(String)` and `HexFile::Entry(String)` (with their length-only `Debug` arms, as `HexFile::Device` has). They are answered by `Event::Workbench { id, request, update: WorkbenchUpdate }`.
   - **Updates:** `pub enum WorkbenchUpdate { Opened { title: String, apks: Vec<String>, entries: usize, dex_magic: Vec<String> }, Tree(Vec<TreeRow>), Page { file, page, bytes: Vec<u8>, total: u64 }, EntryReady { file: HexFile, size: u64 }, Progress(String), SearchHits { hits: Vec<u64>, done: bool, more: bool }, Failed(UserError) }`, with `pub struct TreeRow { pub apk: String, pub name: String, pub size: u64, pub compressed: u64, pub dex: bool, pub odd: bool }`.
-  - **Constants:** `MAX_WORKBENCHES` = 4, `HEX_PAGE` = 64 KiB, `MAX_HEX_ENTRY` = 1 GiB, `MAX_HEX_HITS` = 10 000, `HEX_SEARCH_LIMIT` = 30 s.
-  - **Rules** (decisions 16 and 18): the session folder `<data>/tmp/apk-<hex>/` holds `apk/<n>.apk` and `entries/e-<index>.bin`; it is removed on Close, at quit and by the sweep. An entry is inflated once (free space checked before and every 64 MiB). Pages come from the file at `page × HEX_PAGE`. The search streams 1 MiB chunks with `needle.len() − 1` overlap.
+  - **Constants:** `MAX_WORKBENCHES` = 4, `MAX_HEX_ENTRY` = 1 GiB, `HEX_SEARCH_LIMIT` = 30 s; reuse `aemu_core::{HEX_PAGE, MAX_HEX_HITS}`.
+  - **Rules** (decisions 16 and 18): the session folder `<data>/tmp/apk-<hex>/` holds `apk/<n>.apk` and `entries/e-<index>.bin`; it is removed on Close, at quit and by the sweep. An entry is inflated once (free space checked before and every 64 MiB). Pages come from the file at `page × HEX_PAGE`. The search streams with `hexdata::NeedleScan`.
 
 - [ ] **Step 1: Failing tests** (fake adb, temp data folder):
   - session lifecycle: `open_pulls_once_and_lists_entries`, `file_source_is_copied_not_read_in_place`, `fifth_workbench_refused`, `close_removes_folder`, `quit_removes_all_folders`, `sweep_removes_stale_session_folders`;
@@ -682,27 +683,16 @@ These are the rulings the owner's scope and `CLAUDE.md` leave open. Each is reve
 
 ### Task 16: The hex view widget
 
-**Files:** Create `crates/aemu-app/src/widgets/hexview.rs` (or `panels/hexview.rs` if there is no `widgets/`). Modify the module list.
-
-**Interfaces:**
-- Consumes: T10 `HexFile`, `HexNeedle`, `WorkbenchCommand::{HexPage, HexSearch, CancelSearch}`, `WorkbenchUpdate::{Page, SearchHits}`.
-- Produces: `pub struct HexView { file: HexFile, total: u64, pages: PageCache /* ≤ 16 pages, LRU */, cursor: u64, selection: Option<Range<u64>>, goto_text: String, search: SearchState }`; `pub fn show(&mut self, ui, id, out) -> Option<HexAction>` with `pub enum HexAction { Selected(Range<u64>) }`; `pub fn jump_to(&mut self, offset: u64, len: u64)` (used by `CodeAt`); `pub fn parse_goto(text: &str, total: u64) -> Result<u64, &'static str>`; `pub fn parse_needle(text: &str, mode: NeedleMode) -> Result<HexNeedle, &'static str>`.
-  - **Layout:** rows of 16 bytes (offset `0x00000000`, hex in two groups of 8, ASCII) drawn with `ScrollArea::show_rows`; only visible rows request pages; a missing page shows `··` until it arrives.
-  - **Toolbar:** Go to, Find (Hex/Text/UTF-16 switch), Next/Previous, the hit count, Copy selection as hex or text (a 1 MiB cap).
-  - **Keys:** arrow keys, Page Up/Down, Home/End.
-
-- [ ] **Step 1: Failing tests** (egui harness): `only_visible_pages_requested`, `hex_view_keeps_at_most_16_pages`, `goto_hex_and_decimal_and_clamp`, `needle_parse_with_wildcards_and_errors`, `ascii_column_dots_non_printable`, `search_next_jumps_to_hit`, `copy_selection_capped`, `jump_to_selects_range`.
-- [ ] **Step 2: Run** `cargo test -p aemu-app hexview` → FAIL.
-- [ ] **Step 3: Implement**, run all checks → PASS.
-- [ ] **Step 4: Commit** `Add a paged hex view`.
+**Done in the file viewer plan (its Task 12 and Task 13).** The widget is `crates/aemu-app/src/panels/hexview.rs` (`HexView`, `PageCache`, `HexAction`, `jump_to`, `parse_goto`, `parse_needle`, the 1 MiB copy cap), editing in `panels/hexbuf.rs` behind `HexView::enable_editing`, which the workbench never calls. It reads through the `HexSource` trait (`request_page`, `search`, `cancel_search`; `strings` and `cancel_strings` are optional behind `supports_strings()`); the workbench supplies its own source over `WorkbenchCommand::{HexPage, HexSearch, CancelSearch}`. The device source (`panels/viewer/source.rs` `DeviceHexSource`) is the model: stale answers dropped by request, a failed page shown with Retry, never a shared cancel key between two searches.
 
 ### Task 17: The workbench window, navigation, files, manifest, resources and strings
 
 **Files:** Create `crates/aemu-app/src/workbench/{mod.rs,nav.rs,files.rs,strings.rs}`. Modify `crates/aemu-app/src/{app.rs (windows, Close on window close and quit),pickers.rs}`, `README.md`, `CHANGELOG.md`.
 
 **Interfaces:**
-- Consumes: T10 and T11 commands and updates; T16 `HexView`; `clean`.
+- Consumes: T10 and T11 commands and updates; the file viewer plan's `HexView` (`panels/hexview.rs`) with a workbench `HexSource`; `clean`.
 - Produces:
+  - **Hex source:** `WorkbenchHexSource` implementing `HexSource`.
   - **Window and opening:** `pub struct WorkbenchWindow { id: WorkbenchId, source: WorkbenchSource, device: Option<String>, tab: WbTab, nav: Nav, … }`, opened by `pub fn open_workbench(app, source)`.
   - **Tabs:** `pub enum WbTab { Hex, Manifest, Resources, Code, Strings, Xrefs, Native }`.
   - **Navigation:** `pub struct Nav { back: Vec<Place>, forward: Vec<Place> /* ≤ 100 */ }` with `go`, `back`, `forward` and `breadcrumb() -> Vec<(String, Place)>`. `pub enum Place { Entry(String), Hex(HexFile, u64), Manifest, Resources, Package(String), Class(String), Method(String, CodeView), Strings(String /* query */), Xrefs(XrefTarget), Lib(String, NativeViewKind), Disasm(String, DisasmStart) }`.
@@ -719,7 +709,7 @@ These are the rulings the owner's scope and `CLAUDE.md` leave open. Each is reve
 **Files:** Create `crates/aemu-app/src/workbench/{code.rs,xrefs.rs}`. Modify `workbench/mod.rs`, `crates/aemu-app/src/device_window.rs` (route a hook template to the Frida tab), `README.md`, `CHANGELOG.md`.
 
 **Interfaces:**
-- Consumes: T11 `Packages`, `Classes`, `ClassView`, `MethodView`, `Xrefs`, `SmaliText`, `LinkTarget`; T14 `java_hook_template`; T16 `HexView::jump_to`.
+- Consumes: T11 `Packages`, `Classes`, `ClassView`, `MethodView`, `Xrefs`, `SmaliText`, `LinkTarget`; T14 `java_hook_template`; the file viewer plan's `HexView::jump_to` (`panels/hexview.rs`) with a workbench `HexSource`.
 - Produces:
   - **Browser:** packages → classes (paged) → methods. A class shows its header and methods in pages of 64.
   - **A method** shows Smali | Java-like | Hex: monospace, selectable text, and `LinkTarget`s drawn as links. Clicking one navigates (class, method, label scroll); the context buttons are "Find uses" and "Copy".
@@ -805,7 +795,7 @@ These are the rulings the owner's scope and `CLAUDE.md` leave open. Each is reve
   - the bypass presets.
 - [ ] **Step 4:** CLAUDE.md:
   - the status (M6 on `m6-app-testing-toolkit`, 1.4.0, live run pending);
-  - layout lines for `aemu-apk` `dex/` (`model`, `insn`, `opcodes`, `smali`, `javalike`, `cfg`, `xref`), `codeindex`, `elf`, `native` and `disasm`; `aemu-frida` `script.rs`, `js/bypass/` and `js/custom/`; `aemu-core` `workbench/`, `launcher` and `scripts`; `AppPaths::scripts`; and the app's `workbench/`, the hex view, `panels/launcher.rs` and `panels/scripts.rs`;
+  - layout lines for `aemu-apk` `dex/` (`model`, `insn`, `opcodes`, `smali`, `javalike`, `cfg`, `xref`), `codeindex`, `elf`, `native` and `disasm`; `aemu-frida` `script.rs`, `js/bypass/` and `js/custom/`; `aemu-core` `workbench/`, `launcher` and `scripts`; `AppPaths::scripts`; and the app's `workbench/`, `panels/launcher.rs` and `panels/scripts.rs`;
   - decisions not to reopen: no Java and no jadx (our own smali and Java-like printers, the Java-like view never claimed compilable); xrefs from our decoder with caps; the hex view paged from a session copy; workbench folders that go with the window; ELF with a `PT_DYNAMIC` fallback; `iced-x86` and `yaxpeax-arm` as the only disassemblers, plus the 0BSD allowance; the script, preset and launcher decisions (1–12);
   - the release blocker: the notices now also cover the 8 new crates (MIT, 0BSD);
   - the milestone list gains "M6 app-testing toolkit and APK workbench (1.4)".
