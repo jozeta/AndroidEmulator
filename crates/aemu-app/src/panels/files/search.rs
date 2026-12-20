@@ -579,7 +579,12 @@ impl SearchView {
             lines.push("Searched in 4 MiB parts".to_owned());
         }
         if s.bytes_skipped > 0 {
-            lines.push("Skipped files still count toward the bytes read".to_owned());
+            // Decision 11 as built: skipped files are read through against
+            // their own allowance (SKIP_CEILING), not the bytes limit.
+            lines.push(format!(
+                "Skipped files were read through ({}); they don't count toward the bytes searched",
+                crate::model::format_bytes(s.bytes_skipped)
+            ));
         }
         lines
     }
@@ -1227,7 +1232,7 @@ mod tests {
                 "2 files, 3.0 MB searched; 1 skipped (larger than 16 MiB)",
                 "Stopped at 2 000 matches",
                 "Searched in 4 MiB parts",
-                "Skipped files still count toward the bytes read",
+                "Skipped files were read through (20.0 MB); they don't count toward the bytes searched",
             ]
         );
         // A late batch after the end is dropped too.
