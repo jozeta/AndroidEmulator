@@ -356,7 +356,9 @@ fn restore_lists_newest_first_and_confirms() {
             .1
             .top()
     };
-    assert!(y("2026-12-18 10:30:00") < y("2026-12-17 09:00:00"));
+    // In local time, newest first.
+    let made = super::save::made_text;
+    assert!(y(&made(newer.made)) < y(&made(older.made)));
     assert!(at.iter().any(|(t, _)| t.contains("1.5 KB")));
     // Restore… asks first, naming the file and the device.
     let (out, _) = click_text(&ctx, &mut v, "Restore…");
@@ -422,4 +424,39 @@ fn save_prompt_texts_of_the_edits_prompt() {
         assert!(has(&t, b), "{b}: {t:?}");
     }
     assert_eq!(choice, None);
+}
+
+#[test]
+fn edit_during_save_stays_dirty() {
+    let ctx = Context::default();
+    let mut v = viewer(b"hello\n");
+    v.set_text("edited\n");
+    let r = confirmed(&ctx, &mut v);
+    // Typed while the save runs: not part of what was written.
+    v.set_text("edited more\n");
+    assert!(v.saved(PATH, r.request, &sha256_hex(b"edited\n")));
+    assert!(v.is_dirty(), "the later edits are still unsaved");
+    assert!(v.unsaved_name().is_some());
+    // The next save writes them over what was saved, without a backup.
+    let r2 = confirmed(&ctx, &mut v);
+    assert_eq!(r2.bytes.as_slice(), b"edited more\n");
+    assert_eq!(r2.opened_sha256, sha256_hex(b"edited\n"));
+    assert!(!r2.backup);
+    assert!(v.saved(PATH, r2.request, &sha256_hex(b"edited more\n")));
+    assert!(!v.is_dirty());
+}
+
+#[test]
+fn backup_time_uses_local_offset() {
+    use super::save::{made_text, made_text_with};
+    // 2026-12-18 10:30:00 UTC.
+    let t = OffsetDateTime::from_unix_timestamp(1_797_589_800).expect("time");
+    assert_eq!(made_text_with(t, |_| 7200), "2026-12-18 12:30:00");
+    assert_eq!(made_text_with(t, |_| -11 * 3600), "2026-12-17 23:30:00");
+    assert_eq!(
+        made_text(t),
+        made_text_with(t, aemu_platform::local_offset_secs),
+        "the computer's own offset"
+    );
+    assert!(!made_text(t).contains("UTC"));
 }

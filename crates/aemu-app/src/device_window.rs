@@ -978,17 +978,25 @@ impl DeviceWindow {
             .ask_edits(AfterEdits::Device(action))
     }
 
-    /// The quit's "Save": the viewer's edits are saved now (the quit
-    /// prompt named the file and the device); the commands to send.
-    pub fn save_edit_now(&self) -> Vec<Command> {
+    /// The quit's "Save" of `path`, the file its prompt named on this
+    /// window's device: the commands to send. `None` when the open file
+    /// with edits is no longer `path`: nothing is written then.
+    pub fn save_edit_now(&self, path: &str) -> Option<Vec<Command>> {
         let mut out = vec![];
         let mut st = lock(&self.state);
         let files = &mut st.tools.files;
+        let named = |p: &str| p == path;
+        if files.unsaved_edit().is_none()
+            || !files.viewer.as_ref().is_some_and(|v| named(v.path()))
+            || files.edits_prompt.as_ref().is_some_and(|p| !named(&p.path))
+        {
+            return None;
+        }
         // A prompt already asking (a close or Stop waiting) is saved too.
         if files.edits_prompt.is_some() || files.ask_edits(AfterEdits::Nothing) {
             files.edits_choice(&self.id, PromptChoice::Save, &mut out);
         }
-        out
+        Some(out)
     }
 
     /// How the viewer's edits stand (the quit waits for a save).
@@ -1470,6 +1478,9 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         st.frame_size = None;
         st.touch.release();
         st.tools.device_stopped();
+    } else {
+        // A file whose edits were kept through a stop can be saved again.
+        st.tools.files.device_running();
     }
     match shortcut {
         Some(ShortcutAction::Tool(tool)) if running || !toolbar::needs_running(tool) => {
@@ -4308,7 +4319,10 @@ mod tests {
         let (w, _) = viewing(&ctx, b"abc");
         set_viewer_text(&w, "abcd");
         assert!(w.hold_for_edits(&Command::StopDevice("d".into())));
-        let out = w.save_edit_now();
+        // Another file than the quit prompt named: nothing is written.
+        assert!(w.save_edit_now("/sdcard/other.bin").is_none());
+        assert_eq!(w.edit_save(), EditSave::Failed, "still unsaved");
+        let out = w.save_edit_now("/sdcard/a.bin").expect("the named file");
         assert!(
             out.iter().any(|c| matches!(
                 c,

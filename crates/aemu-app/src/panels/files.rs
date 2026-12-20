@@ -7,7 +7,7 @@ use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
 use super::table::{self, Col, Spec, mono};
-use super::viewer::save::{AfterEdits, EditsPrompt, EditsState};
+use super::viewer::save::{AfterEdits, DEVICE_STOPPED, EditsPrompt, EditsState};
 use super::viewer::{BuildSlot, FileContentParts, OpenAs, Viewer};
 use super::workspace::PromptChoice;
 use super::{Busy, focus_ring};
@@ -974,7 +974,28 @@ impl FilesView {
     /// sort and the columns stay).
     pub fn device_stopped(&mut self) {
         self.rows_hl.device_stopped();
+        // A file with unsaved edits stays open with them (Save off until
+        // the device runs again), and so does a question about them.
+        let mut viewer = self
+            .viewer
+            .take()
+            .filter(|v| v.is_device_down() || v.is_dirty());
+        if let Some(v) = viewer.as_mut() {
+            v.set_device_down(true);
+        }
+        let edits_prompt = if viewer.is_some() {
+            self.edits_prompt.take().map(|mut p| {
+                if p.state == EditsState::Asking {
+                    p.blocked = Some(DEVICE_STOPPED.to_owned());
+                }
+                p
+            })
+        } else {
+            None
+        };
         *self = FilesView {
+            viewer,
+            edits_prompt,
             sort: self.sort,
             descending: self.descending,
             show_columns: self.show_columns,
@@ -986,6 +1007,19 @@ impl FilesView {
             device_kind: self.device_kind,
             ..FilesView::default()
         };
+    }
+
+    /// The device runs (again): a file kept through a stop can be saved
+    /// again (still checked against the hash it was opened with).
+    pub fn device_running(&mut self) {
+        if let Some(v) = self.viewer.as_mut().filter(|v| v.is_device_down()) {
+            v.set_device_down(false);
+            if let Some(p) = self.edits_prompt.as_mut()
+                && p.blocked.as_deref() == Some(DEVICE_STOPPED)
+            {
+                p.blocked = v.save_blocked();
+            }
+        }
     }
 
     /// The folder files pushed to the device go to: the one on show, once
@@ -2952,6 +2986,56 @@ mod tests {
 
     fn viewed(v: &FilesView) -> Option<&str> {
         v.viewer.as_ref().map(Viewer::path)
+    }
+
+    #[test]
+    fn device_stop_keeps_edits_and_disables_save() {
+        // A clean viewer goes with the device, as before.
+        let mut v = viewing_edited(false);
+        v.device_stopped();
+        assert!(v.viewer.is_none());
+        // Edits: kept, every frame the device stays down.
+        let mut v = viewing_edited(true);
+        v.device_stopped();
+        v.device_stopped();
+        assert_eq!(viewed(&v), Some("/sdcard/a.txt"));
+        assert!(v.viewer.as_ref().is_some_and(Viewer::is_dirty));
+        let viewer = v.viewer.as_ref().expect("viewer");
+        assert_eq!(viewer.save_blocked().as_deref(), Some(DEVICE_STOPPED));
+        // The note shows as text under the tools row.
+        let ctx = egui::Context::default();
+        let t = crate::workspaces::testing::texts(&ctx, |ui| {
+            v.ui(
+                ui,
+                "d",
+                DeviceKind::Research,
+                &Busy::default(),
+                &mut None,
+                &mut vec![],
+            );
+        });
+        assert!(t.iter().any(|s| s == DEVICE_STOPPED), "{t:?}");
+        // Closing asks, with Save off for that reason.
+        v.close_viewer();
+        let p = v.edits_prompt.as_ref().expect("asked");
+        assert_eq!(p.blocked.as_deref(), Some(DEVICE_STOPPED));
+        let mut out = vec![];
+        assert_eq!(v.edits_choice("d", PromptChoice::Save, &mut out), None);
+        assert!(out.is_empty(), "nothing written: {out:?}");
+        assert_eq!(v.edits_choice("d", PromptChoice::Cancel, &mut out), None);
+        // Running again: Save is back, still checked against the opened hash.
+        v.device_running();
+        let viewer = v.viewer.as_mut().expect("viewer");
+        assert_eq!(viewer.save_blocked(), None);
+        let mut out = vec![];
+        viewer.save_now(false, &mut out).expect("sent");
+        match tools_of(&out)[..] {
+            [ToolCommand::SaveFile(r)] => {
+                assert_eq!(r.opened_sha256, aemu_core::sha256_hex(b"hello\n"));
+                assert!(!r.overwrite_changed);
+            }
+            _ => panic!("one save: {out:?}"),
+        }
     }
 
     #[test]

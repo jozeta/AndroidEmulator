@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const BACKUP_FIRST: &str = "The original is kept as a backup first.";
 /// Save disabled: a path only root can write on this device.
 pub const ROOT_ONLY: &str = "Only root can write here: use a Research device";
+/// Save disabled: the device stopped by itself while the file had edits.
+pub const DEVICE_STOPPED: &str = "The device stopped. Your edits are kept here until you close \
+     this file; Save is off until the device is running again.";
 /// Save disabled: the file is over the edit cap and opened in pages.
 pub const READ_ONLY: &str = "Read-only: files over 4 MiB can't be saved here";
 /// Save disabled: the file isn't open (still reading, or it failed).
@@ -85,16 +88,26 @@ fn file_name(path: &str) -> String {
     sanitize_line(name, false)
 }
 
-/// `2026-12-18 10:30:00 UTC`.
-fn made_text(t: OffsetDateTime) -> String {
+/// `2026-12-18 11:30:00`: a backup's time in the computer's local time,
+/// on a 24-hour clock.
+pub(super) fn made_text(t: OffsetDateTime) -> String {
+    made_text_with(t, aemu_platform::local_offset_secs)
+}
+
+/// [`made_text`] with `offset` giving the local offset in seconds at a
+/// Unix time.
+pub(super) fn made_text_with(t: OffsetDateTime, offset: impl Fn(i64) -> i32) -> String {
+    let unix = t.unix_timestamp();
+    let local = OffsetDateTime::from_unix_timestamp(unix.saturating_add(i64::from(offset(unix))))
+        .unwrap_or(t);
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
     )
 }
 
@@ -142,6 +155,9 @@ pub(super) struct SaveFlow {
     note: Option<String>,
     /// The device's file is to be read again (Reload, or a restore).
     pub(super) reload: bool,
+    /// The device stopped while the file had edits: they are kept, and
+    /// nothing is written until it runs again.
+    device_down: bool,
 }
 
 impl SaveFlow {
@@ -177,6 +193,9 @@ impl Viewer {
     /// Why nothing can be written to this file (Save and Restore), as the
     /// core would refuse it; `None` when a write can be tried.
     pub fn write_blocked(&self) -> Option<String> {
+        if self.save.device_down {
+            return Some(DEVICE_STOPPED.to_owned());
+        }
         if let Some(target) = self
             .facts
             .facts
@@ -192,6 +211,23 @@ impl Viewer {
         }
         save_needs_root(self.device_kind == DeviceKind::Research, &self.path)
             .then(|| ROOT_ONLY.to_owned())
+    }
+
+    /// The device stopped (`true`) or runs again (`false`): Save is off
+    /// while it is down; the edits stay.
+    pub fn set_device_down(&mut self, down: bool) {
+        self.save.device_down = down;
+        if down {
+            // Nothing can be written now; an open Save dialog closes (a
+            // save on its way still gets its answer).
+            self.save.dialog = None;
+            self.save.restore = None;
+        }
+    }
+
+    /// The device stopped while this file had edits.
+    pub fn is_device_down(&self) -> bool {
+        self.save.device_down
     }
 
     /// Why Save is disabled (the text's encoding is checked when Save is
@@ -309,15 +345,29 @@ impl Viewer {
         self.save.dialog = None;
         match pending.bytes {
             Some(bytes) => {
+                // The device has the saved bytes now: the next save is
+                // checked against them.
                 self.sha256 = Some(sha256.to_owned());
+                // Edits typed while it saved are not in them: they stay
+                // unsaved.
+                let unchanged = matches!(self.current_bytes(), Some(Ok(now)) if now == bytes);
                 if let State::Ready(r) = &mut self.state {
                     r.bytes = bytes;
-                    if let Some(ed) = r.editor.as_mut() {
-                        ed.mark_saved();
+                    if unchanged {
+                        if let Some(ed) = r.editor.as_mut() {
+                            ed.mark_saved();
+                        }
+                        r.hex.mark_saved();
                     }
-                    r.hex.mark_saved();
                 }
-                self.save.note = Some(format!("Saved on {}.", self.device_name));
+                self.save.note = Some(if unchanged {
+                    format!("Saved on {}.", self.device_name)
+                } else {
+                    format!(
+                        "Saved on {}. Edits made while it saved are not saved yet.",
+                        self.device_name
+                    )
+                });
             }
             None => {
                 self.save.restore = None;

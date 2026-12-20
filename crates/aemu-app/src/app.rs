@@ -270,11 +270,13 @@ impl QuitGate {
     }
 
     /// A choice in the unsaved-edit prompt; `save` gives the commands that
-    /// save a device's file. Returns whether the quit goes on now.
+    /// save a row's file, or `None` when that window's open file is no
+    /// longer the one the row names (nothing is written then, and the quit
+    /// stops with a note). Returns whether the quit goes on now.
     fn choose_edits(
         &mut self,
         choice: PromptChoice,
-        mut save: impl FnMut(&str) -> Vec<Command>,
+        mut save: impl FnMut(&EditRow) -> Option<Vec<Command>>,
         out: &mut Vec<Command>,
     ) -> bool {
         let Some(e) = &mut self.edits else {
@@ -283,9 +285,22 @@ impl QuitGate {
         match choice {
             PromptChoice::Save => {
                 if e.waiting.is_empty() && e.error.is_none() {
+                    let mut unnamed = vec![];
                     for r in &e.rows {
-                        e.waiting.insert(r.device.clone());
-                        out.extend(save(&r.device));
+                        match save(r) {
+                            Some(commands) => {
+                                e.waiting.insert(r.device.clone());
+                                out.extend(commands);
+                            }
+                            None => unnamed.push(edit_row_line(r)),
+                        }
+                    }
+                    if !unnamed.is_empty() {
+                        e.error = Some(format!(
+                            "Nothing was saved for {}: another file is open there now. \
+                             Cancel and quit again to be asked about it.",
+                            unnamed.join("; ")
+                        ));
                     }
                 }
                 false
@@ -327,10 +342,11 @@ impl QuitGate {
                 .filter(|r| failed.contains(&r.device))
                 .map(edit_row_line)
                 .collect();
-            e.error = Some(format!(
-                "Not saved: {}. Its window says why.",
-                names.join("; ")
-            ));
+            let failed = format!("Not saved: {}. Its window says why.", names.join("; "));
+            e.error = Some(match e.error.take() {
+                Some(earlier) => format!("{earlier} {failed}"),
+                None => failed,
+            });
         }
         if e.waiting.is_empty() && e.error.is_none() {
             self.edits = None;
@@ -894,12 +910,8 @@ impl App {
         };
         let mut out = vec![];
         let windows = &self.windows;
-        let save = |d: &str| {
-            windows
-                .get(d)
-                .map(|w| w.save_edit_now())
-                .unwrap_or_default()
-        };
+        // Only the file each row named is written.
+        let save = |r: &EditRow| windows.get(&r.device)?.save_edit_now(&r.path);
         let proceed = self.quit_gate.choose_edits(choice, save, &mut out);
         for command in out {
             self.send(command);
@@ -1663,11 +1675,11 @@ mod tests {
         let mut gate = QuitGate::default();
         gate.allows_edits(false, edit_row);
         let mut out = vec![];
-        let save = |d: &str| {
-            vec![Command::Tool {
-                id: d.to_owned(),
+        let save = |r: &EditRow| {
+            Some(vec![Command::Tool {
+                id: r.device.clone(),
                 cmd: aemu_core::ToolCommand::CancelTransfer,
-            }]
+            }])
         };
         assert!(!gate.choose_edits(PromptChoice::Save, save, &mut out));
         assert_eq!(out.len(), 1);
@@ -1684,10 +1696,36 @@ mod tests {
         // The workspaces' prompt cancelled: the next quit asks again.
         let mut gate = QuitGate::default();
         gate.allows_edits(false, edit_row);
-        gate.choose_edits(PromptChoice::Discard, |_| vec![], &mut vec![]);
+        gate.choose_edits(PromptChoice::Discard, |_| Some(vec![]), &mut vec![]);
         assert!(!gate.allows(false, || unsaved_rows(|_| unsaved(3), &links())));
         gate.choose(PromptChoice::Cancel, &mut vec![]);
         assert!(!gate.allows_edits(false, edit_row));
+    }
+
+    #[test]
+    fn save_and_quit_never_writes_unnamed_file() {
+        use crate::panels::viewer::save::EditSave;
+        let mut gate = QuitGate::default();
+        gate.allows_edits(false, edit_row);
+        // The window's open file is no longer the one named: it writes
+        // nothing, and the quit stops with a note.
+        let mut named = vec![];
+        let mut out = vec![];
+        let save = |r: &EditRow| {
+            named.push(r.path.clone());
+            None
+        };
+        assert!(!gate.choose_edits(PromptChoice::Save, save, &mut out));
+        assert_eq!(named, vec!["/sdcard/a.txt".to_owned()], "asked by path");
+        assert!(out.is_empty(), "{out:?}");
+        let e = gate.edits.as_ref().expect("still asking");
+        assert!(e.waiting.is_empty());
+        let note = e.error.as_deref().expect("a note");
+        assert!(note.contains("a.txt on Pixel 9: /sdcard/a.txt"), "{note}");
+        assert!(note.contains("Nothing was saved"), "{note}");
+        assert!(!gate.feed_edits(|_| EditSave::Clean), "no quit by itself");
+        // Quit anyway or Cancel.
+        assert!(!gate.choose_edits(PromptChoice::Cancel, |_| panic!("no save"), &mut out));
     }
 
     #[test]
