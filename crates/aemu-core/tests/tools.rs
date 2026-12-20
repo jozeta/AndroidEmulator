@@ -1211,7 +1211,7 @@ fn push_copies_files_into_the_folder_and_relists() {
     );
     let u = h.wait_tool(&id, any_update);
     assert!(
-        matches!(&u, ToolUpdate::Done(m) if m == "Copied 1 item(s) to /sdcard/"),
+        matches!(&u, ToolUpdate::Done(m) if m == "Uploaded 1 item(s) to /sdcard/"),
         "{u:?}"
     );
     let u = h.wait_tool(&id, any_update);

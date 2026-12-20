@@ -4218,6 +4218,20 @@ mod tests {
         ];
         let (out, _) = pass_in(&ctx, &w, events, 1.3, wide, None);
         assert!(!reaches_device(&out), "{out:?}");
+        // The Menu key and Shift+F10 open the row's menu, never the device.
+        let shift_f10 = egui::Event::Key {
+            key: egui::Key::F10,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Menu)], 1.31, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.32, wide, None);
+        let (out, _) = pass_in(&ctx, &w, vec![shift_f10], 1.33, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.34, wide, None);
         // ⌘L: the path field takes the keyboard; typing in it stays there.
         pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.4, wide, None);
         assert!(!w.take_library_shown(), "⌘L edits the path here");

@@ -1,8 +1,9 @@
 //! The Files list's own keys (plan decision 6), taken only while the list
 //! has the keyboard and no text field has it: ⌘A (Ctrl+A) chooses every
-//! item, F2 renames, Delete and ⌘⌫ (Ctrl+Backspace) ask to delete, and
-//! letters typed close together jump to the first name that starts with
-//! them. Each key taken is consumed, so none reaches the device.
+//! item, F2 renames, Delete and ⌘⌫ (Ctrl+Backspace) ask to delete, the
+//! Menu key and Shift+F10 open the selected row's menu, and letters typed
+//! close together jump to the first name that starts with them. Each key
+//! taken is consumed, so none reaches the device.
 
 use egui::{Event, InputState, Key, Modifiers};
 
@@ -12,6 +13,8 @@ pub struct ListKeys {
     pub select_all: bool,
     pub rename: bool,
     pub delete: bool,
+    /// The Menu key or Shift+F10: the selected row's menu.
+    pub menu: bool,
     /// Text typed this pass (for type-to-select).
     pub typed: String,
     /// The pass's time, in seconds.
@@ -36,6 +39,8 @@ pub fn take(input: &mut InputState) -> ListKeys {
     // ⌘⌫ before Backspace (Up) can take it.
     keys.delete = input.consume_key(cmd, Key::Backspace);
     keys.delete |= input.consume_key(Modifiers::NONE, Key::Delete);
+    keys.menu = input.consume_key(Modifiers::NONE, Key::Menu);
+    keys.menu |= input.consume_key(Modifiers::SHIFT, Key::F10);
     let typed = &mut keys.typed;
     input.events.retain(|e| match e {
         Event::Text(t) => {

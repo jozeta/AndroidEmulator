@@ -255,6 +255,9 @@ impl FilesView {
         if keys.delete {
             self.ask_delete(id, busy, out);
         }
+        if keys.menu {
+            self.menu_key = true;
+        }
     }
 
     /// Opens the inline rename of the selected entry (not ".."), or says
@@ -336,32 +339,11 @@ impl FilesView {
         slow
     }
 
-    /// The list part of the browser: a new folder's name, the folder's
-    /// notes and confirmations, the action bar and the table.
+    /// The list part of the browser: a new item's name, the folder's
+    /// notes and confirmations, the selection line, the table and how its
+    /// menus open.
     pub(super) fn list_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
-        if let Some(edit) = self.new_folder.as_mut() {
-            let mut answer = None;
-            ui.horizontal_wrapped(|ui| {
-                answer = edit.ui(ui, "Name of the new folder");
-            });
-            if edit.error {
-                muted(ui, BAD_NAME);
-            }
-            match answer {
-                Some(NameAnswer::Commit(name)) => {
-                    self.new_folder = None;
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd: ToolCommand::FileOp(FileOpRequest::NewFolder {
-                            parent: self.shown.clone(),
-                            name,
-                        }),
-                    });
-                }
-                Some(NameAnswer::Cancel) => self.new_folder = None,
-                None => {}
-            }
-        }
+        self.new_item_ui(ui, id, out);
         let Some(listing) = &self.listing else {
             if self.loading {
                 ui.horizontal(|ui| {
@@ -391,34 +373,6 @@ impl FilesView {
             if !self.has_dotdot() {
                 return;
             }
-        }
-        if let Some(name) = self.confirm_pull.clone() {
-            let mut answer = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    Label::new(format!(
-                        "Copy the whole folder {} to Downloads/AndroidEmulator? Its size is unknown, and it stops at 2 GiB.",
-                        truncate(&name, 40)
-                    ))
-                    .wrap(),
-                );
-                if ui.button("Pull").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
-            });
-            if let Some(yes) = answer {
-                self.confirm_pull = None;
-                if yes {
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd: ToolCommand::PullFolder(join(&self.shown, &name)),
-                    });
-                }
-            }
-            ui.add_space(4.0);
         }
         self.delete_question(ui, id, out);
         if let Some(edit) = self.rename.as_ref() {
@@ -454,17 +408,24 @@ impl FilesView {
             (ui.available_width() - MORE_STRIP).max(0.0),
             bar_width,
         );
-        let mut action = ui
-            .add_enabled_ui(!loading, |ui| {
-                self.action_bar(ui, busy, &sorts, &fit.visible)
-            })
-            .inner;
+        ui.add_enabled_ui(!loading, |ui| {
+            self.selection_line(ui, &sorts, &fit.visible);
+        });
+        let mut action = None;
         let total = self.row_count();
         // A text field with the keyboard (the inline rename) keeps Enter,
         // Escape and the arrows.
         let typing = ui.ctx().text_edit_focused();
+        // An open menu has the keyboard: Escape closes it (the list keeps
+        // the keyboard), its arrows are the menu's.
+        if self.menu.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.menu = None;
+        }
+        let menu_open = self.menu.is_some();
         let keys = ui.input_mut(|i| {
-            if loading || typing {
+            if loading || typing || menu_open {
                 Default::default()
             } else {
                 self.nav.take_keys(i, total, 8)
@@ -512,6 +473,12 @@ impl FilesView {
         let on: Vec<FileSort> = self.extra.clone();
         let mut toggled: Vec<FileSort> = Vec::new();
         let mut cell_action = None;
+        // The row whose "⋯" was clicked, and where the selected row is (the
+        // Menu key's menu opens there).
+        let mut dots_clicked: Option<(usize, Rect)> = None;
+        let mut dots: Vec<(usize, Rect)> = Vec::new();
+        let cursor = self.nav.selected;
+        let mut cursor_rect: Option<Rect> = None;
         let t = {
             let mut header_menu = |ui: &mut Ui| {
                 if let Some(s) = columns_menu(ui, &on) {
@@ -528,22 +495,38 @@ impl FilesView {
                             let Some(&what) = sorts.get(col) else {
                                 return;
                             };
-                            if off == 1 && row == 0 {
-                                dotdot_cell(ui, what);
+                            let mut fill = |ui: &mut Ui| {
+                                if off == 1 && row == 0 {
+                                    dotdot_cell(ui, what);
+                                    return;
+                                }
+                                let Some(entry) = row
+                                    .checked_sub(off)
+                                    .and_then(|p| order.get(p))
+                                    .and_then(|&i| listing.entries.get(i))
+                                else {
+                                    return;
+                                };
+                                let marking = (&mut *marks, &*hl);
+                                if let Some(a) =
+                                    entry_cell(ui, entry, what, folder, busy, rename, marking)
+                                {
+                                    cell_action = Some(a);
+                                }
+                            };
+                            if what != FileSort::Name {
+                                fill(ui);
                                 return;
                             }
-                            let Some(entry) = row
-                                .checked_sub(off)
-                                .and_then(|p| order.get(p))
-                                .and_then(|&i| listing.entries.get(i))
-                            else {
-                                return;
-                            };
-                            let marking = (&mut *marks, &*hl);
-                            if let Some(a) =
-                                entry_cell(ui, entry, what, folder, busy, rename, marking)
-                            {
-                                cell_action = Some(a);
+                            if cursor == Some(row) {
+                                cursor_rect = Some(ui.max_rect());
+                            }
+                            // The row's visible "⋯" at the cell's end (the
+                            // same menu as a right click).
+                            let button = with_dots(ui, fill);
+                            dots.push((row, button.rect));
+                            if button.clicked() {
+                                dots_clicked = Some((row, button.rect));
                             }
                         },
                         |_, _| None::<String>,
@@ -598,11 +581,42 @@ impl FilesView {
                 self.begin_rename(busy);
             }
         }
+        // The menus: a right click on a row or on the empty list, a row's
+        // "⋯", or the Menu key (Shift+F10) on the selected row.
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        // Only a click on this layer: not one on a menu or window above it.
+        let on_list = pointer.is_some_and(|p| ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+        let empty_right_click = !loading
+            && t.secondary_clicked.is_none()
+            && t.hovered
+            && on_list
+            && ui.input(|i| i.pointer.secondary_clicked());
+        if !loading {
+            if let Some(row) = t.secondary_clicked {
+                let at = pointer.unwrap_or(t.rect.left_top());
+                self.open_row_menu(row, at);
+            } else if empty_right_click {
+                let at = pointer.unwrap_or(t.rect.left_top());
+                self.open_menu(super::menus::MenuTarget::Here, at);
+            } else if let Some((row, rect)) = dots_clicked {
+                self.open_row_menu(row, rect.left_bottom());
+            }
+        }
+        if std::mem::take(&mut self.menu_key) {
+            let at = cursor_rect.map_or(t.rect.left_top(), |r| r.left_bottom());
+            match self.nav.selected {
+                Some(row) => self.open_row_menu(row, at),
+                None => self.open_menu(super::menus::MenuTarget::Here, at),
+            }
+        }
         focus_ring(ui, t.rect, self.nav.focused && !loading);
         #[cfg(test)]
         {
             self.last_table = Some(t);
+            self.row_dots = dots;
         }
+        #[cfg(not(test))]
+        let _ = dots;
         if let Some(RowAction::CopyPath(name)) = &action {
             ui.ctx().copy_text(join(&self.shown, name));
         } else if let Some(action) = action {
@@ -789,6 +803,24 @@ pub(super) fn dropped_text(
         .map(|(_, s)| cell_text(entry, *s))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A Name cell with the row's "⋯" button at its right end: the button is
+/// drawn first, and `fill` gets the room left of it. Returns the button.
+fn with_dots(ui: &mut Ui, fill: impl FnOnce(&mut Ui)) -> egui::Response {
+    let height = ui.available_height();
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let button = ui
+            .scope(|ui| {
+                ui.spacing_mut().interact_size.y = height;
+                ui.spacing_mut().button_padding.y = 0.0;
+                ui.add(Button::new("⋯").frame(false))
+            })
+            .inner;
+        ui.with_layout(Layout::left_to_right(Align::Center), fill);
+        button
+    })
+    .inner
 }
 
 /// Fills one cell of the ".." row: the folder icon and "..", and its kind.

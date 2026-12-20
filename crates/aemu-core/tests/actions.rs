@@ -270,7 +270,7 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
     );
     let u = h.wait_tool(&id, any_update);
     assert!(
-        matches!(&u, ToolUpdate::Done(m) if m.contains("Removed the partly copied /sdcard/big.bin")),
+        matches!(&u, ToolUpdate::Done(m) if m.contains("Removed the partly uploaded /sdcard/big.bin")),
         "{u:?}"
     );
     assert!(

@@ -1,16 +1,19 @@
-//! The Files tab: browse the device's folders, pull a file or folder to the
-//! exports folder, push files from the computer. File names and link
+//! The Files tab: browse the device's folders, download files and folders
+//! to this computer, upload files to the device. File names and link
 //! targets come from the device: plain, truncated labels only.
 //!
 //! Laid out like a desktop file browser: a toolbar (the breadcrumb path
 //! bar, Refresh, the name filter and the "⋯" folder menu), the places
 //! beside the list ([`places`]), and a status bar under it ([`status`]).
+//! What can be done with an item or the folder is in the row and folder
+//! menus ([`menus`]): a right click, a row's "⋯", or the Menu key.
 //! The history is on the keyboard and the mouse's back and forward buttons
 //! only.
 
 mod keys;
 pub mod kinds;
 mod list;
+mod menus;
 mod pathbar;
 
 #[cfg(test)]
@@ -88,7 +91,7 @@ const NAME_FIELD_LIMIT: usize = 255;
 const PLAIN_NAME_NOTE: &str =
     "Characters that don't show were left out of the name; a new name can't hold them.";
 const BAD_NAME: &str = "Use a name without / or control characters, up to 255 bytes.";
-/// The hover text of a disabled Delete or Rename on a protected path.
+/// Why Delete and Rename are off on a protected path (shown under them).
 const PROTECTED: &str = "Outside app and user storage — use the Shell tab for system files";
 /// Most characters of a path typed into the path field.
 const PATH_LIMIT: usize = 4096;
@@ -227,9 +230,6 @@ pub struct FilesView {
     pub listing: Option<DirListing>,
     /// A `ListFiles` is on its way.
     pub loading: bool,
-    /// A folder (a name in the folder on show) waiting for the user to
-    /// confirm its Pull: its size is unknown.
-    pub confirm_pull: Option<String>,
     /// An item (a name in the folder on show, and its kind) waiting for the
     /// user to confirm its deletion.
     pub confirm_delete: Option<Vec<(String, FileKind)>>,
@@ -238,8 +238,20 @@ pub struct FilesView {
     resolved: Option<(String, String)>,
     /// The item being renamed in its row.
     rename: Option<NameEdit>,
-    /// The name being typed for a new folder in the folder on show.
-    new_folder: Option<NameEdit>,
+    /// The name being typed for a new file or folder.
+    new_item: Option<menus::NewItem>,
+    /// The row or folder menu on show.
+    menu: Option<menus::OpenMenu>,
+    /// Counts the menus opened (each is a new popup).
+    menu_seq: u64,
+    /// The Menu key or Shift+F10 asked for the selected row's menu.
+    menu_key: bool,
+    /// The items of the menu drawn in the last pass (tests click them).
+    #[cfg(test)]
+    pub menu_items: crate::panels::menu::MenuLog,
+    /// Where each row's "⋯" button was drawn (tests click them).
+    #[cfg(test)]
+    pub row_dots: Vec<(usize, Rect)>,
     /// The optional columns on show (in `FileSort::OPTIONAL` order).
     extra: Vec<FileSort>,
     /// The letters typed for type-to-select.
@@ -315,9 +327,6 @@ pub struct FilesView {
     /// The table of the last pass (tests look at it).
     #[cfg(test)]
     pub last_table: Option<table::TableOut>,
-    /// Where the action bar's buttons were drawn (tests click them).
-    #[cfg(test)]
-    pub bar: Vec<(&'static str, egui::Rect)>,
     /// Where the header's "⋯" column button was drawn (tests click it).
     #[cfg(test)]
     pub header_more: Option<egui::Rect>,
@@ -474,10 +483,10 @@ impl FilesView {
         self.path.clone_from(&path);
         self.loading = true;
         self.started = true;
-        self.confirm_pull = None;
         self.confirm_delete = None;
         self.rename = None;
-        self.new_folder = None;
+        self.new_item = None;
+        self.menu = None;
         self.list_note = None;
         self.last_click = None;
         out.push(Command::Tool {
@@ -704,23 +713,9 @@ impl FilesView {
                 }
             }
             RowAction::View(name) => self.view(id, &name, out),
-            RowAction::Pull(name, FileKind::Dir) => self.confirm_pull = Some(name),
-            RowAction::Pull(name, _) => out.push(Command::Tool {
-                id: id.to_string(),
-                cmd: ToolCommand::Pull(join(&self.shown, &name)),
-            }),
             RowAction::Rename(name) => {
                 self.confirm_delete = None;
                 self.rename = Some(NameEdit::renaming(&name));
-            }
-            RowAction::Delete(name, kind) => {
-                self.rename = None;
-                self.resolved = None;
-                out.push(Command::Tool {
-                    id: id.to_string(),
-                    cmd: ToolCommand::ResolveItem(join(&self.shown, &name)),
-                });
-                self.confirm_delete = Some(vec![(name, kind)]);
             }
             RowAction::RenameTo(new_name) => {
                 // A name already in the folder is refused before anything
@@ -793,7 +788,12 @@ impl FilesView {
 
     /// Opens `path` in the viewer at once.
     fn open_viewer(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
-        let mut v = Viewer::open(id, path, OpenAs::Auto, None, &self.builds, out);
+        self.open_viewer_as(id, path, OpenAs::Auto, out);
+    }
+
+    /// Opens `path` in the viewer at once, in the view `how`.
+    fn open_viewer_as(&mut self, id: &str, path: String, how: OpenAs, out: &mut Vec<Command>) {
+        let mut v = Viewer::open(id, path, how, None, &self.builds, out);
         v.set_device(
             &self.device_name,
             self.device_kind.unwrap_or(DeviceKind::Research),
@@ -1310,7 +1310,6 @@ impl FilesView {
         if keys.edit_path {
             self.begin_path_edit();
         }
-        let (mut back_now, mut forward_now) = (false, false);
         let bar = self.toolbar(ui, id, busy);
         if bar.refresh {
             target = Some(self.path.clone());
@@ -1321,18 +1320,8 @@ impl FilesView {
         if bar.path.refused.is_some() {
             self.path_refused = bar.path.refused;
         }
-        match bar.menu {
-            Some(FolderAction::NewFolder) => {
-                self.confirm_delete = None;
-                self.rename = None;
-                self.new_folder = Some(NameEdit::default());
-            }
-            Some(FolderAction::Upload(remote_dir)) => *pick = Some(Pick::Push { remote_dir }),
-            Some(FolderAction::Find) => self.find.open = true,
-            Some(FolderAction::Back) => back_now = true,
-            Some(FolderAction::Forward) => forward_now = true,
-            Some(FolderAction::Row(action)) => self.apply(id, action, out),
-            None => {}
+        if let Some(at) = bar.menu {
+            self.open_menu(menus::MenuTarget::Here, at);
         }
         if let Some(reason) = self.path_refused {
             muted(ui, reason);
@@ -1400,14 +1389,17 @@ impl FilesView {
             }
             main.add_space(4.0);
         }
-        if keys.back || back_now {
+        if keys.back {
             self.go_back(id, out);
-        } else if keys.forward || forward_now {
+        } else if keys.forward {
             self.go_forward(id, out);
         } else if let Some(next) = target {
             self.go(id, next, out);
         }
         self.list_ui(&mut main, id, busy, out);
+        if let Some(action) = self.menu_ui(ui, busy) {
+            self.apply_menu(ui.ctx(), id, action, busy, pick, out);
+        }
         let status_rect = Rect::from_min_max(pos2(body.left(), list_bottom), body.max);
         let mut status_ui = ui.new_child(
             UiBuilder::new()
@@ -1433,7 +1425,7 @@ impl FilesView {
                     (ui.available_width() - FILTER_WIDTH - menu_width - 2.0 * gap).max(80.0);
                 t.path = self.path_bar(ui, id, path_width);
                 self.filter_field(ui, id, FILTER_WIDTH);
-                t.menu = self.folder_menu(ui, busy);
+                t.menu = folder_button(ui);
                 if pushing {
                     ui.spinner();
                 }
@@ -1445,7 +1437,7 @@ impl FilesView {
                 t.refresh = ui.button("Refresh").clicked();
                 let filter_width = (ui.available_width() - menu_width - gap).max(60.0);
                 self.filter_field(ui, id, filter_width);
-                t.menu = self.folder_menu(ui, busy);
+                t.menu = folder_button(ui);
                 if pushing {
                     ui.spinner();
                 }
@@ -1470,203 +1462,35 @@ impl FilesView {
         }
     }
 
-    /// The "⋯" folder menu. Until the row and folder menus replace it, it
-    /// holds what left the toolbar: Back, Forward, New folder, Upload…,
-    /// Find in this folder, and Compare for the selected file (the extra
-    /// columns are in the header's menu). A
-    /// disabled item says why in small text under it.
-    fn folder_menu(&mut self, ui: &mut Ui, busy: &Busy) -> Option<FolderAction> {
-        let mut action = None;
-        let can_create = self.listing.is_some() && !self.loading;
-        let pushing = busy.is(aemu_core::PUSH_KEY);
-        let upload_to = self.push_folder().filter(|_| !pushing);
-        let selected = self.selected_entry().cloned();
-        let folder = self.shown.clone();
-        let mark = self.compare_mark.clone();
-        let (can_back, can_forward) = (self.can_go_back(), self.can_go_forward());
-        ui.menu_button("⋯", |ui| {
-            // The history's only visible way (the keys and mouse buttons
-            // are the others): keep it when the folder menu replaces this.
-            for (label, keys, enabled, item, none) in [
-                (
-                    "Back",
-                    crate::shortcuts::files_back_keys(),
-                    can_back,
-                    FolderAction::Back,
-                    "No folder before this one yet.",
-                ),
-                (
-                    "Forward",
-                    crate::shortcuts::files_forward_keys(),
-                    can_forward,
-                    FolderAction::Forward,
-                    "Nothing to go forward to.",
-                ),
-            ] {
-                if ui
-                    .add_enabled(enabled, Button::new(label).shortcut_text(keys))
-                    .clicked()
-                {
-                    action = Some(item);
-                    ui.close();
-                }
-                if !enabled {
-                    muted(ui, none);
-                }
-            }
-            ui.separator();
-            if ui
-                .add_enabled(can_create, Button::new("New folder"))
-                .clicked()
-            {
-                action = Some(FolderAction::NewFolder);
-                ui.close();
-            }
-            if !can_create {
-                muted(ui, OPEN_A_FOLDER);
-            }
-            let upload = ui.add_enabled(upload_to.is_some(), Button::new("Upload…"));
-            if let Some(dir) = upload_to.clone()
-                && upload.clicked()
-            {
-                action = Some(FolderAction::Upload(dir));
-                ui.close();
-            }
-            if pushing {
-                muted(ui, "Uploading…");
-            } else if upload_to.is_none() {
-                muted(ui, OPEN_A_FOLDER);
-            }
-            if ui.button("Find in this folder").clicked() {
-                action = Some(FolderAction::Find);
-                ui.close();
-            }
-            ui.separator();
-            match &selected {
-                Some(entry) => {
-                    if let Some(a) = compare_items(ui, &folder, entry, mark.as_deref()) {
-                        action = Some(FolderAction::Row(a));
-                    }
-                }
-                None => muted(ui, "Select a file to compare it."),
-            }
-        });
-        action
-    }
-
-    /// The buttons for the selected item: Open or View, Pull, Rename,
-    /// Delete, and a menu with Copy path. Delete only asks.
-    fn action_bar(
-        &mut self,
-        ui: &mut Ui,
-        busy: &Busy,
-        sorts: &[FileSort],
-        visible: &[usize],
-    ) -> Option<RowAction> {
+    /// The line above the table: what a narrow table leaves out of the
+    /// selected item, or where its actions are when nothing is selected.
+    fn selection_line(&mut self, ui: &mut Ui, sorts: &[FileSort], visible: &[usize]) {
+        // What the table leaves out of the selected item in a narrow panel;
+        // else where the actions are. Always one line, so the rows don't
+        // move when the selection changes.
+        let detail = self
+            .selected_entry()
+            .and_then(|entry| list::dropped_text(entry, sorts, visible));
+        let text = detail
+            .clone()
+            .unwrap_or_else(|| menus::MENU_HINT.to_owned());
+        ui.add(
+            Label::new(RichText::new(text).color(crate::theme::palette_of(ui).muted)).truncate(),
+        );
         #[cfg(test)]
         {
-            self.bar.clear();
-            self.bar_detail = None;
-        }
-        let Some(entry) = self.selected_entry().cloned() else {
-            muted(ui, "Select an item to open, pull, rename or delete it.");
-            return None;
-        };
-        let folder = self.shown.as_str();
-        let plain = is_usable(&entry);
-        let pulling = busy.is(&aemu_core::keys::pull(&join(folder, &entry.name)));
-        let changing = busy.is(&file_op_key(folder, &entry.name));
-        let state = item_state(&entry, folder, busy);
-        let pullable = plain && entry.kind != FileKind::Other && !pulling;
-        let mut action = None;
-        #[cfg(test)]
-        let mut bar: Vec<(&'static str, egui::Rect)> = Vec::new();
-        ui.horizontal(|ui| {
-            let (label, open) = match entry.kind {
-                FileKind::File => ("View", RowAction::View(entry.name.clone())),
-                _ => ("Open", RowAction::Open(entry.name.clone())),
-            };
-            let can_open = plain && entry.kind != FileKind::Other;
-            let button = ui.add_enabled(can_open, Button::new(label));
-            #[cfg(test)]
-            bar.push((label, button.rect));
-            let button = if entry.kind == FileKind::Other {
-                button.on_disabled_hover_text("This kind of item can't be opened.")
-            } else {
-                button.on_disabled_hover_text(UNUSABLE_NAME)
-            };
-            if button.clicked() {
-                action = Some(open);
-            }
-            let pull = ui.add_enabled(pullable, Button::new("Pull"));
-            #[cfg(test)]
-            bar.push(("Pull", pull.rect));
-            let pull = if entry.kind == FileKind::Dir {
-                pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
-            } else {
-                pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
-            };
-            let pull =
-                pull.on_disabled_hover_text(if pulling { "Copying…" } else { UNUSABLE_NAME });
-            if pull.clicked() {
-                action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
-            }
-            for (label, name) in [("Rename…", "Rename"), ("Delete…", "Delete")] {
-                let button = ui.add_enabled(state.is_ok(), Button::new(label));
-                #[cfg(test)]
-                bar.push((name, button.rect));
-                if let Err(reason) = state {
-                    button.clone().on_disabled_hover_text(reason);
-                }
-                if button.clicked() {
-                    action = Some(if name == "Rename" {
-                        RowAction::Rename(entry.name.clone())
-                    } else {
-                        RowAction::Delete(entry.name.clone(), entry.kind)
-                    });
-                }
-            }
-            ui.menu_button("…", |ui| {
-                if ui
-                    .add_enabled(copy_path_allowed(folder, &entry), Button::new("Copy path"))
-                    .on_disabled_hover_text(UNUSABLE_PATH)
-                    .clicked()
-                {
-                    action = Some(RowAction::CopyPath(entry.name.clone()));
-                    ui.close();
-                }
-                if let Some(a) = compare_items(ui, folder, &entry, self.compare_mark.as_deref()) {
-                    action = Some(a);
-                }
-            })
-            .response
-            .on_hover_text("More: copy the path, mark files for Compare");
-            if pulling || changing {
-                ui.spinner();
-            }
-            ui.add(
-                Label::new(
-                    RichText::new(truncate(&entry.display_name, NAME_LIMIT))
-                        .color(crate::theme::palette_of(ui).muted),
-                )
-                .truncate(),
-            );
-        });
-        // What the table leaves out of a narrow panel, under the buttons.
-        let detail = list::dropped_text(&entry, sorts, visible);
-        if let Some(detail) = &detail {
-            ui.add(
-                Label::new(RichText::new(detail).color(crate::theme::palette_of(ui).muted))
-                    .truncate(),
-            );
-        }
-        #[cfg(test)]
-        {
-            self.bar = bar;
             self.bar_detail = detail;
         }
-        action
+        #[cfg(not(test))]
+        let _ = detail;
     }
+}
+
+/// The "⋯" folder-menu button beside the path bar: where the menu opens
+/// when it was clicked.
+fn folder_button(ui: &mut Ui) -> Option<egui::Pos2> {
+    let b = ui.button("⋯");
+    b.clicked().then(|| b.rect.left_bottom())
 }
 
 /// The keys and mouse buttons of one pass of the browser.
@@ -1686,65 +1510,8 @@ struct BrowserKeys {
 struct ToolbarOut {
     path: pathbar::PathBarOut,
     refresh: bool,
-    menu: Option<FolderAction>,
-}
-
-/// An item of the "⋯" folder menu.
-enum FolderAction {
-    /// Back and Forward through the folders visited.
-    Back,
-    Forward,
-    NewFolder,
-    /// Upload files into this folder (the file picker asks which).
-    Upload(String),
-    /// Show the Find section.
-    Find,
-    /// Compare's items, for the selected file.
-    Row(RowAction),
-}
-
-/// "Mark for Compare" and "Compare with the marked file" for `entry` of
-/// `folder`, with what is marked (and why an item is off) in small text.
-fn compare_items(
-    ui: &mut Ui,
-    folder: &str,
-    entry: &FileEntry,
-    mark: Option<&str>,
-) -> Option<RowAction> {
-    let mut action = None;
-    let this = join(folder, &entry.name);
-    let markable = is_usable(entry) && entry.kind == FileKind::File;
-    if ui
-        .add_enabled(markable, Button::new("Mark for Compare"))
-        .clicked()
-    {
-        action = Some(RowAction::MarkCompare(entry.name.clone()));
-        ui.close();
-    }
-    match mark {
-        Some(mark) if mark != this => {
-            if ui
-                .add_enabled(markable, Button::new("Compare with the marked file"))
-                .clicked()
-            {
-                action = Some(RowAction::CompareMarked(entry.name.clone()));
-                ui.close();
-            }
-            muted(
-                ui,
-                format!(
-                    "Marked: {}",
-                    aemu_core::sanitize_line(&truncate(mark, 80), false)
-                ),
-            );
-        }
-        Some(_) => muted(ui, "This is the marked file: mark another to compare"),
-        None => muted(ui, "Mark a file, then pick another to compare them"),
-    }
-    if !markable {
-        muted(ui, "Only regular files can be compared");
-    }
-    action
+    /// The "⋯" button was clicked: the folder menu opens here.
+    menu: Option<egui::Pos2>,
 }
 
 /// What opening an entry does: a folder or link opens, a file shows in the
@@ -1766,13 +1533,10 @@ enum RowAction {
     Up,
     /// Show the file's contents.
     View(String),
-    Pull(String, FileKind),
     /// Start renaming (the inline field opens).
     Rename(String),
     /// The inline field was confirmed with this new name.
     RenameTo(String),
-    /// Ask whether to delete.
-    Delete(String, FileKind),
     CopyPath(String),
     /// Mark the file as the left side of a Compare.
     MarkCompare(String),
@@ -1977,7 +1741,7 @@ fn is_hidden(entry: &FileEntry) -> bool {
     entry.display_name.starts_with('.')
 }
 
-/// Why Open and Pull are disabled for a name that isn't usable.
+/// Why Open and Download are disabled for a name that isn't usable.
 const UNUSABLE_NAME: &str =
     "The device's name for this item can't be read reliably, so it can't be opened or copied";
 
@@ -1985,7 +1749,7 @@ const UNUSABLE_NAME: &str =
 /// copy wouldn't be what the screen says.
 const UNUSABLE_PATH: &str = "This path holds characters that don't show (invisible or direction-control), so it isn't copied";
 
-/// Whether Open and Pull may build a device path from the entry's name: the
+/// Whether Open and Download may build a device path from the entry's name: the
 /// name must be one plain path part and certain (see `FileEntry::exact`).
 fn is_usable(entry: &FileEntry) -> bool {
     entry.exact && is_plain_name(&entry.name)
@@ -2130,12 +1894,17 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_pull_needs_confirming_and_navigating_cancels_it() {
+    fn navigating_closes_the_menu_and_the_name_row() {
         let mut v = FilesView::default();
         v.go("d", "/sdcard".into(), &mut vec![]);
-        v.confirm_pull = Some("DCIM".into());
+        v.open_menu(menus::MenuTarget::Here, egui::Pos2::ZERO);
+        v.new_item = Some(menus::NewItem {
+            kind: menus::NewKind::Folder,
+            parent: "/sdcard".into(),
+            edit: NameEdit::default(),
+        });
         v.go("d", "/sdcard/DCIM".into(), &mut vec![]);
-        assert!(v.confirm_pull.is_none());
+        assert!(v.menu.is_none() && v.new_item.is_none());
     }
 
     #[test]
@@ -2239,7 +2008,7 @@ mod tests {
         e.display_name = "ab".into();
         assert_eq!(name_text(&e), "ab");
         assert!(is_plain_name(&e.name));
-        // Open and Pull join the raw name onto the folder.
+        // Open and Download join the raw name onto the folder.
         assert_eq!(join("/sdcard", &e.name), "/sdcard/a\u{200b}b");
     }
 
@@ -2586,48 +2355,22 @@ mod tests {
         assert_eq!(v.shown_names()[..2], ["alpha", "Zeta"], "folders first");
     }
 
+    /// The buttons above the table moved into the menus (Pull is gone):
+    /// the line says where the actions are, or what a narrow table leaves
+    /// out of the selected item (always one line: the rows stay put).
     #[test]
-    fn the_files_action_bar_acts_on_the_selected_row() {
+    fn the_line_above_the_table_points_to_the_menus() {
         let mut v = mixed_view();
         let ctx = settled(&mut v);
-        assert!(v.bar.is_empty(), "nothing selected: no buttons");
+        let texts = texts_of(&ctx, &mut v);
+        place_of(&texts, menus::MENU_HINT);
         // Row 4 is b.txt (".." first, folders first, then by name).
-        let row = v
-            .last_table
-            .as_ref()
-            .expect("table")
-            .cells
-            .iter()
-            .find(|(r, c, _)| *r == 4 && *c == FileSort::Modified.column())
-            .map(|(_, _, rect)| *rect)
-            .expect("row 4");
-        click(&ctx, &mut v, row.center());
-        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
-        pass(&ctx, &mut v, vec![]);
-        let button = |v: &FilesView, name: &str| {
-            v.bar
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, r)| *r)
-                .unwrap_or_else(|| panic!("{name} in {:?}", v.bar))
-        };
-        let pull = button(&v, "Pull").center();
-        let out = click(&ctx, &mut v, pull);
-        assert!(
-            matches!(tools_of(&out)[..], [ToolCommand::Pull(p)] if p == "/sdcard/b.txt"),
-            "{out:?}"
-        );
-        pass(&ctx, &mut v, vec![]);
-        let delete = button(&v, "Delete").center();
-        let out = click(&ctx, &mut v, delete);
-        assert!(
-            matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/b.txt"),
-            "only asks: {out:?}"
-        );
-        assert_eq!(
-            v.confirm_delete,
-            Some(vec![("b.txt".into(), FileKind::File)])
-        );
+        v.nav.click(4, egui::Modifiers::NONE);
+        let texts = texts_of(&ctx, &mut v);
+        place_of(&texts, menus::MENU_HINT);
+        for gone in ["Pull", "View", "Rename…", "Delete…"] {
+            assert!(texts.iter().all(|(t, _)| t != gone), "{gone:?} is drawn");
+        }
     }
 
     #[test]
@@ -2747,11 +2490,9 @@ mod tests {
         // Choosing Delete only asks: no command goes out until it is confirmed.
         let mut v = shown_view(&["a b"]);
         let mut out = vec![];
-        v.apply(
-            "d",
-            RowAction::Delete("a b".into(), FileKind::File),
-            &mut out,
-        );
+        // Row 1 ("..", then "a b").
+        v.nav.click(1, egui::Modifiers::NONE);
+        v.ask_delete("d", &Busy::default(), &mut out);
         assert!(
             matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/a b"),
             "only the check of the place goes out: {out:?}"
@@ -3635,17 +3376,22 @@ mod tests {
         assert_eq!(listed(&out), ["/sdcard/a"]);
     }
 
-    /// Until the row and folder menus come, the "⋯" button holds what left
-    /// the toolbar: New folder, Upload, Find and Compare (the extra columns
-    /// moved to the header's menu).
+    /// The "⋯" folder menu holds what left the toolbar (New folder…,
+    /// Upload…, Search in this folder…), and a file's menu holds Compare's
+    /// mark pair (the extra columns moved to the header's menu).
     #[test]
     fn folder_menu_keeps_the_moved_actions_reachable() {
         let mut v = mixed_view();
         let ctx = settled(&mut v);
         click_text(&ctx, &mut v, "⋯");
-        let (_, _) = click_text(&ctx, &mut v, "New folder");
-        assert!(v.new_folder.is_some(), "New folder asks for a name");
-        v.new_folder = None;
+        let (_, _) = click_text(&ctx, &mut v, "New folder…");
+        assert!(
+            v.new_item
+                .as_ref()
+                .is_some_and(|n| n.kind == menus::NewKind::Folder && n.parent == "/sdcard"),
+            "New folder… asks for a name"
+        );
+        v.new_item = None;
         click_text(&ctx, &mut v, "⋯");
         let (_, pick) = click_text(&ctx, &mut v, "Upload…");
         assert!(
@@ -3653,16 +3399,26 @@ mod tests {
             "{pick:?}"
         );
         click_text(&ctx, &mut v, "⋯");
-        click_text(&ctx, &mut v, "Find in this folder");
+        click_text(&ctx, &mut v, "Search in this folder…");
         assert!(v.find.open);
         pass(&ctx, &mut v, vec![]);
         let texts = texts_of(&ctx, &mut v);
         assert!(texts.iter().any(|(t, _)| t == "Modified in the last"));
-        // Compare acts on the selected file (row 4: ".." comes first).
+        // Compare's mark pair is in a file's menu (row 4: ".." comes first).
         v.nav.click(4, egui::Modifiers::NONE);
+        v.open_row_menu(4, egui::pos2(100.0, 100.0));
         pass(&ctx, &mut v, vec![]);
-        click_text(&ctx, &mut v, "⋯");
         click_text(&ctx, &mut v, "Mark for Compare");
         assert_eq!(v.compare_mark.as_deref(), Some("/sdcard/b.txt"));
+        v.open_row_menu(3, egui::pos2(100.0, 100.0));
+        pass(&ctx, &mut v, vec![]);
+        let (out, _) = click_text(&ctx, &mut v, "Compare with the marked file");
+        assert_eq!(v.viewer.as_ref().map(|x| x.path()), Some("/sdcard/b.txt"));
+        assert!(
+            tools_of(&out)
+                .iter()
+                .any(|c| matches!(c, ToolCommand::ReadFile { path } if path == "/sdcard/a.log")),
+            "{out:?}"
+        );
     }
 }

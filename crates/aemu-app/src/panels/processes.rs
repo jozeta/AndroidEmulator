@@ -6,6 +6,9 @@
 use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
+#[cfg(test)]
+use super::menu::MenuItem;
+use super::menu::{MenuLog, menu_item, small_note};
 use super::table::{self, Col, Spec, mono};
 use super::{Busy, focus_ring};
 use crate::widgets::{muted, truncate};
@@ -503,70 +506,12 @@ struct MenuFacts {
     stopping: bool,
 }
 
-/// One item of a row's menu as drawn (tests click them): its label, where,
-/// whether enabled, and the reason shown when it is not.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub struct MenuItem {
-    pub label: &'static str,
-    pub rect: egui::Rect,
-    pub enabled: bool,
-    pub reason: Option<&'static str>,
-}
-
-/// Draws one menu item; returns whether it was clicked (and closes the
-/// menu then). A disabled item says why in small text under it.
-fn menu_item(
-    ui: &mut Ui,
-    label: &'static str,
-    allowed: Result<(), &'static str>,
-    #[cfg(test)] items: &mut Vec<MenuItem>,
-) -> bool {
-    let b = ui.add_enabled(allowed.is_ok(), Button::new(label));
-    #[cfg(test)]
-    items.push(MenuItem {
-        label,
-        rect: b.rect,
-        enabled: allowed.is_ok(),
-        reason: allowed.err(),
-    });
-    let clicked = match allowed {
-        Err(reason) => {
-            b.on_disabled_hover_text(reason);
-            // Shown, not only on hover.
-            small_note(ui, reason);
-            false
-        }
-        Ok(()) => b.clicked(),
-    };
-    if clicked {
-        ui.close();
-    }
-    clicked
-}
-
-/// A reason in small muted text, under what it explains.
-fn small_note(ui: &mut Ui, text: &str) {
-    let color = crate::theme::palette_of(ui).muted;
-    ui.add(Label::new(RichText::new(text).small().color(color)).wrap());
-}
-
 /// A row's context menu; returns the item picked.
-fn row_menu(
-    ui: &mut Ui,
-    f: &MenuFacts,
-    #[cfg(test)] items: &mut Vec<MenuItem>,
-) -> Option<MenuAction> {
+fn row_menu(ui: &mut Ui, f: &MenuFacts, items: &mut MenuLog) -> Option<MenuAction> {
     let mut picked = None;
     let mut item = |ui: &mut Ui, label, allowed: Result<(), &'static str>, action| {
         let allowed = if f.ended { Err(PROCESS_ENDED) } else { allowed };
-        if menu_item(
-            ui,
-            label,
-            allowed,
-            #[cfg(test)]
-            items,
-        ) {
+        if menu_item(ui, label, allowed, items) {
             picked = Some(action);
         }
     };
@@ -1851,8 +1796,7 @@ impl ProcessesView {
         let fresh = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
         let menu_for = self.menu_for.clone();
         let mut opened: Option<(usize, u32, String)> = None;
-        #[cfg(test)]
-        let mut items = Vec::new();
+        let mut items = MenuLog::default();
         let mut menu = |ui: &mut Ui, row: usize| {
             let target = match &menu_for {
                 Some((r, pid, name)) if *r == row && !fresh => Some((*pid, name.clone())),
@@ -1878,12 +1822,7 @@ impl ProcessesView {
                 killing: busy.is(&aemu_core::keys::kill(pid)),
                 stopping: app_package(&name).is_some_and(|a| busy.is(&aemu_core::keys::app(a))),
             };
-            if let Some(action) = row_menu(
-                ui,
-                &facts,
-                #[cfg(test)]
-                &mut items,
-            ) {
+            if let Some(action) = row_menu(ui, &facts, &mut items) {
                 picked = Some((pid, action));
             }
             opened = Some((row, pid, name));

@@ -129,6 +129,7 @@ pub fn files_rows_for(mac: bool) -> Vec<(&'static str, String)> {
             }
             .to_owned(),
         ),
+        ("Item menu", "right-click · Menu key · Shift+F10".to_owned()),
         ("Leave the list", "Esc".to_owned()),
     ]
 }
@@ -528,6 +529,10 @@ mod tests {
         assert_eq!(keys(&mac, "Delete"), "Delete · ⌘⌫");
         assert_eq!(keys(&win, "Delete"), "Delete · Ctrl+Backspace");
         assert_eq!(keys(&mac, "Jump to a name"), "type its first letters");
+        assert_eq!(
+            keys(&win, "Item menu"),
+            "right-click · Menu key · Shift+F10"
+        );
         assert_eq!(
             files_note_for(true),
             "While the Files list shows, ⌘L edits the path and ⌘R refreshes; elsewhere they open the Library and rotate."

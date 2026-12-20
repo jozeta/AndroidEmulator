@@ -24,7 +24,7 @@ pub enum Pick {
     Apks,
     /// One APK file to analyze (no device is used).
     AnalyzeApk,
-    /// Files to copy to the device folder `remote_dir`.
+    /// Files to upload to the device folder `remote_dir` (Upload…).
     Push { remote_dir: String },
     /// Where device items go on this computer: a file picker for one file
     /// (`single`), a folder picker otherwise (plan decision 13).
@@ -102,7 +102,7 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .add_filter("Android app (APK)", &["apk"])
             .pick_file()
             .map(|p| vec![p]),
-        Pick::Push { .. } => dialog.set_title("Copy to device").pick_files(),
+        Pick::Push { .. } => dialog.set_title("Upload to device").pick_files(),
         Pick::Download {
             items,
             single: true,

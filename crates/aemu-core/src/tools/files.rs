@@ -1239,19 +1239,19 @@ pub(crate) async fn push(
         };
         done.map_err(|e| match e {
             AdbError::DeviceRefused { reason } => uerr(
-                format!("Couldn't copy {name}"),
+                format!("Couldn't upload {name}"),
                 "The device refused. See Details.",
                 reason,
             ),
             e => uerr(
-                format!("Couldn't copy {name}"),
+                format!("Couldn't upload {name}"),
                 "Check that the folder exists and can be written to.",
                 e.to_string(),
             ),
         })?;
     }
     let mut out = vec![ToolUpdate::Done(format!(
-        "Copied {} item(s) to {remote_dir}",
+        "Uploaded {} item(s) to {remote_dir}",
         local.len()
     ))];
     out.push(match list_files(&t, remote_dir).await {
@@ -1270,7 +1270,7 @@ async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdat
     };
     if local.is_dir() {
         return ToolUpdate::Done(format!(
-            "Cancelled. A partly copied {name} folder may remain in {remote_dir}"
+            "Cancelled. A partly uploaded {name} folder may remain in {remote_dir}"
         ));
     }
     let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
@@ -1278,9 +1278,9 @@ async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdat
         return ToolUpdate::Done("Cancelled".into());
     }
     match t.adb.shell(&t.serial, &["rm", "-f", "--", &remote]).await {
-        Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly copied {remote}")),
+        Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly uploaded {remote}")),
         Err(e) => ToolUpdate::Done(format!(
-            "Cancelled. Couldn't remove the partly copied {remote}: {e}"
+            "Cancelled. Couldn't remove the partly uploaded {remote}: {e}"
         )),
     }
 }

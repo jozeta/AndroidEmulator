@@ -574,6 +574,9 @@ pub struct Viewer {
     compare: Option<diffview::Compare>,
     /// Why a Compare ended without a result (shown under the header).
     compare_note: Option<String>,
+    /// "Compare with…" was chosen before the file was open (the Files
+    /// menu): its picker opens once the file is.
+    compare_on_open: bool,
 }
 
 impl std::fmt::Debug for Viewer {
@@ -634,11 +637,48 @@ impl Viewer {
             save: save::SaveFlow::default(),
             compare: None,
             compare_note: None,
+            compare_on_open: false,
         }
     }
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// How the file was asked to open (the view that fits, or hex).
+    #[cfg(test)]
+    pub fn opened_as(&self) -> OpenAs {
+        self.how
+    }
+
+    /// Opens the facts strip (Properties in the Files menus).
+    pub fn show_properties(&mut self) {
+        self.facts.open();
+    }
+
+    /// Opens Compare's picker once the file is open (Compare with… in the
+    /// Files menus); a file that can't be compared says why instead.
+    pub fn compare_when_open(&mut self) {
+        self.compare_on_open = true;
+    }
+
+    /// Acts on [`Self::compare_when_open`] once the file is open or failed.
+    fn compare_if_asked(&mut self, out: &mut Vec<Command>) {
+        if !self.compare_on_open {
+            return;
+        }
+        match &self.state {
+            State::Ready(_) => {
+                self.compare_on_open = false;
+                self.open_compare(out);
+            }
+            State::Paged(_) => {
+                self.compare_on_open = false;
+                self.compare_note = self.compare_blocked().map(str::to_owned);
+            }
+            State::Failed => self.compare_on_open = false,
+            State::Loading | State::Queued(_) | State::Building(_) => {}
+        }
     }
 
     /// The SHA-256 of the file as opened, when all of it came.
@@ -1027,6 +1067,7 @@ impl Viewer {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
+        self.compare_if_asked(out);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Back").clicked() {
                 // Back leaves Compare first.
