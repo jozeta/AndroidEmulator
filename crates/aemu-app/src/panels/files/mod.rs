@@ -1039,19 +1039,19 @@ impl FilesView {
     }
 
     /// A file's properties (the viewer takes the hashes it asked for).
-    pub fn viewer_properties(&mut self, props: &aemu_core::FileProperties) {
+    pub fn viewer_properties(&mut self, request: u64, props: &aemu_core::FileProperties) {
         if let Some(v) = self.viewer.as_mut() {
             v.properties(props);
         }
-        self.properties_answer(props);
+        self.properties_answer(request, props);
     }
 
     /// Reading the properties of `path` failed.
-    pub fn viewer_properties_failed(&mut self, path: &str, reason: &str) {
+    pub fn viewer_properties_failed(&mut self, request: u64, path: &str, reason: &str) {
         if let Some(v) = self.viewer.as_mut() {
             v.properties_failed(path, reason);
         }
-        self.properties_failed(path, reason);
+        self.properties_failed(request, path, reason);
     }
 
     /// Opens the file at the full device path `path` (a find result) in the

@@ -72,6 +72,8 @@ impl FactsStrip {
         }
         self.hashes = HashState::Asked;
         self.pending.push(ToolCommand::FileProperties {
+            // The Properties window ignores request 0: it is the strip's.
+            request: 0,
             path: self.path.clone(),
             hashes: true,
             totals: false,

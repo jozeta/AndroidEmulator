@@ -1236,10 +1236,17 @@ impl Tools {
             } => self
                 .files
                 .paste_plan(&dest, mode, &items, &existing, refusal),
-            ToolUpdate::FileProperties(p) => self.files.viewer_properties(&p),
-            ToolUpdate::FilePropertiesFailed { path, error } => {
+            ToolUpdate::FileProperties { request, props } => {
+                self.files.viewer_properties(request, &props)
+            }
+            ToolUpdate::FilePropertiesFailed {
+                request,
+                path,
+                error,
+            } => {
                 // The viewer's facts say why under the hashes.
-                self.files.viewer_properties_failed(&path, &error.title);
+                self.files
+                    .viewer_properties_failed(request, &path, &error.title);
             }
             // The viewer's Save and Restore backup (its dialogs say how it
             // went), and the unsaved-edit prompt waiting for a save.

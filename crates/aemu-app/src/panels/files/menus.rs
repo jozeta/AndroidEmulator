@@ -992,7 +992,7 @@ mod tests {
             let (out, _) = click_item(&ctx, &mut v, "Properties");
             assert!(
                 out.iter().any(|c| matches!(c, Command::Tool {
-                    cmd: ToolCommand::FileProperties { path: p, hashes: false, totals: false }, ..
+                    cmd: ToolCommand::FileProperties { path: p, hashes: false, totals: false, .. }, ..
                 } if p == path)),
                 "{path}: {out:?}"
             );

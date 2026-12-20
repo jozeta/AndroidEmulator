@@ -2,29 +2,37 @@
 //! like the Processes tab's: groups of labelled rows, and a "—" field's
 //! reason as small text under its group. Hashes and a folder's totals are
 //! asked for only by their buttons. Everything the device said is plain
-//! text (control and direction characters made visible), cut at 4 096
-//! characters; nothing here is logged.
+//! text (control characters made visible, direction overrides dropped),
+//! cut at 4 000 characters (`sanitize_line`'s limit); nothing here is
+//! logged. Each read carries a request number the window keeps: only the
+//! answer to the latest one of each kind is taken.
 
 use super::FilesView;
 use crate::model::format_bytes;
 use crate::panels::menu::small_note;
 use crate::panels::table::mono;
 use crate::panels::viewer::{access_text, mode_text};
-use crate::widgets::{muted, truncate};
+use crate::widgets::muted;
 use aemu_core::{Command, FileKind, FileProperties, ToolCommand, sanitize_line};
 use egui::{Button, Id, Label, RichText, Ui};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Characters of a value shown.
-const FIELD_LIMIT: usize = 4096;
 /// Said under a link's group (the core says it again when asked).
 const LINK_NOTE: &str = "This is a link; totals count only real folders";
 /// Why a field of a group that waits for the device is "—".
 const NOT_READ: &str = "Not read yet";
 
-/// A value as plain text, cut.
+/// A value as plain text, cut at `sanitize_line`'s 4 000 characters.
 fn plain(text: &str) -> String {
-    truncate(&sanitize_line(text, false), FIELD_LIMIT)
+    sanitize_line(text, false)
+}
+
+/// The next request number (never 0: the viewer's own reads carry 0, and
+/// the window ignores it).
+fn next_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The item's name: the last part of its path.
@@ -40,7 +48,7 @@ fn name_of(path: &str) -> &str {
 pub(super) fn title_of(path: &str) -> String {
     format!(
         "{} · Properties",
-        truncate(&sanitize_line(name_of(path), false), 40)
+        crate::widgets::truncate(&sanitize_line(name_of(path), false), 40)
     )
 }
 
@@ -59,10 +67,19 @@ pub struct FilePropsWindow {
     reason: String,
     pub(super) asked_hashes: bool,
     pub(super) asked_totals: bool,
-    /// Requests sent whose answer hasn't come.
-    in_flight: u32,
-    /// Of those, the oldest ones to drop (asked before a Refresh).
-    stale: u32,
+    /// The request numbers last sent for the facts, the hashes and the
+    /// totals (0: none). Only an answer with one of them is taken.
+    pub(super) facts_req: u64,
+    pub(super) hashes_req: u64,
+    pub(super) totals_req: u64,
+}
+
+/// What a request asks the device for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Facts,
+    Hashes,
+    Totals,
 }
 
 /// What a click in the window asks for.
@@ -74,41 +91,22 @@ enum Act {
 }
 
 impl FilePropsWindow {
-    /// Takes an answer: hashes and totals only when asked for, and a plain
-    /// answer keeps those already known.
-    fn apply(&mut self, answer: &FileProperties) {
+    /// The answer to the latest facts read: it replaces the facts and keeps
+    /// the hashes and totals already known.
+    fn take_facts(&mut self, answer: &FileProperties) {
         let mut new = answer.clone();
-        if !self.asked_hashes {
-            new.hashes = None;
-            new.hashes_error = None;
-        }
-        if !self.asked_totals {
-            new.totals = None;
-            new.totals_error = None;
-        }
+        new.hashes = None;
+        new.hashes_error = None;
+        new.totals = None;
+        new.totals_error = None;
         if let Some(old) = &self.props {
-            if new.hashes.is_none() && new.hashes_error.is_none() {
-                new.hashes = old.hashes.clone();
-                new.hashes_error = old.hashes_error.clone();
-            }
-            if new.totals.is_none() && new.totals_error.is_none() {
-                new.totals = old.totals;
-                new.totals_error = old.totals_error.clone();
-            }
+            new.hashes = old.hashes.clone();
+            new.hashes_error = old.hashes_error.clone();
+            new.totals = old.totals;
+            new.totals_error = old.totals_error.clone();
         }
         self.failed = false;
         self.props = Some(new);
-    }
-
-    /// An answer or a failure came: whether it is the one to show (not one
-    /// of the requests a Refresh left behind).
-    fn takes_answer(&mut self) -> bool {
-        self.in_flight = self.in_flight.saturating_sub(1);
-        if self.stale > 0 {
-            self.stale -= 1;
-            return false;
-        }
-        true
     }
 }
 
@@ -130,44 +128,76 @@ impl FilesView {
             reason: String::new(),
             asked_hashes: false,
             asked_totals: false,
-            in_flight: 0,
-            stale: 0,
+            facts_req: 0,
+            hashes_req: 0,
+            totals_req: 0,
         });
-        self.ask_properties(id, false, false, out);
+        self.ask_properties(id, Ask::Facts, out);
     }
 
-    fn ask_properties(&mut self, id: &str, hashes: bool, totals: bool, out: &mut Vec<Command>) {
+    /// Sends one read with a new number; the window keeps it as the one
+    /// to wait for (an older read of the same kind is then ignored).
+    fn ask_properties(&mut self, id: &str, what: Ask, out: &mut Vec<Command>) {
         let Some(w) = self.props_window.as_mut() else {
             return;
         };
-        w.in_flight += 1;
+        let request = next_request();
+        match what {
+            Ask::Facts => w.facts_req = request,
+            Ask::Hashes => w.hashes_req = request,
+            Ask::Totals => w.totals_req = request,
+        }
         out.push(Command::Tool {
             id: id.to_owned(),
             cmd: ToolCommand::FileProperties {
+                request,
                 path: w.path.clone(),
-                hashes,
-                totals,
+                hashes: what == Ask::Hashes,
+                totals: what == Ask::Totals,
             },
         });
     }
 
-    /// The device's properties of an item: the window takes them when they
-    /// are about its path (and not about a request a Refresh replaced).
-    pub fn properties_answer(&mut self, props: &FileProperties) {
-        if let Some(w) = self.props_window.as_mut().filter(|w| w.path == props.path)
-            && w.takes_answer()
-        {
-            w.apply(props);
+    /// The device's answer to read `request`: the window takes it only
+    /// when it is the latest read of its kind for its path.
+    pub fn properties_answer(&mut self, request: u64, props: &FileProperties) {
+        let Some(w) = self.props_window.as_mut().filter(|w| w.path == props.path) else {
+            return;
+        };
+        if request == 0 {
+            return;
+        }
+        if request == w.facts_req {
+            w.take_facts(props);
+        } else if let Some(p) = w.props.as_mut() {
+            if request == w.hashes_req {
+                p.hashes = props.hashes.clone();
+                p.hashes_error = props.hashes_error.clone();
+            } else if request == w.totals_req {
+                p.totals = props.totals;
+                p.totals_error = props.totals_error.clone();
+            }
         }
     }
 
-    /// Reading the properties of `path` failed.
-    pub fn properties_failed(&mut self, path: &str, reason: &str) {
-        if let Some(w) = self.props_window.as_mut().filter(|w| w.path == path)
-            && w.takes_answer()
-        {
+    /// Read `request` of `path` failed.
+    pub fn properties_failed(&mut self, request: u64, path: &str, reason: &str) {
+        let Some(w) = self.props_window.as_mut().filter(|w| w.path == path) else {
+            return;
+        };
+        if request == 0 {
+            return;
+        }
+        if request == w.facts_req {
             w.failed = true;
             w.reason = reason.to_owned();
+        } else if let Some(p) = w.props.as_mut() {
+            // A failed hash or totals read says so where its answer goes.
+            if request == w.hashes_req {
+                p.hashes_error = Some(plain(reason));
+            } else if request == w.totals_req {
+                p.totals_error = Some(plain(reason));
+            }
         }
     }
 
@@ -222,12 +252,14 @@ impl FilesView {
             return;
         }
         if refresh && let Some(w) = self.props_window.as_mut() {
-            w.stale = w.in_flight;
+            // Reads sent before are no longer waited for.
+            w.hashes_req = 0;
+            w.totals_req = 0;
             w.props = None;
             w.failed = false;
             w.asked_hashes = false;
             w.asked_totals = false;
-            self.ask_properties(id, false, false, out);
+            self.ask_properties(id, Ask::Facts, out);
             return;
         }
         match act {
@@ -239,7 +271,7 @@ impl FilesView {
                         p.hashes_error = None;
                     }
                 }
-                self.ask_properties(id, true, false, out);
+                self.ask_properties(id, Ask::Hashes, out);
             }
             Some(Act::Totals) => {
                 if let Some(w) = self.props_window.as_mut() {
@@ -249,7 +281,7 @@ impl FilesView {
                         p.totals_error = None;
                     }
                 }
-                self.ask_properties(id, false, true, out);
+                self.ask_properties(id, Ask::Totals, out);
             }
             Some(Act::Copy(text)) => ctx.copy_text(text),
             None => {}
@@ -550,6 +582,7 @@ mod tests {
                             path,
                             hashes,
                             totals,
+                            ..
                         },
                     ..
                 } => Some((path.clone(), *hashes, *totals)),
@@ -592,6 +625,24 @@ mod tests {
         pass(ctx, v, release)
     }
 
+    /// The request id the window last sent for its facts.
+    fn facts_id(v: &FilesView) -> u64 {
+        v.props_window.as_ref().unwrap().facts_req
+    }
+
+    /// Answers the window's latest request of the kind `p` carries.
+    fn answer(v: &mut FilesView, p: &FileProperties) {
+        let w = v.props_window.as_ref().unwrap();
+        let request = if p.hashes.is_some() || p.hashes_error.is_some() {
+            w.hashes_req
+        } else if p.totals.is_some() || p.totals_error.is_some() {
+            w.totals_req
+        } else {
+            w.facts_req
+        };
+        v.properties_answer(request, p);
+    }
+
     fn texts(w: &FilePropsWindow) -> Vec<String> {
         let ctx = egui::Context::default();
         crate::workspaces::testing::texts(&ctx, |ui| {
@@ -612,7 +663,7 @@ mod tests {
         assert_eq!(asked(&out), [(PATH.to_owned(), false, false)]);
         assert_eq!(v.props_window.as_ref().map(|w| w.path.as_str()), Some(PATH));
         assert_eq!(title_of(PATH), "a.txt · Properties");
-        v.properties_answer(&props(PATH));
+        answer(&mut v, &props(PATH));
         let ctx = egui::Context::default();
         pass(&ctx, &mut v, vec![]);
         assert!(v.props_rect.is_some(), "the window shows");
@@ -631,7 +682,7 @@ mod tests {
         // Another path's answer changes nothing.
         let mut other = props("/sdcard/b.txt");
         other.facts.owner = "other".into();
-        v.properties_answer(&other);
+        answer(&mut v, &other);
         let w = v.props_window.as_ref().unwrap();
         assert_eq!(
             w.props.as_ref().map(|p| p.facts.owner.as_str()),
@@ -643,7 +694,7 @@ mod tests {
     fn hashes_only_on_request() {
         let (mut v, out) = opened(FileKind::File, PATH);
         assert_eq!(asked(&out), [(PATH.to_owned(), false, false)]);
-        v.properties_answer(&props(PATH));
+        answer(&mut v, &props(PATH));
         let ctx = egui::Context::default();
         let (out, _) = click_button(&ctx, &mut v, "Compute hashes");
         assert_eq!(asked(&out), [(PATH.to_owned(), true, false)]);
@@ -653,7 +704,7 @@ mod tests {
             sha1: "b".repeat(40),
             sha256: "c".repeat(64),
         });
-        v.properties_answer(&with);
+        answer(&mut v, &with);
         let t = texts(v.props_window.as_ref().unwrap());
         for h in ["a".repeat(32), "b".repeat(40), "c".repeat(64)] {
             assert!(t.contains(&h), "{h}");
@@ -670,8 +721,8 @@ mod tests {
         );
         // A hash answer nobody asked for (the viewer's) is not taken.
         let (mut v, _) = opened(FileKind::File, PATH);
-        v.properties_answer(&props(PATH));
-        v.properties_answer(&with);
+        answer(&mut v, &props(PATH));
+        answer(&mut v, &with);
         let got = v.props_window.as_ref().unwrap().props.as_ref().unwrap();
         assert!(got.hashes.is_none());
     }
@@ -682,7 +733,7 @@ mod tests {
         assert_eq!(asked(&out), [("/sdcard/DCIM".to_owned(), false, false)]);
         let mut p = props("/sdcard/DCIM");
         p.facts.regular = false;
-        v.properties_answer(&p);
+        answer(&mut v, &p);
         let ctx = egui::Context::default();
         let (out, _) = click_button(&ctx, &mut v, "Count items");
         assert_eq!(asked(&out), [("/sdcard/DCIM".to_owned(), false, true)]);
@@ -692,7 +743,7 @@ mod tests {
             items_capped: true,
             kib: None,
         });
-        v.properties_answer(&capped);
+        answer(&mut v, &capped);
         let t = texts(v.props_window.as_ref().unwrap());
         assert!(t.iter().any(|s| s == "1 000 000 or more"), "{t:?}");
         // An exact count with its size.
@@ -704,7 +755,7 @@ mod tests {
         });
         exact.totals_error =
             Some("Some folders couldn't be read; the count/size is a lower bound".to_owned());
-        v.properties_answer(&exact);
+        answer(&mut v, &exact);
         let t = texts(v.props_window.as_ref().unwrap());
         assert!(t.iter().any(|s| s == "12"), "{t:?}");
         assert!(t.iter().any(|s| s == "2.0 MB"), "{t:?}");
@@ -719,7 +770,7 @@ mod tests {
         let (mut v, _) = opened(FileKind::File, PATH);
         let mut p = props(PATH);
         p.facts.label = None;
-        v.properties_answer(&p);
+        answer(&mut v, &p);
         let t = texts(v.props_window.as_ref().unwrap());
         assert!(
             t.iter()
@@ -740,57 +791,106 @@ mod tests {
         let mut p = props("/sdcard/ln");
         p.facts.regular = false;
         p.facts.link_target = Some("/t/\u{202e}evil\u{7}".to_owned());
-        v.properties_answer(&p);
+        answer(&mut v, &p);
         let t = texts(v.props_window.as_ref().unwrap());
         let target = t.iter().find(|s| s.contains("/t/")).expect("target shown");
         assert!(
             !target.contains('\u{202e}') && !target.contains('\u{7}'),
             "{target:?}"
         );
-        // A long value is cut at 4 096 characters.
-        let mut long = p.clone();
-        long.facts.link_target = Some("x".repeat(10_000));
-        v.properties_answer(&long);
-        let t = texts(v.props_window.as_ref().unwrap());
-        assert!(t.iter().all(|s| s.chars().count() <= 4097), "cut");
-        // The cut itself (the long label may not be drawn whole).
+        // The string given to the label is cut at the core's 4 000.
         let cut = plain(&"x".repeat(10_000));
-        assert!(cut.ends_with('…') && cut.chars().count() <= 4097);
+        assert_eq!(cut, format!("{}…", "x".repeat(4000)));
     }
 
     #[test]
     fn refresh_asks_again() {
         let (mut v, _) = opened(FileKind::File, PATH);
-        v.properties_answer(&props(PATH));
+        answer(&mut v, &props(PATH));
         let ctx = egui::Context::default();
         let (out, _) = click_button(&ctx, &mut v, "Refresh");
         assert_eq!(asked(&out), [(PATH.to_owned(), false, false)]);
         let w = v.props_window.as_ref().unwrap();
         assert!(w.props.is_none() && !w.asked_hashes && !w.asked_totals);
-        v.properties_answer(&props(PATH));
+        answer(&mut v, &props(PATH));
         assert!(v.props_window.as_ref().unwrap().props.is_some());
-        // The answer of a request made before the refresh is dropped.
+    }
+
+    #[test]
+    fn answers_in_reverse_order_keep_newest() {
         let (mut v, _) = opened(FileKind::File, PATH);
+        let first = facts_id(&v);
+        answer(&mut v, &props(PATH));
+        let ctx = egui::Context::default();
+        let (out, _) = click_button(&ctx, &mut v, "Compute hashes");
+        assert_eq!(asked(&out), [(PATH.to_owned(), true, false)]);
+        let hashes = v.props_window.as_ref().unwrap().hashes_req;
         let (out, _) = click_button(&ctx, &mut v, "Refresh");
-        assert_eq!(asked(&out).len(), 1);
+        assert_eq!(asked(&out), [(PATH.to_owned(), false, false)]);
+        let second = facts_id(&v);
+        assert!(second > hashes && hashes > first);
+        // The newest read answers first, then the older ones.
+        let mut newer = props(PATH);
+        newer.facts.owner = "new".into();
+        v.properties_answer(second, &newer);
         let mut old = props(PATH);
         old.facts.owner = "old".into();
-        v.properties_answer(&old);
-        assert!(v.props_window.as_ref().unwrap().props.is_none(), "stale");
-        v.properties_answer(&props(PATH));
+        v.properties_answer(first, &old);
+        let mut late = props(PATH);
+        late.hashes = Some(Hashes {
+            md5: "a".repeat(32),
+            sha1: "b".repeat(40),
+            sha256: "c".repeat(64),
+        });
+        v.properties_answer(hashes, &late);
+        let got = v.props_window.as_ref().unwrap().props.as_ref().unwrap();
+        assert_eq!(got.facts.owner, "new");
+        assert!(got.hashes.is_none(), "the old hash read is not current");
+    }
+
+    #[test]
+    fn viewer_answer_for_same_path_ignored_by_window() {
+        let (mut v, _) = opened(FileKind::File, PATH);
+        // The viewer's own request carries no window id.
+        let mut theirs = props(PATH);
+        theirs.facts.owner = "viewer".into();
+        v.viewer_properties(0, &theirs);
+        v.viewer_properties(facts_id(&v) + 1000, &theirs);
+        assert!(v.props_window.as_ref().unwrap().props.is_none());
+        v.properties_failed(0, PATH, "viewer failed");
+        assert!(!v.props_window.as_ref().unwrap().failed);
+        answer(&mut v, &props(PATH));
+        let got = v.props_window.as_ref().unwrap().props.as_ref().unwrap();
+        assert_eq!(got.facts.owner, "u0_a1");
+    }
+
+    #[test]
+    fn reopen_ignores_previous_window_answers() {
+        let (mut v, _) = opened(FileKind::File, PATH);
+        let before = facts_id(&v);
+        let mut out = vec![];
+        v.open_properties("d", PATH, FileKind::File, &mut out);
+        assert!(facts_id(&v) > before);
+        let mut old = props(PATH);
+        old.facts.owner = "old".into();
+        v.properties_answer(before, &old);
+        v.properties_failed(before, PATH, "old failed");
         let w = v.props_window.as_ref().unwrap();
-        assert_eq!(
-            w.props.as_ref().map(|p| p.facts.owner.as_str()),
-            Some("u0_a1")
-        );
+        assert!(w.props.is_none() && !w.failed);
+        answer(&mut v, &props(PATH));
+        assert!(v.props_window.as_ref().unwrap().props.is_some());
     }
 
     #[test]
     fn failure_shows_reason() {
         let (mut v, _) = opened(FileKind::File, PATH);
-        v.properties_failed("/sdcard/other", "Couldn't read the properties of other");
+        v.properties_failed(
+            facts_id(&v),
+            "/sdcard/other",
+            "Couldn't read the properties of other",
+        );
         assert!(!v.props_window.as_ref().unwrap().failed, "another path");
-        v.properties_failed(PATH, "Couldn't read the properties of a.txt");
+        v.properties_failed(facts_id(&v), PATH, "Couldn't read the properties of a.txt");
         let w = v.props_window.as_ref().unwrap();
         assert!(w.failed);
         let t = texts(w);

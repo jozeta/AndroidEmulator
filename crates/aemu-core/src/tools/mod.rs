@@ -406,8 +406,10 @@ pub enum ToolCommand {
     },
     /// Reads an item's properties: facts, type from its first 4 KiB, and on
     /// request its hashes (files) and totals (folders); answers
-    /// `FileProperties`, or `FilePropertiesFailed`.
+    /// `FileProperties`, or `FilePropertiesFailed`. `request` is the
+    /// caller's own number and comes back in the answer.
     FileProperties {
+        request: u64,
         path: String,
         hashes: bool,
         totals: bool,
@@ -761,10 +763,14 @@ pub enum ToolUpdate {
         bytes: crate::Content<Vec<u8>>,
         total: u64,
     },
-    /// The answer of `FileProperties`.
-    FileProperties(Box<FileProperties>),
-    /// `FileProperties` of `path` failed.
+    /// The answer of `FileProperties` `request`.
+    FileProperties {
+        request: u64,
+        props: Box<FileProperties>,
+    },
+    /// `FileProperties` `request` for `path` failed.
     FilePropertiesFailed {
+        request: u64,
         path: String,
         error: UserError,
     },
@@ -1474,7 +1480,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         _ => None,
     };
     let props_path = match &cmd {
-        ToolCommand::FileProperties { path, .. } => Some(path.clone()),
+        ToolCommand::FileProperties { request, path, .. } => Some((*request, path.clone())),
         _ => None,
     };
     // A search or strings list refused before its stream started still
@@ -1615,10 +1621,14 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                         error,
                     }]
                 }
-                Err(error) if props_path.is_some() => vec![ToolUpdate::FilePropertiesFailed {
-                    path: props_path.unwrap_or_default(),
-                    error,
-                }],
+                Err(error) if props_path.is_some() => {
+                    let (request, path) = props_path.unwrap_or_default();
+                    vec![ToolUpdate::FilePropertiesFailed {
+                        request,
+                        path,
+                        error,
+                    }]
+                }
                 Err(error) if backup_read.is_some() => match backup_read {
                     Some((path, id)) => vec![ToolUpdate::BackupReadFailed { path, id, error }],
                     None => vec![ToolUpdate::Failed(error)],
@@ -1787,10 +1797,11 @@ async fn run(
             fileread::read_pages(core, id, &path, first, count).await
         }
         ToolCommand::FileProperties {
+            request,
             path,
             hashes,
             totals,
-        } => props::file_properties(core, id, &path, hashes, totals).await,
+        } => props::file_properties(core, id, request, &path, hashes, totals).await,
         ToolCommand::RecentFiles { dir, minutes } => {
             search::recent_files(core, id, &dir, minutes).await
         }

@@ -4520,6 +4520,7 @@ fn properties(h: &mut Harness, id: &str, path: &str, hashes: bool, totals: bool)
         h,
         id,
         ToolCommand::FileProperties {
+            request: PROPS_REQUEST,
             path: path.into(),
             hashes,
             totals,
@@ -4528,9 +4529,15 @@ fn properties(h: &mut Harness, id: &str, path: &str, hashes: bool, totals: bool)
     h.wait_tool(id, any_update)
 }
 
+/// The request id the properties helper sends; every answer echoes it.
+const PROPS_REQUEST: u64 = 42;
+
 fn the_properties(u: ToolUpdate) -> FileProperties {
     match u {
-        ToolUpdate::FileProperties(p) => *p,
+        ToolUpdate::FileProperties { request, props } => {
+            assert_eq!(request, PROPS_REQUEST, "the request is echoed");
+            *props
+        }
         other => panic!("expected FileProperties, got {other:?}"),
     }
 }
@@ -4665,7 +4672,9 @@ fn properties_of_hostile_names() {
     let id = h.running(DeviceKind::Research);
     for bad in ["-x", "a\nb", "/sdcard/a\nb"] {
         match properties(&mut h, &id, bad, true, true) {
-            ToolUpdate::FilePropertiesFailed { path, .. } => assert_eq!(path, bad),
+            ToolUpdate::FilePropertiesFailed { request, path, .. } => {
+                assert_eq!((request, path.as_str()), (PROPS_REQUEST, bad));
+            }
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
@@ -4717,7 +4726,12 @@ fn properties_fail_when_the_item_is_missing() {
     )]);
     let id = h.running(DeviceKind::Research);
     match properties(&mut h, &id, "/sdcard/x", true, true) {
-        ToolUpdate::FilePropertiesFailed { path, error } => {
+        ToolUpdate::FilePropertiesFailed {
+            request,
+            path,
+            error,
+        } => {
+            assert_eq!(request, PROPS_REQUEST, "the request is echoed");
             assert_eq!(path, "/sdcard/x");
             assert!(error.details.contains("No such file"), "{error:?}");
         }

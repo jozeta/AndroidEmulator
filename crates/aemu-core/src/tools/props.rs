@@ -246,6 +246,7 @@ async fn folder_totals(
 pub(crate) async fn file_properties(
     core: &SharedCore,
     id: &str,
+    request: u64,
     path: &str,
     hashes: bool,
     totals: bool,
@@ -344,7 +345,10 @@ pub(crate) async fn file_properties(
         totals_error,
         access: access_kind(t.root, path),
     };
-    Ok(vec![ToolUpdate::FileProperties(Box::new(props))])
+    Ok(vec![ToolUpdate::FileProperties {
+        request,
+        props: Box::new(props),
+    }])
 }
 
 #[cfg(test)]

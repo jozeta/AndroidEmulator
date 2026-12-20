@@ -470,20 +470,23 @@ fn answers_for_another_file_change_nothing() {
         bytes: vec![1u8; 10].into(),
         total: 10,
     });
-    t.apply(ToolUpdate::FileProperties(Box::new(FileProperties {
-        path: "/x/b.txt".into(),
-        facts: FileFacts::default(),
-        head_type: FileType::Text,
-        hashes: Some(Hashes {
-            md5: "m".into(),
-            sha1: "s".into(),
-            sha256: "h".into(),
+    t.apply(ToolUpdate::FileProperties {
+        request: 0,
+        props: Box::new(FileProperties {
+            path: "/x/b.txt".into(),
+            facts: FileFacts::default(),
+            head_type: FileType::Text,
+            hashes: Some(Hashes {
+                md5: "m".into(),
+                sha1: "s".into(),
+                sha256: "h".into(),
+            }),
+            hashes_error: None,
+            totals: None,
+            totals_error: None,
+            access: aemu_core::AccessKind::Root,
         }),
-        hashes_error: None,
-        totals: None,
-        totals_error: None,
-        access: aemu_core::AccessKind::Root,
-    })));
+    });
     t.apply(ToolUpdate::FileSearch {
         request: 987_654,
         matches: vec![FileMatch {
@@ -553,7 +556,7 @@ fn hashes_only_on_request_and_shown() {
     assert!(
         matches!(
             tools(&out)[..],
-            [ToolCommand::FileProperties { path, hashes: true, totals: false }] if path == "/x/a.txt"
+            [ToolCommand::FileProperties { path, hashes: true, totals: false, .. }] if path == "/x/a.txt"
         ),
         "{out:?}"
     );
