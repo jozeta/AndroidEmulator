@@ -147,6 +147,10 @@ pub struct LineInfo {
     pub offset: Option<u32>,
     /// Where the line's reference leads, if it has one.
     pub link: Option<LinkTarget>,
+    /// Another instruction the line also stands for: in the Java-like view,
+    /// a `move-result*` folded into its call's line, or an `<init>` call
+    /// folded into its `new-instance` line. Smali lines leave it `None`.
+    pub also: Option<u32>,
 }
 
 /// Printed smali: the text, one [`LineInfo`] per line, and whether the
@@ -664,6 +668,7 @@ fn write_method(out: &mut Out, dex: &Dex, pos: usize, em: &EncodedMethod) {
         method: Some(pos),
         offset,
         link,
+        also: None,
     };
     let (head, key, mref) = method_head(out, dex, em);
     out.put(0, head, at(None, key));
@@ -1036,6 +1041,7 @@ impl<'a> Body<'a> {
                 method: Some(pos),
                 offset: Some(key.addr),
                 link,
+                also: None,
             };
             match *item {
                 Item::Line(line) => {
@@ -1297,11 +1303,33 @@ impl<'a> Body<'a> {
         None
     }
 
+    /// The `:array_N` label and `.array-data` block a `fill-array-data`
+    /// names, as [`Body::write`] prints them; nothing for another
+    /// instruction or an invalid payload reference.
+    pub(super) fn write_array(&self, out: &mut Out, insn: &Insn, pos: usize) {
+        let Some((at, "array_")) = self.target_of(insn) else {
+            return;
+        };
+        let Some(payload) = self.decoded.payloads.get(&at) else {
+            return;
+        };
+        let label = self.label_text(at, LABEL_ORDER, "array_");
+        let info = LineInfo {
+            method: Some(pos),
+            offset: Some(at),
+            link: None,
+            also: None,
+        };
+        out.line(INDENT, &label, info);
+        self.write_payload(out, at, payload, pos);
+    }
+
     fn write_payload(&self, out: &mut Out, addr: u32, payload: &Payload, pos: usize) {
         let at = || LineInfo {
             method: Some(pos),
             offset: Some(addr),
             link: None,
+            also: None,
         };
         let base = self.switch_base.get(&addr).copied();
         // A switch payload no switch names is commented out, its targets
@@ -1423,10 +1451,16 @@ fn offset_text(rel: i32) -> String {
     }
 }
 
-/// Our own note as a comment: printable ASCII and `…` kept, the rest
-/// escaped.
-fn comment(note: &str) -> String {
-    let mut s = String::from("# ");
+/// Our own note as a smali comment: printable ASCII and `…` kept, the
+/// rest escaped.
+pub(super) fn comment(note: &str) -> String {
+    comment_with("# ", note)
+}
+
+/// Our own note after `prefix` (`# ` in smali, `// ` in the Java-like
+/// view), escaped as [`comment`] escapes it.
+pub(super) fn comment_with(prefix: &str, note: &str) -> String {
+    let mut s = String::from(prefix);
     for c in note.chars() {
         if c == '…' || (' '..='~').contains(&c) {
             s.push(c);

@@ -42,9 +42,8 @@ use super::model::{ClassDef, Dex, EncodedMethod, EncodedValue, MethodRef, ProtoR
 use super::opcodes::IndexKind;
 use super::smali::{
     Body, INDENT, LineInfo, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_STR_KEY_TEXT,
-    Memo, MethodPos, Out, SmaliText, Text, char_literal, class_def, escape_name, field_key,
-    flat_value, java_double, java_float, key, method_key, push_unit_escapes, quoted, simple_name,
-    str_link,
+    Memo, MethodPos, Out, SmaliText, Text, char_literal, class_def, comment_with, escape_name,
+    field_key, flat_value, java_double, java_float, key, method_key, quoted, simple_name, str_link,
 };
 
 /// The first line of every Java-like text.
@@ -190,15 +189,7 @@ fn bad(kind: &str, i: u32) -> String {
 /// Our own note as a `//` comment: printable ASCII and `…` kept, the rest
 /// escaped.
 fn note(text: &str) -> String {
-    let mut s = String::from("// ");
-    for c in text.chars() {
-        if c == '…' || (' '..='~').contains(&c) {
-            s.push(c);
-        } else {
-            push_unit_escapes(&mut s, c);
-        }
-    }
-    s
+    comment_with("// ", text)
 }
 
 /// A type descriptor as Java writes the type: primitives by keyword,
@@ -654,6 +645,7 @@ fn write_method(
         method: Some(pos),
         offset,
         link,
+        also: None,
     };
     let is_static = em.access & ACC_STATIC != 0;
     let mref = dex.method(em.method);
@@ -672,6 +664,7 @@ fn write_method(
             write_signature(&mut t, dex, m, proto, em, &debug.params, &mut param_names);
             link = method_key(&mut out.memo, m, proto);
         }
+        None if mref.is_some() => t.push_str("/* method prototype couldn't be read */"),
         None => t.push_str(&bad("method", em.method)),
     }
     let code = match code {
@@ -700,7 +693,7 @@ fn write_method(
         }
     };
     if debug.locals {
-        out.line(inner, "// annotations not shown", info(None, None));
+        out.line(inner, "// local variable names not shown", info(None, None));
     }
     // One method decoded at a time, dropped at the end of this call.
     let decoded = decode_method(dex, &code, MAX_INSNS_PER_METHOD);
@@ -708,6 +701,13 @@ fn write_method(
         out.line(inner, &note(n), info(None, None));
     }
     let base = (code.ins <= code.registers).then(|| u32::from(code.registers - code.ins));
+    if base.is_none() {
+        out.line(
+            inner,
+            "// More parameter registers than registers: every register is shown as vN.",
+            info(None, None),
+        );
+    }
     let body = Body::new(dex, &code, &decoded, base, &debug.lines);
     let this_reg = base.filter(|_| !is_static);
     let in_ctor = mref.as_ref().is_some_and(|m| &*m.name == "<init>");
@@ -729,6 +729,7 @@ fn write_method(
         None => match blocks(&decoded, &code) {
             Err(CfgError::TooManyBlocks) => Err("more than 4,096 blocks"),
             Err(CfgError::BadTarget(_)) => Err("a branch to a place that isn't an instruction"),
+            Err(CfgError::TooManyTargets) => Err("too many switch targets"),
             Ok(cfg) => match plan(&cfg) {
                 Some(evs) => Ok((cfg, evs)),
                 None => Err("control flow this view doesn't structure"),
@@ -798,7 +799,8 @@ fn write_signature(
             .copied()
             .flatten()
             .and_then(|s| dex.string(s))
-            .filter(|s| usable_name(s));
+            // A name an earlier parameter took would read as that one.
+            .filter(|s| usable_name(s) && !names.values().any(|n| n == &**s));
         match name {
             Some(name) => {
                 t.push_str(&name);
@@ -924,7 +926,12 @@ fn plan(cfg: &Cfg) -> Option<Vec<Ev>> {
             }
         }
         evs.push(Ev::Block(k));
-        if block.falls_off {
+        // A block that falls off into a payload or the end is refused,
+        // unless nothing reaches it: the alignment `nop` a compiler puts
+        // after the last `return` before a payload.
+        let padding =
+            block.falls_off && k > 0 && block.preds.is_empty() && block.term == Term::Fall;
+        if block.falls_off && !padding {
             return None;
         }
         let last = block.insns.end.checked_sub(1)?;
@@ -935,6 +942,7 @@ fn plan(cfg: &Cfg) -> Option<Vec<Ev>> {
         match block.term {
             Term::End => {}
             Term::Switch => return None,
+            Term::Fall if padding => {}
             Term::Fall => {
                 if !leaves_ok(next, f) {
                     return None;
@@ -1071,7 +1079,7 @@ fn touches(insn: &Insn, r: u32) -> bool {
         }),
         Regs::Range { first, count } => {
             let first = u32::from(*first);
-            r >= first && r <= first.saturating_add(u32::from(*count))
+            r >= first && r < first.saturating_add(u32::from(*count))
         }
     }
 }
@@ -1150,6 +1158,7 @@ impl Printer<'_> {
             method: Some(self.pos),
             offset: Some(insn.offset),
             link,
+            also: None,
         }
     }
 
@@ -1164,6 +1173,7 @@ impl Printer<'_> {
             method: Some(self.pos),
             offset: g.and_then(|g| self.d.insns.get(g)).map(|i| i.offset),
             link: None,
+            also: None,
         };
         for ev in evs {
             if out.cut {
@@ -1226,6 +1236,10 @@ impl Printer<'_> {
         };
         out.lead = Some((indent, SMALI_LEAD));
         self.body.write_insn(out, insn, |link| self.at(insn, link));
+        if insn.op == 0x26 {
+            // The array's values, so the line's label link lands here.
+            self.body.write_array(out, insn, self.pos);
+        }
         out.lead = None;
     }
 
@@ -1273,7 +1287,7 @@ impl Printer<'_> {
                         .get(k.saturating_add(1))
                         .filter(|_| k.saturating_add(1) < range.end)
                         .filter(|r| matches!(r.op, 0x0a..=0x0c))
-                        .and_then(|r| reg_at(r, 0));
+                        .and_then(|r| Some((reg_at(r, 0)?, r.offset)));
                     match self.call_stmt(out, insn, result, indent) {
                         Some(used) => {
                             if used {
@@ -1346,7 +1360,11 @@ impl Printer<'_> {
         self.args(&mut t, &args);
         t.push(';');
         let link = key([&*desc]).map(LinkTarget::Class);
-        out.put(indent, t, self.at(new, link));
+        let info = LineInfo {
+            also: Some(init.offset),
+            ..self.at(new, link)
+        };
+        out.put(indent, t, info);
         true
     }
 
@@ -1372,7 +1390,7 @@ impl Printer<'_> {
         &self,
         out: &mut Out,
         insn: &Insn,
-        result: Option<u32>,
+        result: Option<(u32, u32)>,
         indent: usize,
     ) -> Option<bool> {
         let (IndexKind::Method, idx) = insn.index? else {
@@ -1410,7 +1428,7 @@ impl Printer<'_> {
         };
         let result = result.filter(|_| &*proto.ret != "V");
         let mut t = out.text(indent);
-        if let Some(r) = result {
+        if let Some((r, _)) = result {
             self.reg(&mut t, r);
             t.push_str(" = ");
         }
@@ -1434,7 +1452,11 @@ impl Printer<'_> {
         self.args(&mut t, &args);
         t.push(';');
         let link = method_key(&mut out.memo, &m, proto);
-        out.put(indent, t, self.at(insn, link));
+        let info = LineInfo {
+            also: result.map(|(_, at)| at),
+            ..self.at(insn, link)
+        };
+        out.put(indent, t, info);
         Some(result.is_some())
     }
 
@@ -1666,7 +1688,6 @@ mod tests {
     use crate::dex::insn::{MAX_INSNS_PER_METHOD, decode_method};
     use crate::dex::model::tests::{Rng, for_each_random_dex};
     use crate::dex::model::{EncodedMethod, parse_dex};
-    use crate::dex::opcodes::IndexKind;
     use crate::dex::smali::tests::{B, check, code, method};
     use crate::dex::smali::{LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, PARAM_STEPS};
     use crate::dex::testdex::{
@@ -1708,22 +1729,10 @@ mod tests {
         }
     }
 
-    fn is_invoke(op: u8) -> bool {
-        matches!(op, 0x6e..=0x72 | 0x74..=0x78 | 0x24 | 0x25 | 0xfa..=0xfd)
-    }
-
-    fn first_reg(insn: &crate::dex::Insn) -> Option<u32> {
-        match &insn.regs {
-            crate::dex::Regs::List(l) => l.first().map(|&r| u32::from(r)),
-            crate::dex::Regs::Range { first, count } if *count > 0 => Some(u32::from(*first)),
-            _ => None,
-        }
-    }
-
-    /// Every decoded instruction's offset is some line's offset (an
-    /// expression or a `// smali:` line), except a `move-result*` merged
-    /// into the call before it and a constructor call merged into its
-    /// `new-instance` line.
+    /// Every decoded instruction's offset is on some line: as the line's
+    /// `offset` (an expression or a `// smali:` line), or as its `also` (a
+    /// `move-result*` or `<init>` call folded into that line). Every label
+    /// link names some line's offset.
     fn assert_accounted(dex: &Dex, class: usize, pos: MethodPos, out: &SmaliText) {
         let em = encoded(dex, class, pos);
         if em.code_off == 0 {
@@ -1731,29 +1740,95 @@ mod tests {
         }
         let code = dex.code_item(em.code_off).unwrap();
         let d = decode_method(dex, &code, MAX_INSNS_PER_METHOD);
-        let offsets: HashSet<u32> = out.lines.iter().filter_map(|l| l.offset).collect();
-        for (k, insn) in d.insns.iter().enumerate() {
-            if offsets.contains(&insn.offset) {
-                continue;
-            }
-            let prev = k.checked_sub(1).map(|j| &d.insns[j]);
-            let merged_result = matches!(insn.op, 0x0a..=0x0c)
-                && prev.is_some_and(|p| is_invoke(p.op) && offsets.contains(&p.offset));
-            let is_init = matches!(insn.op, 0x70 | 0x76)
-                && matches!(insn.index, Some((IndexKind::Method, i))
-                    if dex.method(i).is_some_and(|m| &*m.name == "<init>"));
-            let merged_new = is_init
-                && d.insns[..k].iter().any(|n| {
-                    n.op == 0x22 && first_reg(n) == first_reg(insn) && offsets.contains(&n.offset)
-                });
+        let lines: HashSet<u32> = out.lines.iter().filter_map(|l| l.offset).collect();
+        let folded: HashSet<u32> = out.lines.iter().filter_map(|l| l.also).collect();
+        for insn in &d.insns {
             assert!(
-                merged_result || merged_new,
+                lines.contains(&insn.offset) || folded.contains(&insn.offset),
                 "instruction at {:#x} (op {:#04x}) not accounted for in\n{}",
                 insn.offset,
                 insn.op,
                 out.text
             );
         }
+        if out.text.ends_with(&format!("{JAVALIKE_CUT_LINE}\n")) {
+            return;
+        }
+        for (line, info) in out.text.lines().zip(&out.lines) {
+            if let Some(LinkTarget::Label(at)) = info.link {
+                assert!(
+                    lines.contains(&at),
+                    "the link of {line:?} names {at:#x}, which no line holds, in\n{}",
+                    out.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fill_array_payload_shown_in_structured_method() {
+        let mut b = B::default();
+        let ti = b.t("[I");
+        let m = b.m("Lcom/example/A;", "arr", "V", &[]);
+        let insns = vec![
+            0x3012, // 0: const/4 v0, 3
+            0x0023, ti as u16, // 1: new-array v0, v0, [I
+            0x0026, 5, 0,      // 3: fill-array-data v0, +5
+            0x000e, // 6: return-void
+            0x0000, // 7: nop
+            0x0300, 4, 3, 0, 1, 0, 2, 0, 0xffff, 0xffff, // 8: payload, width 4: 1, 2, -1
+        ];
+        let (dex, out) = one_method(b, method(m, 9, Some(code(1, 0, insns))));
+        assert!(!out.text.contains("Not reconstructed"), "{}", out.text);
+        assert!(
+            out.text.contains(
+                "    // smali: fill-array-data v0, :array_0\n    // smali: :array_0\n    // smali: .array-data 4\n    // smali:     0x1\n    // smali:     0x2\n    // smali:     -0x1\n    // smali: .end array-data\n    return;\n"
+            ),
+            "{}",
+            out.text
+        );
+        assert_accounted(&dex, 0, MethodPos::Direct(0), &out);
+    }
+
+    #[test]
+    fn javalike_notes_use_smali_escaping() {
+        for text in ["plain note at 0x1f", "caf\u{e9} \u{1} \u{1f600} … \\u00e9"] {
+            let smali = crate::dex::smali::comment(text);
+            assert_eq!(note(text), format!("//{}", &smali[1..]));
+        }
+    }
+
+    #[test]
+    fn folded_instructions_are_on_their_lines() {
+        let mut b = B::default();
+        let sb = "Ljava/lang/StringBuilder;";
+        let t_sb = b.t(sb);
+        let init = b.m(sb, "<init>", "V", &[]);
+        let to_string = b.m(sb, "toString", "Ljava/lang/String;", &[]);
+        let m = b.m("Lcom/example/F;", "f", "Ljava/lang/String;", &[]);
+        let insns = vec![
+            0x0022,
+            t_sb as u16, // 0: new-instance v0
+            0x1070,
+            init as u16,
+            0x0000, // 2: invoke-direct {v0}, <init>
+            0x106e,
+            to_string as u16,
+            0x0000, // 5: invoke-virtual {v0}, toString
+            0x000c, // 8: move-result-object v0
+            0x0011, // 9: return-object v0
+        ];
+        let (_, out) = one_method(b, method(m, 9, Some(code(1, 0, insns))));
+        let line = |text: &str| {
+            let i = out.text.lines().position(|l| l == text).unwrap();
+            out.lines[i].clone()
+        };
+        let new = line("    v0 = new StringBuilder();");
+        assert_eq!((new.offset, new.also), (Some(0), Some(2)));
+        let call = line("    v0 = v0.toString();");
+        assert_eq!((call.offset, call.also), (Some(5), Some(8)));
+        let ret = line("    return v0;");
+        assert_eq!((ret.offset, ret.also), (Some(9), None));
     }
 
     #[test]
@@ -2299,6 +2374,28 @@ mod tests {
         ] {
             assert!(out.text.contains(line), "missing {line:?} in\n{}", out.text);
         }
+        // A name an earlier parameter already took stays a register.
+        let mut b = B::default();
+        let fld = b.f("Lcom/example/D;", "total", "I");
+        let m = b.m("Lcom/example/D;", "f", "V", &["I", "I"]);
+        let key = b.s("key");
+        let mut debug = uleb(10);
+        debug.extend(uleb(2));
+        debug.extend(uleb(key + 1));
+        debug.extend(uleb(key + 1));
+        debug.extend([0x00]);
+        let spec = CodeSpec {
+            debug: Some(debug),
+            ..code(4, 3, vec![0x1259, fld as u16, 0x1359, fld as u16, 0x000e])
+        };
+        let (_, out) = one_method(b, method(m, 1, Some(spec)));
+        for line in [
+            "public void f(int key, int p2) {\n",
+            "    p0.total = key;\n",
+            "    p0.total = p2;\n",
+        ] {
+            assert!(out.text.contains(line), "missing {line:?} in\n{}", out.text);
+        }
     }
 
     #[test]
@@ -2515,6 +2612,83 @@ mod tests {
         out
     }
 
+    /// A random body built from nested `if`, `if/else` and `while` shapes
+    /// (as a compiler lays them out), with plain statements and an early
+    /// `return-void` here and there, ending in `return-void`.
+    fn shaped_body(rng: &mut Rng) -> Vec<u16> {
+        enum Item {
+            Plain(Vec<u16>),
+            /// A branch opcode word (`goto/16` or `if-eqz`) to a label.
+            Branch(u16, usize),
+            Label(usize),
+        }
+        fn shapes(rng: &mut Rng, depth: usize, items: &mut Vec<Item>, labels: &mut usize) {
+            for _ in 0..1 + rng.below(3) {
+                let a = rng.below(3) as u16;
+                let mut label = || {
+                    *labels += 1;
+                    *labels - 1
+                };
+                let kind = if depth >= 3 { 0 } else { rng.below(5) };
+                match kind {
+                    0 | 1 => items.push(Item::Plain(if rng.below(12) == 0 {
+                        vec![0x000e]
+                    } else {
+                        vec![(1 << 12) | (a << 8) | 0x12]
+                    })),
+                    2 => {
+                        let end = label();
+                        items.push(Item::Branch((a << 8) | 0x38, end));
+                        shapes(rng, depth + 1, items, labels);
+                        items.push(Item::Label(end));
+                    }
+                    3 => {
+                        let (els, end) = (label(), label());
+                        items.push(Item::Branch((a << 8) | 0x38, els));
+                        shapes(rng, depth + 1, items, labels);
+                        items.push(Item::Branch(0x0029, end));
+                        items.push(Item::Label(els));
+                        shapes(rng, depth + 1, items, labels);
+                        items.push(Item::Label(end));
+                    }
+                    _ => {
+                        let (head, end) = (label(), label());
+                        items.push(Item::Label(head));
+                        items.push(Item::Branch((a << 8) | 0x38, end));
+                        shapes(rng, depth + 1, items, labels);
+                        items.push(Item::Branch(0x0029, head));
+                        items.push(Item::Label(end));
+                    }
+                }
+            }
+        }
+        let mut items = Vec::new();
+        let mut labels = 0;
+        shapes(rng, 0, &mut items, &mut labels);
+        items.push(Item::Plain(vec![0x000e]));
+        let mut at = vec![0usize; labels];
+        let mut off = 0;
+        for item in &items {
+            match item {
+                Item::Plain(u) => off += u.len(),
+                Item::Branch(..) => off += 2,
+                Item::Label(l) => at[*l] = off,
+            }
+        }
+        let mut out = Vec::new();
+        for item in &items {
+            match item {
+                Item::Plain(u) => out.extend(u),
+                Item::Branch(op, l) => {
+                    let rel = at[*l] as i32 - out.len() as i32;
+                    out.extend([*op, rel as i16 as u16]);
+                }
+                Item::Label(_) => {}
+            }
+        }
+        out
+    }
+
     #[test]
     fn every_instruction_accounted_for() {
         let mut rng = Rng(0x0123_4567_89AB_CDEF);
@@ -2529,7 +2703,11 @@ mod tests {
             let mut methods = Vec::new();
             for k in 0..50 {
                 let m = b.m(&desc, &format!("m{k}"), "V", &["I"]);
-                let body = random_body(&mut rng, obj, call, obj_init, s);
+                let body = if k % 4 == 3 {
+                    shaped_body(&mut rng)
+                } else {
+                    random_body(&mut rng, obj, call, obj_init, s)
+                };
                 methods.push(method(m, 9, Some(code(4, 1, body))));
             }
             classes.push((desc, methods));
@@ -2693,13 +2871,18 @@ mod tests {
         let mut methods = Vec::new();
         for k in 0..3_000 {
             let m = b.m("Lcom/example/R;", &format!("m{k}"), "V", &["I"]);
-            let body = random_body(&mut rng, obj, call, obj_init, s);
+            let body = if k % 2 == 1 {
+                shaped_body(&mut rng)
+            } else {
+                random_body(&mut rng, obj, call, obj_init, s)
+            };
             methods.push(method(m, 9, Some(code(4, 1, body))));
         }
         b.class("Lcom/example/R;", methods, vec![]);
         let dex = b.dex();
         let data = dex.class_def(0).unwrap().data.unwrap();
         let mut compared = 0;
+        let mut shapes = [0usize; 3];
         for em in &data.direct_methods {
             let code = dex.code_item(em.code_off).unwrap();
             let d = decode_method(&dex, &code, MAX_INSNS_PER_METHOD);
@@ -2715,8 +2898,74 @@ mod tests {
                 assert_eq!(got, expected, "{evs:?}");
             }
             compared += 1;
+            // The shapes the compared plans hold.
+            let mut depth = 0usize;
+            for ev in &evs {
+                match ev {
+                    Ev::If(_) | Ev::While(_) => {
+                        depth += 1;
+                        if depth >= 2 {
+                            shapes[2] += 1;
+                        }
+                    }
+                    Ev::Close(_) => depth -= 1,
+                    _ => {}
+                }
+                match ev {
+                    Ev::While(_) => shapes[0] += 1,
+                    Ev::Else(_) => shapes[1] += 1,
+                    _ => {}
+                }
+            }
         }
         assert!(compared >= 400, "{compared}");
+        // Loops, else parts and nesting are all compared.
+        let [loops, elses, nested] = shapes;
+        assert!(
+            loops >= 20 && elses >= 20 && nested >= 20,
+            "while {loops}, else {elses}, nested {nested}"
+        );
+    }
+
+    #[test]
+    fn dropping_an_else_part_is_caught_by_the_comparison() {
+        // `if (c) { A } else { B }; C`, planned without its else part: the
+        // comparison must tell the two apart.
+        let mut b = B::default();
+        let m = b.m("Lcom/example/M;", "sign", "I", &["I"]);
+        let insns = vec![0x013d, 4, 0x1012, 0x0328, 0x0013, 0xffff, 0x000f];
+        b.class(
+            "Lcom/example/M;",
+            vec![method(m, 9, Some(code(2, 1, insns)))],
+            vec![],
+        );
+        let dex = b.dex();
+        let em = encoded(&dex, 0, MethodPos::Direct(0));
+        let code = dex.code_item(em.code_off).unwrap();
+        let d = decode_method(&dex, &code, MAX_INSNS_PER_METHOD);
+        let cfg = blocks(&d, &code).unwrap();
+        let evs = plan(&cfg).unwrap();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Else(_))));
+        let wrong: Vec<Ev> = evs
+            .iter()
+            .map(|e| match e {
+                Ev::Else(g) => Ev::Close(*g),
+                other => *other,
+            })
+            .collect();
+        let differs = |evs: &[Ev]| {
+            let nodes = tree(evs);
+            (0..2).any(|first| {
+                let mut a = Rng(7 + first);
+                let mut b = Rng(7 + first);
+                let expected = run_cfg(&cfg, &mut || a.below(2) == 0, 50);
+                let mut got = Vec::new();
+                run_tree(&nodes, &cfg, &mut || b.below(2) == 0, &mut got, 50);
+                got != expected
+            })
+        };
+        assert!(!differs(&evs));
+        assert!(differs(&wrong));
     }
 
     #[test]

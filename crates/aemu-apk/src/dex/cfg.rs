@@ -51,7 +51,14 @@ pub(crate) enum CfgError {
     /// A branch, switch or handler at this offset names a place that isn't
     /// the start of a decoded instruction.
     BadTarget(u32),
+    /// The switches name more targets, together, than the method's budget
+    /// ([`MAX_SWITCH_TARGETS`] plus its code units).
+    TooManyTargets,
 }
+
+/// Switch targets one method's switches may name together, besides one per
+/// code unit (switches sharing a payload each count its targets).
+pub(crate) const MAX_SWITCH_TARGETS: usize = super::insn::MAX_PAYLOAD_ENTRIES;
 
 /// What an instruction does to control flow.
 enum Flow {
@@ -66,15 +73,19 @@ enum Flow {
 /// instruction, at every branch, switch and handler target, after every
 /// branch, switch, return and throw, and at each try's start and end.
 /// Exception edges aren't modelled (the Java-like view shows a method with
-/// tries as smali). Work is linear in the instructions and switch targets
-/// (one binary search each); the block count is checked against
-/// [`MAX_BLOCKS_PER_METHOD`] before any block is built.
+/// tries as smali). Work is linear in the instructions and in the switch
+/// targets expanded (one binary search each), which are capped at one per
+/// code unit plus [`MAX_SWITCH_TARGETS`] however many switches share a
+/// payload ([`CfgError::TooManyTargets`] past it); the block count is
+/// checked against [`MAX_BLOCKS_PER_METHOD`] before any block is built.
 pub(crate) fn blocks(d: &Decoded, code: &CodeItem) -> Result<Cfg, CfgError> {
     let insns = &d.insns;
     let n = insns.len();
     if n == 0 {
         return Ok(Cfg::default());
     }
+    let units = code.insns.len() / 2;
+    let mut targets_left = units.saturating_add(MAX_SWITCH_TARGETS);
     // The instruction starting at `at`, by index.
     let index_of = |at: u32| -> Option<usize> {
         let k = insns.partition_point(|i| i.offset < at);
@@ -112,6 +123,11 @@ pub(crate) fn blocks(d: &Decoded, code: &CodeItem) -> Result<Cfg, CfgError> {
                     | super::insn::Payload::SparseSwitch { targets, .. } => targets,
                     super::insn::Payload::FillArray { .. } => return Err(bad),
                 };
+                // Switches sharing a payload each expand it: charge every
+                // expansion before making it.
+                targets_left = targets_left
+                    .checked_sub(rels.len())
+                    .ok_or(CfgError::TooManyTargets)?;
                 let mut ts = Vec::with_capacity(rels.len().min(1_024));
                 for &rel in rels {
                     let t = target(insn.offset, rel).ok_or(bad)?;
@@ -326,6 +342,35 @@ mod tests {
         let cfg = blocks(&d, &c).unwrap();
         let starts: Vec<u32> = cfg.blocks.iter().map(|b| b.start).collect();
         assert_eq!(starts, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn switches_sharing_one_large_payload_are_budgeted() {
+        // 1,000 switches naming one payload of 60,000 targets: 60 million
+        // targets if each switch expanded it. Refused within the budget.
+        let n = 1_000u32;
+        let payload_at = 3 * n + 2;
+        let mut insns = Vec::new();
+        for k in 0..n {
+            let rel = payload_at - 3 * k;
+            insns.extend([0x002b, rel as u16, (rel >> 16) as u16]);
+        }
+        insns.extend([0x000e, 0x0000]);
+        let entries = 60_000u16;
+        insns.extend([0x0100, entries, 0, 0]);
+        for _ in 0..entries {
+            insns.extend([3, 0]);
+        }
+        let (_, c, d) = decoded(code(1, 0, insns));
+        let started = std::time::Instant::now();
+        assert_eq!(blocks(&d, &c), Err(CfgError::TooManyTargets));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // One switch with the same payload is within it.
+        let mut insns = vec![0x002b, 4, 0, 0x000e];
+        insns.extend([0x0100, 2, 0, 0, 3, 0, 3, 0]);
+        let (_, c, d) = decoded(code(1, 0, insns));
+        let cfg = blocks(&d, &c).unwrap();
+        assert_eq!(cfg.blocks[0].term, Term::Switch);
     }
 
     #[test]
