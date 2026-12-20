@@ -28,7 +28,7 @@ use self::facts::{FactsStrip, Size, small};
 use self::open::{Built, NOT_TEXT, PAGED_NOTE, RENDER_CUT, SQLITE_NOTE};
 use self::paged::{PAGE_FAILED, PagedSource, SearchAnswer, StringsAnswer};
 use super::editor::TextEditor;
-use super::hexview::{HexAction, HexView, NoSource};
+use super::hexview::{HexAction, HexView, NoSource, offset_digits};
 use super::highlight::Lang;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
@@ -55,6 +55,8 @@ const MAX_DECODE_SELECTION: u64 = 4 * 1024 * 1024;
 const EDITS_FIRST: &str = "Undo your edits first: reopening reads the file as opened";
 /// Said when Format or Minify can't read the text.
 const NOT_WELL_FORMED: &str = "Not well-formed: it can't be formatted";
+/// Format or Minify refused: the result would pass the edit cap.
+const FORMAT_TOO_BIG: &str = "Formatted text would be over 4 MiB";
 
 /// The formats the Language picker offers.
 const LANGS: [(Lang, &str); 15] = [
@@ -447,6 +449,8 @@ impl Ready {
 
     fn reformat(&mut self, minify: bool) {
         match self.formatted(minify) {
+            // Refused before the text is touched: no undo step.
+            Some(text) if text.len() > EDIT_CAP => self.tool_note = Some(FORMAT_TOO_BIG),
             Some(text) => {
                 if let Some(ed) = self.editor.as_mut() {
                     ed.replace_text(text);
@@ -672,7 +676,15 @@ impl Viewer {
 
     /// Reading `path` failed (the notice says why): a viewer waiting for
     /// it stops waiting, and the pages on their way show the failure.
+    #[cfg(test)]
     pub fn failed(&mut self, path: &str) {
+        self.read_failed(path, PAGE_FAILED);
+    }
+
+    /// Reading `path` failed for `reason` (the notice says it too): a
+    /// viewer waiting for it stops waiting, and the pages on their way show
+    /// the failure (the text view's page with `reason`, once).
+    pub fn read_failed(&mut self, path: &str, reason: &str) {
         if path != self.path {
             return;
         }
@@ -680,7 +692,7 @@ impl Viewer {
             State::Loading => self.state = State::Failed,
             State::Paged(p) if p.hex.is_none() => self.state = State::Failed,
             State::Paged(p) => {
-                p.src.read_failed();
+                p.src.read_failed(reason);
                 p.feed();
             }
             _ => {}
@@ -1267,8 +1279,8 @@ impl Viewer {
                     }
                 });
                 small(ui, "Each page is 64 KiB, read as UTF-8");
-                if p.text.as_ref().is_none_or(|(n, _)| *n != p.text_page) {
-                    let page = p.text_page;
+                let page = p.text_page;
+                if p.text.as_ref().is_none_or(|(n, _)| *n != page) {
                     match p.src.page(page) {
                         Some(bytes) => {
                             let text = String::from_utf8_lossy(bytes).into_owned();
@@ -1280,9 +1292,27 @@ impl Viewer {
                         }
                     }
                 }
+                let failure = p
+                    .src
+                    .text_failure(page)
+                    .filter(|_| p.text.is_none())
+                    .map(|reason| {
+                        let width = offset_digits(p.src.total.unwrap_or(0));
+                        format!(
+                            "Couldn't read bytes at 0x{:0width$x}: {}",
+                            page.saturating_mul(HEX_PAGE),
+                            sanitize_line(&truncate(reason, 200), false)
+                        )
+                    });
                 match p.text.as_mut() {
                     Some((_, ed)) => {
                         ed.show(ui, page_text_id(id), hl);
+                    }
+                    None if failure.is_some() => {
+                        small(ui, failure.as_deref().unwrap_or_default());
+                        if ui.button("Retry").clicked() {
+                            p.src.retry_text_page(page);
+                        }
                     }
                     None => {
                         ui.horizontal(|ui| {
@@ -1380,6 +1410,20 @@ impl Viewer {
             }
             State::Paged(p) if matches!(mode, Mode::Hex | Mode::Text) => p.mode = mode,
             _ => {}
+        }
+    }
+
+    /// Shows page `n` in the paged text view.
+    pub fn set_text_page(&mut self, n: u64) {
+        if let State::Paged(p) = &mut self.state {
+            p.text_page = n;
+        }
+    }
+
+    /// The paged text view's Retry.
+    pub fn retry_text(&mut self) {
+        if let State::Paged(p) = &mut self.state {
+            p.src.retry_text_page(p.text_page);
         }
     }
 

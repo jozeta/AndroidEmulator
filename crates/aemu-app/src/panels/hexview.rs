@@ -619,7 +619,7 @@ fn hex_column(bytes: &[Option<u8>], missing: &str) -> String {
 }
 
 /// The hex digits an offset in a file of `total` bytes needs (at least 8).
-fn offset_digits(total: u64) -> usize {
+pub fn offset_digits(total: u64) -> usize {
     let last = total.saturating_sub(1);
     let bits = 64 - last.leading_zeros() as usize;
     bits.div_ceil(4).max(8)

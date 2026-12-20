@@ -1054,7 +1054,7 @@ impl Tools {
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
             ToolUpdate::FileReadFailed { path, error } => {
-                self.files.viewer_failed(&path);
+                self.files.viewer_failed(&path, &error.title);
                 self.set_notice(Message::error(error));
             }
             ToolUpdate::AppsFailed(e) => {

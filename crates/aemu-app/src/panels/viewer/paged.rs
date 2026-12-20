@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const GROUP: u64 = MAX_PAGES_PER_READ as u64;
 /// Said under rows whose read failed.
 pub const PAGE_FAILED: &str = "Couldn't read this part of the file";
+/// Why the text view's page didn't come: the read ended before it.
+pub const SHORT_READ: &str = "Short read";
 
 /// Request numbers of searches and strings lists: one sequence for the
 /// whole app, so no two requests share one.
@@ -83,6 +85,11 @@ pub struct PagedSource {
     /// Hits of the running search so far.
     search_hits: usize,
     strings: Option<u64>,
+    /// The page the text view waits for (its group's read is on its way).
+    text_wanted: Option<u64>,
+    /// The text view's page whose read failed, and why: never asked again
+    /// until Retry.
+    text_failed: Option<(u64, String)>,
 }
 
 impl std::fmt::Debug for PagedSource {
@@ -110,6 +117,8 @@ impl PagedSource {
             search: None,
             search_hits: 0,
             strings: None,
+            text_wanted: None,
+            text_failed: None,
         }
     }
 
@@ -166,12 +175,33 @@ impl PagedSource {
         self.cache.back().map(|(_, b)| b.as_slice())
     }
 
-    /// Asks for `page` for the text view (no hex view waits for it).
+    /// Asks for `page` for the text view (no hex view waits for it). A
+    /// page whose read failed is not asked again: only Retry asks.
     pub fn want_text_page(&mut self, page: u64) {
         if self.cache.iter().any(|(p, _)| *p == page) {
             return;
         }
+        if self.text_failed.as_ref().is_some_and(|(p, _)| *p == page) {
+            return;
+        }
+        self.text_wanted = Some(page);
         self.ask_group(page - page % GROUP);
+    }
+
+    /// Why the text view's `page` couldn't be read, while it isn't kept.
+    pub fn text_failure(&self, page: u64) -> Option<&str> {
+        match &self.text_failed {
+            Some((p, reason)) if *p == page => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Retry: forgets the failure of `page` and asks for it once.
+    pub fn retry_text_page(&mut self, page: u64) {
+        if self.text_failure(page).is_some() {
+            self.text_failed = None;
+            self.want_text_page(page);
+        }
     }
 
     fn keep(&mut self, page: u64, bytes: Vec<u8>) {
@@ -197,6 +227,16 @@ impl PagedSource {
             }
             self.keep(page, chunk.to_vec());
         }
+        if let Some(page) = self.text_wanted {
+            if (first..first + got).contains(&page) {
+                self.text_wanted = None;
+                self.text_failed = None;
+            } else if page >= first && page < first.saturating_add(GROUP) {
+                // Its read came back without it.
+                self.text_wanted = None;
+                self.text_failed = Some((page, SHORT_READ.to_owned()));
+            }
+        }
         // A page asked for that didn't come: a short read.
         let last = first + GROUP.max(got);
         let missing: Vec<u64> = self.wanted.range(first + got..last).copied().collect();
@@ -208,7 +248,13 @@ impl PagedSource {
 
     /// A read of this file failed: every page on its way failed (the
     /// answer doesn't say which read it was).
-    pub fn read_failed(&mut self) {
+    pub fn read_failed(&mut self, reason: &str) {
+        if let Some(page) = self.text_wanted
+            && self.in_flight.contains(&(page - page % GROUP))
+        {
+            self.text_wanted = None;
+            self.text_failed = Some((page, reason.to_owned()));
+        }
         self.in_flight.clear();
         self.failed.extend(std::mem::take(&mut self.wanted));
     }
@@ -407,7 +453,7 @@ mod tests {
         s.arrived(0, &vec![0u8; HEX_PAGE as usize], 16 * HEX_PAGE);
         assert_eq!(s.take_pages().1, [2], "page 2 never came");
         s.request_page(&f, 20);
-        s.read_failed();
+        s.read_failed(PAGE_FAILED);
         assert_eq!(s.take_pages().1, [20]);
     }
 

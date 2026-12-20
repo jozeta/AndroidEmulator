@@ -715,9 +715,9 @@ impl FilesView {
 
     /// Reading `path` failed: the viewer waiting for it stops waiting, and
     /// pages on their way show the failure.
-    pub fn viewer_failed(&mut self, path: &str) {
+    pub fn viewer_failed(&mut self, path: &str, reason: &str) {
         if let Some(v) = self.viewer.as_mut() {
-            v.failed(path);
+            v.read_failed(path, reason);
         }
     }
 

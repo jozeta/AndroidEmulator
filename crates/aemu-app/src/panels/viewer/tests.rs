@@ -888,3 +888,141 @@ fn a_cut_prefs_file_shows_a_partial_table() {
     assert!(v.prefs_cut());
     assert_eq!(v.copy_text().as_deref(), Some("a\tint\t1"));
 }
+
+/// A paged viewer of a 64-page file, routed through the Files tab, its
+/// first 16 pages read, showing the text of page 40.
+fn paged_text_on_page_40(ctx: &Context) -> crate::panels::Tools {
+    let mut t = crate::panels::Tools::default();
+    t.files.open_found("d", "/x/big", &mut Vec::new());
+    t.apply(ToolUpdate::FileContent {
+        path: "/x/big".into(),
+        facts: FileFacts::default(),
+        bytes: vec![b'a'; 16].into(),
+        truncated: true,
+        sha256: None,
+    });
+    t.apply(ToolUpdate::FilePages {
+        path: "/x/big".into(),
+        first: 0,
+        bytes: vec![b'a'; 16 * HEX_PAGE as usize].into(),
+        total: 64 * HEX_PAGE,
+    });
+    let v = t.files.viewer.as_mut().expect("viewer");
+    v.set_mode(Mode::Text);
+    v.set_text_page(40);
+    let (_, _, out) = pass(ctx, v, vec![]);
+    let asks = tools(&out)
+        .into_iter()
+        .filter(|c| matches!(c, ToolCommand::ReadPages { first: 32, .. }))
+        .count();
+    assert_eq!(asks, 1, "{out:?}");
+    t
+}
+
+fn read_failed(t: &mut crate::panels::Tools, path: &str) {
+    t.apply(ToolUpdate::FileReadFailed {
+        path: path.into(),
+        error: aemu_core::UserError {
+            title: "Permission denied".into(),
+            next_step: String::new(),
+            details: String::new(),
+        },
+    });
+}
+
+fn read_pages(out: &[Command]) -> usize {
+    tools(out)
+        .iter()
+        .filter(|c| matches!(c, ToolCommand::ReadPages { .. }))
+        .count()
+}
+
+#[test]
+fn paged_text_failed_page_stops_and_shows_reason() {
+    let ctx = Context::default();
+    let mut t = paged_text_on_page_40(&ctx);
+    // A failure for another file changes nothing: still waiting.
+    read_failed(&mut t, "/x/other");
+    t.notice = None;
+    let v = t.files.viewer.as_mut().expect("viewer");
+    let (_, text, out) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Reading the page"), "{text}");
+    assert_eq!(read_pages(&out), 0, "{out:?}");
+    // Pages of another group (a stale answer) change nothing either.
+    t.apply(ToolUpdate::FilePages {
+        path: "/x/big".into(),
+        first: 16,
+        bytes: vec![b'a'; 16 * HEX_PAGE as usize].into(),
+        total: 64 * HEX_PAGE,
+    });
+    let v = t.files.viewer.as_mut().expect("viewer");
+    let (_, text, out) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Reading the page"), "{text}");
+    assert_eq!(read_pages(&out), 0, "{out:?}");
+    // The read fails: the reason shows, with Retry, and nothing is asked
+    // again on its own, frame after frame.
+    read_failed(&mut t, "/x/big");
+    assert!(t.notice.is_some(), "one notice for the failure");
+    t.notice = None;
+    for _ in 0..5 {
+        let v = t.files.viewer.as_mut().expect("viewer");
+        let (_, text, out) = pass(&ctx, v, vec![]);
+        assert!(
+            text.contains("Couldn't read bytes at 0x00280000: Permission denied"),
+            "{text}"
+        );
+        assert!(text.contains("Retry"), "{text}");
+        assert!(!text.contains("Reading the page"), "{text}");
+        assert_eq!(read_pages(&out), 0, "{out:?}");
+    }
+    assert!(t.notice.is_none(), "no notice per frame");
+}
+
+#[test]
+fn paged_text_retry_requests_once() {
+    let ctx = Context::default();
+    let mut t = paged_text_on_page_40(&ctx);
+    read_failed(&mut t, "/x/big");
+    let v = t.files.viewer.as_mut().expect("viewer");
+    pass(&ctx, v, vec![]);
+    v.retry_text();
+    let (_, text, out) = pass(&ctx, v, vec![]);
+    assert_eq!(read_pages(&out), 1, "{out:?}");
+    assert!(text.contains("Reading the page"), "{text}");
+    let (_, _, out) = pass(&ctx, v, vec![]);
+    assert_eq!(read_pages(&out), 0, "asked once: {out:?}");
+    // It comes this time: the text shows.
+    t.apply(ToolUpdate::FilePages {
+        path: "/x/big".into(),
+        first: 32,
+        bytes: vec![b'z'; 16 * HEX_PAGE as usize].into(),
+        total: 64 * HEX_PAGE,
+    });
+    let v = t.files.viewer.as_mut().expect("viewer");
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("zzzz"), "{text}");
+    assert!(!text.contains("Couldn't read bytes"), "{text}");
+}
+
+#[test]
+fn format_over_cap_refused_text_unchanged() {
+    let ctx = Context::default();
+    // Minified JSON under the cap whose indented form is far over it.
+    let mut src = String::from("[1");
+    while src.len() < 3 * 1024 * 1024 {
+        src.push_str(",1");
+    }
+    src.push(']');
+    let mut v = loaded("/x/a.json", src.as_bytes());
+    v.format();
+    assert_eq!(v.editor().expect("editor").text(), src, "unchanged");
+    assert!(!v.is_dirty(), "no undo step, nothing changed");
+    let (_, text, _) = pass(&ctx, &mut v, vec![]);
+    assert!(
+        text.contains("Formatted text would be over 4 MiB"),
+        "{text}"
+    );
+    focus_editor(&ctx, &mut v);
+    pass(&ctx, &mut v, vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(v.editor().expect("editor").text(), src, "nothing to undo");
+}
