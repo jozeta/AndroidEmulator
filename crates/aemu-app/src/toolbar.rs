@@ -279,11 +279,18 @@ pub fn toolbar_layout(rect: Rect) -> Vec<(&'static ToolButton, Rect)> {
     layout
 }
 
-/// A button's tooltip with its shortcut, e.g. "Power (⌘P)".
+/// A button's tooltip with its shortcut, e.g. "Power (⌘P)". Library's and
+/// Rotate's say what their keys do while the Files list shows (the Files
+/// tab's own ⌘L and ⌘R; the Shortcuts window says it too).
 pub fn tooltip(tool: Tool, text: &str) -> String {
-    match crate::shortcuts::shortcut_for(tool) {
-        Some(s) => format!("{text} ({})", crate::shortcuts::shortcut_text(s)),
-        None => text.to_string(),
+    let Some(s) = crate::shortcuts::shortcut_for(tool) else {
+        return text.to_string();
+    };
+    let keys = crate::shortcuts::shortcut_text(s);
+    match tool {
+        Tool::Library => format!("{text} ({keys}; in Files, {keys} edits the path)"),
+        Tool::Rotate => format!("{text} ({keys}; in Files, {keys} refreshes)"),
+        _ => format!("{text} ({keys})"),
     }
 }
 
@@ -502,15 +509,43 @@ mod tests {
         assert_eq!(rotate.tooltip, "Rotate (portrait/landscape)");
     }
 
+    /// ⌘L and ⌘R are the Files list's while it shows: the tooltips say so.
+    #[test]
+    fn library_and_rotate_tooltips_name_the_files_keys() {
+        let key = |t| crate::shortcuts::shortcut_text(crate::shortcuts::shortcut_for(t).unwrap());
+        assert_eq!(
+            tooltip(Tool::Library, "Library"),
+            format!(
+                "Library ({}; in Files, {} edits the path)",
+                key(Tool::Library),
+                key(Tool::Library)
+            )
+        );
+        assert_eq!(
+            tooltip(Tool::Rotate, "Rotate (portrait/landscape)"),
+            format!(
+                "Rotate (portrait/landscape) ({}; in Files, {} refreshes)",
+                key(Tool::Rotate),
+                key(Tool::Rotate)
+            )
+        );
+        assert_eq!(
+            tooltip(Tool::Power, "Power"),
+            format!("Power ({})", key(Tool::Power))
+        );
+    }
+
     #[test]
     fn toolbar_buttons_have_tooltips() {
         for b in TOOLBAR.iter().chain(NAV_BAR) {
             assert!(!b.tooltip.trim().is_empty(), "{:?} has no tooltip", b.tool);
             let shortcut = crate::shortcuts::shortcut_for(b.tool).expect("shortcut");
             let text = tooltip(b.tool, b.tooltip);
+            let keys = crate::shortcuts::shortcut_text(shortcut);
             assert!(
                 text.starts_with(b.tooltip)
-                    && text.ends_with(&format!(" ({})", crate::shortcuts::shortcut_text(shortcut))),
+                    && (text.ends_with(&format!(" ({keys})"))
+                        || text.contains(&format!(" ({keys}; in Files, "))),
                 "{text}"
             );
         }

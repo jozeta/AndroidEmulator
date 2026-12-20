@@ -446,12 +446,10 @@ impl FilesView {
         }
     }
 
-    #[cfg(test)]
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }
 
-    #[cfg(test)]
     pub fn can_go_forward(&self) -> bool {
         !self.forward.is_empty()
     }
@@ -1302,6 +1300,7 @@ impl FilesView {
         if keys.edit_path {
             self.begin_path_edit();
         }
+        let (mut back_now, mut forward_now) = (false, false);
         let bar = self.toolbar(ui, id, busy);
         if bar.refresh {
             target = Some(self.path.clone());
@@ -1320,6 +1319,8 @@ impl FilesView {
             }
             Some(FolderAction::Upload(remote_dir)) => *pick = Some(Pick::Push { remote_dir }),
             Some(FolderAction::Find) => self.find.open = true,
+            Some(FolderAction::Back) => back_now = true,
+            Some(FolderAction::Forward) => forward_now = true,
             Some(FolderAction::Row(action)) => self.apply(id, action, out),
             None => {}
         }
@@ -1389,9 +1390,9 @@ impl FilesView {
             }
             main.add_space(4.0);
         }
-        if keys.back {
+        if keys.back || back_now {
             self.go_back(id, out);
-        } else if keys.forward {
+        } else if keys.forward || forward_now {
             self.go_forward(id, out);
         } else if let Some(next) = target {
             self.go(id, next, out);
@@ -1472,7 +1473,38 @@ impl FilesView {
         let folder = self.shown.clone();
         let mark = self.compare_mark.clone();
         let mut columns = self.show_columns;
+        let (can_back, can_forward) = (self.can_go_back(), self.can_go_forward());
         ui.menu_button("⋯", |ui| {
+            // The history's only visible way (the keys and mouse buttons
+            // are the others): keep it when the folder menu replaces this.
+            for (label, keys, enabled, item, none) in [
+                (
+                    "Back",
+                    crate::shortcuts::files_back_keys(),
+                    can_back,
+                    FolderAction::Back,
+                    "No folder before this one yet.",
+                ),
+                (
+                    "Forward",
+                    crate::shortcuts::files_forward_keys(),
+                    can_forward,
+                    FolderAction::Forward,
+                    "Nothing to go forward to.",
+                ),
+            ] {
+                if ui
+                    .add_enabled(enabled, Button::new(label).shortcut_text(keys))
+                    .clicked()
+                {
+                    action = Some(item);
+                    ui.close();
+                }
+                if !enabled {
+                    muted(ui, none);
+                }
+            }
+            ui.separator();
             if ui
                 .add_enabled(can_create, Button::new("New folder"))
                 .clicked()
@@ -1857,6 +1889,9 @@ struct ToolbarOut {
 
 /// An item of the "⋯" folder menu.
 enum FolderAction {
+    /// Back and Forward through the folders visited.
+    Back,
+    Forward,
     NewFolder,
     /// Upload files into this folder (the file picker asks which).
     Upload(String),
@@ -3928,6 +3963,42 @@ mod tests {
         drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, press);
         drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, release);
         assert_eq!(v.database_waiting(), None, "Cancel stops waiting");
+    }
+
+    /// Back and Forward are in the "⋯" menu (a visible way back for a
+    /// trackpad), each with its keys as text, on only with history.
+    #[test]
+    fn folder_menu_back_forward_follow_history() {
+        let mut v = shown_view(&["a"]);
+        let ctx = settled(&mut v);
+        click_text(&ctx, &mut v, "⋯");
+        let texts = texts_of(&ctx, &mut v);
+        let has = |t: &str| texts.iter().any(|(x, _)| x == t);
+        assert!(has("Back") && has("Forward"), "listed");
+        assert!(
+            has(&crate::shortcuts::files_back_keys()),
+            "Back's keys shown"
+        );
+        assert!(
+            has(&crate::shortcuts::files_forward_keys()),
+            "Forward's keys shown"
+        );
+        // No history: clicking does nothing.
+        let (out, _) = click_text(&ctx, &mut v, "Back");
+        assert!(listed(&out).is_empty(), "{out:?}");
+        // After a move, Back goes back and then Forward is on.
+        pass(&ctx, &mut v, key_with(Key::Escape, egui::Modifiers::NONE));
+        v.go("d", "/sdcard/a".into(), &mut vec![]);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        pass(&ctx, &mut v, vec![]);
+        click_text(&ctx, &mut v, "⋯");
+        let (out, _) = click_text(&ctx, &mut v, "Back");
+        assert_eq!(listed(&out), ["/sdcard"]);
+        v.set_listing("/sdcard", listing(&["a"]));
+        pass(&ctx, &mut v, vec![]);
+        click_text(&ctx, &mut v, "⋯");
+        let (out, _) = click_text(&ctx, &mut v, "Forward");
+        assert_eq!(listed(&out), ["/sdcard/a"]);
     }
 
     /// Until the row and folder menus come, the "⋯" button holds what left

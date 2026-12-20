@@ -86,6 +86,109 @@ pub fn shortcut_rows() -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// The Files tab's own keys (plan decision 6), as the platform writes
+/// them: what it does and its keys. Alt+arrows and the list keys work while
+/// the list has the keyboard (a row was clicked).
+pub fn files_rows_for(mac: bool) -> Vec<(&'static str, String)> {
+    let cmd = if mac { "⌘" } else { "Ctrl+" };
+    let (back, forward) = files_history_keys(mac);
+    vec![
+        ("Back", back),
+        ("Forward", forward),
+        ("Up", if mac { "⌫" } else { "Backspace" }.to_owned()),
+        ("Refresh", format!("F5 · {cmd}R")),
+        ("Edit path", format!("{cmd}L")),
+        ("Move in the list", "↑ ↓ Home End PgUp PgDn".to_owned()),
+        (
+            "Open",
+            if mac {
+                "Return · double-click"
+            } else {
+                "Enter · double-click"
+            }
+            .to_owned(),
+        ),
+        (
+            "Choose several",
+            if mac {
+                "⇧-click · ⌘-click"
+            } else {
+                "Shift+click · Ctrl+click"
+            }
+            .to_owned(),
+        ),
+        ("Leave the list", "Esc".to_owned()),
+    ]
+}
+
+/// Back's and Forward's keys: ⌘[ / ⌘] on macOS, Alt+Left / Alt+Right on
+/// Windows, and the mouse's back and forward buttons.
+fn files_history_keys(mac: bool) -> (String, String) {
+    if mac {
+        (
+            "⌘[ · mouse back".to_owned(),
+            "⌘] · mouse forward".to_owned(),
+        )
+    } else {
+        (
+            "Alt+Left · mouse back".to_owned(),
+            "Alt+Right · mouse forward".to_owned(),
+        )
+    }
+}
+
+/// Back's keys on this platform (shown beside the Files menu's Back).
+pub fn files_back_keys() -> String {
+    files_history_keys(cfg!(target_os = "macos")).0
+}
+
+/// Forward's keys on this platform.
+pub fn files_forward_keys() -> String {
+    files_history_keys(cfg!(target_os = "macos")).1
+}
+
+/// The line on ⌘L and ⌘R, which are the Files list's while it shows.
+pub fn files_note_for(mac: bool) -> String {
+    let cmd = if mac { "⌘" } else { "Ctrl+" };
+    format!(
+        "While the Files list shows, {cmd}L edits the path and {cmd}R refreshes; elsewhere they open the Library and rotate."
+    )
+}
+
+/// [`files_note_for`] on this platform.
+pub fn files_note() -> String {
+    files_note_for(cfg!(target_os = "macos"))
+}
+
+/// [`files_rows_for`] on this platform.
+pub fn files_rows() -> Vec<(&'static str, String)> {
+    files_rows_for(cfg!(target_os = "macos"))
+}
+
+/// The Shortcuts window's contents: the window's shortcuts, then the Files
+/// tab's keys and the note on ⌘L and ⌘R.
+pub fn shortcut_list(ui: &mut egui::Ui) {
+    let rows = |ui: &mut egui::Ui, salt: &str, rows: Vec<(&'static str, String)>| {
+        egui::Grid::new(salt)
+            .num_columns(2)
+            .spacing([24.0, 8.0])
+            .show(ui, |ui| {
+                for (label, keys) in rows {
+                    ui.label(label);
+                    ui.label(egui::RichText::new(keys).monospace().strong());
+                    ui.end_row();
+                }
+            });
+    };
+    rows(ui, "shortcut_rows", shortcut_rows());
+    ui.add_space(12.0);
+    ui.strong("Files tab");
+    ui.add_space(4.0);
+    rows(ui, "files_shortcut_rows", files_rows());
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(egui::RichText::new(files_note()).small()).wrap());
+}
+
 /// The viewport of the Shortcuts window.
 pub fn viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("shortcuts")
@@ -96,21 +199,12 @@ pub fn viewport() -> egui::ViewportId {
 pub fn show_window(ctx: &egui::Context) -> bool {
     let builder = egui::ViewportBuilder::default()
         .with_title("Keyboard shortcuts — AndroidEmulator")
-        .with_inner_size([340.0, 480.0])
+        .with_inner_size([380.0, 640.0])
         .with_resizable(false);
     ctx.show_viewport_immediate(viewport(), builder, |ui, _class| {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(4.0);
-            egui::Grid::new("shortcut_rows")
-                .num_columns(2)
-                .spacing([24.0, 8.0])
-                .show(ui, |ui| {
-                    for (label, keys) in shortcut_rows() {
-                        ui.label(label);
-                        ui.label(egui::RichText::new(keys).monospace().strong());
-                        ui.end_row();
-                    }
-                });
+            egui::ScrollArea::vertical().show(ui, shortcut_list);
         });
         ui.ctx()
             .input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
@@ -382,6 +476,60 @@ mod tests {
                 );
                 assert_ne!(a.action, b.action, "{} twice", a.label);
             }
+        }
+    }
+
+    #[test]
+    fn shortcuts_window_lists_files_keys() {
+        let mac = files_rows_for(true);
+        let keys = |rows: &[(&str, String)], label: &str| {
+            rows.iter()
+                .find(|(l, _)| *l == label)
+                .map(|(_, k)| k.clone())
+                .unwrap_or_else(|| panic!("{label} listed: {rows:?}"))
+        };
+        assert!(keys(&mac, "Back").contains("⌘["));
+        assert!(keys(&mac, "Back").contains("mouse"));
+        assert!(keys(&mac, "Forward").contains("⌘]"));
+        assert!(keys(&mac, "Forward").contains("mouse"));
+        assert_eq!(keys(&mac, "Up"), "⌫");
+        assert!(keys(&mac, "Refresh").contains("F5") && keys(&mac, "Refresh").contains("⌘R"));
+        assert_eq!(keys(&mac, "Edit path"), "⌘L");
+        for label in [
+            "Move in the list",
+            "Open",
+            "Choose several",
+            "Leave the list",
+        ] {
+            keys(&mac, label);
+        }
+        let win = files_rows_for(false);
+        assert!(keys(&win, "Back").contains("Alt+Left"));
+        assert!(keys(&win, "Forward").contains("Alt+Right"));
+        assert_eq!(keys(&win, "Up"), "Backspace");
+        assert!(keys(&win, "Refresh").contains("Ctrl+R"));
+        assert_eq!(keys(&win, "Edit path"), "Ctrl+L");
+        assert_eq!(
+            files_note_for(true),
+            "While the Files list shows, ⌘L edits the path and ⌘R refreshes; elsewhere they open the Library and rotate."
+        );
+        // The window draws the group, its rows and the note.
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), shortcut_list);
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        for want in ["Files tab", "Edit path", files_note().as_str()] {
+            assert!(texts.iter().any(|t| t == want), "{want:?} in {texts:?}");
         }
     }
 
