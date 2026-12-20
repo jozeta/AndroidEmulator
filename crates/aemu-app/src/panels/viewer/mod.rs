@@ -25,7 +25,7 @@ pub(crate) use facts::{access_text, mode_text};
 pub(crate) use source::next_request;
 mod open;
 pub mod save;
-pub(crate) use save::local_time_text;
+pub(crate) use save::{local_time, local_time_text};
 #[cfg(test)]
 mod save_tests;
 mod source;

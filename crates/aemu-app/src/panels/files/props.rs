@@ -412,12 +412,8 @@ fn props_body(
                 ui,
                 "Modified",
                 from(
-                    &|p| {
-                        Some(crate::panels::viewer::local_time_text(
-                            p.facts.modified_unix,
-                        ))
-                    },
-                    NOT_READ,
+                    &|p| crate::panels::viewer::local_time(p.facts.modified_unix),
+                    "The device gave a time out of range",
                 ),
             );
         });
@@ -788,6 +784,18 @@ mod tests {
             "{t:?}"
         );
         assert!(t.iter().any(|s| s.contains("Not computed yet")), "{t:?}");
+        // A time too large to show is "—" with its reason under the group.
+        let (mut v, _) = opened(FileKind::File, PATH);
+        let mut p = props(PATH);
+        p.facts.modified_unix = None;
+        answer(&mut v, &p);
+        let t = texts(v.props_window.as_ref().unwrap());
+        assert!(t.iter().any(|s| s == "—"), "{t:?}");
+        assert!(
+            t.iter()
+                .any(|s| s == "—: The device gave a time out of range"),
+            "{t:?}"
+        );
         // Before the answer, every device field says it is not read yet.
         let (v, _) = opened(FileKind::Dir, "/sdcard");
         let t = texts(v.props_window.as_ref().unwrap());

@@ -98,8 +98,13 @@ pub(super) fn made_text(t: OffsetDateTime) -> String {
 /// on a 24-hour clock, as [`made_text`] shows a backup's; "—" when the
 /// device's time is unknown or past what can be shown.
 pub(crate) fn local_time_text(unix: Option<i64>) -> String {
+    local_time(unix).unwrap_or_else(|| "—".to_owned())
+}
+
+/// [`local_time_text`], `None` where that shows "—".
+pub(crate) fn local_time(unix: Option<i64>) -> Option<String> {
     unix.and_then(|u| OffsetDateTime::from_unix_timestamp(u).ok())
-        .map_or_else(|| "—".to_owned(), made_text)
+        .map(made_text)
 }
 
 /// [`made_text`] with `offset` giving the local offset in seconds at a
