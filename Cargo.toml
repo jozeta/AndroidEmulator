@@ -112,6 +112,16 @@ tokio-tungstenite = { version = "0.30", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Packet capture summaries (aemu-capture): pcap and pcapng parsing.
 pcap-parser = "0.17"
+# Native disassembly (aemu-apk `disasm.rs`, plan decision 24), decoding only:
+# x86 and x86_64 with Intel syntax. Without default features: no encoder,
+# assembler, instruction info or the other formatters.
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel"] }
+# AArch64 disassembly (aemu-apk `disasm.rs`, decision 24); 0BSD, brings
+# yaxpeax-arch (0BSD) and bitvec (MIT). Without default features: no serde.
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std", "fmt"] }
+# yaxpeax-arm is used through yaxpeax-arch's `Decoder` trait and `U8Reader`;
+# already in the graph through yaxpeax-arm. No serde, no colours.
+yaxpeax-arch = { version = "0.3", default-features = false, features = ["std"] }
 # dev
 wiremock = "0.6"
 tempfile = "3"

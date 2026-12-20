@@ -22,6 +22,8 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     "BSL-1.0",
+    # yaxpeax-arm/yaxpeax-arch (AArch64 disassembly, aemu-apk); public-domain-equivalent, OSI-approved.
+    "0BSD",
     # Font licenses of the fonts egui bundles (epaint_default_fonts); embedding is permitted with the license notice shipped (see CLAUDE.md, open release blocker).
     "OFL-1.1",
     "Ubuntu-font-1.0",

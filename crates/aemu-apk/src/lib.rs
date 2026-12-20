@@ -18,6 +18,7 @@ mod axml;
 mod bytes;
 mod codeindex;
 mod dex;
+mod disasm;
 mod elf;
 mod manifest;
 mod native;
@@ -60,6 +61,10 @@ pub use dex::{
 pub use dex::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
     XrefSite, XrefTarget, XrefUse, build_xrefs,
+};
+pub use disasm::{
+    ARM32_REFUSED, Arch, Disasm, DisasmLine, DisasmStart, MAX_DISASM_BYTES, MAX_DISASM_INSNS,
+    arch_of, disassemble,
 };
 pub use elf::{
     ElfClass, ElfInfo, JniName, MAX_ELF_MODEL_BYTES, MAX_ELF_NOTES, MAX_LIBS,
