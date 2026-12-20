@@ -17,6 +17,7 @@ pub mod kinds;
 mod list;
 mod menus;
 mod pathbar;
+mod props;
 
 #[cfg(test)]
 use list::COLUMNS;
@@ -253,6 +254,13 @@ pub struct FilesView {
     folder_rows: Vec<(Rect, String)>,
     /// The folder row lit up under dragged rows or files.
     pub drop_row: Option<usize>,
+    /// The Properties window (one at a time).
+    pub props_window: Option<props::FilePropsWindow>,
+    /// Where the Properties window and its buttons were drawn.
+    #[cfg(test)]
+    pub props_rect: Option<Rect>,
+    #[cfg(test)]
+    pub props_buttons: Vec<(&'static str, Rect)>,
     /// The name being typed for a new file or folder.
     new_item: Option<menus::NewItem>,
     /// The row or folder menu on show.
@@ -1035,6 +1043,7 @@ impl FilesView {
         if let Some(v) = self.viewer.as_mut() {
             v.properties(props);
         }
+        self.properties_answer(props);
     }
 
     /// Reading the properties of `path` failed.
@@ -1042,6 +1051,7 @@ impl FilesView {
         if let Some(v) = self.viewer.as_mut() {
             v.properties_failed(path, reason);
         }
+        self.properties_failed(path, reason);
     }
 
     /// Opens the file at the full device path `path` (a find result) in the

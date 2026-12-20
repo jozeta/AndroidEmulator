@@ -22,8 +22,6 @@ pub(super) const MENU_HINT: &str =
     "Right-click an item, or use its ⋯, to see what you can do with it.";
 /// Why the search items wait for the search panel (plan Task 24).
 pub(super) const SEARCH_SOON: &str = "Coming with the search panel";
-/// Why a folder's Properties wait for the Properties window (plan Task 23).
-pub(super) const FOLDER_PROPS_SOON: &str = "Coming with the Properties window";
 /// Why an item that is neither a file, a folder nor a link can't be used.
 const OTHER_KIND: &str = "This kind of item can't be opened or downloaded.";
 /// Why Compare is off for anything but a regular file.
@@ -72,9 +70,10 @@ pub(super) enum MenuAction {
     /// Open, Open in viewer, Rename…, Copy path and Compare's mark pair.
     Row(RowAction),
     ViewHex(String),
-    /// Properties of a file: the viewer's facts strip (until the
-    /// Properties window comes).
-    Properties(String),
+    /// The Properties window of a row (its name and kind).
+    Properties(String, FileKind),
+    /// The Properties window of the folder on show.
+    FolderProperties,
     /// Compare with…: the viewer opens with Compare's picker.
     CompareWith(String),
     Download(Vec<DownloadItem>),
@@ -240,8 +239,8 @@ fn file_menu(ui: &mut Ui, f: &Facts, entry: &FileEntry, items: &mut MenuLog) -> 
     if menu_item(ui, "Open as hex", openable, items) {
         picked = Some(MenuAction::ViewHex(name.clone()));
     }
-    if menu_item(ui, "Properties", openable, items) {
-        picked = Some(MenuAction::Properties(name.clone()));
+    if menu_item(ui, "Properties", one.and(usable(entry)), items) {
+        picked = Some(MenuAction::Properties(name.clone(), entry.kind));
     }
     picked = copy_path_item(ui, f, entry, items).or(picked);
     picked = download_item(ui, f, items).or(picked);
@@ -296,7 +295,9 @@ fn folder_row_menu(
     if menu_item(ui, "Open", one_usable, items) {
         picked = Some(MenuAction::Row(RowAction::Open(name.clone())));
     }
-    menu_item(ui, "Properties", f.one().and(Err(FOLDER_PROPS_SOON)), items);
+    if menu_item(ui, "Properties", one_usable, items) {
+        picked = Some(MenuAction::Properties(name.clone(), entry.kind));
+    }
     picked = copy_path_item(ui, f, entry, items).or(picked);
     picked = download_item(ui, f, items).or(picked);
     let upload = one_usable.and(if f.pushing { Err(UPLOADING) } else { Ok(()) });
@@ -381,7 +382,9 @@ fn folder_menu(ui: &mut Ui, f: &Facts, items: &mut MenuLog) -> Option<MenuAction
         picked = Some(MenuAction::Find(f.folder.clone()));
     }
     ui.separator();
-    menu_item(ui, "Properties", here.and(Err(FOLDER_PROPS_SOON)), items);
+    if menu_item(ui, "Properties", here, items) {
+        picked = Some(MenuAction::FolderProperties);
+    }
     let copy = here.and(
         editable_path(&f.folder)
             .map(|_| ())
@@ -573,12 +576,13 @@ impl FilesView {
                 let path = join(&self.shown, &name);
                 self.open_viewer_as(id, path, OpenAs::Hex, out);
             }
-            MenuAction::Properties(name) => {
+            MenuAction::Properties(name, kind) => {
                 let path = join(&self.shown, &name);
-                self.open_viewer(id, path, out);
-                if let Some(v) = self.viewer.as_mut() {
-                    v.show_properties();
-                }
+                self.open_properties(id, &path, kind, out);
+            }
+            MenuAction::FolderProperties => {
+                let path = self.shown.clone();
+                self.open_properties(id, &path, FileKind::Dir, out);
             }
             MenuAction::CompareWith(name) => {
                 let path = join(&self.shown, &name);
@@ -969,6 +973,46 @@ mod tests {
             item(&v, "Rename…")
                 .reason
                 .is_some_and(|r| r.contains("Working"))
+        );
+    }
+
+    #[test]
+    fn properties_opens_the_window_for_a_file_a_folder_a_link_and_the_folder_on_show() {
+        // (row, expected path, expected kind)
+        for (row, path, _kind) in [
+            (4, "/sdcard/b.txt", FileKind::File),
+            (1, "/sdcard/alpha", FileKind::Dir),
+            (5, "/sdcard/link", FileKind::Symlink),
+        ] {
+            let mut v = mixed_view();
+            let ctx = settled(&mut v);
+            let at = row_at(&v, row);
+            right_click(&ctx, &mut v, at);
+            assert!(item(&v, "Properties").enabled, "{path}");
+            let (out, _) = click_item(&ctx, &mut v, "Properties");
+            assert!(
+                out.iter().any(|c| matches!(c, Command::Tool {
+                    cmd: ToolCommand::FileProperties { path: p, hashes: false, totals: false }, ..
+                } if p == path)),
+                "{path}: {out:?}"
+            );
+            assert!(v.viewer.is_none(), "the viewer isn't opened");
+            let w = v.props_window.as_ref().expect("the window");
+            assert_eq!(w.path, path);
+        }
+        // The folder menu: the folder on show.
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        v.nav.click(0, Modifiers::NONE);
+        pass(&ctx, &mut v, key_with(Key::Menu, Modifiers::NONE));
+        pass(&ctx, &mut v, vec![]);
+        assert!(item(&v, "Properties").enabled);
+        let (out, _) = click_item(&ctx, &mut v, "Properties");
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Tool {
+                cmd: ToolCommand::FileProperties { path: p, .. }, ..
+            } if p == "/sdcard")),
+            "{out:?}"
         );
     }
 

@@ -21,6 +21,7 @@ pub mod diffview;
 #[cfg(test)]
 mod diffview_tests;
 mod facts;
+pub(crate) use facts::{access_text, mode_text};
 mod open;
 mod paged;
 pub mod save;
@@ -649,11 +650,6 @@ impl Viewer {
     #[cfg(test)]
     pub fn opened_as(&self) -> OpenAs {
         self.how
-    }
-
-    /// Opens the facts strip (Properties in the Files menus).
-    pub fn show_properties(&mut self) {
-        self.facts.open();
     }
 
     /// Opens Compare's picker once the file is open (Compare with… in the

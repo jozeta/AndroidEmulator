@@ -1763,6 +1763,7 @@ impl Tools {
         }
         // The Properties window shows whatever the tab (a Go to keeps it).
         self.processes.properties_window(ui.ctx(), id, device, out);
+        self.files.properties_window(ui.ctx(), id, out);
         self.take_processes_notice();
         self.apply_requested_context();
         self.apply_requested_folder(id, out);

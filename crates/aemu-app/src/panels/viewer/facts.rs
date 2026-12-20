@@ -227,7 +227,7 @@ pub fn size_text(size: Size) -> String {
 }
 
 /// The mode as `rw-rw----` and its octal digits.
-fn mode_text(mode: &str) -> String {
+pub(crate) fn mode_text(mode: &str) -> String {
     let mode = plain(mode);
     let Ok(bits) = u32::from_str_radix(&mode, 8) else {
         return mode;
@@ -242,7 +242,7 @@ fn mode_text(mode: &str) -> String {
     format!("{s} ({mode})")
 }
 
-fn access_text(a: &AccessKind) -> String {
+pub(crate) fn access_text(a: &AccessKind) -> String {
     match a {
         AccessKind::Root => "Root".into(),
         AccessKind::Shell => "The shell user".into(),
