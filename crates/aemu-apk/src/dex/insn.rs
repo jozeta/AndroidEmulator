@@ -14,7 +14,9 @@ use super::opcodes::{Format, IndexKind, OpInfo, is_unused, op_info};
 /// Most instructions decoded for one method; past it decoding stops with
 /// `Decoded::more` set.
 pub const MAX_INSNS_PER_METHOD: usize = 65_536;
-/// Most entries in one switch payload.
+/// Most entries in one switch payload. A switch size is a `u16`, so no
+/// payload exceeds it today; the check stays as a defence, and the
+/// per-method entry budget (the units plus this) is what bounds the work.
 pub const MAX_PAYLOAD_ENTRIES: usize = 65_536;
 /// Most notes kept for one method; the rest are counted in a last note.
 pub const MAX_DECODE_NOTES: usize = 64;
@@ -25,7 +27,9 @@ pub enum Regs {
     None,
     /// At most five registers.
     List(Vec<u16>),
-    /// `{vFIRST .. vFIRST+COUNT-1}` (`3rc`, `3rms`, `3rmi`, `4rcc`).
+    /// `{vFIRST .. vFIRST+COUNT-1}` (`3rc`, `3rms`, `3rmi`, `4rcc`), as
+    /// read: the last register may pass `u16::MAX` (compute it in `u32`),
+    /// and `count` 0 is an empty range (smali `{}`).
     Range {
         first: u16,
         count: u16,
@@ -69,7 +73,9 @@ pub struct Decoded {
     pub payloads: BTreeMap<u32, Payload>,
     /// Plain-text notes on what couldn't be decoded.
     pub notes: Vec<String>,
-    /// True when the instruction cap stopped decoding before the end.
+    /// True when a cap stopped the sweep before the end: the instruction cap,
+    /// or the same number of other steps (unused opcodes, payloads, bad
+    /// register counts), so fewer instructions than the cap may be decoded.
     pub more: bool,
 }
 
@@ -88,6 +94,17 @@ pub fn decode_method(dex: &Dex, code: &CodeItem, max: usize) -> Decoded {
 /// a payload of the right kind; one overlapping decoded instructions is
 /// noted. A payload is decoded once however many instructions name it.
 pub(crate) fn decode_bytes(bytes: &[u8], insns: Range<usize>, max: usize) -> Decoded {
+    decode_with_budget(bytes, insns, max, None)
+}
+
+/// [`decode_bytes`] with the payload entry budget set (`None`: the units
+/// plus [`MAX_PAYLOAD_ENTRIES`]); a test sets it to reach the budget error.
+fn decode_with_budget(
+    bytes: &[u8],
+    insns: Range<usize>,
+    max: usize,
+    budget: Option<usize>,
+) -> Decoded {
     let mut notes = Notes::default();
     let Some(code) = bytes.get(insns.clone()) else {
         notes.push("The instructions lie outside the file".to_string());
@@ -105,7 +122,7 @@ pub(crate) fn decode_bytes(bytes: &[u8], insns: Range<usize>, max: usize) -> Dec
     let cap = max.min(MAX_INSNS_PER_METHOD);
     // Entries every payload decode may spend together: a method whose
     // payloads don't overlap needs fewer than its units.
-    let mut budget = len.saturating_add(MAX_PAYLOAD_ENTRIES);
+    let mut budget = budget.unwrap_or(len.saturating_add(MAX_PAYLOAD_ENTRIES));
     let mut out = Decoded::default();
     // Payloads already found bad, so each is noted once.
     let mut bad: BTreeSet<usize> = BTreeSet::new();
@@ -130,8 +147,16 @@ pub(crate) fn decode_bytes(bytes: &[u8], insns: Range<usize>, max: usize) -> Dec
                 Err(e) => {
                     notes.push(format!("Payload at {}: {}", hex(pos), e.text()));
                     bad.insert(pos);
-                    // Everything after belongs to the payload it claims.
-                    break;
+                    if e == PayloadError::PastEnd {
+                        // Everything after belongs to the payload it
+                        // claims (ART rejects the method).
+                        break;
+                    }
+                    // The contents are bad but the extent is known (ART's
+                    // size, which ignores them): skip it and go on, so a
+                    // dead payload can't hide the code after it. An extent
+                    // that can't be known skips one unit.
+                    pos = pos.saturating_add(payload_extent(&u, pos).unwrap_or(1));
                 }
             }
             continue;
@@ -420,6 +445,28 @@ fn decode_payload(
         }
         _ => Err(PayloadError::NotAPayload),
     }
+}
+
+/// The size in units of the payload at `pos` as ART computes it (from the
+/// ident, size and width only, never the contents), when it fits in the
+/// units left; `None` otherwise.
+fn payload_extent(u: &Units, pos: usize) -> Option<usize> {
+    let size = u64::from(u.get(pos.checked_add(1)?)?);
+    let total = match u.get(pos)? {
+        0x0100 => 4 + 2 * size,
+        0x0200 => 2 + 4 * size,
+        0x0300 => {
+            let count = u64::from(join32(
+                u.get(pos.checked_add(2)?)?,
+                u.get(pos.checked_add(3)?)?,
+            ));
+            // At most (2^32 - 1) * (2^16 - 1): no overflow.
+            4 + (count * size).div_ceil(2)
+        }
+        _ => return None,
+    };
+    let total = usize::try_from(total).ok()?;
+    (total <= u.len().saturating_sub(pos)).then_some(total)
 }
 
 fn join32(lo: u16, hi: u16) -> u32 {
@@ -1615,6 +1662,80 @@ mod tests {
                 "goto",
                 "return-void",
                 "return-void"
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_bad_width_payload_does_not_hide_later_code() {
+        // goto +5 over a fill-array payload of width 3 and no elements (ART
+        // sizes it as 4 units and never checks the width of a payload
+        // nothing names), then return-void.
+        let d = dec(&[0x0528, 0x0300, 3, 0, 0, 0x000e]);
+        assert_eq!(
+            d.insns,
+            vec![
+                Insn {
+                    target: Some(5),
+                    ..insn(0, 0x28)
+                },
+                insn(5, 0x0e)
+            ]
+        );
+        assert_eq!(
+            d.notes,
+            vec!["Payload at 0x0001: bad element width 3".to_string()]
+        );
+        assert!(d.payloads.is_empty());
+        // With an element: 4 + ceil(3 / 2) = 6 units.
+        let d = dec(&[0x0728, 0x0300, 3, 1, 0, 0xaaaa, 0xbbbb, 0x000e]);
+        assert_eq!(d.insns.last(), Some(&insn(7, 0x0e)));
+        assert_eq!(d.insns.len(), 2);
+        assert_eq!(d.notes.len(), 1, "{:?}", d.notes);
+        // Width 0: an extent of 4 units.
+        let d = dec(&[0x0300, 0, 9, 0, 0x000e]);
+        assert_eq!(d.insns, vec![insn(4, 0x0e)]);
+        assert!(has_note(&d, "element width 0"), "{:?}", d.notes);
+        // An extent past the end still ends the sweep: what follows is the
+        // payload's, and ART rejects the method.
+        let d = dec(&[0x0300, 1, 100, 0, 0x000e]);
+        assert!(d.insns.is_empty());
+        assert!(has_note(&d, "past the end"), "{:?}", d.notes);
+    }
+
+    #[test]
+    fn sweep_budget_error_does_not_hide_later_code() {
+        // A packed-switch payload (6 units) and a fill-array one (5 units)
+        // with no budget left: each is noted and skipped whole.
+        let b = bytes_of(&[
+            0x0100, 1, 0, 0, 5, 0, 0x000e, 0x0300, 1, 1, 0, 0x0007, 0x000e,
+        ]);
+        let d = decode_with_budget(&b, 0..b.len(), usize::MAX, Some(0));
+        assert_eq!(d.insns, vec![insn(6, 0x0e), insn(12, 0x0e)]);
+        assert_eq!(d.notes.len(), 2, "{:?}", d.notes);
+        assert!(
+            d.notes.iter().all(|n| n.contains("budget")),
+            "{:?}",
+            d.notes
+        );
+        assert!(d.payloads.is_empty());
+    }
+
+    #[test]
+    fn sweep_resumes_after_a_payload() {
+        // An empty packed-switch payload, then const/16 v0, #5; return-void.
+        let d = dec(&[0x0100, 0, 0, 0, 0x0013, 0x0005, 0x000e]);
+        assert!(d.notes.is_empty(), "{:?}", d.notes);
+        assert_eq!(d.payloads.len(), 1);
+        assert_eq!(
+            d.insns,
+            vec![
+                Insn {
+                    regs: regs(&[0]),
+                    literal: Some(5),
+                    ..insn(4, 0x13)
+                },
+                insn(6, 0x0e)
             ]
         );
     }
