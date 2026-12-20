@@ -570,6 +570,65 @@ mod tests {
         );
     }
 
+    /// Android made the schema under SQLite's compiled limits; a schema
+    /// change makes SQLite parse all of it again, so the edit mode must
+    /// accept what those limits accept.
+    #[test]
+    fn schema_with_deep_expression_survives_schema_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = format!("{}1{}", "1+(".repeat(150), ")".repeat(150));
+        let wide: Vec<String> = (0..1_100).map(|i| format!("c{i}")).collect();
+        let compound: Vec<String> = (0..150).map(|i| format!("SELECT {i}")).collect();
+        let path = fixture(
+            dir.path(),
+            &format!(
+                "CREATE TABLE o(a); INSERT INTO o VALUES (1);
+                 CREATE VIEW deep AS SELECT {deep} AS x;
+                 CREATE TABLE wide({});
+                 CREATE VIEW many AS {};
+                 CREATE TRIGGER deep_tr AFTER INSERT ON o BEGIN SELECT {deep}; END;",
+                wide.join(", "),
+                compound.join(" UNION ALL ")
+            ),
+        );
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let defaults = rusqlite::Connection::open_in_memory().unwrap();
+        for limit in [
+            Limit::SQLITE_LIMIT_EXPR_DEPTH,
+            Limit::SQLITE_LIMIT_COLUMN,
+            Limit::SQLITE_LIMIT_FUNCTION_ARG,
+            Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+            Limit::SQLITE_LIMIT_VDBE_OP,
+        ] {
+            assert_eq!(
+                db.conn.limit(limit).unwrap(),
+                defaults.limit(limit).unwrap(),
+                "{limit:?}"
+            );
+        }
+        let r = db.query("ALTER TABLE o ADD COLUMN z");
+        assert!(r.is_ok(), "{r:?}");
+        let r = db.query("INSERT INTO o VALUES (2, 3)");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            db.query("SELECT x FROM deep").unwrap().rows,
+            vec![vec![Cell::Int(151)]]
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM many").unwrap().rows,
+            vec![vec![Cell::Int(150)]]
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM o").unwrap().rows,
+            vec![vec![Cell::Int(2)]]
+        );
+        assert!(db.schema(false).is_ok());
+        assert_eq!(db.structure("wide").unwrap().columns.len(), 1_000);
+        // User SQL keeps the text cap.
+        let long = format!("SELECT '{}'", "x".repeat(crate::MAX_SQL_LEN));
+        assert_eq!(db.query(&long), Err(SqlError::TooLong));
+    }
+
     #[test]
     fn schema_sql_longer_than_the_edit_limit_is_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -274,9 +274,17 @@ impl Database {
     /// Opens the private edit copy at `path` read-write (never creating it):
     /// triggers on but not recursive, `trusted_schema` off, defensive on,
     /// foreign keys off until [`Database::set_foreign_keys`], user SQL under
-    /// the write authorizer and keyword gate, and the read mode's limits but
-    /// for values up to [`CELL_FILE_CAP`] and triggers [`EDIT_TRIGGER_DEPTH`]
-    /// deep. A hot `-journal` beside it is rolled back as it opens.
+    /// the write authorizer and keyword gate. The read mode's limits apply,
+    /// with these exceptions:
+    /// - values may be up to [`CELL_FILE_CAP`];
+    /// - triggers may nest [`EDIT_TRIGGER_DEPTH`] deep;
+    /// - SQL may be up to [`EDIT_SQL_LENGTH`];
+    /// - the limits that bind the schema's parse (expression depth, columns,
+    ///   function arguments, compound selects, program size) stay at SQLite's
+    ///   defaults.
+    ///
+    /// A hot `-journal` beside it is rolled back as it opens; one that names
+    /// a super-journal is refused.
     pub fn open_edit(path: &Path, timeout: Duration) -> Result<Database, SqlError> {
         Self::open_inner(path, timeout, OpenMode::Edit)
     }
@@ -416,17 +424,30 @@ impl Database {
         };
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_SQL_LENGTH, sql_len),
-            (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
-            (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
             (Limit::SQLITE_LIMIT_LENGTH, value_len),
             (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
-            (Limit::SQLITE_LIMIT_FUNCTION_ARG, 16),
-            (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
-            (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
             (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, trigger_depth),
             (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
         ] {
             db.conn.set_limit(limit, value).map_err(open_err)?;
+        }
+        // These also bind SQLite's own parse of the schema, which a schema
+        // change repeats in edit mode: there they stay at SQLite's compiled
+        // defaults, the limits the app made its schema under. User SQL is
+        // still held to `MAX_SQL_LEN` before it reaches SQLite. (Preparing
+        // the box's SQL under the read limits would also compile the
+        // schema's triggers and views under them, refusing edits the app
+        // itself makes, so it isn't done.)
+        if !edit {
+            for (limit, value) in [
+                (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
+                (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
+                (Limit::SQLITE_LIMIT_FUNCTION_ARG, 16),
+                (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
+                (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
+            ] {
+                db.conn.set_limit(limit, value).map_err(open_err)?;
+            }
         }
         Ok(db)
     }
