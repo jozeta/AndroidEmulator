@@ -233,6 +233,25 @@ Pictures folder can't be found, saving says so instead of writing somewhere else
 folders that an app killed during a pull left in `Downloads/AndroidEmulator` are removed at the
 next start once they are an hour old.
 
+**Files, viewer and search caps** (fixed in the app; there are no settings for them yet, only
+**Settings → Backups of edited files**, which shows the backups' number and size with **Delete
+all…**; the Files tab's folder, sort and columns are the per-device view settings above):
+
+| What | Cap |
+|---|---|
+| Edit | A file up to 4 MiB opens in memory and can be edited; a larger file opens read-only, paged in 64 KiB pages (at most 1 MiB kept, 16 pages per request) |
+| Undo | 1 000 steps and 64 MiB per file |
+| Colours | The first 1 MiB of a text; each colouring pass has a step limit |
+| Secret marking in the editor | 10 000 matches, then "Secret marking stopped after 10 000 matches" |
+| Find | A pattern of 1 KiB, 100 000 matches counted; Replace all refused past 4 MiB |
+| Decode | 4 MiB in, 4 MiB out |
+| Hex | Copy as…: 1 MiB; Strings: 50 000 runs of at most 256 characters; a byte pattern of at most 256 bytes; 10 000 hits; byte diff 10 000 ranges |
+| Backups of edited files | 200 files and 1 GiB per device (oldest out first), owner-only, on your computer |
+| Search in files | 1 GiB read (ceiling 16 GiB), 50 000 files (ceiling 1 000 000), 2 000 matches and 50 per file, largest file 16 MiB (ceiling 16 GiB), depth 64, 16 name filters of 256 characters; skipped files have their own 16 GiB allowance and don't count toward the bytes read |
+| Properties | Folder item count stops at 1 000 000 |
+| Upload | A free name up to `name (99).ext`, else the item is refused |
+| Download | 2 GiB or 100 000 items for a folder, and at least 1 GiB of your disk left |
+
 **Proxy:** each device on the proxy gets its own listener on `127.0.0.1` at a random port (shown in
 its Traffic tab); the device reaches it as `10.0.2.2:<port>`.
 
@@ -1339,8 +1358,8 @@ a slim strip over the bottom of the panel (nothing moves when it comes or goes) 
 tab they came from: a result doesn't follow you to another tab, and an error waits for its tab
 until you dismiss it. A result never replaces an error you haven't dismissed. Other notices go after
 6 seconds. A saved or pulled file's notice has **Show in Finder** (**Show in Explorer** on Windows).
-A running copy (Pull, Push, Export) shows a strip with the bytes copied so far and **Cancel**
-(cancelling a folder pull removes what was copied; cancelling a push removes the partly written
+A running copy (Download, Upload, Export) shows a strip with the bytes copied so far and **Cancel**
+(cancelling a folder download removes what was copied; cancelling an upload removes the partly written
 file on the device); every
 button of a running action shows a spinner and can't be pressed again. If the window was closed meanwhile, saved files, installs and failed commands show in the
 library instead; a tab's own failure (its list, log or shell) goes away with the window. The
@@ -1472,47 +1491,205 @@ path has a **Go to** button. A field the device didn't give shows "—", and a s
 group says why ("Needs root" on a Play Store device, "The process ended" when it couldn't be read). Everything is
 plain, selectable text from one read-only device script, capped field by field.
 
-**Files.** The Files tab browses the device's folders in a table like the Processes one: **Name**
-(with a small glyph for a folder, file, link or other item; a link shows "→ target" dimmed when the
-device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
-MB, GB; "—" for folders) and **Modified**, plus **Mode**, **Owner**, **Group** and **SELinux
-label** with **Columns** on (in a narrow panel the SELinux label is left out first, then Group,
-Owner and Mode, so Name keeps at least 120 points; the bar for the selected item then shows the
-left-out values on a line under its buttons). Folders always come first; click a title to sort
-by it (Name at first) and again to reverse, and drag the lines between titles to resize the columns.
-Sorting by Size orders the files only; folders, then links and other items, stay by name. Reading
-the same folder again keeps the selected row. Both kinds of device
-start at `/sdcard` (Play Store devices can't read system folders). Click a row to select it; the bar
-above the table then offers **Open** (a folder or link) or **View** (a file), **Pull**,
-**Rename…**, **Delete…** and a **…** menu with Copy path. Double-click a row, or press Enter on
-the selected one, to open the folder or view the file. Device names are shown as plain text (also
-in the path buttons and the "Opening…" line); Copy path is off for a path that holds invisible or
-direction-control characters, so what you copy is what you see. Each
-part of the path is a button, **Back**, **Forward**, **Up** and **Refresh** walk the folders you
-visited, and the quick links jump to Storage, Download, `/data/local/tmp` and (Research devices
-only, with root) `/data/data`; or type a folder in the path field and press Enter. While a folder
-loads the old list is dimmed and takes no clicks. Each row shows
-the size and the modified time; a Pull stops with a message when it would write more than 2 GiB or leave less than 1 GiB free on your disk. Pull
-copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
-copies files from your computer to the folder on show, and so does dropping files on the window
-while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
-Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
+**Files.** The Files tab is a file browser for the device, laid out like Finder's list view or
+Explorer's details view. On the left are the **places**: Storage, Download, `/data/local/tmp`, and
+(Research devices only, with root) `/data`, plus **This app's data** and the app's other folders
+once an app's details have been read; a place that can't be used is greyed out with its reason as
+small text under it. Above the list is a **breadcrumb**: each part of the path is a button, and
+clicking the empty end of the bar (or ⌘L, Ctrl+L on Windows) turns it into a field where you can
+type a folder and press Enter. A **Refresh** button, a filter field (a case-insensitive part of a
+name; it never hides the `..` row), **Columns** and a **⋯** button, which opens the same menu as a
+right-click on the empty part of the list, sit beside it. Both kinds of device start at `/sdcard`;
+Play Store devices can't read system folders. While a folder loads, the old list is dimmed and
+takes no clicks. Lists show the first 5000 entries of a folder.
 
-**View a file.** Double-click a file's row (or select it and press Enter, or choose **View** in
-the bar above the list) to read it in the Files tab; **Back** (or Escape) returns to the list. The viewer reads
-the first 4 MiB of the file on the device (with `run-as` inside a debuggable app's data on a Play
-Store device) and says "Showing the first 4 MiB" when the file is longer. It picks a view by the
-file's start and name: **Text** for UTF-8 text, **Hex** (offset, bytes and characters, 16 per row)
-for anything else, a file with a NUL byte in its first 8 KiB, or compiled Android XML; **Indented**
-for XML and JSON (two spaces; shown when the file is complete and well-formed, otherwise only
-**Source** is offered); and a **Table** (name, type, value) for a `shared_prefs` file. A SQLite file
-opens as hex, with an **Open as database** button for the database browser. **Copy all** copies the
-view on show as plain text (for hex, the first 64 KiB). Everything is plain text from the device:
-control and direction characters are shown as symbols or dropped, XML entities and DOCTYPEs are
-never expanded, lines longer than 4000 characters are cut, a text view keeps the first 100,000 lines
-and a preference table the first 5000 entries.
+The list has the columns **Name**, **Size**, **Kind** and **Modified**, and (from **Columns** or the
+header's right-click menu) **Permissions**, **Owner**, **Group** and **SELinux label**; in a narrow
+window the optional ones are left out first. Each row has a small icon for its kind (folder, link,
+text, code, image, archive or APK, database, binary, unknown), drawn by the app; the kind comes from
+the name only, and a link shows its target. Click a title to sort (again to reverse); folders always
+come first. The first row of every folder but `/` is **`..`**, which opens the parent folder; it
+can't be renamed, deleted, downloaded or sorted. There are no Back, Forward or Up buttons: see the
+keys below. A status bar under the list says "N items", "M selected, X MB" and how the folder is
+read (root, `run-as` or shell).
 
-**Open a database.** A SQLite file shows in the viewer with an **Open as database** button. It
+**Browse files.** Click a row to select it, Shift-click for a range, ⌘-click (Ctrl-click on
+Windows) to add or remove one, and ⌘A (Ctrl+A) for all. Arrow keys, Home, End, Page Up and Page
+Down move; **typing the first letters of a name jumps to it**. Enter or a double-click opens a
+folder, or a file in the viewer; Backspace goes up a folder. **Back and Forward** are on ⌘[ and ⌘]
+(Alt+Left and Alt+Right on Windows), on the mouse's back and forward buttons and in the **⋯**
+menu. ⌘R or F5 refreshes and ⌘L edits the path (while the Files list shows; elsewhere they open
+the Library and rotate the screen). F2, or a second click on the selected name, renames in place;
+Delete (and ⌘⌫, Ctrl+Backspace on Windows, only while the Files list has the keyboard) deletes after a
+question that names the item; the Menu key or Shift+F10 opens the row menu; Esc leaves the list.
+Keys in the list or in the viewer never go to the device. The Shortcuts window lists them under
+"Files tab".
+
+The **row menu** (right-click, the **⋯** on the row, the Menu key) offers, for a file: **Open in
+viewer**, **Open as hex**, **Properties**, **Copy path**, **Download…**, **Rename…**, **Delete…**,
+**Cut**, **Copy**, **Compare with…** and **Search in this file…**. For a folder: **Open**,
+**Properties**, **Copy path**, **Download…**, **Rename…**, **Delete…**, **New file…**,
+**New folder…**, **Upload…**, **Paste**, **Search in this folder…**, **Recently modified…** and
+**Refresh**. A disabled item says why in small text under it. Nothing is right-click only. Device
+names are shown as plain text; **Copy path** is off for a path with invisible or direction-control
+characters, so what you copy is what you see.
+
+**Cut, copy and paste on the device.** **Cut** and **Copy** (the menu, or ⌘X and ⌘C when the list has
+the keyboard) mark the selected items for **Paste**, and also put their paths on your computer's
+clipboard as text, one per line. **Paste** (⌘V, or the menu of the folder on show or of a folder row)
+copies with `cp -a` or moves with `mv` inside the device, through one checked script: both folders
+are resolved on the device, both must be in the places that can be changed (see Manage files), an
+item can't go into itself or into the folder it came from, and source and destination must be
+reached the same way (copying between two apps' folders needs root). If a name already exists in the
+destination, the app asks first and says so; **Replace** removes and replaces only the names that
+question listed (compared ignoring case). Any other name that exists is a conflict: the paste stops
+with "an item with that name already exists" and nothing is removed. **There is no undo for Paste**,
+and the question says so. You can also drag rows onto a folder row to move them, after the same
+question.
+
+**Upload and download.** **Upload…** (in a folder's menu; or drop files or folders from Finder
+or Explorer on the list, which uploads into the folder on show or the folder row under the pointer)
+copies from your computer to the device. Upload never overwrites: a name that is taken becomes
+`name (2).ext`, `name (3).ext` and so on up to `(99)`, picked on the device just before each push,
+and a cancel or failure removes only what that upload created. **Download…** (the file and folder
+menus and the viewer's menu; several selected rows go together into one chosen folder) asks where
+to save on your computer: a file picker for one file, a folder picker otherwise. Nothing on your
+computer is ever overwritten (a taken name becomes `name (2).ext`, and the notice says which name was
+used), and a file whose name Windows or macOS acts on by itself (`.scf`, `.url`, `.lnk`,
+`.library-ms`, `.searchConnector-ms`, `.terminal`, `.command`, `desktop.ini` and the rest of the
+folder download's list) is saved with `.txt` added; the same holds for **Pull** and the files of
+**Export APK** (a name you type in a save dialog is kept as typed). One download runs at a time,
+with progress and **Cancel**. A copy stops with a message when it would write more than 2 GiB or
+leave less than 1 GiB free on your disk. A folder is copied as files and folders only (links are
+skipped and the notice says how many) and stops at 2 GiB or 100,000 items; its size isn't known
+beforehand, so its row says "stops at 2 GiB". If the copy ends early the notice says "The copy
+stopped early" and what arrived is kept.
+
+**File properties.** **Properties** opens a window (one at a time) with the name, full path, type
+(from the file's start), size, owner, group, mode as text and octal, SELinux label, modified time and
+a link's target. A field the device didn't give shows "—", with the reason as small text under its
+group. **MD5, SHA-1 and SHA-256** of a file, and a folder's **item count and total size**, are
+computed only when you ask (the count stops at "1 000 000 or more", and the size is read only below
+that). Each answer is matched to its own request, so a late answer never shows for another item.
+
+**Manage files.** **Rename…** turns the name into a field in its row (characters that don't show are
+left out of what the field holds; a new name can't contain them): Enter confirms, Escape cancels; a
+name with a `/`, a control character, `.` or `..`, or one longer than 255 bytes is refused, and an
+existing name (in any letter case, except for a rename that only changes case) is never replaced.
+**Delete…** asks first, naming the item (for a folder: "and everything inside it"), and can't be
+undone. **New file…** and **New folder…** ask for a name. Changes work only in app and user storage:
+shared storage (`/sdcard` and its real places under `/storage` and `/data/media`), `/data/local/tmp`
+and an app's data folder (`/data/data/<package>`; on a Play Store device only for a debuggable app,
+through `run-as`), and never on those folders themselves. Everything else (system folders,
+`/data/system`, `/cache`, ...) is refused with "Outside app and user storage"; use the Shell tab for
+those. The device itself checks the real folder (after following links) again before anything
+changes, so a link that leads out of these places is refused too; the delete question names the link
+when the folder is reached through one, and deleting a link says it removes the link, not its target.
+The list is read again after a change and the notice says what was done.
+
+**Open, edit and save a file.** Double-click a file, press Enter on it, or choose **Open in
+viewer** (**Open as hex** starts in the hex view); **Back** (or Escape) returns to the list. The
+viewer reads the file with its facts (type, size, owner, group, mode, SELinux label) on the device,
+with `run-as` inside a debuggable app's data on a Play Store device. A file up to **4 MiB** opens in
+memory and can be edited; a larger one opens **read-only and paged** (64 KiB pages, at most 1 MiB
+kept in memory, **Retry** on a page that failed) in both the text and the hex view, and you can still
+search it.
+
+A file opens as **Text** when its bytes decode without loss as UTF-8 (with or without a BOM) or as
+UTF-16 with a BOM, and in **Hex** otherwise (a NUL byte, bytes that aren't valid text). **Reopen as
+Latin-1** reads the bytes as Latin-1 when you ask for it; **Reopen as detected** goes back. The
+encoding and the line endings (LF, CRLF or mixed) are shown, kept on save and changed only by you;
+opening and saving without an edit writes identical bytes. The text view has line numbers, **Wrap**,
+go to line, undo and redo (up to 1 000 steps and 64 MiB), and colours for JSON, XML (Android XML,
+plist, SVG), HTML, JavaScript and TypeScript, CSS, SQL, YAML, INI and `.properties`, shell, Kotlin
+and Java, smali and Markdown. The format comes from the name, then the start of the content, and you
+can pick another. Colours stop after the first 1 MiB with a note, and secret matches (the same rules
+as Logcat and Traffic) and your Highlights words are marked, the secret look first; marking secrets
+stops after 10 000 matches with the note "Secret marking stopped after 10 000 matches". **Format**
+and **Minify** (JSON and XML) are one undoable step each, and are refused when the result would pass
+4 MiB. Compiled Android XML (AXML) is shown decoded and read-only; the hex view can still edit its
+bytes. ABX files (Android 12 and later binary XML in `/data/system`) are shown in hex with a note and
+are not decoded. HTML and SVG are shown as source and nothing is ever rendered or run. There is no
+image preview.
+
+**Save.** **Save** (⌘S, Ctrl+S) asks first, naming the file and the device. Before the first write
+the original is copied to an owner-only **backup on your computer** (`backups/files/<device>/`, up
+to 200 backups and 1 GiB per device, oldest removed first with a note; never in a workspace
+export). The new bytes go to a staging file on the device and are checked by SHA-256, then written
+into the opened file in place (so its owner, mode and SELinux label stay) and checked again; a
+mismatch says so and keeps your edits open. If the file changed on the device since you opened it,
+the question says "This file changed on the device since you opened it", with **Overwrite anyway**,
+**Reload** (drops your edits after its own question) and **Cancel**. **Restore backup…** lists this
+file's backups, newest first, with their time (local time, 24-hour clock) and size, and puts one
+back after a question (it backs up what it replaces). Save is off, with the reason as small text,
+for a symbolic link ("This is a link to <target>; open the target to edit it"), for a file that
+became a link before the write, and where the device doesn't allow a write: shared storage is
+written as the shell user, other places on a Research device as root through the file's real
+parent folder, and on a Play Store device only inside a debuggable app's data (`run-as`). Closing
+the file, opening another, leaving the tab, closing the window, Stop, Delete and quit ask first
+(**Save**, **Discard**, **Cancel**). A device that stops by itself keeps the viewer and your edits
+open with Save turned off and a note; Save returns when the device runs again. **Settings →
+Backups of edited files** shows their number and size, with **Delete all…**.
+
+**Read and edit bytes in hex.** The hex view shows the offset, 16 bytes per row in hex and as
+characters (your Highlights words are marked in the characters), and scrolls without limit. Click
+or drag to select; **Go to offset** and the search for a byte pattern (`??` stands for any byte) or
+for text work on the whole file, also a paged one. Editing (files up to 4 MiB) overwrites bytes by
+typing hex or text, with a visible **Insert/Overwrite** switch, delete, and undo and redo. The
+**inspector** at the cursor shows the bytes as int8, 16, 32 and 64 (signed and unsigned, little and
+big endian), float, double and Unix time (seconds and milliseconds). **Copy as…** copies a selection
+as hex, base64, a C array or a Python bytes literal (at most 1 MiB). **Strings** lists the printable
+ASCII and UTF-16 runs with their offsets and a minimum length, with a jump to each (at most 50 000
+runs; the list says when it is cut). The file's facts and, for a SQLite file, **Open in Database
+browser** are in the viewer too.
+
+**Find and replace.** ⌘F (Ctrl+F) opens Find in the text view, with **Case**, **Whole word** and
+**Regex**, a match count, next and previous (⌘G, Shift+⌘G), **Replace** and **Replace all** (`$1`
+groups work in a regex replacement). One linear regex engine runs plain text too: a pattern is at
+most 1 KiB, at most 100 000 matches are counted ("100 000+ matches"), and Replace all is refused
+when the result would pass 4 MiB.
+
+**Decode a selection.** Select text or bytes and press **Decode selection**: it is decoded as
+base64, hex, URL encoding, gzip or zlib and shown as text or hex in a side panel (input and output
+at most 4 MiB). Decoded output is data: it is shown, never run.
+
+**Compare a file.** **Compare with…** (the row menu, or the viewer) compares a file with its
+newest backup or with another file on the same device, picked in the Files list or typed as a path:
+a line diff for text and a byte diff for binary. **Each side must be under 4 MiB**; otherwise the
+compare ends with a reason.
+
+**Search in files.** **Search in this folder…** or **Search in this file…** (a folder's menu also
+has the **Secrets** preset) opens a panel with the query and its options: **plain text** (**Case**,
+**Whole word**), **regex** (the `regex` crate: linear time, no look-around) or **hex bytes** (`??`
+for any byte, at most 256 bytes); the **encodings** UTF-8, UTF-16 LE, UTF-16 BE and Latin-1 in any
+combination (UTF-8 and UTF-16 LE at first; a text or regex search runs once per encoding); **Include**
+and **Exclude** name filters (up to 16, each up to 256 characters, `*` and `?` only, matched on the
+file's name); a **Depth** (empty: every level, up to 64); the **largest file** (16 MiB at first);
+and **Skip binary files** (off at first). The folder is streamed from the device as `tar` and
+scanned in memory; nothing is unpacked on your computer. Limits: 1 GiB of searched files read (up to
+16 GiB), 50 000 files (up to 1 000 000), 2 000 matches and 50 per file (a hex search in one file may
+find up to 10 000). Files that are skipped (too large, filtered by name or depth, binary when
+skipped) are read through against their own 16 GiB allowance and **do not count toward the bytes
+read**; the results say how many were skipped and why. A file bigger than 4 MiB is scanned in 4 MiB
+parts, and the results say "Searched in 4 MiB parts"; a regex match longer than 4 KiB that crosses
+the edge between two parts may be missed. Every limit that stopped a search says so. **Each search
+has its own Stop**; a stopped search ends with "Stopped" and keeps the matches found so far. One
+search runs per window.
+
+Results show a row per match with the path, offset, line (for text), encoding and an excerpt of at
+most 120 characters with the match marked; **click a row** to open the file in the viewer at that
+offset or line. **Copy** copies the rows as text and **Save as CSV** writes a file in the exports
+folder with the columns `path`, `offset` (in hex), `line`, `encoding` and `excerpt`, with the same
+formula guard as the database export. **Secrets** findings and any excerpt that looks like a secret
+stay hidden until you turn on **Show secret text**, which is per window and never saved; Copy and
+the CSV are redacted the same way by default. The Secrets preset uses the shared secret rules
+(tokens, password and key assignments, AWS, Google and GitHub keys, private key blocks, email
+addresses) and refuses a single file. **Recently modified…** lists files that changed in the last 5
+minutes, 1 hour, 1 day or a number of minutes you type (1 to 10,080), newest first; neither search
+ever starts at `/`, `/proc`, `/sys` or `/dev`. On Play Store devices both work only where the Files
+tab can read: shared storage and a debuggable app's data folder.
+
+**Open a database.** A SQLite file shows in the viewer with an **Open in Database browser** button. It
 copies the file (and its `-wal`, so recent changes are included) into a private folder of the app,
 at most 256 MiB together, and opens the copy read-only; the file on the device is never changed. A
 "Copying…" strip with **Cancel** shows while it copies. The tables and views are listed on the left
@@ -1530,41 +1707,6 @@ counted (hover for why). A copy that gets no data from the device for 30 seconds
 **Back** returns to the viewer and deletes the copy; copies are also deleted when the window closes
 or the device stops. Long text cells are cut to 200 characters (rest the pointer on one to read up
 to 2,000) and blobs show their size and first 64 bytes as hex.
-
-**Find recent changes and secrets.** The **Find** section of the Files tab works on the folder on
-show (open a folder first). **Modified in the last** lists the files under it that changed in the
-last 5 minutes, 1 hour or 1 day, or in the number of minutes you type (1 to 10,080, one week), newest
-first with time, size and full path (one line each, cut with an ellipsis; the hover names the
-whole path); click a row to read the file in the viewer. Like the secret search, it never runs on
-`/`, `/proc`, `/sys` or `/dev`. **Search for
-secrets** looks through every text file under the folder with the same rules the Logcat highlighter
-uses (tokens, password and key assignments, AWS and Google keys, private key blocks, email
-addresses): the device's `grep` pre-filters and the app checks each hit again, so a line the exact
-rules refuse is dropped, and a line longer than 4 KiB that the device matched is shown as "Likely
-secret". Each finding shows the rule, the path and line number and, below, the line cut to 120
-characters around the match: the secret itself, shown only in this list (it is never put in a
-notice, a hover text, a log or a file), and kept only in memory until you press **Clear results**
-or the device stops. A search is bounded: at most 2,000 findings and 1 MiB of device output, it
-stops after 60 seconds (the device is asked to stop at 55), and **Stop** ends it earlier without touching a running pull or push; it never starts at `/`, `/proc`, `/sys` or `/dev` (the folder is resolved on the device first); a file whose name has control characters is listed but can't be opened; the summary says when a limit was reached,
-and "Some files couldn't be read" when the device refused some. On Play Store devices both tools
-work only where the Files tab can read: shared storage, and a debuggable app's data folder (they
-are disabled, with the reason as hover text, for an app that isn't debuggable).
-
-**Manage files.** Select a row, then use the bar above the list: Open or View, Pull, Rename,
-Delete, and Copy path in its **…** menu. **Rename...** turns the name into a field in its row (characters that don't show are left out of what the field holds; a new name can't contain them): Enter confirms, Escape (or clicking
-elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255
-bytes is refused, and an existing name is never replaced (the notice says so). **Delete...** asks
-first, naming the item (for a folder: "and everything inside it"), and can't be undone. **New
-folder** (above the list) creates a folder in the folder on show. Changes work only in app and
-user storage: shared storage (`/sdcard` and its real places under `/storage` and `/data/media`),
-`/data/local/tmp` and an app's data folder (`/data/data/<package>`; on a Play Store device only
-for a debuggable app, through `run-as`), and never on those folders themselves. Everything else
-(system folders, `/data/system`, `/cache`, ...) is refused with "Outside app and user storage"; use
-the Shell tab for those. The device itself checks the real folder (after following links) again
-before anything changes, so a link that leads out of these places is refused too; the delete question names the link when the folder is reached through
-one, and deleting a link says it removes the link, not its target. **Columns** shows each
-row's mode, owner and group, and SELinux label (blank when the device's `ls` can't print it; rows whose columns can't be read are counted in a notice). The list is read again
-after a change and the notice says what was done.
 
 **Shell.** The Shell tab is a terminal on every device. On a Research device it is a root shell:
 everything you type runs as root, so be careful (the header says "Root shell"). On a Play Store
@@ -1895,6 +2037,13 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   window of that device.
 - **Not yet checked live:** workspaces on a real device (create, Save, reopen, export and import), and
   whether loading a snapshot taken with the proxy on leaves Android's proxy setting on an old port.
+- **Files browser, viewer and editor.** Not yet checked live; the Files and viewer screenshots are
+  pending the owner's live run. There is no image preview, and ABX files (Android 12 and later
+  binary XML) show in hex and are not decoded. A file over 4 MiB is read-only (paged). A regex match
+  longer than 4 KiB that crosses the edge between two 4 MiB parts of a file may be missed in Search
+  in files. Skipped files are read through (their own 16 GiB allowance) but don't count toward the
+  bytes read. **There is no undo for Paste**, and Upload never replaces a file (delete it first if
+  you want that).
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 - **Highlights.** `ß` doesn't match `ss` (case folding is simple, per character). Logcat is matched
   only while its panel is open, the Shell when its output last changed, and Processes, Files and

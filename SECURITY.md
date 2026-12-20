@@ -603,6 +603,64 @@ snippets are logged (`Debug` shows lengths only). A word that looks like a secre
 to `settings.toml`, and a hand-edited one is dropped at load. Traffic is matched on blocking workers,
 not on the proxy path.
 
+### File browser, viewer and editor (1.4.0)
+
+The Files tab can change files on the device (Save, Rename, Delete, New file, New folder, Upload,
+Paste) and host files (Download, backups, CSV). Everything the device returns is hostile input.
+
+- **Writes to a device file** happen only after a confirm that names the file and the device, and
+  only to the file that was opened. The new bytes go to a staging folder
+  (`/data/local/tmp/aemu-edit-<hex>/`, or the app's own `cache/` under `run-as`) and are checked by
+  SHA-256; then one script checks again that the target is a regular file and not a link, and writes
+  into it in place (`cat staging > file`, so owner, mode and SELinux label stay); the file is read back
+  and its SHA-256 compared. A mismatch is reported and the edits stay open. Links are refused at
+  open and again at write time. Root writes go only through a pinned parent folder (`cd -P`, the
+  write to `./name`); when an ancestor is not root-owned or is group or other writable, the write
+  runs as that folder's owner instead (`su <uid>`) or is refused, so an app can only redirect a
+  write to files it could already write. Shared storage is always written as the shell user. The
+  staging folder is removed on every way out and swept before the next save. Only the file bytes
+  cross `exec-in` (one quoted command line, at most 4 MiB, every path its own argument after `--`,
+  a control character in a path refused). If the file changed on the device since it was opened, the
+  confirm says so and offers Overwrite anyway, Reload or Cancel.
+- **Backups on the host.** The original is copied before the first write to
+  `<data>/backups/files/<device id>/` as an owner-only file (0700 folder, 0600 files; on Windows the
+  protected DACL with one entry for the current user, as for keys), named from the time and a safe
+  form of the path, with a sidecar of path, size and SHA-256. At most 200 files and 1 GiB per device
+  (oldest removed first, with a note), the newest backup of an open file kept. They hold file
+  contents, so they are never put in a workspace export, never logged, and removed with the
+  device; Settings shows their size and deletes them all. Restore is itself a confirmed write that
+  backs up what it replaces. The file path in a backup's name is never trusted: it is rebuilt from
+  characters `[A-Za-z0-9._-]`.
+- **Paste** (Cut, Copy, Paste on the device) runs one checked script per item: both folders are
+  resolved with `cd -P` and must be in the places the Files tab may change, never into the item or
+  below it, never into the folder it came from, and both sides must be reached the same way (one
+  `DataAccess`). The `/data/media` and `/storage/emulated` views of shared storage are treated as
+  the same place. Names are compared **without regard to case** and a duplicate name in one paste is
+  refused, so one item can't remove another. **Replace** removes only the names the user confirmed
+  in the question; any other existing name is a conflict that removes nothing. There is no undo,
+  and the question says so. Cut and Copy also put the paths on the host clipboard as plain text.
+- **Auto-run guard on the host.** A file saved by **Download**, **Pull** or **Export APK** whose
+  name Windows or macOS acts on by itself (`.scf`, `.url`, `.lnk`, `.library-ms`,
+  `.searchConnector-ms`, `.terminal`, `.command`, `desktop.ini` and the rest of the list in
+  `untar::host_file_name`) gets `.txt` added, whatever the device called it, as files inside a downloaded
+  folder do. A name the user types in a save dialog is kept as typed. Nothing on the host is ever
+  overwritten (a free name is picked), and Upload never overwrites a device file (a free
+  `name (N).ext` up to 99, a cancel removes only what it created).
+- **The tar scanner and decoders are hostile-input parsers.** Search in files reads the folder as a
+  `tar` stream from the device and never unpacks it: a 50 GB size header, 100 000 empty files, long
+  PAX or GNU names, special files, names with control characters and a stream cut in the middle are
+  all bounded or reported (caps on files, bytes read, matches and per file; skipped files read
+  through against their own 16 GiB allowance; a stream that doesn't end with the end-of-archive blocks
+  is reported as ended early). Regex search uses the `regex` crate (linear time, size limits);
+  every tokenizer, decoder, diff and strings scan has a byte budget and a step or match cap, and
+  a cap that cuts says so. Decoded data (base64, hex, URL, gzip, zlib) is shown, never run, and
+  HTML and SVG show as source. Seeded random-input tests check that none panics. Excerpts and
+  contents stay out of logs (`Debug` shows lengths only).
+- **Secrets in results.** Secrets findings and any excerpt matching the shared secret rules (now
+  including GitHub tokens) are hidden until **Show secret text**, which is per window and never
+  saved; Copy and the CSV export are redacted by default. The CSV export uses the database
+  export's formula guard. The editor marks every secret (a total cap of 10 000 with a note).
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):
@@ -665,6 +723,7 @@ Research devices only (Play Store devices have no root and are never changed thi
   when its real path is exactly that path, then removes the two files by relative name: when any
   part of the way is a link (Chrome's own user owns the folders) nothing is removed, and nothing
   is removed through a link.
+- **Files you edit, create, paste or upload** (1.4.0, only on the user's action, after the confirms described in File browser, viewer and editor above): the opened file in place, a staging folder under `/data/local/tmp/aemu-edit-*` (or the app's `cache/`) removed afterwards, and new or moved items in the places the Files tab may change. Nothing is written through a link.
 - **Frida's files and processes** (1.2.0, only after the user downloads Frida and uses it on that
   device): `/data/local/tmp/aemu-frida/` (root-owned, 0700) with the binaries, the server's working
   folder `srv/` and `run/` (pid files and each run's script, 0600, removed when the run ends). The

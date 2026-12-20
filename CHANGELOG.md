@@ -4,6 +4,55 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Files: a file browser.** The Files tab has a places sidebar, a breadcrumb path bar (⌘L or Ctrl+L
+  edits it), a status bar, sortable columns (Name, Size, Kind, Modified; optional Permissions, Owner,
+  Group, SELinux label) with icons, a `..` row in place of Up, multi-select, type-to-select, inline
+  rename, a name filter, and row and folder menus that also open from a visible **⋯** button and from
+  the keyboard. Back and Forward are not toolbar buttons: they are on ⌘[ and ⌘] (Alt+Left and
+  Alt+Right on Windows), the mouse buttons and the **⋯** menu; ⌘L edits the path, ⌘R and F5 refresh,
+  and ⌘⌫ deletes after the naming question, only while the list has the keyboard. The Shortcuts
+  window lists the Files keys.
+- **Files: viewer and editor.** Files up to 4 MiB open as text with line numbers, wrap, go to line,
+  undo and redo, colours for the common formats from our own bounded tokenizers, find and replace (case, whole
+  word, regex), Format and Minify for JSON and XML, and secret and Highlights marks; larger files open
+  read-only and paged. Text keeps its encoding (UTF-8, UTF-16 with a BOM, Latin-1 on request), BOM and
+  line endings, and a save without an edit writes identical bytes. Android binary XML is decoded
+  read-only; ABX is shown in hex.
+- **Files: hex view.** Offset, hex and character columns, go to offset, byte-pattern (with `??`) and
+  text search, overwrite, insert and delete with undo, a data inspector (int8 to int64 both byte
+  orders, float, double, Unix time), Copy as hex, base64, C array or Python bytes, and Strings (ASCII
+  and UTF-16 runs with offsets). **Decode selection** (base64, hex, URL, gzip, zlib), **Compare with…**
+  (a line or byte diff against the backup or another device file; each side under 4 MiB), file facts
+  and **Open in Database browser** for SQLite files.
+- **Files: Save and backups.** Save asks first, naming the file and the device, writes through a
+  staging copy on the device checked by SHA-256, writes into the opened file in place and checks it
+  again; refuses links; asks again when the file changed on the device. Every first write keeps an
+  owner-only backup on your computer (200 files and 1 GiB per device, never in a workspace export);
+  **Restore backup…** lists them with local 24-hour times; Settings shows their size with **Delete
+  all…**. Unsaved edits are asked about before closing, switching, Stop, Delete and quit; a device
+  that stops by itself keeps the editor's edits open with Save turned off.
+- **Files: Search in files.** Search a file or a folder with subfolders by plain text, regex or hex
+  bytes, in UTF-8, UTF-16 LE, UTF-16 BE and Latin-1, with name filters, a depth, a largest-file limit
+  and Skip binary files. The folder is streamed as `tar` and never unpacked. Each search has its own
+  Stop and a stopped one ends with "Stopped". Skipped files are read through against their own 16 GiB
+  allowance and no longer count toward the bytes read. Results open the file at the match; Copy and
+  CSV (`path`, `offset` in hex, `line`, `encoding`, `excerpt`) are redacted by default, and Secrets
+  findings and excerpts stay hidden until **Show secret text** (per window, never saved). The old Find
+  section became **Search in this folder…** with its Secrets preset, and **Recently modified…**.
+- **Files: Upload, Download, Cut, Copy and Paste, Properties.** **Upload…** replaces Push and never
+  overwrites (a taken name becomes `name (2).ext`, up to 99); **Download…** replaces Pull and Save to
+  Mac, with one picker and several rows at once. **Cut** and **Copy** mark items for **Paste** and put
+  their paths on the clipboard; Paste goes through one checked device script and has no undo.
+  **Properties** shows the facts and, only on request, MD5, SHA-1, SHA-256 and a folder's item count
+  and size; each answer is matched to its request.
+- **New secret rule `github-token`** (`gh[pousr]_[A-Za-z0-9]{36}`), shared by the host rules and the
+  device `grep`: GitHub tokens are marked and redacted like the other kinds everywhere the secret
+  rules apply (Logcat, Traffic, history, logs, the editor and Search in files).
+- **Core:** public `aemu_core::scan_all` (every secret range in a whole text, capped at 10 000 matches
+  in the editor, which says "Secret marking stopped after N matches"); a new `ToolUpdate::BackupReadFailed`;
+  `csv_text` (the CSV formula guard) is exported from `aemu-sqlite` through `aemu-core` and reused by
+  the search export.
+
 - **Files: Paste replaces only what you confirmed.** The Replace question now replaces only the
   names it listed (compared ignoring case). An item whose name turned up in the destination after
   the question stops the paste with "an item with that name already exists", and nothing is removed.
