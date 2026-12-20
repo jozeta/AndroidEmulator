@@ -20,9 +20,6 @@ pub(super) const SELECT_ONE: &str = "Select one item";
 /// Said above the table while nothing is selected.
 pub(super) const MENU_HINT: &str =
     "Right-click an item, or use its ⋯, to see what you can do with it.";
-/// Why Cut, Copy and Paste are off until device copy and paste come (plan
-/// Task 22).
-pub(super) const CLIPBOARD_SOON: &str = "Cut, Copy and Paste of device files are coming soon.";
 /// Why the search items wait for the search panel (plan Task 24).
 pub(super) const SEARCH_SOON: &str = "Coming with the search panel";
 /// Why a folder's Properties wait for the Properties window (plan Task 23).
@@ -90,6 +87,10 @@ pub(super) enum MenuAction {
     Find(String),
     /// Copy path of the folder on show.
     CopyText(String),
+    /// Cut (`Move`) or Copy of these names of the folder on show.
+    Mark(aemu_core::PasteMode, Vec<String>),
+    /// Paste the marked items into this folder.
+    Paste(String),
     Refresh,
     Back,
     Forward,
@@ -111,6 +112,9 @@ struct Facts {
     chosen: Vec<FileEntry>,
     /// Delete's and Rename's verdict for each of `chosen`.
     states: Vec<Result<(), &'static str>>,
+    /// Paste into the folder on show, and into the target row's folder.
+    paste_here: Result<(), &'static str>,
+    paste_row: Result<(), &'static str>,
 }
 
 impl Facts {
@@ -130,6 +134,15 @@ impl Facts {
             .copied()
             .find(Result::is_err)
             .unwrap_or(Ok(()))
+    }
+
+    /// Whether every chosen item can be cut or copied.
+    fn markable(&self) -> Result<(), &'static str> {
+        if self.chosen.iter().all(is_usable) {
+            Ok(())
+        } else {
+            Err(UNUSABLE_NAME)
+        }
     }
 
     /// The download of every chosen item, or why not.
@@ -196,6 +209,19 @@ fn keys_item(
     clicked
 }
 
+/// Cut and Copy of every chosen item.
+fn mark_items(ui: &mut Ui, f: &Facts, items: &mut MenuLog) -> Option<MenuAction> {
+    let names = || f.chosen.iter().map(|e| e.name.clone()).collect();
+    let mut picked = None;
+    if menu_item(ui, "Cut", f.markable(), items) {
+        picked = Some(MenuAction::Mark(aemu_core::PasteMode::Move, names()));
+    }
+    if menu_item(ui, "Copy", f.markable(), items) {
+        picked = Some(MenuAction::Mark(aemu_core::PasteMode::Copy, names()));
+    }
+    picked
+}
+
 /// The file menu of `entry` (a file, or another kind of item).
 fn file_menu(ui: &mut Ui, f: &Facts, entry: &FileEntry, items: &mut MenuLog) -> Option<MenuAction> {
     let mut picked = None;
@@ -220,8 +246,7 @@ fn file_menu(ui: &mut Ui, f: &Facts, entry: &FileEntry, items: &mut MenuLog) -> 
     picked = copy_path_item(ui, f, entry, items).or(picked);
     picked = download_item(ui, f, items).or(picked);
     ui.separator();
-    menu_item(ui, "Cut", Err(CLIPBOARD_SOON), items);
-    menu_item(ui, "Copy", Err(CLIPBOARD_SOON), items);
+    picked = mark_items(ui, f, items).or(picked);
     picked = rename_delete_items(ui, f, entry, items).or(picked);
     ui.separator();
     let comparable = one.and(usable(entry)).and(if entry.kind == FileKind::File {
@@ -279,9 +304,10 @@ fn folder_row_menu(
         picked = Some(MenuAction::Upload(inside.clone()));
     }
     ui.separator();
-    menu_item(ui, "Cut", Err(CLIPBOARD_SOON), items);
-    menu_item(ui, "Copy", Err(CLIPBOARD_SOON), items);
-    menu_item(ui, "Paste", f.one().and(Err(CLIPBOARD_SOON)), items);
+    picked = mark_items(ui, f, items).or(picked);
+    if menu_item(ui, "Paste", one_usable.and(f.paste_row), items) {
+        picked = Some(MenuAction::Paste(inside.clone()));
+    }
     picked = rename_delete_items(ui, f, entry, items).or(picked);
     ui.separator();
     if menu_item(ui, "New file…", one_usable, items) {
@@ -334,7 +360,9 @@ fn folder_menu(ui: &mut Ui, f: &Facts, items: &mut MenuLog) -> Option<MenuAction
     } else {
         Err(OPEN_A_FOLDER)
     };
-    menu_item(ui, "Paste", here.and(Err(CLIPBOARD_SOON)), items);
+    if menu_item(ui, "Paste", here.and(f.paste_here), items) {
+        picked = Some(MenuAction::Paste(f.folder.clone()));
+    }
     let upload = here.and(if f.pushing { Err(UPLOADING) } else { Ok(()) });
     if menu_item(ui, "Upload…", upload, items) {
         picked = Some(MenuAction::Upload(f.folder.clone()));
@@ -443,7 +471,7 @@ impl FilesView {
     }
 
     /// What the menu on show needs, or `None` when its row is gone.
-    fn menu_facts(&self, target: &MenuTarget, busy: &Busy) -> Option<Facts> {
+    fn menu_facts(&self, id: &str, target: &MenuTarget, busy: &Busy) -> Option<Facts> {
         let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
         let (target, chosen) = match target {
             MenuTarget::Here => (None, vec![]),
@@ -463,6 +491,10 @@ impl FilesView {
             .iter()
             .map(|e| item_state(e, &self.shown, busy))
             .collect();
+        let paste_here = self.paste_state(id, &self.shown, busy);
+        let paste_row = target.as_ref().map_or(paste_here, |e: &FileEntry| {
+            self.paste_state(id, &join(&self.shown, &e.name), busy)
+        });
         Some(Facts {
             folder: self.shown.clone(),
             has_folder: self.listing.is_some() && !self.loading,
@@ -474,17 +506,19 @@ impl FilesView {
             target,
             chosen,
             states,
+            paste_here,
+            paste_row,
         })
     }
 
     /// Draws the menu on show; returns the item picked.
-    pub(super) fn menu_ui(&mut self, ui: &mut Ui, busy: &Busy) -> Option<MenuAction> {
+    pub(super) fn menu_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy) -> Option<MenuAction> {
         let Some(menu) = self.menu.clone() else {
             #[cfg(test)]
             self.menu_items.clear();
             return None;
         };
-        let Some(facts) = self.menu_facts(&menu.target, busy) else {
+        let Some(facts) = self.menu_facts(id, &menu.target, busy) else {
             // Its row went (the folder was read again).
             self.menu = None;
             return None;
@@ -576,6 +610,8 @@ impl FilesView {
                 self.find.open = true;
             }
             MenuAction::CopyText(text) => ctx.copy_text(text),
+            MenuAction::Mark(mode, names) => self.mark_items(ctx, id, mode, &names),
+            MenuAction::Paste(dest) => self.begin_paste(id, dest, busy, out),
             MenuAction::Refresh => {
                 let path = self.path.clone();
                 self.go(id, path, out);
@@ -1029,6 +1065,53 @@ mod tests {
             drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, events);
         }
         assert_eq!(item(&v, "Download…").reason, Some(DOWNLOADING));
+    }
+
+    #[test]
+    fn menu_cut_copy_and_paste_mark_and_ask() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        // Paste waits for marks, and says so.
+        let at = row_at(&v, 1);
+        right_click(&ctx, &mut v, at);
+        assert_eq!(
+            item(&v, "Paste").reason,
+            Some(super::super::clipboard::MARK_FIRST)
+        );
+        pass(&ctx, &mut v, key_with(Key::Escape, Modifiers::NONE));
+        // Copy of b.txt (row 4) from its menu.
+        let at = row_at(&v, 4);
+        right_click(&ctx, &mut v, at);
+        assert!(item(&v, "Cut").enabled && item(&v, "Copy").enabled);
+        click_item(&ctx, &mut v, "Copy");
+        // (The note saying so moves the rows down a line.)
+        pass(&ctx, &mut v, vec![]);
+        // Paste on the alpha row (row 1) asks about that folder.
+        let at = row_at(&v, 1);
+        right_click(&ctx, &mut v, at);
+        let (out, _) = click_item(&ctx, &mut v, "Paste");
+        assert!(
+            tools_of(&out).iter().any(|c| matches!(
+                c,
+                ToolCommand::PastePlan { items, dest, mode: aemu_core::PasteMode::Copy }
+                    if dest == "/sdcard/alpha" && items == &["/sdcard/b.txt".to_owned()]
+            )),
+            "{out:?}"
+        );
+        // The folder menu's Paste is into the folder on show; a paste
+        // running there turns it off.
+        let mut busy = Busy::default();
+        busy.start(aemu_core::keys::paste("/sdcard"));
+        let table = v.last_table.as_ref().expect("table").rect;
+        let below = egui::pos2(table.center().x, table.bottom() - 20.0);
+        let [press, release] = crate::panels::table::testing::right_click_at(below);
+        for events in [vec![], press, release, vec![]] {
+            drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, events);
+        }
+        assert_eq!(
+            item(&v, "Paste").reason,
+            Some(super::super::clipboard::PASTING)
+        );
     }
 
     #[test]

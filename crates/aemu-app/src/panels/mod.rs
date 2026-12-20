@@ -1101,6 +1101,8 @@ impl Tools {
         match update {
             ToolUpdate::Failed(e) => {
                 self.adb.clipboard.failed();
+                // A paste check that failed: its question goes.
+                self.files.paste_failed();
                 self.frida.tool_failed();
                 self.set_notice(Message::error(e));
             }
@@ -1227,7 +1229,15 @@ impl Tools {
             } => self
                 .files
                 .viewer_strings(request, runs.into_inner(), done, more, stopped),
-            ToolUpdate::PastePlan { .. } => {}
+            ToolUpdate::PastePlan {
+                dest,
+                mode,
+                items,
+                existing,
+                refusal,
+            } => self
+                .files
+                .paste_plan(&dest, mode, &items, &existing, refusal),
             ToolUpdate::FileProperties(p) => self.files.viewer_properties(&p),
             ToolUpdate::FilePropertiesFailed { path, error } => {
                 // The viewer's facts say why under the hashes.
@@ -1423,10 +1433,10 @@ impl Tools {
     }
 
     /// The device folder dropped files are copied to: the Files tab's folder
-    /// while it shows.
-    pub fn drop_folder(&self) -> Option<String> {
+    /// while it shows (for a drop at `pos`, the list's folder row there).
+    pub fn drop_folder_at(&self, pos: Option<egui::Pos2>) -> Option<String> {
         match self.panel {
-            Some(PanelKind::Files) => self.files.drop_folder(),
+            Some(PanelKind::Files) => self.files.drop_folder_at(pos),
             _ => None,
         }
     }
@@ -2874,11 +2884,11 @@ mod tests {
             path: "/sdcard/x".into(),
             listing: listing_of(1),
         });
-        assert_eq!(t.drop_folder(), None, "another tab shows");
+        assert_eq!(t.drop_folder_at(None), None, "another tab shows");
         t.open(PanelKind::Files);
-        assert_eq!(t.drop_folder().as_deref(), Some("/sdcard/x"));
+        assert_eq!(t.drop_folder_at(None).as_deref(), Some("/sdcard/x"));
         t.device_stopped();
-        assert_eq!(t.drop_folder(), None);
+        assert_eq!(t.drop_folder_at(None), None);
     }
 
     #[test]

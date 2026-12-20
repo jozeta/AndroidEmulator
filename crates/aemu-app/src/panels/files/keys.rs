@@ -2,8 +2,11 @@
 //! has the keyboard and no text field has it: ⌘A (Ctrl+A) chooses every
 //! item, F2 renames, Delete and ⌘⌫ (Ctrl+Backspace) ask to delete, the
 //! Menu key and Shift+F10 open the selected row's menu, and letters typed
-//! close together jump to the first name that starts with them. Each key
-//! taken is consumed, so none reaches the device.
+//! close together jump to the first name that starts with them, and ⌘X,
+//! ⌘C and ⌘V (Ctrl on Windows) cut, copy and paste device files. The app
+//! gets those three as Cut, Copy and Paste events (the Paste carries the
+//! host clipboard's text, which is dropped: it never reaches the device).
+//! Each key taken is consumed, so none reaches the device.
 
 use egui::{Event, InputState, Key, Modifiers};
 
@@ -15,6 +18,10 @@ pub struct ListKeys {
     pub delete: bool,
     /// The Menu key or Shift+F10: the selected row's menu.
     pub menu: bool,
+    /// ⌘X, ⌘C and ⌘V.
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
     /// Text typed this pass (for type-to-select).
     pub typed: String,
     /// The pass's time, in seconds.
@@ -41,14 +48,33 @@ pub fn take(input: &mut InputState) -> ListKeys {
     keys.delete |= input.consume_key(Modifiers::NONE, Key::Delete);
     keys.menu = input.consume_key(Modifiers::NONE, Key::Menu);
     keys.menu |= input.consume_key(Modifiers::SHIFT, Key::F10);
+    keys.cut = input.consume_key(cmd, Key::X);
+    keys.copy = input.consume_key(cmd, Key::C);
+    keys.paste = input.consume_key(cmd, Key::V);
+    let (mut cut, mut copy, mut paste) = (false, false, false);
     let typed = &mut keys.typed;
     input.events.retain(|e| match e {
         Event::Text(t) => {
             typed.extend(t.chars().filter(|c| !c.is_control()).take(TYPED_LIMIT));
             false
         }
+        Event::Cut => {
+            cut = true;
+            false
+        }
+        Event::Copy => {
+            copy = true;
+            false
+        }
+        Event::Paste(_) | Event::PasteImage(_) => {
+            paste = true;
+            false
+        }
         _ => true,
     });
+    keys.cut |= cut;
+    keys.copy |= copy;
+    keys.paste |= paste;
     keys
 }
 

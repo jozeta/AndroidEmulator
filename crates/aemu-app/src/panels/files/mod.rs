@@ -10,6 +10,8 @@
 //! The history is on the keyboard and the mouse's back and forward buttons
 //! only.
 
+mod clipboard;
+pub mod dnd;
 mod keys;
 pub mod kinds;
 mod list;
@@ -238,6 +240,19 @@ pub struct FilesView {
     resolved: Option<(String, String)>,
     /// The item being renamed in its row.
     rename: Option<NameEdit>,
+    /// The items Cut or Copy marked in this window (gone when the device
+    /// stops, and after a move's paste).
+    clipboard: Option<clipboard::FileClipboard>,
+    /// A paste (or a drag onto a folder) waiting for the device's check or
+    /// the user's answer.
+    paste: Option<clipboard::PasteAsk>,
+    /// Rows being dragged.
+    drag: Option<dnd::RowDrag>,
+    /// The folder rows drawn in the last pass, along their whole width
+    /// (where dropped files and dragged rows can go).
+    folder_rows: Vec<(Rect, String)>,
+    /// The folder row lit up under dragged rows or files.
+    pub drop_row: Option<usize>,
     /// The name being typed for a new file or folder.
     new_item: Option<menus::NewItem>,
     /// The row or folder menu on show.
@@ -273,8 +288,9 @@ pub struct FilesView {
     scroll_top: bool,
     /// The entry to select when this folder arrives (`go_select`).
     select_on_arrival: Option<(String, String)>,
-    /// A folder to read again once a change in it worked.
-    refresh: Option<String>,
+    /// Folders to read again once a change in them worked (a move changes
+    /// two).
+    refresh: Vec<String>,
     /// Folders visited before and after the one on show.
     back: Vec<String>,
     forward: Vec<String>,
@@ -695,7 +711,9 @@ impl FilesView {
     /// A delete, rename or new folder worked in `parent`: the folder is read
     /// again if it is the one on show.
     pub fn op_done(&mut self, parent: &str) {
-        self.refresh = Some(parent.to_owned());
+        if !self.refresh.iter().any(|p| p == parent) {
+            self.refresh.push(parent.to_owned());
+        }
     }
 
     /// Acts on a row's button or menu item. Deleting only asks; the command
@@ -1181,11 +1199,6 @@ impl FilesView {
         self.listing.is_some().then(|| self.shown.clone())
     }
 
-    /// Where files dropped on the window go.
-    pub fn drop_folder(&self) -> Option<String> {
-        self.push_folder()
-    }
-
     pub fn ui(
         &mut self,
         ui: &mut Ui,
@@ -1208,13 +1221,18 @@ impl FilesView {
             let path = self.path.clone();
             self.go(id, path, out);
         }
-        if let Some(parent) = self.refresh.take()
-            && !self.shown.is_empty()
-            && parent.trim_end_matches('/') == self.shown.trim_end_matches('/')
+        let refresh = std::mem::take(&mut self.refresh);
+        if !self.shown.is_empty()
+            && refresh
+                .iter()
+                .any(|p| p.trim_end_matches('/') == self.shown.trim_end_matches('/'))
         {
             let path = self.shown.clone();
             self.go(id, path, out);
         }
+        // Filled again by the list when it is drawn this pass.
+        self.folder_rows.clear();
+        self.drop_row = None;
         if self.database_ui(ui, id, busy, out) {
             return;
         }
@@ -1299,7 +1317,7 @@ impl FilesView {
         out: &mut Vec<Command>,
     ) {
         let keys = self.browser_keys(ui);
-        self.apply_list_keys(id, &keys.list, busy, out);
+        self.apply_list_keys(ui.ctx(), id, &keys.list, busy, out);
         let mut target = None;
         if keys.refresh {
             target = Some(self.path.clone());
@@ -1397,7 +1415,7 @@ impl FilesView {
             self.go(id, next, out);
         }
         self.list_ui(&mut main, id, busy, out);
-        if let Some(action) = self.menu_ui(ui, busy) {
+        if let Some(action) = self.menu_ui(ui, id, busy) {
             self.apply_menu(ui.ctx(), id, action, busy, pick, out);
         }
         let status_rect = Rect::from_min_max(pos2(body.left(), list_bottom), body.max);
@@ -1917,7 +1935,7 @@ mod tests {
         assert!(v.list_failed("/data"));
         assert!(!v.loading);
         assert_eq!(v.path, "/sdcard");
-        assert_eq!(v.drop_folder().as_deref(), Some("/sdcard"));
+        assert_eq!(v.drop_folder_at(None).as_deref(), Some("/sdcard"));
         assert_eq!(v.push_folder().as_deref(), Some("/sdcard"));
         // A first folder that fails leaves no listing, and no spinner.
         let mut v = FilesView::default();
@@ -1925,19 +1943,19 @@ mod tests {
         assert!(v.list_failed("/"));
         assert!(!v.loading && v.listing.is_none());
         assert_eq!(v.push_folder(), None, "no push into a folder never seen");
-        assert_eq!(v.drop_folder(), None);
+        assert_eq!(v.drop_folder_at(None), None);
     }
 
     #[test]
     fn dropped_files_have_a_folder_only_once_one_has_arrived() {
         let mut v = FilesView::default();
-        assert_eq!(v.drop_folder(), None);
+        assert_eq!(v.drop_folder_at(None), None);
         v.go("d", "/sdcard".into(), &mut vec![]);
-        assert_eq!(v.drop_folder(), None, "still loading");
+        assert_eq!(v.drop_folder_at(None), None, "still loading");
         v.set_listing("/sdcard", listing(&["a"]));
-        assert_eq!(v.drop_folder().as_deref(), Some("/sdcard"));
+        assert_eq!(v.drop_folder_at(None).as_deref(), Some("/sdcard"));
         v.device_stopped();
-        assert_eq!(v.drop_folder(), None);
+        assert_eq!(v.drop_folder_at(None), None);
     }
 
     #[test]

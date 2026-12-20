@@ -1500,7 +1500,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
     out.extend(handle_drop(&ctx, id, st, running));
     let drop_hint = (running && ctx.input(|i| !i.raw.hovered_files.is_empty())).then(|| {
-        match st.tools.drop_folder() {
+        match st
+            .tools
+            .drop_folder_at(ctx.input(|i| i.pointer.latest_pos()))
+        {
             Some(folder) => (
                 format!("Drop to copy to {}", truncate(&folder, 80)),
                 "The files are copied to the device.",
@@ -2211,21 +2214,27 @@ fn panel_fits(ctx: &Context, st: &mut WindowState, room: f32, now: f64) -> bool 
 /// Files dropped on the window: APKs are installed (or, while the Files tab
 /// shows, everything is copied to its folder); the rest gets a notice.
 fn handle_drop(ctx: &Context, id: &str, st: &mut WindowState, running: bool) -> Vec<Command> {
-    let dropped: Vec<PathBuf> = ctx.input(|i| {
-        i.raw
-            .dropped_files
-            .iter()
-            .map(|f| f.path().to_path_buf())
-            .collect()
+    let (dropped, pos) = ctx.input(|i| {
+        (
+            crate::panels::files::dnd::dropped_paths(&i.raw.dropped_files),
+            i.pointer.latest_pos(),
+        )
     });
-    if dropped.is_empty() || st.asking_close {
-        return vec![];
-    }
+    let dropped: Vec<PathBuf> = match dropped {
+        Ok(paths) if paths.is_empty() || st.asking_close => return vec![],
+        Err(_) if st.asking_close => return vec![],
+        Ok(paths) => paths,
+        Err(message) => {
+            st.tools.error(message);
+            return vec![];
+        }
+    };
     if !running {
         st.tools.error(WAIT);
         return vec![];
     }
-    let folder = st.tools.drop_folder();
+    // Over the Files list: the folder row under the pointer, if known.
+    let folder = st.tools.drop_folder_at(pos);
     let (plan, message) = plan_drop(dropped, folder.is_some());
     if let Some(message) = message {
         st.tools.error(message);
@@ -4276,6 +4285,44 @@ mod tests {
         let events = command_key(egui::Key::Backspace, false);
         let (out, _) = pass_in(&ctx, &w, events, 1.4, wide, None);
         assert!(reaches_device(&out), "Back: {out:?}");
+    }
+
+    /// ⌘C and ⌘V in the Files list mark and paste device files; neither
+    /// the keys nor the host clipboard's text reach the device.
+    #[test]
+    fn cmd_c_and_cmd_v_in_the_files_list_never_reach_the_device() {
+        let ctx = Context::default();
+        let (w, wide) = files_listed(&ctx);
+        lock(&w.state)
+            .tools
+            .files
+            .nav
+            .click(1, egui::Modifiers::NONE);
+        let mut events = command_key(egui::Key::C, false);
+        events.push(egui::Event::Copy);
+        let (out, _) = pass_in(&ctx, &w, events, 1.3, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        let events = vec![egui::Event::Paste("from the Mac".into())];
+        let (out, _) = pass_in(&ctx, &w, events, 1.4, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool { cmd: ToolCommand::PastePlan { dest, items, .. }, .. }
+                    if dest == "/sdcard" && items == &["/sdcard/a.txt".to_owned()]
+            )),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn files_dropped_without_paths_say_so() {
+        let ctx = Context::default();
+        let (w, _) = files_listed(&ctx);
+        let out = pass_raw(&ctx, &w, &[""]);
+        assert!(out.is_empty(), "{out:?}");
+        let notice = lock(&w.state).tools.notice.clone().expect("a notice");
+        assert_eq!(notice.title, crate::panels::files::dnd::NO_PATHS);
     }
 
     #[test]

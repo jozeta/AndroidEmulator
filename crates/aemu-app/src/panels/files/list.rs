@@ -222,11 +222,21 @@ impl FilesView {
     /// The list's own keys of this pass (taken while it has the keyboard).
     pub(super) fn apply_list_keys(
         &mut self,
+        ctx: &egui::Context,
         id: &str,
         keys: &ListKeys,
         busy: &Busy,
         out: &mut Vec<Command>,
     ) {
+        if keys.cut {
+            self.mark_selected(ctx, id, aemu_core::PasteMode::Move);
+        } else if keys.copy {
+            self.mark_selected(ctx, id, aemu_core::PasteMode::Copy);
+        }
+        if keys.paste {
+            let dest = self.shown.clone();
+            self.begin_paste(id, dest, busy, out);
+        }
         if keys.select_all {
             self.list_note = None;
             let (from, to) = (self.row_offset(), self.row_count());
@@ -375,6 +385,7 @@ impl FilesView {
             }
         }
         self.delete_question(ui, id, out);
+        self.paste_question(ui, id, out);
         if let Some(edit) = self.rename.as_ref() {
             if edit.error {
                 muted(ui, BAD_NAME);
@@ -477,6 +488,8 @@ impl FilesView {
         // Menu key's menu opens there).
         let mut dots_clicked: Option<(usize, Rect)> = None;
         let mut dots: Vec<(usize, Rect)> = Vec::new();
+        // Each drawn row's Name cell (where dragged rows and files go).
+        let mut name_cells: Vec<(usize, Rect)> = Vec::new();
         let cursor = self.nav.selected;
         let mut cursor_rect: Option<Rect> = None;
         let t = {
@@ -521,6 +534,7 @@ impl FilesView {
                             if cursor == Some(row) {
                                 cursor_rect = Some(ui.max_rect());
                             }
+                            name_cells.push((row, ui.max_rect().intersect(ui.clip_rect())));
                             // The row's visible "⋯" at the cell's end (the
                             // same menu as a right click).
                             let button = with_dots(ui, fill);
@@ -591,6 +605,13 @@ impl FilesView {
             && t.hovered
             && on_list
             && ui.input(|i| i.pointer.secondary_clicked());
+        if loading {
+            self.folder_rows.clear();
+        } else {
+            self.note_folder_rows(&name_cells, t.rect);
+        }
+        self.drag_ui(ui, id, t.hovered_row, on_list && !loading, out);
+        self.paint_drop_row(ui, &name_cells, t.rect);
         if !loading {
             if let Some(row) = t.secondary_clicked {
                 let at = pointer.unwrap_or(t.rect.left_top());
