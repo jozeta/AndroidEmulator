@@ -264,6 +264,32 @@ impl fmt::Debug for XrefIndex {
 }
 
 impl XrefIndex {
+    /// About how many heap bytes the index holds (its tables at their
+    /// capacity, the key texts once, and the lookup map's entries), for a
+    /// memory budget.
+    pub fn heap_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let arc_header = 2 * size_of::<usize>();
+        let keys: usize = self
+            .keys
+            .iter()
+            .map(|k| k.len() + arc_header + size_of::<Arc<str>>())
+            .sum();
+        // A hash map entry: the key, the value and about one control byte,
+        // at a load factor of about 7/8.
+        let map = self.lookup.capacity() * (size_of::<Arc<str>>() + size_of::<u32>() + 1);
+        let tables = self.edges.capacity() * size_of::<(u32, u32)>()
+            + self.sites.capacity() * size_of::<u32>()
+            + self.callers.capacity() * size_of::<Caller>();
+        let texts: usize = self
+            .dex_names
+            .iter()
+            .chain(&self.partial)
+            .map(|t| t.len() + size_of::<String>())
+            .sum();
+        (keys + map + tables + texts) as u64
+    }
+
     /// The sites that use `target`, in walk order, at most `max` (and at
     /// most [`MAX_XREF_RESULTS`]), and whether there are more.
     pub fn query(&self, target: &XrefTarget, max: usize) -> (Vec<XrefSite>, bool) {
@@ -1133,6 +1159,11 @@ mod tests {
         );
         assert!(sites(&index, method("Lcom/x/Util;->check()Z")).is_empty());
         assert!(index.partial.is_empty(), "{:?}", index.partial);
+        // The size counts at least every key text and table entry.
+        let keys: usize = index.keys.iter().map(|k| k.len()).sum();
+        let tables = index.edges.len() * 8 + index.sites.len() * 4;
+        assert!(index.heap_bytes() >= (keys + tables) as u64);
+        assert!(XrefIndex::default().heap_bytes() < index.heap_bytes());
     }
 
     #[test]

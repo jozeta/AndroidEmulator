@@ -17,7 +17,7 @@ use aemu_adb::{AdbError, TransferLimits, parse_dumpsys_package, valid_package_na
 use aemu_apk::{ApkError, AppReport, MAX_APK_BYTES};
 use aemu_sdk::UserError;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -457,11 +457,23 @@ pub(crate) async fn pull_app(
     crate::tools::create_private_dir(&apk_dir).map_err(|e| temp_error(&e))?;
 
     let mut files = pull_all(t, &remote, &apk_dir, MAX_PULLED_BYTES).await?;
-    // The base APK is named `base.apk`; without one, the first file is it.
-    let at = files
+    // `pm path` gives no order. The base APK is named `base.apk`; without
+    // one, it is the first whose manifest has no `split` attribute, and
+    // without that the first file.
+    let named = files
         .iter()
-        .position(|(remote, _)| remote.rsplit('/').next() == Some("base.apk"))
-        .unwrap_or(0);
+        .position(|(remote, _)| remote.rsplit('/').next() == Some("base.apk"));
+    let at = match named {
+        Some(at) => at,
+        None => {
+            let locals: Vec<PathBuf> = files.iter().map(|(_, l)| l.clone()).collect();
+            tokio::task::spawn_blocking(move || locals.iter().position(|p| is_base_apk(p)))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        }
+    };
     if at > 0 {
         let base = files.remove(at);
         files.insert(0, base);
@@ -474,6 +486,29 @@ pub(crate) async fn pull_app(
         })
         .collect();
     Ok(PulledApp { folder, run, files })
+}
+
+/// Whether the APK at `path` is a base APK: its manifest reads and its
+/// `<manifest>` has no `split` attribute (a split names itself there).
+fn is_base_apk(path: &Path) -> bool {
+    let read = || -> Option<bool> {
+        let mut apk = aemu_apk::open_apk(path).ok()?;
+        let bytes = apk
+            .read_entry("AndroidManifest.xml", aemu_apk::MAX_MANIFEST_BYTES)
+            .ok()?;
+        let root = aemu_apk::parse_axml(&bytes).ok()?;
+        Some(
+            root.name == "manifest"
+                && !root
+                    .attrs
+                    .iter()
+                    .any(|a| a.namespace.is_none() && a.local() == "split"),
+        )
+    };
+    std::panic::catch_unwind(read)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// Pulls each of `remote` into `run` (as `<n>.apk`), at most

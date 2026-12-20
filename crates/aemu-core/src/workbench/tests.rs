@@ -1282,3 +1282,84 @@ async fn quit_waits_a_bounded_time_then_removes_a_stuck_open() {
     assert!(session_dirs(&env).is_empty());
     assert!(matches!(answer(&env.rx, 1).1, WorkbenchUpdate::Failed(_)));
 }
+
+/// Opens package `com.example` from a fake device whose `pm path` lists
+/// `remote` (name, APK bytes) in that order; the APK labels as opened.
+async fn open_listed(env: &Env, remote: &[(&str, Vec<u8>)], request: u64) -> Vec<String> {
+    let fake = env.dir.path().join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    let mut listing = String::new();
+    let mut cases = String::new();
+    for (i, (name, bytes)) in remote.iter().enumerate() {
+        listing.push_str(&format!("package:/data/app/x/{name}\n"));
+        let p = write_file(&fake, &format!("{i}.bin"), bytes);
+        cases.push_str(&format!("*/{name}) f='{}';; ", p.display()));
+    }
+    let (bin, _log) = aemu_testkit::scripts::scripted_adb(
+        &fake,
+        &[
+            aemu_testkit::scripts::AdbRule::ok("*\"'pm' 'path' 'com.example'\"*", &listing),
+            aemu_testkit::scripts::AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then(
+                &format!(
+                    "f=; for a; do case \"$a\" in {cases}esac; done; cat \"$f\"; printf %s \"$a\""
+                ),
+            ),
+        ],
+    );
+    let t = crate::tools::Target {
+        adb: aemu_adb::Adb::new(bin, 5137, vec![]),
+        serial: "emulator-5554".into(),
+        kind: aemu_avd::DeviceKind::Research,
+        root: true,
+        generation: 0,
+        progress: Default::default(),
+    };
+    open_app_with(&env.core, &t, "com.example", request).await;
+    match answer(&env.rx, request).1 {
+        WorkbenchUpdate::Opened { apks, .. } => apks,
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+fn manifest_apk(split: Option<&str>) -> Vec<u8> {
+    let mut root = aemu_apk::testxml::TestEl::new("manifest")
+        .attr("package", aemu_apk::testxml::s("com.example"));
+    if let Some(name) = split {
+        root = root.attr("split", aemu_apk::testxml::s(name));
+    }
+    let manifest = aemu_apk::testxml::axml(&root);
+    zip_bytes(&[("AndroidManifest.xml", &manifest, STORED)])
+}
+
+#[tokio::test]
+async fn base_apk_first_even_if_listed_last() {
+    let env = env();
+    let apks = open_listed(
+        &env,
+        &[
+            ("split_a.apk", manifest_apk(Some("a"))),
+            ("base.apk", manifest_apk(None)),
+        ],
+        7,
+    )
+    .await;
+    assert_eq!(
+        apks,
+        vec!["base.apk".to_string(), "split_a.apk".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn base_apk_found_by_manifest_without_split() {
+    let env = env();
+    let apks = open_listed(
+        &env,
+        &[
+            ("one.apk", manifest_apk(Some("config.fr"))),
+            ("two.apk", manifest_apk(None)),
+        ],
+        7,
+    )
+    .await;
+    assert_eq!(apks, vec!["two.apk".to_string(), "one.apk".to_string()]);
+}

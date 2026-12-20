@@ -1333,3 +1333,111 @@ async fn imports_show_needed_libraries_when_symbols_unreadable() {
     assert!(rows.unreadable, "the symbols are said to be unreadable");
     assert!(rows.rows.iter().any(|r| r.name == "libc.so"), "{rows:?}");
 }
+
+// ---- fix round 2 ----
+
+/// A test app scaled down from about 150 MiB of DEX: Search's and Find
+/// uses' build estimates each fit the budget alone, but not together, as
+/// they don't for such an app in 1.5 GiB. Each kept index must hold only
+/// what it really keeps, so both features work in one window.
+#[tokio::test]
+async fn large_app_search_and_xrefs_both_fit() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    let (search_peak, xref_est) = (code::search_peak(&s), code::xref_estimate_of(&s));
+    let base = budget_used(&env.core);
+    let cap = base + search_peak + (1 << 20);
+    assert!(
+        base + search_peak + xref_est > cap,
+        "the old kept estimates wouldn't fit"
+    );
+    set_budget_cap(&env.core, cap);
+    let u = search(&env, id, text_search("hello", false), 2).await;
+    assert!(matches!(u, WorkbenchUpdate::SearchResults(_)), "{u:?}");
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Method(VERIFY.into()),
+            request: 3,
+        },
+        3,
+    )
+    .await;
+    assert!(matches!(u, WorkbenchUpdate::Xrefs { .. }), "{u:?}");
+}
+
+#[tokio::test]
+async fn reservation_shrinks_after_build() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    let est = code::xref_estimate_of(&s);
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Method(VERIFY.into()),
+            request: 2,
+        },
+        2,
+    )
+    .await;
+    assert!(matches!(u, WorkbenchUpdate::Xrefs { .. }), "{u:?}");
+    let kept = code::kept_bytes(&s);
+    assert!(kept > 0, "the kept index is still counted");
+    assert!(kept < est / 4, "kept {kept} of an estimate of {est}");
+}
+
+#[tokio::test]
+async fn evicted_model_in_use_stays_counted() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    code::dex_weights(&s);
+    let hold = code::hold_dex(&s);
+    let w = hold.weight();
+    let used = budget_used(&env.core);
+    set_budget_cap(&env.core, used);
+    // Nothing can make room for this much: every model is evicted.
+    assert!(code::reserve(&s, used).is_err());
+    assert_eq!(code::resident_bytes(&s), 0);
+    assert!(budget_used(&env.core) >= w, "the model in use still counts");
+    drop(hold);
+    assert_eq!(budget_used(&env.core), 0);
+}
+
+#[tokio::test]
+async fn strings_reservation_lives_with_last_user() {
+    let env = env();
+    let (id, label) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    let key = entry_key(&label, "lib/arm64-v8a/libfoo.so");
+    native_rows(&env, id, &key, NativeViewKind::Strings, 0, 10, 2).await;
+    let held = native::cached_strings(&s, &key).unwrap();
+    let used = budget_used(&env.core);
+    native::clear_strings(&s);
+    assert_eq!(budget_used(&env.core), used, "still in use");
+    drop(held);
+    assert!(budget_used(&env.core) < used);
+}
+
+#[test]
+fn strings_reservation_capped() {
+    let cap = 2 * aemu_apk::MAX_NATIVE_STRING_BYTES as u64;
+    assert_eq!(native::strings_estimate(100 << 20), cap);
+    assert_eq!(native::strings_estimate(1 << 10), 3 << 10);
+}
+
+#[tokio::test]
+async fn summary_methods_from_loaded_dex_only() {
+    let env = env();
+    let apk = zip_bytes(&[
+        ("classes.dex", &one_class_dex("Lcom/one/A;")),
+        ("classes3.dex", &one_class_dex("Lcom/three/C;")),
+    ]);
+    let (id, _) = open(&env, &apk, 1).await;
+    let sum = summary_of(&env, id, 2).await;
+    assert_eq!(sum.methods, 1);
+}

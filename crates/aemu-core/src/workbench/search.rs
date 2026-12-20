@@ -20,7 +20,9 @@
 //!   lengths.
 #![deny(clippy::indexing_slicing)]
 
-use super::code::{Build, CodeState, ensure, ensure_inline, guarded, on_session, plain};
+use super::code::{
+    Build, CodeState, ensure, ensure_inline, guarded, on_session, plain, text_bytes,
+};
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate};
 use crate::state::{SharedCore, uerr};
@@ -208,8 +210,18 @@ impl fmt::Debug for WorkbenchSummary {
 pub(crate) struct SearchIndex {
     entries: Vec<CodeEntry>,
     notes: Vec<String>,
-    methods: u32,
     likely_secrets: u32,
+}
+
+fn search_index_bytes(index: &SearchIndex) -> u64 {
+    (index.entries.capacity() * std::mem::size_of::<CodeEntry>()) as u64
+        + text_bytes(
+            index
+                .entries
+                .iter()
+                .flat_map(|e| [e.text.as_str(), e.place.as_str()]),
+        )
+        + text_bytes(index.notes.iter().map(String::as_str))
 }
 
 fn search_slot(c: &CodeState) -> &Mutex<Option<Arc<SearchIndex>>> {
@@ -288,7 +300,7 @@ fn add_native(s: &Session, index: &mut aemu_apk::CodeIndex, deadline: Instant) {
     let list = match ensure_inline(
         s,
         super::native::native_slot,
-        super::native::LIST_ESTIMATE,
+        (super::native::LIST_ESTIMATE, super::native::list_bytes),
         || super::native::build_list(s),
     ) {
         Ok(list) => list,
@@ -372,7 +384,6 @@ fn build_index(s: &Session, deadline: Instant) -> Result<SearchIndex, UserError>
     Ok(SearchIndex {
         entries: index.entries,
         notes,
-        methods: index.methods,
         likely_secrets: u32::try_from(likely).unwrap_or(u32::MAX),
     })
 }
@@ -386,13 +397,14 @@ async fn search_index(
         slot: search_slot,
         note: "Indexing the app's code and strings (first time only)",
         estimate: index_estimate(s),
+        kept: search_index_bytes,
     };
     ensure(core, s, at, build, build_index).await
 }
 
 /// The code index: its text cap (or less for a small app), the native
 /// strings' cap, the DEX file the builder holds at once, and overhead.
-fn index_estimate(s: &Session) -> u64 {
+pub(super) fn index_estimate(s: &Session) -> u64 {
     let dex: u64 = s
         .dex_rows()
         .iter()
@@ -633,11 +645,11 @@ pub(super) async fn summary(
         .map(|info| info.exports().filter(|s| s.jni.is_some()).count())
         .sum::<usize>();
     Ok(WorkbenchUpdate::Summary(WorkbenchSummary {
-        // As Android loads them; the search index also reads `classesN.dex`
-        // past a gap, so its method count may include those.
+        // As Android loads them (the search index also reads
+        // `classesN.dex` past a gap, so its own counts aren't used).
         dex_files: u32::try_from(classes.dex_files()).unwrap_or(u32::MAX),
         classes: u32::try_from(classes.class_count()).unwrap_or(u32::MAX),
-        methods: index.methods,
+        methods: u32::try_from(classes.method_count()).unwrap_or(u32::MAX),
         libs,
         jni_exports: u32::try_from(jni).unwrap_or(u32::MAX),
         likely_secrets: index.likely_secrets,

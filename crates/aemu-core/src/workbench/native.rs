@@ -16,7 +16,9 @@
 //!   text it returns (instructions, notes, names) is made plain.
 #![deny(clippy::indexing_slicing)]
 
-use super::code::{Build, CodeState, ensure, guarded, lock, on_session, plain, reserve};
+use super::code::{
+    Build, CodeState, ensure, guarded, lock, on_session, plain, reserve, text_bytes,
+};
 use super::memory::Reservation;
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate, entry_key};
@@ -151,13 +153,16 @@ pub(crate) struct LibStrings {
     unreadable: bool,
     truncated: bool,
     disasm: DisasmStrings,
+    /// What the strings hold against the budget: released when the last
+    /// user (the cache or a request) drops them.
+    _held: Reservation,
 }
 
 /// The strings of the libraries used last, by entry key.
 #[derive(Default)]
 pub(crate) struct LibStringsCache {
-    /// (key, strings, last use, what they hold against the budget).
-    libs: Vec<(String, Arc<LibStrings>, u64, Reservation)>,
+    /// (key, strings, last use).
+    libs: Vec<(String, Arc<LibStrings>, u64)>,
     tick: u64,
 }
 
@@ -189,6 +194,7 @@ pub(super) async fn list(
         slot: native_slot,
         note: "Reading the native libraries (first time only)",
         estimate: LIST_ESTIMATE,
+        kept: list_bytes,
     };
     ensure(core, s, at, build, |s, _: Instant| build_list(s)).await
 }
@@ -304,7 +310,7 @@ fn lib_strings(
         let mut c = lock(&s.code.lib_strings);
         c.tick += 1;
         let tick = c.tick;
-        if let Some(entry) = c.libs.iter_mut().find(|(k, _, _, _)| k == key) {
+        if let Some(entry) = c.libs.iter_mut().find(|(k, _, _)| k == key) {
             entry.2 = tick;
             return Ok(Arc::clone(&entry.1));
         }
@@ -321,7 +327,7 @@ fn lib_strings(
     };
     // The strings (twice: by address and for the disassembler) can't
     // exceed the library's own bytes much; kept with the cache entry.
-    let held = reserve(s, (bytes.len() as u64).saturating_mul(3))?;
+    let held = reserve(s, strings_estimate(bytes.len() as u64))?;
     let found = guarded(|| native_strings(bytes, info))?;
     let mut sorted = found.strings.clone();
     sorted.sort_by_key(|(addr, _)| *addr);
@@ -330,13 +336,13 @@ fn lib_strings(
         unreadable: found.unreadable,
         truncated: found.truncated,
         disasm: guarded(|| DisasmStrings::from_native(found, info))?,
+        _held: held,
     });
     let mut c = lock(&s.code.lib_strings);
     c.tick += 1;
     let tick = c.tick;
-    c.libs.retain(|(k, _, _, _)| k != key);
-    c.libs
-        .push((key.to_string(), Arc::clone(&strings), tick, held));
+    c.libs.retain(|(k, _, _)| k != key);
+    c.libs.push((key.to_string(), Arc::clone(&strings), tick));
     while c.libs.len() > MAX_CACHED_LIBS {
         let Some((oldest, _)) = c.libs.iter().enumerate().min_by_key(|(_, e)| e.2) else {
             break;
@@ -491,6 +497,64 @@ pub(super) async fn view(
         view_rows(s, &key, lib, info, kind, from, n).map(WorkbenchUpdate::NativeRows)
     })
     .await
+}
+
+/// What a library's kept strings reserve, for a library of `size` bytes:
+/// the strings (at most `MAX_NATIVE_STRING_BYTES`) twice, by address and
+/// for the disassembler, and never more than three times a small library.
+pub(super) fn strings_estimate(size: u64) -> u64 {
+    size.saturating_mul(3)
+        .min(2 * aemu_apk::MAX_NATIVE_STRING_BYTES as u64)
+}
+
+/// What the library list keeps: each library's names, sections, symbols,
+/// needed libraries, PLT slots and notes.
+pub(super) fn list_bytes(list: &NativeList) -> u64 {
+    use std::mem::size_of;
+    let libs: u64 = list
+        .libs
+        .iter()
+        .map(|lib| {
+            let names = text_bytes([
+                lib.apk.as_str(),
+                lib.entry.as_str(),
+                lib.abi.as_str(),
+                lib.file.as_str(),
+            ]);
+            let info = match &lib.info {
+                Ok(i) => {
+                    (i.sections.capacity() * size_of::<aemu_apk::Section>()
+                        + i.segments.capacity() * size_of::<aemu_apk::Segment>()
+                        + i.symbols.capacity() * size_of::<aemu_apk::Symbol>()
+                        + i.plt.capacity() * size_of::<aemu_apk::PltSlot>()) as u64
+                        + text_bytes(i.sections.iter().map(|s| s.name.as_str()))
+                        // A JNI name is read from the symbol's: about as long again.
+                        + 2 * text_bytes(i.symbols.iter().map(|s| s.name.as_str()))
+                        + text_bytes(i.needed.iter().map(String::as_str))
+                        + text_bytes(i.plt.iter().map(|p| p.symbol.as_str()))
+                        + text_bytes(i.notes.iter().map(String::as_str))
+                }
+                Err(why) => text_bytes([why.as_str()]),
+            };
+            size_of::<NativeLib>() as u64 + names + info
+        })
+        .sum();
+    libs + text_bytes(list.notes.iter().map(String::as_str))
+}
+
+#[cfg(test)]
+pub(crate) fn cached_strings(s: &Session, key: &str) -> Option<Arc<LibStrings>> {
+    lock(&s.code.lib_strings)
+        .libs
+        .iter()
+        .find(|e| e.0 == key)
+        .map(|e| Arc::clone(&e.1))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_strings(s: &Session) {
+    let gone = std::mem::take(&mut lock(&s.code.lib_strings).libs);
+    drop(gone);
 }
 
 fn plain_disasm(mut d: Disasm) -> Disasm {

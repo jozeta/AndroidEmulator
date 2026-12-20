@@ -21,8 +21,9 @@
 //! - **Memory:** every index build reserves its estimate from the shared
 //!   budget before it starts (refused with "Not enough memory for this …"
 //!   when it can't fit after evicting DEX models); the reservation stays
-//!   with the build's job until the job really ends, even after Close, and
-//!   then with the kept index until the session goes.
+//!   with the build's job until the job really ends, even after Close; a
+//!   build that succeeds shrinks it to what its result keeps (measured from
+//!   the result), held until the session goes.
 //! - **Views** print one class's methods (at most `MAX_METHODS_PER_REQUEST`
 //!   per request) or one method, as smali or Java-like text, or point the
 //!   hex view at a code item. Every text is made plain here
@@ -64,7 +65,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Most bytes of DEX files and their models kept per session.
@@ -194,14 +195,22 @@ pub fn xref_target(link: &LinkTarget) -> Option<XrefTarget> {
 /// One parsed DEX entry: one file, or every file of a `041` container.
 pub(super) struct DexFile {
     pub(super) dexes: Vec<Dex>,
+    /// Set when the file is evicted from the cache while a request still
+    /// uses it: it keeps the file counted until the last user drops it.
+    pinned: OnceLock<Reservation>,
 }
 
 impl DexFile {
     /// Its bytes plus the model charged so far (the container's, shared).
-    fn weight(&self) -> u64 {
+    pub(super) fn weight(&self) -> u64 {
         let bytes = self.dexes.first().map_or(0, |d| d.bytes().len() as u64);
         let model = self.dexes.iter().map(Dex::model_bytes).max().unwrap_or(0);
         bytes.saturating_add(model)
+    }
+
+    /// Keeps `held` with the file; gives it back if the file has one.
+    pub(super) fn pin(&self, held: Reservation) -> Result<(), Reservation> {
+        self.pinned.set(held)
     }
 }
 
@@ -228,6 +237,8 @@ struct Unit {
 struct ClassItem {
     unit: u32,
     def: u32,
+    /// Its direct and virtual methods.
+    methods: u32,
     desc: Box<str>,
     java: Box<str>,
 }
@@ -378,19 +389,21 @@ fn try_heavy(s: &Arc<Session>) -> Result<Heavy, UserError> {
         .map_err(|_| busy())
 }
 
-/// One heavy build: its slot, its `Progress` note and the memory it
-/// reserves before it starts.
+/// One heavy build: its slot, its `Progress` note, the memory it reserves
+/// before it starts, and what its result keeps (measured from the result).
 pub(super) struct Build<T: 'static> {
     pub(super) slot: fn(&CodeState) -> &Mutex<Option<Arc<T>>>,
     pub(super) note: &'static str,
     pub(super) estimate: u64,
+    pub(super) kept: fn(&T) -> u64,
 }
 
 /// The value in `slot`, built first (as the session's heavy build, with a
 /// `Progress` note) when it isn't there yet. The build reserves its
 /// estimate first, runs on a blocking thread, fills the slot itself, and is
 /// waited for up to `BUILD_LIMIT`. Its reservation is dropped with its job
-/// (never before the build ends), or kept with the session on success.
+/// (never before the build ends), or, on success, shrunk to what the result
+/// keeps and kept with the session.
 pub(super) async fn ensure<T: Send + Sync + 'static>(
     core: &SharedCore,
     s: &Arc<Session>,
@@ -399,6 +412,7 @@ pub(super) async fn ensure<T: Send + Sync + 'static>(
         slot,
         note,
         estimate,
+        kept,
     }: Build<T>,
     build: impl FnOnce(&Session, Instant) -> Result<T, UserError> + Send + 'static,
 ) -> Result<Arc<T>, UserError> {
@@ -421,7 +435,9 @@ pub(super) async fn ensure<T: Send + Sync + 'static>(
         if let Some(h) = hook {
             h(note);
         }
+        let mut held = held;
         let built = Arc::new(guarded(|| build(&s, deadline))??);
+        held.shrink_to(kept(&built));
         *lock(slot(&s.code)) = Some(Arc::clone(&built));
         keep(&s, held);
         Ok(built)
@@ -430,21 +446,66 @@ pub(super) async fn ensure<T: Send + Sync + 'static>(
 }
 
 /// `slot`'s value, built here when missing (inside a heavy build that
-/// needs it), with its own reservation of `estimate`.
+/// needs it), with its own reservation of `estimate`, shrunk to what the
+/// result keeps.
 pub(super) fn ensure_inline<T>(
     s: &Session,
     slot: fn(&CodeState) -> &Mutex<Option<Arc<T>>>,
-    estimate: u64,
+    (estimate, kept): (u64, fn(&T) -> u64),
     build: impl FnOnce() -> Result<T, UserError>,
 ) -> Result<Arc<T>, UserError> {
     if let Some(v) = lock(slot(&s.code)).clone() {
         return Ok(v);
     }
-    let held = reserve(s, estimate)?;
+    let mut held = reserve(s, estimate)?;
     let built = Arc::new(build()?);
+    held.shrink_to(kept(&built));
     *lock(slot(&s.code)) = Some(Arc::clone(&built));
     keep(s, held);
     Ok(built)
+}
+
+// ---- what kept results hold (bytes, about) ----
+
+/// Heap bytes of `texts` held as `String`s or boxed strings.
+pub(super) fn text_bytes<'a>(texts: impl IntoIterator<Item = &'a str>) -> u64 {
+    texts
+        .into_iter()
+        .map(|t| (t.len() + std::mem::size_of::<String>()) as u64)
+        .sum()
+}
+
+fn class_index_bytes(index: &ClassIndex) -> u64 {
+    use std::mem::size_of;
+    let items = (index.classes.capacity() * size_of::<ClassItem>()) as u64
+        + text_bytes(index.classes.iter().flat_map(|c| [&*c.desc, &*c.java]));
+    // The map keeps its own copy of each descriptor.
+    let map = (index.by_desc.capacity() * (size_of::<(Box<str>, usize)>() + 1)) as u64
+        + text_bytes(index.by_desc.keys().map(|k| &**k));
+    let units = (index.units.capacity() * size_of::<Unit>()) as u64
+        + text_bytes(
+            index
+                .units
+                .iter()
+                .flat_map(|u| [u.place.as_str(), u.key.as_str()]),
+        );
+    let packages = text_bytes(index.packages.iter().map(|p| p.0.as_str()))
+        + (index.packages.capacity() * size_of::<(String, usize, usize)>()) as u64;
+    items + map + units + packages + text_bytes(index.notes.iter().map(String::as_str))
+}
+
+fn xref_index_bytes(index: &XrefIndex) -> u64 {
+    index.heap_bytes()
+}
+
+fn resource_bytes(list: &ResourceList) -> u64 {
+    (list.rows.capacity() * std::mem::size_of::<ResourceRow>()) as u64
+        + text_bytes(
+            list.rows
+                .iter()
+                .flat_map(|r| [r.apk.as_str(), r.name.as_str(), r.value.as_str()]),
+        )
+        + text_bytes(list.notes.iter().map(String::as_str))
 }
 
 // ---- estimates (bytes reserved before a build starts) ----
@@ -492,7 +553,10 @@ fn load_dex(s: &Session, row: usize) -> Result<DexFile, UserError> {
         .map_err(|e| dex_error(&e))?;
     s.code.loads.fetch_add(1, Ordering::Relaxed);
     let dexes = guarded(|| parse_dex(Arc::from(bytes)))?.map_err(|e| dex_error(&e))?;
-    Ok(DexFile { dexes })
+    Ok(DexFile {
+        dexes,
+        pinned: OnceLock::new(),
+    })
 }
 
 /// Entry `row`'s parsed DEX: from the cache, or read and kept (then the
@@ -529,6 +593,7 @@ fn cached_dex(s: &Session, row: usize) -> Option<Arc<DexFile>> {
 /// session's cap, then until everything fits the shared budget (weights are
 /// taken again: strings read on request add to them).
 fn trim(s: &Session) {
+    let mut removed = Vec::new();
     {
         let cap = s.code.cap.load(Ordering::Relaxed);
         let mut c = lock(&s.code.dex);
@@ -539,9 +604,16 @@ fn trim(s: &Session) {
             };
             let gone = c.files.swap_remove(at);
             total = total.saturating_sub(gone.file.weight());
+            removed.push(gone.file);
         }
     }
-    budget(s).settle();
+    let budget = budget(s);
+    // Still used by a request: counted until it ends.
+    for file in &removed {
+        budget.pin_if_used(file);
+    }
+    drop(removed);
+    budget.settle();
 }
 
 /// Session `s`'s resident DEX bytes (for the budget).
@@ -562,16 +634,12 @@ pub(super) fn oldest_of(s: &Session) -> Option<(usize, u64)> {
         .map(|r| (r.row, r.used))
 }
 
-/// Drops session `s`'s resident DEX file `row` (the budget's eviction).
-pub(super) fn evict(s: &Session, row: usize) {
-    let gone = {
-        let mut c = lock(&s.code.dex);
-        c.files
-            .iter()
-            .position(|r| r.row == row)
-            .map(|at| c.files.swap_remove(at))
-    };
-    drop(gone);
+/// Takes session `s`'s resident DEX file `row` out of its cache (the
+/// budget's eviction); the caller drops it.
+pub(super) fn take_resident(s: &Session, row: usize) -> Option<Arc<DexFile>> {
+    let mut c = lock(&s.code.dex);
+    let at = c.files.iter().position(|r| r.row == row)?;
+    Some(c.files.swap_remove(at).file)
 }
 
 // ---- the class index ----
@@ -623,10 +691,12 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
                     break 'files;
                 }
                 let Ok(def_no) = u32::try_from(i) else { break };
-                let Some(desc) = dex
-                    .class_def(def_no)
-                    .and_then(|d| dex.type_descriptor(d.class))
-                else {
+                let Some((desc, methods)) = dex.class_def(def_no).and_then(|d| {
+                    let methods = d.data.as_deref().map_or(0, |data| {
+                        data.direct_methods.len() + data.virtual_methods.len()
+                    });
+                    Some((dex.type_descriptor(d.class)?, methods))
+                }) else {
                     unnamed += 1;
                     continue;
                 };
@@ -642,6 +712,7 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
                 classes.push(ClassItem {
                     unit,
                     def: def_no,
+                    methods: u32::try_from(methods).unwrap_or(u32::MAX),
                     desc: desc.as_ref().into(),
                     java: java.into_boxed_str(),
                 });
@@ -734,6 +805,7 @@ pub(super) async fn class_index(
         slot: class_slot,
         note: "Listing the app's classes",
         estimate: class_estimate(s),
+        kept: class_index_bytes,
     };
     ensure(core, s, at, build, build_classes).await
 }
@@ -747,6 +819,16 @@ impl ClassIndex {
     /// Distinct classes the loaded files define.
     pub(super) fn class_count(&self) -> usize {
         self.by_desc.len()
+    }
+
+    /// The methods (direct and virtual) of the classes Android loads: each
+    /// descriptor's winning definition.
+    pub(super) fn method_count(&self) -> u64 {
+        self.by_desc
+            .values()
+            .filter_map(|&i| self.classes.get(i))
+            .map(|c| u64::from(c.methods))
+            .sum()
     }
 }
 
@@ -1181,9 +1263,12 @@ fn build_resources(s: &Session) -> ResourceList {
 const RESOURCE_ESTIMATE: u64 = 64 * MIB;
 
 fn resources(s: &Session, from: usize, n: usize) -> Result<WorkbenchUpdate, UserError> {
-    let all = ensure_inline(s, resource_slot, RESOURCE_ESTIMATE, || {
-        Ok(build_resources(s))
-    })?;
+    let all = ensure_inline(
+        s,
+        resource_slot,
+        (RESOURCE_ESTIMATE, resource_bytes),
+        || Ok(build_resources(s)),
+    )?;
     let from = from.min(all.rows.len());
     let end = from
         .saturating_add(n.min(MAX_CODE_ROWS))
@@ -1290,6 +1375,7 @@ async fn answer(
                 slot: xref_slot,
                 note: "Building the cross-reference index (first time only)",
                 estimate: xref_estimate(&s),
+                kept: xref_index_bytes,
             };
             let index = ensure(core, &s, at, build, build_xref_index).await?;
             on_session(&s, move |_| Ok(xref_rows(&index, &target))).await
@@ -1345,6 +1431,41 @@ pub(crate) fn dex_weights(s: &Session) -> Vec<u64> {
         .into_iter()
         .map(|(row, _, _)| dex_file(s, row).unwrap().weight())
         .collect()
+}
+
+/// The peak a first Search reserves: the code index and the native list.
+#[cfg(test)]
+pub(crate) fn search_peak(s: &Session) -> u64 {
+    super::search::index_estimate(s) + super::native::LIST_ESTIMATE
+}
+
+#[cfg(test)]
+pub(crate) fn xref_estimate_of(s: &Session) -> u64 {
+    xref_estimate(s)
+}
+
+/// What the session's kept indexes hold against the budget.
+#[cfg(test)]
+pub(crate) fn kept_bytes(s: &Session) -> u64 {
+    lock(&s.code.held).iter().map(Reservation::bytes).sum()
+}
+
+/// A request's hold on a DEX model.
+#[cfg(test)]
+pub(crate) struct DexHold(Arc<DexFile>);
+
+#[cfg(test)]
+impl DexHold {
+    pub(crate) fn weight(&self) -> u64 {
+        self.0.weight()
+    }
+}
+
+/// Holds the first loaded DEX file, as a request using it would.
+#[cfg(test)]
+pub(crate) fn hold_dex(s: &Session) -> DexHold {
+    let (row, _, _) = s.loaded_dex_rows().into_iter().next().unwrap();
+    DexHold(dex_file(s, row).unwrap())
 }
 
 #[cfg(test)]

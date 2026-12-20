@@ -1,12 +1,15 @@
 //! Test-only binary XML writer, so the parser's tests (and later the manifest
 //! and report tests) build their own files instead of using third-party APKs.
 
-#![allow(clippy::indexing_slicing)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+// Built for other crates' tests too (feature `test-writers`), which use
+// only part of it.
+#![allow(dead_code)]
 
 pub(crate) const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 
 #[derive(Debug, Clone)]
-pub(crate) enum TestVal {
+pub enum TestVal {
     Str(String),
     Int(i32),
     Hex(u32),
@@ -16,7 +19,7 @@ pub(crate) enum TestVal {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TestAttr {
+pub struct TestAttr {
     pub name: String,
     /// In the android namespace.
     pub android: bool,
@@ -43,7 +46,7 @@ impl TestAttr {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TestEl {
+pub struct TestEl {
     pub name: String,
     pub ns: Option<String>,
     pub attrs: Vec<TestAttr>,
@@ -53,7 +56,7 @@ pub(crate) struct TestEl {
 }
 
 impl TestEl {
-    pub(crate) fn new(name: &str) -> TestEl {
+    pub fn new(name: &str) -> TestEl {
         TestEl {
             name: name.to_string(),
             ..TestEl::default()
@@ -61,7 +64,7 @@ impl TestEl {
     }
 
     /// A plain attribute (no namespace, no resource id).
-    pub(crate) fn attr(mut self, name: &str, value: TestVal) -> TestEl {
+    pub fn attr(mut self, name: &str, value: TestVal) -> TestEl {
         self.attrs.push(TestAttr::new(name, false, None, value));
         self
     }
@@ -84,7 +87,7 @@ impl TestEl {
     }
 }
 
-pub(crate) fn s(text: &str) -> TestVal {
+pub fn s(text: &str) -> TestVal {
     TestVal::Str(text.to_string())
 }
 
@@ -112,7 +115,7 @@ impl Default for Opts {
 
 /// A binary XML file for `root` with the default options (UTF-16 pool,
 /// resource map).
-pub(crate) fn axml(root: &TestEl) -> Vec<u8> {
+pub fn axml(root: &TestEl) -> Vec<u8> {
     axml_with(root, Opts::default())
 }
 
