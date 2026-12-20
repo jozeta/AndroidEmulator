@@ -1,5 +1,6 @@
-//! Syntax colours for the inspector's Body and Raw views: HTML, XML, JSON
-//! and the HTTP head.
+//! Syntax colours for the inspector's Body and Raw views (HTML, XML, JSON
+//! and the HTTP head) and, through `syntax`, for the file viewer's code
+//! and data formats.
 //!
 //! The input is untrusted and already made plain (`sanitize_text`): the
 //! highlighter only picks colours for pieces of the text shown, never
@@ -9,6 +10,7 @@
 
 use super::logbuffer::Hit;
 use super::marks::{run_background, text_on};
+use super::syntax::{self, Steps};
 use crate::theme::Palette;
 use aemu_core::{Highlighter, Mark, paint_runs};
 use egui::Color32;
@@ -20,12 +22,54 @@ pub const MAX_HIGHLIGHT: usize = 256 * 1024;
 
 /// What a text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the code and data formats are chosen by the file viewer"
+    )
+)]
 pub enum Lang {
     Html,
     Xml,
     Json,
     /// A start line, then `Name: value` header lines.
     HttpHead,
+    JavaScript,
+    TypeScript,
+    Css,
+    Sql,
+    Yaml,
+    Ini,
+    Shell,
+    Kotlin,
+    Java,
+    Smali,
+    Markdown,
+    /// No colours.
+    Plain,
+}
+
+impl Lang {
+    #[cfg(test)]
+    pub const ALL: [Lang; 16] = [
+        Lang::Html,
+        Lang::Xml,
+        Lang::Json,
+        Lang::HttpHead,
+        Lang::JavaScript,
+        Lang::TypeScript,
+        Lang::Css,
+        Lang::Sql,
+        Lang::Yaml,
+        Lang::Ini,
+        Lang::Shell,
+        Lang::Kotlin,
+        Lang::Java,
+        Lang::Smali,
+        Lang::Markdown,
+        Lang::Plain,
+    ];
 }
 
 /// What a piece of text is, for its colour.
@@ -46,11 +90,17 @@ pub enum Role {
     StartLine,
     HeaderName,
     HeaderValue,
+    /// A language keyword (`const`, `select`, `.method`).
+    Keyword,
+    /// A type or class name, an annotation, a variable.
+    Type,
+    /// Operators and brackets.
+    Punct,
 }
 
 impl Role {
     #[cfg(test)]
-    pub const ALL: [Role; 13] = [
+    pub const ALL: [Role; 16] = [
         Role::Plain,
         Role::Tag,
         Role::AttrName,
@@ -64,6 +114,9 @@ impl Role {
         Role::StartLine,
         Role::HeaderName,
         Role::HeaderValue,
+        Role::Keyword,
+        Role::Type,
+        Role::Punct,
     ];
 }
 
@@ -73,9 +126,9 @@ pub type Span = (Range<usize>, Role);
 /// The colour of `role` in palette `p`; `text` for plain text.
 pub fn role_color(role: Role, p: &Palette, text: Color32) -> Color32 {
     match role {
-        Role::Plain | Role::HeaderValue => text,
-        Role::Tag | Role::Key | Role::StartLine | Role::HeaderName => p.accent,
-        Role::AttrName | Role::Number => p.warn_text,
+        Role::Plain | Role::HeaderValue | Role::Punct => text,
+        Role::Tag | Role::Key | Role::StartLine | Role::HeaderName | Role::Keyword => p.accent,
+        Role::AttrName | Role::Number | Role::Type => p.warn_text,
         Role::AttrValue | Role::Str => p.ok_text,
         Role::Comment => p.muted,
         Role::Special | Role::Literal => p.bad_text,
@@ -84,12 +137,16 @@ pub fn role_color(role: Role, p: &Palette, text: Color32) -> Color32 {
 
 /// Collects spans; neighbours of the same role become one.
 #[derive(Default)]
-struct Out {
+pub(super) struct Out {
     spans: Vec<Span>,
 }
 
 impl Out {
-    fn push(&mut self, start: usize, end: usize, role: Role) {
+    pub(super) fn into_spans(self) -> Vec<Span> {
+        self.spans
+    }
+
+    pub(super) fn push(&mut self, start: usize, end: usize, role: Role) {
         if end <= start {
             return;
         }
@@ -116,19 +173,28 @@ fn is_space(b: u8) -> bool {
 /// The pieces of `text` (in order, touching, covering all of it): the
 /// first [`MAX_HIGHLIGHT`] bytes tokenized as `lang`, the rest plain.
 pub fn spans(text: &str, lang: Lang) -> Vec<Span> {
-    let mut cap = text.len().min(MAX_HIGHLIGHT);
+    spans_capped(text, lang, MAX_HIGHLIGHT).0
+}
+
+/// Like [`spans`] with the cap `max_bytes`. The flag says the colours
+/// stopped early: the text was longer than the cap, or a tokenizer used
+/// up its step budget (4 steps per byte). The rest is plain.
+pub fn spans_capped(text: &str, lang: Lang, max_bytes: usize) -> (Vec<Span>, bool) {
+    let mut cap = text.len().min(max_bytes);
     while !text.is_char_boundary(cap) {
         cap -= 1;
     }
-    let head = &text[..cap];
+    let head = text.get(..cap).unwrap_or("");
     let mut out = Out::default();
+    let mut steps = Steps::per_byte(cap);
     match lang {
         Lang::Html | Lang::Xml => markup(head, &mut out),
         Lang::Json => json(head, &mut out),
         Lang::HttpHead => http_head(head, &mut out),
+        _ => syntax::tokenize(head, lang, &mut out, &mut steps),
     }
     out.push(cap, text.len(), Role::Plain);
-    out.spans
+    (out.into_spans(), cap < text.len() || steps.exhausted())
 }
 
 /// HTML and XML: tags with their attributes, comments, doctypes,

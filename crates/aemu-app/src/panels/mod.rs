@@ -47,6 +47,7 @@ pub mod rawedit;
 pub mod repeater;
 pub mod rules;
 pub mod shell;
+pub mod syntax;
 pub mod table;
 pub mod terminal;
 pub mod text;
