@@ -875,7 +875,8 @@ mod tests {
             proto: Some(crate::ProtoRef {
                 shorty: Arc::from("VLL"),
                 ret: Arc::from("V"),
-                params: vec![Arc::from(long.as_str()), Arc::from(long.as_str())],
+                params: vec![Arc::from(long.as_str()), Arc::from(long.as_str())].into(),
+                params_off: 0,
             }),
         };
         let text = method_text(&m);

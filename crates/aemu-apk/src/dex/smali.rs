@@ -18,7 +18,10 @@
 //! - **Links** carry raw keys in the xref index's forms (`Lcls;`,
 //!   `Lcls;->name(params)ret`, `Lcls;->name:type`, a string's content), so
 //!   a link can be passed straight to an xref query; a key longer than
-//!   [`MAX_KEY_TEXT`] gives no link (measured before it is built).
+//!   [`MAX_KEY_TEXT`] ([`MAX_STR_KEY_TEXT`] for a string, T5's limit)
+//!   gives no link (measured before it is built). Each prototype's
+//!   parameter list is walked once per request (`Memo`), however many
+//!   references name it.
 //! - **Caps:** at most [`MAX_METHODS_PER_REQUEST`] methods and
 //!   [`MAX_SMALI_BYTES`] of text and link keys per request; past the bytes
 //!   the text ends with [`CUT_LINE`]. Every line is built within the room
@@ -36,6 +39,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::insn::{Decoded, Insn, MAX_INSNS_PER_METHOD, Payload, Regs, decode_method};
 use super::model::{
@@ -60,6 +64,9 @@ const LINE_RECORD: usize = std::mem::size_of::<LineInfo>();
 /// is far past any real class, member or prototype, and keeps a request's
 /// keys small next to its text.
 pub const MAX_KEY_TEXT: usize = 4 << 10;
+/// Longest string link: T5's string key limit (its 256 KiB counts a tag
+/// byte), so Find uses works for every string the index holds.
+pub const MAX_STR_KEY_TEXT: usize = (256 << 10) - 1;
 /// How a line cut while it was built ends.
 pub const CUT_MARK: &str = "…    # cut";
 /// What an `invoke-custom` shows once the request's budget for call site
@@ -75,6 +82,8 @@ const INDENT: usize = 4;
 thread_local! {
     /// Call site arrays decoded on this thread (tests count them).
     static CALL_SITE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Prototype parameters walked on this thread (tests count them).
+    static PARAM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A method of a class: its position in the direct or the virtual list.
@@ -255,7 +264,7 @@ struct Out {
     /// Bytes charged: the text, the link keys and the line records.
     spent: usize,
     cut: bool,
-    sites: CallSites,
+    memo: Memo,
 }
 
 impl Out {
@@ -296,12 +305,18 @@ impl Out {
 
     /// An empty line to build within the room left: what a line at
     /// `indent` may still hold besides its cut mark, a link of at most
-    /// [`MAX_KEY_TEXT`], its record and the cut line.
+    /// [`MAX_KEY_TEXT`] (a string's, at most its own length), its record
+    /// and the cut line.
     fn text(&self, indent: usize) -> Text {
+        self.text_for(indent, MAX_KEY_TEXT)
+    }
+
+    /// As [`Out::text`], for a line whose link may be up to `link` bytes.
+    fn text_for(&self, indent: usize, link: usize) -> Text {
         let reserve = indent
             .saturating_add(1)
             .saturating_add(LINE_RECORD)
-            .saturating_add(MAX_KEY_TEXT)
+            .saturating_add(link)
             .saturating_add(CUT_MARK.len())
             .saturating_add(CUT_LINE.len())
             .saturating_add(1);
@@ -542,7 +557,7 @@ fn write_field_value(out: &mut Out, dex: &Dex, head: Text, value: &EncodedValue,
                     });
                 }
                 EncodedValue::Array(_) => pending.1.push_str("{}"),
-                other => scalar_value(&mut pending.1, dex, other),
+                other => scalar_value(&mut pending.1, dex, &mut out.memo, other),
             }
             continue;
         }
@@ -577,7 +592,7 @@ fn write_field_value(out: &mut Out, dex: &Dex, head: Text, value: &EncodedValue,
 
 /// The method's text up to its name and prototype, and its key.
 fn method_head(
-    out: &Out,
+    out: &mut Out,
     dex: &Dex,
     em: &EncodedMethod,
 ) -> (Text, Option<LinkTarget>, Option<MethodRef>) {
@@ -587,8 +602,8 @@ fn method_head(
     match dex.method(em.method) {
         Some(m) if m.proto.is_some() => {
             let key = m.proto.as_ref().and_then(|proto| {
-                method_desc(&mut t, &m, proto, false);
-                method_key(&m, proto)
+                method_desc(&mut t, &mut out.memo, &m, proto, false);
+                method_key(&mut out.memo, &m, proto)
             });
             (t, key, Some(m))
         }
@@ -1047,11 +1062,20 @@ impl<'a> Body<'a> {
         let lit = insn.literal.unwrap_or_default();
         let a = self.nth(insn, 0);
         let b = self.nth(insn, 1);
-        let mut t = out.text(INDENT);
+        // A string's link is its whole content: reserve its length.
+        let link_room = match insn.index {
+            Some((IndexKind::String, idx)) => self
+                .dex
+                .string(idx)
+                .map_or(0, |s| s.len())
+                .clamp(MAX_KEY_TEXT, MAX_STR_KEY_TEXT),
+            _ => MAX_KEY_TEXT,
+        };
+        let mut t = out.text_for(INDENT, link_room);
         // The instruction's reference (and its link, the first one's).
         let mut reference = |t: &mut Text, kind: IndexKind, idx: Option<u32>, out: &mut Out| {
             if let Some(idx) = idx {
-                let l = self.reference(t, &mut out.sites, insn.op, kind, idx);
+                let l = self.reference(t, &mut out.memo, insn.op, kind, idx);
                 if link.is_none() {
                     link = l;
                 }
@@ -1165,7 +1189,7 @@ impl<'a> Body<'a> {
     fn reference(
         &self,
         t: &mut Text,
-        sites: &mut CallSites,
+        memo: &mut Memo,
         op: u8,
         kind: IndexKind,
         idx: u32,
@@ -1175,7 +1199,7 @@ impl<'a> Body<'a> {
             IndexKind::String => {
                 if let Some(s) = dex.string(idx) {
                     quoted(t, &s);
-                    return key([&*s]).map(LinkTarget::Str);
+                    return str_link(&s);
                 }
             }
             IndexKind::Type => {
@@ -1198,22 +1222,22 @@ impl<'a> Body<'a> {
                 if let Some(m) = dex.method(idx)
                     && let Some(proto) = m.proto.as_ref()
                 {
-                    method_desc(t, &m, proto, true);
-                    return method_key(&m, proto);
+                    method_desc(t, memo, &m, proto, true);
+                    return method_key(memo, &m, proto);
                 }
             }
             IndexKind::Proto => {
                 if let Some(p) = dex.proto(idx) {
-                    proto_text(t, &p.params, &p.ret);
+                    proto_text(t, memo, &p);
                     return None;
                 }
             }
             IndexKind::CallSite => {
-                call_site_text(t, dex, idx, sites);
+                call_site_text(t, dex, idx, memo);
                 return None;
             }
             IndexKind::MethodHandle => {
-                if method_handle_text(t, dex, idx).is_some() {
+                if method_handle_text(t, dex, memo, idx).is_some() {
                     return None;
                 }
             }
@@ -1515,36 +1539,92 @@ fn type_or_bad(t: &mut Text, dex: &Dex, idx: u32) -> Option<LinkTarget> {
     }
 }
 
-fn proto_text<S: AsRef<str>>(t: &mut Text, params: &[S], ret: &str) {
-    t.push('(');
-    for p in params {
-        if t.cut {
+/// What one request has made already: the call sites it read, and each
+/// prototype parameter list's text, so a list named by many references
+/// (or many ids sharing it) is walked once per request.
+#[derive(Default)]
+struct Memo {
+    sites: CallSites,
+    /// Lists as printed, by list offset; kept only when made whole, so
+    /// they hold no more than the text they were printed into.
+    shown: HashMap<u32, String>,
+    /// Lists as raw key text, by list offset; `None` past
+    /// [`MAX_KEY_TEXT`].
+    keys: HashMap<u32, Option<String>>,
+}
+
+impl Memo {
+    /// Writes the parameters of `proto` (without the parentheses).
+    fn params(&mut self, t: &mut Text, proto: &ProtoRef) {
+        if proto.params_off == 0 {
             return;
         }
-        type_text(t, p.as_ref());
+        if let Some(s) = self.shown.get(&proto.params_off) {
+            t.push_str(s);
+            return;
+        }
+        let start = t.s.len();
+        for p in proto.params.iter() {
+            if t.cut {
+                return;
+            }
+            #[cfg(test)]
+            PARAM_STEPS.with(|n| n.set(n.get() + 1));
+            type_text(t, p);
+        }
+        if !t.cut {
+            let made = t.s.get(start..).unwrap_or_default().to_string();
+            self.shown.insert(proto.params_off, made);
+        }
     }
+
+    /// The parameters of `proto` as raw key text; `None` past
+    /// [`MAX_KEY_TEXT`].
+    fn params_key(&mut self, proto: &ProtoRef) -> Option<&str> {
+        let made = self.keys.entry(proto.params_off).or_insert_with(|| {
+            let mut len = 0usize;
+            for p in proto.params.iter() {
+                #[cfg(test)]
+                PARAM_STEPS.with(|n| n.set(n.get() + 1));
+                len = len.saturating_add(p.len());
+                if len > MAX_KEY_TEXT {
+                    return None;
+                }
+            }
+            Some(proto.params.concat())
+        });
+        made.as_deref()
+    }
+}
+
+fn proto_text(t: &mut Text, memo: &mut Memo, proto: &ProtoRef) {
+    t.push('(');
+    memo.params(t, proto);
     t.push(')');
-    type_text(t, ret);
+    type_text(t, &proto.ret);
 }
 
 /// `Lcls;->name(params)ret`, or `name(params)ret` without the class.
-fn method_desc(t: &mut Text, m: &MethodRef, proto: &ProtoRef, with_class: bool) {
+fn method_desc(t: &mut Text, memo: &mut Memo, m: &MethodRef, proto: &ProtoRef, with_class: bool) {
     if with_class {
         type_text(t, &m.class);
         t.push_str("->");
     }
     simple_name(t, &m.name);
-    proto_text(t, &proto.params, &proto.ret);
+    proto_text(t, memo, proto);
 }
 
-/// A key's parts joined, or `None` when it would be longer than
-/// [`MAX_KEY_TEXT`] (measured before anything is built).
-fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<String> {
+/// A key's parts joined, or `None` when it would be longer than `max`
+/// (measured before anything is built).
+fn key_within<'a>(
+    max: usize,
+    parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>,
+) -> Option<String> {
     let parts = parts.into_iter();
     let mut len = 0usize;
     for p in parts.clone() {
         len = len.saturating_add(p.len());
-        if len > MAX_KEY_TEXT {
+        if len > max {
             return None;
         }
     }
@@ -1555,12 +1635,20 @@ fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<
     Some(s)
 }
 
+/// A class, member or prototype key, within [`MAX_KEY_TEXT`].
+fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<String> {
+    key_within(MAX_KEY_TEXT, parts)
+}
+
+/// A string's link, within [`MAX_STR_KEY_TEXT`].
+fn str_link(s: &str) -> Option<LinkTarget> {
+    key_within(MAX_STR_KEY_TEXT, [s]).map(LinkTarget::Str)
+}
+
 /// The xref index's method key: raw `Lcls;->name(params)ret`.
-fn method_key(m: &MethodRef, proto: &ProtoRef) -> Option<LinkTarget> {
-    let head = [&*m.class, "->", &*m.name, "("];
-    let params = proto.params.iter().map(|p| &**p);
-    let tail = [")", &*proto.ret];
-    key(head.into_iter().chain(params).chain(tail)).map(LinkTarget::Method)
+fn method_key(memo: &mut Memo, m: &MethodRef, proto: &ProtoRef) -> Option<LinkTarget> {
+    let params = memo.params_key(proto)?;
+    key([&*m.class, "->", &*m.name, "(", params, ")", &*proto.ret]).map(LinkTarget::Method)
 }
 
 fn field_desc(t: &mut Text, f: &FieldRef) {
@@ -1590,7 +1678,7 @@ const HANDLE_KINDS: [&str; 9] = [
 
 /// Method handle `i` as `kind@member`; `None` (nothing written) when it
 /// is bad.
-fn method_handle_text(t: &mut Text, dex: &Dex, i: u32) -> Option<()> {
+fn method_handle_text(t: &mut Text, dex: &Dex, memo: &mut Memo, i: u32) -> Option<()> {
     let h = dex.method_handle(i)?;
     let kind = HANDLE_KINDS.get(usize::from(h.kind))?;
     if h.kind <= 3 {
@@ -1603,7 +1691,7 @@ fn method_handle_text(t: &mut Text, dex: &Dex, i: u32) -> Option<()> {
         let proto = m.proto.as_ref()?;
         t.push_str(kind);
         t.push('@');
-        method_desc(t, &m, proto, true);
+        method_desc(t, memo, &m, proto, true);
     }
     Some(())
 }
@@ -1615,7 +1703,7 @@ const MAX_CALL_SITE_VALUES: usize = super::MAX_ENCODED_VALUES;
 /// The call sites one request has read, by item offset (ids that share an
 /// item are read once), and the values it may still spend on new ones.
 struct CallSites {
-    read: HashMap<u32, CallSiteValues>,
+    read: HashMap<u32, Rc<CallSiteValues>>,
     values_left: usize,
 }
 
@@ -1630,18 +1718,19 @@ impl Default for CallSites {
 
 impl CallSites {
     /// The values of the call site item at `off`, read once per request.
-    fn get(&mut self, dex: &Dex, off: u32) -> &CallSiteValues {
+    fn get(&mut self, dex: &Dex, off: u32) -> Rc<CallSiteValues> {
         let left = &mut self.values_left;
-        self.read.entry(off).or_insert_with(|| {
+        let values = self.read.entry(off).or_insert_with(|| {
             if *left == 0 {
-                return CallSiteValues::OverLimit;
+                return Rc::new(CallSiteValues::OverLimit);
             }
             #[cfg(test)]
             CALL_SITE_READS.with(|n| n.set(n.get() + 1));
             let (values, spent) = dex.call_site_at(off, *left);
             *left = left.saturating_sub(spent);
-            values
-        })
+            Rc::new(values)
+        });
+        Rc::clone(values)
     }
 }
 
@@ -1650,12 +1739,12 @@ impl CallSites {
 /// (fewer than three values, wrong kinds, or a linker that isn't an
 /// `invoke-static` method handle) prints as a bad index, one past the
 /// request's value budget as [`CALL_SITE_LIMIT`].
-fn call_site_text(t: &mut Text, dex: &Dex, i: u32, sites: &mut CallSites) {
+fn call_site_text(t: &mut Text, dex: &Dex, i: u32, memo: &mut Memo) {
     let values = match dex.call_site_offset(i) {
-        Some(off) => sites.get(dex, off),
-        None => &CallSiteValues::Bad,
+        Some(off) => memo.sites.get(dex, off),
+        None => Rc::new(CallSiteValues::Bad),
     };
-    let values = match values {
+    let values = match &*values {
         CallSiteValues::Read(values) => values,
         CallSiteValues::OverLimit => return t.push_str(CALL_SITE_LIMIT),
         CallSiteValues::Bad => return t.push_str(&bad("call site", i)),
@@ -1683,19 +1772,19 @@ fn call_site_text(t: &mut Text, dex: &Dex, i: u32, sites: &mut CallSites) {
     let _ = write!(t, "call_site_{i}(");
     quoted(t, &name);
     t.push_str(", ");
-    proto_text(t, &proto.params, &proto.ret);
+    proto_text(t, memo, &proto);
     t.within(MAX_FLAT_VALUE, |t| {
         for v in extras {
             if t.cut {
                 return;
             }
             t.push_str(", ");
-            flat_value(t, dex, v);
+            flat_value(t, dex, memo, v);
         }
     });
     t.push_str(")@");
     if let Some(proto) = linker.proto.as_ref() {
-        method_desc(t, &linker, proto, true);
+        method_desc(t, memo, &linker, proto, true);
     }
 }
 
@@ -1703,7 +1792,7 @@ fn call_site_text(t: &mut Text, dex: &Dex, i: u32, sites: &mut CallSites) {
 
 /// A value that isn't an array, as BaksmaliWriter.writeEncodedValue
 /// writes it.
-fn scalar_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
+fn scalar_value(t: &mut Text, dex: &Dex, memo: &mut Memo, v: &EncodedValue) {
     match v {
         EncodedValue::Byte(b) => t.push_str(&integral(i64::from(*b), Some('t'))),
         EncodedValue::Short(s) => t.push_str(&integral(i64::from(*s), Some('s'))),
@@ -1715,11 +1804,11 @@ fn scalar_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
         }
         EncodedValue::Double(d) => t.push_str(&java_double(*d)),
         EncodedValue::MethodType(p) => match dex.proto(*p) {
-            Some(p) => proto_text(t, &p.params, &p.ret),
+            Some(p) => proto_text(t, memo, &p),
             None => t.push_str(&bad("proto", *p)),
         },
         EncodedValue::MethodHandle(h) => {
-            if method_handle_text(t, dex, *h).is_none() {
+            if method_handle_text(t, dex, memo, *h).is_none() {
                 t.push_str(&bad("method handle", *h));
             }
         }
@@ -1738,7 +1827,7 @@ fn scalar_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
             if let Some(mref) = dex.method(*m)
                 && let Some(proto) = mref.proto.as_ref()
             {
-                method_desc(t, &mref, proto, true);
+                method_desc(t, memo, &mref, proto, true);
             } else {
                 t.push_str(&bad("method", *m));
             }
@@ -1759,7 +1848,7 @@ fn scalar_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
 
 /// A value on one line, arrays as `{a, b}`, without recursion, within the
 /// text's limit.
-fn flat_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
+fn flat_value(t: &mut Text, dex: &Dex, memo: &mut Memo, v: &EncodedValue) {
     let mut stack: Vec<(std::slice::Iter<'_, EncodedValue>, bool)> = Vec::new();
     let mut next = Some(v);
     while !t.cut {
@@ -1769,7 +1858,7 @@ fn flat_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
                     t.push('{');
                     stack.push((items.iter(), true));
                 }
-                other => scalar_value(t, dex, other),
+                other => scalar_value(t, dex, memo, other),
             }
             continue;
         }
@@ -2828,18 +2917,95 @@ mod tests {
         insns.push(0x000e);
         let out = one_method_smali(b, method(m, 9, Some(code(1, 0, insns))), false);
         assert!(out.text.ends_with(&format!("{CUT_LINE}\n")), "no cut line");
-        // Each line is 390,002 bytes of escapes; its 130,000-byte key is
-        // past `MAX_KEY_TEXT`, so it has no link. Ten lines fit whole, the
-        // eleventh is cut while it is built, then the cut line.
-        assert!(
-            !out.lines
-                .iter()
-                .any(|l| matches!(l.link, Some(LinkTarget::Str(_))))
-        );
-        assert_eq!(out.text.matches("const-string").count(), 11);
-        assert_eq!(out.text.matches(CUT_MARK).count(), 1);
-        assert!(out.text.len() > MAX_SMALI_BYTES - 10_000);
+        // Each line is 390,002 bytes of escapes plus its 130,000-byte
+        // string key (string links go up to T5's string limit): eight fit,
+        // the ninth has no room left, then the cut line.
+        let links: Vec<usize> = out
+            .lines
+            .iter()
+            .filter_map(|l| match &l.link {
+                Some(LinkTarget::Str(k)) => Some(k.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, vec![130_000; 8]);
+        let total = out.text.len() + links.iter().sum::<usize>();
+        assert!(total <= MAX_SMALI_BYTES);
+        assert!(total > MAX_SMALI_BYTES - 530_000);
+        assert_eq!(out.text.matches("const-string").count(), 8);
         assert!(!out.text.contains(".end method"));
+    }
+
+    #[test]
+    fn long_string_still_links() {
+        // The longest string a DEX holds (65,536 UTF-16 units, three bytes
+        // each in UTF-8) is within T5's string key limit: it links.
+        let mut b = B::default();
+        let long: String = std::iter::repeat_n('\u{4e2d}', 65_536).collect();
+        let s = b.s(&long);
+        let m = b.m("Lcom/example/L;", "f", "V", &[]);
+        let insns = vec![0x001a, s as u16, 0x000e];
+        let out = one_method_smali(b, method(m, 9, Some(code(1, 0, insns))), false);
+        let i = out
+            .text
+            .lines()
+            .position(|l| l.contains("const-string"))
+            .unwrap();
+        assert_eq!(out.lines[i].link, Some(LinkTarget::Str(long.clone())));
+        assert!(long.len() <= MAX_STR_KEY_TEXT);
+        // Other keys keep the 4 KiB cap (`cut_key_gives_no_link`).
+        const { assert!(MAX_KEY_TEXT < MAX_STR_KEY_TEXT) };
+    }
+
+    #[test]
+    fn repeated_references_to_huge_proto_are_cheap() {
+        // 65,535 parameters of an empty descriptor: each prints nothing, so
+        // the output cap can't pay for walking them on every reference.
+        let mut b = B::default();
+        let empty = b.t("");
+        let shorty = b.s(&format!("V{}", "L".repeat(65_535)));
+        let ret = b.t("V");
+        b.spec.protos.push(ProtoSpec {
+            shorty,
+            ret,
+            params: vec![empty as u16; 65_535],
+        });
+        let proto = (b.spec.protos.len() - 1) as u16;
+        let class = b.t("Lcom/example/H;") as u16;
+        let mut callees = Vec::new();
+        for name in ["f", "g"] {
+            let n = b.s(name);
+            b.spec.methods.push((class, proto, n));
+            callees.push((b.spec.methods.len() - 1) as u16);
+        }
+        let run = b.m("Lcom/example/H;", "run", "V", &[]);
+        let mut insns = Vec::new();
+        for k in 0..2_000 {
+            insns.extend([0x0071, callees[k % 2], 0x0000]);
+        }
+        insns.push(0x000e);
+        PARAM_STEPS.with(|n| n.set(0));
+        let started = Instant::now();
+        let out = one_method_smali(b, method(run, 9, Some(code(1, 0, insns))), false);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            out.text
+                .matches("invoke-static {}, Lcom/example/H;->")
+                .count(),
+            2_000
+        );
+        // Each parameter list is walked a bounded number of times per
+        // request, not once per reference.
+        let steps = PARAM_STEPS.with(|n| n.get());
+        assert!(steps <= 4 * 65_535, "{steps} parameter steps");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        // Every invoke links its method.
+        let links = out
+            .lines
+            .iter()
+            .filter(|l| matches!(l.link, Some(LinkTarget::Method(_))) && l.offset.is_some())
+            .count();
+        assert_eq!(links, 2_000);
     }
 
     #[test]
@@ -3045,9 +3211,11 @@ mod tests {
         ];
         let out = one_method_smali(b, method(m, 9, Some(code(1, 0, insns))), false);
         // The long names fit the request: printed whole, but their keys are
-        // past `MAX_KEY_TEXT`, so only `ok` (and the header) link.
+        // past `MAX_KEY_TEXT`, so only `ok` (and the header) link. The
+        // string links: string keys go up to `MAX_STR_KEY_TEXT`.
         assert!(!out.text.contains(CUT_MARK));
         assert_eq!(out.text.matches(&long_class).count(), 3);
+        let long_string = LinkTarget::Str("s".repeat(MAX_KEY_TEXT + 1));
         let links: Vec<(Option<u32>, &LinkTarget)> = out
             .lines
             .iter()
@@ -3057,6 +3225,7 @@ mod tests {
             links,
             vec![
                 (None, &LinkTarget::Method("Lcom/example/K;->run()V".into())),
+                (Some(5), &long_string),
                 (
                     Some(9),
                     &LinkTarget::Method("Lcom/example/K;->ok()V".into())

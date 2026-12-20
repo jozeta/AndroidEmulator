@@ -137,6 +137,10 @@ const fn memo_entry(size: usize) -> usize {
 /// its memo entry.
 const STRING_OVERHEAD: usize =
     2 * std::mem::size_of::<usize>() + memo_entry(std::mem::size_of::<(u32, Arc<str>)>());
+/// What one parameter list built on request costs beyond its entries: its
+/// `Arc` counts and its memo entry.
+const LIST_OVERHEAD: usize = 2 * std::mem::size_of::<usize>()
+    + memo_entry(std::mem::size_of::<(usize, Option<Arc<[Arc<str>]>>)>());
 /// What one memoized proto list costs.
 const LIST_MEMO_ENTRY: usize = memo_entry(std::mem::size_of::<(usize, ListInfo)>());
 /// What one memoized string table costs.
@@ -157,12 +161,16 @@ const MAX_DEBUG_STEPS: usize = 1 << 20;
 /// list grows only as items are read.
 const ALLOC_CHUNK: usize = 1_024;
 
-/// A method prototype, its descriptors shared with the string table.
+/// A method prototype, its descriptors shared with the string table and
+/// its parameter list built once per file (`Dex::proto`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtoRef {
     pub shorty: Arc<str>,
     pub ret: Arc<str>,
-    pub params: Vec<Arc<str>>,
+    pub params: Arc<[Arc<str>]>,
+    /// The parameter list's offset (0 for none): protos sharing a list
+    /// share it, so it keys any memo of the list.
+    pub params_off: u32,
 }
 
 /// A field id: its class and type descriptors and its name.
@@ -354,6 +362,9 @@ struct Shared {
 #[derive(Default)]
 struct Lazy {
     strings: HashMap<u32, Arc<str>>,
+    /// Prototype parameter lists built on request, by offset (`None` when
+    /// a descriptor couldn't be read).
+    lists: HashMap<usize, Option<Arc<[Arc<str>]>>>,
     left: u64,
     used: u64,
 }
@@ -566,24 +577,67 @@ impl Dex {
         let mut r = self.entry(self.tables.protos, i, 12)?;
         let shorty = r.u32().ok()?;
         let ret = r.u32().ok()?;
-        let params_off = r.u32().ok()? as usize;
+        let params_off = r.u32().ok()?;
         let params = if params_off == 0 {
-            Vec::new()
+            Arc::from(Vec::new())
         } else {
-            let (range, _) = self.shared.lists.get(&params_off)?.read.clone()?;
-            self.data()
-                .get(range)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| self.type_descriptor(u32::from(u16::from_le_bytes(*pair))))
-                .collect::<Option<Vec<_>>>()?
+            self.param_list(params_off as usize)?
         };
         Some(ProtoRef {
             shorty: self.string(shorty)?,
             ret: self.type_descriptor(ret)?,
             params,
+            params_off,
         })
+    }
+
+    /// The parameter list at `off`, built on its first request and then
+    /// shared (a hostile list of 65,535 entries named by many ids costs
+    /// its lookups once). Each list is charged to the on-request budget;
+    /// past it a list reads as unreadable, as on-request strings do.
+    fn param_list(&self, off: usize) -> Option<Arc<[Arc<str>]>> {
+        let (range, _) = self.shared.lists.get(&off)?.read.clone()?;
+        let cost = (range.len() / 2)
+            .saturating_mul(std::mem::size_of::<Arc<str>>())
+            .saturating_add(LIST_OVERHEAD) as u64;
+        {
+            let lazy = self.lazy();
+            if let Some(memo) = lazy.lists.get(&off) {
+                return memo.clone();
+            }
+            if cost > lazy.left {
+                return None;
+            }
+        }
+        // Built without the lock: the descriptors' strings may take it.
+        let built: Option<Arc<[Arc<str>]>> = self
+            .data()
+            .get(range)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| self.type_descriptor(u32::from(u16::from_le_bytes(*pair))))
+            .collect::<Option<Vec<_>>>()
+            .map(Arc::from);
+        let mut lazy = self.lazy();
+        if let Some(memo) = lazy.lists.get(&off) {
+            return memo.clone();
+        }
+        if cost > lazy.left {
+            lazy.left = 0;
+            return None;
+        }
+        lazy.left -= cost;
+        lazy.used = lazy.used.saturating_add(cost);
+        lazy.lists.insert(off, built.clone());
+        built
+    }
+
+    fn lazy(&self) -> std::sync::MutexGuard<'_, Lazy> {
+        self.shared
+            .lazy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn field(&self, i: u32) -> Option<FieldRef> {
@@ -596,6 +650,13 @@ impl Dex {
             name: self.string(name)?,
             ty: self.type_descriptor(u32::from(ty))?,
         })
+    }
+
+    /// The class descriptor of method id `i`, without reading its
+    /// prototype.
+    pub fn method_class(&self, i: u32) -> Option<Arc<str>> {
+        let mut r = self.entry(self.tables.methods, i, 8)?;
+        self.type_descriptor(u32::from(r.u16().ok()?))
     }
 
     pub fn method(&self, i: u32) -> Option<MethodRef> {
@@ -1095,6 +1156,7 @@ pub fn parse_dex(bytes: Arc<[u8]>) -> Result<Vec<Dex>, ApkError> {
     let mut shared = std::mem::take(&mut budget.shared);
     shared.lazy = Mutex::new(Lazy {
         strings: HashMap::new(),
+        lists: HashMap::new(),
         left: lazy_budget(bytes.len()),
         used: 0,
     });
@@ -2103,8 +2165,10 @@ pub(crate) mod tests {
         let run_proto = ProtoRef {
             shorty: s("VI"),
             ret: s("V"),
-            params: vec![s("I")],
+            params: vec![s("I")].into(),
+            params_off: d.proto(1).unwrap().params_off,
         };
+        assert_ne!(run_proto.params_off, 0);
         assert_eq!(d.proto(1), Some(run_proto.clone()));
         assert_eq!(d.proto(2), None);
         assert_eq!(
@@ -3573,6 +3637,14 @@ pub(crate) mod tests {
         assert_eq!(d.class_defs().len(), 1);
         assert_eq!(d.proto(2).unwrap().params.len(), 1_000);
         assert_eq!(d.method(3).unwrap().proto.unwrap().params.len(), 1_000);
+        // The list is built once and shared by every later read.
+        assert!(Arc::ptr_eq(
+            &d.proto(2).unwrap().params,
+            &d.method(3).unwrap().proto.unwrap().params
+        ));
+        assert_eq!(d.method_class(3), Some(s("LFoo;")));
+        assert_eq!(d.method_class(4), Some(s("LFoo;")));
+        assert_eq!(d.method_class(99), None);
         assert_eq!(d.proto(3), None);
         // The method keeps its class and name; only its signature is
         // unknown.

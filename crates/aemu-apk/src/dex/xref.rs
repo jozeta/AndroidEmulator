@@ -662,6 +662,10 @@ impl Builder {
             NO_EDGE => return Ok(Resolved::NoEdge),
             id => return Ok(Resolved::Key(id)),
         }
+        // A new id may cost a long prototype's walk: the deadline is
+        // checked before each one, not only every `TIME_EVERY`
+        // instructions.
+        self.check_time()?;
         let text = match key_text(dex, what, idx) {
             KeyText::Key(text) => text,
             KeyText::Bad => {
@@ -817,6 +821,9 @@ enum KeyText {
 
 /// The tagged key of id `idx` for `what`, within `MAX_KEY_BYTES`.
 fn key_text(dex: &Dex, what: Slot, idx: u32) -> KeyText {
+    if matches!(what, Slot::Method) {
+        return method_key_text(dex, idx);
+    }
     let Some((tag, parts)) = key_parts(dex, what, idx) else {
         return KeyText::Bad;
     };
@@ -835,13 +842,45 @@ fn key_text(dex: &Dex, what: Slot, idx: u32) -> KeyText {
     KeyText::Key(out)
 }
 
+/// Method `idx`'s tagged key, measured over the shared parameter list
+/// (stopping once it is past `MAX_KEY_BYTES`) before it is built.
+fn method_key_text(dex: &Dex, idx: u32) -> KeyText {
+    let Some(m) = dex.method(idx) else {
+        return KeyText::Bad;
+    };
+    let Some(proto) = m.proto else {
+        return KeyText::Bad;
+    };
+    let head = [&*m.class, "->", &*m.name, "("];
+    let tail = [")", &*proto.ret];
+    let parts = || {
+        head.iter()
+            .copied()
+            .chain(proto.params.iter().map(|p| &**p))
+            .chain(tail.iter().copied())
+    };
+    let mut len = 1usize;
+    for p in parts() {
+        len = len.saturating_add(p.len());
+        if len > MAX_KEY_BYTES {
+            return KeyText::Bad;
+        }
+    }
+    let mut out = String::with_capacity(len);
+    out.push(Tag::Method.char());
+    for p in parts() {
+        out.push_str(p);
+    }
+    KeyText::Key(out)
+}
+
 /// The parts of a key and its tag; `None` for a bad reference, `Some((_,
 /// None))` for no edge.
 fn key_parts(dex: &Dex, what: Slot, idx: u32) -> Option<(Tag, Option<Vec<Arc<str>>>)> {
     let parts = match what {
         Slot::Str => (Tag::Str, vec![dex.string(idx)?]),
         Slot::Class => (Tag::Class, vec![dex.type_descriptor(idx)?]),
-        Slot::MethodClass => (Tag::Class, vec![dex.method(idx)?.class]),
+        Slot::MethodClass => (Tag::Class, vec![dex.method_class(idx)?]),
         Slot::FieldClass => (Tag::Class, vec![dex.field(idx)?.class]),
         Slot::ElementClass => {
             let desc = dex.type_descriptor(idx)?;
@@ -859,15 +898,8 @@ fn key_parts(dex: &Dex, what: Slot, idx: u32) -> Option<(Tag, Option<Vec<Arc<str
                 vec![f.class, Arc::from("->"), f.name, Arc::from(":"), f.ty],
             )
         }
-        Slot::Method => {
-            let m = dex.method(idx)?;
-            let proto = m.proto?;
-            let mut parts = Vec::with_capacity(proto.params.len().saturating_add(6));
-            parts.extend([m.class, Arc::from("->"), m.name, Arc::from("(")]);
-            parts.extend(proto.params);
-            parts.extend([Arc::from(")"), proto.ret]);
-            (Tag::Method, parts)
-        }
+        // Built by `method_key_text`, without a part per parameter.
+        Slot::Method => return None,
     };
     Some((parts.0, Some(parts.1)))
 }
@@ -1513,6 +1545,47 @@ mod tests {
             index.partial
         );
         assert!(index.query(&method("LT;->t()V"), 10).0.is_empty());
+    }
+
+    #[test]
+    fn xref_huge_proto_stops_at_deadline() {
+        // 4,000 method ids sharing one prototype of 65,535 empty
+        // descriptors, each called once: every new id is resolved without
+        // rebuilding the list, and the deadline is checked per new id.
+        let mut b = B::default();
+        let empty = b.t("");
+        let shorty = b.s(&format!("V{}", "L".repeat(65_535)));
+        let ret = b.t("V");
+        b.spec.protos.push(ProtoSpec {
+            shorty,
+            ret,
+            params: vec![empty as u16; 65_535],
+        });
+        let proto = (b.spec.protos.len() - 1) as u16;
+        let class = b.t("LH;") as u16;
+        let mut code = Vec::new();
+        for k in 0..4_000 {
+            let n = b.s(&format!("m{k}"));
+            b.spec.methods.push((class, proto, n));
+            let id = (b.spec.methods.len() - 1) as u16;
+            code.extend([0x0071, id, 0x0000]);
+        }
+        let go = b.m("LG;", "go", "V", &[]);
+        b.class("LG;", vec![(go, code)]);
+        let d = b.dex();
+        let started = Instant::now();
+        let index = build_xrefs(
+            &[("classes.dex".to_string(), &d)],
+            started + Duration::from_millis(50),
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        // Either it finished (fast enough) or it says it hit the limit.
+        assert!(
+            index.partial.is_empty() || index.partial[0].contains("time limit"),
+            "{:?}",
+            index.partial
+        );
     }
 
     #[test]
