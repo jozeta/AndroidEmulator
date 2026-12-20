@@ -30,7 +30,7 @@ pub const SHORT_READ: &str = "Short read";
 /// whole app, so no two requests share one.
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-fn next_request() -> u64 {
+pub(crate) fn next_request() -> u64 {
     NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
 }
 

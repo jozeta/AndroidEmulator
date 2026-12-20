@@ -20,8 +20,6 @@ pub(super) const SELECT_ONE: &str = "Select one item";
 /// Said above the table while nothing is selected.
 pub(super) const MENU_HINT: &str =
     "Right-click an item, or use its ⋯, to see what you can do with it.";
-/// Why the search items wait for the search panel (plan Task 24).
-pub(super) const SEARCH_SOON: &str = "Coming with the search panel";
 /// Why an item that is neither a file, a folder nor a link can't be used.
 const OTHER_KIND: &str = "This kind of item can't be opened or downloaded.";
 /// Why Compare is off for anything but a regular file.
@@ -81,9 +79,11 @@ pub(super) enum MenuAction {
     /// Delete… of the selected items (asks first).
     Delete,
     New(NewKind, String),
-    /// Search in this folder… and Recently modified…: the Find section in
-    /// this folder.
-    Find(String),
+    /// Search in this folder… and Search in this file…: the search window
+    /// on this path (`true`: one file).
+    Search(String, bool),
+    /// Recently modified…: its window on this folder.
+    Recent(String),
     /// Copy path of the folder on show.
     CopyText(String),
     /// Cut (`Move`) or Copy of these names of the folder on show.
@@ -256,7 +256,9 @@ fn file_menu(ui: &mut Ui, f: &Facts, entry: &FileEntry, items: &mut MenuLog) -> 
     if menu_item(ui, "Compare with…", comparable, items) {
         picked = Some(MenuAction::CompareWith(name.clone()));
     }
-    menu_item(ui, "Search in this file…", one.and(Err(SEARCH_SOON)), items);
+    if menu_item(ui, "Search in this file…", comparable, items) {
+        picked = Some(MenuAction::Search(join(&f.folder, &name), true));
+    }
     // T18's pair: mark one file, then compare another with it.
     let this = join(&f.folder, &name);
     if menu_item(ui, "Mark for Compare", comparable, items) {
@@ -318,10 +320,10 @@ fn folder_row_menu(
         picked = Some(MenuAction::New(NewKind::Folder, inside.clone()));
     }
     if menu_item(ui, "Search in this folder…", one_usable, items) {
-        picked = Some(MenuAction::Find(inside.clone()));
+        picked = Some(MenuAction::Search(inside.clone(), false));
     }
     if menu_item(ui, "Recently modified…", one_usable, items) {
-        picked = Some(MenuAction::Find(inside));
+        picked = Some(MenuAction::Recent(inside));
     }
     picked
 }
@@ -376,10 +378,10 @@ fn folder_menu(ui: &mut Ui, f: &Facts, items: &mut MenuLog) -> Option<MenuAction
         picked = Some(MenuAction::New(NewKind::Folder, f.folder.clone()));
     }
     if menu_item(ui, "Search in this folder…", here, items) {
-        picked = Some(MenuAction::Find(f.folder.clone()));
+        picked = Some(MenuAction::Search(f.folder.clone(), false));
     }
     if menu_item(ui, "Recently modified…", here, items) {
-        picked = Some(MenuAction::Find(f.folder.clone()));
+        picked = Some(MenuAction::Recent(f.folder.clone()));
     }
     ui.separator();
     if menu_item(ui, "Properties", here, items) {
@@ -607,12 +609,8 @@ impl FilesView {
                     edit: NameEdit::default(),
                 });
             }
-            MenuAction::Find(folder) => {
-                if folder.trim_end_matches('/') != self.shown.trim_end_matches('/') {
-                    self.go(id, folder, out);
-                }
-                self.find.open = true;
-            }
+            MenuAction::Search(root, file) => self.search.open(root, file),
+            MenuAction::Recent(folder) => self.recent = Some(recent::RecentWindow::new(folder)),
             MenuAction::CopyText(text) => ctx.copy_text(text),
             MenuAction::Mark(mode, names) => self.mark_items(ctx, id, mode, &names),
             MenuAction::Paste(dest) => self.begin_paste(id, dest, busy, out),

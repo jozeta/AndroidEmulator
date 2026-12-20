@@ -1,25 +1,24 @@
-//! The "Find" section of the Files tab: files changed in the last minutes,
-//! and a search of the folder on show for secrets. Both work on the folder
-//! shown. Paths and excerpts come from the device: plain labels only, cut to
-//! length. An excerpt is the secret in its context and is drawn only in the
-//! findings list: never in a notice, a hover text or a file.
+//! The result lists the Files tab's results panel shares: files changed in
+//! the last minutes (Recently modified…) and the findings of the secret
+//! search (the Search window's Secrets preset), with `find_access`, which
+//! says whether a folder can be searched on this device. Paths and excerpts
+//! come from the device: plain labels only, cut to length. An excerpt is the
+//! secret in its context and is drawn only in the findings list: never in a
+//! notice, a hover text or a file.
 
-use super::Busy;
 use super::lines::fixed_row;
 use crate::model::format_bytes;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, DeviceKind, LIKELY_RULE, MAX_FINDINGS, MAX_RECENT_MINUTES, RecentListing, SEARCH_KEY,
-    SECRET_RULES, SecretFinding, ToolCommand, sanitize_line,
+    DeviceKind, LIKELY_RULE, MAX_FINDINGS, MAX_RECENT_MINUTES, RecentListing, SECRET_RULES,
+    SecretFinding, sanitize_line,
 };
-use egui::{Button, Label, RichText, ScrollArea, TextEdit, TextStyle, Ui};
+use egui::{Button, Label, RichText, ScrollArea, TextStyle, Ui};
 
 /// The quick choices of "Modified in the last": label and minutes.
 pub const PRESETS: [(&str, u32); 3] = [("5 min", 5), ("1 h", 60), ("1 day", 1440)];
 /// Characters of a path shown in a row.
 const PATH_LIMIT: usize = 120;
-/// Most rows shown at a time before the list scrolls.
-const LIST_HEIGHT: f32 = 260.0;
 /// Shown for a finding the host rules can't confirm.
 const LIKELY_LABEL: &str = "Likely secret (start of a long line)";
 /// Shown on Play Store devices where nothing of `/data` is readable as a whole.
@@ -95,30 +94,15 @@ struct SecretResult {
     truncated: bool,
 }
 
-/// The state of the Find section.
-#[derive(Debug)]
+/// The results of Recently modified… and of the secret search (the Search
+/// window's Secrets preset), shown in the Files tab's results panel.
+#[derive(Debug, Default)]
 pub struct FindView {
-    /// The free field's text (minutes).
-    custom: String,
     recent: Option<RecentResult>,
     secrets: Option<SecretResult>,
-    /// The section shows above the list (the folder menu's "Find in this
-    /// folder" opens it, and results that arrive do).
-    pub open: bool,
 }
 
-impl Default for FindView {
-    fn default() -> Self {
-        Self {
-            custom: "30".to_owned(),
-            recent: None,
-            secrets: None,
-            open: false,
-        }
-    }
-}
-
-/// What the section asks the Files tab to do.
+/// What a result asks the Files tab to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FindAction {
     /// Open this device file in the viewer.
@@ -128,7 +112,6 @@ pub enum FindAction {
 impl FindView {
     /// The files changed lately arrived.
     pub fn set_recent(&mut self, dir: String, minutes: u32, listing: RecentListing) {
-        self.open = true;
         self.recent = Some(RecentResult {
             dir,
             minutes,
@@ -138,7 +121,6 @@ impl FindView {
 
     /// The search's findings arrived.
     pub fn set_secrets(&mut self, dir: String, findings: Vec<SecretFinding>, truncated: bool) {
-        self.open = true;
         self.secrets = Some(SecretResult {
             dir,
             findings,
@@ -147,152 +129,41 @@ impl FindView {
     }
 
     /// Whether any result is held (they live in memory only).
-    #[cfg(test)]
     pub fn has_results(&self) -> bool {
         self.recent.is_some() || self.secrets.is_some()
     }
 
-    /// Draws the section for `folder` (the folder on show; `None` before one
-    /// has arrived). `access` is the verdict of [`find_access`].
-    pub fn ui(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        folder: Option<&str>,
-        access: Result<(), &'static str>,
-        busy: &Busy,
-        out: &mut Vec<Command>,
-    ) -> Option<FindAction> {
-        let mut close = false;
-        ui.horizontal(|ui| {
-            ui.strong("Find in this folder");
-            close = ui.small_button("Close").clicked();
-        });
-        if close {
-            // Results stay until Clear or the device stops.
-            self.open = false;
-            return None;
-        }
+    /// The lists, each at most `height` high, with their Clear buttons.
+    pub fn results_ui(&mut self, ui: &mut Ui, id: &str, height: f32) -> Option<FindAction> {
+        let mut action = None;
+        let mut clear_recent = false;
+        let mut clear_secrets = false;
         ui.push_id(("find", id), |ui| {
-                let mut action = None;
-                let reason = match (folder, access) {
-                    (None, _) => Some("Open a folder first."),
-                    (Some(_), Err(why)) => Some(why),
-                    (Some(_), Ok(())) => None,
-                };
-                if let Some(why) = reason {
-                    // Said here, not only on hover.
-                    muted(ui, why);
-                }
-                let looking = busy.is(aemu_core::FIND_RECENT_KEY);
-                let searching = busy.is(aemu_core::SEARCH_KEY);
-                let ask = |cmd: ToolCommand, out: &mut Vec<Command>| {
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd,
-                    });
-                };
+            if let Some(r) = &self.recent {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Modified in the last");
-                    for (label, minutes) in PRESETS {
-                        let b = ui.add_enabled(
-                            reason.is_none() && !looking,
-                            Button::new(label).small(),
-                        );
-                        match (reason, folder) {
-                            (Some(why), _) => {
-                                b.on_disabled_hover_text(why);
-                            }
-                            (None, Some(dir)) if b.clicked() => ask(
-                                ToolCommand::RecentFiles {
-                                    dir: dir.to_owned(),
-                                    minutes,
-                                },
-                                out,
-                            ),
-                            _ => {}
-                        }
-                    }
-                    ui.add(
-                        TextEdit::singleline(&mut self.custom)
-                            .char_limit(5)
-                            .desired_width(48.0)
-                            .hint_text("min"),
-                    );
-                    let minutes = custom_minutes(&self.custom);
-                    let go = ui.add_enabled(
-                        reason.is_none() && !looking && minutes.is_some(),
-                        Button::new("Minutes").small(),
-                    );
-                    match (reason, minutes, folder) {
-                        (Some(why), _, _) => {
-                            go.on_disabled_hover_text(why);
-                        }
-                        (None, None, _) => {
-                            go.on_disabled_hover_text("Enter 1 to 10 080 minutes.");
-                        }
-                        (None, Some(minutes), Some(dir)) if go.clicked() => ask(
-                            ToolCommand::RecentFiles {
-                                dir: dir.to_owned(),
-                                minutes,
-                            },
-                            out,
-                        ),
-                        _ => {}
-                    }
-                    if looking {
-                        ui.spinner();
-                    }
+                    muted(ui, recent_summary(r));
+                    clear_recent = ui.small_button("Clear").clicked();
                 });
+                action = action.take().or(recent_list(ui, id, r, height));
+            }
+            if let Some(s) = &self.secrets {
+                if self.recent.is_some() {
+                    ui.separator();
+                }
                 ui.horizontal_wrapped(|ui| {
-                    let b = ui.add_enabled(
-                        reason.is_none() && !searching,
-                        Button::new("Search for secrets").small(),
-                    );
-                    match (reason, folder) {
-                        (Some(why), _) => {
-                            b.on_disabled_hover_text(why);
-                        }
-                        (None, Some(dir)) if b.on_hover_text(
-                            "Looks through the folder on show with the shared secret rules. It stops after 60 seconds.",
-                        ).clicked() => ask(ToolCommand::SearchSecrets { dir: dir.to_owned() }, out),
-                        _ => {}
-                    }
-                    if searching {
-                        ui.spinner();
-                        if ui.small_button("Stop").clicked() {
-                            ask(ToolCommand::CancelAction(SEARCH_KEY.to_owned()), out);
-                        }
-                    }
+                    muted(ui, secrets_summary(s));
+                    clear_secrets = ui.small_button("Clear").clicked();
                 });
-                let mut clear = false;
-                if let Some(r) = &self.recent {
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        muted(ui, recent_summary(r));
-                        if ui.small_button("Clear").clicked() {
-                            clear = true;
-                        }
-                    });
-                    action = action.or(recent_list(ui, id, r));
-                }
-                if let Some(s) = &self.secrets {
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        muted(ui, secrets_summary(s));
-                        if ui.small_button("Clear results").clicked() {
-                            clear = true;
-                        }
-                    });
-                    action = action.or(secret_list(ui, id, s));
-                }
-                if clear {
-                    self.recent = None;
-                    self.secrets = None;
-                }
-                action
-            })
-            .inner
+                action = action.take().or(secret_list(ui, id, s, height));
+            }
+        });
+        if clear_recent {
+            self.recent = None;
+        }
+        if clear_secrets {
+            self.secrets = None;
+        }
+        action
     }
 }
 
@@ -353,12 +224,12 @@ fn secret_row_height(ui: &Ui) -> f32 {
 
 /// The rows of the recent files: time, size and path; a click opens the file
 /// when its path is certain.
-fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult) -> Option<FindAction> {
+fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult, height: f32) -> Option<FindAction> {
     let mut action = None;
     let row_height = recent_row_height(ui);
     ScrollArea::vertical()
         .id_salt(("recent", id))
-        .max_height(LIST_HEIGHT)
+        .max_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, row_height, r.listing.entries.len(), |ui, range| {
             for e in &r.listing.entries[range] {
@@ -394,12 +265,12 @@ fn recent_row(ui: &mut Ui, e: &aemu_core::RecentEntry) -> egui::Response {
 }
 
 /// The rows of the findings: rule, path and line, and the excerpt below.
-fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult) -> Option<FindAction> {
+fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult, height: f32) -> Option<FindAction> {
     let mut action = None;
     let row_height = secret_row_height(ui);
     ScrollArea::vertical()
         .id_salt(("secrets", id))
-        .max_height(LIST_HEIGHT)
+        .max_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, row_height, s.findings.len(), |ui, range| {
             for f in &s.findings[range] {
@@ -594,9 +465,9 @@ mod tests {
                 recent_h = recent_row_height(ui);
                 secret_h = secret_row_height(ui);
                 if list == "recent" {
-                    recent_list(ui, "d", &recent);
+                    recent_list(ui, "d", &recent, 260.0);
                 } else {
-                    secret_list(ui, "d", &secrets);
+                    secret_list(ui, "d", &secrets, 260.0);
                 }
             });
             out.textures_delta.clear();
@@ -619,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn the_section_draws_with_results_and_asks_for_nothing_by_itself() {
+    fn the_results_draw_and_ask_for_nothing_by_themselves() {
         let ctx = egui::Context::default();
         let mut v = FindView::default();
         v.set_secrets(
@@ -633,14 +504,12 @@ mod tests {
             }],
             true,
         );
-        let busy = Busy::default();
-        let mut out = vec![];
         let mut action = None;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            action = v.ui(ui, "d", Some("/sdcard"), Ok(()), &busy, &mut out);
+            action = v.results_ui(ui, "d", 260.0);
         });
         output.textures_delta.clear();
-        assert!(out.is_empty() && action.is_none(), "{out:?}");
+        assert!(action.is_none());
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod diffview;
 mod diffview_tests;
 mod facts;
 pub(crate) use facts::{access_text, mode_text};
+pub(crate) use paged::next_request;
 mod open;
 mod paged;
 pub mod save;
@@ -117,13 +118,6 @@ pub enum OpenAs {
 }
 
 /// Where to go once the file is open (a search result).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Search in files (file viewer Task 24) opens its results at a line or offset"
-    )
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoTo {
     /// A line of the text (1 is the first).
@@ -640,6 +634,12 @@ impl Viewer {
             compare_note: None,
             compare_on_open: false,
         }
+    }
+
+    /// Where the viewer goes once the file is open (until it went there).
+    #[cfg(test)]
+    pub fn goto(&self) -> Option<GoTo> {
+        self.at
     }
 
     pub fn path(&self) -> &str {

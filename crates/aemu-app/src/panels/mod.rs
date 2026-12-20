@@ -1217,7 +1217,7 @@ impl Tools {
                 request,
                 matches,
                 done,
-            } => self.files.viewer_search(request, &matches, done.as_ref()),
+            } => self.files.search_update(request, &matches, done.as_ref()),
             ToolUpdate::FileStrings {
                 request,
                 runs,
@@ -1771,6 +1771,7 @@ impl Tools {
         // The Properties window shows whatever the tab (a Go to keeps it).
         self.processes.properties_window(ui.ctx(), id, device, out);
         self.files.properties_window(ui.ctx(), id, out);
+        self.files.search_windows(ui.ctx(), id, device, &busy, out);
         self.take_processes_notice();
         self.apply_requested_context();
         self.apply_requested_folder(id, out);

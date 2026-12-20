@@ -76,6 +76,12 @@ fn text_len(text: &str) -> usize {
     text.len() + prefix + quotes
 }
 
+/// One text cell as [`to_csv`] writes it (the formula guard and the
+/// quoting), for other CSV exports of untrusted text.
+pub fn csv_text(text: &str) -> String {
+    text_field(text)
+}
+
 fn text_field(text: &str) -> String {
     let neutral = if text.starts_with(FORMULA_STARTS) {
         format!("'{text}")

@@ -18,6 +18,8 @@ mod list;
 mod menus;
 mod pathbar;
 mod props;
+mod recent;
+mod search;
 
 #[cfg(test)]
 use list::COLUMNS;
@@ -126,6 +128,10 @@ const ONE_LINE_FROM: f32 = 460.0;
 const FILTER_WIDTH: f32 = 140.0;
 /// Why a folder action waits.
 const OPEN_A_FOLDER: &str = "Open a folder first.";
+/// The share of the list's column the results panel takes, and its bounds.
+const RESULTS_SHARE: f32 = 0.45;
+const RESULTS_MIN: f32 = 140.0;
+const RESULTS_MAX: f32 = 420.0;
 
 /// The id of the path field of device `device`'s Files tab.
 pub fn path_id(device: &str) -> Id {
@@ -306,9 +312,12 @@ pub struct FilesView {
     how: Move,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
-    /// The Find section (opened from the folder menu): files changed
-    /// lately and the secret search.
+    /// The results of Recently modified… and of the secret search.
     pub find: super::find::FindView,
+    /// Search in files: the window, its last query and its results.
+    pub search: search::SearchView,
+    /// The Recently modified window, when open.
+    pub recent: Option<recent::RecentWindow>,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
     /// The file marked for Compare (its full path): the left side.
@@ -386,7 +395,8 @@ impl FilesView {
             sort: Some(format!("{:?}", self.sort)),
             descending: Some(self.descending),
             show_columns: None,
-            search: None,
+            search: (self.search.form != search::SearchForm::default())
+                .then(|| self.search.form.to_ui()),
             columns: Some(self.extra.iter().map(|s| s.key().to_owned()).collect()),
         }
     }
@@ -401,6 +411,9 @@ impl FilesView {
         }
         if let Some(d) = s.descending {
             self.descending = d;
+        }
+        if let Some(q) = &s.search {
+            self.search.form = search::SearchForm::from_ui(q);
         }
         match (&s.columns, s.show_columns) {
             (Some(names), _) => {
@@ -819,7 +832,19 @@ impl FilesView {
 
     /// Opens `path` in the viewer at once, in the view `how`.
     fn open_viewer_as(&mut self, id: &str, path: String, how: OpenAs, out: &mut Vec<Command>) {
-        let mut v = Viewer::open(id, path, how, None, &self.builds, out);
+        self.open_viewer_at(id, path, how, None, out);
+    }
+
+    /// Opens `path` in the viewer at once, in the view `how`, at `at`.
+    fn open_viewer_at(
+        &mut self,
+        id: &str,
+        path: String,
+        how: OpenAs,
+        at: Option<super::viewer::GoTo>,
+        out: &mut Vec<Command>,
+    ) {
+        let mut v = Viewer::open(id, path, how, at, &self.builds, out);
         v.set_device(
             &self.device_name,
             self.device_kind.unwrap_or(DeviceKind::Research),
@@ -1012,8 +1037,9 @@ impl FilesView {
         }
     }
 
-    /// Matches of a `SearchFiles` request (the viewer takes only its own).
-    pub fn viewer_search(
+    /// Matches of a `SearchFiles` request: the viewer and Search in files
+    /// each take only their own.
+    pub fn search_update(
         &mut self,
         request: u64,
         matches: &[aemu_core::FileMatch],
@@ -1022,6 +1048,74 @@ impl FilesView {
         if let Some(v) = self.viewer.as_mut() {
             v.search_update(request, matches, done);
         }
+        self.search.update(request, matches, done);
+    }
+
+    /// Opens a Search in files match: at its line, or at its offset in the
+    /// hex view (nothing for a name that can't be opened).
+    pub fn open_hit(&mut self, id: &str, m: &aemu_core::FileMatch, out: &mut Vec<Command>) {
+        if let Some((how, at)) = search::open_target(m) {
+            self.open_viewer_at(id, m.path.clone(), how, Some(at), out);
+        }
+    }
+
+    /// The Search in files and Recently modified windows, when open.
+    pub fn search_windows(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        device: DeviceKind,
+        busy: &Busy,
+        out: &mut Vec<Command>,
+    ) {
+        let context = self.app_context.clone();
+        let debuggable = self.app_debuggable;
+        let access =
+            |root: &str| super::find::find_access(device, root, context.as_deref(), debuggable);
+        if let Some(root) = self.search.window.as_ref().map(|w| w.root.clone()) {
+            self.search.window_ui(ctx, id, access(&root), busy, out);
+        }
+        if let Some(w) = self.recent.as_mut() {
+            let ok = access(&w.folder);
+            if !w.ui(ctx, id, ok, busy, out) {
+                self.recent = None;
+            }
+        }
+    }
+
+    /// The results panel below the list: Search in files' matches, then
+    /// Recently modified's files and the secret search's findings.
+    fn results_panel(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        id: &str,
+        busy: &Busy,
+        out: &mut Vec<Command>,
+    ) -> Option<search::ResultAction> {
+        let mut panel = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        panel.set_clip_rect(rect.intersect(ui.clip_rect()));
+        panel.separator();
+        let groups =
+            usize::from(self.search.results.is_some()) + usize::from(self.find.has_results());
+        let share = rect.height() / groups.max(1) as f32;
+        let mut action = self.search.results_ui(&mut panel, id, share, busy, out);
+        if self.find.has_results() {
+            if self.search.results.is_some() {
+                panel.separator();
+            }
+            let left = (rect.bottom() - panel.cursor().top()).max(40.0);
+            if let Some(super::find::FindAction::Open(path)) =
+                self.find.results_ui(&mut panel, id, left)
+            {
+                action = action.or(Some(search::ResultAction::Path(path)));
+            }
+        }
+        action
     }
 
     /// Strings of a `FileStrings` request (the viewer takes only its own).
@@ -1186,6 +1280,11 @@ impl FilesView {
             hl: self.hl.take(),
             device_name: std::mem::take(&mut self.device_name),
             device_kind: self.device_kind,
+            // The last query stays (the results and the windows go).
+            search: search::SearchView {
+                form: std::mem::take(&mut self.search.form),
+                ..search::SearchView::default()
+            },
             ..FilesView::default()
         };
     }
@@ -1367,7 +1466,15 @@ impl FilesView {
         let list_bottom = (body.bottom() - status_height).max(body.top());
         let places = places::places(device, self.app_context.as_deref(), self.app_debuggable);
         let sidebar = body.width() >= SIDEBAR_FROM;
-        let mut main_rect = Rect::from_min_max(body.min, pos2(body.right(), list_bottom));
+        // The results panel takes the lower part of the list's column.
+        let results = self.search.results.is_some() || self.find.has_results();
+        let results_height = if results {
+            ((list_bottom - body.top()) * RESULTS_SHARE).clamp(RESULTS_MIN, RESULTS_MAX)
+        } else {
+            0.0
+        };
+        let list_end = (list_bottom - results_height).max(body.top());
+        let mut main_rect = Rect::from_min_max(body.min, pos2(body.right(), list_end));
         if sidebar {
             let side_rect =
                 Rect::from_min_max(body.min, pos2(body.left() + SIDEBAR_WIDTH, list_bottom));
@@ -1399,24 +1506,6 @@ impl FilesView {
         if !sidebar && let Some(t) = places::row(&mut main, &places, &self.shown) {
             target = Some(t);
         }
-        if self.find.open {
-            let access = super::find::find_access(
-                device,
-                &self.shown,
-                self.app_context.as_deref(),
-                self.app_debuggable,
-            );
-            let folder = self.listing.is_some().then(|| self.shown.clone());
-            let found = self
-                .find
-                .ui(&mut main, id, folder.as_deref(), access, busy, out);
-            if let Some(super::find::FindAction::Open(path)) = found {
-                self.open_found(id, &path, out);
-                ui.allocate_rect(body, Sense::hover());
-                return;
-            }
-            main.add_space(4.0);
-        }
         if keys.back {
             self.go_back(id, out);
         } else if keys.forward {
@@ -1425,6 +1514,20 @@ impl FilesView {
             self.go(id, next, out);
         }
         self.list_ui(&mut main, id, busy, out);
+        if results {
+            let rect = Rect::from_min_max(
+                pos2(main_rect.left(), list_end),
+                pos2(main_rect.right(), list_bottom),
+            );
+            if let Some(action) = self.results_panel(ui, rect, id, busy, out) {
+                match action {
+                    search::ResultAction::Hit(m) => self.open_hit(id, &m, out),
+                    search::ResultAction::Path(path) => self.open_found(id, &path, out),
+                }
+                ui.allocate_rect(body, Sense::hover());
+                return;
+            }
+        }
         if let Some(action) = self.menu_ui(ui, id, busy) {
             self.apply_menu(ui.ctx(), id, action, busy, pick, out);
         }
@@ -3428,10 +3531,16 @@ mod tests {
         );
         click_text(&ctx, &mut v, "⋯");
         click_text(&ctx, &mut v, "Search in this folder…");
-        assert!(v.find.open);
-        pass(&ctx, &mut v, vec![]);
-        let texts = texts_of(&ctx, &mut v);
-        assert!(texts.iter().any(|(t, _)| t == "Modified in the last"));
+        assert_eq!(
+            v.search.window.as_ref().map(|w| (w.root.as_str(), w.file)),
+            Some(("/sdcard", false))
+        );
+        click_text(&ctx, &mut v, "⋯");
+        click_text(&ctx, &mut v, "Recently modified…");
+        assert_eq!(
+            v.recent.as_ref().map(|w| w.folder.as_str()),
+            Some("/sdcard")
+        );
         // Compare's mark pair is in a file's menu (row 4: ".." comes first).
         v.nav.click(4, egui::Modifiers::NONE);
         v.open_row_menu(4, egui::pos2(100.0, 100.0));
