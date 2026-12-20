@@ -4951,6 +4951,23 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         sweep < facts,
         "the sweep runs before the first save's steps"
     );
+    // A backup that isn't one of that file's fails with its own update,
+    // which carries the path and id (Compare says why).
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadBackup {
+            path: "/sdcard/other.conf".into(),
+            id: list[0].id.clone(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::BackupReadFailed { path, id: b, .. } => {
+            assert_eq!(path, "/sdcard/other.conf");
+            assert_eq!(b, list[0].id);
+        }
+        other => panic!("expected BackupReadFailed, got {other:?}"),
+    }
     h.quit(true);
 }
 

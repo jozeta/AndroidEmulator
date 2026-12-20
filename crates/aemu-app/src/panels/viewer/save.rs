@@ -430,6 +430,7 @@ impl Viewer {
         if path != self.path {
             return;
         }
+        self.compare_backups(path, &list);
         if let Some(w) = self.save.restore.as_mut() {
             list.sort_by_key(|b| std::cmp::Reverse(b.made));
             w.list = Some(list);

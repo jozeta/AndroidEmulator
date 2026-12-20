@@ -17,6 +17,9 @@
 //! shown.
 
 mod decode;
+pub mod diffview;
+#[cfg(test)]
+mod diffview_tests;
 mod facts;
 mod open;
 mod paged;
@@ -567,6 +570,8 @@ pub struct Viewer {
     had_keys: bool,
     /// Save, its dialogs and Restore backup….
     save: save::SaveFlow,
+    /// Compare with a backup or another file (its picker or its result).
+    compare: Option<diffview::Compare>,
 }
 
 impl std::fmt::Debug for Viewer {
@@ -625,6 +630,7 @@ impl Viewer {
             sha256: None,
             had_keys: false,
             save: save::SaveFlow::default(),
+            compare: None,
         }
     }
 
@@ -644,6 +650,9 @@ impl Viewer {
     /// The file's facts and bytes arrived. An answer for another file, or
     /// one that comes after the first, is out of date and ignored.
     pub fn content(&mut self, update: FileContentParts) {
+        if self.compare_content(&update.path, &update.bytes, update.truncated) {
+            return;
+        }
         if update.path != self.path || !matches!(self.state, State::Loading) {
             return;
         }
@@ -702,6 +711,9 @@ impl Viewer {
     /// viewer waiting for it stops waiting, and the pages on their way show
     /// the failure (the text view's page with `reason`, once).
     pub fn read_failed(&mut self, path: &str, reason: &str) {
+        if self.compare_read_failed(path, reason) {
+            return;
+        }
         if path != self.path {
             return;
         }
@@ -998,7 +1010,7 @@ impl Viewer {
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
         let keys_before = self.had_keys || self.has_keys() || ui.ctx().text_edit_focused();
         // A dialog had the keys: Escape closes it, not the viewer.
-        let dialog_before = self.save.showing();
+        let dialog_before = self.save.showing() || self.compare_picking();
         // ⌘S while the viewer has the keyboard is its Save (the window
         // leaves the key here; elsewhere it is the screenshot).
         if keys_before
@@ -1013,7 +1025,12 @@ impl Viewer {
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Back").clicked() {
-                vo.back = true;
+                // Back leaves Compare first.
+                if self.compare.is_some() {
+                    self.compare = None;
+                } else {
+                    vo.back = true;
+                }
             }
             ui.add(
                 Label::new(RichText::new(sanitize_line(&truncate(&self.path, 80), false)).strong())
@@ -1028,6 +1045,7 @@ impl Viewer {
                 });
             }
             State::Failed => muted(ui, "The file couldn't be opened."),
+            State::Ready(_) if self.comparing() => self.compare_ui(ui),
             State::Ready(_) => self.ready_ui(ui, id, device, hl, out),
             State::Paged(_) => self.paged_ui(ui, id, device, hl, out),
         }
@@ -1040,13 +1058,18 @@ impl Viewer {
             cmd,
         }));
         self.save_dialogs(ui.ctx(), out);
+        self.compare_picker_ui(ui.ctx(), out);
         if std::mem::take(&mut self.database) {
             vo.database = Some(self.path.clone());
         }
         vo.pick = self.pick.take();
         vo.reload = std::mem::take(&mut self.save.reload);
         if escape && !keys_before && !dialog_before && !self.save.showing() {
-            vo.back = true;
+            if self.compare.is_some() {
+                self.compare = None;
+            } else {
+                vo.back = true;
+            }
         }
         self.had_keys = self.has_keys() || ui.ctx().text_edit_focused();
         vo
@@ -1062,8 +1085,17 @@ impl Viewer {
                 self.download();
                 ui.close();
             }
-            ui.add_enabled(false, Button::new("Compare with…"));
-            small(ui, "Not available in this version yet");
+            let compare_blocked = self.compare_blocked();
+            if ui
+                .add_enabled(compare_blocked.is_none(), Button::new("Compare with…"))
+                .clicked()
+            {
+                self.open_compare(out);
+                ui.close();
+            }
+            if let Some(reason) = compare_blocked {
+                small(ui, reason);
+            }
             if ui.button("Properties").clicked() {
                 self.facts.open();
                 ui.close();

@@ -259,6 +259,8 @@ pub struct FilesView {
     pub find: super::find::FindView,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
+    /// The file marked for Compare (its full path): the left side.
+    compare_mark: Option<String>,
     /// The highlight words the viewer marks.
     hl: Option<Arc<Highlighter>>,
     /// The database on show instead of the viewer.
@@ -634,7 +636,27 @@ impl FilesView {
                 }
             }
             RowAction::CopyPath(_) => {}
+            RowAction::MarkCompare(name) => {
+                self.compare_mark = Some(join(&self.shown, &name));
+            }
+            RowAction::CompareMarked(name) => {
+                if let Some(left) = self.compare_mark.take() {
+                    self.compare_files(id, left, join(&self.shown, &name), out);
+                }
+            }
         }
+    }
+
+    /// Opens `left` in the viewer, compared with the file `right` on the
+    /// same device (after asking about unsaved edits there are none to ask
+    /// about: the list shows).
+    pub fn compare_files(&mut self, id: &str, left: String, right: String, out: &mut Vec<Command>) {
+        let mut v = Viewer::open_comparing(id, left, right, &self.builds, out);
+        v.set_device(
+            &self.device_name,
+            self.device_kind.unwrap_or(DeviceKind::Research),
+        );
+        self.viewer = Some(v);
     }
 
     /// Opens the file `name` of the folder on show in the viewer (after
@@ -821,6 +843,20 @@ impl FilesView {
     pub fn viewer_content(&mut self, parts: FileContentParts) {
         if let Some(v) = self.viewer.as_mut() {
             v.content(parts);
+        }
+    }
+
+    /// The bytes of a backup arrived for the viewer's Compare.
+    pub fn viewer_backup_content(&mut self, path: &str, id: &aemu_core::BackupId, bytes: Vec<u8>) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.backup_content(path, id, bytes);
+        }
+    }
+
+    /// Reading a backup for the viewer's Compare failed.
+    pub fn viewer_backup_failed(&mut self, path: &str, id: &aemu_core::BackupId, reason: &str) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.backup_read_failed(path, id, reason);
         }
     }
 
@@ -1520,9 +1556,41 @@ impl FilesView {
                     action = Some(RowAction::CopyPath(entry.name.clone()));
                     ui.close();
                 }
+                let this = join(folder, &entry.name);
+                let markable = plain && entry.kind == FileKind::File;
+                if ui
+                    .add_enabled(markable, Button::new("Mark for Compare"))
+                    .clicked()
+                {
+                    action = Some(RowAction::MarkCompare(entry.name.clone()));
+                    ui.close();
+                }
+                match self.compare_mark.as_deref() {
+                    Some(mark) if mark != this => {
+                        if ui
+                            .add_enabled(markable, Button::new("Compare with the marked file"))
+                            .clicked()
+                        {
+                            action = Some(RowAction::CompareMarked(entry.name.clone()));
+                            ui.close();
+                        }
+                        muted(
+                            ui,
+                            format!(
+                                "Marked: {}",
+                                aemu_core::sanitize_line(&truncate(mark, 80), false)
+                            ),
+                        );
+                    }
+                    Some(_) => muted(ui, "This is the marked file: mark another to compare"),
+                    None => muted(ui, "Mark a file, then pick another to compare them"),
+                }
+                if !markable {
+                    muted(ui, "Only regular files can be compared");
+                }
             })
             .response
-            .on_hover_text("More: copy the path");
+            .on_hover_text("More: copy the path, mark files for Compare");
             if pulling || changing {
                 ui.spinner();
             }
@@ -1615,6 +1683,10 @@ enum RowAction {
     /// Ask whether to delete.
     Delete(String, FileKind),
     CopyPath(String),
+    /// Mark the file as the left side of a Compare.
+    MarkCompare(String),
+    /// Compare the marked file with this one.
+    CompareMarked(String),
 }
 
 /// How a name field ended.
@@ -2317,6 +2389,30 @@ mod tests {
         v.click_column(FileSort::Name);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
         assert_eq!(v.nav.selected, Some(2));
+    }
+
+    #[test]
+    fn marking_a_file_then_another_compares_them() {
+        let mut v = mixed_view();
+        let mut out = vec![];
+        // Nothing marked: nothing happens.
+        v.apply("d", RowAction::CompareMarked("b.txt".into()), &mut out);
+        assert!(out.is_empty() && v.viewer.is_none());
+        v.apply("d", RowAction::MarkCompare("a.log".into()), &mut out);
+        v.apply("d", RowAction::CompareMarked("b.txt".into()), &mut out);
+        let reads: Vec<&str> = out
+            .iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::ReadFile { path },
+                    ..
+                } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, ["/sdcard/a.log", "/sdcard/b.txt"]);
+        assert_eq!(v.viewer.as_ref().map(|x| x.path()), Some("/sdcard/a.log"));
+        assert!(v.compare_mark.is_none(), "the mark is used up");
     }
 
     #[test]

@@ -809,6 +809,12 @@ pub enum ToolUpdate {
         path: String,
         error: UserError,
     },
+    /// `ReadBackup` of backup `id` of `path` failed (Compare says why).
+    BackupReadFailed {
+        path: String,
+        id: crate::BackupId,
+        error: UserError,
+    },
     /// The answer of `ResolveItem`: where `path` really is.
     ItemResolved {
         path: String,
@@ -1463,6 +1469,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ReadFile { path } | ToolCommand::ReadPages { path, .. } => Some(path.clone()),
         _ => None,
     };
+    let backup_read = match &cmd {
+        ToolCommand::ReadBackup { path, id } => Some((path.clone(), id.clone())),
+        _ => None,
+    };
     let props_path = match &cmd {
         ToolCommand::FileProperties { path, .. } => Some(path.clone()),
         _ => None,
@@ -1609,6 +1619,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     path: props_path.unwrap_or_default(),
                     error,
                 }],
+                Err(error) if backup_read.is_some() => match backup_read {
+                    Some((path, id)) => vec![ToolUpdate::BackupReadFailed { path, id, error }],
+                    None => vec![ToolUpdate::Failed(error)],
+                },
                 Err(error) if read_path.is_some() => vec![ToolUpdate::FileReadFailed {
                     path: read_path.unwrap_or_default(),
                     error,

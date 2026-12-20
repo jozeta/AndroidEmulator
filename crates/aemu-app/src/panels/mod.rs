@@ -1231,8 +1231,14 @@ impl Tools {
             | ToolUpdate::SaveConflict { .. }
             | ToolUpdate::SaveFailed { .. }
             | ToolUpdate::Backups { .. } => self.files.save_update(&update),
-            // Compare (a later task) takes the backup's bytes.
-            ToolUpdate::BackupContent { .. } => {}
+            // Compare takes the backup's bytes, or why they couldn't be read.
+            ToolUpdate::BackupContent { path, id, bytes } => {
+                self.files
+                    .viewer_backup_content(&path, &id, bytes.into_inner());
+            }
+            ToolUpdate::BackupReadFailed { path, id, error } => {
+                self.files.viewer_backup_failed(&path, &id, &error.title);
+            }
             ToolUpdate::Recent {
                 dir,
                 minutes,
