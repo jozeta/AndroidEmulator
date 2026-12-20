@@ -1806,7 +1806,7 @@ fn right(r: &mut Reader<'_>, arg: usize, width: usize) -> Result<u64, Cut> {
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bytes::Reader;
     use crate::dex::mutf8::decode_mutf8;
@@ -2732,10 +2732,10 @@ mod tests {
     }
 
     /// xorshift64, so the inputs are the same on every run.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             let mut x = self.0;
             x ^= x << 13;
             x ^= x >> 7;
@@ -2744,56 +2744,68 @@ mod tests {
             x
         }
 
-        fn below(&mut self, n: usize) -> usize {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The fuzz corpus: `n` seeded inputs (pure noise, noise behind a valid
+    /// header, and the sample file and a `041` container of two with a few
+    /// bytes changed and sometimes cut), each handed to `f`.
+    pub(crate) fn for_each_random_dex(n: usize, mut f: impl FnMut(Vec<u8>)) {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let valid = sample_spec().write();
+        let valid41 = container_sample();
+        for i in 0..n {
+            f(random_input(&mut rng, i, &valid, &valid41));
+        }
+    }
+
+    fn random_input(rng: &mut Rng, i: usize, valid: &[u8], valid41: &[u8]) -> Vec<u8> {
+        match i % 4 {
+            // Pure noise.
+            0 => (0..rng.below(4097)).map(|_| rng.next() as u8).collect(),
+            // Noise behind a valid header.
+            1 => {
+                let mut v = valid[..0x70].to_vec();
+                v.extend((0..rng.below(4097)).map(|_| rng.next() as u8));
+                let n = v.len() as u32;
+                put32(&mut v, 0x20, n);
+                v
+            }
+            // A valid file with some bytes changed.
+            _ => {
+                let mut v = if i % 4 == 2 {
+                    valid.to_vec()
+                } else {
+                    valid41.to_vec()
+                };
+                for _ in 0..1 + rng.below(8) {
+                    let at = rng.below(v.len());
+                    v[at] = match rng.below(4) {
+                        0 => 0xFF,
+                        1 => 0x00,
+                        2 => 0x80,
+                        _ => rng.next() as u8,
+                    };
+                }
+                if rng.below(4) == 0 {
+                    v.truncate(rng.below(v.len() + 1));
+                }
+                v
+            }
         }
     }
 
     #[test]
     fn random_bytes_never_panic() {
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let valid = sample_spec().write();
-        let valid41 = container_sample();
         let mut parsed = 0;
-        for i in 0..20_000 {
-            let input: Vec<u8> = match i % 4 {
-                // Pure noise.
-                0 => (0..rng.below(4097)).map(|_| rng.next() as u8).collect(),
-                // Noise behind a valid header.
-                1 => {
-                    let mut v = valid[..0x70].to_vec();
-                    v.extend((0..rng.below(4097)).map(|_| rng.next() as u8));
-                    let n = v.len() as u32;
-                    put32(&mut v, 0x20, n);
-                    v
-                }
-                // A valid file with some bytes changed.
-                _ => {
-                    let mut v = if i % 4 == 2 {
-                        valid.clone()
-                    } else {
-                        valid41.clone()
-                    };
-                    for _ in 0..1 + rng.below(8) {
-                        let at = rng.below(v.len());
-                        v[at] = match rng.below(4) {
-                            0 => 0xFF,
-                            1 => 0x00,
-                            2 => 0x80,
-                            _ => rng.next() as u8,
-                        };
-                    }
-                    if rng.below(4) == 0 {
-                        v.truncate(rng.below(v.len() + 1));
-                    }
-                    v
-                }
-            };
+        for_each_random_dex(20_000, |input| {
             if let Ok(all) = parse(input) {
                 parsed += 1;
                 all.iter().for_each(exercise);
             }
-        }
+        });
         // The mutations reach the parser's inner parts, not only the header.
         assert!(parsed > 1_000, "{parsed}");
     }

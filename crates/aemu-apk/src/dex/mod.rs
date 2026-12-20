@@ -11,6 +11,7 @@ mod mutf8;
 mod opcodes;
 #[cfg(test)]
 pub(crate) mod testdex;
+mod xref;
 
 pub use insn::{
     Decoded, Insn, MAX_DECODE_NOTES, MAX_INSNS_PER_METHOD, MAX_PAYLOAD_ENTRIES, Payload, Regs,
@@ -24,6 +25,10 @@ pub use model::{
     NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
 };
 pub use opcodes::{Format, IndexKind, OPCODES, OpInfo, UNUSED_NAME, is_unused, op_info};
+pub use xref::{
+    MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
+    XrefSite, XrefTarget, XrefUse, build_xrefs,
+};
 
 /// Most DEX files one APK, or one `041` container, is read for.
 pub const MAX_DEX_FILES: usize = 64;

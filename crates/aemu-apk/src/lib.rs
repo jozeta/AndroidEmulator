@@ -44,6 +44,10 @@ pub use dex::{
     UNUSED_NAME, decode_method, has_dex_magic, is_dex_name, is_unused, java_class_name, java_type,
     op_info, parse_dex,
 };
+pub use dex::{
+    MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
+    XrefSite, XrefTarget, XrefUse, build_xrefs,
+};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
     MAX_ACTIONS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_FILTER_CATEGORIES, MAX_FILTER_DATA,
