@@ -808,7 +808,7 @@ pub(crate) async fn paste(
     items: Vec<String>,
     dest: String,
     mode: PasteMode,
-    replace: bool,
+    replace: Vec<String>,
 ) -> Result<Vec<ToolUpdate>, UserError> {
     let t = target(core, id).await?;
     if let Some(reason) = paste_precheck(&t, &items, &dest) {
@@ -818,7 +818,7 @@ pub(crate) async fn paste(
     let total = items.len();
     let (done, failure) = match t
         .adb
-        .paste_items(&t.serial, &prefix, &items, &dest, mode, replace)
+        .paste_items(&t.serial, &prefix, &items, &dest, mode, &replace)
         .await
     {
         Ok(n) => (n, None),
@@ -893,7 +893,7 @@ pub(crate) async fn pull(
         .rsplit('/')
         .next()
         .unwrap_or("");
-    let path = pull_private(&t, remote, &exports, &safe_file_name(last)).await?;
+    let path = pull_private(&t, remote, &exports, &untar::host_file_name(last)).await?;
     Ok(vec![ToolUpdate::Saved {
         what: "File".into(),
         path,
@@ -1153,7 +1153,7 @@ pub(crate) async fn download(
             .rsplit('/')
             .next()
             .unwrap_or("");
-        let shown = safe_file_name(last);
+        let shown = untar::host_file_name(last);
         let step = async {
             if i.folder {
                 Ok(pull_folder_to(&t, &i.path, &dir, &cancel, candidate_spaced)

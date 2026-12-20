@@ -313,7 +313,9 @@ impl FilesView {
                         items: ask.items,
                         dest: ask.dest,
                         mode: ask.mode,
-                        replace: !existing.is_empty(),
+                        // Exactly the names the confirm showed as replaced;
+                        // any other name found at paste time stops it.
+                        replace: existing,
                     },
                 });
                 if ask.mode == PasteMode::Move && ask.from_marks {
@@ -382,7 +384,7 @@ mod tests {
             .collect()
     }
 
-    fn pastes(out: &[Command]) -> Vec<(Vec<String>, String, PasteMode, bool)> {
+    fn pastes(out: &[Command]) -> Vec<(Vec<String>, String, PasteMode, Vec<String>)> {
         tools_of(out)
             .into_iter()
             .filter_map(|c| match c {
@@ -391,7 +393,7 @@ mod tests {
                     dest,
                     mode,
                     replace,
-                } => Some((items.clone(), dest.clone(), *mode, *replace)),
+                } => Some((items.clone(), dest.clone(), *mode, replace.clone())),
                 _ => None,
             })
             .collect()
@@ -457,7 +459,7 @@ mod tests {
                 two_items(),
                 "/sdcard/alpha".to_owned(),
                 PasteMode::Move,
-                false
+                Vec::<String>::new()
             )]
         );
         assert!(v.paste.is_none(), "the question is gone");
@@ -585,7 +587,7 @@ mod tests {
                 two_items(),
                 "/sdcard/alpha".to_owned(),
                 PasteMode::Copy,
-                true
+                vec!["b.txt".to_owned()]
             )]
         );
         assert!(v.clipboard.is_some(), "a copy can be pasted again");
@@ -596,6 +598,35 @@ mod tests {
         let (out, _) = click_text(&ctx, &mut v, "Cancel");
         assert!(tools_of(&out).is_empty(), "{out:?}");
         assert!(v.paste.is_none());
+    }
+
+    #[test]
+    fn confirm_sends_exact_existing_list() {
+        // The confirm replaces by name: exactly the names the plan showed
+        // (as the device answered them), never every pasted item.
+        let (mut v, ctx) = two_selected();
+        pass(&ctx, &mut v, vec![egui::Event::Copy]);
+        into_alpha(&ctx, &mut v);
+        pass(&ctx, &mut v, key_with(Key::V, Modifiers::COMMAND));
+        v.paste_plan(
+            "/sdcard/alpha",
+            PasteMode::Copy,
+            &two_items(),
+            &["A.LOG".to_owned()],
+            None,
+        );
+        assert!(has_text(&ctx, &mut v, "These will be replaced: A.LOG"));
+        let (out, _) = click_text(&ctx, &mut v, "Copy");
+        let sent = pastes(&out);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert_eq!(sent[0].3, ["A.LOG"], "only the confirmed name");
+        // Nothing shown as replaced: nothing may be replaced.
+        pass(&ctx, &mut v, key_with(Key::V, Modifiers::COMMAND));
+        v.paste_plan("/sdcard/alpha", PasteMode::Copy, &two_items(), &[], None);
+        let (out, _) = click_text(&ctx, &mut v, "Copy");
+        let sent = pastes(&out);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert!(sent[0].3.is_empty(), "{:?}", sent[0].3);
     }
 
     #[test]

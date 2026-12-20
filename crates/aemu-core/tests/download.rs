@@ -156,6 +156,46 @@ fn download_several_into_folder() {
 }
 
 #[test]
+fn single_download_neutralises_autorun_names() {
+    // A device-named file that the host acts on by itself (an icon path,
+    // commands run when opened) gets `.txt`, as a folder download's
+    // entries do; the other names are kept.
+    let files = [
+        ("/sdcard/Download/Report.scf", "Report.scf.txt"),
+        ("/sdcard/Download/x.url", "x.url.txt"),
+        ("/sdcard/Download/x.library-ms", "x.library-ms.txt"),
+        (
+            "/sdcard/Download/x.searchConnector-ms",
+            "x.searchConnector-ms.txt",
+        ),
+        ("/sdcard/Download/x.terminal", "x.terminal.txt"),
+        ("/sdcard/Download/desktop.ini", "desktop.ini.txt"),
+        ("/sdcard/Download/plain.txt", "plain.txt"),
+    ];
+    let mut h = Harness::new();
+    let rules: Vec<AdbRule> = files.iter().map(|(p, _)| file_rule(p, "x")).collect();
+    adb(&h, &rules);
+    let id = h.running(DeviceKind::Research);
+    let d = dest(&h);
+    tool(
+        &h,
+        &id,
+        ToolCommand::Download {
+            items: files.iter().map(|(p, _)| item(p, false)).collect(),
+            dest: DownloadDest::Folder(d.clone()),
+        },
+    );
+    for (_, want) in files {
+        assert_eq!(saved(&mut h, &id).1, d.join(want));
+    }
+    done(&mut h, &id, "Downloaded 7 items to");
+    let mut want: Vec<&str> = files.iter().map(|(_, w)| *w).collect();
+    want.sort_unstable();
+    assert_eq!(names(&d), want);
+    h.quit(true);
+}
+
+#[test]
 fn download_folder_uses_untar() {
     let mut h = Harness::new();
     let src = h.tmp.path().join("fixture");

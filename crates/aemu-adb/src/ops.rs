@@ -237,13 +237,15 @@ pub enum FsOp {
     NewFile(String),
     /// Copy or move each item (an absolute path) into the folder `dest`,
     /// one `PASTE_SCRIPT` run per item in order, stopping at the first that
-    /// fails (the ones before it are done). `replace` removes an item of the
-    /// same name in `dest` first; without it such an item is a refusal.
+    /// fails (the ones before it are done). `replace` lists the names in
+    /// `dest` the user confirmed for replacement (compared ignoring case):
+    /// only an item whose name is in it removes a same-named item in `dest`
+    /// first; any other such item is a refusal and nothing is removed.
     Paste {
         items: Vec<String>,
         dest: String,
         mode: PasteMode,
-        replace: bool,
+        replace: Vec<String>,
     },
 }
 
@@ -550,7 +552,9 @@ esac"#
 /// The device-side script of one pasted item (decision 8). It runs as ONE
 /// `sh -c` with the item's folder (`$1`), its name (`$2`), the destination
 /// folder (`$3`), `copy` or `move` (`$4`) and `0` or `1` for replace (`$5`)
-/// as separate arguments. Both folders are entered with `cd -P` and taken
+/// as separate arguments. `$5` is `1` only for an item whose name the user
+/// confirmed for replacement (see [`FsOp::Paste`]); every other item that
+/// finds its name taken stops with 68 and removes nothing. Both folders are entered with `cd -P` and taken
 /// from `pwd -P`; the item's place in each must be below a user area's root.
 /// It refuses the item's own folder as the destination, a destination that
 /// is the item or below it, and replacing a folder the item is in, both by
@@ -1230,7 +1234,7 @@ impl Adb {
                 replace,
             } => {
                 return self
-                    .paste(serial, &prefix, &items, &dest, mode, replace)
+                    .paste(serial, &prefix, &items, &dest, mode, &replace)
                     .await;
             }
             FsOp::Rename { from, to } => {
@@ -1276,7 +1280,7 @@ impl Adb {
         items: &[String],
         dest: &str,
         mode: PasteMode,
-        replace: bool,
+        replace: &[String],
     ) -> Result<(), AdbError> {
         self.paste_run(serial, prefix, items, dest, mode, replace)
             .await
@@ -1295,7 +1299,7 @@ impl Adb {
         items: &[String],
         dest: &str,
         mode: PasteMode,
-        replace: bool,
+        replace: &[String],
     ) -> Result<usize, PasteStop> {
         let refused = |error| PasteStop {
             done: 0,
@@ -1315,15 +1319,25 @@ impl Adb {
         items: &[String],
         dest: &str,
         mode: PasteMode,
-        replace: bool,
+        replace: &[String],
     ) -> Result<usize, PasteStop> {
         let (dest, checked) = checked_paste(items, dest).map_err(|error| PasteStop {
             done: 0,
             item: None,
             error,
         })?;
-        let replace = if replace { "1" } else { "0" };
+        // Replace by name: only an item whose name the user confirmed may
+        // remove a same-named item in `dest`. Names are compared ignoring
+        // case, as `checked_paste` compares them (shared storage ignores
+        // case, so the plan may have named the existing item in another).
+        let confirmed: std::collections::HashSet<String> =
+            replace.iter().map(|n| n.to_lowercase()).collect();
         for (done, (dir, name)) in checked.iter().enumerate() {
+            let replace = if confirmed.contains(&name.to_lowercase()) {
+                "1"
+            } else {
+                "0"
+            };
             let stop = |error| PasteStop {
                 done,
                 item: Some(format!("{}/{name}", dir.trim_end_matches('/'))),
@@ -3927,13 +3941,18 @@ mod new_file_and_paste_tests {
         p.to_str().expect("utf8")
     }
 
-    fn paste(items: &[&str], dest: &str, mode: PasteMode, replace: bool) -> FsOp {
+    fn paste(items: &[&str], dest: &str, mode: PasteMode, replace: &[&str]) -> FsOp {
         FsOp::Paste {
             items: items.iter().map(|i| (*i).to_owned()).collect(),
             dest: dest.to_owned(),
             mode,
-            replace,
+            replace: replace.iter().map(|n| (*n).to_owned()).collect(),
         }
+    }
+
+    /// The last part of a path: its name.
+    fn name_of(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
     }
 
     #[tokio::test]
@@ -4015,7 +4034,7 @@ mod new_file_and_paste_tests {
                 &["/sdcard/a/-rf", "/sdcard/a/a b", "/sdcard/a/x;reboot"],
                 "/sdcard/b/",
                 PasteMode::Copy,
-                false,
+                &[],
             ),
         )
         .await
@@ -4037,7 +4056,7 @@ mod new_file_and_paste_tests {
                 &["/data/data/com.x/files/it's"],
                 "/data/data/com.x/cache",
                 PasteMode::Move,
-                true,
+                &["it's"],
             ),
         )
         .await
@@ -4070,7 +4089,11 @@ mod new_file_and_paste_tests {
             ("/sdcard/a/x/x", "/sdcard/a"),
         ] {
             let err = adb
-                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&[item], dest, PasteMode::Move, &[name_of(item)]),
+                )
                 .await
                 .expect_err(dest);
             assert!(
@@ -4084,7 +4107,7 @@ mod new_file_and_paste_tests {
             .fs_op(
                 S,
                 &[],
-                paste(&["/sdcard/l/a"], "/sdcard/m", PasteMode::Copy, false),
+                paste(&["/sdcard/l/a"], "/sdcard/m", PasteMode::Copy, &[]),
             )
             .await
             .expect_err("69");
@@ -4125,7 +4148,11 @@ mod new_file_and_paste_tests {
         let (adb, log) = adb_with(tmp.path(), &[]);
         for dest in ["/sdcard/a", "/sdcard/a/", "/storage/emulated/0/a"] {
             let err = adb
-                .fs_op(S, &[], paste(&["/sdcard/a/x"], dest, PasteMode::Copy, true))
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&["/sdcard/a/x"], dest, PasteMode::Copy, &["x"]),
+                )
                 .await
                 .expect_err(dest);
             assert!(
@@ -4239,7 +4266,7 @@ mod new_file_and_paste_tests {
                 .fs_op(
                     S,
                     &[],
-                    paste(&["/sdcard/a/f"], "/sdcard/b", PasteMode::Copy, false),
+                    paste(&["/sdcard/a/f"], "/sdcard/b", PasteMode::Copy, &[]),
                 )
                 .await
                 .expect_err("refused");
@@ -4270,13 +4297,123 @@ mod new_file_and_paste_tests {
                     &["/sdcard/s/a", "/sdcard/s/b", "/sdcard/s/c"],
                     "/sdcard/d",
                     PasteMode::Copy,
-                    false,
+                    &[],
                 ),
             )
             .await
             .expect_err("b exists");
         assert!(matches!(err, AdbError::DeviceRefused { .. }), "{err:?}");
         assert_eq!(calls(&log).len(), 2);
+    }
+
+    /// Each call's replace argument (`$5`), in order.
+    fn replace_args(log: &Path) -> Vec<String> {
+        calls(log)
+            .iter()
+            .map(|c| args_of(c).last().expect("arg").clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn paste_replaces_only_confirmed_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        // Confirmed names are compared ignoring case (shared storage does).
+        adb.fs_op(
+            S,
+            &[],
+            paste(
+                &[
+                    "/sdcard/s/notes.txt",
+                    "/sdcard/s/photos",
+                    "/sdcard/s/Ärende",
+                ],
+                "/sdcard/d",
+                PasteMode::Copy,
+                &["NOTES.TXT", "ärende"],
+            ),
+        )
+        .await
+        .expect("pasted");
+        assert_eq!(replace_args(&log), ["'1'", "'0'", "'1'"]);
+        // Nothing confirmed: no item may replace anything.
+        adb.fs_op(
+            S,
+            &[],
+            paste(
+                &["/sdcard/s/notes.txt", "/sdcard/s/photos"],
+                "/sdcard/e",
+                PasteMode::Move,
+                &[],
+            ),
+        )
+        .await
+        .expect("pasted");
+        assert_eq!(replace_args(&log)[3..], ["'0'", "'0'"]);
+    }
+
+    #[tokio::test]
+    async fn name_appearing_after_plan_is_not_replaced() {
+        // The plan showed only `notes.txt`; `photos` appeared in the
+        // destination before the paste ran. The paste stops at `photos`
+        // with the in-band "already exists" refusal and removes nothing.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'sh' '-c'\"*\"'photos' '/sdcard/d'\"*", "").exit(68)],
+        );
+        let stop = adb
+            .paste_items(
+                S,
+                &[],
+                &[
+                    "/sdcard/s/notes.txt".to_owned(),
+                    "/sdcard/s/photos".to_owned(),
+                ],
+                "/sdcard/d",
+                PasteMode::Copy,
+                &["notes.txt".to_owned()],
+            )
+            .await
+            .expect_err("photos exists");
+        assert_eq!(stop.done, 1);
+        assert_eq!(stop.item.as_deref(), Some("/sdcard/s/photos"));
+        assert!(
+            matches!(&stop.error, AdbError::DeviceRefused { reason } if reason.contains("already exists")),
+            "{:?}",
+            stop.error
+        );
+        let flags = replace_args(&log);
+        assert_eq!(flags, ["'1'", "'0'"]);
+        // The same arguments on a real folder: the confirmed name is
+        // replaced, the late one is refused with 68 and left whole.
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("s/photos")).expect("dir");
+        std::fs::write(root.join("s/notes.txt"), "new").expect("file");
+        std::fs::write(root.join("s/photos/p"), "p").expect("file");
+        std::fs::create_dir_all(root.join("d/photos")).expect("late folder");
+        std::fs::write(root.join("d/notes.txt"), "old").expect("old");
+        std::fs::write(root.join("d/photos/keep"), "keep").expect("keep");
+        let (src, dst) = (root.join("s"), root.join("d"));
+        let flag = |i: usize| flags[i].trim_matches('\'').to_owned();
+        assert_eq!(
+            run(&script, &[s(&src), "notes.txt", s(&dst), "copy", &flag(0)]).0,
+            Some(0)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("d/notes.txt")).expect("copied"),
+            "new"
+        );
+        assert_eq!(
+            run(&script, &[s(&src), "photos", s(&dst), "copy", &flag(1)]).0,
+            Some(68)
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("d/photos/keep")).expect("kept"),
+            "keep"
+        );
+        assert!(!root.join("d/photos/p").exists(), "nothing copied over it");
     }
 
     #[tokio::test]
@@ -4347,7 +4484,7 @@ mod new_file_and_paste_tests {
                 .fs_op(
                     S,
                     &[],
-                    paste(&["/sdcard/a/ok", item], "/sdcard/b", PasteMode::Copy, false),
+                    paste(&["/sdcard/a/ok", item], "/sdcard/b", PasteMode::Copy, &[]),
                 )
                 .await
                 .expect_err(item);
@@ -4366,13 +4503,9 @@ mod new_file_and_paste_tests {
         }
         for dest in ["/sdcard/b\nc", "/system", "/sdcard/../x", "sdcard/b"] {
             assert!(
-                adb.fs_op(
-                    S,
-                    &[],
-                    paste(&["/sdcard/a/ok"], dest, PasteMode::Copy, false)
-                )
-                .await
-                .is_err(),
+                adb.fs_op(S, &[], paste(&["/sdcard/a/ok"], dest, PasteMode::Copy, &[]))
+                    .await
+                    .is_err(),
                 "{dest:?}"
             );
             assert!(
@@ -4387,7 +4520,7 @@ mod new_file_and_paste_tests {
             adb.fs_op(
                 S,
                 &bad,
-                paste(&["/sdcard/a/ok"], "/sdcard/b", PasteMode::Copy, false)
+                paste(&["/sdcard/a/ok"], "/sdcard/b", PasteMode::Copy, &[])
             )
             .await
             .is_err()
@@ -4406,7 +4539,7 @@ mod new_file_and_paste_tests {
                     items: many,
                     dest: "/sdcard/b".into(),
                     mode: PasteMode::Copy,
-                    replace: false,
+                    replace: Vec::new(),
                 }
             )
             .await
@@ -4424,7 +4557,7 @@ mod new_file_and_paste_tests {
                 .fs_op(
                     S,
                     &[],
-                    paste(&["/sdcard/a/f", "/sdcard/b/f"], "/sdcard/c", mode, true),
+                    paste(&["/sdcard/a/f", "/sdcard/b/f"], "/sdcard/c", mode, &["f"]),
                 )
                 .await
                 .expect_err("duplicate");
@@ -4452,7 +4585,16 @@ mod new_file_and_paste_tests {
             ("/sdcard/a/Ärende.TXT", "/sdcard/b/ärende.txt"),
         ] {
             let err = adb
-                .fs_op(S, &[], paste(&[a, b], "/sdcard/c", PasteMode::Move, true))
+                .fs_op(
+                    S,
+                    &[],
+                    paste(
+                        &[a, b],
+                        "/sdcard/c",
+                        PasteMode::Move,
+                        &[name_of(a), name_of(b)],
+                    ),
+                )
                 .await
                 .expect_err(a);
             match &err {
@@ -4480,7 +4622,7 @@ mod new_file_and_paste_tests {
                 &["/sdcard/a/f", "/sdcard/b/g"],
                 "/sdcard/c",
                 PasteMode::Copy,
-                false,
+                &[],
             ),
         )
         .await
@@ -4497,7 +4639,11 @@ mod new_file_and_paste_tests {
             ("/data/media/10/a/x", "/storage/emulated/10/a/"),
         ] {
             let err = adb
-                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&[item], dest, PasteMode::Move, &[name_of(item)]),
+                )
                 .await
                 .expect_err(dest);
             assert!(
@@ -4522,7 +4668,11 @@ mod new_file_and_paste_tests {
             ("/storage/emulated/0/a/x/x", "/data/media/0/a"),
         ] {
             let err = adb
-                .fs_op(S, &[], paste(&[item], dest, PasteMode::Move, true))
+                .fs_op(
+                    S,
+                    &[],
+                    paste(&[item], dest, PasteMode::Move, &[name_of(item)]),
+                )
                 .await
                 .expect_err(dest);
             assert!(

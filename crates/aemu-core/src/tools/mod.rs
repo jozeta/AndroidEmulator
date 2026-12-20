@@ -438,15 +438,18 @@ pub enum ToolCommand {
         mode: PasteMode,
     },
     /// Copies or moves each of `items` into the folder `dest`, in order,
-    /// stopping at the first that fails; `replace` removes an item of the
-    /// same name in `dest` first. Answers `FileOpDone` for `dest` (and on a
-    /// move for each folder the items left), then `Failed` naming the item
-    /// that stopped it, if any.
+    /// stopping at the first that fails. `replace` is the exact list of
+    /// names in `dest` the user confirmed for replacement (the `existing` of
+    /// the `PastePlan` the confirm showed), compared ignoring case: only an
+    /// item whose name is in it removes a same-named item in `dest` first;
+    /// any other name found there stops the paste and nothing is removed.
+    /// Answers `FileOpDone` for `dest` (and on a move for each folder the
+    /// items left), then `Failed` naming the item that stopped it, if any.
     Paste {
         items: Vec<String>,
         dest: String,
         mode: PasteMode,
-        replace: bool,
+        replace: Vec<String>,
     },
     /// Asks where an item of the file browser really is (its folder resolved
     /// on the device); answers `ItemResolved`, or a failure when the place is

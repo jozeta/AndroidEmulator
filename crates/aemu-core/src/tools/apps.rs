@@ -307,7 +307,7 @@ pub(crate) async fn export_apk(
             })?;
             let mut cleanup = RemoveOnDrop::new(&dir);
             for remote in many {
-                let name = safe_file_name(remote.rsplit('/').next().unwrap_or(""));
+                let name = super::untar::host_file_name(remote.rsplit('/').next().unwrap_or(""));
                 // Two splits with the same name keep both (`base-2.apk`).
                 pull_private(&t, remote, &dir, &name).await?;
             }

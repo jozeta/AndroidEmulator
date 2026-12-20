@@ -130,11 +130,24 @@ fn host_component(c: &str) -> Option<String> {
     } else {
         c.to_owned()
     };
-    Some(if is_auto_run_name(&name) {
+    Some(defuse_auto_run(name))
+}
+
+/// `name` (already the final host name) with `.txt` added when it is one
+/// the host acts on by itself (see [`AUTO_RUN_EXTENSIONS`], `desktop.ini`).
+fn defuse_auto_run(name: String) -> String {
+    if is_auto_run_name(&name) {
         format!("{name}.txt")
     } else {
         name
-    })
+    }
+}
+
+/// The host name of a single file named `name` on the device (Download,
+/// Pull, an APK split): [`safe_file_name`], then the same auto-run guard a
+/// folder download's entries get. Not for a name the user typed.
+pub(crate) fn host_file_name(name: &str) -> String {
+    defuse_auto_run(safe_file_name(name))
 }
 
 /// The host path parts of an archive entry's name below `top` (the leading

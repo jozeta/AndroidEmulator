@@ -992,6 +992,43 @@ fn a_cat_error_without_the_marker_is_not_saved_as_the_file() {
 }
 
 #[test]
+fn pull_neutralises_autorun_names() {
+    let mut h = Harness::new();
+    h.with_adb(&[cat_pk()]);
+    let id = h.running(DeviceKind::Research);
+    for (remote, want) in [
+        ("/sdcard/Report.scf", "Report.scf.txt"),
+        ("/sdcard/x.library-ms", "x.library-ms.txt"),
+        ("/sdcard/x.terminal", "x.terminal.txt"),
+        ("/sdcard/Desktop.ini", "Desktop.ini.txt"),
+        ("/sdcard/a.bin", "a.bin"),
+    ] {
+        tool(&h, &id, ToolCommand::Pull(remote.into()));
+        let p = saved(h.wait_tool(&id, any_update), "File");
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some(want));
+    }
+    h.quit(true);
+}
+
+#[test]
+fn export_apk_split_names_neutralise_autorun_names() {
+    // The split names come from the device's `pm path` answer: untrusted.
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*\"'pm' 'path'\"*",
+            "package:/data/app/x/base.apk\npackage:/data/app/x/evil.url\n",
+        ),
+        cat_pk(),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
+    let dir = saved(h.wait_tool(&id, any_update), "APK");
+    assert_eq!(names(&dir), ["base.apk", "evil.url.txt"]);
+    h.quit(true);
+}
+
+#[test]
 fn a_file_pull_uses_a_fresh_marker_each_time_and_strips_it() {
     let mut h = Harness::new();
     h.with_adb(&[cat_pk()]);
@@ -5093,7 +5130,7 @@ fn paste_cmd(items: &[&str], dest: &str, mode: PasteMode) -> ToolCommand {
         items: items.iter().map(|s| (*s).to_owned()).collect(),
         dest: dest.into(),
         mode,
-        replace: false,
+        replace: Vec::new(),
     }
 }
 

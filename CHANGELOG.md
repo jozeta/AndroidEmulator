@@ -4,7 +4,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
-Nothing yet.
+- **Files: Paste replaces only what you confirmed.** The Replace question now replaces only the
+  names it listed (compared ignoring case). An item whose name turned up in the destination after
+  the question stops the paste with "an item with that name already exists", and nothing is removed.
+- **Pull, Download and Export APK save auto-run names as text.** A single device file whose name
+  Windows or macOS acts on by itself (`.scf`, `.url`, `.lnk`, `.library-ms`, `.searchConnector-ms`,
+  `.terminal`, `.command`, `desktop.ini` and the rest of the folder download's list) is saved with
+  `.txt` added, as files inside a downloaded folder already were. A name you type in the save
+  dialog is kept as typed.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 
