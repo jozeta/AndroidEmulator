@@ -102,6 +102,19 @@ impl ListNav {
         self.anchor = anchor;
     }
 
+    /// Chooses every row of `rows` (Select all). The selected row stays
+    /// when it is one of them, else the first; the anchor is the first.
+    pub fn select_rows(&mut self, rows: std::ops::Range<usize>) {
+        if rows.is_empty() {
+            return;
+        }
+        if !self.selected.is_some_and(|r| rows.contains(&r)) {
+            self.selected = Some(rows.start);
+        }
+        self.anchor = Some(rows.start);
+        self.selection = rows.collect();
+    }
+
     /// Gives the keyboard back to the device screen.
     pub fn release(&mut self) {
         self.focused = false;

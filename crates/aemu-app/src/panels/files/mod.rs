@@ -8,7 +8,14 @@
 //! The history is on the keyboard and the mouse's back and forward buttons
 //! only.
 
+mod keys;
+pub mod kinds;
+mod list;
 mod pathbar;
+
+#[cfg(test)]
+use list::COLUMNS;
+pub use list::FileSort;
 pub mod places;
 pub mod status;
 
@@ -29,8 +36,8 @@ use aemu_core::{
     Highlighter, JumpTarget, MAX_ITEMS, ToolCommand, protected_path, valid_entry_name,
 };
 use egui::{
-    Align, Button, Id, Key, Label, Layout, Rect, RichText, Sense, Stroke, TextEdit, Ui, UiBuilder,
-    pos2, vec2,
+    Align, Button, Id, Key, Label, Layout, Rect, RichText, Sense, TextEdit, Ui, UiBuilder, pos2,
+    vec2,
 };
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -73,56 +80,6 @@ fn listed_row(dir: &str, e: &FileEntry) -> ListedRow {
     }
 }
 
-/// The columns a folder can be sorted by, in the order the table shows them
-/// (the last four only with "Columns" on).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FileSort {
-    #[default]
-    Name,
-    Size,
-    Modified,
-    Mode,
-    Owner,
-    Group,
-    Label,
-}
-
-impl FileSort {
-    pub const ALL: [FileSort; 7] = [
-        FileSort::Name,
-        FileSort::Size,
-        FileSort::Modified,
-        FileSort::Mode,
-        FileSort::Owner,
-        FileSort::Group,
-        FileSort::Label,
-    ];
-
-    fn column(self) -> usize {
-        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
-    }
-}
-
-/// The table's columns (in [`FileSort::ALL`] order); the first three always
-/// show.
-/// In a narrow panel the SELinux label goes first, then Group, Owner and
-/// Mode (then Modified and Size).
-pub const COLUMNS: [Col<'static>; 7] = [
-    Col::fill("Name"),
-    Col::new("Size", 70.0).numeric().priority(1),
-    Col::new("Modified", 124.0).priority(2),
-    Col::new("Mode", 92.0).priority(3),
-    Col::new("Owner", 76.0).priority(4),
-    Col::new("Group", 76.0).priority(5),
-    Col::new("SELinux label", 140.0)
-        .hover("The item's SELinux context.")
-        .priority(6),
-];
-
-/// The columns on show.
-fn columns(all: bool) -> &'static [Col<'static>] {
-    if all { &COLUMNS } else { &COLUMNS[..3] }
-}
 /// Most characters of a new name typed into a rename or new-folder field.
 const NAME_FIELD_LIMIT: usize = 255;
 /// Shown under a rename or new-folder field that holds a name the device
@@ -143,6 +100,15 @@ pub const PLAY_STORE_NOTE: &str = "No root on Play Store devices: some folders c
 /// no text field has the keyboard (plan decision 6): ⌘L edits the path and
 /// ⌘R reads the folder again; elsewhere they are Library and Rotate.
 pub const BROWSER_KEYS: &[Key] = &[Key::L, Key::R];
+/// [`BROWSER_KEYS`], and ⌘⌫ (delete) while the list has the keyboard:
+/// elsewhere it is the window's Back.
+pub const LIST_KEYS: &[Key] = &[Key::L, Key::R, Key::Backspace];
+
+/// The ⌘ keys the browser takes from the window this pass: with `list`
+/// (the list has the keyboard) ⌘⌫ too.
+pub fn owned_keys(list: bool) -> &'static [Key] {
+    if list { LIST_KEYS } else { BROWSER_KEYS }
+}
 /// The panel width from which the places are a sidebar (a row above the
 /// list in a narrower one).
 const SIDEBAR_FROM: f32 = 560.0;
@@ -167,9 +133,9 @@ pub fn filter_id(device: &str) -> Id {
 
 /// Whether `entry` shows under the name filter `lower` (already lower
 /// case): a case-insensitive part of its shown name (plan decision 16).
-/// ".." always shows.
+/// The ".." row is the list's own: never filtered.
 pub fn name_shown(lower: &str, entry: &FileEntry) -> bool {
-    lower.is_empty() || entry.name == ".." || entry.display_name.to_lowercase().contains(lower)
+    lower.is_empty() || entry.display_name.to_lowercase().contains(lower)
 }
 
 /// The folder the tab opens in: the shared storage, where users look, on
@@ -266,7 +232,7 @@ pub struct FilesView {
     pub confirm_pull: Option<String>,
     /// An item (a name in the folder on show, and its kind) waiting for the
     /// user to confirm its deletion.
-    pub confirm_delete: Option<(String, FileKind)>,
+    pub confirm_delete: Option<Vec<(String, FileKind)>>,
     /// Where the item to delete really is, once the device has said: the
     /// confirmation names it when it is reached through a link.
     resolved: Option<(String, String)>,
@@ -274,8 +240,15 @@ pub struct FilesView {
     rename: Option<NameEdit>,
     /// The name being typed for a new folder in the folder on show.
     new_folder: Option<NameEdit>,
-    /// Show the mode, owner, group and SELinux label columns.
-    pub show_columns: bool,
+    /// The optional columns on show (in `FileSort::OPTIONAL` order).
+    extra: Vec<FileSort>,
+    /// The letters typed for type-to-select.
+    type_select: keys::TypeSelect,
+    /// The last plain click on a row: (row, time, where), for a slow
+    /// second click (rename in place).
+    last_click: Option<(usize, f64, egui::Pos2)>,
+    /// Why the list's last key or click did nothing (until the next one).
+    list_note: Option<String>,
     /// The column the folder is sorted by (folders always come first).
     pub sort: FileSort,
     pub descending: bool,
@@ -345,6 +318,9 @@ pub struct FilesView {
     /// Where the action bar's buttons were drawn (tests click them).
     #[cfg(test)]
     pub bar: Vec<(&'static str, egui::Rect)>,
+    /// Where the header's "⋯" column button was drawn (tests click it).
+    #[cfg(test)]
+    pub header_more: Option<egui::Rect>,
     /// The bar's line of what the table leaves out (tests read it).
     #[cfg(test)]
     pub bar_detail: Option<String>,
@@ -376,9 +352,9 @@ impl FilesView {
             path,
             sort: Some(format!("{:?}", self.sort)),
             descending: Some(self.descending),
-            show_columns: Some(self.show_columns),
+            show_columns: None,
             search: None,
-            columns: None,
+            columns: Some(self.extra.iter().map(|s| s.key().to_owned()).collect()),
         }
     }
 
@@ -393,8 +369,13 @@ impl FilesView {
         if let Some(d) = s.descending {
             self.descending = d;
         }
-        if let Some(c) = s.show_columns {
-            self.show_columns = c;
+        match (&s.columns, s.show_columns) {
+            (Some(names), _) => {
+                self.set_extra(|c| Some(names.iter().any(|n| n == c.key())));
+            }
+            // The earlier switch turned all four on or off.
+            (None, Some(all)) => self.set_all_columns(all),
+            (None, None) => {}
         }
     }
 
@@ -497,6 +478,8 @@ impl FilesView {
         self.confirm_delete = None;
         self.rename = None;
         self.new_folder = None;
+        self.list_note = None;
+        self.last_click = None;
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::ListFiles(path),
@@ -551,21 +534,13 @@ impl FilesView {
         self.loading = false;
         self.resort();
         if let Some(name) = keep {
-            let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
-            self.nav.selected = self
-                .order
-                .iter()
-                .position(|&i| entries.get(i).is_some_and(|e| e.name == name));
+            self.nav.selected = self.row_of_name(&name);
         }
         if let Some((_, name)) = self
             .select_on_arrival
             .take_if(|(folder, _)| folder.as_str() == path)
         {
-            let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
-            let row = self
-                .order
-                .iter()
-                .position(|&i| entries.get(i).is_some_and(|e| e.name == name));
+            let row = self.row_of_name(&name);
             if row.is_some() {
                 self.nav.restore(row.into_iter().collect(), row, row);
                 self.nav.reveal = true;
@@ -576,27 +551,40 @@ impl FilesView {
         }
     }
 
-    /// Puts the entries that pass the name filter in the order of the sort;
-    /// the chosen entries stay chosen (those the filter hides are dropped).
+    /// Puts the entries that pass the name filter in the order of the sort
+    /// (the ".." row stays first, never sorted or filtered; a "." or ".."
+    /// the device listed is left out); the chosen entries stay chosen
+    /// (those the filter hides are dropped).
     fn resort(&mut self) {
-        let index = |r: Option<usize>| r.and_then(|r| self.order.get(r).copied());
-        let selected = index(self.nav.selected);
-        let anchor = index(self.nav.anchor());
-        let chosen: Vec<usize> = self
+        let off = self.row_offset();
+        // Each chosen row as its entry, or as ".." (`None`).
+        let item = |r: usize| -> Option<Option<usize>> {
+            if off == 1 && r == 0 {
+                Some(None)
+            } else {
+                self.index_of_row(r).map(Some)
+            }
+        };
+        let selected = self.nav.selected.and_then(item);
+        let anchor = self.nav.anchor().and_then(item);
+        let chosen: Vec<Option<usize>> = self
             .nav
             .selection()
             .iter()
-            .filter_map(|&r| self.order.get(r).copied())
+            .filter_map(|&r| item(r))
             .collect();
         let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
         let lower = self.filter.to_lowercase();
         let mut order: Vec<usize> = (0..entries.len())
-            .filter(|&i| name_shown(&lower, &entries[i]))
+            .filter(|&i| !list::is_dot(&entries[i]) && name_shown(&lower, &entries[i]))
             .collect();
         order.sort_by(|&a, &b| {
-            compare_entries(&entries[a], &entries[b], self.sort, self.descending)
+            list::compare_entries(&entries[a], &entries[b], self.sort, self.descending)
         });
-        let row = |i: usize| order.iter().position(|&o| o == i);
+        let row = |item: Option<usize>| match item {
+            None => Some(0),
+            Some(i) => order.iter().position(|&o| o == i).map(|p| p + off),
+        };
         let selection = chosen.into_iter().filter_map(row).collect();
         let selected = selected.and_then(row);
         let anchor = anchor.and_then(row);
@@ -610,15 +598,6 @@ impl FilesView {
         self.resort();
     }
 
-    /// The entries chosen in the list (one after a plain click).
-    pub fn chosen_entries(&self) -> Vec<&FileEntry> {
-        let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
-        (0..self.order.len())
-            .filter(|&r| self.nav.is_selected(r))
-            .filter_map(|r| self.order.get(r).and_then(|&i| entries.get(i)))
-            .collect()
-    }
-
     /// The status bar's parts for the folder on show on `device`.
     pub fn status_parts(&self, device: DeviceKind) -> Vec<String> {
         let folder = if self.shown.is_empty() {
@@ -629,8 +608,8 @@ impl FilesView {
         match &self.listing {
             Some(l) => status::parts(
                 self.order.len(),
-                l.entries.len(),
-                &self.chosen_entries(),
+                l.entries.iter().filter(|e| !list::is_dot(e)).count(),
+                &self.selected_entries(),
                 device,
                 folder,
             ),
@@ -643,9 +622,9 @@ impl FilesView {
         self.viewer.is_none() && self.database.is_none() && self.db_wait.is_none()
     }
 
-    /// The index in `listing` of the selected entry.
+    /// The index in `listing` of the selected entry (none for "..").
     fn selected_index(&self) -> Option<usize> {
-        self.nav.selected.and_then(|r| self.order.get(r).copied())
+        self.nav.selected.and_then(|r| self.index_of_row(r))
     }
 
     /// The selected entry.
@@ -718,6 +697,12 @@ impl FilesView {
                 let path = join(&self.shown, &name);
                 self.go(id, path, out);
             }
+            RowAction::Up => {
+                if !self.shown.trim_end_matches('/').is_empty() {
+                    let up = parent(&self.shown);
+                    self.go(id, up, out);
+                }
+            }
             RowAction::View(name) => self.view(id, &name, out),
             RowAction::Pull(name, FileKind::Dir) => self.confirm_pull = Some(name),
             RowAction::Pull(name, _) => out.push(Command::Tool {
@@ -735,9 +720,22 @@ impl FilesView {
                     id: id.to_string(),
                     cmd: ToolCommand::ResolveItem(join(&self.shown, &name)),
                 });
-                self.confirm_delete = Some((name, kind));
+                self.confirm_delete = Some(vec![(name, kind)]);
             }
             RowAction::RenameTo(new_name) => {
+                // A name already in the folder is refused before anything
+                // is sent; the field stays open and says so.
+                let taken = self
+                    .listing
+                    .as_ref()
+                    .is_some_and(|l| l.entries.iter().any(|e| e.name == new_name));
+                if taken {
+                    if let Some(edit) = self.rename.as_mut() {
+                        edit.taken = Some(new_name);
+                        edit.started = false;
+                    }
+                    return;
+                }
                 if let Some(edit) = self.rename.take() {
                     out.push(Command::Tool {
                         id: id.to_string(),
@@ -1147,7 +1145,7 @@ impl FilesView {
             edits_prompt,
             sort: self.sort,
             descending: self.descending,
-            show_columns: self.show_columns,
+            extra: std::mem::take(&mut self.extra),
             builds: self.builds.clone(),
             rows_hl: std::mem::take(&mut self.rows_hl),
             marks: std::mem::take(&mut self.marks),
@@ -1254,7 +1252,12 @@ impl FilesView {
         let mut k = BrowserKeys::default();
         if !ctx.text_edit_focused() {
             let list = self.nav.focused;
+            let list_keys = list && !self.loading && self.listing.is_some();
             ctx.input_mut(|i| {
+                if list_keys {
+                    // First: ⌘⌫ is Delete here, not Backspace's Up.
+                    k.list = keys::take(i);
+                }
                 let cmd = egui::Modifiers::COMMAND;
                 k.edit_path = i.consume_key(cmd, Key::L);
                 k.refresh = i.consume_key(cmd, Key::R);
@@ -1290,6 +1293,7 @@ impl FilesView {
         out: &mut Vec<Command>,
     ) {
         let keys = self.browser_keys(ui);
+        self.apply_list_keys(id, &keys.list, busy, out);
         let mut target = None;
         if keys.refresh {
             target = Some(self.path.clone());
@@ -1461,8 +1465,9 @@ impl FilesView {
     }
 
     /// The "⋯" folder menu. Until the row and folder menus replace it, it
-    /// holds what left the toolbar: New folder, Upload…, Find in this
-    /// folder, the extra columns, and Compare for the selected file. A
+    /// holds what left the toolbar: Back, Forward, New folder, Upload…,
+    /// Find in this folder, and Compare for the selected file (the extra
+    /// columns are in the header's menu). A
     /// disabled item says why in small text under it.
     fn folder_menu(&mut self, ui: &mut Ui, busy: &Busy) -> Option<FolderAction> {
         let mut action = None;
@@ -1472,7 +1477,6 @@ impl FilesView {
         let selected = self.selected_entry().cloned();
         let folder = self.shown.clone();
         let mark = self.compare_mark.clone();
-        let mut columns = self.show_columns;
         let (can_back, can_forward) = (self.can_go_back(), self.can_go_forward());
         ui.menu_button("⋯", |ui| {
             // The history's only visible way (the keys and mouse buttons
@@ -1532,9 +1536,6 @@ impl FilesView {
                 ui.close();
             }
             ui.separator();
-            ui.checkbox(&mut columns, "Show more columns");
-            muted(ui, "Mode, owner, group and SELinux label");
-            ui.separator();
             match &selected {
                 Some(entry) => {
                     if let Some(a) = compare_items(ui, &folder, entry, mark.as_deref()) {
@@ -1544,225 +1545,18 @@ impl FilesView {
                 None => muted(ui, "Select a file to compare it."),
             }
         });
-        self.show_columns = columns;
         action
-    }
-
-    /// The list part of the browser: a new folder's name, the folder's
-    /// notes and confirmations, the action bar and the table.
-    fn list_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
-        if let Some(edit) = self.new_folder.as_mut() {
-            let mut answer = None;
-            ui.horizontal_wrapped(|ui| {
-                answer = edit.ui(ui, "Name of the new folder");
-            });
-            if edit.error {
-                muted(ui, BAD_NAME);
-            }
-            match answer {
-                Some(NameAnswer::Commit(name)) => {
-                    self.new_folder = None;
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd: ToolCommand::FileOp(FileOpRequest::NewFolder {
-                            parent: self.shown.clone(),
-                            name,
-                        }),
-                    });
-                }
-                Some(NameAnswer::Cancel) => self.new_folder = None,
-                None => {}
-            }
-        }
-        let Some(listing) = &self.listing else {
-            if self.loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    muted(ui, opening_text(&self.path));
-                });
-            } else {
-                muted(ui, "The folder couldn't be opened.");
-                if ui.button("Try again").clicked() {
-                    let path = self.path.clone();
-                    self.go(id, path, out);
-                }
-            }
-            return;
-        };
-        if listing.hidden > 0 {
-            muted(
-                ui,
-                format!("Couldn't read all columns; {} rows hidden", listing.hidden),
-            );
-        }
-        if listing.truncated {
-            muted(ui, format!("Showing the first {MAX_ITEMS} entries"));
-        }
-        if listing.entries.is_empty() {
-            muted(ui, "This folder is empty.");
-            return;
-        }
-        if let Some(name) = self.confirm_pull.clone() {
-            let mut answer = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    Label::new(format!(
-                        "Copy the whole folder {} to Downloads/AndroidEmulator? Its size is unknown, and it stops at 2 GiB.",
-                        truncate(&name, 40)
-                    ))
-                    .wrap(),
-                );
-                if ui.button("Pull").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
-            });
-            if let Some(yes) = answer {
-                self.confirm_pull = None;
-                if yes {
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd: ToolCommand::PullFolder(join(&self.shown, &name)),
-                    });
-                }
-            }
-            ui.add_space(4.0);
-        }
-        if let Some((name, kind)) = self.confirm_delete.clone() {
-            let mut answer = None;
-            ui.horizontal_wrapped(|ui| {
-                let shown = listing
-                    .entries
-                    .iter()
-                    .find(|e| e.name == name)
-                    .map_or(name.as_str(), |e| e.display_name.as_str());
-                let path = join(&self.shown, &name);
-                let via = self
-                    .resolved
-                    .as_ref()
-                    .filter(|(p, r)| *p == path && !aemu_core::same_place(p, r))
-                    .map(|(_, r)| r.as_str());
-                ui.add(Label::new(delete_prompt(shown, kind, via)).wrap());
-                if ui.button("Delete").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    answer = Some(false);
-                }
-            });
-            if let Some(yes) = answer {
-                self.confirm_delete = None;
-                if yes {
-                    out.push(Command::Tool {
-                        id: id.to_string(),
-                        cmd: ToolCommand::FileOp(FileOpRequest::Delete(join(&self.shown, &name))),
-                    });
-                }
-            }
-            ui.add_space(4.0);
-        }
-        if self.rename.as_ref().is_some_and(|e| e.error) {
-            muted(ui, BAD_NAME);
-        }
-        if self.rename.as_ref().is_some_and(|e| e.note) {
-            muted(ui, PLAIN_NAME_NOTE);
-        }
-        // While the next folder loads, the old one is dimmed and takes no
-        // clicks, and the keyboard is not its either.
-        let loading = self.loading;
-        if loading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                muted(ui, opening_text(&self.path));
-            });
-        }
-        // One answer to "which columns fit" for the bar, the hint and the table.
-        let fit = table::fit(ui, columns(self.show_columns));
-        let mut action = ui
-            .add_enabled_ui(!loading, |ui| self.action_bar(ui, busy, &fit.visible))
-            .inner;
-        let total = self.order.len();
-        let keys = ui.input_mut(|i| {
-            if loading {
-                Default::default()
-            } else {
-                self.nav.take_keys(i, total, 8)
-            }
-        });
-        if keys.activate
-            && let Some(entry) = self.selected_entry()
-        {
-            action = open_action(entry).or(action);
-        }
-        if let Some(hint) =
-            table::hidden_sort_hint(columns(self.show_columns), &fit.visible, self.sort.column())
-        {
-            muted(ui, hint);
-        }
-        let spec = Spec {
-            id: Id::unique(("files-table", id, self.show_columns)),
-            columns: columns(self.show_columns),
-            fit: &fit,
-            sort: Some((self.sort.column(), self.descending)),
-            rows: total,
-            keyboard: self.nav.focused && !loading,
-            scroll_top: std::mem::take(&mut self.scroll_top),
-            scroll_bottom: false,
-            scroll_row: None,
-        };
-        let Some(listing) = &self.listing else {
-            return;
-        };
-        let (order, folder, rename) = (&self.order, self.shown.as_str(), &mut self.rename);
-        let hl = Arc::clone(self.rows_hl.hl());
-        let marks = &mut self.marks;
-        let mut cell_action = None;
-        let t = ui
-            .add_enabled_ui(!loading, |ui| {
-                table::show(ui, &spec, &mut self.nav, |ui, row, col| {
-                    let Some(entry) = order.get(row).and_then(|&i| listing.entries.get(i)) else {
-                        return;
-                    };
-                    let what = FileSort::ALL[col];
-                    let marking = (&mut *marks, &*hl);
-                    if let Some(a) = entry_cell(ui, entry, what, folder, busy, rename, marking) {
-                        cell_action = Some(a);
-                    }
-                })
-            })
-            .inner;
-        if let Some(row) = t.double_clicked
-            && let Some(entry) = order.get(row).and_then(|&i| listing.entries.get(i))
-        {
-            // A double click anywhere on a row opens it.
-            action = open_action(entry).or(action);
-        }
-        if cell_action.is_some() {
-            action = cell_action;
-        }
-        if let Some(i) = t.header_clicked {
-            self.click_column(FileSort::ALL[i]);
-        }
-        if let Some((row, _)) = t.clicked {
-            self.nav.click(row, egui::Modifiers::NONE);
-        }
-        focus_ring(ui, t.rect, self.nav.focused && !loading);
-        #[cfg(test)]
-        {
-            self.last_table = Some(t);
-        }
-        if let Some(RowAction::CopyPath(name)) = &action {
-            ui.ctx().copy_text(join(&self.shown, name));
-        } else if let Some(action) = action {
-            self.apply(id, action, out);
-        }
     }
 
     /// The buttons for the selected item: Open or View, Pull, Rename,
     /// Delete, and a menu with Copy path. Delete only asks.
-    fn action_bar(&mut self, ui: &mut Ui, busy: &Busy, visible: &[usize]) -> Option<RowAction> {
+    fn action_bar(
+        &mut self,
+        ui: &mut Ui,
+        busy: &Busy,
+        sorts: &[FileSort],
+        visible: &[usize],
+    ) -> Option<RowAction> {
         #[cfg(test)]
         {
             self.bar.clear();
@@ -1853,7 +1647,7 @@ impl FilesView {
             );
         });
         // What the table leaves out of a narrow panel, under the buttons.
-        let detail = dropped_text(&entry, visible, self.show_columns);
+        let detail = list::dropped_text(&entry, sorts, visible);
         if let Some(detail) = &detail {
             ui.add(
                 Label::new(RichText::new(detail).color(crate::theme::palette_of(ui).muted))
@@ -1870,8 +1664,10 @@ impl FilesView {
 }
 
 /// The keys and mouse buttons of one pass of the browser.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct BrowserKeys {
+    /// The list's own keys (select all, rename, delete, type-to-select).
+    list: keys::ListKeys,
     up: bool,
     back: bool,
     forward: bool,
@@ -1958,47 +1754,10 @@ fn open_action(entry: &FileEntry) -> Option<RowAction> {
     }
 }
 
-/// The order of two entries: folders first, then by `sort` (ties by name).
-/// Sorting by size compares files only: links and other items come before
-/// the files, by name, in either direction.
-fn compare_entries(a: &FileEntry, b: &FileEntry, sort: FileSort, descending: bool) -> Ordering {
-    let group = |e: &FileEntry| match (e.kind, sort) {
-        (FileKind::Dir, _) => 0,
-        (FileKind::File, FileSort::Size) => 2,
-        (_, FileSort::Size) => 1,
-        _ => 2,
-    };
-    let by_name = |a: &FileEntry, b: &FileEntry| {
-        a.display_name
-            .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    };
-    let main = match sort {
-        FileSort::Name => by_name(a, b),
-        FileSort::Size if a.kind == FileKind::File && b.kind == FileKind::File => {
-            a.size.cmp(&b.size)
-        }
-        FileSort::Size => Ordering::Equal,
-        FileSort::Modified => a.modified.cmp(&b.modified),
-        FileSort::Mode => a.mode.cmp(&b.mode),
-        FileSort::Owner => a.owner.cmp(&b.owner),
-        FileSort::Group => a.group.cmp(&b.group),
-        FileSort::Label => a.context.cmp(&b.context),
-    };
-    let main = if descending { main.reverse() } else { main };
-    group(a)
-        .cmp(&group(b))
-        .then(if group(a) == 0 && sort == FileSort::Size {
-            Ordering::Equal
-        } else {
-            main
-        })
-        .then_with(|| by_name(a, b))
-}
-
 enum RowAction {
     Open(String),
+    /// Open the folder above (the ".." row).
+    Up,
     /// Show the file's contents.
     View(String),
     Pull(String, FileKind),
@@ -2034,6 +1793,8 @@ struct NameEdit {
     error: bool,
     /// The name was made plain to fill the field.
     note: bool,
+    /// The last Enter held this name, which is already in the folder.
+    taken: Option<String>,
 }
 
 impl NameEdit {
@@ -2058,6 +1819,7 @@ impl NameEdit {
             return Some(NameAnswer::Cancel);
         }
         if enter {
+            self.taken = None;
             if !self.name.is_empty()
                 && (self.text == self.name
                     || self.text == aemu_core::sanitize_line(&self.name, false))
@@ -2223,181 +1985,11 @@ fn is_usable(entry: &FileEntry) -> bool {
     entry.exact && is_plain_name(&entry.name)
 }
 
-/// Paints a small glyph for the kind of item: a folder, a page, a link
-/// arrow, or a dot for anything else.
-fn kind_glyph(ui: &mut Ui, kind: FileKind) {
-    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 12.0), Sense::hover());
-    let p = crate::theme::palette_of(ui);
-    let painter = ui.painter();
-    let r = rect.shrink2(vec2(2.0, 1.0));
-    let stroke = Stroke::new(1.2, p.muted);
-    let what = match kind {
-        FileKind::Dir => {
-            let body = egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + 2.0), r.max);
-            let tab = egui::Rect::from_min_size(r.min, vec2(r.width() * 0.45, 3.0));
-            let fill = p.accent.gamma_multiply(0.85);
-            painter.rect_filled(tab, 1.0, fill);
-            painter.rect_filled(body, 1.5, fill);
-            "Folder"
-        }
-        FileKind::File => {
-            let page = egui::Rect::from_center_size(r.center(), vec2(r.height() * 0.8, r.height()));
-            painter.rect_stroke(page, 1.0, stroke, egui::StrokeKind::Inside);
-            "File"
-        }
-        FileKind::Symlink => {
-            let (a, b) = (r.left_bottom(), r.right_top());
-            let accent = Stroke::new(1.4, p.accent);
-            painter.line_segment([a, b], accent);
-            painter.line_segment([b, egui::pos2(b.x - 4.0, b.y)], accent);
-            painter.line_segment([b, egui::pos2(b.x, b.y + 4.0)], accent);
-            "Link"
-        }
-        FileKind::Other => {
-            painter.circle_filled(r.center(), 2.5, p.muted);
-            "Device, pipe or socket"
-        }
-    };
-    response.on_hover_text(what);
-}
-
-/// Fills one cell of an entry's row: the name (with its glyph, or the
-/// rename field), size, date, mode, owner, group or label. Returns an
-/// action from the rename field.
-/// The values of the selected item's columns the table leaves out (with
-/// Columns on), for the line under the bar: "-rw-r--r-- · root · root".
-fn dropped_text(entry: &FileEntry, visible: &[usize], all: bool) -> Option<String> {
-    let parts: Vec<String> = FileSort::ALL[..columns(all).len()]
-        .iter()
-        .filter(|s| **s != FileSort::Name && !visible.contains(&s.column()))
-        .map(|s| match s {
-            FileSort::Name => String::new(),
-            FileSort::Size => size_text(entry),
-            FileSort::Modified => truncate(&entry.modified, 24),
-            FileSort::Mode => truncate(&entry.mode, 12),
-            FileSort::Owner => truncate(&entry.owner, 32),
-            FileSort::Group => truncate(&entry.group, 32),
-            FileSort::Label => entry
-                .context
-                .as_deref()
-                .map_or_else(|| "—".to_owned(), |c| truncate(c, 80)),
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
-}
-
-fn entry_cell(
-    ui: &mut Ui,
-    entry: &FileEntry,
-    what: FileSort,
-    folder: &str,
-    busy: &Busy,
-    rename: &mut Option<NameEdit>,
-    (marks, hl): (&mut TextMarks, &Highlighter),
-) -> Option<RowAction> {
-    let p = crate::theme::palette_of(ui);
-    let plain_cell = |ui: &mut Ui, text: String, color: egui::Color32| {
-        ui.add(Label::new(RichText::new(text.clone()).color(color)).truncate())
-            .on_hover_text(text);
-    };
-    match what {
-        FileSort::Size => {
-            ui.label(mono(size_text(entry)));
-        }
-        FileSort::Modified => {
-            ui.add(Label::new(mono(truncate(&entry.modified, 24))).truncate());
-        }
-        FileSort::Mode => {
-            ui.add(Label::new(mono(truncate(&entry.mode, 12))).truncate());
-        }
-        FileSort::Owner => {
-            let owner = truncate(&entry.owner, 32);
-            let m = marks.of(hl, &owner);
-            ui.add(Label::new(marked_text(ui, &owner, &m, hl, false)).truncate())
-                .on_hover_text(owner);
-        }
-        FileSort::Group => plain_cell(ui, truncate(&entry.group, 32), p.text),
-        FileSort::Label => plain_cell(
-            ui,
-            entry
-                .context
-                .as_deref()
-                .map_or_else(|| "—".to_owned(), |c| truncate(c, 80)),
-            p.muted,
-        ),
-        FileSort::Name => {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            kind_glyph(ui, entry.kind);
-            if let Some(edit) = rename.as_mut().filter(|e| e.name == entry.name) {
-                // As high as the row: no vertical margin, no taller than it.
-                ui.spacing_mut().interact_size.y = ui.available_height();
-                let field = ui.add(
-                    TextEdit::singleline(&mut edit.text)
-                        .font(egui::TextStyle::Monospace)
-                        .char_limit(NAME_FIELD_LIMIT)
-                        .margin(egui::Margin::symmetric(4, 0))
-                        .desired_width(ui.available_width()),
-                );
-                if !edit.started {
-                    field.request_focus();
-                    edit.started = true;
-                }
-                let (enter, escape) =
-                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
-                let ended = field.lost_focus();
-                let answer = edit.finish(enter && ended, escape && ended, ended);
-                if answer.is_none() && enter && ended {
-                    field.request_focus();
-                }
-                match answer {
-                    Some(NameAnswer::Commit(new_name)) => {
-                        return Some(RowAction::RenameTo(new_name));
-                    }
-                    Some(NameAnswer::Cancel) => *rename = None,
-                    None => {}
-                }
-                return None;
-            }
-            if busy.is(&aemu_core::keys::pull(&join(folder, &entry.name)))
-                || busy.is(&file_op_key(folder, &entry.name))
-            {
-                ui.add(egui::Spinner::new().size(ui.available_height().min(14.0)));
-            }
-            let name = name_text(entry);
-            let color = if is_hidden(entry) {
-                p.text.lerp_to_gamma(p.muted, 0.6)
-            } else {
-                p.text
-            };
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let mut job = egui::text::LayoutJob::default();
-            let m = marks.of(hl, &name);
-            append_marked(&mut job, &name, &m, hl, &font, color);
-            let link = link_target_text(entry);
-            if let Some(target) = &link {
-                job.append(
-                    LINK_ARROW,
-                    0.0,
-                    egui::TextFormat::simple(font.clone(), p.muted),
-                );
-                let m = marks.of(hl, target);
-                append_marked(&mut job, target, &m, hl, &font, p.muted);
-            }
-            let hover = format!(
-                "{name}{}",
-                link.map(|t| format!("{LINK_ARROW}{t}")).unwrap_or_default()
-            );
-            ui.add(Label::new(job).truncate()).on_hover_text(hover);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn listing(names: &[&str]) -> DirListing {
+    pub(super) fn listing(names: &[&str]) -> DirListing {
         DirListing {
             entries: names
                 .iter()
@@ -2663,7 +2255,12 @@ mod tests {
         assert!(is_hidden(&e));
     }
 
-    fn entry(name: &str, kind: FileKind, size: Option<u64>, modified: &str) -> FileEntry {
+    pub(super) fn entry(
+        name: &str,
+        kind: FileKind,
+        size: Option<u64>,
+        modified: &str,
+    ) -> FileEntry {
         FileEntry {
             name: name.into(),
             display_name: name.into(),
@@ -2679,7 +2276,7 @@ mod tests {
         }
     }
 
-    fn mixed_view() -> FilesView {
+    pub(super) fn mixed_view() -> FilesView {
         let mut v = FilesView::default();
         v.go("d", "/sdcard".into(), &mut vec![]);
         v.set_listing(
@@ -2709,12 +2306,13 @@ mod tests {
         assert_eq!(v.shown_names(), ["alpha", "Zeta", "link", "a.log", "b.txt"]);
         v.click_column(FileSort::Modified);
         assert_eq!(v.shown_names(), ["Zeta", "alpha", "link", "a.log", "b.txt"]);
-        // The selection stays on its entry when the order changes.
-        v.nav.click(3, egui::Modifiers::NONE);
+        // The selection stays on its entry when the order changes (".."
+        // is row 0).
+        v.nav.click(4, egui::Modifiers::NONE);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
         v.click_column(FileSort::Name);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
-        assert_eq!(v.nav.selected, Some(2));
+        assert_eq!(v.nav.selected, Some(3));
     }
 
     #[test]
@@ -2762,11 +2360,15 @@ mod tests {
     }
 
     /// Draws the tab in a 700×600 window with `events`; returns the commands.
-    fn pass(ctx: &egui::Context, v: &mut FilesView, events: Vec<egui::Event>) -> Vec<Command> {
+    pub(super) fn pass(
+        ctx: &egui::Context,
+        v: &mut FilesView,
+        events: Vec<egui::Event>,
+    ) -> Vec<Command> {
         pass_with(ctx, v, 700.0, &Busy::default(), events)
     }
 
-    fn pass_with(
+    pub(super) fn pass_with(
         ctx: &egui::Context,
         v: &mut FilesView,
         width: f32,
@@ -2785,14 +2387,14 @@ mod tests {
         out
     }
 
-    fn click(ctx: &egui::Context, v: &mut FilesView, pos: egui::Pos2) -> Vec<Command> {
+    pub(super) fn click(ctx: &egui::Context, v: &mut FilesView, pos: egui::Pos2) -> Vec<Command> {
         let [press, release] = crate::panels::table::testing::click_at(pos);
         let mut out = pass(ctx, v, press);
         out.extend(pass(ctx, v, release));
         out
     }
 
-    fn settled(v: &mut FilesView) -> egui::Context {
+    pub(super) fn settled(v: &mut FilesView) -> egui::Context {
         let ctx = egui::Context::default();
         for _ in 0..3 {
             pass(&ctx, v, vec![]);
@@ -2803,7 +2405,7 @@ mod tests {
     #[test]
     fn the_files_table_has_a_header_and_its_columns_line_up() {
         let mut v = mixed_view();
-        v.show_columns = true;
+        v.set_all_columns(true);
         let ctx = egui::Context::default();
         for _ in 0..3 {
             pass_with(&ctx, &mut v, 1100.0, &Busy::default(), vec![]);
@@ -2817,21 +2419,21 @@ mod tests {
                 .filter(|(_, c, _)| *c == col)
                 .map(|(_, _, r)| (r.left(), r.right()))
                 .collect();
-            assert_eq!(xs.len(), 5, "column {col}: a cell per row");
+            assert_eq!(xs.len(), 6, "column {col}: a cell per row (.. too)");
             assert!(xs.iter().all(|x| *x == xs[0]), "column {col}: {xs:?}");
             assert_eq!(xs[0].0, t.header[col].left(), "title over its cells");
         }
-        // Without "Columns": name, size and date only.
-        v.show_columns = false;
+        // Without the optional columns: name, size, kind and date only.
+        v.set_all_columns(false);
         let _ctx = settled(&mut v);
-        assert_eq!(v.last_table.as_ref().expect("table").visible.len(), 3);
+        assert_eq!(v.last_table.as_ref().expect("table").visible.len(), 4);
     }
 
     #[test]
     fn the_files_columns_fit_narrow_panels() {
         for width in [300.0, 420.0, 700.0] {
             let mut v = mixed_view();
-            v.show_columns = true;
+            v.set_all_columns(true);
             let ctx = egui::Context::default();
             for _ in 0..3 {
                 pass_with(&ctx, &mut v, width, &Busy::default(), vec![]);
@@ -2868,11 +2470,13 @@ mod tests {
     #[test]
     fn the_bar_shows_what_a_narrow_table_leaves_out() {
         let mut v = mixed_view();
-        v.show_columns = true;
-        v.nav.click(3, egui::Modifiers::NONE);
+        v.set_all_columns(true);
+        // Row 4 is b.txt (".." first, folders first, then by name).
+        v.nav.click(4, egui::Modifiers::NONE);
         let entry = v.selected_entry().cloned().expect("b.txt");
-        // Name, size and date shown: mode, owner, group and label in the bar.
-        let text = dropped_text(&entry, &[0, 1, 2], true).expect("a line");
+        // Name, size, kind and date shown: the rest in the bar.
+        let all = FileSort::ALL;
+        let text = list::dropped_text(&entry, &all, &[0, 1, 2, 3]).expect("a line");
         assert_eq!(
             text,
             format!(
@@ -2883,8 +2487,21 @@ mod tests {
                 entry.context.clone().unwrap_or_else(|| "—".into())
             )
         );
-        assert_eq!(dropped_text(&entry, &[0, 1, 2, 3, 4, 5, 6], true), None);
-        assert_eq!(dropped_text(&entry, &[0, 1, 2], false), None, "Columns off");
+        assert_eq!(
+            list::dropped_text(&entry, &all, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            None
+        );
+        let base = v.shown_sorts()[..4].to_vec();
+        assert_eq!(
+            list::dropped_text(&entry, &base, &[0, 1, 2, 3]),
+            None,
+            "optional columns off"
+        );
+        assert_eq!(
+            list::dropped_text(&entry, &base, &[0, 1]).as_deref(),
+            Some("Text · 2026-12-15 10:02"),
+            "the kind is said too"
+        );
         // In a 420 pt panel the bar says it.
         let ctx = egui::Context::default();
         for _ in 0..3 {
@@ -2892,7 +2509,7 @@ mod tests {
         }
         let visible = v.last_table.as_ref().expect("table").visible.clone();
         assert!(visible.len() < COLUMNS.len());
-        assert_eq!(v.bar_detail, dropped_text(&entry, &visible, true));
+        assert_eq!(v.bar_detail, list::dropped_text(&entry, &all, &visible));
         assert!(v.bar_detail.is_some());
     }
 
@@ -2912,7 +2529,7 @@ mod tests {
     #[test]
     fn the_same_folder_listed_again_keeps_the_selection() {
         let mut v = mixed_view();
-        v.nav.click(3, egui::Modifiers::NONE);
+        v.nav.click(4, egui::Modifiers::NONE);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
         // Read again with one more file in front of it.
         let mut again = mixed_view().listing.expect("listing");
@@ -2939,7 +2556,7 @@ mod tests {
             pass_with(&ctx, &mut v, 700.0, &busy, vec![]);
         }
         let t = v.last_table.as_ref().expect("a table");
-        for row in [2, 3] {
+        for row in [3, 4] {
             let (cell, used) = t
                 .used
                 .iter()
@@ -2968,16 +2585,16 @@ mod tests {
         let mut v = mixed_view();
         let ctx = settled(&mut v);
         assert!(v.bar.is_empty(), "nothing selected: no buttons");
-        // Row 3 is b.txt (folders first, then by name).
+        // Row 4 is b.txt (".." first, folders first, then by name).
         let row = v
             .last_table
             .as_ref()
             .expect("table")
             .cells
             .iter()
-            .find(|(r, c, _)| *r == 3 && *c == FileSort::Modified.column())
+            .find(|(r, c, _)| *r == 4 && *c == FileSort::Modified.column())
             .map(|(_, _, rect)| *rect)
-            .expect("row 3");
+            .expect("row 4");
         click(&ctx, &mut v, row.center());
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
         pass(&ctx, &mut v, vec![]);
@@ -3001,7 +2618,10 @@ mod tests {
             matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/b.txt"),
             "only asks: {out:?}"
         );
-        assert_eq!(v.confirm_delete, Some(("b.txt".into(), FileKind::File)));
+        assert_eq!(
+            v.confirm_delete,
+            Some(vec![("b.txt".into(), FileKind::File)])
+        );
     }
 
     #[test]
@@ -3026,7 +2646,7 @@ mod tests {
     fn enter_and_double_click_open_the_row_on_show() {
         let mut v = mixed_view();
         let ctx = settled(&mut v);
-        v.nav.click(1, egui::Modifiers::NONE);
+        v.nav.click(2, egui::Modifiers::NONE);
         let enter = egui::Event::Key {
             key: egui::Key::Enter,
             physical_key: None,
@@ -3037,7 +2657,7 @@ mod tests {
         let out = pass(&ctx, &mut v, vec![enter]);
         assert!(
             matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard/Zeta"),
-            "the second row in the sorted order: {out:?}"
+            "the second entry in the sorted order: {out:?}"
         );
         let mut v = mixed_view();
         let ctx = settled(&mut v);
@@ -3047,9 +2667,9 @@ mod tests {
             .expect("table")
             .cells
             .iter()
-            .find(|(r, c, _)| *r == 2 && *c == FileSort::Size.column())
+            .find(|(r, c, _)| *r == 3 && *c == FileSort::Size.column())
             .map(|(_, _, rect)| *rect)
-            .expect("row 2");
+            .expect("row 3");
         let [press, release] = crate::panels::table::testing::click_at(row.center());
         let mut out = pass(&ctx, &mut v, press.clone());
         out.extend(pass(&ctx, &mut v, release.clone()));
@@ -3062,7 +2682,7 @@ mod tests {
         assert!(v.viewer.is_some());
     }
 
-    fn tools_of(out: &[Command]) -> Vec<&ToolCommand> {
+    pub(super) fn tools_of(out: &[Command]) -> Vec<&ToolCommand> {
         out.iter()
             .filter_map(|c| match c {
                 Command::Tool { cmd, .. } => Some(cmd),
@@ -3071,7 +2691,7 @@ mod tests {
             .collect()
     }
 
-    fn shown_view(names: &[&str]) -> FilesView {
+    pub(super) fn shown_view(names: &[&str]) -> FilesView {
         let mut v = FilesView::default();
         v.go("d", "/sdcard".into(), &mut vec![]);
         v.set_listing("/sdcard", listing(names));
@@ -3080,20 +2700,28 @@ mod tests {
 
     #[test]
     fn the_extra_columns_are_off_by_default() {
-        // The narrow panel stays clean: name, size and date.
-        assert!(!FilesView::default().show_columns);
-        assert_eq!(columns(false).len(), 3);
-        let titles: Vec<&str> = columns(true).iter().map(|c| c.title).collect();
+        // The narrow panel stays clean: name, size, kind and date.
+        assert_eq!(
+            FilesView::default().shown_sorts(),
+            [
+                FileSort::Name,
+                FileSort::Size,
+                FileSort::Kind,
+                FileSort::Modified
+            ]
+        );
+        let titles: Vec<&str> = COLUMNS.iter().map(|c| c.title).collect();
         assert_eq!(
             titles,
             [
                 "Name",
                 "Size",
+                "Kind",
                 "Modified",
-                "Mode",
+                "Permissions",
                 "Owner",
                 "Group",
-                "SELinux label"
+                "SELinux"
             ]
         );
         assert!(COLUMNS[FileSort::Size.column()].numeric);
@@ -3122,7 +2750,7 @@ mod tests {
             matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/a b"),
             "only the check of the place goes out: {out:?}"
         );
-        assert_eq!(v.confirm_delete, Some(("a b".into(), FileKind::File)));
+        assert_eq!(v.confirm_delete, Some(vec![("a b".into(), FileKind::File)]));
         // Moving to another folder drops the question.
         v.go("d", "/sdcard/x".into(), &mut out);
         assert!(v.confirm_delete.is_none());
@@ -3252,7 +2880,7 @@ mod tests {
         let mut v = FilesView::default();
         v.restore_ui(&kept("/sdcard/Download"));
         assert_eq!(v.sort, FileSort::Size);
-        assert!(v.descending && v.show_columns);
+        assert!(v.descending && FileSort::OPTIONAL.iter().all(|s| v.column_on(*s)));
         assert_eq!(v.ui_state().path.as_deref(), Some("/sdcard/Download"));
         let out = run(&mut v);
         assert!(
@@ -3575,7 +3203,7 @@ mod tests {
 
     /// One pass of the tab on `device`, `width` wide; returns the commands,
     /// the file picker asked for and every text drawn with its place.
-    fn drawn_pass(
+    pub(super) fn drawn_pass(
         ctx: &egui::Context,
         v: &mut FilesView,
         width: f32,
@@ -3610,13 +3238,13 @@ mod tests {
     }
 
     /// The texts drawn by one pass of the tab (700 wide, Research).
-    fn texts_of(ctx: &egui::Context, v: &mut FilesView) -> Vec<(String, egui::Rect)> {
+    pub(super) fn texts_of(ctx: &egui::Context, v: &mut FilesView) -> Vec<(String, egui::Rect)> {
         let busy = Busy::default();
         drawn_pass(ctx, v, 700.0, DeviceKind::Research, &busy, vec![]).2
     }
 
     /// Where `text` is drawn (panics when it isn't).
-    fn place_of(texts: &[(String, egui::Rect)], text: &str) -> egui::Rect {
+    pub(super) fn place_of(texts: &[(String, egui::Rect)], text: &str) -> egui::Rect {
         texts
             .iter()
             .find(|(t, _)| t == text)
@@ -3629,7 +3257,7 @@ mod tests {
 
     /// Clicks the text `text` of the tab; returns the commands and the
     /// picker asked for.
-    fn click_text(
+    pub(super) fn click_text(
         ctx: &egui::Context,
         v: &mut FilesView,
         text: &str,
@@ -3645,7 +3273,7 @@ mod tests {
     }
 
     /// A key pressed and released with `modifiers`.
-    fn key_with(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    pub(super) fn key_with(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
         let event = |pressed| egui::Event::Key {
             key,
             physical_key: None,
@@ -3657,7 +3285,7 @@ mod tests {
     }
 
     /// The folders asked for in `out`.
-    fn listed(out: &[Command]) -> Vec<&str> {
+    pub(super) fn listed(out: &[Command]) -> Vec<&str> {
         tools_of(out)
             .into_iter()
             .filter_map(|c| match c {
@@ -3877,8 +3505,9 @@ mod tests {
             v.status_parts(DeviceKind::Research),
             ["3 items", "Read as root"]
         );
-        v.nav.click(0, egui::Modifiers::NONE);
-        v.nav.click(1, egui::Modifiers::COMMAND);
+        // Rows 1 and 2 (".." is row 0).
+        v.nav.click(1, egui::Modifiers::NONE);
+        v.nav.click(2, egui::Modifiers::COMMAND);
         assert_eq!(
             v.status_parts(DeviceKind::Research),
             ["3 items", "2 selected, 2.0 MB", "Read as root"]
@@ -3892,7 +3521,7 @@ mod tests {
         );
         // Folders have no size: "M selected" alone.
         let mut v = mixed_view();
-        v.nav.click(0, egui::Modifiers::NONE);
+        v.nav.click(1, egui::Modifiers::NONE);
         assert_eq!(v.status_parts(DeviceKind::Research)[1], "1 selected");
         assert_eq!(status::items_text(1, 1), "1 item");
     }
@@ -3924,26 +3553,25 @@ mod tests {
     #[test]
     fn name_filter_hides_rows_but_not_dotdot() {
         let mut v = FilesView::default();
-        let mut l = listing(&["..", "alpha", "Beta.txt", "gamma.log"]);
-        l.entries[0].kind = FileKind::Dir;
+        let l = listing(&["alpha", "Beta.txt", "gamma.log"]);
         v.go("d", "/sdcard".into(), &mut vec![]);
         v.set_listing("/sdcard", l.clone());
         v.set_filter("BET");
-        assert_eq!(v.shown_names(), ["..", "Beta.txt"]);
-        assert_eq!(v.status_parts(DeviceKind::Research)[0], "2 of 4 items");
+        assert_eq!(v.row_names(), ["..", "Beta.txt"]);
+        assert_eq!(v.status_parts(DeviceKind::Research)[0], "1 of 3 items");
         v.set_filter("");
-        assert_eq!(v.shown_names().len(), 4);
+        assert_eq!(v.row_names().len(), 4);
         // Typed into the field.
         let ctx = settled(&mut v);
         ctx.memory_mut(|m| m.request_focus(filter_id("d")));
         pass(&ctx, &mut v, vec![]);
         pass(&ctx, &mut v, vec![egui::Event::Text("GAM".into())]);
-        assert_eq!(v.shown_names(), ["..", "gamma.log"]);
+        assert_eq!(v.row_names(), ["..", "gamma.log"]);
         // Another folder starts unfiltered.
         v.go("d", "/sdcard/x".into(), &mut vec![]);
         v.set_listing("/sdcard/x", l);
         assert!(v.filter.is_empty());
-        assert_eq!(v.shown_names().len(), 4);
+        assert_eq!(v.row_names().len(), 4);
     }
 
     #[test]
@@ -4002,7 +3630,8 @@ mod tests {
     }
 
     /// Until the row and folder menus come, the "⋯" button holds what left
-    /// the toolbar: New folder, Upload, Find, the extra columns and Compare.
+    /// the toolbar: New folder, Upload, Find and Compare (the extra columns
+    /// moved to the header's menu).
     #[test]
     fn folder_menu_keeps_the_moved_actions_reachable() {
         let mut v = mixed_view();
@@ -4023,11 +3652,8 @@ mod tests {
         pass(&ctx, &mut v, vec![]);
         let texts = texts_of(&ctx, &mut v);
         assert!(texts.iter().any(|(t, _)| t == "Modified in the last"));
-        click_text(&ctx, &mut v, "⋯");
-        click_text(&ctx, &mut v, "Show more columns");
-        assert!(v.show_columns);
-        // Compare acts on the selected file.
-        v.nav.click(3, egui::Modifiers::NONE);
+        // Compare acts on the selected file (row 4: ".." comes first).
+        v.nav.click(4, egui::Modifiers::NONE);
         pass(&ctx, &mut v, vec![]);
         click_text(&ctx, &mut v, "⋯");
         click_text(&ctx, &mut v, "Mark for Compare");

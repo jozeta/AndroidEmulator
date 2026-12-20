@@ -1440,7 +1440,9 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     } else if st.panel_visible && st.tools.files_browser_shows() {
         // The Files list shows: ⌘L edits its path and ⌘R reads the folder
         // again (plan decision 6); Library and Rotate stay on the toolbar.
-        ctx.input_mut(|i| shortcuts::take_except(i, crate::panels::files::BROWSER_KEYS))
+        // While the list has the keyboard, ⌘⌫ asks to delete (not Back).
+        let owned = crate::panels::files::owned_keys(st.tools.files.nav.focused);
+        ctx.input_mut(|i| shortcuts::take_except(i, owned))
     } else {
         ctx.input_mut(shortcuts::take)
     };
@@ -4211,6 +4213,8 @@ mod tests {
             egui::Event::Text("a".into()),
             alt_left,
             key(egui::Key::F5),
+            key(egui::Key::Delete),
+            key(egui::Key::Home),
         ];
         let (out, _) = pass_in(&ctx, &w, events, 1.3, wide, None);
         assert!(!reaches_device(&out), "{out:?}");
@@ -4231,6 +4235,33 @@ mod tests {
         let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Enter)], 1.6, wide, None);
         assert!(!reaches_device(&out), "{out:?}");
         assert_eq!(files_listed_in(&out), ["/dat"]);
+    }
+
+    /// ⌘⌫ is the window's Back, except while the Files list has the
+    /// keyboard: there it asks to delete the selected items (plan decision 6).
+    #[test]
+    fn cmd_backspace_in_the_files_list_asks_to_delete_not_back() {
+        let ctx = Context::default();
+        let (w, wide) = files_listed(&ctx);
+        // Row 1 is a.txt (".." is row 0).
+        lock(&w.state)
+            .tools
+            .files
+            .nav
+            .click(1, egui::Modifiers::NONE);
+        let events = command_key(egui::Key::Backspace, false);
+        let (out, _) = pass_in(&ctx, &w, events, 1.3, wide, None);
+        assert!(!reaches_device(&out), "not Back: {out:?}");
+        let asked = lock(&w.state).tools.files.confirm_delete.clone();
+        assert_eq!(
+            asked,
+            Some(vec![("a.txt".to_owned(), aemu_core::FileKind::File)])
+        );
+        // Without the list's keyboard it is Back again.
+        lock(&w.state).tools.files.nav.release();
+        let events = command_key(egui::Key::Backspace, false);
+        let (out, _) = pass_in(&ctx, &w, events, 1.4, wide, None);
+        assert!(reaches_device(&out), "Back: {out:?}");
     }
 
     #[test]

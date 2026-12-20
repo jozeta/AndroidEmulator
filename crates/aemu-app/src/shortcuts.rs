@@ -117,6 +117,18 @@ pub fn files_rows_for(mac: bool) -> Vec<(&'static str, String)> {
             }
             .to_owned(),
         ),
+        ("Select all", format!("{cmd}A")),
+        ("Jump to a name", "type its first letters".to_owned()),
+        ("Rename", "F2 · click the selected name again".to_owned()),
+        (
+            "Delete",
+            if mac {
+                "Delete · ⌘⌫"
+            } else {
+                "Delete · Ctrl+Backspace"
+            }
+            .to_owned(),
+        ),
         ("Leave the list", "Esc".to_owned()),
     ]
 }
@@ -509,6 +521,13 @@ mod tests {
         assert_eq!(keys(&win, "Up"), "Backspace");
         assert!(keys(&win, "Refresh").contains("Ctrl+R"));
         assert_eq!(keys(&win, "Edit path"), "Ctrl+L");
+        // The list's own keys (T20).
+        assert_eq!(keys(&mac, "Select all"), "⌘A");
+        assert_eq!(keys(&win, "Select all"), "Ctrl+A");
+        assert_eq!(keys(&mac, "Rename"), "F2 · click the selected name again");
+        assert_eq!(keys(&mac, "Delete"), "Delete · ⌘⌫");
+        assert_eq!(keys(&win, "Delete"), "Delete · Ctrl+Backspace");
+        assert_eq!(keys(&mac, "Jump to a name"), "type its first letters");
         assert_eq!(
             files_note_for(true),
             "While the Files list shows, ⌘L edits the path and ⌘R refreshes; elsewhere they open the Library and rotate."
