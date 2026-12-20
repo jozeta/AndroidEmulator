@@ -124,7 +124,7 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             let e = c.find(c.i + 2, "*/").map_or(n, |p| p + 2);
             c.emit(e, Role::Comment);
         } else if matches!(ch, b'\'' | b'"' | b'`') {
-            let e = quoted_end(&c, c.i, true, false, true);
+            let e = quoted_end(&c, c.i, c.len(), true, false, true);
             c.emit(e, Role::Str);
         } else if ch.is_ascii_digit() {
             let e = c.run(c.i, |x| is_word(x) || x == b'.');

@@ -30,7 +30,7 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             let e = c.line_end(c.i);
             c.emit(e, Role::Comment);
         } else if ch == b'"' {
-            let e = quoted_end(&c, c.i, false, true, false);
+            let e = quoted_end(&c, c.i, c.len(), false, true, false);
             c.emit(e, Role::Str);
             first = false;
         } else if c.starts("->") {

@@ -1,8 +1,9 @@
 //! Tokenizers for code and data formats, for the file viewer's colours.
 //!
 //! The text is untrusted file content: every scanner moves forward only,
-//! never indexes (`get` and the [`Cur`] helpers), pays for every byte it
-//! consumes from a [`Steps`] budget (past it the rest is plain), and
+//! never indexes (`get` and the [`Cur`] helpers), pays every byte it
+//! consumes or looks at from a [`Steps`] budget (past it the rest is
+//! plain; look-aheads take an explicit limit, normally the line end), and
 //! pushes spans that touch and cover the text in order on char
 //! boundaries. Nothing here logs or interprets the text.
 #![deny(clippy::indexing_slicing)]
@@ -15,12 +16,13 @@ mod smali;
 mod sql;
 
 use super::highlight::{Lang, Out, Role};
+use std::cell::Cell;
 
 /// The step budget of one tokenizer run. A run costs one step per byte
 /// consumed; the budget is [`STEPS_PER_BYTE`] per byte of text.
 pub(super) struct Steps {
-    left: usize,
-    exhausted: bool,
+    left: Cell<usize>,
+    exhausted: Cell<bool>,
 }
 
 /// Steps allowed per byte of text (plan decision 3).
@@ -33,26 +35,27 @@ impl Steps {
 
     pub(super) fn with_limit(left: usize) -> Self {
         Steps {
-            left,
-            exhausted: false,
+            left: Cell::new(left),
+            exhausted: Cell::new(false),
         }
     }
 
     /// Pays `n` steps; false (and spent) when the budget is short.
-    fn spend(&mut self, n: usize) -> bool {
-        if n > self.left {
-            self.left = 0;
-            self.exhausted = true;
+    fn spend(&self, n: usize) -> bool {
+        let left = self.left.get();
+        if n > left {
+            self.left.set(0);
+            self.exhausted.set(true);
             false
         } else {
-            self.left -= n;
+            self.left.set(left - n);
             true
         }
     }
 
     /// Whether a tokenizer ran out and left the rest plain.
     pub(super) fn exhausted(&self) -> bool {
-        self.exhausted
+        self.exhausted.get()
     }
 }
 
@@ -84,7 +87,7 @@ pub(super) struct Cur<'a> {
     pub b: &'a [u8],
     pub i: usize,
     out: &'a mut Out,
-    steps: &'a mut Steps,
+    steps: &'a Steps,
 }
 
 impl<'a> Cur<'a> {
@@ -94,7 +97,7 @@ impl<'a> Cur<'a> {
             b: t.as_bytes(),
             i: 0,
             out,
-            steps,
+            steps: &*steps,
         }
     }
 
@@ -127,32 +130,65 @@ impl<'a> Cur<'a> {
             .is_some_and(|r| r.starts_with(pat.as_bytes()))
     }
 
+    /// Pays for `n` bytes looked at.
+    fn pay(&self, n: usize) -> bool {
+        self.steps.spend(n)
+    }
+
     /// Where `pat` next starts at or after `from`.
     pub fn find(&self, from: usize, pat: &str) -> Option<usize> {
+        self.find_to(from, self.len(), pat)
+    }
+
+    /// Where `pat` next starts at or after `from` and ends by `limit`.
+    /// Every byte looked at is paid for; with the budget gone nothing is
+    /// found (the next colour makes the rest plain).
+    pub fn find_to(&self, from: usize, limit: usize, pat: &str) -> Option<usize> {
         let p = pat.as_bytes();
         if p.is_empty() {
             return None;
         }
-        let rest = self.b.get(from..)?;
-        rest.windows(p.len()).position(|w| w == p).map(|k| k + from)
+        let rest = self.b.get(from..limit.min(self.len()))?;
+        let found = rest.windows(p.len()).position(|w| w == p);
+        let looked = found.map_or(rest.len(), |k| k + p.len());
+        if !self.pay(looked) {
+            return None;
+        }
+        found.map(|k| k + from)
     }
 
     /// The end of the line holding `from` (its `\n`, or the text end).
     pub fn line_end(&self, from: usize) -> usize {
-        self.b
+        let end = self
+            .b
             .get(from..)
             .and_then(|r| r.iter().position(|&x| x == b'\n'))
-            .map_or(self.len(), |k| k + from)
+            .map_or(self.len(), |k| k + from);
+        // Past the budget the line is taken as ending here; the next
+        // colour makes the rest plain.
+        if self.pay(end.saturating_sub(from)) {
+            end
+        } else {
+            from
+        }
     }
 
     /// The end of the run of bytes from `from` that satisfy `f`. `f` must
     /// hold for every byte of 0x80 and up, so a run never ends inside a
     /// character.
     pub fn run(&self, from: usize, f: impl Fn(u8) -> bool) -> usize {
-        self.b
-            .get(from..)
-            .and_then(|r| r.iter().position(|&x| !f(x)))
-            .map_or(self.len(), |k| k + from)
+        self.run_to(from, self.len(), f)
+    }
+
+    /// Like [`Cur::run`], looking no further than `limit`. Every byte
+    /// looked at is paid for; with the budget gone the run is empty.
+    pub fn run_to(&self, from: usize, limit: usize, f: impl Fn(u8) -> bool) -> usize {
+        let limit = limit.min(self.len());
+        let Some(rest) = self.b.get(from..limit) else {
+            return from;
+        };
+        let end = rest.iter().position(|&x| !f(x)).map_or(limit, |k| k + from);
+        if self.pay(end - from) { end } else { from }
     }
 
     /// The bytes `a..b` (empty when out of range).
@@ -226,12 +262,30 @@ pub(super) fn is_number(w: &[u8]) -> bool {
 pub(super) fn quoted_end(
     c: &Cur,
     from: usize,
+    limit: usize,
+    multiline: bool,
+    backslash: bool,
+    doubled: bool,
+) -> usize {
+    let n = limit.min(c.len());
+    let end = quoted_scan(c, from, n, multiline, backslash, doubled);
+    // `end` can be one past the limit after a backslash.
+    if c.pay(end.min(n).saturating_sub(from)) {
+        end
+    } else {
+        from + 1
+    }
+}
+
+fn quoted_scan(
+    c: &Cur,
+    from: usize,
+    n: usize,
     multiline: bool,
     backslash: bool,
     doubled: bool,
 ) -> usize {
     let q = c.at(from);
-    let n = c.len();
     let mut j = from + 1;
     while j < n {
         let x = c.at(j);

@@ -47,7 +47,7 @@ fn yaml_gap(c: &Cur, k: usize, le: usize) -> bool {
 }
 
 fn yaml_line(c: &mut Cur, le: usize) {
-    let p = c.run(c.i, is_blank).min(le);
+    let p = c.run_to(c.i, le, is_blank);
     let at_start = p == c.i;
     c.put(p, Role::Plain);
     if c.i >= le {
@@ -63,7 +63,7 @@ fn yaml_line(c: &mut Cur, le: usize) {
     // List markers: `- `, also nested (`- - a`).
     while c.i < le && c.cur() == b'-' && yaml_gap(c, c.i + 1, le) {
         c.put(c.i + 1, Role::Punct);
-        let b = c.run(c.i, is_blank).min(le);
+        let b = c.run_to(c.i, le, is_blank);
         c.put(b, Role::Plain);
     }
     // `key:` when a colon followed by a blank (or the line's end) comes
@@ -80,22 +80,22 @@ fn yaml_line(c: &mut Cur, le: usize) {
     while c.i < le {
         let ch = c.cur();
         if is_blank(ch) {
-            let b = c.run(c.i, is_blank).min(le);
+            let b = c.run_to(c.i, le, is_blank);
             c.put(b, Role::Plain);
         } else if ch == b'#' && (c.i == start || is_blank(c.prev())) {
             c.put(le, Role::Comment);
         } else if ch == b'"' || ch == b'\'' {
-            let e = quoted_end(c, c.i, false, ch == b'"', ch == b'\'').min(le);
+            let e = quoted_end(c, c.i, le, false, ch == b'"', ch == b'\'');
             c.put(e, Role::Str);
         } else if matches!(ch, b'&' | b'*' | b'!') && !yaml_gap(c, c.i + 1, le) {
-            let e = c.run(c.i, |x| !is_blank(x)).min(le);
+            let e = c.run_to(c.i, le, |x| !is_blank(x));
             c.put(e, Role::Special);
         } else if matches!(ch, b'[' | b']' | b'{' | b'}' | b',' | b'|' | b'>') {
             c.put(c.i + 1, Role::Punct);
         } else {
-            let e = c
-                .run(c.i, |x| !is_blank(x) && !matches!(x, b',' | b']' | b'}'))
-                .min(le);
+            let e = c.run_to(c.i, le, |x| {
+                !is_blank(x) && !matches!(x, b',' | b']' | b'}')
+            });
             let e = e.max(c.i + 1);
             let role = scalar_role(c.slice(c.i, e));
             c.put(e, role);
@@ -108,7 +108,7 @@ fn yaml_key_colon(c: &Cur, le: usize) -> Option<usize> {
     let q = c.cur();
     let mut k = c.i;
     if q == b'"' || q == b'\'' {
-        k = quoted_end(c, c.i, false, q == b'"', q == b'\'');
+        k = quoted_end(c, c.i, le, false, q == b'"', q == b'\'');
         if c.at(k.checked_sub(1)?) != q || k <= c.i + 1 {
             return None;
         }
@@ -130,7 +130,7 @@ fn yaml_key_colon(c: &Cur, le: usize) -> Option<usize> {
 pub(super) fn ini(text: &str, out: &mut Out, steps: &mut Steps) {
     let mut c = Cur::new(text, out, steps);
     each_line(&mut c, |c, le| {
-        let p = c.run(c.i, is_blank).min(le);
+        let p = c.run_to(c.i, le, is_blank);
         c.put(p, Role::Plain);
         if c.i >= le {
             return;
@@ -138,11 +138,11 @@ pub(super) fn ini(text: &str, out: &mut Out, steps: &mut Steps) {
         match c.cur() {
             b';' | b'#' => c.put(le, Role::Comment),
             b'[' => {
-                let e = c.run(c.i, |x| x != b']').min(le);
+                let e = c.run_to(c.i, le, |x| x != b']');
                 c.put((e + 1).min(le), Role::Tag);
             }
             _ => {
-                let eq = c.run(c.i, |x| x != b'=' && x != b':').min(le);
+                let eq = c.run_to(c.i, le, |x| x != b'=' && x != b':');
                 if eq >= le || eq == c.i {
                     return;
                 }
@@ -153,7 +153,7 @@ pub(super) fn ini(text: &str, out: &mut Out, steps: &mut Steps) {
                 c.put(key_end, Role::Key);
                 c.put(eq, Role::Plain);
                 c.put(eq + 1, Role::Punct);
-                let v = c.run(c.i, is_blank).min(le);
+                let v = c.run_to(c.i, le, is_blank);
                 c.put(v, Role::Plain);
                 let mut end = le;
                 while end > c.i && is_space(c.at(end - 1)) {
@@ -174,7 +174,7 @@ pub(super) fn markdown(text: &str, out: &mut Out, steps: &mut Steps) {
     let mut c = Cur::new(text, out, steps);
     let mut fence: Option<u8> = None;
     each_line(&mut c, |c, le| {
-        let p = c.run(c.i, is_blank).min(le);
+        let p = c.run_to(c.i, le, is_blank);
         let ch = c.at(p);
         let is_fence =
             (ch == b'`' || ch == b'~') && c.at(p + 1) == ch && c.at(p + 2) == ch && p + 2 < le;
@@ -194,7 +194,7 @@ pub(super) fn markdown(text: &str, out: &mut Out, steps: &mut Steps) {
         }
         c.put(p, Role::Plain);
         if ch == b'#' {
-            let hashes = c.run(c.i, |x| x == b'#');
+            let hashes = c.run_to(c.i, le, |x| x == b'#');
             if hashes - c.i <= 6 && (hashes >= le || is_blank(c.at(hashes))) {
                 c.put(le, Role::Keyword);
                 return;
@@ -204,7 +204,7 @@ pub(super) fn markdown(text: &str, out: &mut Out, steps: &mut Steps) {
             b'>' => Some(c.i + 1),
             b'-' | b'*' | b'+' if yaml_gap(c, c.i + 1, le) => Some(c.i + 1),
             b'0'..=b'9' => {
-                let d = c.run(c.i, |x| x.is_ascii_digit());
+                let d = c.run_to(c.i, le, |x| x.is_ascii_digit());
                 (c.at(d) == b'.' && yaml_gap(c, d + 1, le)).then_some(d + 1)
             }
             _ => None,
@@ -214,12 +214,12 @@ pub(super) fn markdown(text: &str, out: &mut Out, steps: &mut Steps) {
         }
         // Inline code: from a backtick to the next one on the line.
         while c.i < le {
-            let tick = c.run(c.i, |x| x != b'`').min(le);
+            let tick = c.run_to(c.i, le, |x| x != b'`');
             c.put(tick, Role::Plain);
             if c.i >= le {
                 break;
             }
-            let close = c.run(c.i + 1, |x| x != b'`').min(le);
+            let close = c.run_to(c.i + 1, le, |x| x != b'`');
             if close >= le {
                 c.put(le, Role::Plain);
             } else {

@@ -40,7 +40,7 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             continue;
         }
         if ch == b'"' || ch == b'\'' {
-            let e = quoted_end(&c, c.i, false, true, false);
+            let e = quoted_end(&c, c.i, c.len(), false, true, false);
             c.emit(e, Role::Str);
             continue;
         }

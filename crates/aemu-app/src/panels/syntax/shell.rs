@@ -50,13 +50,14 @@ pub(super) fn scan(text: &str, out: &mut Out, steps: &mut Steps) {
             let e = c.find(c.i + 1, "'").map_or(n, |p| p + 1);
             c.emit(e, Role::Str);
         } else if ch == b'"' {
-            let e = quoted_end(&c, c.i, true, true, false);
+            let e = quoted_end(&c, c.i, c.len(), true, true, false);
             c.emit(e, Role::Str);
         } else if ch == b'$' {
             let next = c.at(c.i + 1);
             if next == b'{' {
-                let e = c.find(c.i + 2, "}").map_or(c.line_end(c.i), |p| p + 1);
-                c.emit(e.min(c.line_end(c.i)), Role::Type);
+                let le = c.line_end(c.i);
+                let e = c.find_to(c.i + 2, le, "}").map_or(le, |p| p + 1);
+                c.emit(e, Role::Type);
             } else if is_word(next) && next < 0x80 {
                 let e = c.run(c.i + 1, is_word);
                 c.emit(e, Role::Type);

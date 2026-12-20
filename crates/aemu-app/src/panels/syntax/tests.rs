@@ -317,3 +317,113 @@ fn random_text_never_panics() {
         }
     }
 }
+
+/// `spans_capped` over `text` at a 1 MiB cap: covers the text and finishes
+/// well under a second.
+fn linear(text: &str, lang: Lang) {
+    let started = std::time::Instant::now();
+    let (s, _) = spans_capped(text, lang, 1 << 20);
+    let took = started.elapsed();
+    covers(text, &s);
+    assert!(took.as_secs_f64() < 1.0, "{lang:?} took {took:?}");
+}
+
+#[test]
+fn large_markdown_backticks_linear() {
+    linear(&"a`\n".repeat(170_000), Lang::Markdown);
+    linear(&"a\n".repeat(260_000), Lang::Markdown);
+    linear(
+        &("a\n".repeat(130_000) + &"a`\n".repeat(85_000)),
+        Lang::Markdown,
+    );
+}
+
+#[test]
+fn large_ini_lines_linear() {
+    linear(&"abc\n".repeat(130_000), Lang::Ini);
+    linear(&"[abc\n".repeat(104_000), Lang::Ini);
+}
+
+#[test]
+fn large_yaml_spaceless_linear() {
+    linear(&"abcdefgh\n".repeat(58_000), Lang::Yaml);
+    linear(&"&abcdefg\n".repeat(58_000), Lang::Yaml);
+    linear(&"- abcdef\n".repeat(58_000), Lang::Yaml);
+}
+
+#[test]
+fn repeated_shell_brace_linear() {
+    linear(&"${a\n".repeat(130_000), Lang::Shell);
+    linear(&"${a ".repeat(130_000), Lang::Shell);
+}
+
+#[test]
+fn large_input_stays_linear_in_every_language() {
+    let pieces = [
+        "/*", "\"", "'", "`", "${", "\"\"\"", "--", "#", "{", "[", "a ", "\n", "L", ".m ", ":",
+    ];
+    for lang in Lang::ALL {
+        for piece in pieces {
+            linear(&piece.repeat(1 << 18), lang);
+        }
+    }
+}
+
+#[test]
+fn budget_trips_on_lookahead_heavy_input() {
+    // Each line costs 3 steps to consume; looking ahead is paid too, so a
+    // budget of exactly the consumed bytes runs out and the rest is plain.
+    let text = "a`\n".repeat(1000);
+    let mut out = Out::default();
+    let mut steps = Steps::with_limit(text.len());
+    tokenize(&text, Lang::Markdown, &mut out, &mut steps);
+    assert!(steps.exhausted());
+    let s = out.into_spans();
+    covers(&text, &s);
+    assert_eq!(s.last().unwrap().1, Role::Plain);
+    // The real budget (4 per byte) is enough for the same text.
+    let (_, cut) = spans_capped(&text, Lang::Markdown, usize::MAX);
+    assert!(!cut);
+}
+
+#[test]
+fn realistic_text_is_not_cut_by_the_budget() {
+    let samples = [
+        (
+            Lang::JavaScript,
+            "const a = `x${b}y`; // c\nfunction f(x) { return \"s\" + 1.5; }\n",
+        ),
+        (
+            Lang::Java,
+            "@Override public int f() { /* c */ return 'a'; }\n",
+        ),
+        (
+            Lang::Css,
+            "a, b > c { color: #fff; margin: 0 10px !important }\n@media print { p { x: \"y\" } }\n",
+        ),
+        (Lang::Sql, "SELECT a, 'it''s' FROM t WHERE x = 1 -- c\n"),
+        (Lang::Shell, "if [ -n \"$X\" ]; then echo ${Y} $1 # c\nfi\n"),
+        (
+            Lang::Yaml,
+            "name: \"x\" # c\n- a: [1, 2, true]\n  b: &anc 'q'\n",
+        ),
+        (
+            Lang::Ini,
+            "[core]\nname = \"x\"\n; c\nn=12\nkey: value here\n",
+        ),
+        (
+            Lang::Markdown,
+            "# Title\nuse `x` and `y` here\n> quote\n- item\n```\ncode\n```\n",
+        ),
+        (
+            Lang::Smali,
+            ".method public foo()V\n    const-string v0, \"hi\" # c\n    invoke-virtual {v0}, Ljava/lang/String;->length()I\n",
+        ),
+    ];
+    for (lang, sample) in samples {
+        let text = sample.repeat(500);
+        let (s, cut) = spans_capped(&text, lang, usize::MAX);
+        covers(&text, &s);
+        assert!(!cut, "{lang:?}");
+    }
+}

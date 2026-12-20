@@ -329,7 +329,7 @@ pub(super) fn scan(text: &str, cfg: &CLike, out: &mut Out, steps: &mut Steps) {
             } else if cfg.template && ch == b'`' {
                 template(&mut c);
             } else {
-                let e = quoted_end(&c, c.i, false, true, false);
+                let e = quoted_end(&c, c.i, c.len(), false, true, false);
                 c.emit(e, Role::Str);
             }
         } else if cfg.annotations && ch == b'@' && is_word_start(c.at(c.i + 1)) {
