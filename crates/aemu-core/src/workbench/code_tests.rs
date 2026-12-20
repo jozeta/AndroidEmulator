@@ -1011,11 +1011,21 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// The one process-wide capture (the requests run on blocking threads, so
+/// it must be global); any test that needs the log shares it.
+fn captured_log() -> Arc<Mutex<String>> {
+    static LOG: std::sync::OnceLock<Arc<Mutex<String>>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(String::new()));
+        let _ = tracing::subscriber::set_global_default(Capture(Arc::clone(&log)));
+        log
+    })
+    .clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_logged_from_results() {
-    let log = Arc::new(Mutex::new(String::new()));
-    // Global: the requests run on blocking threads. No other test sets one.
-    tracing::subscriber::set_global_default(Capture(Arc::clone(&log))).unwrap();
+    let log = captured_log();
     let env = env();
     let (id, _) = open(&env, &app_apk(&[]), 1).await;
     let secrets = CodeSearch {
@@ -1067,5 +1077,259 @@ async fn manifest_and_resources_answer_without_those_files() {
         3,
     )
     .await;
-    assert!(matches!(u, WorkbenchUpdate::Resources(rows) if rows.is_empty()));
+    assert!(
+        matches!(u, WorkbenchUpdate::Resources { rows, total: 0, cut: false, .. } if rows.is_empty())
+    );
+}
+
+// ---- fix round 1: load order ----
+
+/// A DEX defining `Lcom/evil/Payload;` with one method named `method`.
+fn payload_dex(method: &str) -> Vec<u8> {
+    let mut b = B::default();
+    let m = b.m("Lcom/evil/Payload;", method, "V", &[]);
+    b.class("Lcom/evil/Payload;", vec![(m, vec![])]);
+    b.bytes()
+}
+
+fn one_class_dex(desc: &str) -> Vec<u8> {
+    let mut b = B::default();
+    let m = b.m(desc, "go", "V", &[]);
+    b.class(desc, vec![(m, vec![])]);
+    b.bytes()
+}
+
+async fn packages_of(env: &Env, id: WorkbenchId, request: u64) -> Vec<String> {
+    match ask(env, WorkbenchCommand::Packages { id, request }, request).await {
+        WorkbenchUpdate::Packages { packages, .. } => packages.into_iter().map(|p| p.0).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn summary_of(env: &Env, id: WorkbenchId, request: u64) -> WorkbenchSummary {
+    match ask(env, WorkbenchCommand::Summary { id, request }, request).await {
+        WorkbenchUpdate::Summary(s) => s,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn decoy_dex_earlier_in_zip_does_not_win() {
+    let env = env();
+    // Central-directory order puts both decoys first.
+    let apk = zip_bytes(&[
+        ("assets/decoy.dex", &payload_dex("fromAssets")),
+        ("classes2.dex", &payload_dex("fromSecond")),
+        ("classes.dex", &payload_dex("fromFirst")),
+    ]);
+    let (id, _) = open(&env, &apk, 1).await;
+    let t = code(
+        &env,
+        class_view(id, "Lcom/evil/Payload;", CodeView::Smali, 2),
+        2,
+    )
+    .await;
+    assert!(t.text.contains("fromFirst"), "{}", t.text);
+    assert!(!t.text.contains("fromSecond"));
+    assert!(!t.text.contains("fromAssets"));
+    let rows = match ask(
+        &env,
+        WorkbenchCommand::Classes {
+            id,
+            package: "com.evil".into(),
+            from: 0,
+            n: 10,
+            request: 3,
+        },
+        3,
+    )
+    .await
+    {
+        WorkbenchUpdate::Classes(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    // One row per definition; the loaded one is first.
+    assert!(rows[0].dex.ends_with("!/classes.dex"), "{}", rows[0].dex);
+    assert!(rows.iter().all(|r| !r.dex.contains("assets/")));
+}
+
+#[tokio::test]
+async fn assets_dex_not_in_class_index() {
+    let env = env();
+    let apk = zip_bytes(&[
+        ("assets/hidden.dex", &one_class_dex("Lcom/hidden/X;")),
+        ("classes.dex", &one_class_dex("Lcom/shown/Y;")),
+    ]);
+    let (id, label) = open(&env, &apk, 1).await;
+    assert_eq!(
+        packages_of(&env, id, 2).await,
+        vec!["com.shown".to_string()]
+    );
+    let u = ask(
+        &env,
+        class_view(id, "Lcom/hidden/X;", CodeView::Smali, 3),
+        3,
+    )
+    .await;
+    assert_eq!(failed_title(&u), "That class isn't in this app");
+    let sum = summary_of(&env, id, 4).await;
+    assert_eq!(sum.dex_files, 1);
+    assert_eq!(sum.classes, 1);
+    assert_eq!(sum.not_loaded, vec![format!("{label}!/assets/hidden.dex")]);
+    // Still openable as an entry.
+    let u = ask(
+        &env,
+        WorkbenchCommand::HexOpen {
+            id,
+            entry: entry_key(&label, "assets/hidden.dex"),
+            request: 5,
+        },
+        5,
+    )
+    .await;
+    assert!(matches!(u, WorkbenchUpdate::EntryReady { .. }), "{u:?}");
+}
+
+#[tokio::test]
+async fn classes_numbering_stops_at_gap() {
+    let env = env();
+    let apk = zip_bytes(&[
+        ("classes.dex", &one_class_dex("Lcom/one/A;")),
+        ("classes3.dex", &one_class_dex("Lcom/three/C;")),
+    ]);
+    let (id, label) = open(&env, &apk, 1).await;
+    assert_eq!(packages_of(&env, id, 2).await, vec!["com.one".to_string()]);
+    let sum = summary_of(&env, id, 3).await;
+    assert_eq!(sum.dex_files, 1);
+    assert_eq!(sum.not_loaded, vec![format!("{label}!/classes3.dex")]);
+}
+
+// ---- fix round 1: memory ----
+
+#[tokio::test]
+async fn budget_shared_across_workbenches() {
+    let env = env();
+    let apk = app_apk(&[]);
+    let (a, _) = open(&env, &apk, 1).await;
+    let (b, _) = open(&env, &apk, 2).await;
+    let sa = session(&env.core, a).unwrap();
+    let sb = session(&env.core, b).unwrap();
+    code::dex_weights(&sa);
+    code::dex_weights(&sb);
+    let (ra, rb) = (code::resident_bytes(&sa), code::resident_bytes(&sb));
+    assert!(ra > 0 && rb > 0);
+    // Both sessions' models count against the one budget.
+    let used = budget_used(&env.core);
+    assert!(used >= ra + rb, "{used} < {ra} + {rb}");
+    // Full: a new reservation evicts the least recently used model first,
+    // which is the other workbench's.
+    set_budget_cap(&env.core, used);
+    let held = code::reserve(&sb, 1).unwrap();
+    assert!(code::resident_bytes(&sa) < ra);
+    assert_eq!(code::resident_bytes(&sb), rb);
+    drop(held);
+    // Past everything: refused.
+    let e = code::reserve(&sb, used * 10).err().unwrap();
+    assert_eq!(
+        e.title,
+        "Not enough memory for this: close another workbench and try again."
+    );
+    set_budget_cap(&env.core, 1 << 10);
+    let u = search(&env, a, text_search("hello", false), 3).await;
+    assert_eq!(
+        failed_title(&u),
+        "Not enough memory for this: close another workbench and try again."
+    );
+}
+
+#[tokio::test]
+async fn xref_refused_over_256_mib_input() {
+    assert_eq!(MAX_XREF_INPUT, 256 << 20);
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let s = session(&env.core, id).unwrap();
+    // The app's DEX files state more than the (lowered) cap.
+    code::set_xref_input_cap(&s, 64);
+    let u = ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target: aemu_apk::XrefTarget::Method(VERIFY.into()),
+            request: 2,
+        },
+        2,
+    )
+    .await;
+    assert_eq!(
+        failed_title(&u),
+        "This app's code is too large for Find uses"
+    );
+    assert_eq!(code::dex_loads(&s), 0, "refused before reading any DEX");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_during_build_keeps_reservation_until_it_ends() {
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[]), 1).await;
+    let base = budget_used(&env.core);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let hook_gate = Arc::clone(&gate);
+    let entered_tx = Mutex::new(entered_tx);
+    set_build_hook(
+        &env.core,
+        Some(Arc::new(move |_: &str| {
+            let _ = entered_tx.lock().unwrap().send(());
+            hook_gate.wait();
+        })),
+    );
+    let core = env.core.clone();
+    let build = tokio::spawn(async move {
+        run(
+            &core,
+            WorkbenchCommand::Search {
+                id,
+                search: text_search("hello", false),
+                request: 2,
+            },
+        )
+        .await;
+    });
+    entered_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    let during = budget_used(&env.core);
+    assert!(during > base, "the build reserved its estimate");
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    // Closed, but the build still runs: its reservation stays.
+    assert!(budget_used(&env.core) >= during - base);
+    set_build_hook(&env.core, None);
+    gate.wait();
+    let _ = build.await;
+    // The build ended: everything it and the session held is free.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while budget_used(&env.core) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(budget_used(&env.core), 0);
+}
+
+#[tokio::test]
+async fn imports_show_needed_libraries_when_symbols_unreadable() {
+    let env = env();
+    let spec = testelf::Spec {
+        dynsyms: vec![testelf::TSym::import("strlen")],
+        needed: vec!["libc.so".into()],
+        section_headers: false,
+        hash: testelf::Hash::None,
+        ..testelf::Spec::default()
+    };
+    let so = testelf::build(&spec).bytes;
+    let apk = zip_bytes(&[
+        ("classes.dex", &main_dex(&[])),
+        ("lib/arm64-v8a/libbar.so", &so),
+    ]);
+    let (id, label) = open(&env, &apk, 1).await;
+    let key = entry_key(&label, "lib/arm64-v8a/libbar.so");
+    let rows = native_rows(&env, id, &key, NativeViewKind::Imports, 0, 10, 2).await;
+    assert!(rows.unreadable, "the symbols are said to be unreadable");
+    assert!(rows.rows.iter().any(|r| r.name == "libc.so"), "{rows:?}");
 }

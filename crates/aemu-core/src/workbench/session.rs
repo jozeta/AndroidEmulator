@@ -422,6 +422,56 @@ impl Session {
             .collect()
     }
 
+    /// The DEX files Android loads, in its order: each APK in the session's
+    /// order (base first), and in each `classes.dex`, then `classes2.dex`,
+    /// `classes3.dex` … by number, stopping at the first number missing (as
+    /// ART does). Each with its row, place (`<label>!/<name>`, raw) and
+    /// exact key. Entries found only by their DEX magic are never here.
+    pub(crate) fn loaded_dex_rows(&self) -> Vec<(usize, String, String)> {
+        let mut named: HashMap<(u32, &str), usize> = HashMap::new();
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.utf8 && aemu_apk::is_dex_name(&r.name) {
+                named.entry((r.apk, &r.name)).or_insert(i);
+            }
+        }
+        let mut out = Vec::new();
+        for (a, apk) in self.apks.iter().enumerate() {
+            let Ok(a) = u32::try_from(a) else { break };
+            for n in 1..=aemu_apk::MAX_DEX_FILES {
+                let name = if n == 1 {
+                    "classes.dex".to_string()
+                } else {
+                    format!("classes{n}.dex")
+                };
+                let Some(&row) = named.get(&(a, name.as_str())) else {
+                    break;
+                };
+                let Some(r) = self.rows.get(row) else { break };
+                out.push((
+                    row,
+                    format!("{}!/{name}", apk.label),
+                    Self::key(&apk.label, r, row),
+                ));
+            }
+        }
+        out
+    }
+
+    /// The places (raw) of DEX entries Android doesn't load: found by their
+    /// magic, or named `classesN.dex` past a gap in the numbers.
+    pub(crate) fn unloaded_dex_places(&self) -> Vec<String> {
+        let loaded: std::collections::HashSet<usize> = self
+            .loaded_dex_rows()
+            .into_iter()
+            .map(|(r, _, _)| r)
+            .collect();
+        self.dex_rows()
+            .into_iter()
+            .filter(|(r, _, _)| !loaded.contains(r))
+            .map(|(_, place, _)| place)
+            .collect()
+    }
+
     /// Whether Close or quit closed the session.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)

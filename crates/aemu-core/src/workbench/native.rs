@@ -16,7 +16,8 @@
 //!   text it returns (instructions, notes, names) is made plain.
 #![deny(clippy::indexing_slicing)]
 
-use super::code::{CodeState, ensure, guarded, lock, on_session, plain};
+use super::code::{Build, CodeState, ensure, guarded, lock, on_session, plain, reserve};
+use super::memory::Reservation;
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate, entry_key};
 use crate::state::{SharedCore, uerr};
@@ -33,6 +34,8 @@ use std::time::Instant;
 pub const MAX_NATIVE_ROWS: usize = 10_000;
 /// Most libraries whose strings are kept per session.
 pub const MAX_CACHED_LIBS: usize = 8;
+/// What the library list reserves from the shared budget.
+pub(super) const LIST_ESTIMATE: u64 = 16 << 20;
 
 /// Which table of a library a `NativeView` pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +156,8 @@ pub(crate) struct LibStrings {
 /// The strings of the libraries used last, by entry key.
 #[derive(Default)]
 pub(crate) struct LibStringsCache {
-    libs: Vec<(String, Arc<LibStrings>, u64)>,
+    /// (key, strings, last use, what they hold against the budget).
+    libs: Vec<(String, Arc<LibStrings>, u64, Reservation)>,
     tick: u64,
 }
 
@@ -181,15 +185,12 @@ pub(super) async fn list(
     s: &Arc<Session>,
     at: (WorkbenchId, u64),
 ) -> Result<Arc<NativeList>, UserError> {
-    ensure(
-        core,
-        s,
-        at,
-        native_slot,
-        "Reading the native libraries (first time only)",
-        |s, _: Instant| build_list(s),
-    )
-    .await
+    let build = Build {
+        slot: native_slot,
+        note: "Reading the native libraries (first time only)",
+        estimate: LIST_ESTIMATE,
+    };
+    ensure(core, s, at, build, |s, _: Instant| build_list(s)).await
 }
 
 fn count(n: usize) -> u32 {
@@ -267,6 +268,11 @@ fn find_lib<'a>(
 }
 
 /// The library's bytes, read again from its APK copy.
+/// What reading library `lib` holds while it is in use.
+pub(super) fn read_estimate(lib: &NativeLib) -> u64 {
+    lib.size.min(MAX_SO_BYTES as u64)
+}
+
 pub(super) fn lib_bytes(s: &Session, lib: &NativeLib) -> Result<Vec<u8>, UserError> {
     let failed = |e: &aemu_apk::ApkError| {
         uerr(
@@ -298,19 +304,24 @@ fn lib_strings(
         let mut c = lock(&s.code.lib_strings);
         c.tick += 1;
         let tick = c.tick;
-        if let Some(entry) = c.libs.iter_mut().find(|(k, _, _)| k == key) {
+        if let Some(entry) = c.libs.iter_mut().find(|(k, _, _, _)| k == key) {
             entry.2 = tick;
             return Ok(Arc::clone(&entry.1));
         }
     }
     let read;
+    let _reading;
     let bytes = match bytes {
         Some(b) => b,
         None => {
+            _reading = reserve(s, read_estimate(lib))?;
             read = lib_bytes(s, lib)?;
             read.as_slice()
         }
     };
+    // The strings (twice: by address and for the disassembler) can't
+    // exceed the library's own bytes much; kept with the cache entry.
+    let held = reserve(s, (bytes.len() as u64).saturating_mul(3))?;
     let found = guarded(|| native_strings(bytes, info))?;
     let mut sorted = found.strings.clone();
     sorted.sort_by_key(|(addr, _)| *addr);
@@ -323,8 +334,9 @@ fn lib_strings(
     let mut c = lock(&s.code.lib_strings);
     c.tick += 1;
     let tick = c.tick;
-    c.libs.retain(|(k, _, _)| k != key);
-    c.libs.push((key.to_string(), Arc::clone(&strings), tick));
+    c.libs.retain(|(k, _, _, _)| k != key);
+    c.libs
+        .push((key.to_string(), Arc::clone(&strings), tick, held));
     while c.libs.len() > MAX_CACHED_LIBS {
         let Some((oldest, _)) = c.libs.iter().enumerate().min_by_key(|(_, e)| e.2) else {
             break;
@@ -450,10 +462,13 @@ fn view_rows(
             )
         }
     };
+    // The needed libraries come from the dynamic section, not the symbols:
+    // Imports still lists them when the symbols can't be read.
+    let hide = unreadable && !matches!(kind, NativeViewKind::Imports);
     Ok(NativeRows {
         kind,
-        total: if unreadable { 0 } else { total },
-        rows: if unreadable { Vec::new() } else { rows },
+        total: if hide { 0 } else { total },
+        rows: if hide { Vec::new() } else { rows },
         unreadable,
         truncated,
         notes: info.notes.iter().map(|n| plain(n)).collect(),
@@ -499,6 +514,7 @@ pub(super) async fn disasm(
     let list = list(core, s, at).await?;
     on_session(s, move |s| {
         let (lib, info) = find_lib(&list, &key)?;
+        let _reading = reserve(s, read_estimate(lib))?;
         let bytes = lib_bytes(s, lib)?;
         let strings = lib_strings(s, &key, lib, info, Some(&bytes))?;
         let d = guarded(|| aemu_apk::disassemble_with(&bytes, info, start, &strings.disasm))?

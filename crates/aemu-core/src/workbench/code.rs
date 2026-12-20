@@ -5,26 +5,38 @@
 //! - **DEX models** are read from the session's APK copies on demand and
 //!   kept per session, weighed by their bytes plus `Dex::model_bytes` (the
 //!   model and the strings read on request since), at most
-//!   [`MAX_RESIDENT_DEX`] in all: the least recently used go first and are
-//!   read again when asked. A file heavier than the cap alone is used and
-//!   dropped.
+//!   [`MAX_RESIDENT_DEX`] per session and within the process-wide
+//!   workbench budget (`memory.rs`): the least recently used go first
+//!   (across sessions for the budget) and are read again when asked. A
+//!   file heavier than the cap alone is used and dropped.
 //! - **The class index** (descriptors, Java names and packages) is built
-//!   once per session, reading each DEX file once, and every class and
+//!   once per session, in Android's load order (`Session::loaded_dex_rows`:
+//!   base APK first, then the splits; in each, `classes.dex`,
+//!   `classes2.dex` … up to the first number missing), and every class and
 //!   method view finds its class through it. A descriptor defined twice is
-//!   served from its first definition (as Android loads it).
+//!   served from its first definition in that order, as ART loads it. DEX
+//!   entries found only by their magic (`assets/`, misnamed, past a gap)
+//!   are never in it: they stay openable as entries, and the summary names
+//!   them as not loaded by Android.
+//! - **Memory:** every index build reserves its estimate from the shared
+//!   budget before it starts (refused with "Not enough memory for this …"
+//!   when it can't fit after evicting DEX models); the reservation stays
+//!   with the build's job until the job really ends, even after Close, and
+//!   then with the kept index until the session goes.
 //! - **Views** print one class's methods (at most `MAX_METHODS_PER_REQUEST`
 //!   per request) or one method, as smali or Java-like text, or point the
 //!   hex view at a code item. Every text is made plain here
 //!   ([`plain_code`]: line breaks and tabs kept, control characters shown
 //!   as pictures, invisible format characters dropped), so the per-line
 //!   records still match the lines.
-//! - **The xref index** is built on the first xref request, from every DEX
-//!   file at once: their bytes and models together must fit in
-//!   [`MAX_XREF_INPUT`] (measured as they are read; past it the build is
-//!   refused with a message), and the index itself is bounded by T5's caps
-//!   (`MAX_XREF_EDGES`, `MAX_XREF_KEY_TEXT`; about 400 MB at the very
-//!   worst). One per session; the DEX models it read are dropped after the
-//!   build.
+//! - **The xref index** is built on the first xref request, from every
+//!   loaded DEX file at once: their stated sizes must be at most
+//!   [`MAX_XREF_INPUT`] (checked before anything is read; past it the build
+//!   is refused with a message), their bytes and models are measured again
+//!   as they are read, and the index itself is bounded by T5's caps
+//!   (`MAX_XREF_EDGES`, `MAX_XREF_KEY_TEXT`). Its reservation counts the
+//!   input and the index. One per session; the DEX models it read are
+//!   dropped after the build.
 //! - **Heavy builds** (the class, code and xref indexes and the native
 //!   list) run one at a time per session; a second answers "Still building;
 //!   try again in a moment". Builds have [`BUILD_LIMIT`], other requests
@@ -37,6 +49,7 @@
 //!   `Debug` shows lengths.
 #![deny(clippy::indexing_slicing)]
 
+use super::memory::{Budget, Reservation};
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate, on_worker, send, session};
 use crate::hexdata::HexFile;
@@ -56,8 +69,11 @@ use std::time::{Duration, Instant};
 
 /// Most bytes of DEX files and their models kept per session.
 pub const MAX_RESIDENT_DEX: u64 = 256 << 20;
-/// Most bytes of DEX files and models the xref build may hold at once.
-pub const MAX_XREF_INPUT: u64 = 512 << 20;
+/// Most bytes of DEX files (as stated) the xref build reads at once.
+pub const MAX_XREF_INPUT: u64 = 256 << 20;
+/// The model bytes the xref build may hold per byte of DEX input.
+const XREF_MODEL_FACTOR: u64 = 3;
+const MIB: u64 = 1 << 20;
 /// The longest an index build (class, code, xref, native list) runs.
 pub const BUILD_LIMIT: Duration = Duration::from_secs(120);
 /// The longest any other code request runs.
@@ -198,7 +214,6 @@ struct Resident {
 #[derive(Default)]
 struct DexCache {
     files: Vec<Resident>,
-    tick: u64,
 }
 
 /// A DEX file of the class index: an entry's row, its place in a `041`
@@ -233,14 +248,42 @@ pub(crate) struct CodeState {
     dex: Mutex<DexCache>,
     classes: Mutex<Option<Arc<ClassIndex>>>,
     xrefs: Mutex<Option<Arc<XrefIndex>>>,
-    resources: Mutex<Option<Arc<Vec<ResourceRow>>>>,
+    resources: Mutex<Option<Arc<ResourceList>>>,
     pub(super) search: Mutex<Option<Arc<super::search::SearchIndex>>>,
     pub(super) native: Mutex<Option<Arc<super::native::NativeList>>>,
     pub(super) lib_strings: Mutex<super::native::LibStringsCache>,
     heavy: AtomicBool,
     cap: AtomicU64,
+    xref_cap: AtomicU64,
     loads: AtomicU64,
     xref_builds: AtomicU64,
+    /// The shared budget (a private one until the session is attached).
+    budget: Mutex<Arc<Budget>>,
+    /// What the kept indexes and lists hold against the budget.
+    held: Mutex<Vec<Reservation>>,
+}
+
+impl CodeState {
+    /// Counts session `s` (whose state this is) against `budget`.
+    pub(crate) fn attach(&self, budget: &Arc<Budget>, s: &Arc<Session>) {
+        *lock(&self.budget) = Arc::clone(budget);
+        budget.attach(s);
+    }
+}
+
+/// Session `s`'s budget.
+pub(super) fn budget(s: &Session) -> Arc<Budget> {
+    lock(&s.code.budget).clone()
+}
+
+/// Reserves `bytes` of the shared budget for session `s`.
+pub(crate) fn reserve(s: &Session, bytes: u64) -> Result<Reservation, UserError> {
+    budget(s).reserve(bytes)
+}
+
+/// Keeps `held` with the session (released when it goes).
+pub(super) fn keep(s: &Session, held: Reservation) {
+    lock(&s.code.held).push(held);
 }
 
 impl Default for CodeState {
@@ -255,8 +298,11 @@ impl Default for CodeState {
             lib_strings: Mutex::default(),
             heavy: AtomicBool::new(false),
             cap: AtomicU64::new(MAX_RESIDENT_DEX),
+            xref_cap: AtomicU64::new(MAX_XREF_INPUT),
             loads: AtomicU64::new(0),
             xref_builds: AtomicU64::new(0),
+            budget: Mutex::default(),
+            held: Mutex::default(),
         }
     }
 }
@@ -332,15 +378,28 @@ fn try_heavy(s: &Arc<Session>) -> Result<Heavy, UserError> {
         .map_err(|_| busy())
 }
 
+/// One heavy build: its slot, its `Progress` note and the memory it
+/// reserves before it starts.
+pub(super) struct Build<T: 'static> {
+    pub(super) slot: fn(&CodeState) -> &Mutex<Option<Arc<T>>>,
+    pub(super) note: &'static str,
+    pub(super) estimate: u64,
+}
+
 /// The value in `slot`, built first (as the session's heavy build, with a
-/// `Progress` note) when it isn't there yet. The build runs on a blocking
-/// thread, fills the slot itself, and is waited for up to `BUILD_LIMIT`.
+/// `Progress` note) when it isn't there yet. The build reserves its
+/// estimate first, runs on a blocking thread, fills the slot itself, and is
+/// waited for up to `BUILD_LIMIT`. Its reservation is dropped with its job
+/// (never before the build ends), or kept with the session on success.
 pub(super) async fn ensure<T: Send + Sync + 'static>(
     core: &SharedCore,
     s: &Arc<Session>,
     (id, request): (WorkbenchId, u64),
-    slot: fn(&CodeState) -> &Mutex<Option<Arc<T>>>,
-    note: &'static str,
+    Build {
+        slot,
+        note,
+        estimate,
+    }: Build<T>,
     build: impl FnOnce(&Session, Instant) -> Result<T, UserError> + Send + 'static,
 ) -> Result<Arc<T>, UserError> {
     if let Some(v) = lock(slot(&s.code)).clone() {
@@ -350,6 +409,7 @@ pub(super) async fn ensure<T: Send + Sync + 'static>(
     if let Some(v) = lock(slot(&s.code)).clone() {
         return Ok(v);
     }
+    let held = reserve(s, estimate)?;
     send(core, id, request, WorkbenchUpdate::Progress(note.into()));
     let deadline = Instant::now() + BUILD_LIMIT;
     #[cfg(test)]
@@ -363,24 +423,52 @@ pub(super) async fn ensure<T: Send + Sync + 'static>(
         }
         let built = Arc::new(guarded(|| build(&s, deadline))??);
         *lock(slot(&s.code)) = Some(Arc::clone(&built));
+        keep(&s, held);
         Ok(built)
     })
     .await
 }
 
 /// `slot`'s value, built here when missing (inside a heavy build that
-/// needs it).
+/// needs it), with its own reservation of `estimate`.
 pub(super) fn ensure_inline<T>(
     s: &Session,
     slot: fn(&CodeState) -> &Mutex<Option<Arc<T>>>,
+    estimate: u64,
     build: impl FnOnce() -> Result<T, UserError>,
 ) -> Result<Arc<T>, UserError> {
     if let Some(v) = lock(slot(&s.code)).clone() {
         return Ok(v);
     }
+    let held = reserve(s, estimate)?;
     let built = Arc::new(build()?);
     *lock(slot(&s.code)) = Some(Arc::clone(&built));
+    keep(s, held);
     Ok(built)
+}
+
+// ---- estimates (bytes reserved before a build starts) ----
+
+/// The loaded DEX files' stated sizes together.
+fn loaded_dex_bytes(s: &Session) -> u64 {
+    s.loaded_dex_rows()
+        .iter()
+        .filter_map(|(row, _, _)| s.row_size(*row))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The class index: names and items, about twice the DEX bytes at most.
+fn class_estimate(s: &Session) -> u64 {
+    loaded_dex_bytes(s)
+        .saturating_mul(2)
+        .clamp(4 * MIB, 192 * MIB)
+}
+
+/// The xref build: the DEX input and its models, then the index.
+fn xref_estimate(s: &Session) -> u64 {
+    let dex = loaded_dex_bytes(s);
+    dex.saturating_mul(XREF_MODEL_FACTOR + 1)
+        .saturating_add(dex.saturating_mul(4).clamp(8 * MIB, 400 * MIB))
 }
 
 // ---- the DEX cache ----
@@ -415,9 +503,8 @@ fn dex_file(s: &Session, row: usize) -> Result<Arc<DexFile>, UserError> {
     }
     let file = Arc::new(load_dex(s, row)?);
     {
+        let used = budget(s).tick();
         let mut c = lock(&s.code.dex);
-        c.tick += 1;
-        let used = c.tick;
         if !c.files.iter().any(|r| r.row == row) {
             c.files.push(Resident {
                 row,
@@ -431,27 +518,60 @@ fn dex_file(s: &Session, row: usize) -> Result<Arc<DexFile>, UserError> {
 }
 
 fn cached_dex(s: &Session, row: usize) -> Option<Arc<DexFile>> {
+    let tick = budget(s).tick();
     let mut c = lock(&s.code.dex);
-    c.tick += 1;
-    let tick = c.tick;
     let r = c.files.iter_mut().find(|r| r.row == row)?;
     r.used = tick;
     Some(Arc::clone(&r.file))
 }
 
-/// Drops the least recently used DEX models until the rest fit the cap
-/// (weights are taken again: strings read on request add to them).
+/// Drops the least recently used DEX models until the rest fit the
+/// session's cap, then until everything fits the shared budget (weights are
+/// taken again: strings read on request add to them).
 fn trim(s: &Session) {
-    let cap = s.code.cap.load(Ordering::Relaxed);
-    let mut c = lock(&s.code.dex);
-    let mut total: u64 = c.files.iter().map(|r| r.file.weight()).sum();
-    while total > cap {
-        let Some((at, _)) = c.files.iter().enumerate().min_by_key(|(_, r)| r.used) else {
-            break;
-        };
-        let gone = c.files.swap_remove(at);
-        total = total.saturating_sub(gone.file.weight());
+    {
+        let cap = s.code.cap.load(Ordering::Relaxed);
+        let mut c = lock(&s.code.dex);
+        let mut total: u64 = c.files.iter().map(|r| r.file.weight()).sum();
+        while total > cap {
+            let Some((at, _)) = c.files.iter().enumerate().min_by_key(|(_, r)| r.used) else {
+                break;
+            };
+            let gone = c.files.swap_remove(at);
+            total = total.saturating_sub(gone.file.weight());
+        }
     }
+    budget(s).settle();
+}
+
+/// Session `s`'s resident DEX bytes (for the budget).
+pub(super) fn resident_of(s: &Session) -> u64 {
+    lock(&s.code.dex)
+        .files
+        .iter()
+        .map(|r| r.file.weight())
+        .sum()
+}
+
+/// Session `s`'s least recently used resident DEX file: its row and tick.
+pub(super) fn oldest_of(s: &Session) -> Option<(usize, u64)> {
+    lock(&s.code.dex)
+        .files
+        .iter()
+        .min_by_key(|r| r.used)
+        .map(|r| (r.row, r.used))
+}
+
+/// Drops session `s`'s resident DEX file `row` (the budget's eviction).
+pub(super) fn evict(s: &Session, row: usize) {
+    let gone = {
+        let mut c = lock(&s.code.dex);
+        c.files
+            .iter()
+            .position(|r| r.row == row)
+            .map(|at| c.files.swap_remove(at))
+    };
+    drop(gone);
 }
 
 // ---- the class index ----
@@ -467,7 +587,7 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
     let mut name_bytes = 0usize;
     let mut unnamed = 0usize;
     let mut stopped = None;
-    'files: for (row, place, key) in s.dex_rows() {
+    'files: for (row, place, key) in s.loaded_dex_rows() {
         if s.is_closed() {
             return Err(super::session::closed());
         }
@@ -547,6 +667,7 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
     let mut packages: Vec<(String, usize, usize)> = Vec::new();
     let mut by_desc: HashMap<Box<str>, usize> = HashMap::with_capacity(classes.len());
     let mut repeated = 0usize;
+    let mut example: Option<(usize, usize)> = None;
     for (i, c) in classes.iter().enumerate() {
         let p = package_of(&c.java);
         match packages.last_mut() {
@@ -555,8 +676,10 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
         }
         match by_desc.get(&c.desc) {
             // The first definition by file order wins, as Android loads it.
+            // The first definition in load order wins, as ART loads it.
             Some(&j) => {
                 repeated += 1;
+                example.get_or_insert((j, i));
                 let earlier = classes.get(j).is_some_and(|o| o.unit <= c.unit);
                 if !earlier {
                     by_desc.insert(c.desc.clone(), i);
@@ -568,8 +691,25 @@ fn build_classes(s: &Session, deadline: Instant) -> Result<ClassIndex, UserError
         }
     }
     if repeated > 0 {
+        let place = |i: usize| {
+            classes
+                .get(i)
+                .and_then(|c| units.get(usize::try_from(c.unit).ok()?))
+                .map_or("?", |u| u.place.as_str())
+        };
+        let named = example
+            .and_then(|(j, i)| {
+                let c = classes.get(i)?;
+                Some(format!(
+                    " (for example {} in {} and {})",
+                    c.java,
+                    place(j),
+                    place(i)
+                ))
+            })
+            .unwrap_or_default();
         notes.push(format!(
-            "{repeated} classes are defined more than once; the first definition is shown."
+            "{repeated} classes are defined more than once; the first in Android's load order is shown{named}."
         ));
     }
     Ok(ClassIndex {
@@ -585,20 +725,29 @@ fn class_slot(c: &CodeState) -> &Mutex<Option<Arc<ClassIndex>>> {
     &c.classes
 }
 
-async fn class_index(
+pub(super) async fn class_index(
     core: &SharedCore,
     s: &Arc<Session>,
     at: (WorkbenchId, u64),
 ) -> Result<Arc<ClassIndex>, UserError> {
-    ensure(
-        core,
-        s,
-        at,
-        class_slot,
-        "Listing the app's classes",
-        build_classes,
-    )
-    .await
+    let build = Build {
+        slot: class_slot,
+        note: "Listing the app's classes",
+        estimate: class_estimate(s),
+    };
+    ensure(core, s, at, build, build_classes).await
+}
+
+impl ClassIndex {
+    /// Loaded DEX files (each file of a `041` container counts).
+    pub(super) fn dex_files(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Distinct classes the loaded files define.
+    pub(super) fn class_count(&self) -> usize {
+        self.by_desc.len()
+    }
 }
 
 fn no_class() -> UserError {
@@ -840,20 +989,37 @@ fn too_much_code() -> UserError {
     uerr(
         "This app's code is too large for Find uses",
         format!(
-            "Its DEX files and their models need more than {} MiB together.",
+            "Its DEX files are larger than {} MiB together.",
             MAX_XREF_INPUT >> 20
         ),
         "",
     )
 }
 
-/// Builds the xref index over every DEX file, holding them all (each from
-/// the cache or read again, never added to it) within `MAX_XREF_INPUT`.
+/// Refuses the xref build when the loaded DEX files state more than the
+/// input cap (before anything is read).
+fn check_xref_input(s: &Session) -> Result<(), UserError> {
+    if loaded_dex_bytes(s) > s.code.xref_cap.load(Ordering::Relaxed) {
+        return Err(too_much_code());
+    }
+    Ok(())
+}
+
+/// Builds the xref index over every loaded DEX file, holding them all
+/// (each from the cache or read again, never added to it): their stated
+/// sizes within the input cap, and their bytes and models as measured
+/// within `XREF_MODEL_FACTOR + 1` times that.
 fn build_xref_index(s: &Session, deadline: Instant) -> Result<XrefIndex, UserError> {
+    check_xref_input(s)?;
+    let limit = s
+        .code
+        .xref_cap
+        .load(Ordering::Relaxed)
+        .saturating_mul(XREF_MODEL_FACTOR + 1);
     let mut files: Vec<(String, Arc<DexFile>)> = Vec::new();
     let mut held = 0u64;
     let mut notes = Vec::new();
-    for (row, place, _) in s.dex_rows() {
+    for (row, place, _) in s.loaded_dex_rows() {
         if s.is_closed() {
             return Err(super::session::closed());
         }
@@ -875,7 +1041,7 @@ fn build_xref_index(s: &Session, deadline: Instant) -> Result<XrefIndex, UserErr
             },
         };
         held = held.saturating_add(file.weight());
-        if held > MAX_XREF_INPUT {
+        if held > limit {
             return Err(too_much_code());
         }
         files.push((place, file));
@@ -952,51 +1118,82 @@ fn manifest(s: &Session) -> Result<WorkbenchUpdate, UserError> {
     Ok(WorkbenchUpdate::Manifest(plain_code(&text), cut))
 }
 
-fn build_resources(s: &Session) -> Result<Vec<ResourceRow>, UserError> {
-    let mut rows = Vec::new();
-    for (label, path) in s.apk_files() {
-        let Ok(mut apk) = aemu_apk::open_apk(&path) else {
-            continue;
-        };
-        if !apk.entries().iter().any(|e| e.name == "resources.arsc") {
-            continue;
-        }
-        let bytes = apk
-            .read_entry("resources.arsc", aemu_apk::MAX_ARSC_BYTES)
-            .map_err(|e| read_failed("resources", &e))?;
-        let table =
-            guarded(|| aemu_apk::parse_arsc(&bytes))?.map_err(|e| read_failed("resources", &e))?;
-        let left = MAX_RESOURCE_ROWS.saturating_sub(rows.len());
-        let values = guarded(|| table.named_values(left))?;
-        let apk_label = plain(&label);
-        rows.extend(values.into_iter().map(|(id, name, value)| ResourceRow {
-            apk: apk_label.clone(),
-            id,
-            name: name.map_or_else(|| format!("{id:#010x}"), |n| plain(&n)),
-            value: plain(&value),
-        }));
-        if rows.len() >= MAX_RESOURCE_ROWS {
-            break;
-        }
-    }
-    Ok(rows)
+/// Every APK's resource values, with notes on APKs that couldn't be read
+/// and whether the list stopped at `MAX_RESOURCE_ROWS`.
+pub(super) struct ResourceList {
+    rows: Vec<ResourceRow>,
+    notes: Vec<String>,
+    cut: bool,
 }
 
-fn resources(s: &Session, from: usize, n: usize) -> Result<WorkbenchUpdate, UserError> {
-    let kept = lock(&s.code.resources).clone();
-    let all = match kept {
-        Some(all) => all,
-        None => {
-            let built = Arc::new(build_resources(s)?);
-            *lock(&s.code.resources) = Some(Arc::clone(&built));
-            built
-        }
+fn resource_slot(c: &CodeState) -> &Mutex<Option<Arc<ResourceList>>> {
+    &c.resources
+}
+
+/// The values of one APK's `resources.arsc` (none when it has none).
+fn apk_resources(
+    path: &std::path::Path,
+    left: usize,
+) -> Result<Vec<(u32, Option<String>, String)>, UserError> {
+    let mut apk = aemu_apk::open_apk(path).map_err(|e| read_failed("APK", &e))?;
+    if !apk.entries().iter().any(|e| e.name == "resources.arsc") {
+        return Ok(Vec::new());
+    }
+    let bytes = apk
+        .read_entry("resources.arsc", aemu_apk::MAX_ARSC_BYTES)
+        .map_err(|e| read_failed("resources", &e))?;
+    let table =
+        guarded(|| aemu_apk::parse_arsc(&bytes))?.map_err(|e| read_failed("resources", &e))?;
+    guarded(|| table.named_values(left))
+}
+
+fn build_resources(s: &Session) -> ResourceList {
+    let mut list = ResourceList {
+        rows: Vec::new(),
+        notes: Vec::new(),
+        cut: false,
     };
-    let from = from.min(all.len());
-    let end = from.saturating_add(n.min(MAX_CODE_ROWS)).min(all.len());
-    Ok(WorkbenchUpdate::Resources(
-        all.get(from..end).unwrap_or_default().to_vec(),
-    ))
+    for (label, path) in s.apk_files() {
+        let left = MAX_RESOURCE_ROWS.saturating_sub(list.rows.len());
+        if left == 0 {
+            list.cut = true;
+            break;
+        }
+        let apk_label = plain(&label);
+        match apk_resources(&path, left) {
+            Ok(values) => {
+                list.cut |= values.len() >= left;
+                list.rows
+                    .extend(values.into_iter().map(|(id, name, value)| ResourceRow {
+                        apk: apk_label.clone(),
+                        id,
+                        name: name.map_or_else(|| format!("{id:#010x}"), |n| plain(&n)),
+                        value: plain(&value),
+                    }));
+            }
+            Err(e) => list.notes.push(format!("{apk_label}: {}", e.title)),
+        }
+    }
+    list
+}
+
+/// Resource rows are small: room per row (texts are capped by T4).
+const RESOURCE_ESTIMATE: u64 = 64 * MIB;
+
+fn resources(s: &Session, from: usize, n: usize) -> Result<WorkbenchUpdate, UserError> {
+    let all = ensure_inline(s, resource_slot, RESOURCE_ESTIMATE, || {
+        Ok(build_resources(s))
+    })?;
+    let from = from.min(all.rows.len());
+    let end = from
+        .saturating_add(n.min(MAX_CODE_ROWS))
+        .min(all.rows.len());
+    Ok(WorkbenchUpdate::Resources {
+        rows: all.rows.get(from..end).unwrap_or_default().to_vec(),
+        total: all.rows.len(),
+        notes: all.notes.clone(),
+        cut: all.cut,
+    })
 }
 
 // ---- requests ----
@@ -1026,7 +1223,14 @@ pub(super) async fn run(core: &SharedCore, cmd: super::WorkbenchCommand) {
         | C::NativeView { id, request, .. }
         | C::Disassemble { id, request, .. }
         | C::Summary { id, request } => (*id, *request),
-        _ => return,
+        // T10's requests are answered in mod.rs.
+        C::Open { .. }
+        | C::Close(_)
+        | C::Tree { .. }
+        | C::HexPage { .. }
+        | C::HexOpen { .. }
+        | C::HexSearch { .. }
+        | C::CancelSearch(_) => return,
     };
     let update = match answer(core, cmd, (id, request)).await {
         Ok(u) => u,
@@ -1079,15 +1283,15 @@ async fn answer(
             on_session(&s, move |s| method_view(s, &index, &method, view)).await
         }
         C::Xrefs { target, .. } => {
-            let index = ensure(
-                core,
-                &s,
-                at,
-                xref_slot,
-                "Building the cross-reference index (first time only)",
-                build_xref_index,
-            )
-            .await?;
+            if lock(&s.code.xrefs).is_none() {
+                check_xref_input(&s)?;
+            }
+            let build = Build {
+                slot: xref_slot,
+                note: "Building the cross-reference index (first time only)",
+                estimate: xref_estimate(&s),
+            };
+            let index = ensure(core, &s, at, build, build_xref_index).await?;
             on_session(&s, move |_| Ok(xref_rows(&index, &target))).await
         }
         C::Search { search, .. } => super::search::run(core, &s, at, search).await,
@@ -1097,7 +1301,13 @@ async fn answer(
             lib, view, from, n, ..
         } => super::native::view(core, &s, at, lib, view, from, n).await,
         C::Disassemble { lib, start, .. } => super::native::disasm(core, &s, at, lib, start).await,
-        _ => Err(uerr("The workbench can't answer that", "", "")),
+        C::Open { .. }
+        | C::Close(_)
+        | C::Tree { .. }
+        | C::HexPage { .. }
+        | C::HexOpen { .. }
+        | C::HexSearch { .. }
+        | C::CancelSearch(_) => Err(uerr("The workbench can't answer that", "", "")),
     }
 }
 
@@ -1120,17 +1330,18 @@ pub(crate) fn set_resident_cap(s: &Session, cap: u64) {
 
 #[cfg(test)]
 pub(crate) fn resident_bytes(s: &Session) -> u64 {
-    lock(&s.code.dex)
-        .files
-        .iter()
-        .map(|r| r.file.weight())
-        .sum()
+    resident_of(s)
 }
 
-/// Each DEX entry's weight (reading those not resident).
+#[cfg(test)]
+pub(crate) fn set_xref_input_cap(s: &Session, cap: u64) {
+    s.code.xref_cap.store(cap, Ordering::Relaxed);
+}
+
+/// Each loaded DEX entry's weight (reading those not resident).
 #[cfg(test)]
 pub(crate) fn dex_weights(s: &Session) -> Vec<u64> {
-    s.dex_rows()
+    s.loaded_dex_rows()
         .into_iter()
         .map(|(row, _, _)| dex_file(s, row).unwrap().weight())
         .collect()

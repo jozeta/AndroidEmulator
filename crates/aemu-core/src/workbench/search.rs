@@ -20,7 +20,7 @@
 //!   lengths.
 #![deny(clippy::indexing_slicing)]
 
-use super::code::{CodeState, ensure, ensure_inline, guarded, on_session, plain};
+use super::code::{Build, CodeState, ensure, ensure_inline, guarded, on_session, plain};
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate};
 use crate::state::{SharedCore, uerr};
@@ -175,7 +175,7 @@ impl fmt::Debug for CodeResults {
 }
 
 /// The workbench's counts, for its Summary and the App report.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WorkbenchSummary {
     pub dex_files: u32,
     pub classes: u32,
@@ -184,14 +184,30 @@ pub struct WorkbenchSummary {
     pub jni_exports: u32,
     /// Index entries the secret rules match.
     pub likely_secrets: u32,
+    /// DEX entries Android doesn't load (found by their magic, or named
+    /// past a gap in `classesN.dex`), as plain `<apk>!/<name>` places.
+    /// Searchable and openable, but not in the class list.
+    pub not_loaded: Vec<String>,
+}
+
+impl fmt::Debug for WorkbenchSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkbenchSummary")
+            .field("dex_files", &self.dex_files)
+            .field("classes", &self.classes)
+            .field("methods", &self.methods)
+            .field("libs", &self.libs)
+            .field("jni_exports", &self.jni_exports)
+            .field("likely_secrets", &self.likely_secrets)
+            .field("not_loaded", &self.not_loaded.len())
+            .finish()
+    }
 }
 
 /// The session's search index.
 pub(crate) struct SearchIndex {
     entries: Vec<CodeEntry>,
     notes: Vec<String>,
-    dex_files: u32,
-    classes: u32,
     methods: u32,
     likely_secrets: u32,
 }
@@ -269,9 +285,12 @@ impl Matcher {
 /// Adds each native library's strings to `index` (one library read at a
 /// time), within `MAX_NATIVE_INDEX_TEXT`.
 fn add_native(s: &Session, index: &mut aemu_apk::CodeIndex, deadline: Instant) {
-    let list = match ensure_inline(s, super::native::native_slot, || {
-        super::native::build_list(s)
-    }) {
+    let list = match ensure_inline(
+        s,
+        super::native::native_slot,
+        super::native::LIST_ESTIMATE,
+        || super::native::build_list(s),
+    ) {
         Ok(list) => list,
         Err(e) => {
             index.notes.push(format!("Native libraries: {}", e.title));
@@ -288,6 +307,16 @@ fn add_native(s: &Session, index: &mut aemu_apk::CodeIndex, deadline: Instant) {
             );
             return;
         }
+        if s.is_closed() {
+            return;
+        }
+        let Ok(_reading) = super::code::reserve(s, super::native::read_estimate(lib)) else {
+            index.notes.push(format!(
+                "{}!/{}: not indexed (not enough memory)",
+                lib.apk, lib.entry
+            ));
+            continue;
+        };
         let Ok(bytes) = super::native::lib_bytes(s, lib) else {
             index.notes.push(format!(
                 "{}!/{}: couldn't be read again",
@@ -343,8 +372,6 @@ fn build_index(s: &Session, deadline: Instant) -> Result<SearchIndex, UserError>
     Ok(SearchIndex {
         entries: index.entries,
         notes,
-        dex_files: index.dex_files,
-        classes: index.classes,
         methods: index.methods,
         likely_secrets: u32::try_from(likely).unwrap_or(u32::MAX),
     })
@@ -355,15 +382,35 @@ async fn search_index(
     s: &Arc<Session>,
     at: (WorkbenchId, u64),
 ) -> Result<Arc<SearchIndex>, UserError> {
-    ensure(
-        core,
-        s,
-        at,
-        search_slot,
-        "Indexing the app's code and strings (first time only)",
-        build_index,
-    )
-    .await
+    let build = Build {
+        slot: search_slot,
+        note: "Indexing the app's code and strings (first time only)",
+        estimate: index_estimate(s),
+    };
+    ensure(core, s, at, build, build_index).await
+}
+
+/// The code index: its text cap (or less for a small app), the native
+/// strings' cap, the DEX file the builder holds at once, and overhead.
+fn index_estimate(s: &Session) -> u64 {
+    let dex: u64 = s
+        .dex_rows()
+        .iter()
+        .filter_map(|(row, _, _)| s.row_size(*row))
+        .fold(0, u64::saturating_add);
+    let largest = s
+        .dex_rows()
+        .iter()
+        .filter_map(|(row, _, _)| s.row_size(*row))
+        .max()
+        .unwrap_or(0)
+        .min(aemu_apk::MAX_DEX_BYTES as u64);
+    let text = dex
+        .saturating_mul(2)
+        .min(aemu_apk::MAX_INDEX_TEXT as u64)
+        .max(16 << 20);
+    text.saturating_add(MAX_NATIVE_INDEX_TEXT as u64)
+        .saturating_add(largest.saturating_mul(4))
 }
 
 // ---- hits ----
@@ -419,15 +466,50 @@ fn clip(ranges: &[Range<usize>], win: &Range<usize>) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// How far past a snippet's window the secret rules look (longer than any
+/// rule's match), so a secret crossing the window's edge is still found.
+const SECRET_REACH: usize = 4096;
+/// Most secret ranges taken from the text around one snippet.
+const MAX_SCANNED_SECRETS: usize = 10_000;
+
+fn floor_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn ceil_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
 fn hit(e: &CodeEntry, first: &Range<usize>, matcher: &Matcher, keys: &mut usize) -> CodeHit {
     let win = window(&e.text, first.start);
     let raw = e.text.get(win.clone()).unwrap_or_default();
-    let secrets_all: Vec<Range<usize>> = crate::secrets::scan_all(&e.text, MAX_RANGES)
+    // Only the text around the window is scanned (from a whitespace at
+    // least `SECRET_REACH` before it, so a long token crossing into the
+    // window is read whole), and the cap applies to the window's own
+    // ranges: earlier secrets can't use it up.
+    let back = floor_boundary(&e.text, win.start.saturating_sub(SECRET_REACH));
+    let lo = e
+        .text
+        .get(..back)
+        .and_then(|t| t.rfind(char::is_whitespace))
+        .unwrap_or(0);
+    let hi = ceil_boundary(&e.text, win.end.saturating_add(SECRET_REACH));
+    let around = e.text.get(lo..hi).unwrap_or_default();
+    let secrets_all: Vec<Range<usize>> = crate::secrets::scan_all(around, MAX_SCANNED_SECRETS)
         .0
         .into_iter()
-        .map(|h| h.start..h.end)
+        .map(|h| h.start + lo..h.end + lo)
         .collect();
-    let secrets = clip(&secrets_all, &win);
+    let mut secrets = clip(&secrets_all, &win);
+    secrets.truncate(MAX_RANGES);
     let matches = match matcher {
         Matcher::Regex(re) => {
             let mut found: Vec<Range<usize>> = re
@@ -541,6 +623,7 @@ pub(super) async fn summary(
     at: (WorkbenchId, u64),
 ) -> Result<WorkbenchUpdate, UserError> {
     let index = search_index(core, s, at).await?;
+    let classes = super::code::class_index(core, s, at).await?;
     let native = super::native::list(core, s, at).await?;
     let libs = u32::try_from(native.libs.len()).unwrap_or(u32::MAX);
     let jni = native
@@ -550,12 +633,15 @@ pub(super) async fn summary(
         .map(|info| info.exports().filter(|s| s.jni.is_some()).count())
         .sum::<usize>();
     Ok(WorkbenchUpdate::Summary(WorkbenchSummary {
-        dex_files: index.dex_files,
-        classes: index.classes,
+        // As Android loads them; the search index also reads `classesN.dex`
+        // past a gap, so its method count may include those.
+        dex_files: u32::try_from(classes.dex_files()).unwrap_or(u32::MAX),
+        classes: u32::try_from(classes.class_count()).unwrap_or(u32::MAX),
         methods: index.methods,
         libs,
         jni_exports: u32::try_from(jni).unwrap_or(u32::MAX),
         likely_secrets: index.likely_secrets,
+        not_loaded: s.unloaded_dex_places().iter().map(|p| plain(p)).collect(),
     }))
 }
 
@@ -573,6 +659,33 @@ mod tests {
         let (out, [m, _]) = plain_with_ranges("x\u{202e}\u{7}é", [&[1..7], &[]]);
         assert_eq!(out, "x\u{2407}é");
         assert_eq!(&out[m[0].clone()], "\u{2407}é");
+    }
+
+    #[test]
+    fn snippet_secrets_found_past_many_earlier_ones() {
+        let token = |i: usize| format!("ghp_{:0>36}", i);
+        let mut text: String = (0..100).map(|i| token(i) + " ").collect();
+        text.push_str("MARKER");
+        let e = CodeEntry {
+            kind: CodeKind::String,
+            text,
+            place: "p".into(),
+            defined: true,
+        };
+        let m = Matcher::new(&CodeQuery::Text {
+            text: "MARKER".into(),
+            case_sensitive: true,
+        })
+        .unwrap();
+        let first = m.first(&e.text).unwrap();
+        let h = hit(&e, &first, &m, &mut 0);
+        assert!(
+            !h.secrets.is_empty(),
+            "the token before the match is marked"
+        );
+        for r in &h.secrets {
+            assert!(h.snippet[r.clone()].starts_with("ghp_") || r.start == 0);
+        }
     }
 
     #[test]

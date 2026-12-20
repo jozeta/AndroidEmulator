@@ -14,6 +14,8 @@
 #![deny(clippy::indexing_slicing)]
 
 mod code;
+mod memory;
+pub use memory::WORKBENCH_MEMORY_BUDGET;
 #[cfg(test)]
 mod code_tests;
 pub(crate) mod hex;
@@ -439,7 +441,15 @@ pub enum WorkbenchUpdate {
     Failed(UserError),
     /// The manifest as XML text (plain) and whether it was cut.
     Manifest(String, bool),
-    Resources(Vec<ResourceRow>),
+    /// One page of resource values (plain), how many there are in all,
+    /// notes on APKs whose resources couldn't be read, and whether the
+    /// list stopped at `MAX_RESOURCE_ROWS`.
+    Resources {
+        rows: Vec<ResourceRow>,
+        total: usize,
+        notes: Vec<String>,
+        cut: bool,
+    },
     /// (package, class count) in name order, and the class index's notes
     /// (plain: DEX files that couldn't be read, caps).
     Packages {
@@ -515,7 +525,17 @@ impl fmt::Debug for WorkbenchUpdate {
             WorkbenchUpdate::Manifest(text, cut) => {
                 write!(f, "Manifest({} bytes, cut: {cut})", text.len())
             }
-            WorkbenchUpdate::Resources(rows) => write!(f, "Resources({} rows)", rows.len()),
+            WorkbenchUpdate::Resources {
+                rows,
+                total,
+                notes,
+                cut,
+            } => write!(
+                f,
+                "Resources({} rows of {total}, {} notes, cut: {cut})",
+                rows.len(),
+                notes.len()
+            ),
             WorkbenchUpdate::Packages { packages, notes } => write!(
                 f,
                 "Packages({} packages, {} notes)",
@@ -585,6 +605,8 @@ pub(crate) struct Workbenches {
     inner: Mutex<Inner>,
     next: AtomicU64,
     open_limit: Mutex<Duration>,
+    /// The memory every workbench shares.
+    budget: Arc<memory::Budget>,
     #[cfg(test)]
     open_hook: Mutex<Option<OpenHook>>,
     #[cfg(test)]
@@ -597,6 +619,7 @@ impl Default for Workbenches {
             inner: Mutex::default(),
             next: AtomicU64::new(0),
             open_limit: Mutex::new(OPEN_LIMIT),
+            budget: Arc::default(),
             #[cfg(test)]
             open_hook: Mutex::default(),
             #[cfg(test)]
@@ -636,6 +659,16 @@ pub(crate) fn set_build_hook(core: &SharedCore, hook: Option<BuildHook>) {
         .build_hook
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn budget_used(core: &SharedCore) -> u64 {
+    core.workbenches.budget.used()
+}
+
+#[cfg(test)]
+pub(crate) fn set_budget_cap(core: &SharedCore, cap: u64) {
+    core.workbenches.budget.set_cap(cap);
 }
 
 #[cfg(test)]
@@ -906,6 +939,7 @@ async fn finish_open(
             }
             Ok(s) => {
                 let s = Arc::new(s);
+                s.code.attach(&core.workbenches.budget, &s);
                 let update = s.opened();
                 g.sessions.insert(id.0, s);
                 Some(update)
