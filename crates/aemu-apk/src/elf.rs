@@ -4,12 +4,21 @@
 //!
 //! - **Sections** come from the section headers, named through
 //!   `e_shstrndx` (extended numbering through section 0 is followed).
-//! - **Symbols:** `.dynsym` (the dynamic symbols) and `.symtab` when present
-//!   (`from_symtab`). A library without a `.dynsym` section (no section
-//!   headers, or packed) has its dynamic symbols read through `PT_DYNAMIC`:
-//!   `DT_SYMTAB`, `DT_STRTAB`, `DT_STRSZ`, and the count from `DT_HASH`'s
-//!   `nchain` or a `DT_GNU_HASH` walk of at most `MAX_SYMBOLS + 1` steps,
-//!   with addresses mapped to file bytes through `PT_LOAD`.
+//! - **The loader's view is authoritative** (decision 22 as amended in fix
+//!   round 1): the dynamic symbols, `needed` and the PLT slots come from
+//!   `PT_DYNAMIC` (`DT_SYMTAB`, `DT_STRTAB`, `DT_STRSZ`, the count from
+//!   `DT_HASH`'s `nchain` or a `DT_GNU_HASH` walk of at most
+//!   `MAX_SYMBOLS + 1` steps, `DT_JMPREL`), with addresses mapped to file
+//!   bytes through `PT_LOAD`, because that is what Android's linker reads.
+//!   A `.dynsym` section that matches it gives `source = SectionHeaders`; one
+//!   that disagrees or is damaged is noted and not used. The `.dynsym`
+//!   section stands in only when the dynamic segment can't be read (noted).
+//! - **Section headers only add:** the section list, `.symtab` symbols
+//!   (`from_symtab`) and the string sections. A damaged `.symtab` or PLT
+//!   section header drops only that table, with a note; too many section
+//!   headers or a wrong `e_shentsize` drops the section list
+//!   (`sections_unreadable`). Dynamic symbols that can't be read at all set
+//!   `symbols_unreadable`: exports and imports are unknown, not empty.
 //! - **Exports** are defined, global or weak, visible dynamic functions and
 //!   objects; **imports** are undefined dynamic symbols, plus `DT_NEEDED`.
 //! - **PLT slots** are the `.rela.plt`/`.rel.plt` (or `DT_JMPREL`) entries in
@@ -98,7 +107,20 @@ const PART_SEGMENTS: &str = "ELF program headers";
 const PART_SYMBOLS: &str = "ELF symbol table";
 const PART_RELOCS: &str = "ELF PLT relocations";
 
-const NOTE_MEMORY: &str = "The library's symbols were cut at the memory limit";
+const NOTE_MEMORY: &str = "The library's model was cut at the memory limit";
+const NOTE_SHENTSIZE: &str = "Section headers were ignored: their entry size is wrong; \
+     the library was read through PT_DYNAMIC";
+const NOTE_TOO_MANY_SECTIONS: &str = "Section headers were ignored: there are more than 4096; \
+     the library was read through PT_DYNAMIC";
+const NOTE_DYNSYM_MALFORMED: &str =
+    "The .dynsym section header is malformed; the dynamic symbols were read through PT_DYNAMIC";
+const NOTE_DYNSYM_MALFORMED_ONLY: &str = "The .dynsym section header is malformed";
+const NOTE_DYNSYM_DECOY: &str = "The .dynsym section header and DT_SYMTAB disagree; \
+     what the loader reads (DT_SYMTAB) was read";
+const NOTE_SECTION_ONLY: &str = "The dynamic symbols were read from the .dynsym section, \
+     which the loader doesn't use";
+const NOTE_SYMTAB_MALFORMED: &str =
+    "The .symtab section header is malformed; its symbols weren't read";
 const NOTE_SECTION_NAMES: &str = "Section names are unreadable";
 const NOTE_NO_DYNSYM: &str = "No .dynsym section: the dynamic symbols were read through PT_DYNAMIC";
 const NOTE_NO_DYNAMIC: &str = "No dynamic symbol table was found";
@@ -110,6 +132,8 @@ const NOTE_HASH_PAST_FILE: &str =
 const NOTE_GNU_CHAIN: &str =
     "The GNU hash chain has no end within the limit; symbols past it weren't read";
 const NOTE_DYNSTR: &str = "The dynamic string table is unreadable";
+const NOTE_SYMENT: &str = "DT_SYMENT gives the wrong symbol size; the dynamic segment's symbols \
+     weren't read";
 const NOTE_DYNSYM_PAST: &str = "The dynamic symbol table lies outside the file";
 const NOTE_PLT_KIND: &str = "The PLT relocation kind is unknown; PLT slots weren't read";
 const NOTE_PLT_UNREADABLE: &str = "The PLT relocations lie outside the file";
@@ -143,6 +167,9 @@ pub enum SymKind {
 pub struct JniName {
     pub class: String,
     pub method: String,
+    /// The argument descriptors in parentheses (`(Ljava/lang/String;I)`)
+    /// for an overloaded (`__`) name. Only the arguments: a JNI name never
+    /// holds the return type, so this is not a full method descriptor.
     pub signature: Option<String>,
 }
 
@@ -190,6 +217,27 @@ pub struct ElfInfo {
     pub source: SymbolSource,
     pub notes: Vec<String>,
     pub truncated: bool,
+    /// The section headers exist but couldn't be used (too many, a wrong
+    /// entry size): `sections` is unreadable, not empty.
+    pub sections_unreadable: bool,
+    /// The dynamic symbols couldn't be read: exports and imports are
+    /// unreadable, not empty.
+    pub symbols_unreadable: bool,
+}
+
+/// What `native_strings` found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeStrings {
+    /// Each string with its virtual address.
+    pub strings: Vec<(u64, String)>,
+    /// Something was left out (a cap, a cut run, an area past the file).
+    pub truncated: bool,
+    /// Read from the non-executable `PT_LOAD` segments because no named
+    /// string section could be read.
+    pub from_segments: bool,
+    /// Neither a string section nor a non-executable segment could be read:
+    /// the strings are unreadable, not empty.
+    pub unreadable: bool,
 }
 
 impl ElfInfo {
@@ -229,6 +277,7 @@ pub(crate) fn parse_with(bytes: &[u8], limit: usize) -> (Result<ElfInfo, ApkErro
         needed: Vec::new(),
         notes: Vec::new(),
         truncated: false,
+        symbols_unreadable: false,
         left: limit,
         used: 0,
     };
@@ -237,10 +286,13 @@ pub(crate) fn parse_with(bytes: &[u8], limit: usize) -> (Result<ElfInfo, ApkErro
 }
 
 /// Item sizes charged to the model: twice the item (a growing `Vec` may
-/// hold up to twice its length) plus its text.
+/// hold up to twice its length) plus its text's capacity.
 const SYMBOL_COST: usize = 2 * std::mem::size_of::<Symbol>();
 const SECTION_COST: usize = 2 * std::mem::size_of::<Section>();
 const PLT_COST: usize = 2 * std::mem::size_of::<PltSlot>();
+/// One memo entry (a name offset or symbol index to a position), with the
+/// hash table's overhead.
+const MEMO_COST: usize = 4 * std::mem::size_of::<(u32, usize)>();
 const STRING_COST: usize = 2 * std::mem::size_of::<String>();
 
 /// What is being built, and the model budget.
@@ -250,6 +302,7 @@ struct Out {
     needed: Vec<String>,
     notes: Vec<String>,
     truncated: bool,
+    symbols_unreadable: bool,
     left: usize,
     used: usize,
 }
@@ -425,17 +478,32 @@ fn raw_section(l: Layout, r: &mut Reader<'_>) -> Result<RawSection, ApkError> {
     })
 }
 
-/// The section headers, index 0 included: (sections, `e_shstrndx`, the
-/// program header count from section 0 when `e_phnum` is `PN_XNUM`).
-type SectionTable = (Vec<RawSection>, usize, Option<u64>);
+/// The section headers, index 0 included.
+#[derive(Default)]
+struct SectionTable {
+    secs: Vec<RawSection>,
+    /// `e_shstrndx`, or section 0's link under extended numbering.
+    strndx: usize,
+    /// The program header count from section 0 when `e_phnum` is `PN_XNUM`.
+    phnum: Option<u64>,
+    /// Why the headers were ignored (the library is then read through
+    /// `PT_DYNAMIC` alone).
+    ignored: Option<&'static str>,
+}
 
+/// The section headers. Too many of them, or a wrong `e_shentsize`, makes
+/// them ignored (the loader doesn't need them); a table past the file is
+/// `Malformed`.
 fn read_sections(bytes: &[u8], h: &Header) -> Result<SectionTable, ApkError> {
     if h.shoff == 0 {
-        return Ok((Vec::new(), 0, None));
+        return Ok(SectionTable::default());
     }
     let l = h.layout;
     if usize::from(h.shentsize) != l.shdr() {
-        return Err(bad(PART_SECTIONS, h.shoff));
+        return Ok(SectionTable {
+            ignored: Some(NOTE_SHENTSIZE),
+            ..SectionTable::default()
+        });
     }
     let first = table(bytes, h.shoff, 1, l.shdr()).ok_or(bad(PART_SECTIONS, h.shoff))?;
     let first = raw_section(l, &mut Reader::new(first, PART_SECTIONS))
@@ -452,7 +520,11 @@ fn read_sections(bytes: &[u8], h: &Header) -> Result<SectionTable, ApkError> {
     };
     let phnum = (h.phnum == PN_XNUM).then_some(u64::from(first.info));
     if count > MAX_SECTIONS as u64 {
-        return Err(ApkError::TooLarge("ELF sections"));
+        return Ok(SectionTable {
+            phnum,
+            ignored: Some(NOTE_TOO_MANY_SECTIONS),
+            ..SectionTable::default()
+        });
     }
     let all = table(bytes, h.shoff, count, l.shdr()).ok_or(bad(PART_SECTIONS, h.shoff))?;
     let mut r = Reader::new(all, PART_SECTIONS);
@@ -460,7 +532,12 @@ fn read_sections(bytes: &[u8], h: &Header) -> Result<SectionTable, ApkError> {
     for _ in 0..count {
         secs.push(raw_section(l, &mut r).map_err(|e| e.shifted(h.shoff as usize))?);
     }
-    Ok((secs, strndx, phnum))
+    Ok(SectionTable {
+        secs,
+        strndx,
+        phnum,
+        ignored: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -538,6 +615,11 @@ impl<'a> Map<'a> {
     /// The file bytes from `addr` to the end of its segment's file part
     /// (and of the file): `None` when no `PT_LOAD` maps it.
     fn at(&self, addr: u64) -> Option<&'a [u8]> {
+        self.at_offset(addr).map(|(_, b)| b)
+    }
+
+    /// `at`, with the file offset the bytes start at.
+    fn at_offset(&self, addr: u64) -> Option<(usize, &'a [u8])> {
         let s = self
             .loads
             .iter()
@@ -549,7 +631,7 @@ impl<'a> Map<'a> {
             .and_then(|e| usize::try_from(e).ok())
             .unwrap_or(usize::MAX)
             .min(self.bytes.len());
-        self.bytes.get(start..end)
+        Some((start, self.bytes.get(start..end)?))
     }
 
     /// At most `len` bytes from `addr`.
@@ -606,6 +688,17 @@ struct SymTable<'a> {
     count: usize,
     strtab: &'a [u8],
     from_symtab: bool,
+    /// File offsets of the entries and the string table, to compare the
+    /// section headers' view with the loader's.
+    offset: usize,
+    str_offset: usize,
+}
+
+impl SymTable<'_> {
+    /// The same table, as far as a reader can tell.
+    fn same_as(&self, other: &SymTable<'_>) -> bool {
+        (self.offset, self.count, self.str_offset) == (other.offset, other.count, other.str_offset)
+    }
 }
 
 struct RawSym {
@@ -680,6 +773,9 @@ fn section_symtab<'a>(
         count: usize::try_from(count).unwrap_or(0),
         strtab,
         from_symtab: s.kind == SHT_SYMTAB,
+        // Both fit: their bytes were found in the file.
+        offset: usize::try_from(s.offset).unwrap_or(usize::MAX),
+        str_offset: usize::try_from(strs.offset).unwrap_or(usize::MAX),
     })
 }
 
@@ -694,7 +790,7 @@ fn sym_kind(info: u8) -> SymKind {
 
 fn jni_len(jni: &Option<JniName>) -> usize {
     jni.as_ref().map_or(0, |j| {
-        j.class.len() + j.method.len() + j.signature.as_ref().map_or(0, String::len)
+        j.class.capacity() + j.method.capacity() + j.signature.as_ref().map_or(0, String::capacity)
     })
 }
 
@@ -726,7 +822,7 @@ fn read_symbols(l: Layout, t: &SymTable<'_>, out: &mut Out) {
         if name.is_empty() {
             continue;
         }
-        if !out.take(SYMBOL_COST + name.len() + jni_len(&jni)) {
+        if !out.take(SYMBOL_COST + MEMO_COST + name.capacity() + jni_len(&jni)) {
             out.cut(NOTE_MEMORY);
             break;
         }
@@ -745,7 +841,7 @@ fn read_symbols(l: Layout, t: &SymTable<'_>, out: &mut Out) {
         });
     }
     if past > 0 {
-        out.note(format!(
+        out.cut(format!(
             "{past} symbols name text past their string table and were skipped"
         ));
     }
@@ -783,7 +879,7 @@ fn read_plt(l: Layout, relocs: &[u8], rela: bool, t: &SymTable<'_>, out: &mut Ou
             unnamed += 1;
             continue;
         };
-        if !out.take(PLT_COST + symbol.len()) {
+        if !out.take(PLT_COST + MEMO_COST + symbol.capacity()) {
             out.cut(NOTE_MEMORY);
             break;
         }
@@ -794,7 +890,7 @@ fn read_plt(l: Layout, relocs: &[u8], rela: bool, t: &SymTable<'_>, out: &mut Ou
         });
     }
     if unnamed > 0 {
-        out.note(format!("{unnamed} PLT slots name no readable symbol"));
+        out.cut(format!("{unnamed} PLT slots name no readable symbol"));
     }
 }
 
@@ -883,23 +979,17 @@ fn gnu_hash_count(l: Layout, h: &[u8]) -> Result<(usize, bool), ()> {
 }
 
 /// The dynamic symbol table through `PT_DYNAMIC` (see the module notes).
-fn dynamic_symtab<'a>(
-    l: Layout,
-    map: &Map<'a>,
-    d: &Dynamic,
-    out: &mut Out,
-) -> Result<Option<SymTable<'a>>, ApkError> {
-    let Some(symtab) = d.symtab else {
-        out.cut(NOTE_NO_DYNAMIC);
-        return Ok(None);
-    };
+/// The loader's table, with notes about what it left out; or why it can't
+/// be read.
+type DynamicView<'a> = Result<(SymTable<'a>, Vec<&'static str>), &'static str>;
+
+fn dynamic_symtab<'a>(l: Layout, map: &Map<'a>, d: &Dynamic) -> DynamicView<'a> {
+    let symtab = d.symtab.ok_or(NOTE_NO_DYNAMIC)?;
     if d.syment.is_some_and(|e| e != l.sym() as u64) {
-        return Err(bad(PART_SYMBOLS, symtab));
+        return Err(NOTE_SYMENT);
     }
-    let Some(entries) = map.at(symtab) else {
-        out.cut(NOTE_DYNSYM_PAST);
-        return Ok(None);
-    };
+    let (offset, entries) = map.at_offset(symtab).ok_or(NOTE_DYNSYM_PAST)?;
+    let mut cuts = Vec::new();
     let count = if let Some(hash) = d.hash {
         let nchain = map.at(hash).and_then(|h| {
             Reader::new(h, "ELF hash")
@@ -907,53 +997,58 @@ fn dynamic_symtab<'a>(
                 .and_then(|mut r| r.u32())
                 .ok()
         });
-        match nchain {
-            Some(n) => n as usize,
-            None => {
-                out.cut(NOTE_HASH_UNREADABLE);
-                return Ok(None);
-            }
-        }
+        nchain.ok_or(NOTE_HASH_UNREADABLE)? as usize
     } else if let Some(gnu) = d.gnu_hash {
-        match map.at(gnu).ok_or(()).and_then(|h| gnu_hash_count(l, h)) {
-            Ok((n, capped)) => {
-                if capped {
-                    out.cut(NOTE_GNU_CHAIN);
-                }
-                n
-            }
-            Err(()) => {
-                out.cut(NOTE_HASH_UNREADABLE);
-                return Ok(None);
-            }
+        let (n, capped) = map
+            .at(gnu)
+            .ok_or(())
+            .and_then(|h| gnu_hash_count(l, h))
+            .map_err(|()| NOTE_HASH_UNREADABLE)?;
+        if capped {
+            cuts.push(NOTE_GNU_CHAIN);
         }
+        n
     } else {
-        out.cut(NOTE_NO_HASH);
-        return Ok(None);
+        return Err(NOTE_NO_HASH);
     };
     let held = entries.len() / l.sym();
     let count = if count > held {
-        out.cut(NOTE_HASH_PAST_FILE);
+        cuts.push(NOTE_HASH_PAST_FILE);
         held
     } else {
         count
     };
-    let Some(strtab) = d.strtab.and_then(|s| map.at_most(s, d.strsz)) else {
-        out.cut(NOTE_DYNSTR);
-        return Ok(None);
+    let strtab = d.strtab.ok_or(NOTE_DYNSTR)?;
+    let (str_offset, strtab) = map.at_offset(strtab).ok_or(NOTE_DYNSTR)?;
+    let strtab = match d.strsz.and_then(|n| usize::try_from(n).ok()) {
+        Some(n) => strtab.get(..n).unwrap_or(strtab),
+        None => strtab,
     };
-    Ok(Some(SymTable {
-        entries,
-        count,
-        strtab,
-        from_symtab: false,
-    }))
+    Ok((
+        SymTable {
+            entries,
+            count,
+            strtab,
+            from_symtab: false,
+            offset,
+            str_offset,
+        },
+        cuts,
+    ))
 }
 
 fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
     let h = read_header(bytes)?;
     let l = h.layout;
-    let (secs, strndx, xnum) = read_sections(bytes, &h)?;
+    let SectionTable {
+        secs,
+        strndx,
+        phnum: xnum,
+        ignored,
+    } = read_sections(bytes, &h)?;
+    if let Some(why) = ignored {
+        out.cut(why);
+    }
     let raw_segs = read_segments(bytes, &h, xnum)?;
     let map = Map {
         bytes,
@@ -977,7 +1072,7 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
         let name = names
             .and_then(|t| c_name(t, s.name))
             .map_or_else(|| "?".to_string(), |(n, _)| n);
-        if !out.take(SECTION_COST + name.len()) {
+        if !out.take(SECTION_COST + name.capacity()) {
             out.cut(NOTE_MEMORY);
             break;
         }
@@ -1019,24 +1114,54 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
         .or_else(|| dyn_section.and_then(|s| span(bytes, s.offset, s.size)));
     let d = dyn_bytes.map(|b| read_dynamic(l, b));
 
-    // Dynamic symbols, then .symtab.
-    let dynsym = secs.iter().position(|s| s.kind == SHT_DYNSYM);
-    let (source, dyn_table) = match (dynsym, &d) {
-        (Some(i), _) => (
-            SymbolSource::SectionHeaders,
-            Some(section_symtab(bytes, l, &secs, i)?),
-        ),
-        (None, Some(d)) => {
-            if !secs.is_empty() {
-                out.note(NOTE_NO_DYNSYM);
+    // Dynamic symbols: the loader's table (DT_SYMTAB) is authoritative; a
+    // `.dynsym` section only confirms it, or stands in when there is none.
+    let dyn_view = d.as_ref().map(|d| dynamic_symtab(l, &map, d));
+    let sec_view = secs
+        .iter()
+        .position(|s| s.kind == SHT_DYNSYM)
+        .map(|i| section_symtab(bytes, l, &secs, i));
+    let (source, dyn_table) = match (dyn_view, sec_view) {
+        (Some(Ok((t, cuts))), sec) => {
+            for c in cuts {
+                out.cut(c);
             }
-            (
-                SymbolSource::DynamicSegment,
-                dynamic_symtab(l, &map, d, out)?,
-            )
+            let source = match sec {
+                Some(Ok(s)) if s.same_as(&t) => SymbolSource::SectionHeaders,
+                Some(Ok(_)) => {
+                    out.note(NOTE_DYNSYM_DECOY);
+                    SymbolSource::DynamicSegment
+                }
+                Some(Err(_)) => {
+                    out.note(NOTE_DYNSYM_MALFORMED);
+                    SymbolSource::DynamicSegment
+                }
+                None => {
+                    if !secs.is_empty() {
+                        out.note(NOTE_NO_DYNSYM);
+                    }
+                    SymbolSource::DynamicSegment
+                }
+            };
+            (source, Some(t))
         }
-        (None, None) => {
-            out.cut(NOTE_NO_DYNAMIC);
+        (dyn_view, Some(Ok(s))) => {
+            // No usable loader view: the section, said so.
+            if let Some(Err(why)) = dyn_view {
+                out.cut(why);
+                out.cut(NOTE_SECTION_ONLY);
+            }
+            (SymbolSource::SectionHeaders, Some(s))
+        }
+        (dyn_view, sec) => {
+            out.cut(match dyn_view {
+                Some(Err(why)) => why,
+                _ => NOTE_NO_DYNAMIC,
+            });
+            if matches!(sec, Some(Err(_))) {
+                out.note(NOTE_DYNSYM_MALFORMED_ONLY);
+            }
+            out.symbols_unreadable = true;
             let source = if secs.is_empty() {
                 SymbolSource::DynamicSegment
             } else {
@@ -1049,36 +1174,35 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
         read_symbols(l, t, out);
     }
     if let Some(i) = secs.iter().position(|s| s.kind == SHT_SYMTAB) {
-        let t = section_symtab(bytes, l, &secs, i)?;
-        read_symbols(l, &t, out);
+        match section_symtab(bytes, l, &secs, i) {
+            Ok(t) => read_symbols(l, &t, out),
+            Err(_) => out.cut(NOTE_SYMTAB_MALFORMED),
+        }
     }
 
-    // PLT slots: the .rela.plt/.rel.plt section, else DT_JMPREL.
-    let plt_section = secs.iter().skip(1).find(|s| {
-        let want = match s.kind {
-            SHT_RELA => ".rela.plt",
-            SHT_REL => ".rel.plt",
-            _ => return false,
-        };
-        names
-            .and_then(|t| c_name(t, s.name))
-            .is_some_and(|(n, _)| n == want)
-    });
-    if let Some(s) = plt_section {
-        let rela = s.kind == SHT_RELA;
-        let fail = bad(PART_RELOCS, s.offset);
-        if s.entsize != l.reloc(rela) as u64 {
-            return Err(fail);
-        }
-        let relocs = span(bytes, s.offset, s.size).ok_or(fail.clone())?;
-        let link = s.link as usize;
-        let linked = secs.get(link).ok_or(fail.clone())?;
-        if !matches!(linked.kind, SHT_DYNSYM | SHT_SYMTAB) {
-            return Err(fail);
-        }
-        let t = section_symtab(bytes, l, &secs, link)?;
-        read_plt(l, relocs, rela, &t, out);
-    } else if let (Some(d), Some(t)) = (&d, &dyn_table)
+    // PLT slots: DT_JMPREL (what the loader uses), else the
+    // .rela.plt/.rel.plt section. A damaged section header is noted.
+    // `sections` lists `secs` from index 1 on, in order, so the zip pairs
+    // each header with its name (decoded once).
+    let plt_section = secs
+        .iter()
+        .skip(1)
+        .zip(&sections)
+        .find_map(|(s, named)| {
+            let want = match s.kind {
+                SHT_RELA => ".rela.plt",
+                SHT_REL => ".rel.plt",
+                _ => return None,
+            };
+            (named.name == want).then_some((s, want))
+        })
+        .map(|(s, name)| (plt_from_section(bytes, l, &secs, s), name));
+    if let Some((Err(()), name)) = &plt_section {
+        out.note(format!(
+            "The {name} section header is malformed; it wasn't read"
+        ));
+    }
+    if let (Some(d), Some(t)) = (&d, &dyn_table)
         && let Some(jmprel) = d.jmprel
     {
         let rela = match d.pltrel {
@@ -1091,6 +1215,8 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
             (_, None) => out.cut(NOTE_PLT_UNREADABLE),
             (Some(rela), Some(relocs)) => read_plt(l, relocs, rela, t, out),
         }
+    } else if let Some((Ok((relocs, rela, t)), _)) = plt_section {
+        read_plt(l, relocs, rela, &t, out);
     }
 
     // Needed libraries, named through DT_STRTAB or the dynamic section's link.
@@ -1114,7 +1240,7 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
                         unreadable += 1;
                         continue;
                     };
-                    if !out.take(STRING_COST + name.len()) {
+                    if !out.take(STRING_COST + name.capacity()) {
                         out.cut(NOTE_MEMORY);
                         break;
                     }
@@ -1148,33 +1274,83 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
         source,
         notes: std::mem::take(&mut out.notes),
         truncated: out.truncated,
+        sections_unreadable: ignored.is_some(),
+        symbols_unreadable: out.symbols_unreadable,
     })
 }
 
-/// Printable ASCII runs of at least 4 bytes in `.rodata`, `.data.rel.ro` and
-/// `.data` (without section headers: the non-executable `PT_LOAD` segments,
-/// or every one when all are executable), each with its virtual address.
-/// At most `MAX_NATIVE_STRINGS` strings and `MAX_NATIVE_STRING_BYTES` of
-/// text; a run is cut at `MAX_NATIVE_STRING_LEN`; at most the file's length
-/// is scanned in all. The flag is true when anything was left out.
-pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> (Vec<(u64, String)>, bool) {
-    let mut areas: Vec<(u64, u64, u64)> = Vec::new();
-    if info.sections.is_empty() {
-        let data: Vec<&Segment> = info.segments.iter().filter(|s| !s.exec).collect();
-        let segs = if data.is_empty() {
-            info.segments.iter().collect()
-        } else {
-            data
-        };
-        areas.extend(segs.iter().map(|s| (s.vaddr, s.offset, s.filesz)));
-    } else {
-        areas.extend(
-            info.sections
-                .iter()
-                .filter(|s| s.kind != SHT_NOBITS && STRING_SECTIONS.contains(&s.name.as_str()))
-                .map(|s| (s.addr, s.offset, s.size)),
-        );
+/// A PLT relocation section, checked: its entry size, its bytes in the
+/// file, and a link to a readable symbol table.
+fn plt_from_section<'a>(
+    bytes: &'a [u8],
+    l: Layout,
+    secs: &[RawSection],
+    s: &RawSection,
+) -> Result<(&'a [u8], bool, SymTable<'a>), ()> {
+    let rela = s.kind == SHT_RELA;
+    if s.entsize != l.reloc(rela) as u64 {
+        return Err(());
     }
+    let relocs = span(bytes, s.offset, s.size).ok_or(())?;
+    let link = s.link as usize;
+    if !secs
+        .get(link)
+        .is_some_and(|t| matches!(t.kind, SHT_DYNSYM | SHT_SYMTAB))
+    {
+        return Err(());
+    }
+    let t = section_symtab(bytes, l, secs, link).map_err(drop)?;
+    Ok((relocs, rela, t))
+}
+
+/// Printable ASCII runs of at least 4 bytes in `.rodata`, `.data.rel.ro` and
+/// `.data`, each with its virtual address. When no such section starts in
+/// the file (no section headers, names unreadable or renamed, offsets past
+/// the file), the non-executable `PT_LOAD` segments are scanned instead
+/// (`from_segments`); when none of those can be read either, the result is
+/// `unreadable`, never a silent empty list. At most `MAX_NATIVE_STRINGS`
+/// strings and `MAX_NATIVE_STRING_BYTES` of text; a run is cut at
+/// `MAX_NATIVE_STRING_LEN`; at most the file's length is scanned in all.
+pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> NativeStrings {
+    let starts_in_file = |offset: u64| usize::try_from(offset).is_ok_and(|o| o < bytes.len());
+    let named: Vec<(u64, u64, u64)> = info
+        .sections
+        .iter()
+        .filter(|s| {
+            s.kind != SHT_NOBITS
+                && STRING_SECTIONS.contains(&s.name.as_str())
+                && starts_in_file(s.offset)
+        })
+        .map(|s| (s.addr, s.offset, s.size))
+        .collect();
+    let (areas, from_segments) = if named.is_empty() {
+        let segs = info
+            .segments
+            .iter()
+            .filter(|s| !s.exec && starts_in_file(s.offset))
+            .map(|s| (s.vaddr, s.offset, s.filesz))
+            .collect();
+        (segs, true)
+    } else {
+        (named, false)
+    };
+    if areas.is_empty() {
+        return NativeStrings {
+            unreadable: true,
+            ..NativeStrings::default()
+        };
+    }
+    let (strings, truncated) = scan_strings(bytes, areas);
+    NativeStrings {
+        strings,
+        truncated,
+        from_segments,
+        unreadable: false,
+    }
+}
+
+/// The strings of `areas` (vaddr, offset, size) with the caps.
+fn scan_strings(bytes: &[u8], areas: Vec<(u64, u64, u64)>) -> (Vec<(u64, String)>, bool) {
     let mut out = Vec::new();
     let mut used = 0usize;
     let mut truncated = false;
@@ -1431,9 +1607,10 @@ mod tests {
             assert_eq!(dynsym.offset, off as u64);
             assert_eq!(dynsym.size, size as u64);
             assert_eq!(dynsym.addr, BASE + off as u64);
-            assert_eq!(info.segments.len(), 1);
-            assert!(info.segments[0].exec);
-            assert_eq!(info.segments[0].filesz, built.bytes.len() as u64);
+            assert_eq!(info.segments.len(), 2);
+            assert!(info.segments[0].exec && !info.segments[1].exec);
+            let mapped: u64 = info.segments.iter().map(|s| s.filesz).sum();
+            assert_eq!(mapped, built.bytes.len() as u64);
             let foo = info.symbols.iter().find(|s| s.name == "foo").unwrap();
             assert_eq!((foo.value, foo.size, foo.kind), (0x100, 16, SymKind::Func));
             assert!(foo.global && foo.defined && !foo.from_symtab);
@@ -1510,8 +1687,9 @@ mod tests {
                 );
                 assert!(!info.truncated, "{:?}", info.notes);
                 // Strings come from the segments then.
-                let (strings, _) = native_strings(&built.bytes, &info);
-                assert!(strings.iter().any(|(_, s)| s == "hello"));
+                let strings = native_strings(&built.bytes, &info);
+                assert!(strings.from_segments && !strings.unreadable);
+                assert!(strings.strings.iter().any(|(_, s)| s == "hello"));
             }
         }
     }
@@ -1540,7 +1718,7 @@ mod tests {
         spec.section_headers = false;
         spec.hash = Hash::None;
         let info = parse_elf(&build(&spec).bytes).unwrap();
-        assert!(info.symbols.is_empty());
+        assert!(info.symbols.is_empty() && info.symbols_unreadable);
         assert!(info.truncated);
         assert!(
             info.notes.iter().any(|n| n.contains("hash")),
@@ -1617,8 +1795,13 @@ mod tests {
     fn native_strings_from_rodata_min_4_and_capped() {
         let built = build(&basic(true));
         let info = parse_elf(&built.bytes).unwrap();
-        let (strings, truncated) = native_strings(&built.bytes, &info);
-        assert!(!truncated);
+        let NativeStrings {
+            strings,
+            truncated,
+            from_segments,
+            unreadable,
+        } = native_strings(&built.bytes, &info);
+        assert!(!truncated && !from_segments && !unreadable);
         let (ro, _) = built.blob(".rodata");
         let (data, _) = built.blob(".data");
         let ro = BASE + ro as u64;
@@ -1636,7 +1819,9 @@ mod tests {
         spec.rodata = b"abcd\0".repeat(MAX_NATIVE_STRINGS + 10);
         let built = build(&spec);
         let info = parse_elf(&built.bytes).unwrap();
-        let (strings, truncated) = native_strings(&built.bytes, &info);
+        let NativeStrings {
+            strings, truncated, ..
+        } = native_strings(&built.bytes, &info);
         assert!(truncated);
         assert_eq!(strings.len(), MAX_NATIVE_STRINGS);
         // The byte cap.
@@ -1644,7 +1829,9 @@ mod tests {
         spec.rodata = [vec![b'A'; 1000], vec![0]].concat().repeat(3000);
         let built = build(&spec);
         let info = parse_elf(&built.bytes).unwrap();
-        let (strings, truncated) = native_strings(&built.bytes, &info);
+        let NativeStrings {
+            strings, truncated, ..
+        } = native_strings(&built.bytes, &info);
         assert!(truncated);
         let total: usize = strings.iter().map(|(_, s)| s.len()).sum();
         assert!(total <= MAX_NATIVE_STRING_BYTES);
@@ -1665,13 +1852,32 @@ mod tests {
         matches!(r, Err(ApkError::Malformed { .. }))
     }
 
+    /// A library whose `.dynsym` header is damaged: the table is reported
+    /// malformed, the loader's view (`PT_DYNAMIC`) still gives the symbols,
+    /// and the sections stay listed.
+    fn dynsym_reported_malformed(bytes: &[u8]) {
+        let info = parse_elf(bytes).unwrap();
+        assert!(
+            info.notes
+                .iter()
+                .any(|n| n.contains(".dynsym") && n.contains("malformed")),
+            "{:?}",
+            info.notes
+        );
+        assert_eq!(info.source, SymbolSource::DynamicSegment);
+        assert_eq!(names(info.exports()), ["bar", "foo"]);
+        assert_eq!(names(info.imports()), ["puts"]);
+        assert!(info.sections.iter().any(|s| s.name == ".rodata"));
+        assert!(!info.symbols_unreadable && !info.sections_unreadable);
+    }
+
     #[test]
     fn zero_entsize_is_malformed() {
         for class64 in [true, false] {
             let mut built = build(&basic(class64));
             let at = built.entsize_at(".dynsym");
             built.put_word(at, 0);
-            assert!(malformed(parse_elf(&built.bytes)));
+            dynsym_reported_malformed(&built.bytes);
         }
     }
 
@@ -1680,10 +1886,252 @@ mod tests {
         let mut built = build(&basic(true));
         let at = built.link_at(".dynsym");
         built.put_u32(at, 1);
-        assert!(malformed(parse_elf(&built.bytes)));
+        dynsym_reported_malformed(&built.bytes);
         // Linking past the section list too.
         built.put_u32(at, 999);
-        assert!(malformed(parse_elf(&built.bytes)));
+        dynsym_reported_malformed(&built.bytes);
+    }
+
+    #[test]
+    fn damaged_dynsym_header_keeps_exports_via_dynamic() {
+        for class64 in [true, false] {
+            let mut built = build(&basic(class64));
+            let at = built.offset_at(".dynsym");
+            built.put_word(at, 0x7fff_0000);
+            dynsym_reported_malformed(&built.bytes);
+            let mut built = build(&basic(class64));
+            let at = built.entsize_at(".dynsym");
+            built.put_word(at, 7);
+            dynsym_reported_malformed(&built.bytes);
+        }
+    }
+
+    #[test]
+    fn damaged_symtab_keeps_dynamic_symbols() {
+        let mut spec = basic(true);
+        spec.symtab = Some(vec![
+            TSym::local("helper", 0x500),
+            TSym::func("foo", 0x100, 16),
+        ]);
+        for damage in 0..3 {
+            let mut built = build(&spec);
+            match damage {
+                0 => {
+                    let at = built.link_at(".symtab");
+                    built.put_u32(at, 0);
+                }
+                1 => {
+                    let at = built.entsize_at(".symtab");
+                    built.put_word(at, 0);
+                }
+                _ => {
+                    let at = built.size_at(".symtab");
+                    built.put_word(at, 0x7fff_ffff);
+                }
+            }
+            let info = parse_elf(&built.bytes).unwrap();
+            assert_eq!(names(info.exports()), ["bar", "foo"]);
+            assert!(info.symbols.iter().all(|s| !s.from_symtab));
+            assert!(info.truncated);
+            assert!(
+                info.notes.iter().any(|n| n.contains(".symtab")),
+                "{:?}",
+                info.notes
+            );
+        }
+    }
+
+    #[test]
+    fn bad_rela_plt_header_keeps_symbols() {
+        for class64 in [true, false] {
+            let name = if class64 { ".rela.plt" } else { ".rel.plt" };
+            for damage in 0..2 {
+                let mut built = build(&basic(class64));
+                if damage == 0 {
+                    let at = built.entsize_at(name);
+                    built.put_word(at, 0);
+                } else {
+                    let at = built.link_at(name);
+                    built.put_u32(at, 2);
+                }
+                let info = parse_elf(&built.bytes).unwrap();
+                assert_eq!(names(info.exports()), ["bar", "foo"]);
+                // The loader's DT_JMPREL still names the slots.
+                assert_eq!(
+                    info.plt,
+                    [PltSlot {
+                        index: 0,
+                        symbol: "puts".to_string()
+                    }]
+                );
+                assert!(
+                    info.notes.iter().any(|n| n.contains(name)),
+                    "{:?}",
+                    info.notes
+                );
+            }
+        }
+    }
+
+    /// Section headers ignored: no sections (shown as unreadable), symbols
+    /// through `PT_DYNAMIC`, strings from the segments.
+    fn sections_ignored(bytes: &[u8]) {
+        let info = parse_elf(bytes).unwrap();
+        assert!(info.sections.is_empty());
+        assert!(info.sections_unreadable && info.truncated);
+        assert!(
+            info.notes.iter().any(|n| n.contains("Section headers")),
+            "{:?}",
+            info.notes
+        );
+        assert_eq!(info.source, SymbolSource::DynamicSegment);
+        assert_eq!(names(info.exports()), ["bar", "foo"]);
+        assert_eq!(info.needed, ["liblog.so", "libc.so"]);
+        assert_eq!(info.plt.len(), 1);
+        let strings = native_strings(bytes, &info);
+        assert!(strings.from_segments);
+        assert!(strings.strings.iter().any(|(_, s)| s == "secret1"));
+    }
+
+    #[test]
+    fn too_many_sections_falls_back_to_dynamic() {
+        for class64 in [true, false] {
+            let mut built = build(&basic(class64));
+            let at = built.shnum_at();
+            built.put_u16(at, (MAX_SECTIONS + 1) as u16);
+            sections_ignored(&built.bytes);
+        }
+    }
+
+    #[test]
+    fn bad_shentsize_falls_back_to_dynamic() {
+        for class64 in [true, false] {
+            let mut built = build(&basic(class64));
+            let at = built.shentsize_at();
+            built.put_u16(at, 63);
+            sections_ignored(&built.bytes);
+        }
+    }
+
+    #[test]
+    fn strings_from_segments_when_sections_unnamed() {
+        let mut built = build(&basic(true));
+        // e_shstrndx names .dynsym, not a string table: every name is "?".
+        let at = built.shstrndx_at();
+        built.put_u16(at, 1);
+        let info = parse_elf(&built.bytes).unwrap();
+        assert!(info.notes.iter().any(|n| n.contains("Section names")));
+        let strings = native_strings(&built.bytes, &info);
+        assert!(strings.from_segments && !strings.unreadable);
+        let (ro, _) = built.blob(".rodata");
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + ro as u64 + 4, "hello".to_string()))
+        );
+        // Renamed string sections: the same.
+        let mut built = build(&basic(true));
+        let (off, size) = built.blob(".shstrtab");
+        for b in &mut built.bytes[off..off + size] {
+            if *b == b'.' {
+                *b = b'_';
+            }
+        }
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        assert!(strings.from_segments);
+        assert!(strings.strings.iter().any(|(_, s)| s == "hello"));
+    }
+
+    #[test]
+    fn strings_unreadable_is_flagged() {
+        // No section headers and no non-executable segment.
+        let mut spec = basic(true);
+        spec.section_headers = false;
+        let mut built = build(&spec);
+        let at = built.pflags_at(1);
+        built.put_u32(at, 5);
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        assert!(strings.unreadable);
+        assert!(strings.strings.is_empty());
+        // String sections past the file, and no segment to fall back to.
+        let mut built = build(&basic(true));
+        for name in [".rodata", ".data.rel.ro", ".data"] {
+            let at = built.offset_at(name);
+            built.put_word(at, 0x7fff_0000);
+        }
+        let at = built.pflags_at(1);
+        built.put_u32(at, 5);
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        assert!(strings.unreadable);
+    }
+
+    #[test]
+    fn decoy_dynsym_section_loses_to_dt_symtab() {
+        // A short .dynsym: only "foo" in the section's view.
+        let mut built = build(&basic(true));
+        let at = built.size_at(".dynsym");
+        built.put_word(at, 48);
+        let info = parse_elf(&built.bytes).unwrap();
+        assert_eq!(info.source, SymbolSource::DynamicSegment);
+        assert_eq!(names(info.exports()), ["bar", "foo"]);
+        assert!(
+            info.notes.iter().any(|n| n.contains("disagree")),
+            "{:?}",
+            info.notes
+        );
+        // A .dynsym pointing at a decoy table (here .symtab's).
+        let mut spec = basic(true);
+        spec.symtab = Some(vec![TSym::func("decoy", 0x500, 4)]);
+        let mut built = build(&spec);
+        let (off, size) = built.blob(".symtab");
+        let link = built.link_at(".symtab");
+        let strtab = u32::from_le_bytes(built.bytes[link..link + 4].try_into().unwrap());
+        let at = built.offset_at(".dynsym");
+        built.put_word(at, off as u64);
+        let at = built.size_at(".dynsym");
+        built.put_word(at, size as u64);
+        let at = built.link_at(".dynsym");
+        built.put_u32(at, strtab);
+        let info = parse_elf(&built.bytes).unwrap();
+        assert_eq!(info.source, SymbolSource::DynamicSegment);
+        assert_eq!(names(info.exports()), ["bar", "foo"]);
+        assert!(info.notes.iter().any(|n| n.contains("disagree")));
+    }
+
+    #[test]
+    fn bad_dt_syment_is_said_not_an_error() {
+        let mut built = build(&basic(true));
+        let (off, size) = built.blob(".dynamic");
+        for at in (off..off + size).step_by(16) {
+            let tag = u64::from_le_bytes(built.bytes[at..at + 8].try_into().unwrap());
+            if tag == 11 {
+                built.put_word(at + 8, 0);
+            }
+        }
+        let info = parse_elf(&built.bytes).unwrap();
+        assert!(info.sections.iter().any(|s| s.name == ".rodata"));
+        assert!(
+            info.notes.iter().any(|n| n.contains("DT_SYMENT")),
+            "{:?}",
+            info.notes
+        );
+        assert!(info.truncated);
+        // Without section headers there is nothing else: unreadable.
+        let mut spec = basic(true);
+        spec.section_headers = false;
+        let mut built = build(&spec);
+        let (off, size) = built.blob(".dynamic");
+        for at in (off..off + size).step_by(16) {
+            let tag = u64::from_le_bytes(built.bytes[at..at + 8].try_into().unwrap());
+            if tag == 11 {
+                built.put_word(at + 8, 0);
+            }
+        }
+        let info = parse_elf(&built.bytes).unwrap();
+        assert!(info.symbols_unreadable && info.symbols.is_empty());
     }
 
     #[test]

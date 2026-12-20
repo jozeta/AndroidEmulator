@@ -1,9 +1,9 @@
 //! A small ELF writer for tests only: a little-endian shared library of
 //! either class with `.dynsym`/`.dynstr`, a SysV or GNU hash table, a PLT
 //! relocation table, `.rodata`, `.data.rel.ro`, `.data`, `.dynamic`, an
-//! optional `.symtab`/`.strtab`, and optional section headers. One `PT_LOAD`
-//! maps the whole file at `BASE` (so addresses are file offsets plus `BASE`),
-//! and a `PT_DYNAMIC` points at `.dynamic`. `Built` names where each section
+//! optional `.symtab`/`.strtab`, and optional section headers. Two `PT_LOAD`s
+//! map the file at `BASE` (so addresses are file offsets plus `BASE`): R+X up
+//! to `.rodata`, R+W from there on; a `PT_DYNAMIC` points at `.dynamic`. `Built` names where each section
 //! header sits so a test can damage it.
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
@@ -149,6 +149,36 @@ impl Built {
         self.header(name) + if self.class64 { 56 } else { 36 }
     }
 
+    /// Where `sh_offset` sits in section `name`'s header.
+    pub(crate) fn offset_at(&self, name: &str) -> usize {
+        self.header(name) + if self.class64 { 24 } else { 16 }
+    }
+
+    /// Where `sh_size` sits in section `name`'s header.
+    pub(crate) fn size_at(&self, name: &str) -> usize {
+        self.header(name) + if self.class64 { 32 } else { 20 }
+    }
+
+    /// Where `p_flags` sits in program header `i` (0 and 1 are the two
+    /// `PT_LOAD`s, 2 is `PT_DYNAMIC`).
+    pub(crate) fn pflags_at(&self, i: usize) -> usize {
+        if self.class64 {
+            64 + 56 * i + 4
+        } else {
+            52 + 32 * i + 24
+        }
+    }
+
+    /// Where `e_shentsize` sits.
+    pub(crate) fn shentsize_at(&self) -> usize {
+        if self.class64 { 58 } else { 46 }
+    }
+
+    /// Where `e_shstrndx` sits.
+    pub(crate) fn shstrndx_at(&self) -> usize {
+        if self.class64 { 62 } else { 50 }
+    }
+
     /// Where `e_shnum` sits.
     pub(crate) fn shnum_at(&self) -> usize {
         if self.class64 { 60 } else { 48 }
@@ -274,7 +304,7 @@ pub(crate) fn build(spec: &Spec) -> Built {
     let symsize = if class64 { 24 } else { 16 };
     let word = if class64 { 8 } else { 4 };
     // Header, patched at the end.
-    w.out.resize(ehsize + 2 * phentsize, 0);
+    w.out.resize(ehsize + 3 * phentsize, 0);
     w.align();
 
     let mut dynstr = Strtab::new();
@@ -551,13 +581,16 @@ pub(crate) fn build(spec: &Spec) -> Built {
     h.u32(0);
     h.u16(ehsize as u16);
     h.u16(phentsize as u16);
-    h.u16(2);
+    h.u16(3);
     h.u16(shentsize as u16);
     h.u16(shnum);
     h.u16(shstrndx);
-    // PT_LOAD over the whole file, then PT_DYNAMIC.
+    // PT_LOAD R+X up to .rodata, PT_LOAD R+W from there to the end, then
+    // PT_DYNAMIC.
+    let split = rodata.0;
     for (kind, flags, off, size) in [
-        (1u32, 5u32, 0usize, file_len as usize),
+        (1u32, 5u32, 0usize, split),
+        (1, 6, split, file_len as usize - split),
         (2, 6, dynamic_off, dynamic_size),
     ] {
         if class64 {

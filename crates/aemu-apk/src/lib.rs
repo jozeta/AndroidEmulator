@@ -64,8 +64,8 @@ pub use dex::{
 pub use elf::{
     ElfClass, ElfInfo, JniName, MAX_ELF_MODEL_BYTES, MAX_ELF_NOTES, MAX_LIBS,
     MAX_NATIVE_STRING_BYTES, MAX_NATIVE_STRING_LEN, MAX_NATIVE_STRINGS, MAX_NEEDED, MAX_SECTIONS,
-    MAX_SO_BYTES, MAX_SYMBOL_NAME, MAX_SYMBOLS, PltSlot, Section, Segment, SymKind, Symbol,
-    SymbolSource, decode_jni, native_strings, parse_elf,
+    MAX_SO_BYTES, MAX_SYMBOL_NAME, MAX_SYMBOLS, NativeStrings, PltSlot, Section, Segment, SymKind,
+    Symbol, SymbolSource, decode_jni, native_strings, parse_elf,
 };
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,

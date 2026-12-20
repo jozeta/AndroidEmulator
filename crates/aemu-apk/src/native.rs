@@ -3,15 +3,20 @@
 //! Android installs), read and parsed one at a time so only one library's
 //! bytes are in memory. A library over `MAX_SO_BYTES` is listed with the
 //! reason and not read. At most `MAX_LIBS` are listed (the rest counted in a
-//! note), and their parsed models share `MAX_NATIVE_MODEL_BYTES`.
+//! note), and their parsed models share `MAX_NATIVE_MODEL_BYTES`, each
+//! library always getting at least `MODEL_FLOOR` so early (attacker-named)
+//! libraries can't starve the later ones.
 
 use std::path::Path;
 
 use crate::apk::open_apk;
-use crate::elf::{ElfInfo, MAX_ELF_MODEL_BYTES, parse_with};
+use crate::elf::{ElfInfo, MAX_ELF_MODEL_BYTES, MAX_LIBS, parse_with};
 
-/// Most bytes the parsed models of all listed libraries may take together.
+/// Most bytes the parsed models of all listed libraries may take together,
+/// beyond each one's floor (so at most twice this in all).
 pub const MAX_NATIVE_MODEL_BYTES: usize = 64 << 20;
+/// The model bytes every library gets, whatever the others took.
+const MODEL_FLOOR: usize = MAX_NATIVE_MODEL_BYTES / MAX_LIBS;
 
 /// One library: the APK (as the caller named it), its entry, the ABI folder
 /// and file name, its stated size, and the parsed library or why it wasn't
@@ -97,7 +102,8 @@ fn libs_with(apks: &[(String, &Path)], limits: Limits) -> (Vec<NativeLib>, Vec<S
                 // Read, parsed and dropped here: one library in memory.
                 match apk.read_entry(&entry, limits.so_bytes) {
                     Ok(bytes) => {
-                        let (info, used) = parse_with(&bytes, model_left.min(MAX_ELF_MODEL_BYTES));
+                        let (info, used) =
+                            parse_with(&bytes, model_left.clamp(MODEL_FLOOR, MAX_ELF_MODEL_BYTES));
                         model_left = model_left.saturating_sub(used);
                         info.map_err(|e| e.to_string())
                     }
