@@ -22,19 +22,19 @@ pub mod diffview;
 mod diffview_tests;
 mod facts;
 pub(crate) use facts::{access_text, mode_text};
-pub(crate) use paged::next_request;
+pub(crate) use source::next_request;
 mod open;
-mod paged;
 pub mod save;
 #[cfg(test)]
 mod save_tests;
+mod source;
 #[cfg(test)]
 mod tests;
 
 use self::decode::{DecodePanel, SELECT_FIRST};
 use self::facts::{FactsStrip, Size, small};
 use self::open::{Built, NOT_TEXT, PAGED_NOTE, RENDER_CUT, SQLITE_NOTE};
-use self::paged::{PAGE_FAILED, PagedSource, SearchAnswer, StringsAnswer};
+use self::source::{DeviceHexSource, PAGE_FAILED, SearchAnswer, StringsAnswer};
 use super::editor::TextEditor;
 use super::hexview::{HexAction, HexView, NoSource, offset_digits};
 use super::highlight::Lang;
@@ -497,7 +497,7 @@ impl Ready {
 
 /// A file over the edit cap, read in pages.
 struct Paged {
-    src: PagedSource,
+    src: DeviceHexSource,
     hex: Option<HexView>,
     mode: Mode,
     /// The page the text view shows.
@@ -703,7 +703,7 @@ impl Viewer {
             self.compare_left_too_big(self.facts.facts.as_ref().map_or(0, |f| f.size));
             self.facts.size = Size::MoreThan(EDIT_CAP as u64);
             self.facts.file_type = Some(file_type(&update.bytes));
-            let mut src = PagedSource::new(self.path.clone());
+            let mut src = DeviceHexSource::new(self.path.clone());
             src.start();
             self.state = State::Paged(Box::new(Paged {
                 src,
@@ -1397,7 +1397,7 @@ impl Viewer {
                         .add_enabled(p.text_page > 0, Button::new("Previous"))
                         .clicked()
                     {
-                        p.text_page -= 1;
+                        p.text_page = p.text_page.saturating_sub(1);
                     }
                     ui.label(format!("Page {} of {pages}", p.text_page + 1));
                     if ui
@@ -1546,6 +1546,15 @@ impl Viewer {
     pub fn set_text_page(&mut self, n: u64) {
         if let State::Paged(p) = &mut self.state {
             p.text_page = n;
+        }
+    }
+
+    /// Moves the paged text view `by` pages (Previous and Next), kept
+    /// inside the file.
+    pub fn step_text_page(&mut self, by: i64) {
+        if let State::Paged(p) = &mut self.state {
+            let last = p.pages().saturating_sub(1);
+            p.text_page = p.text_page.saturating_add_signed(by).min(last);
         }
     }
 

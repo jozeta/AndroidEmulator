@@ -629,7 +629,7 @@ fn a_failed_page_read_reaches_the_hex_view() {
 
 #[test]
 fn a_failed_search_ends_and_late_hits_of_a_cancelled_one_are_dropped() {
-    let mut src = PagedSource::new("/x/big".into());
+    let mut src = DeviceHexSource::new("/x/big".into());
     let file = src.file();
     let needle = aemu_core::HexNeedle::Bytes(vec![Some(0xde), None]);
     src.search(&file, &needle, 0);
@@ -668,12 +668,12 @@ fn a_failed_search_ends_and_late_hits_of_a_cancelled_one_are_dropped() {
 /// A viewer hex search and a Search in files search, both running: their
 /// request numbers and stop keys.
 fn both_searching() -> (
-    PagedSource,
+    DeviceHexSource,
     crate::panels::files::search::SearchView,
     u64,
     u64,
 ) {
-    let mut src = PagedSource::new("/x/big".into());
+    let mut src = DeviceHexSource::new("/x/big".into());
     let file = src.file();
     src.search(&file, &aemu_core::HexNeedle::Bytes(vec![Some(0xde)]), 0);
     let viewer = src.search_request().expect("asked");
@@ -1107,4 +1107,108 @@ fn format_over_cap_refused_text_unchanged() {
     focus_editor(&ctx, &mut v);
     pass(&ctx, &mut v, vec![key(Key::Z, Modifiers::COMMAND)]);
     assert_eq!(v.editor().expect("editor").text(), src, "nothing to undo");
+}
+
+#[test]
+fn late_pages_for_another_file_ignored() {
+    let ctx = Context::default();
+    let mut t = paged_text_on_page_40(&ctx);
+    t.apply(ToolUpdate::FilePages {
+        path: "/x/other".into(),
+        first: 32,
+        bytes: vec![b'q'; 16 * HEX_PAGE as usize].into(),
+        total: 64 * HEX_PAGE,
+    });
+    let v = t.files.viewer.as_mut().expect("viewer");
+    let (_, text, out) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Reading the page"), "{text}");
+    assert!(!text.contains("qqqq"), "{text}");
+    assert_eq!(read_pages(&out), 0, "{out:?}");
+}
+
+#[test]
+fn hex_search_in_large_file_uses_search_files_with_10000_cap() {
+    let mut src = DeviceHexSource::new("/x/big".into());
+    let file = src.file();
+    src.search(&file, &aemu_core::HexNeedle::Utf8("Ab".into()), 0);
+    let request = src.search_request().expect("asked");
+    let cmds = src.take_commands();
+    let [ToolCommand::SearchFiles { spec, request: r }] = &cmds[..] else {
+        panic!("{cmds:?}");
+    };
+    assert_eq!(*r, request);
+    assert_eq!(spec.root, "/x/big");
+    assert_eq!(spec.pattern, "41 62");
+    assert_eq!(spec.kind, aemu_core::SearchKind::Hex);
+    assert_eq!(spec.limits.max_matches, 10_000);
+    assert_eq!(spec.limits.max_per_file, 10_000);
+    src.cancel_search(&file);
+    assert!(matches!(
+        &src.take_commands()[..],
+        [ToolCommand::CancelAction(k)] if *k == aemu_core::keys::search_files_for(request)
+    ));
+}
+
+#[test]
+fn strings_of_large_file_use_file_strings() {
+    let mut src = DeviceHexSource::new("/x/big".into());
+    let file = src.file();
+    assert!(src.supports_strings());
+    src.strings(&file, 6);
+    assert!(matches!(
+        &src.take_commands()[..],
+        [ToolCommand::FileStrings { path, min_len: 6, .. }] if path == "/x/big"
+    ));
+    src.cancel_strings(&file);
+    assert!(matches!(
+        &src.take_commands()[..],
+        [ToolCommand::CancelAction(k)] if *k == aemu_core::keys::file_strings()
+    ));
+}
+
+#[test]
+fn pages_asked_in_groups_once() {
+    let mut s = DeviceHexSource::new("/x/big".into());
+    let f = s.file();
+    s.start();
+    for p in [3, 4, 15] {
+        s.request_page(&f, p);
+    }
+    let cmds = s.take_commands();
+    assert!(
+        matches!(
+            &cmds[..],
+            [ToolCommand::ReadPages {
+                first: 0,
+                count: 16,
+                ..
+            }]
+        ),
+        "{cmds:?}"
+    );
+    s.request_page(&f, 20);
+    s.request_page(&f, 21);
+    assert_eq!(s.take_commands().len(), 1, "one read for the second group");
+}
+
+#[test]
+fn paged_text_moves_by_page() {
+    let ctx = Context::default();
+    let mut t = paged_text_on_page_40(&ctx);
+    let v = t.files.viewer.as_mut().expect("viewer");
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 41 of 64"), "{text}");
+    assert!(text.contains("Previous") && text.contains("Next"), "{text}");
+    v.step_text_page(1);
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 42 of 64"), "{text}");
+    v.step_text_page(-2);
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 40 of 64"), "{text}");
+    v.step_text_page(-100);
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 1 of 64"), "{text}");
+    v.step_text_page(1000);
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 64 of 64"), "{text}");
 }

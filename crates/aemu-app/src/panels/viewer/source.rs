@@ -1,9 +1,9 @@
 //! Files over the edit cap open read-only and paged (plan decision 1; the
 //! spec's call 3): the hex view reads its pages from the device through
-//! [`PagedSource`] (`ReadPages`, 16 pages of 64 KiB per request), and the
-//! text view shows one page at a time, read as UTF-8 with the broken parts
-//! replaced. At most 16 pages (1 MiB) are kept here, the least recently
-//! used going first.
+//! [`DeviceHexSource`] (`ReadPages`, groups of up to 16 pages of 64 KiB, a
+//! group never asked twice while it is on its way), and the text view shows
+//! one page at a time, read as UTF-8 with the broken parts replaced. At
+//! most 16 pages (1 MiB) are kept here, the least recently used going first.
 //!
 //! Searches and strings lists of a paged file run on the device
 //! (`SearchFiles` with the file as the root, `FileStrings`). Their answers
@@ -66,7 +66,7 @@ pub enum StringsAnswer {
 /// The device side of a paged hex view. The hex view calls it while it
 /// draws; it only queues commands and pages, which the viewer sends and
 /// hands on after the pass.
-pub struct PagedSource {
+pub struct DeviceHexSource {
     path: String,
     /// The file's size, once the first pages came.
     pub total: Option<u64>,
@@ -92,9 +92,9 @@ pub struct PagedSource {
     text_failed: Option<(u64, String)>,
 }
 
-impl std::fmt::Debug for PagedSource {
+impl std::fmt::Debug for DeviceHexSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PagedSource")
+        f.debug_struct("DeviceHexSource")
             .field("path_len", &self.path.len())
             .field("total", &self.total)
             .field("cached", &self.cache.len())
@@ -103,9 +103,9 @@ impl std::fmt::Debug for PagedSource {
     }
 }
 
-impl PagedSource {
-    pub fn new(path: String) -> PagedSource {
-        PagedSource {
+impl DeviceHexSource {
+    pub fn new(path: String) -> DeviceHexSource {
+        DeviceHexSource {
             path,
             total: None,
             cache: VecDeque::new(),
@@ -337,7 +337,7 @@ pub fn hex_pattern(needle: &HexNeedle) -> String {
         .join(" ")
 }
 
-impl HexSource for PagedSource {
+impl HexSource for DeviceHexSource {
     fn request_page(&mut self, _file: &HexFile, page: u64) {
         if let Some(bytes) = self.page(page).map(<[u8]>::to_vec) {
             self.deliver.push((page, bytes));
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn pages_are_asked_once_per_group_and_handed_on_when_they_come() {
-        let mut s = PagedSource::new("/x/big".into());
+        let mut s = DeviceHexSource::new("/x/big".into());
         let f = s.file();
         s.start();
         s.request_page(&f, 3);
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_short_or_failed_read_fails_the_pages_waiting() {
-        let mut s = PagedSource::new("/x/big".into());
+        let mut s = DeviceHexSource::new("/x/big".into());
         let f = s.file();
         s.start();
         s.request_page(&f, 2);
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn strings_of_another_request_are_dropped() {
-        let mut s = PagedSource::new("/x/big".into());
+        let mut s = DeviceHexSource::new("/x/big".into());
         let f = s.file();
         s.strings(&f, 4);
         let Some(ToolCommand::FileStrings { request, .. }) = s.take_commands().pop() else {
