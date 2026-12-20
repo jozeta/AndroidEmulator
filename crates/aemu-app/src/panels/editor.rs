@@ -623,6 +623,11 @@ impl TextEditor {
         &self.text
     }
 
+    /// The text can be selected and copied, never changed.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// The text differs from the one opened.
     pub fn is_dirty(&self) -> bool {
         self.history.dirty()

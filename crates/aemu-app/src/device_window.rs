@@ -1361,6 +1361,11 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         // and so do the ones the focused widget claims (the editor's ⌘L).
         let owned = shortcuts::claimed_keys(&ctx);
         ctx.input_mut(|i| shortcuts::take_in_text(i, owned))
+    } else if st.tools.viewer_has_keys() {
+        // The file viewer's hex view has the keyboard: ⌘L is its Go to
+        // while it has it (Library again once it lets go), and its editing
+        // keys stay with it.
+        ctx.input_mut(|i| shortcuts::take_in_text(i, &[egui::Key::L]))
     } else {
         ctx.input_mut(shortcuts::take)
     };
@@ -3910,56 +3915,135 @@ mod tests {
         );
     }
 
-    /// A text editor drawn in `ctx` with the keyboard (the viewer's, which
-    /// the Files tab hosts from file viewer Task 16 on).
-    fn focused_editor(ctx: &Context) -> egui::Id {
-        use crate::panels::editor::{TextEditor, edit_id};
-        let mut ed = TextEditor::new("abc".into(), crate::panels::highlight::Lang::Plain, false);
-        let hl = aemu_core::Highlighter::empty();
-        let id = egui::Id::unique("files-editor");
-        for _ in 0..2 {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ed.show(ui, id, &hl);
-            });
-            output.textures_delta.clear();
-            ctx.memory_mut(|m| m.request_focus(edit_id(id)));
+    /// The Files tab of a running window viewing a file of `bytes`, drawn
+    /// a few times (the viewer in the window).
+    fn viewing(ctx: &Context, bytes: &[u8]) -> (DeviceWindow, Vec2) {
+        let (w, wide) = settled_panel(ctx, PanelKind::Files);
+        lock(&w.state)
+            .tools
+            .files
+            .open_found("d", "/sdcard/a.bin", &mut vec![]);
+        w.apply_tool(ToolUpdate::FileContent {
+            path: "/sdcard/a.bin".into(),
+            facts: aemu_core::FileFacts::default(),
+            bytes: bytes.to_vec().into(),
+            truncated: false,
+            sha256: None,
+        });
+        lock(&w.state)
+            .tools
+            .files
+            .viewer
+            .as_mut()
+            .expect("viewer")
+            .settle();
+        for i in 0..2 {
+            pass_in(ctx, &w, vec![], 1.1 + f64::from(i) * 0.01, wide, None);
         }
-        assert!(ctx.text_edit_focused());
-        edit_id(id)
+        (w, wide)
     }
 
-    #[test]
-    fn editor_keys_never_reach_device() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        focused_editor(&ctx);
-        // (Escape leaves a field before the pass begins; the window's
-        // `escape_left_field` rule covers it once the editor is drawn in it.)
-        let events = vec![
+    /// The viewer's text editor, drawn in the window, with the keyboard.
+    fn focused_editor(ctx: &Context) -> (DeviceWindow, Vec2, egui::Id) {
+        let (w, wide) = viewing(ctx, b"abc");
+        let edit = crate::panels::editor::edit_id(crate::panels::viewer::editor_id("d"));
+        ctx.memory_mut(|m| m.request_focus(edit));
+        pass_in(ctx, &w, vec![], 1.2, wide, None);
+        pass_in(ctx, &w, vec![], 1.21, wide, None);
+        assert!(ctx.text_edit_focused());
+        (w, wide, edit)
+    }
+
+    /// The viewer's hex view, drawn in the window, with the keyboard.
+    fn hex_with_the_keys(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let (w, wide) = viewing(ctx, &[0, 1, 2, 0xff]);
+        {
+            let mut st = lock(&w.state);
+            let v = st.tools.files.viewer.as_mut().expect("viewer");
+            v.give_hex_keys();
+            assert!(v.has_keys());
+        }
+        assert!(lock(&w.state).tools.has_list_keys());
+        (w, wide)
+    }
+
+    fn typing_and_clipboard() -> Vec<egui::Event> {
+        vec![
             egui::Event::Text("x".into()),
             key(egui::Key::ArrowDown),
             key(egui::Key::Backspace),
             key(egui::Key::Enter),
             key(egui::Key::Tab),
-        ];
-        let (out, _) = pass_at(&ctx, &w, events, 1.0);
-        assert!(
-            !out.iter()
-                .any(|c| matches!(c, Command::Key { .. } | Command::Text { .. })),
-            "{out:?}"
-        );
+            egui::Event::Paste("pasted".into()),
+            egui::Event::Cut,
+            key(egui::Key::Escape),
+        ]
+    }
+
+    fn reaches_device(out: &[Command]) -> bool {
+        out.iter()
+            .any(|c| matches!(c, Command::Key { .. } | Command::Text { .. }))
+    }
+
+    #[test]
+    fn editor_keys_never_reach_device() {
+        let ctx = Context::default();
+        let (w, wide, _) = focused_editor(&ctx);
+        // Escape leaves the editor before the pass begins: it doesn't reach
+        // the device as Back either.
+        let (out, _) = pass_in(&ctx, &w, typing_and_clipboard(), 1.3, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+    }
+
+    #[test]
+    fn hex_keys_never_reach_device() {
+        let ctx = Context::default();
+        let (w, wide) = hex_with_the_keys(&ctx);
+        let (out, _) = pass_in(&ctx, &w, typing_and_clipboard(), 1.3, wide, None);
+        assert!(!reaches_device(&out), "{out:?}");
+        // Escape gave the keyboard back: the device has it again.
+        assert!(!lock(&w.state).tools.has_list_keys());
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::ArrowDown)], 1.4, wide, None);
+        assert!(reaches_device(&out), "{out:?}");
     }
 
     #[test]
     fn cmd_l_is_the_focused_editors_else_the_library() {
         let ctx = Context::default();
-        let w = running_window(&ctx);
-        let edit = focused_editor(&ctx);
-        pass_at(&ctx, &w, command_key(egui::Key::L, false), 1.0);
+        let (w, wide, edit) = focused_editor(&ctx);
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.3, wide, None);
         assert!(!w.take_library_shown(), "⌘L is the editor's Go to line");
-        ctx.memory_mut(|m| m.surrender_focus(edit));
-        pass_at(&ctx, &w, command_key(egui::Key::L, false), 1.1);
+        pass_in(&ctx, &w, vec![], 1.35, wide, None);
+        // Go to line's field has the keyboard now (part of the editor):
+        // nothing of the editor keeps it once it is given up.
+        ctx.memory_mut(|m| {
+            m.surrender_focus(edit);
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        pass_in(&ctx, &w, vec![], 1.4, wide, None);
+        assert!(!ctx.text_edit_focused());
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.5, wide, None);
         assert!(w.take_library_shown(), "without the editor ⌘L is Library");
+    }
+
+    #[test]
+    fn cmd_l_is_the_hex_views_while_it_has_the_keys_else_the_library() {
+        let ctx = Context::default();
+        let (w, wide) = hex_with_the_keys(&ctx);
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.3, wide, None);
+        assert!(!w.take_library_shown(), "⌘L is the hex view's Go to");
+        lock(&w.state).tools.release_keys();
+        // (Go to's field took the keyboard: give it back first.)
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        pass_in(&ctx, &w, vec![], 1.4, wide, None);
+        pass_in(&ctx, &w, command_key(egui::Key::L, false), 1.5, wide, None);
+        assert!(w.take_library_shown(), "without the keys ⌘L is Library");
     }
 
     fn inner_sizes(viewport: &[ViewportCommand]) -> Vec<Vec2> {

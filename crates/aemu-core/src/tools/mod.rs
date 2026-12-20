@@ -1100,6 +1100,10 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
     })
 }
 
+/// Why a search or strings list ended at once: it was refused before it
+/// started (the `Failed` notice beside it says what went wrong).
+const REQUEST_REFUSED: &str = "it couldn't start";
+
 /// How long a root script cut off by an adbd restart waits before the
 /// device is asked again.
 const CUT_OFF_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1463,6 +1467,13 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::FileProperties { path, .. } => Some(path.clone()),
         _ => None,
     };
+    // A search or strings list refused before its stream started still
+    // ends its request (its waiter has no other way to learn it).
+    let ends_request = match &cmd {
+        ToolCommand::SearchFiles { request, .. } => Some((*request, false)),
+        ToolCommand::FileStrings { request, .. } => Some((*request, true)),
+        _ => None,
+    };
     let adb = ticket.adb();
     let is_adb = adb.is_some();
     let shell_epoch = ticket.epoch;
@@ -1602,6 +1613,28 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     path: read_path.unwrap_or_default(),
                     error,
                 }],
+                Err(e) if ends_request.is_some() => {
+                    let (request, strings) = ends_request.unwrap_or_default();
+                    let end = if strings {
+                        ToolUpdate::FileStrings {
+                            request,
+                            runs: Vec::new().into(),
+                            done: true,
+                            more: false,
+                            stopped: Some(REQUEST_REFUSED),
+                        }
+                    } else {
+                        ToolUpdate::FileSearch {
+                            request,
+                            matches: Vec::new().into(),
+                            done: Some(crate::SearchStats {
+                                stopped: Some(REQUEST_REFUSED),
+                                ..crate::SearchStats::default()
+                            }),
+                        }
+                    };
+                    vec![ToolUpdate::Failed(e), end]
+                }
                 Err(e) => vec![match listed_path {
                     Some(path) => ToolUpdate::FilesFailed { path, error: e },
                     None => ToolUpdate::Failed(e),

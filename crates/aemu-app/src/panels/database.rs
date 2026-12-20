@@ -1151,11 +1151,14 @@ mod tests {
         let mut t = crate::panels::Tools::default();
         let mut out = vec![];
         t.files.open_found("d", "/sdcard/sample.db", &mut out);
-        t.files.viewer_content(
-            "/sdcard/sample.db",
-            include_bytes!("testdata/sample.db").to_vec(),
-            false,
-        );
+        t.files
+            .viewer_content(crate::panels::viewer::FileContentParts {
+                path: "/sdcard/sample.db".into(),
+                facts: aemu_core::FileFacts::default(),
+                bytes: include_bytes!("testdata/sample.db").to_vec(),
+                truncated: false,
+                sha256: None,
+            });
         let viewer = t.files.viewer.as_mut().unwrap();
         viewer.settle();
         viewer.open_as_database();

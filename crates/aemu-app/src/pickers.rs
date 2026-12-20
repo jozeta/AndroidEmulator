@@ -1,7 +1,10 @@
 //! Native file pickers (rfd). A picker blocks until the user chooses, so it
 //! runs in the device window's callback after the window's lock is released.
 
-use aemu_core::{Command, FlowId, HarCredentials, ProxyCommand, ToolCommand, WorkspaceCommand};
+use aemu_core::{
+    Command, DownloadDest, DownloadItem, FlowId, HarCredentials, ProxyCommand, ToolCommand,
+    WorkspaceCommand,
+};
 use std::path::{Path, PathBuf};
 
 /// Said by the Save session control when the chosen file exists: a session
@@ -23,6 +26,12 @@ pub enum Pick {
     AnalyzeApk,
     /// Files to copy to the device folder `remote_dir`.
     Push { remote_dir: String },
+    /// Where device items go on this computer: a file picker for one file
+    /// (`single`), a folder picker otherwise (plan decision 13).
+    Download {
+        items: Vec<DownloadItem>,
+        single: bool,
+    },
     /// Where to write a HAR file of the flows `ids`, checked in the store
     /// at `epoch`.
     SaveHar {
@@ -94,6 +103,18 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .pick_file()
             .map(|p| vec![p]),
         Pick::Push { .. } => dialog.set_title("Copy to device").pick_files(),
+        Pick::Download {
+            items,
+            single: true,
+        } => dialog
+            .set_title("Download")
+            .set_file_name(download_name(items))
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::Download { .. } => dialog
+            .set_title("Download to a folder")
+            .pick_folder()
+            .map(|p| vec![p]),
         Pick::SaveHar { .. } => dialog
             .set_title("Export HAR")
             .add_filter("HAR file", &["har"])
@@ -227,6 +248,21 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             },
         }],
         Pick::Push { .. } => vec![],
+        Pick::Download { items, single } => paths
+            .into_iter()
+            .take(1)
+            .map(|p| Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::Download {
+                    items: items.clone(),
+                    dest: if *single {
+                        DownloadDest::File(p)
+                    } else {
+                        DownloadDest::Folder(p)
+                    },
+                },
+            })
+            .collect(),
         Pick::SaveHar {
             ids,
             credentials,
@@ -309,6 +345,31 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
+    }
+}
+
+/// The name the save dialog offers for a one-file download: the device
+/// file's name with every character that isn't a plain letter, digit, dot,
+/// dash or underscore made `_` (the name is device text).
+fn download_name(items: &[DownloadItem]) -> String {
+    let name = items
+        .first()
+        .and_then(|i| i.path.rsplit('/').next())
+        .unwrap_or_default();
+    let safe: String = name
+        .chars()
+        .take(128)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match safe.trim_start_matches('.') {
+        "" => "download".to_owned(),
+        s => s.to_owned(),
     }
 }
 
@@ -435,5 +496,47 @@ mod tests {
                 if id == "d" && local.len() == 2 && remote_dir == "/sdcard"
         ));
         assert!(commands_for("d", &pick, vec![]).is_empty(), "cancelled");
+    }
+
+    #[test]
+    fn a_download_goes_to_the_picked_file_or_folder() {
+        let items = vec![DownloadItem {
+            path: "/sdcard/a.txt".into(),
+            folder: false,
+        }];
+        let one = Pick::Download {
+            items: items.clone(),
+            single: true,
+        };
+        let out = commands_for("d", &one, vec![PathBuf::from("/tmp/a.txt")]);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { id, cmd: ToolCommand::Download { items: i, dest: DownloadDest::File(p) } }]
+                if id == "d" && *i == items && p == &PathBuf::from("/tmp/a.txt")
+        ));
+        let many = Pick::Download {
+            items: items.clone(),
+            single: false,
+        };
+        let out = commands_for("d", &many, vec![PathBuf::from("/tmp")]);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: ToolCommand::Download { dest: DownloadDest::Folder(p), .. }, .. }]
+                if p == &PathBuf::from("/tmp")
+        ));
+        assert!(commands_for("d", &one, vec![]).is_empty(), "cancelled");
+    }
+
+    #[test]
+    fn the_offered_download_name_is_plain() {
+        let name = |p: &str| {
+            download_name(&[DownloadItem {
+                path: p.into(),
+                folder: false,
+            }])
+        };
+        assert_eq!(name("/sdcard/a.txt"), "a.txt");
+        assert_eq!(name("/x/\u{202e}t xt"), "_t_xt");
+        assert_eq!(name("/x/.."), "download");
     }
 }

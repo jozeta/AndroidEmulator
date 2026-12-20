@@ -1,0 +1,1505 @@
+//! The file viewer, a sub-view of the Files tab. It opens a file in the
+//! view that fits it (`open`: the editor for text, the hex view for the
+//! rest, compiled Android XML decoded read-only, files over 4 MiB paged),
+//! shows its facts (`facts`), and holds the tools that work on it: the view
+//! switch, Format and Minify, the format and encoding pickers, Decode
+//! (`decode`), Copy all and the "⋯" menu (Download…, Properties, Open in
+//! Database browser).
+//!
+//! The file comes from the device and is hostile: everything drawn is
+//! plain text (the editor and the hex view draw control and direction
+//! characters visibly), nothing is rendered or run, and nothing here logs.
+//! `Debug` of the types that hold content shows lengths only.
+//!
+//! One form of the file is editable at a time: the text when it decodes
+//! without loss (or was reopened as Latin-1), else the bytes in the hex
+//! view. The other view is read-only and follows the edits when it is
+//! shown.
+
+mod decode;
+mod facts;
+mod open;
+mod paged;
+#[cfg(test)]
+mod tests;
+
+use self::decode::{DecodePanel, SELECT_FIRST};
+use self::facts::{FactsStrip, Size, small};
+use self::open::{Built, NOT_TEXT, PAGED_NOTE, RENDER_CUT, SQLITE_NOTE};
+use self::paged::{PAGE_FAILED, PagedSource, SearchAnswer, StringsAnswer};
+use super::editor::TextEditor;
+use super::hexview::{HexAction, HexView, NoSource};
+use super::highlight::Lang;
+use crate::pickers::Pick;
+use crate::widgets::{muted, truncate};
+use aemu_core::{
+    Command, DeviceKind, DownloadItem, EDIT_CAP, EncodeError, FileFacts, FileMatch, FileProperties,
+    FileType, HEX_PAGE, HexFile, Highlighter, LineEnding, MAX_PREF_ROWS, PrefEntry, SearchStats,
+    StringRun, TextEncoding, ToolCommand, ViewKind, decode_latin1, encode_text, file_type,
+    hex_rows, minify_json, minify_xml, pretty_json, pretty_xml, sanitize_line,
+};
+use egui::{Button, Id, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Bytes of a hex dump put on the clipboard by Copy all.
+const COPY_HEX_BYTES: usize = 64 * 1024;
+/// Bytes per hex row.
+const HEX_WIDTH: usize = 16;
+/// Characters of a preference value shown in its cell.
+const CELL_LIMIT: usize = 300;
+/// The most bytes of a selection that Decode takes.
+const MAX_DECODE_SELECTION: u64 = 4 * 1024 * 1024;
+/// Said while the edits block a reopen.
+const EDITS_FIRST: &str = "Undo your edits first: reopening reads the file as opened";
+/// Said when Format or Minify can't read the text.
+const NOT_WELL_FORMED: &str = "Not well-formed: it can't be formatted";
+
+/// The formats the Language picker offers.
+const LANGS: [(Lang, &str); 15] = [
+    (Lang::Plain, "Plain text"),
+    (Lang::Json, "JSON"),
+    (Lang::Xml, "XML"),
+    (Lang::Html, "HTML"),
+    (Lang::JavaScript, "JavaScript"),
+    (Lang::TypeScript, "TypeScript"),
+    (Lang::Css, "CSS"),
+    (Lang::Sql, "SQL"),
+    (Lang::Yaml, "YAML"),
+    (Lang::Ini, "INI / properties"),
+    (Lang::Shell, "Shell"),
+    (Lang::Kotlin, "Kotlin"),
+    (Lang::Java, "Java"),
+    (Lang::Smali, "smali"),
+    (Lang::Markdown, "Markdown"),
+];
+
+/// How the file is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The text in the editor.
+    Text,
+    Hex,
+    /// The `shared_prefs` table.
+    Table,
+    /// Compiled Android XML as readable XML.
+    Rendered,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Text => "Text",
+            Mode::Hex => "Hex",
+            Mode::Table => "Table",
+            Mode::Rendered => "Rendered",
+        }
+    }
+}
+
+/// How a file is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAs {
+    /// In the view that fits it.
+    Auto,
+    /// In the hex view.
+    Hex,
+}
+
+/// Where to go once the file is open (a search result).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Search in files (file viewer Task 24) opens its results at a line or offset"
+    )
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoTo {
+    /// A line of the text (1 is the first).
+    Line(u32),
+    /// A byte, in the hex view.
+    Offset(u64),
+}
+
+/// The parts of a `FileContent` answer.
+pub struct FileContentParts {
+    pub path: String,
+    pub facts: FileFacts,
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+    pub sha256: Option<String>,
+}
+
+impl std::fmt::Debug for FileContentParts {
+    /// Lengths only: the bytes are file content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileContentParts")
+            .field("path_len", &self.path.len())
+            .field("bytes", &self.bytes.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+/// What the viewer asks of the Files tab after a pass.
+#[derive(Debug, Default)]
+pub struct ViewerOut {
+    /// Back to the list.
+    pub back: bool,
+    /// Open this SQLite file in the database browser.
+    pub database: Option<String>,
+    /// Show this file picker.
+    pub pick: Option<Pick>,
+}
+
+/// The id of the viewer's text editor in the Files tab of device `id`.
+pub fn editor_id(id: &str) -> Id {
+    Id::unique(("viewer-editor", id))
+}
+
+fn rendered_id(id: &str) -> Id {
+    Id::unique(("viewer-rendered", id))
+}
+
+fn page_text_id(id: &str) -> Id {
+    Id::unique(("viewer-page-text", id))
+}
+
+fn hex_id(id: &str) -> Id {
+    Id::unique(("viewer-hex", id))
+}
+
+fn encoding_label(e: TextEncoding) -> &'static str {
+    match e {
+        TextEncoding::Utf8 => "UTF-8",
+        TextEncoding::Utf8Bom => "UTF-8 with BOM",
+        TextEncoding::Utf16LeBom => "UTF-16 LE",
+        TextEncoding::Utf16BeBom => "UTF-16 BE",
+        TextEncoding::Latin1 => "Latin-1",
+    }
+}
+
+fn ending_label(e: LineEnding) -> &'static str {
+    match e {
+        LineEnding::Lf => "LF",
+        LineEnding::CrLf => "CRLF",
+        LineEnding::Mixed => "Mixed line endings",
+        LineEnding::None => "No line breaks",
+    }
+}
+
+fn lang_label(lang: Lang) -> &'static str {
+    LANGS
+        .iter()
+        .find(|(l, _)| *l == lang)
+        .map_or("Plain text", |(_, s)| s)
+}
+
+/// What is selected, for Decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sel {
+    /// Bytes of the editor's text.
+    Text(Range<usize>),
+    /// Bytes of the rendered XML.
+    Rendered(Range<usize>),
+    /// Bytes of the file (the hex view).
+    Bytes(Range<u64>),
+}
+
+/// Lets one viewer build run at a time in a device's Files tab: a file
+/// opened while another is still being made into views waits until that
+/// build has ended (a replaced viewer's build stops at its next step).
+#[derive(Debug, Default, Clone)]
+pub struct BuildSlot(Arc<SlotState>);
+
+#[derive(Debug, Default)]
+pub struct SlotState {
+    /// A build holds the slot.
+    taken: AtomicBool,
+    /// Build threads running now, and the most that ever ran at once.
+    threads: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl BuildSlot {
+    /// How many build threads run now.
+    #[cfg(test)]
+    pub fn running(&self) -> usize {
+        self.0.threads.load(Ordering::SeqCst)
+    }
+
+    /// The most build threads that ran at once.
+    #[cfg(test)]
+    pub fn peak(&self) -> usize {
+        self.0.peak.load(Ordering::SeqCst)
+    }
+
+    /// Takes the slot if it is free; it is free again when the guard goes.
+    fn take(&self) -> Option<SlotGuard> {
+        self.0
+            .taken
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| SlotGuard(self.0.clone()))
+    }
+}
+
+/// Holds the build slot while a build runs (on the build's thread).
+struct SlotGuard(Arc<SlotState>);
+
+impl SlotGuard {
+    /// Counts the build thread as running until the guard goes.
+    fn running(self) -> RunningGuard {
+        let now = self.0.threads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        RunningGuard(self)
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.taken.store(false, Ordering::SeqCst);
+    }
+}
+
+struct RunningGuard(SlotGuard);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        (self.0).0.threads.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A file of at most the edit cap, held in memory.
+struct Ready {
+    kind: ViewKind,
+    file_type: FileType,
+    note: Option<&'static str>,
+    /// The bytes as opened.
+    bytes: Vec<u8>,
+    /// The encoding of an editable text.
+    encoding: Option<(TextEncoding, LineEnding)>,
+    /// The Text view: editable when `encoding` is set, else read-only.
+    editor: Option<TextEditor>,
+    rendered: Option<TextEditor>,
+    render_cut: bool,
+    prefs: Option<Vec<PrefEntry>>,
+    prefs_cut: bool,
+    hex: HexView,
+    /// The bytes a read-only hex view shows (an editable one holds its own).
+    hex_bytes: Vec<u8>,
+    /// Changes of the text, and the change the hex view was made from.
+    text_changes: u64,
+    hex_made_at: u64,
+    /// Changes of the bytes, and the change the text view was made from.
+    hex_changes: u64,
+    text_made_at: u64,
+    mode: Mode,
+    modes: Vec<Mode>,
+    lang: Lang,
+    /// Why the last Format, Minify or reopen did nothing.
+    tool_note: Option<&'static str>,
+}
+
+impl Ready {
+    fn new(path: &str, b: Built) -> Ready {
+        let file = HexFile::Device { path: path.into() };
+        let encoding = b.text.as_ref().map(|t| (t.encoding, t.ending));
+        let editor = match (b.text, b.lossy) {
+            (Some(t), _) => Some(TextEditor::new(t.text, b.lang, false)),
+            (None, Some(l)) => Some(TextEditor::new(l, Lang::Plain, true)),
+            (None, None) => None,
+        };
+        let (rendered, render_cut) = match b.rendered {
+            Some((xml, cut)) => (Some(TextEditor::new(xml, Lang::Xml, true)), cut),
+            None => (None, false),
+        };
+        let mut hex = HexView::in_memory(file, b.bytes.clone());
+        let hex_bytes = if encoding.is_some() {
+            b.bytes.clone()
+        } else {
+            hex.enable_editing();
+            Vec::new()
+        };
+        let modes = if b.prefs.is_some() {
+            vec![Mode::Table, Mode::Text, Mode::Hex]
+        } else if encoding.is_some() {
+            vec![Mode::Text, Mode::Hex]
+        } else if rendered.is_some() {
+            vec![Mode::Rendered, Mode::Hex]
+        } else {
+            vec![Mode::Hex, Mode::Text]
+        };
+        Ready {
+            kind: b.kind,
+            file_type: b.file_type,
+            note: b.note,
+            bytes: b.bytes,
+            encoding,
+            editor,
+            rendered,
+            render_cut,
+            prefs: b.prefs,
+            prefs_cut: b.prefs_cut,
+            hex,
+            hex_bytes,
+            text_changes: 0,
+            hex_made_at: 0,
+            hex_changes: 0,
+            text_made_at: 0,
+            mode: modes[0],
+            modes,
+            lang: b.lang,
+            tool_note: None,
+        }
+    }
+
+    /// The file read as Latin-1 (every byte one character): editable text.
+    fn latin1(path: &str, kind: ViewKind, bytes: Vec<u8>) -> Ready {
+        let t = decode_latin1(&bytes);
+        let lang = crate::panels::syntax::detect_lang(path, open::head(&t.text, 8 * 1024));
+        Ready::new(
+            path,
+            Built {
+                kind,
+                file_type: file_type(&bytes),
+                text: Some(t),
+                lossy: None,
+                rendered: None,
+                prefs: None,
+                prefs_cut: false,
+                lang,
+                note: None,
+                bytes,
+            },
+        )
+    }
+
+    fn is_dirty(&self) -> bool {
+        let text = self.encoding.is_some() && self.editor.as_ref().is_some_and(|e| e.is_dirty());
+        text || self.hex.is_dirty()
+    }
+
+    /// The bytes the file would be written as: the text encoded back, or
+    /// the edited bytes.
+    fn current_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        match (&self.encoding, &self.editor) {
+            (Some((enc, end)), Some(ed)) => encode_text(ed.text(), *enc, *end),
+            _ => Ok(self
+                .hex
+                .edited_bytes()
+                .map_or_else(|| self.bytes.clone(), <[u8]>::to_vec)),
+        }
+    }
+
+    /// The bytes the hex view shows now.
+    fn hex_view_bytes(&self) -> &[u8] {
+        self.hex.edited_bytes().unwrap_or(&self.hex_bytes)
+    }
+
+    /// Makes the shown view follow the edits made in the other one.
+    fn sync(&mut self, path: &str) {
+        match self.mode {
+            Mode::Hex if self.encoding.is_some() && self.hex_made_at != self.text_changes => {
+                match self.current_bytes() {
+                    Ok(bytes) => {
+                        let file = HexFile::Device { path: path.into() };
+                        self.hex = HexView::in_memory(file, bytes.clone());
+                        self.hex_bytes = bytes;
+                        self.hex_made_at = self.text_changes;
+                    }
+                    Err(_) => {
+                        self.tool_note =
+                            Some("The text has characters Latin-1 can't hold: the hex is older");
+                    }
+                }
+            }
+            Mode::Text if self.encoding.is_none() && self.text_made_at != self.hex_changes => {
+                if let Some(bytes) = self.hex.edited_bytes() {
+                    let text = String::from_utf8_lossy(bytes).into_owned();
+                    self.editor = Some(TextEditor::new(text, Lang::Plain, true));
+                }
+                self.text_made_at = self.hex_changes;
+            }
+            _ => {}
+        }
+    }
+
+    /// Format (indent) or minify the text as JSON or XML; `None` when it
+    /// isn't well-formed or the format has neither.
+    fn formatted(&self, minify: bool) -> Option<String> {
+        self.encoding?;
+        let text = self.editor.as_ref()?.text();
+        match (self.lang, minify) {
+            (Lang::Json, false) => pretty_json(text),
+            (Lang::Json, true) => minify_json(text),
+            (Lang::Xml, false) => pretty_xml(text),
+            (Lang::Xml, true) => minify_xml(text),
+            _ => None,
+        }
+    }
+
+    fn can_reformat(&self) -> bool {
+        self.encoding.is_some() && matches!(self.lang, Lang::Json | Lang::Xml)
+    }
+
+    fn reformat(&mut self, minify: bool) {
+        match self.formatted(minify) {
+            Some(text) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.replace_text(text);
+                    self.text_changes += 1;
+                    self.tool_note = None;
+                }
+            }
+            None => self.tool_note = Some(NOT_WELL_FORMED),
+        }
+    }
+
+    /// The text Copy all puts on the clipboard for the view on show.
+    fn copy_text(&self) -> Option<String> {
+        match self.mode {
+            Mode::Text => self.editor.as_ref().map(|e| e.text().to_owned()),
+            Mode::Rendered => self.rendered.as_ref().map(|e| e.text().to_owned()),
+            Mode::Hex => {
+                let bytes = self.hex_view_bytes();
+                let part = &bytes[..bytes.len().min(COPY_HEX_BYTES)];
+                Some(
+                    hex_rows(part, 0, part.len().div_ceil(HEX_WIDTH))
+                        .iter()
+                        .map(|r| format!("{:08x}  {}  {}", r.offset, r.hex, r.ascii))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+            Mode::Table => Some(
+                self.prefs
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| format!("{}\t{}\t{}", p.name, p.kind, p.value))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        }
+    }
+}
+
+/// A file over the edit cap, read in pages.
+struct Paged {
+    src: PagedSource,
+    hex: Option<HexView>,
+    mode: Mode,
+    /// The page the text view shows.
+    text_page: u64,
+    text: Option<(u64, TextEditor)>,
+}
+
+impl Paged {
+    /// Hands the pages that came (or failed) to the hex view.
+    fn feed(&mut self) {
+        let (pages, failed) = self.src.take_pages();
+        if let Some(hex) = self.hex.as_mut() {
+            for (page, bytes) in pages {
+                hex.page_arrived(page, bytes);
+            }
+            for page in failed {
+                hex.page_failed(page, PAGE_FAILED);
+            }
+        }
+    }
+
+    fn pages(&self) -> u64 {
+        self.src.total.map_or(0, |t| t.div_ceil(HEX_PAGE)).max(1)
+    }
+}
+
+enum State {
+    /// Waiting for the device.
+    Loading,
+    /// The bytes arrived; another file's build still runs.
+    Queued(Vec<u8>),
+    /// The bytes are being made into views on another thread.
+    Building(std::sync::mpsc::Receiver<Built>),
+    Failed,
+    Ready(Box<Ready>),
+    Paged(Box<Paged>),
+}
+
+/// One open file.
+pub struct Viewer {
+    path: String,
+    how: OpenAs,
+    /// Where to go once the file is open.
+    at: Option<GoTo>,
+    state: State,
+    /// The tab's build slot.
+    slot: BuildSlot,
+    /// Set when the viewer goes: its build stops.
+    cancel: Arc<AtomicBool>,
+    facts: FactsStrip,
+    decode: DecodePanel,
+    selection: Option<Sel>,
+    /// "Open in Database browser" was chosen.
+    database: bool,
+    pick: Option<Pick>,
+    /// The SHA-256 of the file as opened (only when all of it came).
+    sha256: Option<String>,
+    /// A widget of the viewer had the keyboard after the last pass (an
+    /// Escape then only leaves it, it doesn't go back to the list).
+    had_keys: bool,
+}
+
+impl std::fmt::Debug for Viewer {
+    /// No content: the path's length and the state's name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match &self.state {
+            State::Loading => "loading",
+            State::Queued(_) => "queued",
+            State::Building(_) => "building",
+            State::Failed => "failed",
+            State::Ready(_) => "ready",
+            State::Paged(_) => "paged",
+        };
+        f.debug_struct("Viewer")
+            .field("path_len", &self.path.len())
+            .field("state", &state)
+            .finish()
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Viewer {
+    /// Starts viewing `path`: asks the device for its facts and first bytes.
+    pub fn open(
+        id: &str,
+        path: String,
+        how: OpenAs,
+        at: Option<GoTo>,
+        slot: &BuildSlot,
+        out: &mut Vec<Command>,
+    ) -> Viewer {
+        out.push(Command::Tool {
+            id: id.to_string(),
+            cmd: ToolCommand::ReadFile { path: path.clone() },
+        });
+        Viewer {
+            facts: FactsStrip::new(path.clone()),
+            path,
+            how,
+            at,
+            state: State::Loading,
+            slot: slot.clone(),
+            cancel: Arc::default(),
+            decode: DecodePanel::default(),
+            selection: None,
+            database: false,
+            pick: None,
+            sha256: None,
+            had_keys: false,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The SHA-256 of the file as opened, when all of it came.
+    #[expect(
+        dead_code,
+        reason = "Save (file viewer Task 17) sends the hash the file was opened with"
+    )]
+    pub fn opened_sha256(&self) -> Option<&str> {
+        self.sha256.as_deref()
+    }
+
+    /// The file's facts and bytes arrived. An answer for another file, or
+    /// one that comes after the first, is out of date and ignored.
+    pub fn content(&mut self, update: FileContentParts) {
+        if update.path != self.path || !matches!(self.state, State::Loading) {
+            return;
+        }
+        self.facts.facts = Some(update.facts);
+        self.sha256 = update.sha256;
+        if update.truncated {
+            // The size of a link is never its facts' size: it comes with
+            // the pages.
+            self.facts.size = Size::MoreThan(EDIT_CAP as u64);
+            self.facts.file_type = Some(file_type(&update.bytes));
+            let mut src = PagedSource::new(self.path.clone());
+            src.start();
+            self.state = State::Paged(Box::new(Paged {
+                src,
+                hex: None,
+                mode: Mode::Hex,
+                text_page: 0,
+                text: None,
+            }));
+            return;
+        }
+        self.facts.size = Size::Exact(update.bytes.len() as u64);
+        self.facts.file_type = Some(file_type(&update.bytes));
+        self.state = State::Queued(update.bytes);
+        self.start();
+    }
+
+    /// Pages of a paged file arrived (the Files tab checked the path).
+    pub fn pages(&mut self, first: u64, bytes: Vec<u8>, total: u64) {
+        let State::Paged(p) = &mut self.state else {
+            return;
+        };
+        p.src.arrived(first, &bytes, total);
+        self.facts.size = Size::Exact(total);
+        if first == 0 {
+            self.facts.file_type = Some(file_type(&bytes));
+        }
+        if p.hex.is_none() {
+            let mut hex = HexView::paged(p.src.file(), total);
+            if let Some(GoTo::Offset(at)) = self.at.take() {
+                hex.jump_to(at, 0);
+            }
+            p.hex = Some(hex);
+        }
+        p.feed();
+    }
+
+    /// Reading `path` failed (the notice says why): a viewer waiting for
+    /// it stops waiting, and the pages on their way show the failure.
+    pub fn failed(&mut self, path: &str) {
+        if path != self.path {
+            return;
+        }
+        match &mut self.state {
+            State::Loading => self.state = State::Failed,
+            State::Paged(p) if p.hex.is_none() => self.state = State::Failed,
+            State::Paged(p) => {
+                p.src.read_failed();
+                p.feed();
+            }
+            _ => {}
+        }
+    }
+
+    /// The device's properties of a file (the hashes asked here).
+    pub fn properties(&mut self, p: &FileProperties) {
+        self.facts.properties(p);
+    }
+
+    /// Reading the properties of `path` failed.
+    pub fn properties_failed(&mut self, path: &str, reason: &str) {
+        self.facts.properties_failed(path, reason);
+    }
+
+    /// An answer of `SearchFiles`: taken only for this viewer's search.
+    pub fn search_update(
+        &mut self,
+        request: u64,
+        matches: &[FileMatch],
+        done: Option<&SearchStats>,
+    ) {
+        let State::Paged(p) = &mut self.state else {
+            return;
+        };
+        let (Some(answer), Some(hex)) = (p.src.search_answer(request, matches, done), &mut p.hex)
+        else {
+            return;
+        };
+        match answer {
+            SearchAnswer::Hits { hits, done, more } => hex.search_hits(&hits, done, more),
+            SearchAnswer::Failed { hits, reason } => {
+                hex.search_hits(&hits, false, false);
+                hex.search_failed(reason);
+            }
+        }
+    }
+
+    /// An answer of `FileStrings`: taken only for this viewer's list.
+    pub fn strings_update(
+        &mut self,
+        request: u64,
+        runs: Vec<StringRun>,
+        done: bool,
+        more: bool,
+        stopped: Option<&'static str>,
+    ) {
+        let State::Paged(p) = &mut self.state else {
+            return;
+        };
+        let (Some(answer), Some(hex)) = (
+            p.src.strings_answer(request, runs, done, more, stopped),
+            &mut p.hex,
+        ) else {
+            return;
+        };
+        match answer {
+            StringsAnswer::Runs { runs, done, more } => hex.strings_arrived(runs, done, more),
+            StringsAnswer::Failed { runs, reason } => {
+                hex.strings_arrived(runs, false, false);
+                hex.strings_failed(reason);
+            }
+        }
+    }
+
+    /// Starts making the views once the tab's build slot is free: up to
+    /// 4 MiB is decoded and parsed, not on the thread that draws.
+    fn start(&mut self) {
+        if !matches!(self.state, State::Queued(_)) {
+            return;
+        }
+        let Some(guard) = self.slot.take() else {
+            return;
+        };
+        let State::Queued(bytes) = std::mem::replace(&mut self.state, State::Loading) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = self.path.clone();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let _running = guard.running();
+            if let Some(built) = Built::build(&path, bytes, &cancel) {
+                let _ = tx.send(built);
+            }
+        });
+        self.state = State::Building(rx);
+    }
+
+    /// Takes the views once they are built. Returns whether it is still
+    /// waiting for them.
+    fn poll(&mut self) -> bool {
+        self.start();
+        if matches!(self.state, State::Queued(_)) {
+            return true;
+        }
+        let State::Building(rx) = &self.state else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(built) => {
+                let mut ready = Ready::new(&self.path, built);
+                self.facts.file_type = Some(ready.file_type);
+                if self.how == OpenAs::Hex {
+                    ready.mode = Mode::Hex;
+                }
+                match self.at.take() {
+                    Some(GoTo::Line(n)) if ready.modes.contains(&Mode::Text) => {
+                        ready.mode = Mode::Text;
+                        if let Some(ed) = ready.editor.as_mut() {
+                            ed.go_to_line(n);
+                        }
+                    }
+                    Some(GoTo::Offset(at)) => {
+                        ready.mode = Mode::Hex;
+                        ready.hex.jump_to(at, 0);
+                    }
+                    _ => {}
+                }
+                self.state = State::Ready(Box::new(ready));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.state = State::Failed,
+        }
+        false
+    }
+
+    /// How the file looks (from its name and first bytes), once open.
+    pub fn kind(&self) -> Option<ViewKind> {
+        match &self.state {
+            State::Ready(r) => Some(r.kind),
+            _ => None,
+        }
+    }
+
+    /// The edits differ from the file as opened.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Save and the unsaved-edit prompts (file viewer Task 17) ask"
+        )
+    )]
+    pub fn is_dirty(&self) -> bool {
+        match &self.state {
+            State::Ready(r) => r.is_dirty(),
+            _ => false,
+        }
+    }
+
+    /// The bytes the file would be written as (`None` for a file that
+    /// can't be edited here: still loading, failed or paged).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Save (file viewer Task 17) writes them")
+    )]
+    pub fn current_bytes(&self) -> Option<Result<Vec<u8>, EncodeError>> {
+        match &self.state {
+            State::Ready(r) => Some(r.current_bytes()),
+            _ => None,
+        }
+    }
+
+    /// A view of the viewer has the keyboard (a hex view): its host keeps
+    /// keys off the device. (A focused editor is a focused text field.)
+    pub fn has_keys(&self) -> bool {
+        let hex = match &self.state {
+            State::Ready(r) => r.mode == Mode::Hex && r.hex.has_keys(),
+            State::Paged(p) => p.mode == Mode::Hex && p.hex.as_ref().is_some_and(HexView::has_keys),
+            _ => false,
+        };
+        hex || (self.decode.open && self.decode.has_keys())
+    }
+
+    /// Gives the keyboard back to the device screen.
+    pub fn release_keys(&mut self) {
+        match &mut self.state {
+            State::Ready(r) => r.hex.release_keys(),
+            State::Paged(p) => {
+                if let Some(h) = p.hex.as_mut() {
+                    h.release_keys();
+                }
+            }
+            _ => {}
+        }
+        self.decode.release_keys();
+    }
+
+    /// "Open in Database browser": hands a SQLite file to the browser.
+    pub fn open_as_database(&mut self) {
+        if self.is_sqlite() {
+            self.database = true;
+        }
+    }
+
+    /// A SQLite file (a paged one too: its first bytes say so).
+    fn is_sqlite(&self) -> bool {
+        self.kind() == Some(ViewKind::Sqlite) || self.facts.file_type == Some(FileType::Sqlite)
+    }
+
+    /// "Download…": a file picker for where the file goes.
+    pub fn download(&mut self) {
+        self.pick = Some(Pick::Download {
+            items: vec![DownloadItem {
+                path: self.path.clone(),
+                folder: false,
+            }],
+            single: true,
+        });
+    }
+
+    /// Reads the file's bytes as Latin-1 (every byte a character) for
+    /// editing. Refused while there are edits.
+    pub fn reopen_latin1(&mut self) {
+        let path = self.path.clone();
+        if let State::Ready(r) = &mut self.state {
+            if r.is_dirty() {
+                r.tool_note = Some(EDITS_FIRST);
+                return;
+            }
+            let bytes = std::mem::take(&mut r.bytes);
+            **r = Ready::latin1(&path, r.kind, bytes);
+            self.selection = None;
+        }
+    }
+
+    /// Opens the file as it opened at first (the detected encoding, or hex).
+    pub fn reopen_detected(&mut self) {
+        let path = self.path.clone();
+        if let State::Ready(r) = &mut self.state {
+            if r.is_dirty() {
+                r.tool_note = Some(EDITS_FIRST);
+                return;
+            }
+            let bytes = std::mem::take(&mut r.bytes);
+            if let Some(built) = Built::build(&path, bytes, &AtomicBool::new(false)) {
+                **r = Ready::new(&path, built);
+            }
+            self.selection = None;
+        }
+    }
+
+    /// The bytes of the selection, for Decode.
+    fn selection_bytes(&mut self) -> Result<Vec<u8>, &'static str> {
+        let sel = self.selection.clone().ok_or(SELECT_FIRST)?;
+        let too_long = "Select at most 4 MiB to decode";
+        match (&sel, &mut self.state) {
+            (Sel::Text(r), State::Ready(rd)) => rd
+                .editor
+                .as_ref()
+                .and_then(|e| e.text().get(r.clone()))
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or(SELECT_FIRST),
+            (Sel::Rendered(r), State::Ready(rd)) => rd
+                .rendered
+                .as_ref()
+                .and_then(|e| e.text().get(r.clone()))
+                .map(|s| s.as_bytes().to_vec())
+                .ok_or(SELECT_FIRST),
+            (Sel::Bytes(r), _) if r.end - r.start > MAX_DECODE_SELECTION => Err(too_long),
+            (Sel::Bytes(r), State::Ready(rd)) => {
+                let bytes = rd.hex_view_bytes();
+                let (a, z) = (r.start as usize, r.end as usize);
+                bytes.get(a..z).map(<[u8]>::to_vec).ok_or(SELECT_FIRST)
+            }
+            (Sel::Bytes(r), State::Paged(p)) => {
+                let mut out = Vec::new();
+                let mut at = r.start;
+                while at < r.end {
+                    let page = at / HEX_PAGE;
+                    let Some(bytes) = p.src.page(page) else {
+                        return Err("Select bytes of the part on show to decode them");
+                    };
+                    let from = (at - page * HEX_PAGE) as usize;
+                    let to = ((r.end - page * HEX_PAGE).min(HEX_PAGE) as usize).min(bytes.len());
+                    out.extend_from_slice(bytes.get(from..to).unwrap_or_default());
+                    at = (page + 1) * HEX_PAGE;
+                }
+                Ok(out)
+            }
+            _ => Err(SELECT_FIRST),
+        }
+    }
+
+    /// Draws the viewer.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        hl: &Highlighter,
+        out: &mut Vec<Command>,
+    ) -> ViewerOut {
+        let mut vo = ViewerOut::default();
+        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+        let keys_before = self.had_keys || self.has_keys() || ui.ctx().text_edit_focused();
+        if self.poll() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Back").clicked() {
+                vo.back = true;
+            }
+            ui.add(
+                Label::new(RichText::new(sanitize_line(&truncate(&self.path, 80), false)).strong())
+                    .truncate(),
+            );
+        });
+        match &self.state {
+            State::Loading | State::Queued(_) | State::Building(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    muted(ui, "Reading the file…");
+                });
+            }
+            State::Failed => muted(ui, "The file couldn't be opened."),
+            State::Ready(_) => self.ready_ui(ui, id, device, hl),
+            State::Paged(_) => self.paged_ui(ui, id, device, hl),
+        }
+        let mut cmds = self.facts.take_commands();
+        if let State::Paged(p) = &mut self.state {
+            cmds.extend(p.src.take_commands());
+        }
+        out.extend(cmds.into_iter().map(|cmd| Command::Tool {
+            id: id.to_string(),
+            cmd,
+        }));
+        if std::mem::take(&mut self.database) {
+            vo.database = Some(self.path.clone());
+        }
+        vo.pick = self.pick.take();
+        if escape && !keys_before {
+            vo.back = true;
+        }
+        self.had_keys = self.has_keys() || ui.ctx().text_edit_focused();
+        vo
+    }
+
+    /// The "⋯" menu: every item is there; one that can't run says why in
+    /// small text under it.
+    fn menu(&mut self, ui: &mut Ui) {
+        let sqlite = self.is_sqlite();
+        ui.menu_button("⋯", |ui| {
+            if ui.button("Download…").clicked() {
+                self.download();
+                ui.close();
+            }
+            ui.add_enabled(false, Button::new("Compare with…"));
+            small(ui, "Not available in this version yet");
+            if ui.button("Properties").clicked() {
+                self.facts.open();
+                ui.close();
+            }
+            ui.add_enabled(false, Button::new("Restore backup…"));
+            small(ui, "No backups of this file yet");
+            if ui
+                .add_enabled(sqlite, Button::new("Open in Database browser"))
+                .clicked()
+            {
+                self.open_as_database();
+                ui.close();
+            }
+            if !sqlite {
+                small(ui, "Only for SQLite databases");
+            }
+        });
+    }
+
+    fn decode_toggle(&mut self, ui: &mut Ui) {
+        if ui.selectable_label(self.decode.open, "Decode").clicked() {
+            self.decode.open = !self.decode.open;
+        }
+    }
+
+    /// The Decode side panel, when open.
+    fn decode_ui(&mut self, ui: &mut Ui, id: &str, hl: &Highlighter) {
+        if !self.decode.open {
+            return;
+        }
+        let panel_id = Id::unique(("viewer-decode", id));
+        let mut run = false;
+        egui::Panel::right(panel_id)
+            .resizable(true)
+            .default_size(280.0)
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(panel_id.with("scroll"))
+                    .show(ui, |ui| {
+                        run = self.decode.ui(ui, panel_id, hl);
+                    });
+            });
+        if run {
+            let input = self.selection_bytes();
+            self.decode.rerun(input);
+        }
+    }
+
+    fn ready_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, hl: &Highlighter) {
+        let path = self.path.clone();
+        let mut reopen_latin1 = false;
+        let mut reopen_detected = false;
+        let mut copy = None;
+        {
+            let State::Ready(r) = &mut self.state else {
+                return;
+            };
+            let before = r.mode;
+            ui.horizontal_wrapped(|ui| {
+                for m in r.modes.clone() {
+                    ui.selectable_value(&mut r.mode, m, m.label());
+                }
+                ui.separator();
+                if r.can_reformat() && r.mode == Mode::Text {
+                    if ui.button("Format").clicked() {
+                        r.reformat(false);
+                    }
+                    if ui.button("Minify").clicked() {
+                        r.reformat(true);
+                    }
+                }
+                if r.mode == Mode::Text && r.encoding.is_some() {
+                    let mut lang = r.lang;
+                    egui::ComboBox::from_id_salt(Id::unique(("viewer-lang", id)))
+                        .selected_text(lang_label(lang))
+                        .show_ui(ui, |ui| {
+                            for (l, label) in LANGS {
+                                ui.selectable_value(&mut lang, l, label);
+                            }
+                        });
+                    if lang != r.lang {
+                        r.lang = lang;
+                        if let Some(ed) = r.editor.as_mut() {
+                            ed.set_lang(lang);
+                        }
+                    }
+                }
+                let label = r.encoding.map_or("Not text", |(e, _)| encoding_label(e));
+                ui.menu_button(label, |ui| {
+                    let latin1 = matches!(r.encoding, Some((TextEncoding::Latin1, _)));
+                    if !latin1 && ui.button("Reopen as Latin-1").clicked() {
+                        reopen_latin1 = true;
+                        ui.close();
+                    }
+                    if latin1 && ui.button("Reopen as detected").clicked() {
+                        reopen_detected = true;
+                        ui.close();
+                    }
+                    small(ui, "Reopening reads the file again as opened");
+                });
+                if let Some((_, ending)) = r.encoding {
+                    muted(ui, ending_label(ending));
+                }
+                if ui.button("Copy all").clicked() {
+                    copy = r.copy_text();
+                }
+            });
+            if r.mode != before {
+                self.selection = None;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.decode_toggle(ui);
+            self.menu(ui);
+        });
+        let State::Ready(r) = &mut self.state else {
+            return;
+        };
+        if let Some(note) = r.note {
+            ui.horizontal_wrapped(|ui| {
+                small(ui, note);
+                if note == NOT_TEXT && ui.button("Reopen as Latin-1").clicked() {
+                    reopen_latin1 = true;
+                }
+                if r.kind == ViewKind::Sqlite && ui.button("Open in Database browser").clicked() {
+                    self.database = true;
+                }
+            });
+        }
+        if r.render_cut && r.mode == Mode::Rendered {
+            small(ui, RENDER_CUT);
+        }
+        if let Some(note) = r.tool_note {
+            small(ui, note);
+        }
+        if let Some(text) = copy {
+            ui.ctx().copy_text(text);
+        }
+        r.sync(&path);
+        self.facts.ui(ui, Id::unique(("viewer-facts", id)), device);
+        self.decode_ui(ui, id, hl);
+        let State::Ready(r) = &mut self.state else {
+            return;
+        };
+        match r.mode {
+            Mode::Text => {
+                if let Some(ed) = r.editor.as_mut() {
+                    let o = ed.show(ui, editor_id(id), hl);
+                    if o.changed {
+                        r.text_changes += 1;
+                    }
+                    if let Some(s) = o.selection {
+                        self.selection = Some(Sel::Text(s));
+                    }
+                }
+            }
+            Mode::Rendered => {
+                if let Some(ed) = r.rendered.as_mut() {
+                    let o = ed.show(ui, rendered_id(id), hl);
+                    if let Some(s) = o.selection {
+                        self.selection = Some(Sel::Rendered(s));
+                    }
+                }
+            }
+            Mode::Hex => match r.hex.show(ui, hex_id(id), &mut NoSource) {
+                Some(HexAction::Selected(s)) => self.selection = Some(Sel::Bytes(s)),
+                Some(HexAction::Changed) => r.hex_changes += 1,
+                None => {}
+            },
+            Mode::Table => {
+                if r.prefs_cut {
+                    small(
+                        ui,
+                        "The file ends early or isn't well-formed: showing the entries before that",
+                    );
+                }
+                draw_table(ui, r.prefs.as_deref().unwrap_or_default());
+            }
+        }
+        if reopen_latin1 {
+            self.reopen_latin1();
+        }
+        if reopen_detected {
+            self.reopen_detected();
+        }
+    }
+
+    fn paged_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, hl: &Highlighter) {
+        {
+            let State::Paged(p) = &mut self.state else {
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                for m in [Mode::Hex, Mode::Text] {
+                    ui.selectable_value(&mut p.mode, m, m.label());
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.decode_toggle(ui);
+            self.menu(ui);
+        });
+        small(ui, PAGED_NOTE);
+        if self.is_sqlite() {
+            ui.horizontal_wrapped(|ui| {
+                small(ui, SQLITE_NOTE);
+                if ui.button("Open in Database browser").clicked() {
+                    self.database = true;
+                }
+            });
+        }
+        self.facts.ui(ui, Id::unique(("viewer-facts", id)), device);
+        self.decode_ui(ui, id, hl);
+        let State::Paged(p) = &mut self.state else {
+            return;
+        };
+        match p.mode {
+            Mode::Text => {
+                let pages = p.pages();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(p.text_page > 0, Button::new("Previous"))
+                        .clicked()
+                    {
+                        p.text_page -= 1;
+                    }
+                    ui.label(format!("Page {} of {pages}", p.text_page + 1));
+                    if ui
+                        .add_enabled(p.text_page + 1 < pages, Button::new("Next"))
+                        .clicked()
+                    {
+                        p.text_page += 1;
+                    }
+                });
+                small(ui, "Each page is 64 KiB, read as UTF-8");
+                if p.text.as_ref().is_none_or(|(n, _)| *n != p.text_page) {
+                    let page = p.text_page;
+                    match p.src.page(page) {
+                        Some(bytes) => {
+                            let text = String::from_utf8_lossy(bytes).into_owned();
+                            p.text = Some((page, TextEditor::new(text, Lang::Plain, true)));
+                        }
+                        None => {
+                            p.text = None;
+                            p.src.want_text_page(page);
+                        }
+                    }
+                }
+                match p.text.as_mut() {
+                    Some((_, ed)) => {
+                        ed.show(ui, page_text_id(id), hl);
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            muted(ui, "Reading the page…");
+                        });
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+            _ => match p.hex.as_mut() {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted(ui, "Reading the first pages…");
+                    });
+                }
+                Some(hex) => {
+                    if let Some(HexAction::Selected(s)) = hex.show(ui, hex_id(id), &mut p.src) {
+                        self.selection = Some(Sel::Bytes(s));
+                    }
+                    p.feed();
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl Viewer {
+    /// Asks the device for the file's hashes.
+    pub fn ask_hashes(&mut self) {
+        self.facts.ask_hashes();
+    }
+
+    /// Indents the JSON or XML text (one undo step).
+    pub fn format(&mut self) {
+        if let State::Ready(r) = &mut self.state {
+            r.reformat(false);
+        }
+    }
+
+    /// Minifies the JSON or XML text (one undo step).
+    pub fn minify(&mut self) {
+        if let State::Ready(r) = &mut self.state {
+            r.reformat(true);
+        }
+    }
+
+    /// The text can be formatted as it is now.
+    pub fn can_format(&self) -> bool {
+        matches!(&self.state, State::Ready(r) if r.formatted(false).is_some())
+    }
+
+    /// Waits for the views of the bytes that arrived.
+    pub fn settle(&mut self) {
+        let start = std::time::Instant::now();
+        while self.poll() {
+            assert!(start.elapsed().as_secs() < 20, "the views never came");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    pub fn has_failed(&self) -> bool {
+        matches!(self.state, State::Failed)
+    }
+
+    pub fn is_building(&self) -> bool {
+        matches!(self.state, State::Queued(_) | State::Building(_))
+    }
+
+    pub fn mode(&self) -> Option<Mode> {
+        match &self.state {
+            State::Ready(r) => Some(r.mode),
+            State::Paged(p) => Some(p.mode),
+            _ => None,
+        }
+    }
+
+    pub fn modes(&self) -> Vec<Mode> {
+        match &self.state {
+            State::Ready(r) => r.modes.clone(),
+            State::Paged(_) => vec![Mode::Hex, Mode::Text],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        let path = self.path.clone();
+        match &mut self.state {
+            State::Ready(r) if r.modes.contains(&mode) => {
+                r.mode = mode;
+                r.sync(&path);
+            }
+            State::Paged(p) if matches!(mode, Mode::Hex | Mode::Text) => p.mode = mode,
+            _ => {}
+        }
+    }
+
+    pub fn note(&self) -> Option<&'static str> {
+        match &self.state {
+            State::Ready(r) => r.note,
+            State::Paged(_) => Some(PAGED_NOTE),
+            _ => None,
+        }
+    }
+
+    /// The text view on show (the rendered XML in Rendered).
+    pub fn editor(&self) -> Option<&TextEditor> {
+        match &self.state {
+            State::Ready(r) if r.mode == Mode::Rendered => r.rendered.as_ref(),
+            State::Ready(r) => r.editor.as_ref(),
+            State::Paged(p) => p.text.as_ref().map(|(_, e)| e),
+            _ => None,
+        }
+    }
+
+    pub fn hex(&self) -> Option<&HexView> {
+        match &self.state {
+            State::Ready(r) => Some(&r.hex),
+            State::Paged(p) => p.hex.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn give_hex_keys(&mut self) {
+        match &mut self.state {
+            State::Ready(r) => r.hex.give_keys(),
+            State::Paged(p) => {
+                if let Some(h) = p.hex.as_mut() {
+                    h.give_keys();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn jump_hex(&mut self, at: u64) {
+        if let State::Paged(p) = &mut self.state
+            && let Some(h) = p.hex.as_mut()
+        {
+            h.jump_to(at, 0);
+        }
+    }
+
+    pub fn encoding(&self) -> Option<(TextEncoding, LineEnding)> {
+        match &self.state {
+            State::Ready(r) => r.encoding,
+            _ => None,
+        }
+    }
+
+    pub fn copy_text(&self) -> Option<String> {
+        match &self.state {
+            State::Ready(r) => r.copy_text(),
+            _ => None,
+        }
+    }
+
+    pub fn prefs_cut(&self) -> bool {
+        matches!(&self.state, State::Ready(r) if r.prefs_cut)
+    }
+
+    pub fn select_text(&mut self, range: Range<usize>) {
+        self.selection = Some(Sel::Text(range));
+    }
+
+    pub fn decode_with(&mut self, kind: aemu_core::DecodeKind) {
+        let input = self.selection_bytes();
+        self.decode.run(kind, input);
+    }
+
+    pub fn decoded_text(&self) -> Option<String> {
+        self.decode.text().map(str::to_owned)
+    }
+
+    pub fn text_selection(&self) -> Option<Range<usize>> {
+        match &self.selection {
+            Some(Sel::Text(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn hashes(&self) -> Option<&aemu_core::Hashes> {
+        match &self.facts.hashes {
+            facts::HashState::Got(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    pub fn open_facts(&mut self) {
+        self.facts.open();
+    }
+}
+
+/// The `shared_prefs` table: one row per preference, plain text.
+fn draw_table(ui: &mut Ui, prefs: &[PrefEntry]) {
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    if prefs.len() >= MAX_PREF_ROWS {
+        muted(ui, format!("Showing the first {MAX_PREF_ROWS} entries"));
+    }
+    ScrollArea::both()
+        .auto_shrink([false, false])
+        .id_salt("viewer-table")
+        .show_rows(ui, row_height, prefs.len(), |ui, range| {
+            for p in prefs.get(range).unwrap_or_default() {
+                let line = format!(
+                    "{:<28} {:<8} {}",
+                    truncate(&sanitize_line(&p.name, false), 28),
+                    p.kind,
+                    truncate(
+                        &sanitize_line(&p.value.replace('\n', " "), false),
+                        CELL_LIMIT
+                    )
+                );
+                ui.add(Label::new(RichText::new(line).monospace()).wrap_mode(TextWrapMode::Extend));
+            }
+        });
+}

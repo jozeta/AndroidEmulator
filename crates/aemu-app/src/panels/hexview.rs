@@ -2150,6 +2150,18 @@ pub fn parse_needle(text: &str, mode: NeedleMode) -> Result<HexNeedle, &'static 
 }
 
 #[cfg(test)]
+impl HexView {
+    /// Gives the view the keyboard (as a press on its rows does).
+    pub fn give_keys(&mut self) {
+        self.keys = true;
+    }
+
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::panels::table::testing;

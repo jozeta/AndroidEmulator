@@ -3531,6 +3531,56 @@ fn read_file_on_a_device_that_is_not_running_ends_the_viewer() {
     h.quit(true);
 }
 
+#[test]
+fn a_refused_search_or_strings_list_still_ends_its_request() {
+    // A refusal before the stream starts answers the request it belongs
+    // to, so the viewer's search or strings list never waits forever.
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileStrings {
+            path: "-x".into(),
+            min_len: 4,
+            request: 41,
+        },
+    );
+    assert!(matches!(
+        h.wait_tool(&id, |u| matches!(u, ToolUpdate::FileStrings { .. })),
+        ToolUpdate::FileStrings {
+            request: 41,
+            done: true,
+            stopped: Some(_),
+            ..
+        }
+    ));
+    tool(
+        &h,
+        &id,
+        ToolCommand::SearchFiles {
+            spec: aemu_core::FileSearchSpec {
+                root: "/sdcard/a.bin".into(),
+                ..aemu_core::FileSearchSpec::default()
+            },
+            request: 42,
+        },
+    );
+    match h.wait_tool(&id, |u| matches!(u, ToolUpdate::FileSearch { .. })) {
+        ToolUpdate::FileSearch {
+            request: 42,
+            matches,
+            done: Some(stats),
+        } => {
+            assert!(matches.is_empty());
+            assert!(stats.stopped.is_some(), "{stats:?}");
+        }
+        other => panic!("expected the search's end, got {other:?}"),
+    }
+    h.quit(true);
+}
+
 // ---- Files: recently modified, and the secret search ----
 
 /// The answer of a search of `dir`: the script's first frame names the

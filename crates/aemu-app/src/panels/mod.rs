@@ -632,7 +632,19 @@ impl Tools {
                 || self.logcat.nav.focused
                 || self.processes.nav.focused
                 || self.files.nav.focused
-                || self.traffic.nav.focused)
+                || self.traffic.nav.focused
+                || self.viewer_has_keys())
+    }
+
+    /// The file viewer's hex view has the keyboard (it keeps keys off the
+    /// device and owns ⌘L, its Go to, while it has them).
+    pub fn viewer_has_keys(&self) -> bool {
+        self.panel == Some(PanelKind::Files)
+            && self
+                .files
+                .viewer
+                .as_ref()
+                .is_some_and(viewer::Viewer::has_keys)
     }
 
     /// Gives the keyboard back to the device screen.
@@ -642,6 +654,9 @@ impl Tools {
         self.processes.nav.release();
         self.files.nav.release();
         self.traffic.nav.release();
+        if let Some(v) = self.files.viewer.as_mut() {
+            v.release_keys();
+        }
     }
 
     /// The core's highlight words after a change: the matcher to mark
@@ -1122,17 +1137,45 @@ impl Tools {
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
             ToolUpdate::FileContent {
                 path,
+                facts,
                 bytes,
                 truncated,
-                ..
+                sha256,
+            } => self.files.viewer_content(viewer::FileContentParts {
+                path,
+                facts,
+                bytes: bytes.into_inner(),
+                truncated,
+                sha256,
+            }),
+            ToolUpdate::FilePages {
+                path,
+                first,
+                bytes,
+                total,
             } => self
                 .files
-                .viewer_content(&path, bytes.into_inner(), truncated),
-            // Nothing asks for pages yet: the paged viewer takes them.
-            ToolUpdate::FilePages { .. } => {}
-            ToolUpdate::FileSearch { .. } | ToolUpdate::FileStrings { .. } => {}
+                .viewer_pages(&path, first, bytes.into_inner(), total),
+            ToolUpdate::FileSearch {
+                request,
+                matches,
+                done,
+            } => self.files.viewer_search(request, &matches, done.as_ref()),
+            ToolUpdate::FileStrings {
+                request,
+                runs,
+                done,
+                more,
+                stopped,
+            } => self
+                .files
+                .viewer_strings(request, runs.into_inner(), done, more, stopped),
             ToolUpdate::PastePlan { .. } => {}
-            ToolUpdate::FileProperties(_) | ToolUpdate::FilePropertiesFailed { .. } => {}
+            ToolUpdate::FileProperties(p) => self.files.viewer_properties(&p),
+            ToolUpdate::FilePropertiesFailed { path, error } => {
+                // The viewer's facts say why under the hashes.
+                self.files.viewer_properties_failed(&path, &error.title);
+            }
             // The viewer's Save and Restore backup take these (a later task).
             ToolUpdate::FileSaved { .. }
             | ToolUpdate::SaveConflict { .. }

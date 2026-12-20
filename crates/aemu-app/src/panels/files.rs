@@ -7,7 +7,7 @@ use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
 use super::table::{self, Col, Spec, mono};
-use super::viewer::{BuildSlot, Viewer};
+use super::viewer::{BuildSlot, FileContentParts, OpenAs, Viewer};
 use super::{Busy, focus_ring};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
@@ -257,6 +257,8 @@ pub struct FilesView {
     pub find: super::find::FindView,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
+    /// The highlight words the viewer marks.
+    hl: Option<Arc<Highlighter>>,
     /// The database on show instead of the viewer.
     pub database: Option<DbView>,
     /// The database whose copy is awaited.
@@ -355,6 +357,7 @@ impl FilesView {
     /// The highlight words to mark and list with.
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
         self.rows_hl.set_highlighter(hl);
+        self.hl = Some(Arc::clone(hl));
     }
 
     /// Asks for the folder `path` and selects its entry `name` when it
@@ -628,23 +631,90 @@ impl FilesView {
 
     /// Opens the file `name` of the folder on show in the viewer.
     pub fn view(&mut self, id: &str, name: &str, out: &mut Vec<Command>) {
-        self.viewer = Some(Viewer::open(id, join(&self.shown, name), &self.builds, out));
+        let path = join(&self.shown, name);
+        self.viewer = Some(Viewer::open(
+            id,
+            path,
+            OpenAs::Auto,
+            None,
+            &self.builds,
+            out,
+        ));
     }
 
-    /// The first bytes of `path` arrived for the viewer.
-    pub fn viewer_content(&mut self, path: &str, bytes: Vec<u8>, truncated: bool) {
+    /// The facts and first bytes of a file arrived for the viewer (one
+    /// for another file changes nothing).
+    pub fn viewer_content(&mut self, parts: FileContentParts) {
         if let Some(v) = self.viewer.as_mut() {
-            v.content(path, bytes, truncated);
+            v.content(parts);
+        }
+    }
+
+    /// Pages of `path` arrived for the paged viewer.
+    pub fn viewer_pages(&mut self, path: &str, first: u64, bytes: Vec<u8>, total: u64) {
+        if let Some(v) = self.viewer.as_mut()
+            && v.path() == path
+        {
+            v.pages(first, bytes, total);
+        }
+    }
+
+    /// Matches of a `SearchFiles` request (the viewer takes only its own).
+    pub fn viewer_search(
+        &mut self,
+        request: u64,
+        matches: &[aemu_core::FileMatch],
+        done: Option<&aemu_core::SearchStats>,
+    ) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.search_update(request, matches, done);
+        }
+    }
+
+    /// Strings of a `FileStrings` request (the viewer takes only its own).
+    pub fn viewer_strings(
+        &mut self,
+        request: u64,
+        runs: Vec<aemu_core::StringRun>,
+        done: bool,
+        more: bool,
+        stopped: Option<&'static str>,
+    ) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.strings_update(request, runs, done, more, stopped);
+        }
+    }
+
+    /// A file's properties (the viewer takes the hashes it asked for).
+    pub fn viewer_properties(&mut self, props: &aemu_core::FileProperties) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.properties(props);
+        }
+    }
+
+    /// Reading the properties of `path` failed.
+    pub fn viewer_properties_failed(&mut self, path: &str, reason: &str) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.properties_failed(path, reason);
         }
     }
 
     /// Opens the file at the full device path `path` (a find result) in the
     /// viewer.
     pub fn open_found(&mut self, id: &str, path: &str, out: &mut Vec<Command>) {
-        self.viewer = Some(Viewer::open(id, path.to_owned(), &self.builds, out));
+        let path = path.to_owned();
+        self.viewer = Some(Viewer::open(
+            id,
+            path,
+            OpenAs::Auto,
+            None,
+            &self.builds,
+            out,
+        ));
     }
 
-    /// Reading `path` failed: the viewer waiting for it stops waiting.
+    /// Reading `path` failed: the viewer waiting for it stops waiting, and
+    /// pages on their way show the failure.
     pub fn viewer_failed(&mut self, path: &str) {
         if let Some(v) = self.viewer.as_mut() {
             v.failed(path);
@@ -745,6 +815,7 @@ impl FilesView {
             builds: self.builds.clone(),
             rows_hl: std::mem::take(&mut self.rows_hl),
             marks: std::mem::take(&mut self.marks),
+            hl: self.hl.take(),
             ..FilesView::default()
         };
     }
@@ -793,11 +864,19 @@ impl FilesView {
             return;
         }
         if let Some(viewer) = self.viewer.as_mut() {
-            if viewer.ui(ui) {
+            let hl = self
+                .hl
+                .clone()
+                .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+            let vo = viewer.ui(ui, id, device, &hl, out);
+            if let Some(p) = vo.pick {
+                *pick = Some(p);
+            }
+            if vo.back {
                 self.viewer = None;
-            } else if let Some(remote) = viewer.database_request.take() {
-                // "Open as database": the browser shows instead of the viewer
-                // and Back returns to it.
+            } else if let Some(remote) = vo.database {
+                // "Open in Database browser": the browser shows instead of
+                // the viewer and Back returns to it.
                 self.open_database(id, remote, out);
             }
             return;
