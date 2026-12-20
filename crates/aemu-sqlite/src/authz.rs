@@ -34,6 +34,8 @@ const READ_PRAGMAS: &[&str] = &[
 ];
 /// Header values a statement may read or set.
 const VALUE_PRAGMAS: &[&str] = &["user_version", "application_id"];
+/// Temp's schema table, under both its names: ALTER TABLE rewrites it.
+const TEMP_SCHEMA_TABLES: &[&str] = &["sqlite_temp_master", "sqlite_temp_schema"];
 /// Characters of a leading keyword kept.
 const MAX_KEYWORD: usize = 16;
 
@@ -51,9 +53,20 @@ pub(crate) fn edit_refusal(ctx: &AuthContext<'_>) -> Option<&'static str> {
     // Reads, pragmas and functions may name no database; writes always do.
     let main_or_none = ctx.database_name.is_none() || is_main(ctx.database_name);
     let on_main = |ok: bool| if ok { None } else { Some(DENY_TEMP) };
+    let is_temp = ctx
+        .database_name
+        .is_some_and(|d| d.eq_ignore_ascii_case("temp"));
     match ctx.action {
         AuthAction::Select | AuthAction::Recursive => None,
-        AuthAction::Read { .. } => on_main(main_or_none),
+        // ALTER TABLE reads temp's schema table and rewrites it too (temp
+        // is always empty: nothing can be created in it). Main and temp
+        // are the only databases there are (no ATTACH).
+        AuthAction::Read { .. } => on_main(main_or_none || is_temp),
+        AuthAction::Update { table_name, .. } if is_temp => on_main(
+            TEMP_SCHEMA_TABLES
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(table_name)),
+        ),
         AuthAction::Insert { .. }
         | AuthAction::Update { .. }
         | AuthAction::Delete { .. }
@@ -67,9 +80,9 @@ pub(crate) fn edit_refusal(ctx: &AuthContext<'_>) -> Option<&'static str> {
         | AuthAction::DropView { .. }
         | AuthAction::Reindex { .. }
         | AuthAction::Analyze { .. } => on_main(is_main(ctx.database_name)),
-        AuthAction::AlterTable { database_name, .. } => {
-            on_main(is_main(Some(database_name)) && main_or_none)
-        }
+        // The action names the database; the context's third argument is
+        // empty or, for DROP COLUMN, the column's name.
+        AuthAction::AlterTable { database_name, .. } => on_main(is_main(Some(database_name))),
         AuthAction::CreateTempIndex { .. }
         | AuthAction::CreateTempTable { .. }
         | AuthAction::CreateTempTrigger { .. }
@@ -119,12 +132,12 @@ pub(crate) fn gate(sql: &str) -> Result<(), SqlError> {
 }
 
 /// The first word of `sql`, upper-cased and at most 16 characters, after
-/// whitespace and `--` and `/* */` comments; `None` when there is no word
-/// (or a comment never ends).
+/// whitespace, empty statements (`;`, which SQLite skips) and `--` and
+/// `/* */` comments; `None` when there is no word (or a comment never ends).
 pub fn leading_keyword(sql: &str) -> Option<String> {
     let mut rest = sql;
     loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
         if let Some(after) = rest.strip_prefix("--") {
             rest = &after[after.find('\n')? + 1..];
         } else if let Some(after) = rest.strip_prefix("/*") {
@@ -145,7 +158,11 @@ pub fn leading_keyword(sql: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CELL_FILE_CAP, Cell, Database, Fail, OpenMode, QUERY_TIMEOUT, SqlError};
+    use crate::{
+        CELL_FILE_CAP, Cell, Database, EDIT_SQL_LENGTH, Fail, OpenMode, QUERY_TIMEOUT,
+        SCHEMA_TOO_LONG, SUPER_JOURNAL, SUPER_JOURNAL_MAGIC, SqlError,
+    };
+    use rusqlite::limits::Limit;
     use std::path::{Path, PathBuf};
 
     fn fixture(dir: &Path, sql: &str) -> PathBuf {
@@ -404,5 +421,249 @@ mod tests {
             Err(SqlError::Open(_))
         ));
         assert!(matches!(Database::open(&path), Err(SqlError::Open(_))));
+    }
+
+    /// Names in `sqlite_master` of `kind`, sorted.
+    fn master(db: &Database, kind: &str) -> Vec<String> {
+        db.run(false, |c| {
+            let mut stmt =
+                c.prepare("SELECT name FROM main.sqlite_master WHERE type = ?1 ORDER BY name")?;
+            let rows = stmt.query_map([kind], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap()
+    }
+
+    fn columns(db: &Database, table: &str) -> Vec<String> {
+        db.query(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match &r[1] {
+                Cell::Text(t) => t.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn alter_fixture(dir: &Path) -> Database {
+        let path = fixture(
+            dir,
+            "CREATE TABLE o(a, b); INSERT INTO o VALUES (1, 2);
+             CREATE INDEX o_a ON o(a);
+             CREATE VIEW ov AS SELECT a FROM o;
+             CREATE TRIGGER ot AFTER INSERT ON o BEGIN SELECT new.a; END;",
+        );
+        Database::open_edit(&path, QUERY_TIMEOUT).unwrap()
+    }
+
+    #[test]
+    fn alter_rename_table_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alter_fixture(dir.path());
+        let r = db.query("ALTER TABLE o RENAME TO o2");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(master(&db, "table"), vec!["o2"]);
+        assert_eq!(
+            db.query("SELECT a FROM o2").unwrap().rows,
+            vec![vec![Cell::Int(1)]]
+        );
+        assert_eq!(
+            db.query("SELECT a FROM ov").unwrap().rows,
+            vec![vec![Cell::Int(1)]],
+            "the view follows the rename"
+        );
+    }
+
+    #[test]
+    fn alter_rename_column_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alter_fixture(dir.path());
+        let r = db.query("ALTER TABLE o RENAME COLUMN a TO c");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(columns(&db, "o"), vec!["c", "b"]);
+        assert_eq!(master(&db, "index"), vec!["o_a"]);
+    }
+
+    #[test]
+    fn alter_drop_column_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alter_fixture(dir.path());
+        let r = db.query("ALTER TABLE o DROP COLUMN b");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(columns(&db, "o"), vec!["a"]);
+    }
+
+    #[test]
+    fn alter_add_column_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alter_fixture(dir.path());
+        let r = db.query("ALTER TABLE o ADD COLUMN z TEXT DEFAULT 'q'");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(columns(&db, "o"), vec!["a", "b", "z"]);
+    }
+
+    #[test]
+    fn temp_stays_closed_while_alter_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = alter_fixture(dir.path());
+        for sql in [
+            "CREATE TEMP TABLE x(a)",
+            "CREATE TEMP VIEW x AS SELECT 1",
+            "CREATE TEMP TRIGGER x AFTER INSERT ON o BEGIN SELECT 1; END",
+            "CREATE TABLE temp.x(a)",
+        ] {
+            let r = db.query(sql);
+            assert!(matches!(r, Err(SqlError::Denied(_))), "{sql}: {r:?}");
+        }
+        // The schema table itself: refused (by the authorizer or by
+        // defensive mode), so temp stays empty.
+        for sql in [
+            "INSERT INTO temp.sqlite_master VALUES ('table', 'x', 'x', 0, 'CREATE TABLE x(a)')",
+            "UPDATE temp.sqlite_master SET sql = 'x'",
+            "DELETE FROM temp.sqlite_master",
+        ] {
+            let r = db.query(sql);
+            assert!(r.is_err(), "{sql}: {r:?}");
+        }
+        db.query("ALTER TABLE o RENAME TO o2").unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM temp.sqlite_master")
+                .unwrap()
+                .rows,
+            vec![vec![Cell::Int(0)]]
+        );
+    }
+
+    #[test]
+    fn schema_change_with_long_object_sql_keeps_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            &format!(
+                "CREATE TABLE o(a); CREATE TABLE log(x); INSERT INTO o VALUES (1);
+                 CREATE TRIGGER big AFTER INSERT ON o BEGIN INSERT INTO log VALUES ('{}'); END;",
+                "y".repeat(20_000)
+            ),
+        );
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        assert_eq!(
+            db.conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH).unwrap(),
+            EDIT_SQL_LENGTH
+        );
+        let r = db.query("ALTER TABLE o ADD COLUMN z");
+        assert!(r.is_ok(), "{r:?}");
+        db.query("INSERT INTO o VALUES (2, 3)").unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM log").unwrap().rows,
+            vec![vec![Cell::Int(1)]]
+        );
+        assert!(db.schema(false).is_ok());
+        // User SQL is still capped before it reaches SQLite.
+        let long = format!("SELECT '{}'", "x".repeat(crate::MAX_SQL_LEN));
+        assert_eq!(db.query(&long), Err(SqlError::TooLong));
+        // Read mode keeps its own limit.
+        let ro = Database::open(&path).unwrap();
+        assert_eq!(
+            ro.conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH).unwrap(),
+            crate::MAX_SQL_LEN as i32
+        );
+    }
+
+    #[test]
+    fn schema_sql_longer_than_the_edit_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            &format!(
+                "CREATE TABLE o(a); CREATE TABLE log(x);
+                 CREATE TRIGGER big AFTER INSERT ON o BEGIN INSERT INTO log VALUES ('{}'); END;",
+                "y".repeat(EDIT_SQL_LENGTH as usize)
+            ),
+        );
+        assert_eq!(
+            Database::open_edit(&path, QUERY_TIMEOUT).err(),
+            Some(SqlError::Open(SCHEMA_TOO_LONG.into()))
+        );
+        assert!(Database::open(&path).is_ok(), "browsing still works");
+    }
+
+    #[test]
+    fn read_mode_no_such_function_message_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a);");
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.query("SELECT foo(1)"),
+            Err(SqlError::Syntax("no such function: foo".into()))
+        );
+        assert_eq!(
+            db.query("SELECT _TOKENIZE('a', 1, 'b', ' ')"),
+            Err(SqlError::Syntax("no such function: _TOKENIZE".into()))
+        );
+    }
+
+    #[test]
+    fn typo_function_in_edit_says_no_such_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a);");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        assert_eq!(
+            db.query("SELECT uper('a')"),
+            Err(SqlError::Syntax("no such function: uper".into()))
+        );
+        assert_eq!(
+            db.query("SELECT readfile('/etc/passwd')"),
+            Err(SqlError::Syntax("no such function: readfile".into()))
+        );
+        // A function only Android has gets the Android-only message.
+        assert_eq!(
+            db.query("SELECT phone_numbers_equal('1', '2')"),
+            Err(SqlError::Other(crate::android_only_query(
+                "phone_numbers_equal"
+            )))
+        );
+    }
+
+    #[test]
+    fn journal_naming_a_super_journal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+        let mut journal = vec![0u8; 512];
+        journal.extend_from_slice(b"x-mj12345A9BC");
+        journal.extend_from_slice(&13u32.to_be_bytes());
+        journal.extend_from_slice(&0u32.to_be_bytes());
+        journal.extend_from_slice(&SUPER_JOURNAL_MAGIC);
+        let journal_path = dir.path().join("app.db-journal");
+        std::fs::write(&journal_path, &journal).unwrap();
+        assert_eq!(
+            Database::open_edit(&path, QUERY_TIMEOUT).err(),
+            Some(SqlError::Open(SUPER_JOURNAL.into()))
+        );
+        assert!(journal_path.exists(), "the journal is left alone");
+        // A journal that doesn't end with the magic is no reason to refuse.
+        std::fs::write(&journal_path, vec![0u8; 512]).unwrap();
+        assert!(Database::open_edit(&path, QUERY_TIMEOUT).is_ok());
+    }
+
+    #[test]
+    fn the_gate_skips_leading_semicolons() {
+        assert_eq!(leading_keyword(";VACUUM"), Some("VACUUM".into()));
+        assert_eq!(
+            leading_keyword("; ;\n;ATTACH 'x' AS y"),
+            Some("ATTACH".into())
+        );
+        assert_eq!(leading_keyword("; -- c\n; BEGIN"), Some("BEGIN".into()));
+        assert_eq!(leading_keyword(";;"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a);");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        for (sql, reason) in [
+            (";VACUUM", DENY_VACUUM),
+            ("; ;ATTACH 'y' AS y", DENY_ATTACH),
+            (";BEGIN", DENY_TRANSACTION),
+        ] {
+            assert_eq!(db.query(sql), Err(SqlError::Denied(reason.into())), "{sql}");
+        }
     }
 }

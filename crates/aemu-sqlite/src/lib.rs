@@ -54,6 +54,20 @@ pub const CELL_EDIT_CAP: usize = 4 << 20;
 pub const CELL_FILE_CAP: usize = 64 << 20;
 /// Trigger nesting the edit mode allows (recursive triggers stay off).
 const EDIT_TRIGGER_DEPTH: i32 = 32;
+/// The edit mode's `SQLITE_LIMIT_SQL_LENGTH`. SQLite's own schema reparse
+/// (after ALTER and other DDL) is bound by it, so it must fit the longest
+/// object's SQL; user SQL is still refused past [`MAX_SQL_LEN`] before it
+/// reaches SQLite.
+pub const EDIT_SQL_LENGTH: i32 = 1 << 20;
+/// Why a database whose schema holds longer SQL isn't opened for editing.
+pub const SCHEMA_TOO_LONG: &str =
+    "An object in this database's schema is longer than 1 MiB of SQL, so it can't be edited here.";
+/// Why a database whose `-journal` names a super-journal isn't opened for
+/// editing.
+pub const SUPER_JOURNAL: &str =
+    "The database's journal refers to another file, so it can't be edited here.";
+/// The last 8 bytes of a journal that names a super-journal.
+const SUPER_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 /// Rows a query returns at most.
 pub const MAX_QUERY_ROWS: usize = 10_000;
 /// Rows a table page returns at most.
@@ -289,6 +303,9 @@ impl Database {
     fn open_inner(path: &Path, timeout: Duration, mode: OpenMode) -> Result<Database, SqlError> {
         check_file(path)?;
         let edit = mode == OpenMode::Edit;
+        if edit && journal_names_super(path)? {
+            return Err(SqlError::Open(SUPER_JOURNAL.into()));
+        }
         // No SQLITE_OPEN_NOFOLLOW: it refuses a link anywhere in the path
         // (macOS's /var is one); `check_file` refuses a link as the file.
         // Without SQLITE_OPEN_CREATE the edit mode never makes a file.
@@ -366,6 +383,18 @@ impl Database {
             // fails here and not at the first query (and the edit mode rolls
             // a hot journal back here).
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+            if edit {
+                // SQLite parses the whole schema again after a schema
+                // change, under the length limit set below.
+                let longest: i64 = conn.query_row(
+                    "SELECT coalesce(max(length(CAST(sql AS BLOB))), 0) FROM main.sqlite_master",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if longest > i64::from(EDIT_SQL_LENGTH) {
+                    return Err(Fail::Own(SqlError::Open(SCHEMA_TOO_LONG.into())));
+                }
+            }
             Ok(())
         });
         opened.map_err(|e| match e {
@@ -380,13 +409,13 @@ impl Database {
         // statement run from now on.
         // Several cap the work one opcode can do, which the progress handler
         // can't interrupt (see `worker::ANSWER_DEADLINE` for the last layer).
-        let (value_len, trigger_depth) = if edit {
-            (CELL_FILE_CAP as i32, EDIT_TRIGGER_DEPTH)
+        let (sql_len, value_len, trigger_depth) = if edit {
+            (EDIT_SQL_LENGTH, CELL_FILE_CAP as i32, EDIT_TRIGGER_DEPTH)
         } else {
-            (MAX_VALUE_LEN, 1)
+            (MAX_SQL_LEN as i32, MAX_VALUE_LEN, 1)
         };
         for (limit, value) in [
-            (Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_LEN as i32),
+            (Limit::SQLITE_LIMIT_SQL_LENGTH, sql_len),
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
             (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
             (Limit::SQLITE_LIMIT_LENGTH, value_len),
@@ -566,7 +595,16 @@ impl Database {
             return SqlError::Syntax("Run one statement at a time.".into());
         }
         let (code, message) = error_parts(&e);
-        if let Some(name) = schema::android_name(&message) {
+        // A missing collation comes from the schema (or Android's own
+        // names); a missing function is blamed on Android only when editing
+        // and only for a name Android has, so a typo reads as one.
+        if let Some(name) = schema::missing_collation(&message) {
+            return SqlError::Other(android_only_query(&name));
+        }
+        if self.mode == OpenMode::Edit
+            && let Some(name) = schema::missing_function(&message)
+            && schema::is_android_function(&name)
+        {
             return SqlError::Other(android_only_query(&name));
         }
         let message = plain_message(&message);
@@ -715,6 +753,33 @@ fn check_file(path: &Path) -> Result<(), SqlError> {
         ));
     }
     Ok(())
+}
+
+/// Whether the `-journal` beside `path` ends with the super-journal magic,
+/// that is, names another file SQLite would read when rolling it back. Only
+/// its last 8 bytes are read (`check_file` has refused a link).
+fn journal_names_super(path: &Path) -> Result<bool, SqlError> {
+    use std::io::{Seek, SeekFrom};
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    let mut file = match std::fs::File::open(&journal) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => {
+            return Err(SqlError::Open(
+                "the journal beside it can't be read.".into(),
+            ));
+        }
+    };
+    let unreadable = |_| SqlError::Open("the journal beside it can't be read.".into());
+    let len = file.metadata().map_err(unreadable)?.len();
+    if len < SUPER_JOURNAL_MAGIC.len() as u64 {
+        return Ok(false);
+    }
+    let mut tail = [0u8; 8];
+    file.seek(SeekFrom::End(-8)).map_err(unreadable)?;
+    file.read_exact(&mut tail).map_err(unreadable)?;
+    Ok(tail == SUPER_JOURNAL_MAGIC)
 }
 
 /// Turns off the C-level extension loading switch (rusqlite has no setting

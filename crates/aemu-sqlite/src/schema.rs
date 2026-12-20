@@ -43,6 +43,13 @@ const MAX_ANDROID_NAME: usize = 64;
 /// Collations only Android has that an index or trigger may name even when
 /// preparing a write didn't need them.
 const ANDROID_COLLATIONS: &[&str] = &["LOCALIZED", "UNICODE"];
+/// SQL functions only Android's SQLite connections have.
+const ANDROID_FUNCTIONS: &[&str] = &[
+    "_TOKENIZE",
+    "PHONE_NUMBERS_EQUAL",
+    "_PHONE_NUMBER_STRIPPED_REVERSED",
+    "_DELETE_FILE",
+];
 /// The rowid's names, in the order one is picked.
 const ROWID_ALIASES: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
@@ -283,12 +290,35 @@ impl Database {
 /// The Android-only collation or function a SQLite error message names
 /// (`no such collation sequence: X`, `no such function: X`), plain and
 /// capped.
+/// Used where the SQL is our own probe of the schema, so any missing name
+/// fails toward read-only.
 pub(crate) fn android_name(message: &str) -> Option<String> {
-    ["no such collation sequence: ", "no such function: "]
-        .iter()
-        .find_map(|prefix| message.strip_prefix(prefix))
+    missing_collation(message).or_else(|| missing_function(message))
+}
+
+/// The collation `no such collation sequence: X` names, plain and capped.
+pub(crate) fn missing_collation(message: &str) -> Option<String> {
+    missing(message, "no such collation sequence: ")
+}
+
+/// The function `no such function: X` names, plain and capped.
+pub(crate) fn missing_function(message: &str) -> Option<String> {
+    missing(message, "no such function: ")
+}
+
+fn missing(message: &str, prefix: &str) -> Option<String> {
+    message
+        .strip_prefix(prefix)
         .map(|rest| plain(rest.trim(), MAX_ANDROID_NAME, false))
         .filter(|name| !name.is_empty())
+}
+
+/// Whether `name` is one of the SQL functions Android registers on its
+/// connections (`sqlite3_android.cpp`).
+pub(crate) fn is_android_function(name: &str) -> bool {
+    ANDROID_FUNCTIONS
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(name))
 }
 
 /// The Android-only name an error from preparing our own statement names.
@@ -319,8 +349,19 @@ fn list_schema(
     let mark = |android: &mut HashMap<String, String>, table: &str, name: String| {
         android.entry(table.to_lowercase()).or_insert(name);
     };
+    // Virtual tables (lower-cased) whose module this SQLite lacks: SQLite
+    // can't tell their storage tables (`<name>_…`) from plain ones.
+    let mut unknown_modules: Vec<String> = Vec::new();
     for entry in &entries {
         match entry.kind {
+            "table" if is_virtual_sql(&entry.sql) => {
+                let sql = format!("SELECT * FROM main.{}", quote_ident(&entry.name));
+                if let Err(e) = conn.prepare(&sql)
+                    && error_parts(&e).1.starts_with("no such module")
+                {
+                    unknown_modules.push(entry.name.to_lowercase());
+                }
+            }
             "index" | "trigger" => {
                 if let Some(name) = android_collation(&entry.sql) {
                     mark(&mut android, &entry.table, name.to_string());
@@ -366,8 +407,14 @@ fn list_schema(
             ),
             _ => {
                 let facts = kinds.get(&entry.name);
-                let virt = facts.is_some_and(|f| f.kind == "virtual");
-                let shadow = facts.is_some_and(|f| f.kind == "shadow");
+                let virt = facts.is_some_and(|f| f.kind == "virtual") || is_virtual_sql(&entry.sql);
+                let lower = entry.name.to_lowercase();
+                let shadow = facts.is_some_and(|f| f.kind == "shadow")
+                    || unknown_modules.iter().any(|v| {
+                        lower
+                            .strip_prefix(v.as_str())
+                            .is_some_and(|rest| rest.len() > 1 && rest.starts_with('_'))
+                    });
                 let without_rowid = facts.is_some_and(|f| f.without_rowid);
                 let kind = if virt {
                     ObjectKind::Virtual
@@ -384,7 +431,7 @@ fn list_schema(
                     let columns = xinfo(conn, &entry.name)?;
                     let needs = match android.get(&entry.name.to_lowercase()) {
                         Some(name) => Some(name.clone()),
-                        None => probe_writes(conn, &entry.name, &columns)?,
+                        None => probe_writes(conn, &entry.name, &columns, expired)?,
                     };
                     match (needs, key_of(&columns, without_rowid)) {
                         (Some(name), _) => Editable::ReadOnly(android_only(&name)),
@@ -538,6 +585,7 @@ fn probe_writes(
     conn: &Connection,
     raw_table: &str,
     columns: &[RawColumn],
+    expired: &dyn Fn() -> bool,
 ) -> Result<Option<String>, Fail> {
     let table = quote_ident(raw_table);
     let mut probes = vec![
@@ -549,6 +597,10 @@ fn probe_writes(
         probes.push(format!("UPDATE main.{table} SET {c} = {c}"));
     }
     for sql in probes {
+        // A wide table with a large trigger compiles it once per column.
+        if expired() {
+            return Err(Fail::Own(SqlError::Timeout));
+        }
         match conn.prepare(&sql) {
             Ok(stmt) => drop(stmt),
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
@@ -756,6 +808,15 @@ fn read_quoted(it: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -
     out
 }
 
+/// Whether `sql` is a `CREATE VIRTUAL TABLE` statement.
+fn is_virtual_sql(sql: &str) -> bool {
+    let words = identifiers(sql.get(..200).unwrap_or(sql));
+    matches!(&words[..], [c, v, t, ..]
+        if c.eq_ignore_ascii_case("CREATE")
+            && v.eq_ignore_ascii_case("VIRTUAL")
+            && t.eq_ignore_ascii_case("TABLE"))
+}
+
 /// The identifiers and keywords of `sql`, in order.
 pub(crate) fn identifiers(sql: &str) -> Vec<String> {
     tokens(sql)
@@ -828,6 +889,18 @@ mod tests {
         )
     }
 
+    /// Rows of `t` and the sum of `a` as a fresh, plain connection reads
+    /// `path`, or the error opening or reading it gives.
+    fn plain_read(path: &Path) -> Result<(i64, i64), String> {
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+        conn.query_row("SELECT count(*), total(a) FROM t", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)? as i64))
+        })
+        .map_err(|e| e.to_string())
+    }
+
     #[test]
     fn hot_journal_is_rolled_back_when_opened_for_edit() {
         let src = tempfile::tempdir().unwrap();
@@ -836,30 +909,78 @@ mod tests {
         writer
             .execute_batch(
                 "CREATE TABLE t(a, b);
-                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 10)
-                 INSERT INTO t SELECT i, 'x' FROM c;
+                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 2000)
+                 INSERT INTO t SELECT i, printf('%.200c', 'x') FROM c;
                  PRAGMA cache_size=1;
-                 BEGIN;",
+                 BEGIN;
+                 UPDATE t SET a = -a, b = printf('%.300c', 'y');
+                 DELETE FROM t WHERE a < -1000;",
             )
             .unwrap();
-        for i in 0..500 {
-            writer
-                .execute("INSERT INTO t VALUES (?1, ?2)", (i, "y".repeat(200)))
-                .unwrap();
-        }
-        let copy = tempfile::tempdir().unwrap();
         let journal = src.path().join("h.db-journal");
         assert!(std::fs::metadata(&journal).unwrap().len() > 0);
-        std::fs::copy(&path, copy.path().join("h.db")).unwrap();
-        std::fs::copy(&journal, copy.path().join("h.db-journal")).unwrap();
+        // The main file as a killed app leaves it, with and without its
+        // journal.
+        let with = tempfile::tempdir().unwrap();
+        let without = tempfile::tempdir().unwrap();
+        for dir in [&with, &without] {
+            std::fs::copy(&path, dir.path().join("h.db")).unwrap();
+        }
+        std::fs::copy(&journal, with.path().join("h.db-journal")).unwrap();
         writer.execute_batch("ROLLBACK").unwrap();
         drop(writer);
 
-        let db = Database::open_edit(&copy.path().join("h.db"), QUERY_TIMEOUT).unwrap();
-        assert_eq!(db.count("t").unwrap(), 10);
+        let original = (2000, 2000 * 2001 / 2);
+        let alone = plain_read(&without.path().join("h.db"));
+        assert_ne!(alone, Ok(original), "the main file alone reads differently");
+
+        let db = Database::open_edit(&with.path().join("h.db"), QUERY_TIMEOUT).unwrap();
+        assert_eq!(db.count("t").unwrap(), 2000);
+        assert_eq!(
+            db.query("SELECT total(a) FROM t").unwrap().rows,
+            vec![vec![crate::Cell::Real(original.1 as f64)]]
+        );
         let check = db.quick_check().unwrap();
         assert!(check.ok, "{check:?}");
         assert!(check.problems.is_empty());
+        drop(db);
+        assert!(!with.path().join("h.db-journal").exists(), "rolled back");
+        assert_eq!(plain_read(&with.path().join("h.db")), Ok(original));
+    }
+
+    #[test]
+    fn shadow_tables_of_an_unknown_module_are_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE VIRTUAL TABLE v USING fts5(x);
+             CREATE TABLE v2(a);
+             CREATE TABLE vx_data(a);
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = 'CREATE VIRTUAL TABLE v USING nosuchmod(x)'
+               WHERE name = 'v';
+             PRAGMA writable_schema=OFF;",
+        );
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let objects = db.schema(false).unwrap();
+        assert_eq!(kind_of(&objects, "v"), ObjectKind::Virtual);
+        assert_eq!(
+            edit_of(&objects, "v"),
+            &Editable::ReadOnly(READ_ONLY_VIRTUAL.into())
+        );
+        for shadow in ["v_data", "v_idx", "v_content", "v_docsize", "v_config"] {
+            assert_eq!(
+                edit_of(&objects, shadow),
+                &Editable::ReadOnly(READ_ONLY_SHADOW.into()),
+                "{shadow}"
+            );
+        }
+        // Tables that only start with the same letters stay editable.
+        assert_eq!(edit_of(&objects, "v2"), &Editable::Rowid { alias: "rowid" });
+        assert_eq!(
+            edit_of(&objects, "vx_data"),
+            &Editable::Rowid { alias: "rowid" }
+        );
     }
 
     #[test]
