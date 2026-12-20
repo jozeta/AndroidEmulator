@@ -111,6 +111,12 @@ const CODE: &str = "DEX code item";
 const DEBUG: &str = "DEX debug info";
 
 const ENDIAN_CONSTANT: u32 = 0x1234_5678;
+/// Map list item types of the sections only the map list locates.
+const MAP_CALL_SITE_IDS: u16 = 0x0007;
+const MAP_METHOD_HANDLES: u16 = 0x0008;
+/// Most map list entries looked at (a valid list has one per section
+/// type, about 20).
+const MAX_MAP_ITEMS: u32 = 64;
 const HEADER_SIZE: usize = 0x70;
 const HEADER_SIZE_V41: usize = 0x78;
 const CONTAINER_VERSION: u16 = 41;
@@ -244,6 +250,9 @@ pub struct ClassDef {
     /// Where the static values are (0 for none), checked when the file was
     /// parsed and decoded on request by [`Dex::static_values`].
     pub static_values_off: u32,
+    /// Where the class's annotations directory is (0 for none), as
+    /// written; annotations aren't modelled, only noted.
+    pub annotations_off: u32,
     /// False when a cap or damage left part of the class unread; the file's
     /// notes say which.
     pub complete: bool,
@@ -264,6 +273,26 @@ pub struct TryItem {
 pub struct CatchHandler {
     pub catches: Vec<(u32, u32)>,
     pub catch_all: Option<u32>,
+}
+
+/// A method's debug info as the printers use it (see [`Dex::debug_info`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DebugInfo {
+    /// `(address, line)` entries, at most the number asked for.
+    pub lines: Vec<(u32, u32)>,
+    /// Each parameter's name as a string index (unchecked), `None` for a
+    /// parameter without one; `this` isn't listed.
+    pub params: Vec<Option<u32>>,
+    /// Whether the walk met a local-variable entry (start, end or restart).
+    pub locals: bool,
+}
+
+/// A `method_handle_item`: its kind (0 to 3 name a field, 4 to 8 a
+/// method; others are invalid) and its field or method id, unchecked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodHandleRef {
+    pub kind: u16,
+    pub member: u32,
 }
 
 /// A method's code item. `insns` is the byte range of its instructions in
@@ -362,6 +391,9 @@ pub struct Dex {
     header_offset: usize,
     version: u16,
     tables: Tables,
+    /// Where the map list is (0 for none), read on request for the call
+    /// site and method handle sections.
+    map_off: u32,
     /// Shared by every file of the container.
     shared: Arc<Shared>,
     notes: Vec<&'static str>,
@@ -577,7 +609,7 @@ impl Dex {
         let superclass = Some(r.u32().ok()?).filter(|&t| t != NO_INDEX);
         let interfaces_off = r.u32().ok()?;
         let source_file = Some(r.u32().ok()?).filter(|&t| t != NO_INDEX);
-        let _annotations_off = r.u32().ok()?;
+        let annotations_off = r.u32().ok()?;
         let class_data_off = r.u32().ok()?;
         let static_values_off = r.u32().ok()?;
         let mut complete = true;
@@ -593,6 +625,7 @@ impl Dex {
             source_file,
             data,
             static_values_off,
+            annotations_off,
             complete,
         })
     }
@@ -706,16 +739,73 @@ impl Dex {
     /// most `MAX_DEBUG_LINES`). Local-variable entries are read past, not
     /// kept. Damage ends the list where it is; `off` 0 means none.
     pub fn debug_lines(&self, off: u32, max: usize) -> Vec<(u32, u32)> {
-        let mut out = Vec::new();
+        self.debug_info(off, max).lines
+    }
+
+    /// The debug info at `off`: its `(address, line)` entries as
+    /// [`Dex::debug_lines`] gives them, the parameter names' string indices
+    /// (`None` for a parameter without one) and whether it has
+    /// local-variable entries (read past, not kept). Damage ends the walk
+    /// where it is; `off` 0 means none.
+    pub fn debug_info(&self, off: u32, max: usize) -> DebugInfo {
+        let mut out = DebugInfo::default();
         let max = max.min(MAX_DEBUG_LINES);
-        if off == 0 || max == 0 {
+        if off == 0 {
             return out;
         }
         if let Ok(mut r) = Reader::new(self.data(), DEBUG).at(off as usize) {
-            // An error only ends the list early.
+            // An error only ends the walk early.
             let _ = walk_debug(&mut r, max, &mut out);
         }
         out
+    }
+
+    /// Call site `i`: its `call_site_item`, an encoded array (method
+    /// handle, name, method type, then any extra arguments) decoded within
+    /// the value caps. `None` when the file has no such call site or the
+    /// item can't be read. Found through the map list, read on request.
+    pub fn call_site(&self, i: u32) -> Option<Vec<EncodedValue>> {
+        let table = self.map_section(MAP_CALL_SITE_IDS)?;
+        let off = self.entry(table, i, 4)?.u32().ok()?;
+        let mut budget = Budget::new(self.data().len());
+        read_static_values(self.data(), off, &mut budget, true).ok()
+    }
+
+    /// Method handle `i`: its kind and its field or method id (unchecked).
+    /// `None` when the file has no such method handle. Found through the
+    /// map list, read on request.
+    pub fn method_handle(&self, i: u32) -> Option<MethodHandleRef> {
+        let table = self.map_section(MAP_METHOD_HANDLES)?;
+        let mut r = self.entry(table, i, 8)?;
+        let kind = r.u16().ok()?;
+        let _unused = r.u16().ok()?;
+        let member = r.u16().ok()?;
+        Some(MethodHandleRef {
+            kind,
+            member: u32::from(member),
+        })
+    }
+
+    /// The `(count, offset)` of the map list's section of type `ty`; at
+    /// most `MAX_MAP_ITEMS` entries are looked at.
+    fn map_section(&self, ty: u16) -> Option<TableRef> {
+        if self.map_off == 0 {
+            return None;
+        }
+        let mut r = Reader::new(self.data(), HEADER)
+            .at(self.map_off as usize)
+            .ok()?;
+        let n = r.u32().ok()?;
+        for _ in 0..n.min(MAX_MAP_ITEMS) {
+            let t = r.u16().ok()?;
+            let _unused = r.u16().ok()?;
+            let size = r.u32().ok()?;
+            let off = r.u32().ok()?;
+            if t == ty {
+                return Some((size, off));
+            }
+        }
+        None
     }
 
     fn data(&self) -> &[u8] {
@@ -741,14 +831,16 @@ fn shared_part<T: Clone>(memo: &HashMap<u32, Part<T>>, off: u32, complete: &mut 
     }
 }
 
-fn walk_debug(r: &mut Reader<'_>, max: usize, out: &mut Vec<(u32, u32)>) -> Result<(), ApkError> {
+fn walk_debug(r: &mut Reader<'_>, max: usize, info: &mut DebugInfo) -> Result<(), ApkError> {
+    let out = &mut info.lines;
     let mut line = r.uleb128()?;
     let params = r.uleb128()?;
     if params as usize > MAX_PARAMS {
         return Ok(());
     }
     for _ in 0..params {
-        r.uleb128p1()?;
+        let name = r.uleb128p1()?;
+        info.params.push(Some(name).filter(|&n| n != NO_INDEX));
     }
     let mut addr = 0u32;
     for _ in 0..MAX_DEBUG_STEPS {
@@ -757,17 +849,20 @@ fn walk_debug(r: &mut Reader<'_>, max: usize, out: &mut Vec<(u32, u32)>) -> Resu
             0x01 => addr = addr.wrapping_add(r.uleb128()?),
             0x02 => line = line.wrapping_add_signed(r.sleb128()?),
             0x03 => {
+                info.locals = true;
                 r.uleb128()?;
                 r.uleb128p1()?;
                 r.uleb128p1()?;
             }
             0x04 => {
+                info.locals = true;
                 r.uleb128()?;
                 r.uleb128p1()?;
                 r.uleb128p1()?;
                 r.uleb128p1()?;
             }
             0x05 | 0x06 => {
+                info.locals = true;
                 r.uleb128()?;
             }
             0x07 | 0x08 => {}
@@ -778,8 +873,9 @@ fn walk_debug(r: &mut Reader<'_>, max: usize, out: &mut Vec<(u32, u32)>) -> Resu
                 let adjusted = u32::from(op - 0x0a);
                 line = line.wrapping_add_signed((adjusted % 15) as i32 - 4);
                 addr = addr.wrapping_add(adjusted / 15);
-                out.push((addr, line));
-                if out.len() >= max {
+                if out.len() < max {
+                    out.push((addr, line));
+                } else if info.locals {
                     return Ok(());
                 }
             }
@@ -1055,6 +1151,8 @@ struct Header {
     fields: TableRef,
     methods: TableRef,
     classes: TableRef,
+    /// Where the map list is (0 for none); read only on request.
+    map_off: u32,
     /// `041` only.
     container_size: usize,
     /// `041` only.
@@ -1099,7 +1197,7 @@ fn read_header(all: &[u8], base: usize) -> Result<Header, ApkError> {
     }
     let _link_size = r.u32()?;
     let _link_off = r.u32()?;
-    let _map_off = r.u32()?;
+    let map_off = r.u32()?;
     let mut table = || -> Result<TableRef, ApkError> { Ok((r.u32()?, r.u32()?)) };
     let strings = table()?;
     let types = table()?;
@@ -1116,6 +1214,7 @@ fn read_header(all: &[u8], base: usize) -> Result<Header, ApkError> {
     Ok(Header {
         version,
         file_size,
+        map_off,
         strings,
         types,
         protos,
@@ -1229,6 +1328,7 @@ impl Dex {
                 methods: header.methods,
                 classes: header.classes,
             },
+            map_off: header.map_off,
             shared: Arc::default(),
             notes,
             work: budget.work,

@@ -67,6 +67,9 @@ pub(crate) struct ClassSpec {
     pub raw_class_data: Option<Vec<u8>>,
     /// Points `class_data_off` at this earlier class's class data.
     pub share_class_data_of: Option<usize>,
+    /// Written as the class's `annotations_off`, as is (nothing is written
+    /// there).
+    pub annotations_off: u32,
 }
 
 impl Default for ClassSpec {
@@ -84,6 +87,7 @@ impl Default for ClassSpec {
             static_values: None,
             raw_class_data: None,
             share_class_data_of: None,
+            annotations_off: 0,
         }
     }
 }
@@ -101,6 +105,10 @@ pub(crate) struct DexSpec {
     /// `(class, proto, name)`.
     pub methods: Vec<(u16, u16, u32)>,
     pub classes: Vec<ClassSpec>,
+    /// Raw `encoded_array` bytes of each call site item.
+    pub call_sites: Vec<Vec<u8>>,
+    /// `(kind, field or method id)` of each method handle.
+    pub method_handles: Vec<(u16, u16)>,
 }
 
 impl Default for DexSpec {
@@ -113,6 +121,8 @@ impl Default for DexSpec {
             fields: Vec::new(),
             methods: Vec::new(),
             classes: Vec::new(),
+            call_sites: Vec::new(),
+            method_handles: Vec::new(),
         }
     }
 }
@@ -367,6 +377,39 @@ impl DexSpec {
                 None => static_offs.push(0),
             }
         }
+        // Call sites and method handles, found only through the map list,
+        // which lists only them.
+        let mut map_off = 0;
+        if !self.call_sites.is_empty() || !self.method_handles.is_empty() {
+            let mut item_offs = Vec::new();
+            for item in &self.call_sites {
+                item_offs.push(at(&v));
+                v.extend(item);
+            }
+            align4(&mut v);
+            let ids_off = at(&v);
+            for o in &item_offs {
+                v.extend(o.to_le_bytes());
+            }
+            let handles_off = at(&v);
+            for (kind, member) in &self.method_handles {
+                v.extend(kind.to_le_bytes());
+                v.extend([0, 0]);
+                v.extend(member.to_le_bytes());
+                v.extend([0, 0]);
+            }
+            map_off = at(&v);
+            v.extend(2u32.to_le_bytes());
+            for (ty, n, off) in [
+                (7u16, self.call_sites.len(), ids_off),
+                (8u16, self.method_handles.len(), handles_off),
+            ] {
+                v.extend(ty.to_le_bytes());
+                v.extend([0, 0]);
+                v.extend((n as u32).to_le_bytes());
+                v.extend(off.to_le_bytes());
+            }
+        }
         align4(&mut v);
 
         // Header.
@@ -375,6 +418,7 @@ impl DexSpec {
         put32(&mut v, 0x20, total);
         put32(&mut v, 0x24, header as u32);
         put32(&mut v, 0x28, 0x1234_5678);
+        put32(&mut v, 0x34, map_off);
         let table = |v: &mut Vec<u8>, at: usize, n: usize, off: usize| {
             put32(v, at, n as u32);
             put32(v, at + 4, if n == 0 { 0 } else { base + off as u32 });
@@ -423,7 +467,7 @@ impl DexSpec {
             put32(&mut v, at + 8, c.superclass);
             put32(&mut v, at + 12, iface_offs[i]);
             put32(&mut v, at + 16, c.source_file);
-            put32(&mut v, at + 20, 0);
+            put32(&mut v, at + 20, c.annotations_off);
             put32(&mut v, at + 24, class_data_offs[i]);
             put32(&mut v, at + 28, static_offs[i]);
         }

@@ -9,6 +9,7 @@ mod insn;
 mod model;
 mod mutf8;
 mod opcodes;
+mod smali;
 #[cfg(test)]
 pub(crate) mod testdex;
 mod xref;
@@ -18,13 +19,17 @@ pub use insn::{
     decode_method,
 };
 pub use model::{
-    CatchHandler, ClassData, ClassDef, CodeItem, Dex, EncodedField, EncodedMethod, EncodedValue,
-    FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK, MethodRef, NO_INDEX,
-    NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP, NOTE_MEMORY_CAP,
-    NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT, NOTE_STRINGS_UNCHECKED,
-    NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
+    CatchHandler, ClassData, ClassDef, CodeItem, DebugInfo, Dex, EncodedField, EncodedMethod,
+    EncodedValue, FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK, MethodHandleRef,
+    MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP,
+    NOTE_MEMORY_CAP, NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT,
+    NOTE_STRINGS_UNCHECKED, NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
 };
 pub use opcodes::{Format, IndexKind, OPCODES, OpInfo, UNUSED_NAME, is_unused, op_info};
+pub use smali::{
+    ANNOTATIONS_NOT_SHOWN, CUT_LINE, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
+    MAX_SMALI_BYTES, MethodPos, SmaliText, class_smali, method_smali,
+};
 pub use xref::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
     XrefSite, XrefTarget, XrefUse, build_xrefs,

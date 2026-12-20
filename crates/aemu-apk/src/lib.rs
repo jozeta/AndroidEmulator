@@ -33,6 +33,10 @@ pub use arsc::{MAX_BAG_ITEMS, MAX_RES_STRINGS, ResString, ResourceTable, parse_a
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use codeindex::{CodeEntry, CodeIndex, CodeKind, MAX_INDEX_TEXT, build_code_index};
 pub use dex::{
+    ANNOTATIONS_NOT_SHOWN, CUT_LINE, DebugInfo, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
+    MAX_SMALI_BYTES, MethodHandleRef, MethodPos, SmaliText, class_smali, method_smali,
+};
+pub use dex::{
     CatchHandler, ClassData, ClassDef, CodeItem, Decoded, Dex, EncodedField, EncodedMethod,
     EncodedValue, FieldRef, Format, IndexKind, Insn, MAX_CATCH_HANDLERS, MAX_CLASS_DEFS,
     MAX_DEBUG_LINES, MAX_DECODE_NOTES, MAX_DEX_BYTES, MAX_DEX_FIELDS, MAX_DEX_FILES, MAX_DEX_ITEMS,
