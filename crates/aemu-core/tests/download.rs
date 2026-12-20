@@ -100,7 +100,7 @@ fn download_one_file_to_chosen_name() {
     assert_eq!(path, d.join("notes.txt"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
     let m = done(&mut h, &id, "Downloaded");
-    assert_eq!(m, format!("Downloaded 1 items to {}", d.display()));
+    assert_eq!(m, format!("Downloaded 1 item to {}", d.display()));
     assert_eq!(names(&d), ["notes.txt"]);
     h.quit(true);
 }
@@ -228,7 +228,7 @@ fn download_folder_uses_untar() {
     assert!(std::fs::symlink_metadata(dir.join("link")).is_err());
     let note = done(&mut h, &id, "1 links skipped");
     assert!(note.contains("1 links skipped"));
-    done(&mut h, &id, "Downloaded 1 items to");
+    done(&mut h, &id, "Downloaded 1 item to");
     assert_eq!(names(&d), ["Pics"], "no temporary folder is left");
     assert!(argv(&h.adb_log).join(" ").contains("tar -cf -"));
     h.quit(true);
@@ -264,7 +264,7 @@ fn failed_item_reported_rest_go_on() {
         _ => unreachable!(),
     }
     assert_eq!(saved(&mut h, &id).1, d.join("a.txt"));
-    done(&mut h, &id, "Downloaded 1 items to");
+    done(&mut h, &id, "Downloaded 1 item to");
     assert_eq!(names(&d), ["a.txt"], "the failed item left nothing");
     h.quit(true);
 }

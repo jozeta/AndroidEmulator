@@ -142,7 +142,7 @@ impl FactsStrip {
                             ui.end_row();
                         }
                     }
-                    row(ui, "Modified", &plain(&facts.modified));
+                    row(ui, "Modified", &super::local_time_text(facts.modified_unix));
                     if let Some(t) = &facts.link_target {
                         row(ui, "Link to", &plain(t));
                     }

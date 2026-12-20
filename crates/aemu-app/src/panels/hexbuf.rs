@@ -93,6 +93,19 @@ impl HexBuf {
         self.dirty = false;
     }
 
+    /// Something other than the bytes as they are now was saved: no undo
+    /// depth is clean any more.
+    pub fn forget_clean(&mut self) {
+        self.clean_at = None;
+        self.dirty = true;
+    }
+
+    /// Whether the bytes differ from the ones opened or last saved; `None`
+    /// when no undo depth holds them, so only a compare can tell.
+    pub fn dirty_state(&self) -> Option<bool> {
+        self.clean_at.map(|c| c != self.undo.len())
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -218,6 +231,30 @@ impl HexBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a save that didn't hold the newest edit, no undo depth is
+    /// clean: back at the opened bytes is dirty, and the state is unknown
+    /// (the viewer compares with the saved bytes) until the next save.
+    #[test]
+    fn forget_clean_leaves_no_clean_depth() {
+        let mut b = HexBuf::new(vec![0x00]);
+        b.overwrite_byte(0, 0xa0).unwrap();
+        b.overwrite_byte(0, 0xab).unwrap();
+        b.forget_clean();
+        assert!(b.is_dirty());
+        assert_eq!(b.dirty_state(), None);
+        b.undo();
+        b.undo();
+        assert_eq!(b.bytes(), [0x00]);
+        assert!(b.is_dirty(), "the opened bytes aren't what was saved");
+        assert_eq!(b.dirty_state(), None);
+        b.redo();
+        b.mark_saved();
+        assert_eq!(b.dirty_state(), Some(false));
+        assert!(!b.is_dirty());
+        b.undo();
+        assert_eq!(b.dirty_state(), Some(true));
+    }
 
     #[test]
     fn overwrite_nibbles_then_undo_redo() {

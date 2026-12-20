@@ -608,6 +608,13 @@ not on the proxy path.
 The Files tab can change files on the device (Save, Rename, Delete, New file, New folder, Upload,
 Paste) and host files (Download, backups, CSV). Everything the device returns is hostile input.
 
+- **Reads for the viewer** (the start of a file and its pages) open only regular files: the facts
+  refuse anything else, and the device scripts check `[ -f ]` again through links before `head` or
+  `dd` runs, answering in band (never through adb's exit status), so a pipe, socket or device node
+  is never opened, can't hold a read for its time limit, and loses no data another reader waits
+  for. A file's modified time is the owner's to set; one past what can be shown reads as unknown
+  ("—") instead of failing the facts.
+
 - **Writes to a device file** happen only after a confirm that names the file and the device, and
   only to the file that was opened. The new bytes go to a staging folder
   (`/data/local/tmp/aemu-edit-<hex>/`, or the app's own `cache/` under `run-as`) and are checked by

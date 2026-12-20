@@ -17,7 +17,11 @@ All notable changes to AndroidEmulator are listed here, newest first.
   word, regex), Format and Minify for JSON and XML, and secret and Highlights marks; larger files open
   read-only and paged. Text keeps its encoding (UTF-8, UTF-16 with a BOM, Latin-1 on request), BOM and
   line endings, and a save without an edit writes identical bytes. Android binary XML is decoded
-  read-only; ABX is shown in hex.
+  read-only; ABX is shown in hex. Only regular files open: a pipe, socket or device (or a link to
+  one) is refused with "Only regular files can be opened" and never read. The file facts and
+  Properties show the modified time in this computer's local time on a 24-hour clock ("—" for a
+  time past what can be shown, which no longer stops a file from opening, saving or showing its
+  Properties).
 - **Files: hex view.** Offset, hex and character columns, go to offset, byte-pattern (with `??`) and
   text search, overwrite, insert and delete with undo, a data inspector (int8 to int64 both byte
   orders, float, double, Unix time), Copy as hex, base64, C array or Python bytes, and Strings (ASCII

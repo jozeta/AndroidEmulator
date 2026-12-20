@@ -133,8 +133,9 @@ pub struct FileFacts {
     pub group: String,
     /// The SELinux label; `None` when the device didn't give one.
     pub label: Option<String>,
-    /// The last change, `YYYY-MM-DD HH:MM:SS UTC`.
-    pub modified: String,
+    /// The last change in seconds since 1970; `None` when it is past what
+    /// can be shown (the app shows it in local time, or "—").
+    pub modified_unix: Option<i64>,
     /// From the first bytes read (set after the read; `Unknown` before).
     pub file_type: FileType,
 }
@@ -200,20 +201,6 @@ fn digits(text: &str, max: usize) -> Option<&str> {
         .then_some(text)
 }
 
-/// `secs` since 1970 as `YYYY-MM-DD HH:MM:SS UTC`.
-fn utc_time(secs: i64) -> Option<String> {
-    let t = time::OffsetDateTime::from_unix_timestamp(secs).ok()?;
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    ))
-}
-
 /// Reads the facts script's answer (without its marker): the `stat` line
 /// `size/type/mode/owner/group/mtime`, the label and the link target, each
 /// ended by a NUL. Anything else is [`BadFacts`].
@@ -260,7 +247,12 @@ pub(crate) fn parse_facts(out: &[u8]) -> Result<FileFacts, BadFacts> {
     let secs: i64 = digits(secs, 19)
         .and_then(|s| s.parse().ok())
         .ok_or(BadFacts)?;
-    let modified = utc_time(if negative { -secs } else { secs }).ok_or(BadFacts)?;
+    // A file's owner sets its time, and the device can store more than
+    // `time` can hold: such a time is unknown, never a reason to refuse.
+    let secs = if negative { -secs } else { secs };
+    let modified_unix = time::OffsetDateTime::from_unix_timestamp(secs)
+        .is_ok()
+        .then_some(secs);
     let label = String::from_utf8_lossy(label);
     let label = label.trim();
     let target = String::from_utf8_lossy(target);
@@ -272,15 +264,23 @@ pub(crate) fn parse_facts(out: &[u8]) -> Result<FileFacts, BadFacts> {
         owner: plain_fact(owner),
         group: plain_fact(group),
         label: (!label.is_empty()).then(|| plain_fact(label)),
-        modified,
+        modified_unix,
         file_type: FileType::Unknown,
     })
 }
 
+/// What the read scripts print, without their marker, for a path that
+/// isn't a regular file (through links): a pipe, socket or device would
+/// block the read and take data another reader waits for.
+pub(crate) const NOT_REGULAR_LINE: &str = "not a regular file";
+
 /// The device script that reads the start of a file: `$1` is the path (after
 /// `--` it can't be an option), `$2` the byte count, `$3` the marker printed
-/// only when `head` succeeded (`$0` is the placeholder `sh`).
-pub(crate) const FILE_HEAD_SCRIPT: &str = r#"head -c "$2" -- "$1" && printf %s "$3""#;
+/// only when `head` succeeded (`$0` is the placeholder `sh`). A path that
+/// isn't a regular file (through links) prints [`NOT_REGULAR_LINE`] and is
+/// never opened.
+pub(crate) const FILE_HEAD_SCRIPT: &str = r#"[ -f "$1" ] || { echo "not a regular file"; exit 1; }
+head -c "$2" -- "$1" && printf %s "$3""#;
 
 /// The `exec-out` arguments that read the first `cap` bytes of `path` (see
 /// [`FILE_HEAD_SCRIPT`]).
@@ -292,10 +292,13 @@ pub(super) fn file_head_args<'a>(path: &'a str, cap: &'a str, marker: &'a str) -
 /// absolute, so `if=$1` is never an operand of another kind), `$2` the first
 /// page, `$3` the page count, `$4` the marker. It prints the file's size
 /// (through a link, as `dd` reads it) on its own line, then the pages, then
-/// the marker only when `dd` worked. `dd`'s record counts go to /dev/null,
+/// the marker only when `dd` worked. A path that isn't a regular file
+/// (through links) prints [`NOT_REGULAR_LINE`] and is never opened.
+/// `dd`'s record counts go to /dev/null,
 /// since `exec-out` would mix them into the bytes. `$0` is the placeholder
 /// `sh`. The block size is [`HEX_PAGE`].
 pub(crate) const FILE_PAGES_SCRIPT: &str = r#"s=$(stat -L -c %s -- "$1") || exit 1
+[ -f "$1" ] || { echo "not a regular file"; exit 1; }
 case $s in ''|*[!0-9]*) echo "no size: $s"; exit 1;; esac
 printf '%s\n' "$s"
 dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null && printf %s "$4""#;
@@ -368,6 +371,21 @@ pub(crate) fn error_line(out: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// The read scripts refused the path in band (an answer without the
+/// marker): it isn't a regular file.
+fn says_not_regular(out: &[u8]) -> bool {
+    out.strip_suffix(b"\n").unwrap_or(out) == NOT_REGULAR_LINE.as_bytes()
+}
+
+/// The refusal of a path that isn't a regular file, under `title`.
+fn not_regular(title: String) -> UserError {
+    uerr(
+        title,
+        "Only regular files can be opened. This is a folder, pipe, socket or device.",
+        "",
+    )
+}
+
 /// The answer of `ReadFile` for `bytes` read with up to [`EDIT_CAP`] + 1:
 /// cut to the cap, `truncated` when it was longer, the SHA-256 only when
 /// the whole file came, and the facts' type from the bytes.
@@ -405,6 +423,9 @@ pub(crate) async fn read_file(
         )
     };
     let unreadable = |out: &[u8]| {
+        if says_not_regular(out) {
+            return not_regular(format!("Couldn't open {name}"));
+        }
         uerr(
             format!("Couldn't open {name}"),
             "The device couldn't read that file. Check that it exists, isn't a folder, and may be read.",
@@ -430,6 +451,11 @@ pub(crate) async fn read_file(
             "",
         )
     })?;
+    // A pipe, socket or device would block the read and take data another
+    // reader waits for. A link is followed by the head script's own guard.
+    if !facts.regular && facts.link_target.is_none() {
+        return Err(not_regular(format!("Couldn't open {name}")));
+    }
 
     // One byte more than shown: a file of exactly the cap isn't "cut".
     let cap = (EDIT_CAP + 1).to_string();
@@ -484,6 +510,9 @@ pub(crate) async fn read_pages(
             )
         })?;
     let Some(body) = read_marked(out.bytes.clone(), &marker) else {
+        if says_not_regular(&out.bytes) {
+            return Err(not_regular(format!("Couldn't read {name}")));
+        }
         return Err(uerr(
             format!("Couldn't read {name}"),
             "The device couldn't read that part of the file. Check that it still exists and may be read.",
@@ -582,14 +611,18 @@ mod tests {
         assert_eq!(f.group, "u0_a123_cache");
         assert_eq!(f.label.as_deref(), Some("u:object_r:app_data_file:s0:c123"));
         assert_eq!(f.link_target, None);
-        assert_eq!(f.modified, "2023-11-14 22:13:20 UTC");
+        assert_eq!(
+            f.modified_unix,
+            Some(1_700_000_000),
+            "shown in local time by the app"
+        );
         assert_eq!(f.file_type, FileType::Unknown, "set from the bytes later");
         // An empty regular file is regular too.
         let empty = facts_out("0/regular empty file/600/root/root/0", "", "");
         let f = parse_facts(&empty).expect("facts");
         assert!(f.regular);
         assert_eq!(f.size, 0);
-        assert_eq!(f.modified, "1970-01-01 00:00:00 UTC");
+        assert_eq!(f.modified_unix, Some(0));
         // A folder is not regular.
         let dir = facts_out("4096/directory/771/system/system/1700000000", "", "");
         assert!(!parse_facts(&dir).expect("facts").regular);
@@ -688,6 +721,103 @@ mod tests {
         ] {
             assert!(parse_facts(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A time the device can store but `time` can't show doesn't fail the
+    /// facts: the file still opens, saves and shows its Properties.
+    #[test]
+    fn facts_far_mtime_is_unknown() {
+        for mtime in ["99999999999999", "-99999999999999"] {
+            let out = facts_out(&format!("5/regular file/644/u/g/{mtime}"), "", "");
+            let f = parse_facts(&out).expect("facts");
+            assert_eq!(f.size, 5);
+            assert!(f.regular);
+            assert_eq!(f.modified_unix, None, "{mtime}: unknown, shown as —");
+        }
+        let f = parse_facts(&facts_out("5/regular file/644/u/g/-60", "", "")).expect("facts");
+        assert_eq!(f.modified_unix, Some(-60), "before 1970 is still a time");
+    }
+
+    /// Runs device-script arguments with the local shell; `None` when it
+    /// was still running after 5 seconds (it is then killed, and a reader
+    /// blocked on `fifo` is let go).
+    #[cfg(unix)]
+    fn run_bounded(args: &[&str], fifo: &std::path::Path) -> Option<std::process::Output> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(args[0])
+            .args(&args[1..])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if child.try_wait().unwrap().is_some() {
+                return Some(child.wait_with_output().unwrap());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        // Opening the pipe for writing and closing it ends a blocked reader.
+        let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+        let _ = child.wait();
+        None
+    }
+
+    #[cfg(unix)]
+    fn fifo_and_link(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let fifo = dir.join("p");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let link = dir.join("l");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        (fifo, link)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn head_script_refuses_a_fifo_and_a_link_to_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, link) = fifo_and_link(dir.path());
+        for path in [&fifo, &link] {
+            let p = path.to_str().unwrap();
+            let out = run_bounded(&file_head_args(p, "10", "MK"), &fifo)
+                .unwrap_or_else(|| panic!("{p}: the read blocked on the pipe"));
+            assert!(!out.stdout.ends_with(b"MK"), "{p}: no marker");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(NOT_REGULAR_LINE),
+                "{p}: {out:?}"
+            );
+        }
+        // A regular file still reads.
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"hello").unwrap();
+        let out = run_bounded(&file_head_args(file.to_str().unwrap(), "10", "MK"), &fifo)
+            .expect("a file reads");
+        assert_eq!(out.stdout, b"helloMK");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pages_script_refuses_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, link) = fifo_and_link(dir.path());
+        for path in [&fifo, &link] {
+            let p = path.to_str().unwrap();
+            let args = pages_args(p, 0, 1, "MK");
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_bounded(&args, &fifo)
+                .unwrap_or_else(|| panic!("{p}: the read blocked on the pipe"));
+            assert!(!out.stdout.ends_with(b"MK"), "{p}: no marker");
+        }
+        // The guard comes before `dd`, on every device (`stat -L` may fail
+        // on this computer before it).
+        let guard = FILE_PAGES_SCRIPT.find(NOT_REGULAR_LINE).expect("guarded");
+        assert!(guard < FILE_PAGES_SCRIPT.find("dd if=").unwrap());
+        assert!(FILE_PAGES_SCRIPT.contains(r#"[ -f "$1" ] ||"#));
     }
 
     #[test]

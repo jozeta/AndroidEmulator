@@ -190,6 +190,12 @@ impl History {
     fn mark_clean(&mut self) {
         self.clean_at = Some(self.undo.len());
     }
+
+    /// Whether the text differs from the clean state; `None` when no undo
+    /// depth holds it.
+    fn dirty_state(&self) -> Option<bool> {
+        self.clean_at.map(|c| c != self.undo.len())
+    }
 }
 
 /// The text as egui's `TextEdit` edits it: every insert and delete is
@@ -646,6 +652,25 @@ impl TextEditor {
         self.history.mark_clean();
     }
 
+    /// Something other than the text as it is now was saved (edits were
+    /// typed while it saved): no undo depth is clean any more, and
+    /// [`dirty_state`](Self::dirty_state) is `None` until the next save.
+    pub fn forget_clean(&mut self) {
+        self.history.clean_at = None;
+    }
+
+    /// Whether the text differs from the one opened or last saved; `None`
+    /// when no undo depth holds that text, so only a compare of the bytes
+    /// can tell.
+    pub fn dirty_state(&self) -> Option<bool> {
+        self.history.dirty_state()
+    }
+
+    /// Moves on at every change of the text.
+    pub fn version(&self) -> u64 {
+        self.version.get()
+    }
+
     /// Selects line `line` (1 is the first; 0 counts as 1, past the end is
     /// the last line), scrolls to it and gives the editor the keyboard.
     pub fn go_to_line(&mut self, line: u32) {
@@ -765,6 +790,12 @@ impl TextEditor {
         self.history.redo.push(step);
         self.after_history(at);
         true
+    }
+
+    /// [`undo`](Self::undo), as Cmd/Ctrl+Z would, for tests.
+    #[cfg(test)]
+    pub(crate) fn undo_step(&mut self) -> bool {
+        self.undo()
     }
 
     /// Redoes the newest undone step; whether there was one.

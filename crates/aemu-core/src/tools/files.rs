@@ -1196,8 +1196,9 @@ pub(crate) async fn download(
         }
     }
     if saved > 0 {
+        let noun = if saved == 1 { "item" } else { "items" };
         out.push(ToolUpdate::Done(format!(
-            "Downloaded {saved} items to {}",
+            "Downloaded {saved} {noun} to {}",
             dir.display()
         )));
     }

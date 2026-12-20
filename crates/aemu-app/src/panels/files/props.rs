@@ -411,7 +411,14 @@ fn props_body(
             row(
                 ui,
                 "Modified",
-                from(&|p| Some(p.facts.modified.clone()), NOT_READ),
+                from(
+                    &|p| {
+                        Some(crate::panels::viewer::local_time_text(
+                            p.facts.modified_unix,
+                        ))
+                    },
+                    NOT_READ,
+                ),
             );
         });
     flush(ui);
@@ -555,7 +562,7 @@ mod tests {
             owner: "u0_a1".into(),
             group: "sdcard_rw".into(),
             label: Some("u:object_r:sdcardfs:s0".into()),
-            modified: "2026-12-15 10:02:03 UTC".into(),
+            modified_unix: Some(1_797_588_123),
             file_type: FileType::Text,
         }
     }
@@ -668,13 +675,16 @@ mod tests {
         pass(&ctx, &mut v, vec![]);
         assert!(v.props_rect.is_some(), "the window shows");
         let t = texts(v.props_window.as_ref().unwrap());
+        // Local time on a 24-hour clock, as in the list and the backups.
+        let modified = crate::panels::viewer::local_time_text(Some(1_797_588_123));
+        assert!(!modified.contains("UTC"), "{modified}");
         for want in [
             "Text",
             "u0_a1",
             "sdcard_rw",
             "rw-rw---- (660)",
             "u:object_r:sdcardfs:s0",
-            "2026-12-15 10:02:03 UTC",
+            modified.as_str(),
             PATH,
         ] {
             assert!(t.iter().any(|s| s == want), "{want} in {t:?}");

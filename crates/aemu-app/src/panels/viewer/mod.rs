@@ -25,6 +25,7 @@ pub(crate) use facts::{access_text, mode_text};
 pub(crate) use source::next_request;
 mod open;
 pub mod save;
+pub(crate) use save::local_time_text;
 #[cfg(test)]
 mod save_tests;
 mod source;
@@ -283,8 +284,13 @@ struct Ready {
     kind: ViewKind,
     file_type: FileType,
     note: Option<&'static str>,
-    /// The bytes as opened.
+    /// The bytes as opened, or as last saved (the device confirmed their
+    /// SHA-256).
     bytes: Vec<u8>,
+    /// Whether the edits differ from `bytes`, for the editor and hex
+    /// versions it was worked out at (a compare of up to 4 MiB, made once
+    /// per change, not per frame).
+    differs: std::cell::Cell<Option<((u64, u64), bool)>>,
     /// The encoding of an editable text.
     encoding: Option<(TextEncoding, LineEnding)>,
     /// The Text view: editable when `encoding` is set, else read-only.
@@ -343,6 +349,7 @@ impl Ready {
             file_type: b.file_type,
             note: b.note,
             bytes: b.bytes,
+            differs: std::cell::Cell::new(None),
             encoding,
             editor,
             rendered,
@@ -383,9 +390,56 @@ impl Ready {
         )
     }
 
+    /// The edits differ from the bytes opened or last saved. The undo depth
+    /// tells it, except after a save that didn't hold the edits typed
+    /// meanwhile: then no depth is the saved state, and the bytes are
+    /// compared with the saved ones.
     fn is_dirty(&self) -> bool {
-        let text = self.encoding.is_some() && self.editor.as_ref().is_some_and(|e| e.is_dirty());
-        text || self.hex.is_dirty()
+        let text = match (&self.encoding, &self.editor) {
+            (Some(_), Some(ed)) => ed.dirty_state(),
+            _ => Some(false),
+        };
+        match (text, self.hex.dirty_state()) {
+            (Some(true), _) | (_, Some(true)) => true,
+            (Some(false), Some(false)) => false,
+            _ => self.differs_from_saved(),
+        }
+    }
+
+    /// The bytes the edits would write differ from `bytes`.
+    fn differs_from_saved(&self) -> bool {
+        let key = (
+            self.editor.as_ref().map_or(0, TextEditor::version),
+            self.hex.version(),
+        );
+        if let Some((at, differs)) = self.differs.get()
+            && at == key
+        {
+            return differs;
+        }
+        let differs = self.current_bytes().map_or(true, |now| now != self.bytes);
+        self.differs.set(Some((key, differs)));
+        differs
+    }
+
+    /// The device has `bytes` now. `edits_held`: they are the edits as
+    /// they are now; else edits were typed while it saved, and no undo
+    /// depth is the saved state any more.
+    fn saved_as(&mut self, bytes: Vec<u8>, edits_held: bool) {
+        self.bytes = bytes;
+        self.differs.set(None);
+        if let Some(ed) = self.editor.as_mut() {
+            if edits_held {
+                ed.mark_saved();
+            } else {
+                ed.forget_clean();
+            }
+        }
+        if edits_held {
+            self.hex.mark_saved();
+        } else {
+            self.hex.forget_clean();
+        }
     }
 
     /// The bytes the file would be written as: the text encoded back, or
@@ -521,6 +575,13 @@ impl Paged {
 
     fn pages(&self) -> u64 {
         self.src.total.map_or(0, |t| t.div_ceil(HEX_PAGE)).max(1)
+    }
+
+    /// Moves the text view `by` pages (Previous and Next), kept inside the
+    /// file: from a page past a shrunk file's end, back to its last page.
+    fn step_text(&mut self, by: i64) {
+        let last = self.pages().saturating_sub(1);
+        self.text_page = self.text_page.saturating_add_signed(by).min(last);
     }
 }
 
@@ -1397,14 +1458,14 @@ impl Viewer {
                         .add_enabled(p.text_page > 0, Button::new("Previous"))
                         .clicked()
                     {
-                        p.text_page = p.text_page.saturating_sub(1);
+                        p.step_text(-1);
                     }
                     ui.label(format!("Page {} of {pages}", p.text_page + 1));
                     if ui
                         .add_enabled(p.text_page + 1 < pages, Button::new("Next"))
                         .clicked()
                     {
-                        p.text_page += 1;
+                        p.step_text(1);
                     }
                 });
                 small(ui, "Each page is 64 KiB, read as UTF-8");
@@ -1553,8 +1614,7 @@ impl Viewer {
     /// inside the file.
     pub fn step_text_page(&mut self, by: i64) {
         if let State::Paged(p) = &mut self.state {
-            let last = p.pages().saturating_sub(1);
-            p.text_page = p.text_page.saturating_add_signed(by).min(last);
+            p.step_text(by);
         }
     }
 
@@ -1658,6 +1718,17 @@ impl Viewer {
 
     pub fn open_facts(&mut self) {
         self.facts.open();
+    }
+
+    /// Undoes the newest step of the editable text, as Cmd/Ctrl+Z would.
+    #[cfg(test)]
+    pub fn undo_text(&mut self) {
+        if let State::Ready(r) = &mut self.state
+            && let Some(ed) = r.editor.as_mut()
+            && ed.undo_step()
+        {
+            r.text_changes += 1;
+        }
     }
 
     /// Replaces the editable text (one undo step), as typing would.

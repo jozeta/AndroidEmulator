@@ -1566,8 +1566,9 @@ beforehand, so its row says "stops at 2 GiB". If the copy ends early the notice 
 stopped early" and what arrived is kept.
 
 **File properties.** **Properties** opens a window (one at a time) with the name, full path, type
-(from the file's start), size, owner, group, mode as text and octal, SELinux label, modified time and
-a link's target. A field the device didn't give shows "—", with the reason as small text under its
+(from the file's start), size, owner, group, mode as text and octal, SELinux label, modified time
+(this computer's local time on a 24-hour clock, like the viewer's file facts and the backups; "—"
+when the device's time is past what can be shown) and a link's target. A field the device didn't give shows "—", with the reason as small text under its
 group. **MD5, SHA-1 and SHA-256** of a file, and a folder's **item count and total size**, are
 computed only when you ask (the count stops at "1 000 000 or more", and the size is read only below
 that). Each answer is matched to its own request, so a late answer never shows for another item.
@@ -1590,7 +1591,9 @@ The list is read again after a change and the notice says what was done.
 **Open, edit and save a file.** Double-click a file, press Enter on it, or choose **Open in
 viewer** (**Open as hex** starts in the hex view); **Back** (or Escape) returns to the list. The
 viewer reads the file with its facts (type, size, owner, group, mode, SELinux label) on the device,
-with `run-as` inside a debuggable app's data on a Play Store device. A file up to **4 MiB** opens in
+with `run-as` inside a debuggable app's data on a Play Store device. Only regular files open: a pipe,
+socket or device (or a link to one) is refused with "Only regular files can be opened" and never
+read, so it can't hang the viewer or take data another reader waits for. A file up to **4 MiB** opens in
 memory and can be edited; a larger one opens **read-only and paged** (64 KiB pages, at most 1 MiB
 kept in memory, **Retry** on a page that failed) in both the text and the hex view, and you can still
 search it.

@@ -3266,9 +3266,13 @@ fn facts_rule() -> AdbRule {
     .then(PRINT_MARKER)
 }
 
+/// The viewer's head read (guarded by `[ -f ]` on the device).
 fn head_script_rule(out: &str) -> AdbRule {
-    AdbRule::ok("*exec-out*\"'sh' '-c' 'head -c\"*", out)
+    AdbRule::ok("*exec-out*\"not a regular file\"*\"head -c\"*", out)
 }
+
+/// How the viewer's head read starts in the adb log.
+const HEAD_READ: &str = "'sh' '-c' '[ -f \"$1\" ] || { echo \"not a regular file\"";
 
 /// Prints the marker (the last argument) like the real device script.
 const PRINT_MARKER: &str = r#"for a; do :; done; eval "printf %s $a""#;
@@ -3345,9 +3349,12 @@ fn read_file_of_a_small_file_is_whole_and_uses_run_as_on_play_store() {
         log.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'f=$(stat"),
         "{log}"
     );
-    assert!(log.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'head -c"));
+    assert!(
+        log.contains(&format!("exec-out 'run-as' 'com.x' {HEAD_READ}")),
+        "{log}"
+    );
     // The facts come first.
-    assert!(log.find("'f=$(stat").unwrap() < log.find("'head -c").unwrap());
+    assert!(log.find("'f=$(stat").unwrap() < log.find(HEAD_READ).unwrap());
     h.quit(true);
 }
 
@@ -3377,9 +3384,100 @@ fn read_file_fails_when_the_facts_cannot_be_read() {
         other => panic!("expected a failure, got {other:?}"),
     }
     assert!(
-        !log_text(&h).contains("'head -c"),
+        !log_text(&h).contains("head -c"),
         "no read after failed facts"
     );
+    h.quit(true);
+}
+
+/// The reason a pipe, socket or device isn't opened.
+const ONLY_REGULAR: &str = "Only regular files can be opened";
+
+#[test]
+fn read_file_refuses_a_fifo_without_reading_it() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*exec-out*\"'sh' '-c' 'f=\"*",
+            "0/fifo/644/root/root/1700000000\0u:object_r:x:s0\0\0",
+        )
+        .then(PRINT_MARKER),
+        AdbRule::ok("*exec-out*\"head -c\"*", "hello").then(PRINT_MARKER),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/data/local/tmp/p".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileReadFailed { path, error } => {
+            assert_eq!(path, "/data/local/tmp/p");
+            assert_eq!(error.title, "Couldn't open p");
+            assert!(error.next_step.contains(ONLY_REGULAR), "{error:?}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!log_text(&h).contains("head -c"), "{}", log_text(&h));
+    h.quit(true);
+}
+
+#[test]
+fn read_file_of_a_link_to_a_fifo_says_why() {
+    let mut h = Harness::new();
+    // The facts see a link; the device's guard refuses its target in band.
+    h.with_adb(&[
+        AdbRule::ok(
+            "*exec-out*\"'sh' '-c' 'f=\"*",
+            "9/symbolic link/777/root/root/1700000000\0u:object_r:x:s0\0/data/local/tmp/p\0",
+        )
+        .then(PRINT_MARKER),
+        AdbRule::ok("*exec-out*\"head -c\"*", "not a regular file\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/sdcard/l".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileReadFailed { error, .. } => {
+            assert!(error.next_step.contains(ONLY_REGULAR), "{error:?}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let log = log_text(&h);
+    assert!(
+        log.contains(r#"[ -f "$1" ] ||"#),
+        "the head read is guarded: {log}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn read_pages_of_a_fifo_says_why() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*\"dd if=\"*", "not a regular file\n")]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadPages {
+            path: "/sdcard/l".into(),
+            first: 0,
+            count: 1,
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileReadFailed { error, .. } => {
+            assert!(error.next_step.contains(ONLY_REGULAR), "{error:?}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
     h.quit(true);
 }
 

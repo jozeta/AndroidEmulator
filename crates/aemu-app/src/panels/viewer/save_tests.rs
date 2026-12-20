@@ -356,7 +356,13 @@ fn restore_lists_newest_first_and_confirms() {
             .1
             .top()
     };
-    // In local time, newest first.
+    // In local time, newest first, and the note says so.
+    assert!(!at.iter().any(|(t, _)| t.contains("UTC")), "{at:?}");
+    assert!(
+        at.iter()
+            .any(|(t, _)| t == "Newest first. Times are this computer's local time."),
+        "{at:?}"
+    );
     let made = super::save::made_text;
     assert!(y(&made(newer.made)) < y(&made(older.made)));
     assert!(at.iter().any(|(t, _)| t.contains("1.5 KB")));
@@ -459,4 +465,103 @@ fn backup_time_uses_local_offset() {
         "the computer's own offset"
     );
     assert!(!made_text(t).contains("UTC"));
+}
+
+/// `hello\n` opened, `edited\n` saved while `edited more\n` was typed, and
+/// the save answered.
+fn saved_with_later_edits(ctx: &Context) -> Viewer {
+    let mut v = viewer(b"hello\n");
+    v.set_text("edited\n");
+    let r = confirmed(ctx, &mut v);
+    v.set_text("edited more\n");
+    assert!(v.saved(PATH, r.request, &sha256_hex(b"edited\n")));
+    assert!(v.is_dirty(), "the later edits are unsaved");
+    v
+}
+
+fn now_bytes(v: &Viewer) -> Vec<u8> {
+    v.current_bytes().and_then(Result::ok).expect("bytes")
+}
+
+#[test]
+fn undo_to_opened_text_after_save_with_later_edits_is_dirty() {
+    let ctx = Context::default();
+    let mut v = saved_with_later_edits(&ctx);
+    v.undo_text();
+    v.undo_text();
+    assert_eq!(now_bytes(&v), b"hello\n");
+    assert!(v.is_dirty(), "the device has edited, not hello");
+    assert!(v.unsaved_name().is_some(), "the close prompts ask");
+}
+
+#[test]
+fn undo_to_saved_text_after_save_with_later_edits_is_clean() {
+    let ctx = Context::default();
+    let mut v = saved_with_later_edits(&ctx);
+    v.undo_text();
+    assert_eq!(now_bytes(&v), b"edited\n");
+    assert!(!v.is_dirty(), "the device has exactly this");
+    assert!(v.unsaved_name().is_none());
+    // Typing it again away and back the same way reads the same.
+    v.set_text("other\n");
+    assert!(v.is_dirty());
+    v.set_text("edited\n");
+    assert!(!v.is_dirty());
+}
+
+/// One pass of `v` with the hex view holding the keyboard.
+fn hex_keys(ctx: &Context, v: &mut Viewer, events: Vec<egui::Event>) {
+    v.give_hex_keys();
+    let mut input = crate::panels::table::testing::input((900.0, 600.0), events);
+    input.focused = true;
+    let mut output = ctx.run_ui(input, |ui| {
+        draw(ui, v, DeviceKind::Research, &mut vec![]);
+    });
+    output.textures_delta.clear();
+}
+
+fn undo_key() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }
+}
+
+/// A binary file (hex view) with `a` typed and saved, then `b` typed while
+/// it saved: the bytes go `00` (opened), `a0` (saved), `ab` (now).
+fn hex_saved_with_later_edits(ctx: &Context) -> Viewer {
+    let mut v = viewer(b"\x00\x01\x02\x03");
+    assert_eq!(v.mode(), Some(Mode::Hex));
+    hex_keys(ctx, &mut v, vec![egui::Event::Text("a".into())]);
+    assert_eq!(now_bytes(&v), b"\xa0\x01\x02\x03");
+    let r = confirmed(ctx, &mut v);
+    hex_keys(ctx, &mut v, vec![egui::Event::Text("b".into())]);
+    assert_eq!(now_bytes(&v), b"\xab\x01\x02\x03");
+    assert!(v.saved(PATH, r.request, &sha256_hex(b"\xa0\x01\x02\x03")));
+    assert!(v.is_dirty());
+    v
+}
+
+#[test]
+fn hex_undo_to_opened_bytes_after_save_with_later_edits_is_dirty() {
+    let ctx = Context::default();
+    let mut v = hex_saved_with_later_edits(&ctx);
+    hex_keys(&ctx, &mut v, vec![undo_key()]);
+    hex_keys(&ctx, &mut v, vec![undo_key()]);
+    assert_eq!(now_bytes(&v), b"\x00\x01\x02\x03");
+    assert!(v.is_dirty());
+    assert!(v.unsaved_name().is_some());
+}
+
+#[test]
+fn hex_undo_to_saved_bytes_after_save_with_later_edits_is_clean() {
+    let ctx = Context::default();
+    let mut v = hex_saved_with_later_edits(&ctx);
+    hex_keys(&ctx, &mut v, vec![undo_key()]);
+    assert_eq!(now_bytes(&v), b"\xa0\x01\x02\x03");
+    assert!(!v.is_dirty());
+    assert!(v.unsaved_name().is_none());
 }

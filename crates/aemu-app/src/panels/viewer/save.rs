@@ -94,6 +94,14 @@ pub(super) fn made_text(t: OffsetDateTime) -> String {
     made_text_with(t, aemu_platform::local_offset_secs)
 }
 
+/// A file's modified time (seconds since 1970) in the computer's local time
+/// on a 24-hour clock, as [`made_text`] shows a backup's; "—" when the
+/// device's time is unknown or past what can be shown.
+pub(crate) fn local_time_text(unix: Option<i64>) -> String {
+    unix.and_then(|u| OffsetDateTime::from_unix_timestamp(u).ok())
+        .map_or_else(|| "—".to_owned(), made_text)
+}
+
 /// [`made_text`] with `offset` giving the local offset in seconds at a
 /// Unix time.
 pub(super) fn made_text_with(t: OffsetDateTime, offset: impl Fn(i64) -> i32) -> String {
@@ -352,13 +360,7 @@ impl Viewer {
                 // unsaved.
                 let unchanged = matches!(self.current_bytes(), Some(Ok(now)) if now == bytes);
                 if let State::Ready(r) = &mut self.state {
-                    r.bytes = bytes;
-                    if unchanged {
-                        if let Some(ed) = r.editor.as_mut() {
-                            ed.mark_saved();
-                        }
-                        r.hex.mark_saved();
-                    }
+                    r.saved_as(bytes, unchanged);
                 }
                 self.save.note = Some(if unchanged {
                     format!("Saved on {}.", self.device_name)
@@ -594,7 +596,7 @@ impl Viewer {
                 }
                 Some(list) if list.is_empty() => small(ui, NO_BACKUPS),
                 Some(list) => {
-                    small(ui, "Newest first. Times are UTC.");
+                    small(ui, "Newest first. Times are this computer's local time.");
                     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         for b in list {
                             ui.horizontal(|ui| {

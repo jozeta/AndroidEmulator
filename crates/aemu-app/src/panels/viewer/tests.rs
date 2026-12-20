@@ -584,6 +584,43 @@ fn hashes_only_on_request_and_shown() {
 }
 
 #[test]
+fn facts_strip_modified_is_local_24_hour_time() {
+    // 2026-12-18 10:30:00 UTC.
+    let at = 1_797_589_800;
+    assert_eq!(super::local_time_text(None), "—");
+    let t = aemu_core::OffsetDateTime::from_unix_timestamp(at).expect("time");
+    assert_eq!(
+        super::local_time_text(Some(at)),
+        super::save::made_text(t),
+        "the computer's local time, like the backups"
+    );
+    // A time `time` can't hold is unknown too, never a panic.
+    assert_eq!(super::local_time_text(Some(i64::MAX)), "—");
+    let ctx = Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    for (unix, want) in [
+        (Some(at), super::save::made_text(t)),
+        (None, "—".to_owned()),
+    ] {
+        let (mut v, _) = opened("/x/a.txt");
+        v.content(FileContentParts {
+            facts: FileFacts {
+                modified_unix: unix,
+                owner: "u0_a1".into(),
+                ..FileFacts::default()
+            },
+            ..parts("/x/a.txt", b"hello\n", false)
+        });
+        v.settle();
+        v.open_facts();
+        pass(&ctx, &mut v, vec![]);
+        let (_, text, _) = pass(&ctx, &mut v, vec![]);
+        assert!(text.contains(&format!("Modified\n{want}\n")), "{text}");
+        assert!(!text.contains("UTC"), "{text}");
+    }
+}
+
+#[test]
 fn a_failed_page_read_reaches_the_hex_view() {
     let ctx = Context::default();
     let mut t = crate::panels::Tools::default();
@@ -1209,6 +1246,32 @@ fn paged_text_moves_by_page() {
     let (_, text, _) = pass(&ctx, v, vec![]);
     assert!(text.contains("Page 1 of 64"), "{text}");
     v.step_text_page(1000);
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 64 of 64"), "{text}");
+}
+
+/// Clicks the drawn button `text` of `v`.
+fn click_button(ctx: &Context, v: &mut Viewer, text: &str) {
+    let hl = Highlighter::empty();
+    crate::workspaces::testing::click(ctx, text, |ui| {
+        v.ui(ui, ID, DeviceKind::Research, &hl, &mut Vec::new());
+    });
+}
+
+#[test]
+fn paged_text_previous_and_next_buttons_step_inside_the_file() {
+    let ctx = Context::default();
+    let mut t = paged_text_on_page_40(&ctx);
+    let v = t.files.viewer.as_mut().expect("viewer");
+    click_button(&ctx, v, "Next");
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 42 of 64"), "{text}");
+    click_button(&ctx, v, "Previous");
+    let (_, text, _) = pass(&ctx, v, vec![]);
+    assert!(text.contains("Page 41 of 64"), "{text}");
+    // A page past a shrunk file's end: Previous lands on the last page.
+    v.set_text_page(99);
+    click_button(&ctx, v, "Previous");
     let (_, text, _) = pass(&ctx, v, vec![]);
     assert!(text.contains("Page 64 of 64"), "{text}");
 }

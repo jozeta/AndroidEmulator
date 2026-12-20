@@ -751,6 +751,24 @@ impl HexView {
         }
     }
 
+    /// Something other than the bytes as they are now was saved (see
+    /// [`HexBuf::forget_clean`]).
+    pub fn forget_clean(&mut self) {
+        if let Some(buf) = &mut self.edit {
+            buf.forget_clean();
+        }
+    }
+
+    /// See [`HexBuf::dirty_state`]; a view that isn't editable is clean.
+    pub fn dirty_state(&self) -> Option<bool> {
+        self.edit.as_ref().map_or(Some(false), HexBuf::dirty_state)
+    }
+
+    /// Moves on at every change of the edited bytes.
+    pub fn version(&self) -> u64 {
+        self.edit.as_ref().map_or(0, HexBuf::version)
+    }
+
     /// The whole file, for an in-memory view (edited or not).
     fn local(&self) -> Option<&[u8]> {
         match &self.edit {
