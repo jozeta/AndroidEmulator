@@ -24,6 +24,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Prefix of a run's temporary folder (`apk-<hex>`) in `<data>/tmp`.
 pub(crate) const APK_DIR_PREFIX: &str = "apk-";
+/// The folder in a run's folder that holds the pulled APK files.
+pub(crate) const PULLED_APK_DIR: &str = "apk";
 /// The most reports kept.
 const CACHE_MAX: usize = 32;
 /// The most APK files (the base and its splits) pulled for one app.
@@ -373,7 +375,49 @@ pub(crate) async fn report_for(
         return Ok(hit);
     }
     let slot = RunSlot::take_within(&core.apk_running, SLOT_WAIT).await?;
+    let pulled = pull_app(core, &t, package).await?;
+    let mut files = pulled.files.into_iter().map(|f| f.local);
+    let base = files.next().ok_or_else(not_installed)?;
+    let splits = files.collect();
+    let report = analyze(base, splits, Some(pulled.folder), slot, ANALYZE_LIMIT).await?;
+    if let Some(key) = key {
+        cache(core).put(key, Arc::clone(&report));
+    }
+    Ok(report)
+}
 
+/// One APK file of an app, pulled.
+pub(crate) struct PulledFile {
+    /// Where it is on the device (checked by `valid_device_apk_path`).
+    pub(crate) remote: String,
+    /// The private copy, `<run>/apk/<n>.apk`.
+    pub(crate) local: PathBuf,
+}
+
+/// An app's APK files pulled into a private run folder.
+pub(crate) struct PulledApp {
+    /// `<data>/tmp/apk-<hex>/`, removed when this is dropped.
+    pub(crate) folder: RemoveOnDrop,
+    /// The folder's path.
+    pub(crate) run: PathBuf,
+    /// The base APK first (`base.apk`, or the first file without one), then
+    /// the splits in `pm path` order.
+    pub(crate) files: Vec<PulledFile>,
+}
+
+/// Pulls installed app `package`'s APK files from `t` into a new private
+/// folder `<data>/tmp/apk-<hex>/apk/<n>.apk`: `pm path` is checked path by
+/// path, and the pulls are capped in number and in total size (before and
+/// while they run). The folder goes when the answer is dropped, and on
+/// every error.
+pub(crate) async fn pull_app(
+    core: &SharedCore,
+    t: &crate::tools::Target,
+    package: &str,
+) -> Result<PulledApp, UserError> {
+    if !valid_package_name(package) {
+        return Err(bad_package());
+    }
     let remote = t.adb.apk_paths(&t.serial, package).await.map_err(|e| {
         uerr(
             format!("Couldn't read {package}"),
@@ -394,7 +438,7 @@ pub(crate) async fn report_for(
     if let Some(bad) = remote.iter().find(|p| !valid_device_apk_path(p)) {
         return Err(untrusted_paths(bad));
     }
-    if sizes_total(&t, &remote)
+    if sizes_total(t, &remote)
         .await
         .is_some_and(|n| n > MAX_PULLED_BYTES)
     {
@@ -409,24 +453,30 @@ pub(crate) async fn report_for(
     )
     .map_err(|e| temp_error(&e))?;
     let folder = RemoveOnDrop::new(&run);
+    let apk_dir = run.join(PULLED_APK_DIR);
+    crate::tools::create_private_dir(&apk_dir).map_err(|e| temp_error(&e))?;
 
-    let mut files = pull_all(&t, &remote, &run, MAX_PULLED_BYTES).await?;
+    let mut files = pull_all(t, &remote, &apk_dir, MAX_PULLED_BYTES).await?;
     // The base APK is named `base.apk`; without one, the first file is it.
     let at = files
         .iter()
         .position(|(remote, _)| remote.rsplit('/').next() == Some("base.apk"))
         .unwrap_or(0);
-    let (_, base) = files.remove(at);
-    let splits = files.into_iter().map(|(_, local)| local).collect();
-
-    let report = analyze(base, splits, Some(folder), slot, ANALYZE_LIMIT).await?;
-    if let Some(key) = key {
-        cache(core).put(key, Arc::clone(&report));
+    if at > 0 {
+        let base = files.remove(at);
+        files.insert(0, base);
     }
-    Ok(report)
+    let files = files
+        .into_iter()
+        .map(|(remote, local)| PulledFile {
+            remote: remote.to_owned(),
+            local,
+        })
+        .collect();
+    Ok(PulledApp { folder, run, files })
 }
 
-/// Pulls each of `remote` into `run` (as `part-<n>.apk`), at most
+/// Pulls each of `remote` into `run` (as `<n>.apk`), at most
 /// `max_total` bytes over all of them: each pull is capped at what is left,
 /// and the total is checked again after each file. Returns each remote path
 /// with its local copy.
@@ -444,7 +494,7 @@ async fn pull_all<'a>(
             max_bytes: left.saturating_add(MARKER_SLACK),
             ..TransferLimits::DEFAULT
         };
-        let name = format!("part-{n}.apk");
+        let name = format!("{n}.apk");
         let local = pull_private_with(t, path, run, &name, limits, &|e| match e {
             AdbError::TooLarge { .. } => too_big(),
             other => pull_error("the app", other),

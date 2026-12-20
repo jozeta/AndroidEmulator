@@ -11,16 +11,25 @@ use std::fmt;
 
 use base64::Engine as _;
 
-/// Which file the hex view shows (M6 adds the APK and entry forms).
-#[derive(Clone, PartialEq, Eq)]
+/// Which file the hex view shows.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum HexFile {
-    Device { path: String },
+    Device {
+        path: String,
+    },
+    /// A workbench's APK, raw, by its label (`WorkbenchUpdate::Opened`'s
+    /// `apks`).
+    Apk(String),
+    /// A workbench's entry, inflated, by its key (`workbench::entry_key`).
+    Entry(String),
 }
 
 impl fmt::Debug for HexFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HexFile::Device { path } => write!(f, "HexFile::Device(path: {} bytes)", path.len()),
+            HexFile::Apk(label) => write!(f, "HexFile::Apk({} bytes)", label.len()),
+            HexFile::Entry(key) => write!(f, "HexFile::Entry({} bytes)", key.len()),
         }
     }
 }

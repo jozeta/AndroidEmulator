@@ -480,6 +480,8 @@ pub(crate) struct Core {
     pub workspaces: crate::WorkspaceStore,
     /// Which workspace is open on which device (in memory only).
     pub(crate) open_workspaces: crate::workspace::OpenWorkspaces,
+    /// The APK workbench sessions (see `workbench`).
+    pub(crate) workbenches: crate::workbench::Workbenches,
 }
 
 impl Core {

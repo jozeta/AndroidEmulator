@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::bytes::Reader;
@@ -70,6 +70,8 @@ const MAX_ODDITIES: usize = 32;
 const MAX_QUOTED_NAME: usize = 200;
 /// The text when the file changed between `open_apk` and a later read.
 const CHANGED: &str = "the file changed since it was opened";
+/// The piece size entries are streamed in.
+const COPY_BUF: usize = 64 << 10;
 
 /// One zip entry, as its central directory record states it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +139,8 @@ pub struct Apk {
     records: Vec<Record>,
     /// Raw name -> index.
     names: HashMap<Box<[u8]>, usize>,
+    /// Index -> raw name (the local header must repeat it).
+    raw_names: Vec<Box<[u8]>>,
     signing: SigningSchemes,
 }
 
@@ -184,6 +188,12 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
     let mut cd = vec![0u8; usize::try_from(eocd.cd_size).unwrap_or(0)];
     read_at(&file, eocd.cd_offset, &mut cd)?;
     let (entries, records, names) = read_directory(&cd, eocd.cd_offset, eocd.entries)?;
+    let mut raw_names: Vec<Box<[u8]>> = vec![Box::default(); entries.len()];
+    for (raw, &i) in &names {
+        if let Some(slot) = raw_names.get_mut(i) {
+            slot.clone_from(raw);
+        }
+    }
     let v1 = has_v1(&entries);
     Ok(Apk {
         file,
@@ -192,6 +202,7 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
         entries,
         records,
         names,
+        raw_names,
         signing: SigningSchemes { v1, v2, v3, v31 },
     })
 }
@@ -292,11 +303,92 @@ impl Apk {
         if rec.size > u64::try_from(cap).unwrap_or(u64::MAX) {
             return Err(ApkError::TooLarge(part));
         }
+        // `rec.size <= cap`, so this fits in memory as the caller allowed.
+        let size = usize::try_from(rec.size).map_err(|_| ApkError::TooLarge(part))?;
+        let mut out = Vec::with_capacity(size);
+        self.copy_record(index, &mut out)?;
+        Ok(out)
+    }
+
+    /// Streams entry `name` (its exact bytes, as Android looks names up) into
+    /// `out`, read as [`Apk::read_entry`] reads it but never held in memory
+    /// whole: `TooLarge` when the entry states more than `cap` bytes, and
+    /// never more than the stated size is written. Bytes are written before
+    /// the size and CRC are known to be right, so on an error the caller
+    /// throws away what was written. Returns the bytes written.
+    pub fn copy_entry_to(
+        &mut self,
+        name: &str,
+        out: &mut impl Write,
+        cap: u64,
+    ) -> Result<u64, ApkError> {
+        let part = part_name(name);
+        let index = *self
+            .names
+            .get(name.as_bytes())
+            .ok_or(ApkError::MissingEntry(part))?;
+        self.copy_entry_at(index, out, cap)
+    }
+
+    /// [`Apk::copy_entry_to`] for the entry at `index` in [`Apk::entries`]
+    /// (a name that isn't valid UTF-8 can only be reached this way).
+    pub fn copy_entry_at(
+        &mut self,
+        index: usize,
+        out: &mut impl Write,
+        cap: u64,
+    ) -> Result<u64, ApkError> {
+        let rec = *self
+            .records
+            .get(index)
+            .ok_or(ApkError::MissingEntry("zip entry"))?;
+        if rec.size > cap {
+            return Err(ApkError::TooLarge("zip entry"));
+        }
+        self.copy_record(index, out)
+    }
+
+    /// At most the first `n` bytes of the entry at `index`, inflated as
+    /// needed; neither its size nor its CRC is checked.
+    pub fn entry_head(&self, index: usize, n: usize) -> Result<Vec<u8>, ApkError> {
+        let (rec, data) = self.locate(index)?;
+        let want = u64::try_from(n).unwrap_or(u64::MAX).min(rec.size);
+        let mut out = Vec::with_capacity(usize::try_from(want).unwrap_or(0));
+        let mut f = &self.file;
+        f.seek(SeekFrom::Start(data)).map_err(io)?;
+        let read = if rec.method == METHOD_STORED {
+            f.take(rec.compressed.min(want)).read_to_end(&mut out)
+        } else {
+            flate2::read::DeflateDecoder::new(f.take(rec.compressed))
+                .take(want)
+                .read_to_end(&mut out)
+        };
+        read.map_err(|_| ApkError::Malformed {
+            part: "zip entry",
+            offset: rec.local,
+        })?;
+        Ok(out)
+    }
+
+    /// For each entry, in [`Apk::entries`] order, whether its name is odd
+    /// (as [`PackageFacts::odd_names`] counts them).
+    pub fn odd_entries(&self) -> Vec<bool> {
+        self.raw_names.iter().map(|raw| is_odd(raw)).collect()
+    }
+
+    /// The record of entry `index` and where its data starts, once its
+    /// local header was checked (its name must be the directory's).
+    fn locate(&self, index: usize) -> Result<(Record, u64), ApkError> {
+        let missing = ApkError::MissingEntry("zip entry");
+        let rec = *self.records.get(index).ok_or(missing)?;
+        let raw = self
+            .raw_names
+            .get(index)
+            .ok_or(ApkError::MissingEntry("zip entry"))?;
         let bad = |part| ApkError::Malformed {
             part,
             offset: rec.local,
         };
-        // The local header: its name must be the directory's.
         let mut local = [0u8; LOCAL_HEADER];
         read_at(&self.file, rec.local, &mut local).map_err(|_| bad("zip local header"))?;
         let mut h = Reader::new(&local, "zip local header");
@@ -309,46 +401,73 @@ impl Apk {
         let mut local_name = vec![0u8; usize::from(name_len)];
         read_at(&self.file, rec.local + LOCAL_HEADER as u64, &mut local_name)
             .map_err(|_| bad("zip local header"))?;
-        if local_name != name.as_bytes() {
+        if *local_name != **raw {
             return Err(bad("zip local header (name differs from the directory)"));
         }
         let data = rec.local + LOCAL_HEADER as u64 + u64::from(name_len) + u64::from(extra_len);
         if data.saturating_add(rec.compressed) > self.cd_offset {
             return Err(bad("zip entry (data past the directory)"));
         }
-        // `rec.size <= cap`, so this fits in memory as the caller allowed.
-        let size = usize::try_from(rec.size).map_err(|_| ApkError::TooLarge(part))?;
-        let out = if rec.method == METHOD_STORED {
-            if rec.compressed != rec.size {
-                return Err(bad("zip entry (stored sizes differ)"));
-            }
-            let mut out = vec![0u8; size];
-            read_at(&self.file, data, &mut out).map_err(|_| bad("zip entry"))?;
-            out
-        } else {
-            let mut f = &self.file;
-            f.seek(SeekFrom::Start(data)).map_err(io)?;
-            let mut out = Vec::with_capacity(size);
-            // At most one byte more than stated is inflated.
-            flate2::read::DeflateDecoder::new(f.take(rec.compressed))
-                .take(rec.size + 1)
-                .read_to_end(&mut out)
-                .map_err(|_| {
-                    ApkError::Zip(format!(
-                        "{}: compressed data is damaged (compression method {})",
-                        quoted(name),
-                        rec.method
-                    ))
-                })?;
-            out
+        Ok((rec, data))
+    }
+
+    /// Streams entry `index` into `out` in pieces, read as `libziparchive`
+    /// reads it (see the module notes): at most one byte more than stated is
+    /// read, and another size or CRC than stated is `Malformed`.
+    fn copy_record(&self, index: usize, out: &mut impl Write) -> Result<u64, ApkError> {
+        let (rec, data) = self.locate(index)?;
+        let bad = |part| ApkError::Malformed {
+            part,
+            offset: rec.local,
         };
-        if out.len() != size {
+        let stored = rec.method == METHOD_STORED;
+        if stored && rec.compressed != rec.size {
+            return Err(bad("zip entry (stored sizes differ)"));
+        }
+        let damaged = || {
+            let name = self
+                .entries
+                .get(index)
+                .map_or_else(String::new, |e| quoted(&e.name));
+            ApkError::Zip(format!(
+                "{name}: compressed data is damaged (compression method {})",
+                rec.method
+            ))
+        };
+        let mut f = &self.file;
+        f.seek(SeekFrom::Start(data)).map_err(io)?;
+        let mut src: Box<dyn Read + '_> = if stored {
+            Box::new(f.take(rec.compressed))
+        } else {
+            Box::new(flate2::read::DeflateDecoder::new(f.take(rec.compressed)).take(rec.size + 1))
+        };
+        let mut crc = crc32fast::Hasher::new();
+        let mut buf = vec![0u8; COPY_BUF];
+        let mut total = 0u64;
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) if stored => return Err(bad("zip entry")),
+                Err(_) => return Err(damaged()),
+            };
+            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                break;
+            };
+            total = total.saturating_add(n as u64);
+            if total > rec.size {
+                return Err(bad("zip entry (size differs from the directory)"));
+            }
+            crc.update(chunk);
+            out.write_all(chunk).map_err(io)?;
+        }
+        if total != rec.size {
             return Err(bad("zip entry (size differs from the directory)"));
         }
-        if crc32fast::hash(&out) != rec.crc {
+        if crc.finalize() != rec.crc {
             return Err(bad("zip entry (CRC mismatch)"));
         }
-        Ok(out)
+        Ok(total)
     }
 
     pub fn signing(&self) -> SigningSchemes {
@@ -1377,10 +1496,157 @@ mod tests {
                 let names: Vec<String> = apk.entries().iter().map(|e| e.name.clone()).collect();
                 for n in names {
                     let _ = apk.read_entry(&n, 4096);
+                    let _ = apk.copy_entry_to(&n, &mut std::io::sink(), 4096);
                 }
+                let _ = apk.odd_entries();
                 let _ = package_facts(&apk, &path);
             }
         }
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A writer that counts what it was given.
+    #[derive(Default)]
+    struct Counting {
+        bytes: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_entry_streams_what_read_entry_reads() {
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let zip = zip_bytes(&[
+            ("stored.bin", &big, STORED),
+            ("deflated.bin", &big, DEFLATED),
+            ("empty", b"", DEFLATED),
+        ]);
+        let (_w, apk) = open(&zip);
+        let mut apk = apk.unwrap();
+        for name in ["stored.bin", "deflated.bin", "empty"] {
+            let mut out = Counting::default();
+            let n = apk.copy_entry_to(name, &mut out, 1 << 20).unwrap();
+            let whole = apk.read_entry(name, 1 << 20).unwrap();
+            assert_eq!(n, whole.len() as u64, "{name}");
+            assert_eq!(out.bytes, whole, "{name}");
+        }
+        // Streamed in pieces, not one buffer.
+        let mut out = Counting::default();
+        apk.copy_entry_to("deflated.bin", &mut out, 1 << 20)
+            .unwrap();
+        assert!(out.calls > 1);
+        // The same entry by index.
+        let mut out = Counting::default();
+        assert_eq!(apk.copy_entry_at(1, &mut out, 1 << 20).unwrap(), 300_000);
+        assert_eq!(out.bytes, big);
+        assert!(matches!(
+            apk.copy_entry_at(3, &mut Counting::default(), 1 << 20),
+            Err(ApkError::MissingEntry(_))
+        ));
+        assert!(matches!(
+            apk.copy_entry_to("nope", &mut Counting::default(), 1 << 20),
+            Err(ApkError::MissingEntry(_))
+        ));
+    }
+
+    #[test]
+    fn copy_entry_over_the_cap_writes_nothing() {
+        let zip = zip_bytes(&[("a.bin", &[7u8; 1000], DEFLATED)]);
+        let (_w, apk) = open(&zip);
+        let mut apk = apk.unwrap();
+        let mut out = Counting::default();
+        assert!(matches!(
+            apk.copy_entry_to("a.bin", &mut out, 999),
+            Err(ApkError::TooLarge(_))
+        ));
+        assert!(out.bytes.is_empty());
+        assert_eq!(apk.copy_entry_to("a.bin", &mut out, 1000).unwrap(), 1000);
+    }
+
+    #[test]
+    fn copy_entry_stops_a_bomb_at_its_stated_size() {
+        // 4 MiB of zeros that says it is 1000 bytes.
+        let zeros = vec![0u8; 4 << 20];
+        let mut zip = zip_bytes(&[("bomb", &zeros, DEFLATED)]);
+        each_header(&mut zip, |z, cd, _| {
+            z[cd + 24..cd + 28].copy_from_slice(&1000u32.to_le_bytes());
+        });
+        let (_w, apk) = open(&zip);
+        let mut apk = apk.unwrap();
+        let mut out = Counting::default();
+        let e = apk.copy_entry_to("bomb", &mut out, 1 << 30).unwrap_err();
+        assert!(matches!(e, ApkError::Malformed { .. }), "{e:?}");
+        assert!(out.bytes.len() <= 1000, "{}", out.bytes.len());
+    }
+
+    #[test]
+    fn copy_entry_checks_the_crc() {
+        let mut zip = zip_bytes(&[("a.bin", b"hello world", STORED)]);
+        each_header(&mut zip, |z, cd, _| z[cd + 16] ^= 0xff);
+        let (_w, apk) = open(&zip);
+        let mut apk = apk.unwrap();
+        let e = apk
+            .copy_entry_to("a.bin", &mut Counting::default(), 100)
+            .unwrap_err();
+        assert!(matches!(e, ApkError::Malformed { part, .. } if part.contains("CRC")));
+    }
+
+    #[test]
+    fn copy_entry_stops_when_the_writer_fails() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let zip = zip_bytes(&[("a.bin", &[1u8; 5000], DEFLATED)]);
+        let (_w, apk) = open(&zip);
+        let mut apk = apk.unwrap();
+        let e = apk.copy_entry_to("a.bin", &mut Full, 1 << 20).unwrap_err();
+        assert!(
+            matches!(e, ApkError::Io(ref m) if m.contains("disk full")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn odd_entries_follow_directory_order() {
+        let zip = zip_bytes(&[
+            ("ok.txt", b"a", STORED),
+            ("../evil", b"b", STORED),
+            ("lib/x\u{202e}y", b"c", STORED),
+        ]);
+        let (_w, apk) = open(&zip);
+        let apk = apk.unwrap();
+        assert_eq!(apk.odd_entries(), vec![false, true, true]);
+    }
+
+    #[test]
+    fn entry_head_reads_the_first_bytes() {
+        let mut dex = b"dex\n039\0".to_vec();
+        dex.extend_from_slice(&[0u8; 200]);
+        let zip = zip_bytes(&[
+            ("assets/a.bin", &dex, DEFLATED),
+            ("assets/b.bin", &dex, STORED),
+            ("tiny", b"de", STORED),
+        ]);
+        let (_w, apk) = open(&zip);
+        let apk = apk.unwrap();
+        assert_eq!(apk.entry_head(0, 8).unwrap(), &dex[..8]);
+        assert_eq!(apk.entry_head(1, 8).unwrap(), &dex[..8]);
+        assert_eq!(apk.entry_head(2, 8).unwrap(), b"de");
     }
 }

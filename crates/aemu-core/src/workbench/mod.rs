@@ -1,0 +1,829 @@
+//! APK workbench sessions (decisions 16 and 18 of the M6 plan): one session
+//! per workbench window owns an owner-only folder `<data>/tmp/apk-<hex>/`
+//! with the app's pulled APKs (or a copy of a local file) as `apk/<n>.apk`
+//! and the entries opened in hex as `entries/e-<index>.bin`. It answers
+//! paged requests: the file tree, hex pages of an APK or an inflated entry,
+//! and a streamed byte or text search.
+//!
+//! The folder goes on Close, at quit and (left by a crash) with the start-up
+//! sweep of `apk-` folders. At most `MAX_WORKBENCHES` are open. Every answer
+//! is an `Event::Workbench` carrying its request, so the UI can drop stale
+//! ones; a search always ends with one final `SearchHits { done: true }` or
+//! one `Failed`. Each workbench has its own search cancel flag. Entry names
+//! and file bytes are hostile and never logged; `Debug` shows lengths only.
+#![deny(clippy::indexing_slicing)]
+
+pub(crate) mod hex;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use crate::Event;
+use crate::hexdata::{HexFile, HexNeedle, needle_problem};
+use crate::state::{SharedCore, uerr};
+use crate::tools::{RemoveOnDrop, Target};
+use aemu_sdk::UserError;
+use session::{Session, SessionApk};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The most workbenches open at once.
+pub const MAX_WORKBENCHES: usize = 4;
+/// The largest entry opened in hex (its stated and its inflated size).
+pub const MAX_HEX_ENTRY: u64 = 1 << 30;
+/// The longest a hex search runs.
+pub const HEX_SEARCH_LIMIT: Duration = Duration::from_secs(30);
+/// The most tree rows one `Tree` request answers.
+pub const MAX_TREE_ROWS: usize = 10_000;
+/// The longest an open (copying or pulling excluded) reads the APKs.
+const OPEN_LIMIT: Duration = Duration::from_secs(120);
+/// The longest one entry is inflated.
+const INFLATE_LIMIT: Duration = Duration::from_secs(300);
+/// The longest one page is read.
+const PAGE_LIMIT: Duration = Duration::from_secs(30);
+
+/// One workbench window's session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkbenchId(pub u64);
+
+/// What a workbench opens.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WorkbenchSource {
+    /// An installed app's APK files (base and splits), pulled.
+    App { device: String, package: String },
+    /// A local APK file, copied (never read in place).
+    File(PathBuf),
+}
+
+impl fmt::Debug for WorkbenchSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkbenchSource::App { device, package } => write!(
+                f,
+                "WorkbenchSource::App(device: {} bytes, package: {} bytes)",
+                device.len(),
+                package.len()
+            ),
+            WorkbenchSource::File(p) => {
+                write!(f, "WorkbenchSource::File({} bytes)", p.as_os_str().len())
+            }
+        }
+    }
+}
+
+/// Workbench requests, each answered by `Event::Workbench` with its
+/// `request` (Close and CancelSearch answer nothing).
+#[derive(Clone)]
+pub enum WorkbenchCommand {
+    /// Opens a new session; its id comes with the answers (`Opened`, or
+    /// `Failed`, e.g. "Close a workbench window first").
+    Open {
+        source: WorkbenchSource,
+        request: u64,
+    },
+    /// Ends the session and removes its folder (also while it opens).
+    Close(WorkbenchId),
+    /// Tree rows `from..from + n` (at most `MAX_TREE_ROWS`).
+    Tree {
+        id: WorkbenchId,
+        from: usize,
+        n: usize,
+        request: u64,
+    },
+    /// Page `page` (`HEX_PAGE` bytes) of an APK or an opened entry.
+    HexPage {
+        id: WorkbenchId,
+        file: HexFile,
+        page: u64,
+        request: u64,
+    },
+    /// Inflates entry `entry` (`entry_key(apk, name)`) once, for paging:
+    /// answered with `EntryReady`.
+    HexOpen {
+        id: WorkbenchId,
+        entry: String,
+        request: u64,
+    },
+    /// Searches `file` from offset `from`; a new search stops this
+    /// workbench's previous one.
+    HexSearch {
+        id: WorkbenchId,
+        file: HexFile,
+        needle: HexNeedle,
+        from: u64,
+        request: u64,
+    },
+    /// Stops this workbench's search (it ends with `SearchHits { done }`).
+    CancelSearch(WorkbenchId),
+}
+
+impl fmt::Debug for WorkbenchCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkbenchCommand::Open { source, request } => {
+                write!(f, "Open({source:?}, request: {request})")
+            }
+            WorkbenchCommand::Close(id) => write!(f, "Close({})", id.0),
+            WorkbenchCommand::Tree {
+                id,
+                from,
+                n,
+                request,
+            } => write!(f, "Tree({}, {from}+{n}, request: {request})", id.0),
+            WorkbenchCommand::HexPage {
+                id,
+                file,
+                page,
+                request,
+            } => write!(f, "HexPage({}, {file:?}, {page}, request: {request})", id.0),
+            WorkbenchCommand::HexOpen { id, entry, request } => write!(
+                f,
+                "HexOpen({}, entry: {} bytes, request: {request})",
+                id.0,
+                entry.len()
+            ),
+            WorkbenchCommand::HexSearch {
+                id,
+                file,
+                needle,
+                from,
+                request,
+            } => write!(
+                f,
+                "HexSearch({}, {file:?}, {needle:?}, from: {from}, request: {request})",
+                id.0
+            ),
+            WorkbenchCommand::CancelSearch(id) => write!(f, "CancelSearch({})", id.0),
+        }
+    }
+}
+
+/// One entry of the file tree. `apk` and `name` are hostile text (shown
+/// plain, never used as paths).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    /// The APK's label (`Opened`'s `apks`).
+    pub apk: String,
+    pub name: String,
+    /// Stated uncompressed size.
+    pub size: u64,
+    /// Stated compressed size.
+    pub compressed: u64,
+    /// `classes*.dex`, or any entry starting with the DEX magic.
+    pub dex: bool,
+    /// The name is odd (`..`, absolute, control or invisible characters,
+    /// invalid UTF-8, over 4 KiB).
+    pub odd: bool,
+}
+
+impl fmt::Debug for TreeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TreeRow(apk: {} bytes, name: {} bytes, size: {}, compressed: {}, dex: {}, odd: {})",
+            self.apk.len(),
+            self.name.len(),
+            self.size,
+            self.compressed,
+            self.dex,
+            self.odd
+        )
+    }
+}
+
+/// A workbench's answer to one request.
+#[derive(Clone)]
+pub enum WorkbenchUpdate {
+    /// The session is open: its title (the package and version, or the file
+    /// name), its APK labels, its entry count, and the keys of entries
+    /// outside `classes*.dex` that start with the DEX magic.
+    Opened {
+        title: String,
+        apks: Vec<String>,
+        entries: usize,
+        dex_magic: Vec<String>,
+    },
+    Tree(Vec<TreeRow>),
+    /// A page; only the file's last page is short.
+    Page {
+        file: HexFile,
+        page: u64,
+        bytes: Vec<u8>,
+        total: u64,
+    },
+    /// The entry is inflated and can be paged as `file`.
+    EntryReady {
+        file: HexFile,
+        size: u64,
+    },
+    /// A plain-text note while a request runs.
+    Progress(String),
+    /// Search hits (offsets); `done` once, last, with `more` when the search
+    /// stopped before the end (the hit cap, a cancel or the time limit).
+    SearchHits {
+        hits: Vec<u64>,
+        done: bool,
+        more: bool,
+    },
+    Failed(UserError),
+}
+
+impl fmt::Debug for WorkbenchUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkbenchUpdate::Opened {
+                title,
+                apks,
+                entries,
+                dex_magic,
+            } => write!(
+                f,
+                "Opened(title: {} bytes, apks: {}, entries: {entries}, dex_magic: {})",
+                title.len(),
+                apks.len(),
+                dex_magic.len()
+            ),
+            WorkbenchUpdate::Tree(rows) => write!(f, "Tree({} rows)", rows.len()),
+            WorkbenchUpdate::Page {
+                file,
+                page,
+                bytes,
+                total,
+            } => write!(
+                f,
+                "Page({file:?}, page: {page}, {} bytes, total: {total})",
+                bytes.len()
+            ),
+            WorkbenchUpdate::EntryReady { file, size } => {
+                write!(f, "EntryReady({file:?}, size: {size})")
+            }
+            WorkbenchUpdate::Progress(t) => write!(f, "Progress({} bytes)", t.len()),
+            WorkbenchUpdate::SearchHits { hits, done, more } => write!(
+                f,
+                "SearchHits({} hits, done: {done}, more: {more})",
+                hits.len()
+            ),
+            WorkbenchUpdate::Failed(e) => write!(f, "Failed({} bytes)", e.title.len()),
+        }
+    }
+}
+
+/// The key of entry `name` of the APK labelled `apk`, for `HexOpen` and
+/// `HexFile::Entry`. Labels never hold a `/`, so the key splits at the
+/// first one.
+pub fn entry_key(apk: &str, name: &str) -> String {
+    format!("{apk}/{name}")
+}
+
+/// The APK label and entry name of `key`.
+pub fn split_entry_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once('/')
+}
+
+/// The open sessions, those opening, and whether the app quits.
+#[derive(Default)]
+pub(crate) struct Workbenches {
+    inner: Mutex<Inner>,
+    next: AtomicU64,
+}
+
+#[derive(Default)]
+struct Inner {
+    sessions: HashMap<u64, Arc<Session>>,
+    opening: HashSet<u64>,
+    /// Closed while they opened: dropped when the open ends.
+    closed_early: HashSet<u64>,
+    quitting: bool,
+}
+
+fn inner(core: &SharedCore) -> std::sync::MutexGuard<'_, Inner> {
+    core.workbenches
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn send(core: &SharedCore, id: WorkbenchId, request: u64, update: WorkbenchUpdate) {
+    core.emit(Event::Workbench {
+        id,
+        request,
+        update,
+    });
+}
+
+fn gone() -> UserError {
+    uerr(
+        "This workbench is closed",
+        "Open the APK in the workbench again.",
+        "",
+    )
+}
+
+fn session(core: &SharedCore, id: WorkbenchId) -> Result<Arc<Session>, UserError> {
+    inner(core).sessions.get(&id.0).cloned().ok_or_else(gone)
+}
+
+/// Runs `job` on a blocking thread and waits at most `limit` for it (a job
+/// past the limit is left to end on its own; its answer is dropped).
+async fn on_worker<T: Send + 'static>(
+    limit: Duration,
+    job: impl FnOnce() -> Result<T, UserError> + Send + 'static,
+) -> Result<T, UserError> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(job)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(uerr(
+            "The workbench request stopped",
+            "Try again.",
+            e.to_string(),
+        )),
+        Err(_) => Err(uerr(
+            "The workbench request took too long",
+            "Try a smaller APK or entry.",
+            format!("more than {} seconds", limit.as_secs()),
+        )),
+    }
+}
+
+/// Handles a command from the UI. Close, CancelSearch and the start of a
+/// search take effect here, in command order; the rest runs in a task.
+pub(crate) fn handle(core: &SharedCore, cmd: WorkbenchCommand) {
+    match cmd {
+        WorkbenchCommand::CancelSearch(id) => cancel_search(core, id),
+        WorkbenchCommand::Close(id) => {
+            if let Some(s) = detach(core, id) {
+                tokio::spawn(remove_sessions(vec![s]));
+            }
+        }
+        WorkbenchCommand::HexSearch {
+            id,
+            file,
+            needle,
+            from,
+            request,
+        } => {
+            if let Some(job) = start_search(core, id, file, needle, from, request) {
+                tokio::spawn(job);
+            }
+        }
+        other => {
+            let c = core.clone();
+            tokio::spawn(async move { run(&c, other).await });
+        }
+    }
+}
+
+/// Runs `cmd` to its end (the tests' way in; `handle` spawns it).
+pub(crate) async fn run(core: &SharedCore, cmd: WorkbenchCommand) {
+    match cmd {
+        WorkbenchCommand::Open { source, request } => open(core, source, request).await,
+        WorkbenchCommand::Close(id) => {
+            if let Some(s) = detach(core, id) {
+                remove_sessions(vec![s]).await;
+            }
+        }
+        WorkbenchCommand::Tree {
+            id,
+            from,
+            n,
+            request,
+        } => {
+            let update = match session(core, id) {
+                Ok(s) => WorkbenchUpdate::Tree(s.tree(from, n)),
+                Err(e) => WorkbenchUpdate::Failed(e),
+            };
+            send(core, id, request, update);
+        }
+        WorkbenchCommand::HexPage {
+            id,
+            file,
+            page,
+            request,
+        } => {
+            let update = match hex_page(core, id, file, page).await {
+                Ok(u) => u,
+                Err(e) => WorkbenchUpdate::Failed(e),
+            };
+            send(core, id, request, update);
+        }
+        WorkbenchCommand::HexOpen { id, entry, request } => {
+            let update = match hex_open(core, id, &entry, request).await {
+                Ok(u) => u,
+                Err(e) => WorkbenchUpdate::Failed(e),
+            };
+            send(core, id, request, update);
+        }
+        WorkbenchCommand::HexSearch {
+            id,
+            file,
+            needle,
+            from,
+            request,
+        } => {
+            if let Some(job) = start_search(core, id, file, needle, from, request) {
+                job.await;
+            }
+        }
+        WorkbenchCommand::CancelSearch(id) => cancel_search(core, id),
+    }
+}
+
+/// A new id, counted as opening; refused (with the id for the answer) at
+/// `MAX_WORKBENCHES` or once the app quits.
+fn reserve(core: &SharedCore) -> Result<WorkbenchId, (WorkbenchId, UserError)> {
+    let id = WorkbenchId(core.workbenches.next.fetch_add(1, Ordering::Relaxed) + 1);
+    let mut g = inner(core);
+    if g.quitting {
+        return Err((id, uerr("The app is quitting", "", "")));
+    }
+    if g.sessions.len() + g.opening.len() >= MAX_WORKBENCHES {
+        return Err((
+            id,
+            uerr(
+                "Close a workbench window first",
+                format!("At most {MAX_WORKBENCHES} workbenches can be open."),
+                "",
+            ),
+        ));
+    }
+    g.opening.insert(id.0);
+    Ok(id)
+}
+
+/// Ends the open of `id`: the session is kept and announced, or dropped
+/// (its folder removed) when it was closed meanwhile or the app quits.
+async fn finish_open(
+    core: &SharedCore,
+    id: WorkbenchId,
+    request: u64,
+    result: Result<Session, UserError>,
+) {
+    let mut drop_it = None;
+    let update = {
+        let mut g = inner(core);
+        g.opening.remove(&id.0);
+        let early = g.closed_early.remove(&id.0);
+        match result {
+            Ok(s) if early => {
+                drop_it = Some(Arc::new(s));
+                None
+            }
+            Ok(s) if g.quitting => {
+                drop_it = Some(Arc::new(s));
+                Some(WorkbenchUpdate::Failed(uerr("The app is quitting", "", "")))
+            }
+            Ok(s) => {
+                let s = Arc::new(s);
+                let update = s.opened();
+                g.sessions.insert(id.0, s);
+                Some(update)
+            }
+            Err(e) => Some(WorkbenchUpdate::Failed(e)),
+        }
+    };
+    if let Some(s) = drop_it {
+        remove_sessions(vec![s]).await;
+    }
+    if let Some(u) = update {
+        send(core, id, request, u);
+    }
+}
+
+async fn open(core: &SharedCore, source: WorkbenchSource, request: u64) {
+    let id = match reserve(core) {
+        Ok(id) => id,
+        Err((id, e)) => return send(core, id, request, WorkbenchUpdate::Failed(e)),
+    };
+    let result = match source {
+        WorkbenchSource::App { device, package } => {
+            match crate::tools::target(core, &device).await {
+                Ok(t) => open_app(core, &t, &package, id, request).await,
+                Err(e) => Err(e),
+            }
+        }
+        WorkbenchSource::File(path) => open_file(core, path, id, request).await,
+    };
+    finish_open(core, id, request, result).await;
+}
+
+/// `Open` of installed app `package` on the running device `t` (tests
+/// bring their own target).
+#[cfg(test)]
+pub(crate) async fn open_app_with(core: &SharedCore, t: &Target, package: &str, request: u64) {
+    let id = match reserve(core) {
+        Ok(id) => id,
+        Err((id, e)) => return send(core, id, request, WorkbenchUpdate::Failed(e)),
+    };
+    let result = open_app(core, t, package, id, request).await;
+    finish_open(core, id, request, result).await;
+}
+
+async fn open_app(
+    core: &SharedCore,
+    t: &Target,
+    package: &str,
+    id: WorkbenchId,
+    request: u64,
+) -> Result<Session, UserError> {
+    send(
+        core,
+        id,
+        request,
+        WorkbenchUpdate::Progress("Copying the app's APK files".into()),
+    );
+    // The version only names the window; without it, the package does.
+    let version = match t.adb.app_dump(&t.serial, package).await {
+        Ok(dump) => aemu_adb::parse_dumpsys_package(&dump.text, package)
+            .map(|i| i.version_name)
+            .filter(|v| !v.is_empty()),
+        Err(_) => None,
+    };
+    let title = match version {
+        Some(v) => format!("{package} {v}"),
+        None => package.to_owned(),
+    };
+    let pulled = crate::apkscan::pull_app(core, t, package).await?;
+    let mut apks: Vec<SessionApk> = Vec::new();
+    for f in pulled.files {
+        let base = f.remote.rsplit('/').next().unwrap_or("app.apk");
+        let label = session::unique_label(base, &apks);
+        apks.push(SessionApk {
+            label,
+            path: f.local,
+        });
+    }
+    let (folder, root) = (pulled.folder, pulled.run);
+    on_worker(OPEN_LIMIT, move || {
+        Session::build(folder, root, title, apks)
+    })
+    .await
+}
+
+async fn open_file(
+    core: &SharedCore,
+    path: PathBuf,
+    id: WorkbenchId,
+    request: u64,
+) -> Result<Session, UserError> {
+    send(
+        core,
+        id,
+        request,
+        WorkbenchUpdate::Progress("Copying the APK file".into()),
+    );
+    let temp = |e: &std::io::Error| {
+        uerr(
+            "Couldn't make a temporary folder",
+            "Check that the disk has free space and try again.",
+            e.to_string(),
+        )
+    };
+    let tmp = crate::tools::copies_dir(&core.paths.root);
+    std::fs::create_dir_all(&tmp).map_err(|e| temp(&e))?;
+    let root = crate::tools::new_private_dir(
+        &tmp,
+        &format!(
+            "{}{}",
+            crate::apkscan::APK_DIR_PREFIX,
+            crate::tools::fresh_marker()
+        ),
+    )
+    .map_err(|e| temp(&e))?;
+    let folder = RemoveOnDrop::new(&root);
+    let apk_dir = root.join(crate::apkscan::PULLED_APK_DIR);
+    crate::tools::create_private_dir(&apk_dir).map_err(|e| temp(&e))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let label = session::unique_label(&name, &[]);
+    let title = label.clone();
+    let dest = apk_dir.join("0.apk");
+    on_worker(OPEN_LIMIT, move || {
+        session::copy_local(&path, &dest, &aemu_platform::free_space)?;
+        Session::build(folder, root, title, vec![SessionApk { label, path: dest }])
+    })
+    .await
+}
+
+async fn hex_page(
+    core: &SharedCore,
+    id: WorkbenchId,
+    file: HexFile,
+    page: u64,
+) -> Result<WorkbenchUpdate, UserError> {
+    let s = session(core, id)?;
+    let path = s.file_path(&file)?;
+    let (bytes, total) = on_worker(PAGE_LIMIT, move || {
+        let r = hex::read_page(&path, page);
+        drop(s);
+        r
+    })
+    .await?;
+    Ok(WorkbenchUpdate::Page {
+        file,
+        page,
+        bytes,
+        total,
+    })
+}
+
+async fn hex_open(
+    core: &SharedCore,
+    id: WorkbenchId,
+    entry: &str,
+    request: u64,
+) -> Result<WorkbenchUpdate, UserError> {
+    let s = session(core, id)?;
+    let row = s
+        .find_entry(entry)
+        .ok_or_else(|| uerr("That entry isn't in this APK", "", ""))?;
+    let ready = |size| WorkbenchUpdate::EntryReady {
+        file: HexFile::Entry(entry.to_owned()),
+        size,
+    };
+    let _turn = s.inflate_turn.lock().await;
+    if let Some(size) = s.inflated_size(row) {
+        return Ok(ready(size));
+    }
+    if s.row(row).is_some_and(|r| r.size > MAX_HEX_ENTRY) {
+        return Err(uerr(
+            "The entry is larger than 1 GiB",
+            "Pull the app and look at this entry with another tool.",
+            "",
+        ));
+    }
+    send(
+        core,
+        id,
+        request,
+        WorkbenchUpdate::Progress("Unpacking the entry".into()),
+    );
+    let (apk, index) = s
+        .place(row)
+        .map(|(p, i)| (p.to_path_buf(), i))
+        .ok_or_else(|| uerr("That entry isn't in this APK", "", ""))?;
+    let dest = s.entry_path(row);
+    let stop = Arc::new(AtomicBool::new(false));
+    *s.inflating.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&stop));
+    let flag = Arc::clone(&stop);
+    let mut job = tokio::task::spawn_blocking(move || {
+        hex::inflate_entry(
+            &apk,
+            index,
+            &dest,
+            &aemu_platform::free_space,
+            hex::FREE_CHECK_EVERY,
+            &flag,
+        )
+    });
+    let result = match tokio::time::timeout(INFLATE_LIMIT, &mut job).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(uerr(
+            "The workbench request stopped",
+            "Try again.",
+            e.to_string(),
+        )),
+        Err(_) => {
+            // Stopped at its next write; the half-made file goes with it,
+            // before another open of this entry can start.
+            stop.store(true, Ordering::SeqCst);
+            let _ = job.await;
+            Err(uerr(
+                "Unpacking the entry took too long",
+                "Pull the app and look at this entry with another tool.",
+                format!("more than {} seconds", INFLATE_LIMIT.as_secs()),
+            ))
+        }
+    };
+    *s.inflating.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let size = result?;
+    s.inflated
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(row, size);
+    Ok(ready(size))
+}
+
+/// Gives workbench `id` a fresh search cancel flag, stopping its previous
+/// search; `None` when it isn't open.
+pub(crate) fn begin_search(core: &SharedCore, id: WorkbenchId) -> Option<Arc<AtomicBool>> {
+    let s = session(core, id).ok()?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let old = s
+        .search
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(Arc::clone(&flag));
+    if let Some(old) = old {
+        old.store(true, Ordering::SeqCst);
+    }
+    Some(flag)
+}
+
+fn cancel_search(core: &SharedCore, id: WorkbenchId) {
+    if let Ok(s) = session(core, id)
+        && let Some(flag) = s.search.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Registers the search (stopping the previous one) and returns the job
+/// that runs it; a refusal is answered with `Failed` and no job.
+fn start_search(
+    core: &SharedCore,
+    id: WorkbenchId,
+    file: HexFile,
+    needle: HexNeedle,
+    from: u64,
+    request: u64,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    let refuse = |e: UserError| {
+        send(core, id, request, WorkbenchUpdate::Failed(e));
+        None
+    };
+    let s = match session(core, id) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    let path = match s.file_path(&file) {
+        Ok(p) => p,
+        Err(e) => return refuse(e),
+    };
+    if let Some(problem) = needle_problem(&needle) {
+        return refuse(uerr(problem, "Change the search text.", ""));
+    }
+    let flag = begin_search(core, id)?;
+    let core = core.clone();
+    Some(async move {
+        let c = core.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            use std::io::{Seek, SeekFrom};
+            let mut emit = |u| send(&c, id, request, u);
+            let opened = std::fs::File::open(&path)
+                .and_then(|mut f| f.seek(SeekFrom::Start(from)).map(|_| f));
+            match opened {
+                Ok(f) => hex::search_reader(f, from, &needle, &flag, HEX_SEARCH_LIMIT, &mut emit),
+                Err(e) => emit(WorkbenchUpdate::Failed(uerr(
+                    "Couldn't read the workbench's copy",
+                    "Close the workbench window and open it again.",
+                    e.to_string(),
+                ))),
+            }
+            drop(s);
+        });
+        if let Err(e) = job.await {
+            send(
+                &core,
+                id,
+                request,
+                WorkbenchUpdate::Failed(uerr("The search stopped", "Try again.", e.to_string())),
+            );
+        }
+    })
+}
+
+/// Takes workbench `id` out of the open ones and stops what it runs; one
+/// still opening is dropped when its open ends.
+fn detach(core: &SharedCore, id: WorkbenchId) -> Option<Arc<Session>> {
+    let mut g = inner(core);
+    if g.opening.contains(&id.0) {
+        g.closed_early.insert(id.0);
+        return None;
+    }
+    let s = g.sessions.remove(&id.0)?;
+    s.stop_all();
+    Some(s)
+}
+
+/// Removes the sessions' folders now, on a blocking thread (a search or an
+/// inflate still holding one ends at its next step; the drop of the last
+/// holder removes anything left).
+async fn remove_sessions(sessions: Vec<Arc<Session>>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        for s in sessions {
+            s.stop_all();
+            if let Err(e) = std::fs::remove_dir_all(&s.root)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %e, "could not remove a workbench folder");
+            }
+        }
+    })
+    .await;
+}
+
+/// At quit: no new session opens, and every open one is stopped and its
+/// folder removed.
+pub(crate) async fn quit(core: &SharedCore) {
+    let all: Vec<Arc<Session>> = {
+        let mut g = inner(core);
+        g.quitting = true;
+        g.sessions.drain().map(|(_, s)| s).collect()
+    };
+    remove_sessions(all).await;
+}

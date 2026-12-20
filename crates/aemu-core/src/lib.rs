@@ -56,6 +56,7 @@ mod transform;
 mod ui_state;
 mod uidmap;
 mod view;
+mod workbench;
 mod workspace;
 
 pub use aemu_adb::{LINE_LIMIT, LogBufferKind, is_invisible_format, sanitize_line, sanitize_text};
@@ -265,6 +266,10 @@ pub use ui_state::{
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
+pub use workbench::{
+    HEX_SEARCH_LIMIT, MAX_HEX_ENTRY, MAX_TREE_ROWS, MAX_WORKBENCHES, TreeRow, WorkbenchCommand,
+    WorkbenchId, WorkbenchSource, WorkbenchUpdate, entry_key, split_entry_key,
+};
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,
     EXPORT_LOOKS_SECRET, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview, FridaPlanEntry,
@@ -720,6 +725,13 @@ pub enum Event {
     /// Something about a workspace command the user should know that is
     /// not an error (plain text).
     WorkspaceNotice(String),
+    /// Workbench `id`'s answer to its `request` (see
+    /// [`WorkbenchCommand`]).
+    Workbench {
+        id: WorkbenchId,
+        request: u64,
+        update: WorkbenchUpdate,
+    },
     /// The total size and count of the host backups of edited device
     /// files (after `Command::FileBackups`).
     FileBackups {
@@ -1064,6 +1076,7 @@ fn build_core(
         highlight_compile_hook: Mutex::default(),
         workspaces,
         open_workspaces: workspace::OpenWorkspaces::default(),
+        workbenches: workbench::Workbenches::default(),
     });
     (core, devices_rx, certs_rx, warning)
 }
@@ -1222,6 +1235,8 @@ async fn run(
             Some(Command::Quit) => {
                 // A reopen still running does nothing more.
                 workspace::quit(&core);
+                // Workbench folders go with their windows.
+                workbench::quit(&core).await;
                 // Devices are switched off the proxy, and their Frida
                 // servers stopped, before they stop (each within 3 s).
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
@@ -1241,6 +1256,7 @@ async fn run(
             None => {
                 // A reopen still running does nothing more.
                 workspace::quit(&core);
+                workbench::quit(&core).await;
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
