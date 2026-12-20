@@ -260,10 +260,12 @@ async fn open_pulls_once_and_lists_entries() {
         apks,
         entries,
         dex_magic,
+        left_out,
     } = update
     else {
         panic!("not opened: {update:?}");
     };
+    assert_eq!(left_out, 0);
     assert!(title.contains("com.example"), "{title}");
     assert_eq!(
         apks,
@@ -602,6 +604,7 @@ fn low_disk_refuses_inflate() {
     let bytes = zip_bytes(&[("big", &data, DEFLATED)]);
     let apk = write_file(dir.path(), "a.apk", &bytes);
     let entries = dir.path().join("entries");
+    std::fs::create_dir(&entries).unwrap();
     let dest = entries.join("e-0.bin");
     let never = AtomicBool::new(false);
     // Too little room before: nothing is written.
@@ -858,9 +861,9 @@ async fn search_hits_capped_and_cancellable() {
     let bytes = zip_bytes(&[("a", b"1", STORED)]);
     let (id, _) = opened(&env, &bytes, 1).await;
     let (other, _) = opened(&env, &bytes, 2).await;
-    let first = begin_search(&env.core, id).unwrap();
-    let elsewhere = begin_search(&env.core, other).unwrap();
-    let second = begin_search(&env.core, id).unwrap();
+    let first = begin_search(&session(&env.core, id).unwrap());
+    let elsewhere = begin_search(&session(&env.core, other).unwrap());
+    let second = begin_search(&session(&env.core, id).unwrap());
     assert!(
         first.load(Ordering::SeqCst),
         "a new search stops the old one"
@@ -945,6 +948,7 @@ fn debug_shows_lengths_only() {
                 apks: vec![secret.into()],
                 entries: 1,
                 dex_magic: vec![secret.into()],
+                left_out: 0,
             }
         ),
         format!(
@@ -952,6 +956,7 @@ fn debug_shows_lengths_only() {
             WorkbenchUpdate::Tree(vec![TreeRow {
                 apk: secret.into(),
                 name: secret.into(),
+                key: secret.into(),
                 size: 1,
                 compressed: 1,
                 dex: false,
@@ -989,4 +994,291 @@ fn entry_keys_split_at_the_first_slash() {
         Some(("base.apk", "a/b/c"))
     );
     assert_eq!(split_entry_key("noslash"), None);
+}
+
+// ---- fix round 1 ----
+
+/// Replaces every `from` in `zip` with `to` (same length): names are in
+/// the local headers and the directory, never in the CRC.
+fn patch_all(zip: &mut [u8], from: &[u8], to: &[u8]) {
+    assert_eq!(from.len(), to.len());
+    let mut i = 0;
+    let mut n = 0;
+    while i + from.len() <= zip.len() {
+        if &zip[i..i + from.len()] == from {
+            zip[i..i + from.len()].copy_from_slice(to);
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n >= 2, "patched {n}");
+}
+
+async fn tree_rows(env: &Env, id: WorkbenchId, request: u64) -> Vec<TreeRow> {
+    run(
+        &env.core,
+        WorkbenchCommand::Tree {
+            id,
+            from: 0,
+            n: 100,
+            request,
+        },
+    )
+    .await;
+    match answer(&env.rx, request).1 {
+        WorkbenchUpdate::Tree(rows) => rows,
+        other => panic!("no tree: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn twin_names_that_show_alike_open_their_own_bytes() {
+    let env = env();
+    let mut bytes = zip_bytes(&[
+        ("tA", b"first", STORED),
+        ("tB", b"second", STORED),
+        ("ok", b"plain", STORED),
+    ]);
+    // Two raw names that aren't UTF-8 and show as the same text.
+    patch_all(&mut bytes, b"tA", &[b't', 0xff]);
+    patch_all(&mut bytes, b"tB", &[b't', 0xfe]);
+    let (id, label) = opened(&env, &bytes, 1).await;
+    let rows = tree_rows(&env, id, 2).await;
+    assert_eq!(rows[0].name, rows[1].name, "both show alike");
+    assert_ne!(rows[0].key, rows[1].key, "but have their own keys");
+    assert_eq!(rows[2].key, entry_key(&label, "ok"));
+    let mut request = 10;
+    for (row, want) in [(0, &b"first"[..]), (1, b"second"), (2, b"plain")] {
+        let key = rows[row].key.clone();
+        let u = hex_open(&env, id, &key, request).await;
+        assert!(matches!(u, WorkbenchUpdate::EntryReady { .. }), "{u:?}");
+        let u = page(&env, id, HexFile::Entry(key), 0, request + 1).await;
+        let WorkbenchUpdate::Page { bytes: got, .. } = u else {
+            panic!("{u:?}");
+        };
+        assert_eq!(got, want, "row {row}");
+        request += 2;
+    }
+    // The shown text alone names no entry: it isn't a raw name.
+    let shown = entry_key(&label, &rows[0].name);
+    assert!(matches!(
+        hex_open(&env, id, &shown, 50).await,
+        WorkbenchUpdate::Failed(_)
+    ));
+}
+
+#[test]
+fn tree_memory_is_capped_by_rows_and_name_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = zip_bytes(&[
+        ("aaaa", b"1", STORED),
+        ("bbbb", b"2", STORED),
+        ("cccc", b"3", STORED),
+        ("dddd", b"4", STORED),
+        ("eeee", b"5", STORED),
+    ]);
+    let build = |caps: session::TreeCaps| {
+        let root = dir
+            .path()
+            .join(format!("s-{}-{}", caps.rows, caps.name_bytes));
+        std::fs::create_dir(&root).unwrap();
+        let apk = write_file(&root, "0.apk", &bytes);
+        session::Session::build(
+            RemoveOnDrop::new(&root),
+            root.clone(),
+            "t".into(),
+            vec![session::SessionApk {
+                label: "x.apk".into(),
+                path: apk,
+            }],
+            caps,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap()
+    };
+    let by_rows = build(session::TreeCaps {
+        rows: 3,
+        name_bytes: 1 << 20,
+    });
+    let WorkbenchUpdate::Opened {
+        entries, left_out, ..
+    } = by_rows.opened()
+    else {
+        panic!("not opened");
+    };
+    assert_eq!((entries, left_out), (3, 2));
+    assert_eq!(by_rows.tree(0, 100).len(), 3);
+    let by_bytes = build(session::TreeCaps {
+        rows: 100,
+        name_bytes: 10,
+    });
+    let WorkbenchUpdate::Opened {
+        entries, left_out, ..
+    } = by_bytes.opened()
+    else {
+        panic!("not opened");
+    };
+    assert_eq!((entries, left_out), (2, 3));
+    const { assert!(session::TreeCaps::DEFAULT.rows >= 100_000) };
+    const { assert!(session::TreeCaps::DEFAULT.name_bytes <= 256 << 20) };
+}
+
+#[tokio::test]
+async fn close_stops_an_inflate_that_is_starting_and_never_recreates_entries() {
+    let env = env();
+    let bytes = zip_bytes(&[("big", &noise(200_000), DEFLATED)]);
+    let (id, label) = opened(&env, &bytes, 1).await;
+    let s = session(&env.core, id).unwrap();
+    let root = s.root.clone();
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    assert!(!root.exists());
+    // An inflate that got its session before the Close doesn't start.
+    let r = hex_open_on(&env.core, s, id, &entry_key(&label, "big"), 2).await;
+    assert_eq!(
+        r.err().map(|e| e.title).as_deref(),
+        Some("The workbench was closed")
+    );
+    assert!(!root.exists(), "the folder isn't made again");
+}
+
+#[tokio::test]
+async fn search_start_answers_on_every_path() {
+    let env = env();
+    let bytes = zip_bytes(&[("a", b"1", STORED)]);
+    let (id, label) = opened(&env, &bytes, 1).await;
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    run(
+        &env.core,
+        WorkbenchCommand::HexSearch {
+            id,
+            file: HexFile::Apk(label),
+            needle: HexNeedle::Utf8("1".into()),
+            from: 0,
+            request: 2,
+        },
+    )
+    .await;
+    assert!(matches!(answer(&env.rx, 2).1, WorkbenchUpdate::Failed(_)));
+}
+
+/// Holds every open in its blocking job until `release`, or until the
+/// open is cancelled when `honour_cancel`. `entered` says one got there.
+fn hold_opens(core: &SharedCore, honour_cancel: bool) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
+    set_open_hook(
+        core,
+        Some(Arc::new(
+            move |stop: &tokio_util::sync::CancellationToken| {
+                e.store(true, Ordering::SeqCst);
+                let until = Instant::now() + Duration::from_secs(10);
+                while !r.load(Ordering::SeqCst)
+                    && !(honour_cancel && stop.is_cancelled())
+                    && Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+        )),
+    );
+    (entered, release)
+}
+
+async fn wait_true(flag: &AtomicBool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !flag.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "never set");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn spawn_open(env: &Env, name: &str, request: u64) -> tokio::task::JoinHandle<()> {
+    let bytes = zip_bytes(&[("a", b"1", STORED)]);
+    let path = write_file(env.dir.path(), name, &bytes);
+    let core = env.core.clone();
+    tokio::spawn(async move {
+        run(
+            &core,
+            WorkbenchCommand::Open {
+                source: WorkbenchSource::File(path),
+                request,
+            },
+        )
+        .await;
+    })
+}
+
+fn opening_count(core: &SharedCore) -> usize {
+    inner(core).opening.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_open_keeps_its_slot_until_its_folder_is_gone() {
+    let env = env();
+    set_open_limit(&env.core, Duration::from_millis(100));
+    let (entered, _release) = hold_opens(&env.core, true);
+    let job = spawn_open(&env, "slow.apk", 1);
+    wait_true(&entered).await;
+    let (_, u) = answer(&env.rx, 1);
+    assert_eq!(failed_title(u), "The workbench request took too long");
+    // By the answer, the job has ended: its folder is gone, its slot free.
+    assert!(session_dirs(&env).is_empty());
+    assert_eq!(opening_count(&env.core), 0);
+    job.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_during_open_stops_it_and_removes_its_folder() {
+    let env = env();
+    let (entered, _release) = hold_opens(&env.core, true);
+    let job = spawn_open(&env, "closing.apk", 1);
+    let (id, first) = next_for(&env.rx, 1);
+    assert!(matches!(first, WorkbenchUpdate::Progress(_)));
+    wait_true(&entered).await;
+    assert_eq!(session_dirs(&env).len(), 1);
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    tokio::time::timeout(Duration::from_secs(10), job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(session_dirs(&env).is_empty());
+    assert_eq!(opening_count(&env.core), 0);
+    assert!(inner(&env.core).sessions.is_empty());
+    // Nothing more was answered for it.
+    assert!(
+        env.rx
+            .try_iter()
+            .all(|e| !matches!(e, Event::Workbench { request: 1, .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quit_cancels_opens_and_removes_their_folders() {
+    let env = env();
+    let (entered, _release) = hold_opens(&env.core, true);
+    let job = spawn_open(&env, "quitting.apk", 1);
+    wait_true(&entered).await;
+    quit_with(&env.core, Duration::from_secs(5)).await;
+    assert!(session_dirs(&env).is_empty());
+    assert_eq!(opening_count(&env.core), 0);
+    job.await.unwrap();
+    assert!(matches!(answer(&env.rx, 1).1, WorkbenchUpdate::Failed(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quit_waits_a_bounded_time_then_removes_a_stuck_open() {
+    let env = env();
+    // This open ignores its cancel.
+    let (entered, release) = hold_opens(&env.core, false);
+    let job = spawn_open(&env, "stuck.apk", 1);
+    wait_true(&entered).await;
+    let started = Instant::now();
+    quit_with(&env.core, Duration::from_millis(200)).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(session_dirs(&env).is_empty(), "removed after the wait");
+    release.store(true, Ordering::SeqCst);
+    job.await.unwrap();
+    assert!(session_dirs(&env).is_empty());
+    assert!(matches!(answer(&env.rx, 1).1, WorkbenchUpdate::Failed(_)));
 }

@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The most workbenches open at once.
 pub const MAX_WORKBENCHES: usize = 4;
@@ -45,6 +46,9 @@ const OPEN_LIMIT: Duration = Duration::from_secs(120);
 const INFLATE_LIMIT: Duration = Duration::from_secs(300);
 /// The longest one page is read.
 const PAGE_LIMIT: Duration = Duration::from_secs(30);
+/// The longest quit waits for opens still running before it removes their
+/// folders itself (the start-up sweep is the backstop after that).
+const QUIT_WAIT: Duration = Duration::from_secs(3);
 
 /// One workbench window's session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,8 +83,14 @@ impl fmt::Debug for WorkbenchSource {
 /// `request` (Close and CancelSearch answer nothing).
 #[derive(Clone)]
 pub enum WorkbenchCommand {
-    /// Opens a new session; its id comes with the answers (`Opened`, or
-    /// `Failed`, e.g. "Close a workbench window first").
+    /// Opens a new session. The core picks its id: every answer to this
+    /// request (the first `Progress`, then `Opened` or `Failed`, e.g.
+    /// "Close a workbench window first") carries it, so the UI matches
+    /// them by `request` and learns the id from the first. The UI must send
+    /// `Close(id)` for any answer to an Open whose window is gone (closed
+    /// before the id was known); a `Close` sent while the open still runs
+    /// stops it, removes its folder, and nothing more is answered. A
+    /// refused open has an id too, which names no session.
     Open {
         source: WorkbenchSource,
         request: u64,
@@ -168,7 +178,11 @@ impl fmt::Debug for WorkbenchCommand {
 pub struct TreeRow {
     /// The APK's label (`Opened`'s `apks`).
     pub apk: String,
+    /// The name as shown (a lossy reading when the raw name isn't UTF-8).
     pub name: String,
+    /// The entry's exact key, for `HexOpen` and `HexFile::Entry`: always
+    /// use this one (two raw names can show as the same `name`).
+    pub key: String,
     /// Stated uncompressed size.
     pub size: u64,
     /// Stated compressed size.
@@ -184,9 +198,10 @@ impl fmt::Debug for TreeRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "TreeRow(apk: {} bytes, name: {} bytes, size: {}, compressed: {}, dex: {}, odd: {})",
+            "TreeRow(apk: {} bytes, name: {} bytes, key: {} bytes, size: {}, compressed: {}, dex: {}, odd: {})",
             self.apk.len(),
             self.name.len(),
+            self.key.len(),
             self.size,
             self.compressed,
             self.dex,
@@ -199,13 +214,16 @@ impl fmt::Debug for TreeRow {
 #[derive(Clone)]
 pub enum WorkbenchUpdate {
     /// The session is open: its title (the package and version, or the file
-    /// name), its APK labels, its entry count, and the keys of entries
-    /// outside `classes*.dex` that start with the DEX magic.
+    /// name), its APK labels, its listed entry count, the keys of entries
+    /// outside `classes*.dex` that start with the DEX magic, and how many
+    /// entries were left out of the tree at its row or name-byte cap
+    /// (0 when the tree is whole).
     Opened {
         title: String,
         apks: Vec<String>,
         entries: usize,
         dex_magic: Vec<String>,
+        left_out: usize,
     },
     Tree(Vec<TreeRow>),
     /// A page; only the file's last page is short.
@@ -240,9 +258,10 @@ impl fmt::Debug for WorkbenchUpdate {
                 apks,
                 entries,
                 dex_magic,
+                left_out,
             } => write!(
                 f,
-                "Opened(title: {} bytes, apks: {}, entries: {entries}, dex_magic: {})",
+                "Opened(title: {} bytes, apks: {}, entries: {entries}, dex_magic: {}, left_out: {left_out})",
                 title.len(),
                 apks.len(),
                 dex_magic.len()
@@ -272,9 +291,11 @@ impl fmt::Debug for WorkbenchUpdate {
     }
 }
 
-/// The key of entry `name` of the APK labelled `apk`, for `HexOpen` and
-/// `HexFile::Entry`. Labels never hold a `/`, so the key splits at the
-/// first one.
+/// The key of the entry whose raw name is exactly `name` (UTF-8) in the
+/// APK labelled `apk`, for `HexOpen` and `HexFile::Entry`. Labels never
+/// hold a `/` or a control character, so the key splits at the first `/`.
+/// An entry whose raw name isn't UTF-8 has another key form (its row): take
+/// keys from `TreeRow::key`.
 pub fn entry_key(apk: &str, name: &str) -> String {
     format!("{apk}/{name}")
 }
@@ -284,20 +305,88 @@ pub fn split_entry_key(key: &str) -> Option<(&str, &str)> {
     key.split_once('/')
 }
 
+/// Runs inside an open's blocking job, before its folder is filled
+/// (tests hold an open there).
+#[cfg(test)]
+pub(crate) type OpenHook = Arc<dyn Fn(&CancellationToken) + Send + Sync>;
+
 /// The open sessions, those opening, and whether the app quits.
-#[derive(Default)]
 pub(crate) struct Workbenches {
     inner: Mutex<Inner>,
     next: AtomicU64,
+    open_limit: Mutex<Duration>,
+    #[cfg(test)]
+    open_hook: Mutex<Option<OpenHook>>,
+}
+
+impl Default for Workbenches {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            next: AtomicU64::new(0),
+            open_limit: Mutex::new(OPEN_LIMIT),
+            #[cfg(test)]
+            open_hook: Mutex::default(),
+        }
+    }
+}
+
+/// An open that runs: its cancel, and its folder once made.
+struct Opening {
+    stop: CancellationToken,
+    root: Option<PathBuf>,
 }
 
 #[derive(Default)]
 struct Inner {
     sessions: HashMap<u64, Arc<Session>>,
-    opening: HashSet<u64>,
-    /// Closed while they opened: dropped when the open ends.
+    opening: HashMap<u64, Opening>,
+    /// Closed while they opened: dropped, unanswered, when the open ends.
     closed_early: HashSet<u64>,
     quitting: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn set_open_hook(core: &SharedCore, hook: Option<OpenHook>) {
+    *core
+        .workbenches
+        .open_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_open_limit(core: &SharedCore, limit: Duration) {
+    *core
+        .workbenches
+        .open_limit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = limit;
+}
+
+fn open_limit(core: &SharedCore) -> Duration {
+    *core
+        .workbenches
+        .open_limit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The hook for an open's job (none outside tests).
+#[cfg(test)]
+fn open_hook(core: &SharedCore) -> Option<OpenHook> {
+    core.workbenches
+        .open_hook
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Records the folder of open `id`, for quit to remove if it can't wait.
+fn set_root(core: &SharedCore, id: WorkbenchId, root: &std::path::Path) {
+    if let Some(o) = inner(core).opening.get_mut(&id.0) {
+        o.root = Some(root.to_path_buf());
+    }
 }
 
 fn inner(core: &SharedCore) -> std::sync::MutexGuard<'_, Inner> {
@@ -346,6 +435,38 @@ async fn on_worker<T: Send + 'static>(
             format!("more than {} seconds", limit.as_secs()),
         )),
     }
+}
+
+/// Runs an open's blocking `job`, waiting for it to end whatever happens,
+/// so the open keeps its slot until its folder is gone: at the time limit
+/// or at `stop` (Close or quit) the job is cancelled and awaited (it stops
+/// at its next step), and a session it made anyway is removed.
+async fn run_open_job(
+    core: &SharedCore,
+    stop: &CancellationToken,
+    job: impl FnOnce() -> Result<Session, UserError> + Send + 'static,
+) -> Result<Session, UserError> {
+    let limit = open_limit(core);
+    let mut handle = tokio::task::spawn_blocking(job);
+    let why = tokio::select! {
+        done = &mut handle => {
+            return match done {
+                Ok(r) => r,
+                Err(e) => Err(uerr("The workbench request stopped", "Try again.", e.to_string())),
+            };
+        }
+        _ = tokio::time::sleep(limit) => uerr(
+            "The workbench request took too long",
+            "Try a smaller APK.",
+            format!("more than {} seconds", limit.as_secs()),
+        ),
+        _ = stop.cancelled() => session::closed(),
+    };
+    stop.cancel();
+    if let Ok(Ok(made)) = handle.await {
+        remove_sessions(vec![Arc::new(made)]).await;
+    }
+    Err(why)
 }
 
 /// Handles a command from the UI. Close, CancelSearch and the start of a
@@ -410,7 +531,11 @@ pub(crate) async fn run(core: &SharedCore, cmd: WorkbenchCommand) {
             send(core, id, request, update);
         }
         WorkbenchCommand::HexOpen { id, entry, request } => {
-            let update = match hex_open(core, id, &entry, request).await {
+            let opened = match session(core, id) {
+                Ok(s) => hex_open_on(core, s, id, &entry, request).await,
+                Err(e) => Err(e),
+            };
+            let update = match opened {
                 Ok(u) => u,
                 Err(e) => WorkbenchUpdate::Failed(e),
             };
@@ -431,9 +556,11 @@ pub(crate) async fn run(core: &SharedCore, cmd: WorkbenchCommand) {
     }
 }
 
-/// A new id, counted as opening; refused (with the id for the answer) at
-/// `MAX_WORKBENCHES` or once the app quits.
-fn reserve(core: &SharedCore) -> Result<WorkbenchId, (WorkbenchId, UserError)> {
+/// A new id, counted as opening, with its cancel; refused (with the id for
+/// the answer) at `MAX_WORKBENCHES` or once the app quits.
+fn reserve(
+    core: &SharedCore,
+) -> Result<(WorkbenchId, CancellationToken), (WorkbenchId, UserError)> {
     let id = WorkbenchId(core.workbenches.next.fetch_add(1, Ordering::Relaxed) + 1);
     let mut g = inner(core);
     if g.quitting {
@@ -449,12 +576,20 @@ fn reserve(core: &SharedCore) -> Result<WorkbenchId, (WorkbenchId, UserError)> {
             ),
         ));
     }
-    g.opening.insert(id.0);
-    Ok(id)
+    let stop = CancellationToken::new();
+    g.opening.insert(
+        id.0,
+        Opening {
+            stop: stop.clone(),
+            root: None,
+        },
+    );
+    Ok((id, stop))
 }
 
 /// Ends the open of `id`: the session is kept and announced, or dropped
-/// (its folder removed) when it was closed meanwhile or the app quits.
+/// (its folder removed) when the app quits; an open closed meanwhile is
+/// dropped and answers nothing more.
 async fn finish_open(
     core: &SharedCore,
     id: WorkbenchId,
@@ -471,6 +606,7 @@ async fn finish_open(
                 drop_it = Some(Arc::new(s));
                 None
             }
+            Err(_) if early => None,
             Ok(s) if g.quitting => {
                 drop_it = Some(Arc::new(s));
                 Some(WorkbenchUpdate::Failed(uerr("The app is quitting", "", "")))
@@ -493,18 +629,18 @@ async fn finish_open(
 }
 
 async fn open(core: &SharedCore, source: WorkbenchSource, request: u64) {
-    let id = match reserve(core) {
-        Ok(id) => id,
+    let (id, stop) = match reserve(core) {
+        Ok(r) => r,
         Err((id, e)) => return send(core, id, request, WorkbenchUpdate::Failed(e)),
     };
     let result = match source {
         WorkbenchSource::App { device, package } => {
             match crate::tools::target(core, &device).await {
-                Ok(t) => open_app(core, &t, &package, id, request).await,
+                Ok(t) => open_app(core, &t, &package, id, request, &stop).await,
                 Err(e) => Err(e),
             }
         }
-        WorkbenchSource::File(path) => open_file(core, path, id, request).await,
+        WorkbenchSource::File(path) => open_file(core, path, id, request, &stop).await,
     };
     finish_open(core, id, request, result).await;
 }
@@ -513,11 +649,11 @@ async fn open(core: &SharedCore, source: WorkbenchSource, request: u64) {
 /// bring their own target).
 #[cfg(test)]
 pub(crate) async fn open_app_with(core: &SharedCore, t: &Target, package: &str, request: u64) {
-    let id = match reserve(core) {
-        Ok(id) => id,
+    let (id, stop) = match reserve(core) {
+        Ok(r) => r,
         Err((id, e)) => return send(core, id, request, WorkbenchUpdate::Failed(e)),
     };
-    let result = open_app(core, t, package, id, request).await;
+    let result = open_app(core, t, package, id, request, &stop).await;
     finish_open(core, id, request, result).await;
 }
 
@@ -527,6 +663,7 @@ async fn open_app(
     package: &str,
     id: WorkbenchId,
     request: u64,
+    stop: &CancellationToken,
 ) -> Result<Session, UserError> {
     send(
         core,
@@ -545,7 +682,12 @@ async fn open_app(
         Some(v) => format!("{package} {v}"),
         None => package.to_owned(),
     };
-    let pulled = crate::apkscan::pull_app(core, t, package).await?;
+    // A Close or quit drops the pull, and its folder with it.
+    let pulled = tokio::select! {
+        pulled = crate::apkscan::pull_app(core, t, package) => pulled?,
+        _ = stop.cancelled() => return Err(session::closed()),
+    };
+    set_root(core, id, &pulled.run);
     let mut apks: Vec<SessionApk> = Vec::new();
     for f in pulled.files {
         let base = f.remote.rsplit('/').next().unwrap_or("app.apk");
@@ -556,8 +698,16 @@ async fn open_app(
         });
     }
     let (folder, root) = (pulled.folder, pulled.run);
-    on_worker(OPEN_LIMIT, move || {
-        Session::build(folder, root, title, apks)
+    #[cfg(test)]
+    let hook = open_hook(core);
+    let job_stop = stop.clone();
+    run_open_job(core, stop, move || {
+        #[cfg(test)]
+        if let Some(h) = hook {
+            h(&job_stop);
+        }
+        let caps = session::TreeCaps::DEFAULT;
+        Session::build(folder, root, title, apks, caps, &job_stop)
     })
     .await
 }
@@ -567,6 +717,7 @@ async fn open_file(
     path: PathBuf,
     id: WorkbenchId,
     request: u64,
+    stop: &CancellationToken,
 ) -> Result<Session, UserError> {
     send(
         core,
@@ -593,6 +744,7 @@ async fn open_file(
     )
     .map_err(|e| temp(&e))?;
     let folder = RemoveOnDrop::new(&root);
+    set_root(core, id, &root);
     let apk_dir = root.join(crate::apkscan::PULLED_APK_DIR);
     crate::tools::create_private_dir(&apk_dir).map_err(|e| temp(&e))?;
     let name = path
@@ -602,9 +754,18 @@ async fn open_file(
     let label = session::unique_label(&name, &[]);
     let title = label.clone();
     let dest = apk_dir.join("0.apk");
-    on_worker(OPEN_LIMIT, move || {
-        session::copy_local(&path, &dest, &aemu_platform::free_space)?;
-        Session::build(folder, root, title, vec![SessionApk { label, path: dest }])
+    #[cfg(test)]
+    let hook = open_hook(core);
+    let job_stop = stop.clone();
+    run_open_job(core, stop, move || {
+        #[cfg(test)]
+        if let Some(h) = hook {
+            h(&job_stop);
+        }
+        session::copy_local(&path, &dest, &aemu_platform::free_space, &job_stop)?;
+        let apks = vec![SessionApk { label, path: dest }];
+        let caps = session::TreeCaps::DEFAULT;
+        Session::build(folder, root, title, apks, caps, &job_stop)
     })
     .await
 }
@@ -631,13 +792,15 @@ async fn hex_page(
     })
 }
 
-async fn hex_open(
+/// `HexOpen` on session `s` (which may have been closed since it was
+/// looked up: then nothing starts).
+async fn hex_open_on(
     core: &SharedCore,
+    s: Arc<Session>,
     id: WorkbenchId,
     entry: &str,
     request: u64,
 ) -> Result<WorkbenchUpdate, UserError> {
-    let s = session(core, id)?;
     let row = s
         .find_entry(entry)
         .ok_or_else(|| uerr("That entry isn't in this APK", "", ""))?;
@@ -649,12 +812,8 @@ async fn hex_open(
     if let Some(size) = s.inflated_size(row) {
         return Ok(ready(size));
     }
-    if s.row(row).is_some_and(|r| r.size > MAX_HEX_ENTRY) {
-        return Err(uerr(
-            "The entry is larger than 1 GiB",
-            "Pull the app and look at this entry with another tool.",
-            "",
-        ));
+    if s.row_size(row).is_some_and(|size| size > MAX_HEX_ENTRY) {
+        return Err(hex::too_large());
     }
     send(
         core,
@@ -668,7 +827,9 @@ async fn hex_open(
         .ok_or_else(|| uerr("That entry isn't in this APK", "", ""))?;
     let dest = s.entry_path(row);
     let stop = Arc::new(AtomicBool::new(false));
-    *s.inflating.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&stop));
+    if !s.register_inflate(Some(Arc::clone(&stop))) {
+        return Err(session::closed());
+    }
     let flag = Arc::clone(&stop);
     let mut job = tokio::task::spawn_blocking(move || {
         hex::inflate_entry(
@@ -699,7 +860,7 @@ async fn hex_open(
             ))
         }
     };
-    *s.inflating.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    s.register_inflate(None);
     let size = result?;
     s.inflated
         .lock()
@@ -708,10 +869,9 @@ async fn hex_open(
     Ok(ready(size))
 }
 
-/// Gives workbench `id` a fresh search cancel flag, stopping its previous
-/// search; `None` when it isn't open.
-pub(crate) fn begin_search(core: &SharedCore, id: WorkbenchId) -> Option<Arc<AtomicBool>> {
-    let s = session(core, id).ok()?;
+/// Gives session `s` a fresh search cancel flag, stopping its previous
+/// search. It can't fail: the caller already holds the session.
+pub(crate) fn begin_search(s: &Session) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let old = s
         .search
@@ -721,7 +881,7 @@ pub(crate) fn begin_search(core: &SharedCore, id: WorkbenchId) -> Option<Arc<Ato
     if let Some(old) = old {
         old.store(true, Ordering::SeqCst);
     }
-    Some(flag)
+    flag
 }
 
 fn cancel_search(core: &SharedCore, id: WorkbenchId) {
@@ -757,7 +917,7 @@ fn start_search(
     if let Some(problem) = needle_problem(&needle) {
         return refuse(uerr(problem, "Change the search text.", ""));
     }
-    let flag = begin_search(core, id)?;
+    let flag = begin_search(&s);
     let core = core.clone();
     Some(async move {
         let c = core.clone();
@@ -788,10 +948,11 @@ fn start_search(
 }
 
 /// Takes workbench `id` out of the open ones and stops what it runs; one
-/// still opening is dropped when its open ends.
+/// still opening is cancelled, and dropped (unanswered) when its open ends.
 fn detach(core: &SharedCore, id: WorkbenchId) -> Option<Arc<Session>> {
     let mut g = inner(core);
-    if g.opening.contains(&id.0) {
+    if let Some(o) = g.opening.get(&id.0) {
+        o.stop.cancel();
         g.closed_early.insert(id.0);
         return None;
     }
@@ -818,12 +979,43 @@ async fn remove_sessions(sessions: Vec<Arc<Session>>) {
 }
 
 /// At quit: no new session opens, and every open one is stopped and its
-/// folder removed.
+/// folder removed. Opens still running are cancelled and waited for up to
+/// `QUIT_WAIT`; the folders of any still running after that are removed
+/// here (the start-up sweep stays the backstop).
 pub(crate) async fn quit(core: &SharedCore) {
+    quit_with(core, QUIT_WAIT).await;
+}
+
+/// [`quit`] with its own wait.
+pub(crate) async fn quit_with(core: &SharedCore, wait: Duration) {
     let all: Vec<Arc<Session>> = {
         let mut g = inner(core);
         g.quitting = true;
+        for o in g.opening.values() {
+            o.stop.cancel();
+        }
         g.sessions.drain().map(|(_, s)| s).collect()
     };
     remove_sessions(all).await;
+    let until = tokio::time::Instant::now() + wait;
+    while !inner(core).opening.is_empty() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left: Vec<PathBuf> = inner(core)
+        .opening
+        .values()
+        .filter_map(|o| o.root.clone())
+        .collect();
+    if !left.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for root in left {
+                if let Err(e) = std::fs::remove_dir_all(&root)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(error = %e, "could not remove a workbench folder");
+                }
+            }
+        })
+        .await;
+    }
 }

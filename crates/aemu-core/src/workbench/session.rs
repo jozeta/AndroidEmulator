@@ -3,11 +3,14 @@
 //! (`entries/e-<index>.bin`), and the file tree read once at open.
 //!
 //! Entry names are hostile text: they are shown and matched, never used as
-//! host paths. The folder goes when the session is dropped (and Close and
-//! quit remove it at once).
+//! host paths. An entry is found by its exact raw name (or, for a raw name
+//! that isn't UTF-8, by its row), never by the lossy text shown. The tree
+//! is capped in rows and in name bytes. The folder goes when the session is
+//! dropped (and Close and quit remove it at once); a closed session starts
+//! no new inflate.
 #![deny(clippy::indexing_slicing)]
 
-use super::{TreeRow, entry_key, split_entry_key};
+use super::{TreeRow, entry_key};
 use crate::hexdata::HexFile;
 use crate::state::uerr;
 use crate::tools::RemoveOnDrop;
@@ -16,19 +19,55 @@ use aemu_platform::{MIN_FREE_DISK, create_private_file};
 use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 /// The folder in a session's folder that holds the inflated entries.
 pub(crate) const ENTRIES_DIR: &str = "entries";
 /// The most entries whose first bytes are read for the DEX magic at open.
 pub(crate) const MAX_MAGIC_CHECKS: usize = 200_000;
+/// How many entries are read between two looks at the open's cancel.
+const CANCEL_EVERY: usize = 4096;
+/// The piece size a local file is copied in.
+const COPY_PIECE: usize = 1 << 20;
+
+/// What one session's tree may hold: rows, and bytes of entry names. The
+/// entries past either are left out (counted in `Opened`'s `left_out`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TreeCaps {
+    pub(crate) rows: usize,
+    pub(crate) name_bytes: usize,
+}
+
+impl TreeCaps {
+    /// 1 000 000 rows and 128 MiB of names: with the fixed part of each row
+    /// (about 48 bytes), a session's tree stays under about 180 MiB.
+    pub(crate) const DEFAULT: TreeCaps = TreeCaps {
+        rows: 1_000_000,
+        name_bytes: 128 << 20,
+    };
+}
 
 /// One APK of a session: the label shown and used in [`HexFile::Apk`], and
 /// its copy in the session folder.
 pub(crate) struct SessionApk {
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+}
+
+/// One tree row, kept compact: the label is filled in when it is asked.
+struct Row {
+    apk: u32,
+    entry: u32,
+    /// The name as shown (lossy when the raw name isn't UTF-8).
+    name: Box<str>,
+    size: u64,
+    compressed: u64,
+    dex: bool,
+    odd: bool,
+    /// The raw name is valid UTF-8, so `name` is exactly it.
+    utf8: bool,
 }
 
 /// An open workbench.
@@ -38,16 +77,17 @@ pub(crate) struct Session {
     pub(crate) root: PathBuf,
     title: String,
     apks: Vec<SessionApk>,
-    rows: Vec<TreeRow>,
-    /// Per row: its APK and its index in that APK's directory.
-    places: Vec<(usize, usize)>,
+    rows: Vec<Row>,
+    left_out: usize,
     dex_magic: Vec<String>,
+    /// Closed (Close or quit): no inflate starts any more.
+    closed: AtomicBool,
     /// Rows inflated so far, with their size.
     pub(crate) inflated: Mutex<HashMap<usize, u64>>,
     /// One inflate at a time, so each entry is inflated once.
     pub(crate) inflate_turn: tokio::sync::Mutex<()>,
     /// The cancel flag of the inflate that runs.
-    pub(crate) inflating: Mutex<Option<Arc<AtomicBool>>>,
+    inflating: Mutex<Option<Arc<AtomicBool>>>,
     /// The cancel flag of this workbench's search (one at a time).
     pub(crate) search: Mutex<Option<Arc<AtomicBool>>>,
 }
@@ -72,6 +112,11 @@ pub(crate) fn too_big() -> UserError {
     )
 }
 
+/// The answer of an open, a copy or an inflate stopped by Close or quit.
+pub(crate) fn closed() -> UserError {
+    uerr("The workbench was closed", "", "")
+}
+
 fn copy_failed(e: &std::io::Error) -> UserError {
     uerr(
         "Couldn't copy the APK",
@@ -80,17 +125,19 @@ fn copy_failed(e: &std::io::Error) -> UserError {
     )
 }
 
-/// Copies the local file `src` into the new owner-only file `dest`, never
-/// reading more than `MAX_APK_BYTES` (one more byte is refused), and only
-/// with its size plus `MIN_FREE_DISK` free. A FIFO or a folder is refused
-/// before it is opened. Blocking.
+/// Copies the local file `src` into the new owner-only file `dest` in
+/// pieces, looking at `stop` between them, never reading more than
+/// `MAX_APK_BYTES` (one more byte is refused), and only with its size plus
+/// `MIN_FREE_DISK` free. The file is opened first (non-blocking on Unix, so
+/// a FIFO can't hang it) and refused unless that handle is a plain file.
+/// Blocking.
 pub(crate) fn copy_local(
     src: &Path,
     dest: &Path,
     free: super::hex::FreeSpace<'_>,
+    stop: &CancellationToken,
 ) -> Result<(), UserError> {
-    use std::io::Read;
-    let not_file = || uerr("That isn't a file", "Choose an APK file.", "");
+    use std::io::{Read, Write};
     let unreadable = |e: &std::io::Error| {
         uerr(
             "Couldn't read that file",
@@ -98,9 +145,17 @@ pub(crate) fn copy_local(
             e.to_string(),
         )
     };
-    let meta = std::fs::metadata(src).map_err(|e| unreadable(&e))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = options.open(src).map_err(|e| unreadable(&e))?;
+    let meta = f.metadata().map_err(|e| unreadable(&e))?;
     if !meta.is_file() {
-        return Err(not_file());
+        return Err(uerr("That isn't a file", "Choose an APK file.", ""));
     }
     if meta.len() > MAX_APK_BYTES {
         return Err(too_big());
@@ -123,23 +178,43 @@ pub(crate) fn copy_local(
             ));
         }
     }
-    let f = std::fs::File::open(src).map_err(|e| unreadable(&e))?;
-    if !f.metadata().map_err(|e| unreadable(&e))?.is_file() {
-        return Err(not_file());
-    }
     let mut out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
-    let n = std::io::copy(&mut f.take(MAX_APK_BYTES + 1), &mut out).map_err(|e| copy_failed(&e))?;
-    if n > MAX_APK_BYTES {
-        return Err(too_big());
+    let mut src = f.take(MAX_APK_BYTES + 1);
+    let mut buf = vec![0u8; COPY_PIECE];
+    let mut total = 0u64;
+    loop {
+        if stop.is_cancelled() {
+            return Err(closed());
+        }
+        let n = match src.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(unreadable(&e)),
+        };
+        let Some(piece) = buf.get(..n).filter(|p| !p.is_empty()) else {
+            break;
+        };
+        total = total.saturating_add(n as u64);
+        if total > MAX_APK_BYTES {
+            return Err(too_big());
+        }
+        out.write_all(piece).map_err(|e| copy_failed(&e))?;
     }
     Ok(())
 }
 
-/// `label` made unique among `taken` and free of path separators.
+/// `label` made unique among `taken`, with no path separator and no
+/// control character (so an entry key splits unambiguously).
 pub(crate) fn unique_label(label: &str, taken: &[SessionApk]) -> String {
     let clean: String = label
         .chars()
-        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let clean = if clean.is_empty() {
         "file.apk".to_string()
@@ -155,25 +230,64 @@ pub(crate) fn unique_label(label: &str, taken: &[SessionApk]) -> String {
     candidate
 }
 
+/// The key of a row whose raw name isn't UTF-8: `<label>\0#<row>`. Labels
+/// hold neither `/` nor control characters, so whichever of `/` and NUL
+/// comes first tells the two key forms apart.
+fn row_key(label: &str, row: usize) -> String {
+    format!("{label}\0#{row}")
+}
+
 impl Session {
-    /// Opens each of `apks` (copies inside `root`, which `folder` removes)
-    /// and reads the tree: names, sizes, odd names, and the DEX magic of
-    /// each entry large enough to hold one (at most `MAX_MAGIC_CHECKS`).
-    /// Blocking.
+    /// Opens each of `apks` (copies inside `root`, which `folder` removes),
+    /// makes the owner-only `entries/` folder, and reads the tree: names,
+    /// sizes, odd names, and the DEX magic of each entry large enough to
+    /// hold one (at most `MAX_MAGIC_CHECKS`), up to `caps`. Stops at
+    /// `stop`. Blocking.
     pub(crate) fn build(
         folder: RemoveOnDrop,
         root: PathBuf,
         title: String,
         apks: Vec<SessionApk>,
+        caps: TreeCaps,
+        stop: &CancellationToken,
     ) -> Result<Session, UserError> {
-        let mut rows = Vec::new();
-        let mut places = Vec::new();
+        crate::tools::create_private_dir(&root.join(ENTRIES_DIR)).map_err(|e| {
+            uerr(
+                "Couldn't make a temporary folder",
+                "Check that the disk has free space and try again.",
+                e.to_string(),
+            )
+        })?;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut name_bytes = 0usize;
+        let mut left_out = 0usize;
         let mut dex_magic = Vec::new();
         let mut checks = 0usize;
         for (a, apk) in apks.iter().enumerate() {
+            if stop.is_cancelled() {
+                return Err(closed());
+            }
             let opened = aemu_apk::open_apk(&apk.path).map_err(|e| apk_error(&e))?;
             let odd = opened.odd_entries();
             for (i, e) in opened.entries().iter().enumerate() {
+                if i % CANCEL_EVERY == 0 && stop.is_cancelled() {
+                    return Err(closed());
+                }
+                let fits = left_out == 0
+                    && rows.len() < caps.rows
+                    && name_bytes.saturating_add(e.name.len()) <= caps.name_bytes;
+                if !fits {
+                    left_out += 1;
+                    continue;
+                }
+                name_bytes += e.name.len();
+                let (Ok(apk_no), Ok(entry_no)) = (u32::try_from(a), u32::try_from(i)) else {
+                    left_out += 1;
+                    continue;
+                };
+                let utf8 = opened
+                    .raw_name(i)
+                    .is_some_and(|raw| std::str::from_utf8(raw).is_ok());
                 let named = aemu_apk::is_dex_name(&e.name);
                 let magic = e.size >= 8 && checks < MAX_MAGIC_CHECKS && {
                     checks += 1;
@@ -181,33 +295,54 @@ impl Session {
                         .entry_head(i, 8)
                         .is_ok_and(|h| aemu_apk::has_dex_magic(&h))
                 };
-                if magic && !named {
-                    dex_magic.push(entry_key(&apk.label, &e.name));
-                }
-                rows.push(TreeRow {
-                    apk: apk.label.clone(),
-                    name: e.name.clone(),
+                let row = Row {
+                    apk: apk_no,
+                    entry: entry_no,
+                    name: e.name.clone().into_boxed_str(),
                     size: e.size,
                     compressed: e.compressed,
                     dex: named || magic,
                     odd: odd.get(i).copied().unwrap_or(true),
-                });
-                places.push((a, i));
+                    utf8,
+                };
+                if magic && !named {
+                    dex_magic.push(Self::key(&apk.label, &row, rows.len()));
+                }
+                rows.push(row);
             }
         }
+        rows.shrink_to_fit();
         Ok(Session {
             _folder: folder,
             root,
             title,
             apks,
             rows,
-            places,
+            left_out,
             dex_magic,
+            closed: AtomicBool::new(false),
             inflated: Mutex::default(),
             inflate_turn: tokio::sync::Mutex::new(()),
             inflating: Mutex::default(),
             search: Mutex::default(),
         })
+    }
+
+    /// The exact key of row number `n`: by name when the raw name is UTF-8,
+    /// by row otherwise.
+    fn key(label: &str, row: &Row, n: usize) -> String {
+        if row.utf8 {
+            entry_key(label, &row.name)
+        } else {
+            row_key(label, n)
+        }
+    }
+
+    fn label(&self, row: &Row) -> &str {
+        usize::try_from(row.apk)
+            .ok()
+            .and_then(|a| self.apks.get(a))
+            .map_or("", |a| a.label.as_str())
     }
 
     pub(crate) fn opened(&self) -> super::WorkbenchUpdate {
@@ -216,6 +351,7 @@ impl Session {
             apks: self.apks.iter().map(|a| a.label.clone()).collect(),
             entries: self.rows.len(),
             dex_magic: self.dex_magic.clone(),
+            left_out: self.left_out,
         }
     }
 
@@ -223,26 +359,53 @@ impl Session {
     /// end.
     pub(crate) fn tree(&self, from: usize, n: usize) -> Vec<TreeRow> {
         let n = n.min(super::MAX_TREE_ROWS);
-        self.rows.iter().skip(from).take(n).cloned().collect()
-    }
-
-    /// The row of entry `key` (`entry_key(apk, name)`): the first entry of
-    /// that APK shown with that name.
-    pub(crate) fn find_entry(&self, key: &str) -> Option<usize> {
-        let (apk, name) = split_entry_key(key)?;
         self.rows
             .iter()
-            .position(|r| r.apk == apk && r.name == name)
+            .enumerate()
+            .skip(from)
+            .take(n)
+            .map(|(i, r)| {
+                let label = self.label(r);
+                TreeRow {
+                    apk: label.to_owned(),
+                    name: r.name.to_string(),
+                    key: Self::key(label, r, i),
+                    size: r.size,
+                    compressed: r.compressed,
+                    dex: r.dex,
+                    odd: r.odd,
+                }
+            })
+            .collect()
     }
 
-    pub(crate) fn row(&self, row: usize) -> Option<&TreeRow> {
-        self.rows.get(row)
+    /// The row of entry `key` (a [`TreeRow::key`]): by exact raw name, or
+    /// by row for a raw name that isn't UTF-8. The text shown for such a
+    /// name finds nothing.
+    pub(crate) fn find_entry(&self, key: &str) -> Option<usize> {
+        let cut = key.find(['/', '\0'])?;
+        let (label, rest) = key.split_at(cut);
+        if let Some(name) = rest.strip_prefix('/') {
+            return self
+                .rows
+                .iter()
+                .position(|r| r.utf8 && self.label(r) == label && *r.name == *name);
+        }
+        let n: usize = rest.strip_prefix("\0#")?.parse().ok()?;
+        let r = self.rows.get(n)?;
+        (!r.utf8 && self.label(r) == label).then_some(n)
+    }
+
+    /// The stated size of `row`.
+    pub(crate) fn row_size(&self, row: usize) -> Option<u64> {
+        self.rows.get(row).map(|r| r.size)
     }
 
     /// The APK copy of `row` and the entry's index in it.
     pub(crate) fn place(&self, row: usize) -> Option<(&Path, usize)> {
-        let (a, i) = *self.places.get(row)?;
-        Some((self.apks.get(a)?.path.as_path(), i))
+        let r = self.rows.get(row)?;
+        let apk = self.apks.get(usize::try_from(r.apk).ok()?)?;
+        Some((apk.path.as_path(), usize::try_from(r.entry).ok()?))
     }
 
     /// Where `row` is (or will be) inflated: `entries/e-<row>.bin`.
@@ -286,11 +449,26 @@ impl Session {
         }
     }
 
-    /// Stops the search and the inflate that run.
+    /// Makes `flag` the running inflate's cancel flag, unless the session
+    /// is closed (then `false`, and nothing may start). Checked and set
+    /// under the same lock `stop_all` takes after closing, so an inflate
+    /// either sees the close or is stopped by it.
+    pub(crate) fn register_inflate(&self, flag: Option<Arc<AtomicBool>>) -> bool {
+        let mut slot = self.inflating.lock().unwrap_or_else(|e| e.into_inner());
+        if flag.is_some() && self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        *slot = flag;
+        true
+    }
+
+    /// Closes the session: no inflate starts any more, and the search and
+    /// the inflate that run are stopped.
     pub(crate) fn stop_all(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         for slot in [&self.search, &self.inflating] {
             if let Some(flag) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
             }
         }
     }

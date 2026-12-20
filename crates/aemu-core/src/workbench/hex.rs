@@ -12,7 +12,7 @@ use super::{MAX_HEX_ENTRY, WorkbenchUpdate};
 use crate::hexdata::{HexNeedle, MAX_HEX_HITS, NeedleScan, needle_problem};
 use crate::state::uerr;
 use crate::tools::{HEX_PAGE, RemoveOnDrop};
-use aemu_platform::{MIN_FREE_DISK, create_private_file, ensure_private_dir};
+use aemu_platform::{MIN_FREE_DISK, create_private_file};
 use aemu_sdk::UserError;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -61,7 +61,7 @@ pub(crate) fn read_page(path: &Path, page: u64) -> Result<(Vec<u8>, u64), UserEr
     Ok((buf, total))
 }
 
-fn too_large() -> UserError {
+pub(crate) fn too_large() -> UserError {
     uerr(
         "The entry is larger than 1 GiB",
         "Pull the app and look at this entry with another tool.",
@@ -86,7 +86,7 @@ fn free_unknown(e: &io::Error) -> UserError {
 }
 
 fn stopped() -> UserError {
-    uerr("The workbench was closed", "", "")
+    super::session::closed()
 }
 
 /// Whether `dir`'s volume has `more` bytes free on top of `MIN_FREE_DISK`.
@@ -147,7 +147,8 @@ impl<W: Write> Write for Guarded<'_, W> {
 }
 
 /// Inflates entry `index` of the APK at `apk` into the new owner-only file
-/// `dest` (its folder made owner-only), streamed: refused over
+/// `dest`, whose folder must already exist (it is never made here),
+/// streamed: refused over
 /// `MAX_HEX_ENTRY` (stated) and unless its stated size plus `MIN_FREE_DISK`
 /// is free; stopped when the free space falls under `MIN_FREE_DISK` (looked
 /// at every `check_every` bytes), at `cancel`, and past the stated size.
@@ -178,9 +179,22 @@ pub(crate) fn inflate_entry(
     let dir = dest
         .parent()
         .ok_or_else(|| read_failed(&io::Error::other("no folder")))?;
-    ensure_private_dir(dir).map_err(|e| read_failed(&e))?;
+    // The session made `entries/`; it is never made here, so an inflate
+    // racing a Close can't bring the removed folder back.
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(read_failed(&io::Error::other("not a plain folder"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(stopped()),
+        Err(e) => return Err(read_failed(&e)),
+    }
     check_room(free, dir, stated)?;
-    let file = create_private_file(dest).map_err(|e| read_failed(&e))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let file = create_private_file(dest).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => stopped(),
+        _ => read_failed(&e),
+    })?;
     // Declared before the writer, so the file is closed before it goes.
     let mut guard = RemoveOnDrop::new(dest);
     let mut w = Guarded {

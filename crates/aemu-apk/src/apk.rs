@@ -370,6 +370,12 @@ impl Apk {
         Ok(out)
     }
 
+    /// The exact name bytes of the entry at `index`, as its directory
+    /// record holds them ([`ApkEntry::name`] is a lossy reading of these).
+    pub fn raw_name(&self, index: usize) -> Option<&[u8]> {
+        self.raw_names.get(index).map(|b| &b[..])
+    }
+
     /// For each entry, in [`Apk::entries`] order, whether its name is odd
     /// (as [`PackageFacts::odd_names`] counts them).
     pub fn odd_entries(&self) -> Vec<bool> {
@@ -1620,6 +1626,21 @@ mod tests {
             matches!(e, ApkError::Io(ref m) if m.contains("disk full")),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn raw_name_is_the_directory_bytes() {
+        let mut zip = zip_bytes(&[("tA", b"1", STORED), ("ok", b"2", STORED)]);
+        for i in 0..zip.len() - 1 {
+            if &zip[i..i + 2] == b"tA" {
+                zip[i + 1] = 0xff;
+            }
+        }
+        let (_w, apk) = open(&zip);
+        let apk = apk.unwrap();
+        assert_eq!(apk.raw_name(0), Some(&[b't', 0xff][..]));
+        assert_eq!(apk.raw_name(1), Some(&b"ok"[..]));
+        assert_eq!(apk.raw_name(2), None);
     }
 
     #[test]
