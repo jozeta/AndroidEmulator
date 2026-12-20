@@ -27,7 +27,10 @@
 //! unknown. `string_resources` and `named_values` decode them on request
 //! and walk every type chunk's entry table once (no lookups), reading each
 //! entry's key (a full entry's `u32` at offset 4, a compact entry's `u16`),
-//! within a count, a text cap and a work limit.
+//! within a count, a text cap and a work limit. `string_resources` also
+//! reads bag (map) entries' items (`ResTable_map`: a name and a
+//! `Res_value`), each checked against the chunk's end, at most
+//! `MAX_BAG_ITEMS` per bag.
 
 use std::collections::{HashMap, HashSet};
 
@@ -509,40 +512,132 @@ const TYPE_ATTRIBUTE: u8 = 0x02;
 const TYPE_FLOAT: u8 = 0x04;
 const TYPE_DIMENSION: u8 = 0x05;
 const TYPE_FRACTION: u8 = 0x06;
+const TYPE_DYNAMIC_REFERENCE: u8 = 0x07;
+const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08;
 const TYPE_FIRST_COLOR: u8 = 0x1c;
 const TYPE_LAST_COLOR: u8 = 0x1f;
 /// `Res_value::DATA_NULL_EMPTY`: `@empty`.
 const DATA_NULL_EMPTY: u32 = 1;
 
-/// One value of a string resource (`@string/<name>`) in some configuration.
-/// `name` is the entry's key from the package's key pool, `None` when the
-/// key can't be read (then [`ResString::label`] shows the id). The texts
-/// come from the APK: display cleans them.
+/// One string value of a resource in some configuration (decision 15 as
+/// amended: every type, plain entries and bag items alike). `type_name` is
+/// the type pool's name (`string`, `array`, `plurals`, `style` …) and
+/// `name` the entry's key from the key pool, each `None` when it can't be
+/// read; `item` is a bag item's name (`2` for an array index, `one` for a
+/// plural quantity, the attribute id in hex for a style item), `None` for a
+/// plain entry. The texts come from the APK: display cleans them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResString {
     pub id: u32,
+    pub type_name: Option<String>,
     pub name: Option<String>,
+    pub item: Option<String>,
     pub value: String,
 }
+
+/// Most items read from one bag (map) entry; past it the listing is marked
+/// cut.
+pub const MAX_BAG_ITEMS: usize = 65_536;
 
 impl std::fmt::Debug for ResString {
     // Lengths only: values can be secrets.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResString")
             .field("id", &format_args!("{:#010x}", self.id))
+            .field("type_len", &self.type_name.as_ref().map(String::len))
             .field("name_len", &self.name.as_ref().map(String::len))
+            .field("item_len", &self.item.as_ref().map(String::len))
             .field("value_len", &self.value.len())
             .finish()
     }
 }
 
 impl ResString {
-    /// `@string/<name>`, or `@0x7f0c0001` when the name is unknown.
+    /// `@<type>/<name>`, or `@0x7f0c0001` when either name is unknown,
+    /// then `[<item>]` for a bag item: `@string/app_name`,
+    /// `@array/pins[2]`, `@plurals/songs[one]`.
     pub fn label(&self) -> String {
-        match &self.name {
-            Some(name) => format!("@string/{name}"),
-            None => format!("@{:#010x}", self.id),
+        let mut out = match (&self.type_name, &self.name) {
+            (Some(t), Some(name)) => format!("@{t}/{name}"),
+            _ => format!("@{:#010x}", self.id),
+        };
+        if let Some(item) = &self.item {
+            out.push('[');
+            out.push_str(item);
+            out.push(']');
         }
+        out
+    }
+}
+
+/// The id and names of the entry being listed.
+struct Named<'p> {
+    id: u32,
+    type_name: Option<&'p str>,
+    name: Option<&'p str>,
+}
+
+/// `string_resources`' state: what is kept, the dedup set, the caps.
+struct Listing<'t> {
+    table: &'t ResourceTable,
+    work: Work,
+    /// (id, bag item name or none, value text) already listed.
+    seen: HashSet<(u32, Option<u32>, &'t str)>,
+    out: Vec<ResString>,
+    kept: usize,
+    max: usize,
+}
+
+impl Listing<'_> {
+    /// Lists global-pool string `data` as `entry`'s value (or its bag item
+    /// `item`), once per (id, item, text). False when a cap or the work
+    /// limit stops the listing.
+    fn add(&mut self, entry: &Named<'_>, item: Option<u32>, data: u32) -> bool {
+        let Some(value) = self.table.strings.get(data) else {
+            return true;
+        };
+        if !self.work.charge(value.len()) {
+            return false;
+        }
+        if self.seen.contains(&(entry.id, item, value)) {
+            return true;
+        }
+        let item_text = item.map(item_label);
+        let cost = value
+            .len()
+            .saturating_add(entry.name.map_or(0, str::len))
+            .saturating_add(entry.type_name.map_or(0, str::len))
+            .saturating_add(item_text.as_ref().map_or(0, String::len));
+        if self.out.len() >= self.max || self.kept.saturating_add(cost) > MAX_RES_TEXT {
+            return false;
+        }
+        self.kept += cost;
+        self.seen.insert((entry.id, item, value));
+        self.out.push(ResString {
+            id: entry.id,
+            type_name: entry.type_name.map(str::to_string),
+            name: entry.name.map(str::to_string),
+            item: item_text,
+            value: value.to_string(),
+        });
+        true
+    }
+}
+
+/// A bag item's name as `ResString::item` shows it: an array index
+/// (`Res_MAKEARRAY`), a plural quantity (`ResTable_map::ATTR_OTHER` …
+/// `ATTR_MANY`), else the attribute id in hex (style items).
+fn item_label(name: u32) -> String {
+    const ARRAY: u32 = 0x0200_0000;
+    match name {
+        0x0100_0004 => "other".to_string(),
+        0x0100_0005 => "zero".to_string(),
+        0x0100_0006 => "one".to_string(),
+        0x0100_0007 => "two".to_string(),
+        0x0100_0008 => "few".to_string(),
+        0x0100_0009 => "many".to_string(),
+        n if n & 0xFFFF_0000 == ARRAY => (n & 0xFFFF).to_string(),
+        n => format!("{n:#010x}"),
     }
 }
 
@@ -561,58 +656,67 @@ impl Work {
 }
 
 impl ResourceTable {
-    /// Every value of every string resource (entries of the type the type
-    /// pool names `string`, whose value is a string), each distinct value
-    /// of an id once, ordered by id and then by configuration in file
-    /// order; at most `max`. References aren't listed (their target is).
-    /// The flag is true when the list was cut: by `max`, by the text cap or
-    /// by the work limit.
+    /// Every string value of every resource, in every type (decision 15 as
+    /// amended in fix round 1; not only `@string`): a plain entry whose
+    /// value is a string, and every string item of a bag (`string-array`,
+    /// `plurals`, `array`, `style` …), at most `MAX_BAG_ITEMS` items per
+    /// bag. Each distinct (id, item, text) once, ordered by id, then by
+    /// configuration in file order, then by item. References aren't listed
+    /// (their target is). At most `max`. The flag is true when the list was
+    /// cut: by `max`, a bag past `MAX_BAG_ITEMS`, the text cap or the work
+    /// limit.
     pub fn string_resources(&self, max: usize) -> (Vec<ResString>, bool) {
         let pools = self.name_pools();
         let r = Reader::new(&self.bytes, "resource entry");
-        let mut work = self.work();
-        let mut seen: HashSet<(u32, &str)> = HashSet::new();
-        let mut out = Vec::new();
-        let mut kept = 0usize;
+        let mut list = Listing {
+            table: self,
+            work: self.work(),
+            seen: HashSet::new(),
+            out: Vec::new(),
+            kept: 0,
+            max,
+        };
+        let mut cut = false;
         for (key, c) in self.chunks_in_order() {
-            let Some(names) = pools.get(c.package) else {
-                continue;
-            };
-            if names.type_name(c.own) != Some("string") {
-                continue;
-            }
+            let names = pools.get(c.package);
+            let type_name = names.and_then(|n| n.type_name(c.own));
             for (index, at) in slots(r, c) {
-                if !work.charge(1) {
-                    return (sorted(out), true);
+                if !list.work.charge(1) {
+                    return (sorted(list.out), true);
                 }
-                let Some((TYPE_STRING, data)) = entry_value(&r, c, at) else {
-                    continue;
-                };
-                let Some(value) = self.strings.get(data) else {
-                    continue;
-                };
                 let id = (u32::from(key) << 16) | u32::from(index);
-                if !work.charge(value.len()) {
-                    return (sorted(out), true);
-                }
-                if seen.contains(&(id, value)) {
+                let entry = Named {
+                    id,
+                    type_name,
+                    name: entry_key(&r, c, at).and_then(|k| names?.key_name(k)),
+                };
+                if let Some((kind, data)) = entry_value(&r, c, at) {
+                    if kind == TYPE_STRING && !list.add(&entry, None, data) {
+                        return (sorted(list.out), true);
+                    }
                     continue;
                 }
-                let name = entry_key(&r, c, at).and_then(|k| names.key_name(k));
-                let cost = value.len().saturating_add(name.map_or(0, str::len));
-                if out.len() >= max || kept.saturating_add(cost) > MAX_RES_TEXT {
-                    return (sorted(out), true);
+                let Some((first, count)) = bag_items(&r, c, at) else {
+                    continue;
+                };
+                if count as usize > MAX_BAG_ITEMS {
+                    cut = true;
                 }
-                kept += cost;
-                seen.insert((id, value));
-                out.push(ResString {
-                    id,
-                    name: name.map(str::to_string),
-                    value: value.to_string(),
-                });
+                for i in 0..(count as usize).min(MAX_BAG_ITEMS) {
+                    if !list.work.charge(1) {
+                        return (sorted(list.out), true);
+                    }
+                    let Some((name, kind, data)) = bag_item(&r, c, first, i) else {
+                        // Past the chunk: the rest of a lying count.
+                        break;
+                    };
+                    if kind == TYPE_STRING && !list.add(&entry, Some(name), data) {
+                        return (sorted(list.out), true);
+                    }
+                }
             }
         }
-        (sorted(out), false)
+        (sorted(list.out), cut)
     }
 
     /// Every entry of every type, for the Resources tab: (id, `type/key`
@@ -682,7 +786,8 @@ impl ResourceTable {
             TYPE_NULL => "@null".to_string(),
             TYPE_REFERENCE if data == 0 => "@null".to_string(),
             TYPE_REFERENCE => format!("@{data:#010x}"),
-            TYPE_ATTRIBUTE => format!("?{data:#010x}"),
+            TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => format!("?{data:#010x}"),
+            TYPE_DYNAMIC_REFERENCE => format!("@{data:#010x}"),
             TYPE_FLOAT => f32::from_bits(data).to_string(),
             TYPE_INT_DEC => (data as i32).to_string(),
             TYPE_INT_HEX => format!("{data:#x}"),
@@ -787,6 +892,48 @@ fn entry_key(r: &Reader<'_>, c: &TypeChunk, at: usize) -> Option<u32> {
         return None;
     }
     e.u32().ok()
+}
+
+/// `ResTable_map_entry` (the entry header plus `parent` and `count`) and
+/// one `ResTable_map` (`name`, then a `Res_value`).
+const MAP_ENTRY_HEADER: usize = 16;
+const MAP_ITEM: usize = 12;
+
+/// A map entry's items: where the first starts (after the entry's `size`
+/// bytes) and how many it claims. The claim is not trusted: `bag_item`
+/// checks each item against the chunk's end.
+fn bag_items(r: &Reader<'_>, c: &TypeChunk, at: usize) -> Option<(usize, u32)> {
+    if !entry_is_map(r, c, at) || at.checked_add(MAP_ENTRY_HEADER)? > c.end {
+        return None;
+    }
+    let mut e = r.at(at).ok()?;
+    let size = usize::from(e.u16().ok()?);
+    if size < MAP_ENTRY_HEADER {
+        return None;
+    }
+    let count = r.at(at.checked_add(12)?).ok()?.u32().ok()?;
+    Some((at.checked_add(size)?, count))
+}
+
+/// Item `i` of the bag whose items start at `first`: (name, data type,
+/// data); `None` past the chunk. An item whose `Res_value` size is too
+/// small reads as type 0 (never a string).
+fn bag_item(r: &Reader<'_>, c: &TypeChunk, first: usize, i: usize) -> Option<(u32, u8, u32)> {
+    let at = first.checked_add(i.checked_mul(MAP_ITEM)?)?;
+    if at.checked_add(MAP_ITEM)? > c.end {
+        return None;
+    }
+    let mut m = r.at(at).ok()?;
+    let name = m.u32().ok()?;
+    let size = usize::from(m.u16().ok()?);
+    let _res0 = m.u8().ok()?;
+    let kind = m.u8().ok()?;
+    let data = m.u32().ok()?;
+    Some((
+        name,
+        if size >= VALUE_SIZE { kind } else { TYPE_NULL },
+        data,
+    ))
 }
 
 /// Whether the entry at `at` is a whole map entry (style, plural, array).
@@ -1136,15 +1283,137 @@ pub(crate) mod tests {
                 out.extend_from_slice(&(0x0008u16 | (u16::from(t) << 8)).to_le_bytes());
                 out.extend_from_slice(&d.to_le_bytes());
             }
-            Val::ComplexKeyed(key) => {
-                out.extend_from_slice(&16u16.to_le_bytes());
-                out.extend_from_slice(&1u16.to_le_bytes());
-                out.extend_from_slice(&key.to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes()); // parent
-                out.extend_from_slice(&0u32.to_le_bytes()); // count
-            }
+            Val::ComplexKeyed(key) => out = bag_bytes(key, 0, &[]),
         }
         out
+    }
+
+    /// A map entry (`ResTable_map_entry`) with key `key` that claims
+    /// `count` items and holds `items` as (name, data type, data).
+    fn bag_bytes(key: u32, count: u32, items: &[(u32, u8, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // parent
+        out.extend_from_slice(&count.to_le_bytes());
+        for (name, t, d) in items {
+            out.extend_from_slice(&name.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.push(0);
+            out.push(*t);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out
+    }
+
+    /// One type of a table whose entries are raw bytes (`None` = no entry),
+    /// in the default configuration.
+    fn raw_type_chunk(id: u8, entries: &[Option<Vec<u8>>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for e in entries {
+            match e {
+                Some(bytes) => {
+                    offsets.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                    data.extend_from_slice(bytes);
+                    while data.len() % 4 != 0 {
+                        data.push(0);
+                    }
+                }
+                None => offsets.extend_from_slice(&u32::MAX.to_le_bytes()),
+            }
+        }
+        let config_size = 64usize;
+        let header_size = 20 + config_size;
+        let mut header = vec![id, 0, 0, 0];
+        header.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        header.extend_from_slice(&((header_size + offsets.len()) as u32).to_le_bytes());
+        header.extend_from_slice(&(config_size as u32).to_le_bytes());
+        header.resize(header_size - 8, 0);
+        let mut body = offsets;
+        body.extend(data);
+        chunk(0x0201, &header, &body)
+    }
+
+    /// A table (package 0x7f, with name pools) whose types are given as
+    /// raw entries: (type id, entries).
+    pub(crate) fn raw_named_table(
+        strings: &[&str],
+        type_names: &[&str],
+        key_names: &[&str],
+        types: &[(u8, Vec<Option<Vec<u8>>>)],
+    ) -> Vec<u8> {
+        let tpool = pool_chunk(
+            &type_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            false,
+        );
+        let kpool = pool_chunk(
+            &key_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            true,
+        );
+        let header_size = 288u32;
+        let mut header = 0x7fu32.to_le_bytes().to_vec();
+        header.extend_from_slice(&[0u8; 256]);
+        header.extend_from_slice(&header_size.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&(header_size + tpool.len() as u32).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        let mut body = tpool;
+        body.extend(kpool);
+        for (tid, entries) in types {
+            body.extend(spec_chunk(*tid, entries.len()));
+            body.extend(raw_type_chunk(*tid, entries));
+        }
+        table(strings, &[chunk(0x0200, &header, &body)])
+    }
+
+    /// `ResTable_map` names: array index `i`, and the plural quantities.
+    pub(crate) const fn array_item(i: u32) -> u32 {
+        0x0200_0000 | i
+    }
+    pub(crate) const PLURAL_OTHER: u32 = 0x0100_0004;
+    pub(crate) const PLURAL_ONE: u32 = 0x0100_0006;
+
+    /// A table with a `string-array` (`@array/pins`: two strings and an
+    /// int), a `plurals` (`@plurals/songs`: one, other) and a plain string
+    /// (`@string/plain`). Other modules' tests use it.
+    pub(crate) fn bag_table() -> Vec<u8> {
+        raw_named_table(
+            &[
+                "sha256/AAA=",
+                "sha256/BBB=",
+                "%d song",
+                "%d songs",
+                "plain text",
+            ],
+            &["string", "array", "plurals"],
+            &["pins", "songs", "plain"],
+            &[
+                (0x01, vec![Some(entry_bytes(Val::Keyed(STR, 4, 2)))]),
+                (
+                    0x02,
+                    vec![Some(bag_bytes(
+                        0,
+                        3,
+                        &[
+                            (array_item(0), STR, 0),
+                            (array_item(1), STR, 1),
+                            (array_item(2), INT, 5),
+                        ],
+                    ))],
+                ),
+                (
+                    0x03,
+                    vec![Some(bag_bytes(
+                        1,
+                        2,
+                        &[(PLURAL_ONE, STR, 2), (PLURAL_OTHER, STR, 3)],
+                    ))],
+                ),
+            ],
+        )
     }
 
     fn chunk(kind: u16, header: &[u8], body: &[u8]) -> Vec<u8> {
@@ -1874,10 +2143,23 @@ pub(crate) mod tests {
         )
     }
 
+    /// A plain value of the `string` type.
     fn res(id: u32, name: Option<&str>, value: &str) -> ResString {
+        res_of(id, Some("string"), name, None, value)
+    }
+
+    fn res_of(
+        id: u32,
+        type_name: Option<&str>,
+        name: Option<&str>,
+        item: Option<&str>,
+        value: &str,
+    ) -> ResString {
         ResString {
             id,
+            type_name: type_name.map(str::to_string),
             name: name.map(str::to_string),
+            item: item.map(str::to_string),
             value: value.to_string(),
         }
     }
@@ -1889,7 +2171,7 @@ pub(crate) mod tests {
             &["attr", "string"],
             &["app_name", "api_key", "an_attr"],
             &[
-                // An `attr` type holding a string is not a string resource.
+                // A string value of another type is listed too.
                 (
                     0x01,
                     vec![(Layout::Dense, vec![Some(Val::Keyed(STR, 2, 2))], 0)],
@@ -1916,11 +2198,19 @@ pub(crate) mod tests {
         assert_eq!(
             list,
             vec![
+                res_of(
+                    0x7f01_0000,
+                    Some("attr"),
+                    Some("an_attr"),
+                    None,
+                    "attr text"
+                ),
                 res(0x7f02_0000, Some("app_name"), "My app"),
                 res(0x7f02_0002, Some("api_key"), "sk_live_123"),
             ]
         );
-        assert_eq!(list[0].label(), "@string/app_name");
+        assert_eq!(list[0].label(), "@attr/an_attr");
+        assert_eq!(list[1].label(), "@string/app_name");
         // The lookups the manifest uses still work.
         assert_eq!(t.string_value(0x7f02_0002), Some("sk_live_123"));
         // The Resources tab sees every type, with type and key names.
@@ -2003,10 +2293,20 @@ pub(crate) mod tests {
             t.named_values(10).first(),
             Some(&(0x7f01_0000, None, "secret".to_string()))
         );
-        // A table without name pools has no type named "string", so no
-        // string resources; the Resources tab still lists it, unnamed.
+        // A table without name pools still lists its strings, unnamed (a
+        // string index past the pool is skipped); so does the Resources tab.
         let plain = parse_arsc(&sample()).unwrap();
-        assert_eq!(plain.string_resources(100), (vec![], false));
+        assert_eq!(
+            plain.string_resources(100),
+            (
+                vec![
+                    res_of(0x7f0c_0001, None, None, None, "My app"),
+                    res_of(0x7f0c_0001, None, None, None, "Mon appli"),
+                ],
+                false
+            )
+        );
+        assert_eq!(plain.string_resources(1).0[0].label(), "@0x7f0c0001");
         let all = plain.named_values(100);
         assert!(!all.is_empty());
         assert!(all.iter().all(|(_, name, _)| name.is_none()));
@@ -2160,6 +2460,108 @@ pub(crate) mod tests {
                 assert!(t.named_values(10).len() <= 10);
             }
         }
-        assert!(start.elapsed() < Duration::from_secs(10));
+        // Bags: mutated at random, never a panic.
+        let bags = bag_table();
+        for _ in 0..20_000 {
+            let mut v = bags.clone();
+            for _ in 0..1 + rng.below(8) {
+                let at = rng.below(v.len());
+                v[at] = match rng.below(4) {
+                    0 => 0xFF,
+                    1 => 0x00,
+                    2 => 0x80,
+                    _ => rng.next() as u8,
+                };
+            }
+            if let Ok(t) = parse_arsc(&v) {
+                assert!(t.string_resources(10).0.len() <= 10);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn style_string_values_indexed() {
+        let bytes = raw_named_table(
+            &["Roboto", "sk_test_42", "res/layout/main.xml"],
+            &["style", "bool", "layout"],
+            &["Theme.App", "flag", "main"],
+            &[
+                (
+                    0x01,
+                    vec![Some(bag_bytes(
+                        0,
+                        3,
+                        &[
+                            (0x0101_0095, STR, 0),
+                            // A reference item isn't a string.
+                            (0x0101_0098, REF, 0x7f01_0000),
+                            (0x7f04_0001, STR, 1),
+                        ],
+                    ))],
+                ),
+                // `<item type="bool" format="string">`.
+                (0x02, vec![Some(entry_bytes(Val::Keyed(STR, 1, 1)))]),
+                // A file resource's path is a string value too.
+                (0x03, vec![Some(entry_bytes(Val::Keyed(STR, 2, 2)))]),
+            ],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let (list, cut) = t.string_resources(100);
+        assert!(!cut);
+        let labels: Vec<(String, &str)> =
+            list.iter().map(|r| (r.label(), r.value.as_str())).collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("@style/Theme.App[0x01010095]".to_string(), "Roboto"),
+                ("@style/Theme.App[0x7f040001]".to_string(), "sk_test_42"),
+                ("@bool/flag".to_string(), "sk_test_42"),
+                ("@layout/main".to_string(), "res/layout/main.xml"),
+            ]
+        );
+        assert_eq!(list[0].item.as_deref(), Some("0x01010095"));
+        assert_eq!(list[0].name.as_deref(), Some("Theme.App"));
+    }
+
+    #[test]
+    fn bag_item_cap_holds() {
+        // A bag claiming a million items holds three: the three are read
+        // and the rest is past the chunk.
+        let liar = bag_bytes(
+            0,
+            1_000_000,
+            &[
+                (array_item(0), STR, 0),
+                (array_item(1), STR, 0),
+                (array_item(2), STR, 0),
+            ],
+        );
+        // A bag with one item more than the cap: the cap holds and the list
+        // says it was cut.
+        let n = MAX_BAG_ITEMS as u32 + 1;
+        let items: Vec<(u32, u8, u32)> = (0..n).map(|i| (array_item(i), STR, 0)).collect();
+        let big = bag_bytes(1, n, &items);
+        let start = Instant::now();
+        // The liar comes last, so past its items is the chunk's end.
+        let t = parse_arsc(&raw_named_table(
+            &["x"],
+            &["array"],
+            &["liar", "big"],
+            &[(0x01, vec![Some(big), Some(liar)])],
+        ))
+        .unwrap();
+        let (list, cut) = t.string_resources(MAX_RES_STRINGS);
+        assert!(cut);
+        let big_items = list.iter().filter(|r| r.id == 0x7f01_0000).count();
+        let liar_items = list.iter().filter(|r| r.id == 0x7f01_0001).count();
+        assert_eq!(big_items, MAX_BAG_ITEMS);
+        assert_eq!(liar_items, 3);
+        assert_eq!(list[MAX_BAG_ITEMS + 2].label(), "@array/liar[2]");
+        // `max` still holds over bag items.
+        let (list, cut) = t.string_resources(5);
+        assert_eq!(list.len(), 5);
+        assert!(cut);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

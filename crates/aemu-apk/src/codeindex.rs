@@ -1,10 +1,13 @@
 //! The code index the workbench's Strings search and "Find likely secrets"
 //! run over: every DEX string, every class and method a DEX names (marked
-//! defined where the app defines it), and every string resource value
-//! (`@string/<name>`, every configuration, decision 15). Native strings are
-//! added by the core (T11). UI-free, and it doesn't search: `aemu-core`
-//! does, with `regex`.
+//! defined where the app defines it), and every string value of every
+//! resource (every type, plain entries and bag items such as
+//! `@array/pins[2]` and `@plurals/songs[one]`, every configuration;
+//! decision 15 as amended). Native strings are added by the core (T11).
+//! UI-free, and it doesn't search: `aemu-core` does, with `regex`.
 //!
+//! - **Order:** every APK's resources first, then every APK's DEX files, so
+//!   when the text cap stops the index it drops code, never resources.
 //! - **Hostile input:** the APKs are read with our own bounded zip reader;
 //!   each DEX entry within `MAX_DEX_BYTES`, `resources.arsc` within
 //!   `MAX_ARSC_BYTES`, both through their own capped parsers.
@@ -18,7 +21,7 @@
 //! - **Deduplicated:** strings, classes and methods are kept once per text
 //!   over every DEX file of every APK (the first place they are seen; a
 //!   class or method takes the place of the file that defines it).
-//!   Resources are kept per APK and value.
+//!   Resources are kept per APK, id, item and value.
 //! - **Notes** name the file they are about (`base.apk!/classes2.dex: …`),
 //!   are plain text, and stop at `MAX_INDEX_NOTES` with a count of the rest.
 
@@ -31,7 +34,7 @@ use std::sync::Arc;
 use crate::dex::{
     Dex, MAX_DEX_BYTES, MethodRef, is_dex_name, java_class_name, java_type, parse_dex,
 };
-use crate::{MAX_ARSC_BYTES, MAX_RES_STRINGS, open_apk, parse_arsc};
+use crate::{Apk, MAX_ARSC_BYTES, MAX_RES_STRINGS, open_apk, parse_arsc};
 
 /// Most bytes the code index keeps (texts, places and per-entry room).
 pub const MAX_INDEX_TEXT: usize = 256 << 20;
@@ -111,10 +114,12 @@ impl fmt::Debug for CodeIndex {
     }
 }
 
-/// Indexes the APKs, each given as (its display name, its path), in order:
-/// for each APK its `classes.dex`, `classes2.dex` … (the names Android
-/// loads code from), then its string resources. A file that can't be read
-/// is a note naming it, and the rest is still indexed.
+/// Indexes the APKs, each given as (its display name, its path): first
+/// every APK's resource strings, in order (small, and where secrets most
+/// often sit, so the text cap never drops them for code), then every APK's
+/// `classes.dex`, `classes2.dex` … (the names Android loads code from). A
+/// file that can't be read is a note naming it, and the rest is still
+/// indexed.
 pub fn build_code_index(apks: &[(String, &Path)]) -> CodeIndex {
     build(apks, MAX_INDEX_TEXT)
 }
@@ -124,8 +129,24 @@ struct Full;
 
 fn build(apks: &[(String, &Path)], cap: usize) -> CodeIndex {
     let mut b = Builder::new(cap);
+    let mut opened = Vec::new();
     for (name, path) in apks {
-        if b.index_apk(name, path).is_err() {
+        let mut apk = match open_apk(path) {
+            Ok(apk) => apk,
+            Err(e) => {
+                b.note(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if apk.entries().iter().any(|e| e.name == "resources.arsc")
+            && b.index_resources(&mut apk, name).is_err()
+        {
+            return b.finish();
+        }
+        opened.push((name, apk));
+    }
+    for (name, mut apk) in opened {
+        if b.index_code(&mut apk, name).is_err() {
             break;
         }
     }
@@ -255,7 +276,8 @@ impl Builder {
             place,
         )?;
         let Ok(at) = u32::try_from(self.index.entries.len()) else {
-            return Err(Full);
+            // Stops through the same path as the cap: flag and note.
+            return self.charge(usize::MAX, place);
         };
         self.index.entries.push(CodeEntry {
             kind,
@@ -272,14 +294,8 @@ impl Builder {
         Ok(())
     }
 
-    fn index_apk(&mut self, name: &str, path: &Path) -> Result<(), Full> {
-        let mut apk = match open_apk(path) {
-            Ok(apk) => apk,
-            Err(e) => {
-                self.note(format!("{name}: {e}"));
-                return Ok(());
-            }
-        };
+    /// Indexes one APK's DEX files, in Android's load order.
+    fn index_code(&mut self, apk: &mut Apk, name: &str) -> Result<(), Full> {
         let mut dex_names: Vec<(usize, String)> = apk
             .entries()
             .iter()
@@ -296,6 +312,8 @@ impl Builder {
                     continue;
                 }
             };
+            // `parse_dex` takes an `Arc<[u8]>`, so the entry is copied once
+            // and the `Vec` dropped right after: a moment at twice the size.
             let files = match parse_dex(Arc::from(bytes)) {
                 Ok(files) => files,
                 Err(e) => {
@@ -317,9 +335,6 @@ impl Builder {
                 }
             }
             // `files` (the only DEX in memory) is dropped here.
-        }
-        if apk.entries().iter().any(|e| e.name == "resources.arsc") {
-            self.index_resources(&mut apk, name)?;
         }
         Ok(())
     }
@@ -372,7 +387,7 @@ impl Builder {
         Ok(())
     }
 
-    fn index_resources(&mut self, apk: &mut crate::Apk, name: &str) -> Result<(), Full> {
+    fn index_resources(&mut self, apk: &mut Apk, name: &str) -> Result<(), Full> {
         let place = format!("{name}!/resources.arsc");
         let table = match apk
             .read_entry("resources.arsc", MAX_ARSC_BYTES)
@@ -707,9 +722,10 @@ mod tests {
         assert_eq!(index.dex_files, 1);
         assert_eq!(find(&index, CodeKind::String, "still-here").len(), 1);
         assert_eq!(index.notes.len(), 3, "{:?}", index.notes);
-        assert!(index.notes[0].starts_with("base.apk!/classes2.dex: "));
-        assert!(index.notes[1].starts_with("broken.apk: "));
-        assert!(index.notes[2].starts_with("missing.apk: "));
+        // APKs that don't open are noted in the first (resources) pass.
+        assert!(index.notes[0].starts_with("broken.apk: "));
+        assert!(index.notes[1].starts_with("missing.apk: "));
+        assert!(index.notes[2].starts_with("base.apk!/classes2.dex: "));
         assert!(!index.truncated);
     }
 
@@ -779,10 +795,75 @@ mod tests {
             "{:?}",
             index.notes
         );
-        // Nothing after the cut: no resources.
-        assert!(index.entries.iter().all(|e| e.kind != CodeKind::Resource));
         // The full index fits the real cap.
         assert!(!build_code_index(&apks.list()).truncated);
+    }
+
+    #[test]
+    fn resources_survive_text_cap() {
+        let many: Vec<String> = (0..500).map(|i| format!("string number {i:04}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        // Two APKs, the split's resources after the base's large DEX: all
+        // resources are indexed before any DEX, so the cut drops code only.
+        let apks = Apks::new(&[
+            (
+                "base.apk",
+                vec![
+                    ("classes.dex", dex("a/Big", &refs)),
+                    (
+                        "resources.arsc",
+                        named_string_table(&[("google_api_key", "AIzaBase")]),
+                    ),
+                ],
+            ),
+            (
+                "split_config.de.apk",
+                vec![(
+                    "resources.arsc",
+                    named_string_table(&[("api_key", "sk_live_split")]),
+                )],
+            ),
+        ]);
+        let index = build(&apks.list(), 16 * 1024);
+        assert!(index.truncated);
+        assert_eq!(
+            find(&index, CodeKind::Resource, "AIzaBase")[0].place,
+            "base.apk!/resources.arsc @string/google_api_key"
+        );
+        assert_eq!(
+            find(&index, CodeKind::Resource, "sk_live_split")[0].place,
+            "split_config.de.apk!/resources.arsc @string/api_key"
+        );
+        assert_eq!(index.entries[0].kind, CodeKind::Resource);
+        let note = index.notes.iter().find(|n| n.contains("limit")).unwrap();
+        assert!(note.starts_with("base.apk!/classes.dex: "), "{note}");
+    }
+
+    #[test]
+    fn array_and_plurals_strings_are_indexed() {
+        let apks = Apks::new(&[(
+            "base.apk",
+            vec![("resources.arsc", crate::arsc::tests::bag_table())],
+        )]);
+        let index = build_code_index(&apks.list());
+        assert_eq!(index.notes, Vec::<String>::new());
+        let places: Vec<(&str, &str)> = index
+            .entries
+            .iter()
+            .filter(|e| e.kind == CodeKind::Resource)
+            .map(|e| (e.text.as_str(), e.place.as_str()))
+            .collect();
+        let at = "base.apk!/resources.arsc ";
+        assert_eq!(
+            places,
+            vec![
+                ("plain text", &*format!("{at}@string/plain")),
+                ("sha256/AAA=", &*format!("{at}@array/pins[0]")),
+                ("sha256/BBB=", &*format!("{at}@array/pins[1]")),
+                ("%d song", &*format!("{at}@plurals/songs[one]")),
+                ("%d songs", &*format!("{at}@plurals/songs[other]")),
+            ]
+        );
     }
 
     #[test]

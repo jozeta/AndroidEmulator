@@ -29,7 +29,7 @@ mod strings;
 pub(crate) mod testxml;
 
 pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_facts};
-pub use arsc::{MAX_RES_STRINGS, ResString, ResourceTable, parse_arsc};
+pub use arsc::{MAX_BAG_ITEMS, MAX_RES_STRINGS, ResString, ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use codeindex::{CodeEntry, CodeIndex, CodeKind, MAX_INDEX_TEXT, build_code_index};
 pub use dex::{
