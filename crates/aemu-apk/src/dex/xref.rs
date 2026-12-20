@@ -9,6 +9,17 @@
 //!   a field read and `sput`/`iput` a write; `new-instance`, `const-class`,
 //!   `check-cast` and `instance-of` a class use. `invoke-custom` (a call
 //!   site) and `const-method-handle` name no method id and give none.
+//! - **Class uses** (decision 17 as amended in M6 T5's review): a call or a
+//!   field access also uses the method's or field's class, and `new-array`,
+//!   `filled-new-array` and `/range` use the array's element class
+//!   (`[[Lfoo;` uses `Lfoo;`; primitive arrays none): one class edge per
+//!   instruction, so "Who uses this class" finds factory calls such as
+//!   `Cipher.getInstance` and static field reads.
+//! - **Static initial values:** each `String` or `Type` value in a class's
+//!   encoded static values is a use whose site is the field itself (its key
+//!   `Lcls;->name:type` as the "method", offset 0), so a string R8 moved out
+//!   of `<clinit>` still leads to its field, and the field's readers on from
+//!   there. Each static values block and each field is read once per file.
 //! - **Keys** are canonical across multidex, as smali writes them:
 //!   `Lcls;->name(params)ret`, `Lcls;->name:type`, `Lcls;` (any type
 //!   descriptor, arrays included), and a string's content. Each key is
@@ -20,30 +31,38 @@
 //! - **Hostile input:** a method over [`XREF_UNITS_PER_METHOD`] code units
 //!   is skipped with a note; one method is decoded at a time and dropped; a
 //!   bad index (or an unreadable name or prototype) is skipped and counted;
-//!   a method id defined more than once in a file is indexed once. Nothing
+//!   a method id defined more than once in a file is indexed once (the first
+//!   definition whose code can be read and is within the cap). Nothing
 //!   recurses and nothing indexes.
 //! - **Bounded:** at most [`MAX_XREF_EDGES`] edges, each a `(target key,
 //!   site)` pair of `u32`s plus a `u32` site word (offset and kind), and at
 //!   most [`MAX_XREF_KEY_TEXT`] bytes of keys (their text plus
-//!   `KEY_OVERHEAD` each). At 8 M edges that is 64 MB of pairs and 32 MB of
-//!   site words, plus at most 128 MiB of keys and one caller record (12
-//!   bytes) per method with a use: about 300 MB at the very worst. Past a
-//!   cap, or past the deadline (checked before every class and method and
-//!   every `TIME_EVERY` instructions), the build stops and says where.
+//!   `KEY_OVERHEAD` each, about what a key really costs: its `Arc`, its slot
+//!   in the list and its hash table bucket). At 8 M edges that is 64 MB of
+//!   pairs and 32 MB of site words, plus about 128 MiB of keys (and a
+//!   transient copy of the lookup table while it last grows) and one caller
+//!   record (12 bytes) per method or field with a use: about 400 MB at the
+//!   very worst, reached only by a file built to fill the caps. Past a cap,
+//!   or past the deadline (checked before every class and method and every
+//!   `TIME_EVERY` instructions), the build stops and says where.
 //! - **Sorted once:** the edges are sorted by (target, site) at the end, so
 //!   a query is two binary searches; sites are numbered in walk order (file,
-//!   class, method, offset), so answers come in that order.
+//!   class, its static values, then its methods and offsets), so answers come
+//!   in that order. The sort (at most 8 M pairs, well under a second) doesn't
+//!   check the deadline, and `shrink_to_fit` then copies each list once.
+//! - **Untrusted text:** keys, places and notes come from the APK and the
+//!   caller; whoever shows them passes them through `sanitize_line`.
 //! - **Notes** (`partial`) are plain text, name the file they are about, and
 //!   stop at `MAX_XREF_NOTES` with a count of the rest; a stop is always the
 //!   first. Any note means an answer may miss uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::insn::decode_method;
-use super::model::{CodeItem, Dex, EncodedMethod};
+use super::model::{ClassData, ClassDef, CodeItem, Dex, EncodedMethod, EncodedValue};
 use super::opcodes::{IndexKind, op_info};
 use super::{
     MAX_DEX_FIELDS, MAX_DEX_METHODS, MAX_DEX_STRINGS, MAX_DEX_TYPES, MAX_INSNS_PER_METHOD,
@@ -60,9 +79,10 @@ pub const MAX_XREF_RESULTS: usize = 2_000;
 /// each).
 pub const MAX_XREF_KEY_TEXT: usize = 128 << 20;
 
-/// Room charged per key besides its text: its slot in the list and in the
-/// lookup table.
-const KEY_OVERHEAD: usize = 48;
+/// Room charged per key besides its text: its `Arc` header and rounding,
+/// its slot in the list and its bucket in the lookup table (at the table's
+/// load).
+const KEY_OVERHEAD: usize = 96;
 /// Longest key, in bytes. A DEX string is at most 65,536 UTF-16 units, so
 /// at most 196,608 bytes: every string fits.
 const MAX_KEY_BYTES: usize = 256 << 10;
@@ -70,9 +90,11 @@ const MAX_KEY_BYTES: usize = 256 << 10;
 const MAX_XREF_NOTES: usize = 200;
 /// Instructions between deadline checks within one method.
 const TIME_EVERY: usize = 4_096;
-/// Per-file table slots: not resolved yet, and resolved to nothing.
+/// Per-file table slots: not resolved yet, resolved to nothing (a bad
+/// reference), and no edge to make (a primitive array's element).
 const UNSET: u32 = u32::MAX;
 const BAD: u32 = u32::MAX - 1;
+const NO_EDGE: u32 = u32::MAX - 2;
 /// A site word: the offset in the low 30 bits, the kind in the top two.
 const KIND_SHIFT: u32 = 30;
 const OFFSET_MASK: u32 = (1 << KIND_SHIFT) - 1;
@@ -149,7 +171,9 @@ impl XrefUse {
 }
 
 /// One use: the DEX file (its place as given to [`build_xrefs`]), the
-/// calling method's key and the instruction's offset in code units.
+/// calling method's key (or, for a static initial value, the field's key
+/// with offset 0) and the instruction's offset in code units. The texts come
+/// from the APK: show them through `sanitize_line`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XrefSite {
     pub dex: String,
@@ -165,6 +189,26 @@ enum Tag {
     Field,
     Class,
     Str,
+}
+
+/// What a per-file id resolves to: the key it names, or the class key of a
+/// method's or field's class, or of an array type's element.
+#[derive(Clone, Copy)]
+enum Slot {
+    Method,
+    Field,
+    Class,
+    Str,
+    MethodClass,
+    FieldClass,
+    ElementClass,
+}
+
+/// A resolved id.
+enum Resolved {
+    Key(u32),
+    Bad,
+    NoEdge,
 }
 
 impl Tag {
@@ -201,7 +245,8 @@ pub struct XrefIndex {
     dex_names: Vec<String>,
     skipped: u64,
     /// Why answers may miss uses: caps, skipped methods and references.
-    /// Plain text; empty when the index is complete.
+    /// Plain text naming APK-derived places (show through `sanitize_line`);
+    /// empty when the index is complete.
     pub partial: Vec<String>,
 }
 
@@ -330,33 +375,49 @@ impl Stop {
     }
 }
 
-/// Per DEX file: each id's key, resolved once, and the method ids walked.
+/// Per DEX file: each id's key, resolved once, the method and field ids
+/// walked, and the static values blocks read.
 struct FileKeys {
     strings: Vec<u32>,
     types: Vec<u32>,
     fields: Vec<u32>,
     methods: Vec<u32>,
+    method_classes: Vec<u32>,
+    field_classes: Vec<u32>,
+    elements: Vec<u32>,
     walked: Vec<bool>,
+    fields_walked: Vec<bool>,
+    values_read: HashSet<u32>,
 }
 
 impl FileKeys {
     fn new(dex: &Dex) -> FileKeys {
         let methods = dex.method_count().min(MAX_DEX_METHODS);
+        let fields = dex.field_count().min(MAX_DEX_FIELDS);
+        let types = dex.type_count().min(MAX_DEX_TYPES);
         FileKeys {
             strings: vec![UNSET; dex.string_count().min(MAX_DEX_STRINGS)],
-            types: vec![UNSET; dex.type_count().min(MAX_DEX_TYPES)],
-            fields: vec![UNSET; dex.field_count().min(MAX_DEX_FIELDS)],
+            types: vec![UNSET; types],
+            fields: vec![UNSET; fields],
             methods: vec![UNSET; methods],
+            method_classes: vec![UNSET; methods],
+            field_classes: vec![UNSET; fields],
+            elements: vec![UNSET; types],
             walked: vec![false; methods],
+            fields_walked: vec![false; fields],
+            values_read: HashSet::new(),
         }
     }
 
-    fn slots(&mut self, tag: Tag) -> &mut [u32] {
-        match tag {
-            Tag::Method => &mut self.methods,
-            Tag::Field => &mut self.fields,
-            Tag::Class => &mut self.types,
-            Tag::Str => &mut self.strings,
+    fn slots(&mut self, slot: Slot) -> &mut [u32] {
+        match slot {
+            Slot::Method => &mut self.methods,
+            Slot::Field => &mut self.fields,
+            Slot::Class => &mut self.types,
+            Slot::Str => &mut self.strings,
+            Slot::MethodClass => &mut self.method_classes,
+            Slot::FieldClass => &mut self.field_classes,
+            Slot::ElementClass => &mut self.elements,
         }
     }
 }
@@ -367,6 +428,7 @@ struct Counts {
     huge: u64,
     cut: u64,
     unreadable: u64,
+    unnamed: u64,
     repeated: u64,
     skipped: u64,
 }
@@ -391,14 +453,18 @@ impl Builder {
         let classes = u32::try_from(dex.class_def_count()).unwrap_or(u32::MAX);
         for i in 0..classes {
             self.check_time()?;
-            let Some(data) = dex.class_def(i).and_then(|def| def.data) else {
+            let Some(def) = dex.class_def(i) else {
                 continue;
             };
+            let Some(data) = def.data.clone() else {
+                continue;
+            };
+            self.walk_static_values(n, dex, &def, &data, keys, counts)?;
             for em in data.direct_methods.iter().chain(&data.virtual_methods) {
                 if em.code_off == 0 {
                     continue;
                 }
-                match keys.walked.get_mut(em.method as usize) {
+                match keys.walked.get(em.method as usize) {
                     None => {
                         counts.skipped += 1;
                         continue;
@@ -407,15 +473,88 @@ impl Builder {
                         counts.repeated += 1;
                         continue;
                     }
-                    Some(seen) => *seen = true,
+                    Some(false) => {}
                 }
                 self.check_time()?;
-                match dex.code_item(em.code_off) {
-                    Ok(code) => self.walk_method(n, dex, em, &code, keys, counts)?,
-                    Err(_) => counts.unreadable += 1,
+                let code = match dex.code_item(em.code_off) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        counts.unreadable += 1;
+                        continue;
+                    }
+                };
+                if code.insns.len() / 2 > XREF_UNITS_PER_METHOD {
+                    counts.huge += 1;
+                    continue;
                 }
+                // Marked only now, so a later readable definition of the same
+                // id is still indexed.
+                if let Some(seen) = keys.walked.get_mut(em.method as usize) {
+                    *seen = true;
+                }
+                self.walk_method(n, dex, em, &code, keys, counts)?;
             }
         }
+        Ok(())
+    }
+
+    /// The class's static initial values: each `String` or `Type` value
+    /// paired with its static field, read once per values block and field.
+    fn walk_static_values(
+        &mut self,
+        n: u32,
+        dex: &Dex,
+        def: &ClassDef,
+        data: &ClassData,
+        keys: &mut FileKeys,
+        counts: &mut Counts,
+    ) -> Result<(), Stop> {
+        if def.static_values_off == 0
+            || data.static_fields.is_empty()
+            || !keys.values_read.insert(def.static_values_off)
+        {
+            return Ok(());
+        }
+        let values = dex.static_values(def);
+        for (field, value) in data.static_fields.iter().zip(&values) {
+            let (slot, idx) = match value {
+                EncodedValue::String(i) => (Slot::Str, *i),
+                EncodedValue::Type(i) => (Slot::Class, *i),
+                _ => continue,
+            };
+            match keys.fields_walked.get_mut(field.field as usize) {
+                None => {
+                    counts.skipped += 1;
+                    continue;
+                }
+                Some(true) => continue,
+                Some(seen) => *seen = true,
+            }
+            let target = match self.key(dex, keys, slot, idx)? {
+                Resolved::Key(id) => id,
+                Resolved::NoEdge => continue,
+                Resolved::Bad => {
+                    counts.skipped += 1;
+                    continue;
+                }
+            };
+            let Resolved::Key(site_key) = self.key(dex, keys, Slot::Field, field.field)? else {
+                counts.skipped += 1;
+                continue;
+            };
+            self.room()?;
+            self.start_caller(n, site_key)?;
+            self.push_edge(target, 0, XrefUse::Uses)?;
+        }
+        Ok(())
+    }
+
+    fn start_caller(&mut self, n: u32, key: u32) -> Result<(), Stop> {
+        self.index.callers.push(Caller {
+            first_site: u32::try_from(self.index.sites.len()).map_err(|_| Stop::Edges)?,
+            dex: n,
+            method: key,
+        });
         Ok(())
     }
 
@@ -428,10 +567,6 @@ impl Builder {
         keys: &mut FileKeys,
         counts: &mut Counts,
     ) -> Result<(), Stop> {
-        if code.insns.len() / 2 > XREF_UNITS_PER_METHOD {
-            counts.huge += 1;
-            return Ok(());
-        }
         let decoded = decode_method(dex, code, MAX_INSNS_PER_METHOD);
         if decoded.more {
             counts.cut += 1;
@@ -444,12 +579,16 @@ impl Builder {
             let Some((kind, idx)) = insn.index else {
                 continue;
             };
-            let Some((tag, how)) = classify(insn.op, kind) else {
+            let Some((slot, how, class_slot)) = classify(insn.op, kind) else {
                 continue;
             };
-            let Some(target) = self.key(dex, keys, tag, idx)? else {
-                counts.skipped += 1;
-                continue;
+            let target = match self.key(dex, keys, slot, idx)? {
+                Resolved::Key(id) => id,
+                Resolved::NoEdge => continue,
+                Resolved::Bad => {
+                    counts.skipped += 1;
+                    continue;
+                }
             };
             if insn.offset > OFFSET_MASK {
                 counts.skipped += 1;
@@ -457,19 +596,24 @@ impl Builder {
             }
             self.room()?;
             if !caller_started {
-                let Some(caller) = self.key(dex, keys, Tag::Method, em.method)? else {
+                let Resolved::Key(caller) = self.key(dex, keys, Slot::Method, em.method)? else {
                     // The caller can't be named, so its uses can't be shown.
-                    counts.skipped += 1;
+                    counts.unnamed += 1;
                     return Ok(());
                 };
-                self.index.callers.push(Caller {
-                    first_site: u32::try_from(self.index.sites.len()).map_err(|_| Stop::Edges)?,
-                    dex: n,
-                    method: caller,
-                });
+                self.start_caller(n, caller)?;
                 caller_started = true;
             }
             self.push_edge(target, insn.offset, how)?;
+            // The class of the method or field named: one class edge for
+            // the instruction.
+            if let Some(class_slot) = class_slot {
+                match self.key(dex, keys, class_slot, idx)? {
+                    Resolved::Key(class) => self.push_edge(class, insn.offset, XrefUse::Uses)?,
+                    Resolved::NoEdge => {}
+                    Resolved::Bad => counts.skipped += 1,
+                }
+            }
         }
         Ok(())
     }
@@ -499,31 +643,39 @@ impl Builder {
         Ok(())
     }
 
-    /// Id `idx`'s key in this file, resolved and interned once; `None` for a
-    /// bad index, an unreadable name or prototype, or a key over
-    /// `MAX_KEY_BYTES`.
+    /// Id `idx`'s key in this file for `what`, resolved and interned once;
+    /// `Bad` for a bad index, an unreadable name or prototype, or a key over
+    /// `MAX_KEY_BYTES`, `NoEdge` for a primitive array's element.
     fn key(
         &mut self,
         dex: &Dex,
         keys: &mut FileKeys,
-        tag: Tag,
+        what: Slot,
         idx: u32,
-    ) -> Result<Option<u32>, Stop> {
-        let Some(slot) = keys.slots(tag).get_mut(idx as usize) else {
-            return Ok(None);
+    ) -> Result<Resolved, Stop> {
+        let Some(slot) = keys.slots(what).get_mut(idx as usize) else {
+            return Ok(Resolved::Bad);
         };
         match *slot {
             UNSET => {}
-            BAD => return Ok(None),
-            id => return Ok(Some(id)),
+            BAD => return Ok(Resolved::Bad),
+            NO_EDGE => return Ok(Resolved::NoEdge),
+            id => return Ok(Resolved::Key(id)),
         }
-        let Some(text) = key_text(dex, tag, idx) else {
-            *slot = BAD;
-            return Ok(None);
+        let text = match key_text(dex, what, idx) {
+            KeyText::Key(text) => text,
+            KeyText::Bad => {
+                *slot = BAD;
+                return Ok(Resolved::Bad);
+            }
+            KeyText::NoEdge => {
+                *slot = NO_EDGE;
+                return Ok(Resolved::NoEdge);
+            }
         };
         let id = self.intern(text)?;
         *slot = id;
-        Ok(Some(id))
+        Ok(Resolved::Key(id))
     }
 
     fn intern(&mut self, text: String) -> Result<u32, Stop> {
@@ -538,7 +690,7 @@ impl Builder {
         // Ids stay below the slot markers.
         let id = u32::try_from(self.index.keys.len())
             .ok()
-            .filter(|&id| id < BAD)
+            .filter(|&id| id < NO_EDGE)
             .ok_or(Stop::Names)?;
         let key: Arc<str> = Arc::from(text);
         self.index.keys.push(Arc::clone(&key));
@@ -577,6 +729,13 @@ impl Builder {
                 } else {
                     "weren't"
                 },
+            ));
+        }
+        if c.unnamed > 0 {
+            self.note(format!(
+                "{place}: {} whose name couldn't be read {} indexed.",
+                plural(c.unnamed, "method", "methods"),
+                if c.unnamed == 1 { "wasn't" } else { "weren't" },
             ));
         }
         if c.skipped > 0 {
@@ -622,57 +781,95 @@ impl Builder {
     }
 }
 
-/// What an instruction's index gives: the key's kind and the use.
-fn classify(op: u8, kind: IndexKind) -> Option<(Tag, XrefUse)> {
+/// What an instruction's index gives: the key it names, the use, and the
+/// class key it also uses (a method's or field's class).
+fn classify(op: u8, kind: IndexKind) -> Option<(Slot, XrefUse, Option<Slot>)> {
     match kind {
-        IndexKind::Method | IndexKind::MethodAndProto => Some((Tag::Method, XrefUse::Call)),
-        IndexKind::String => Some((Tag::Str, XrefUse::Uses)),
+        IndexKind::Method | IndexKind::MethodAndProto => {
+            Some((Slot::Method, XrefUse::Call, Some(Slot::MethodClass)))
+        }
+        IndexKind::String => Some((Slot::Str, XrefUse::Uses, None)),
         IndexKind::Field => {
             let name = op_info(op).name;
             let write = name.starts_with("iput") || name.starts_with("sput");
-            Some((
-                Tag::Field,
-                if write { XrefUse::Write } else { XrefUse::Read },
-            ))
+            let how = if write { XrefUse::Write } else { XrefUse::Read };
+            Some((Slot::Field, how, Some(Slot::FieldClass)))
         }
-        IndexKind::Type => matches!(
-            op_info(op).name,
-            "new-instance" | "const-class" | "check-cast" | "instance-of"
-        )
-        .then_some((Tag::Class, XrefUse::Uses)),
+        IndexKind::Type => match op_info(op).name {
+            "new-instance" | "const-class" | "check-cast" | "instance-of" => {
+                Some((Slot::Class, XrefUse::Uses, None))
+            }
+            "new-array" | "filled-new-array" | "filled-new-array/range" => {
+                Some((Slot::ElementClass, XrefUse::Uses, None))
+            }
+            _ => None,
+        },
         IndexKind::None | IndexKind::Proto | IndexKind::CallSite | IndexKind::MethodHandle => None,
     }
 }
 
-/// The tagged key of id `idx` of kind `tag`, within `MAX_KEY_BYTES`.
-fn key_text(dex: &Dex, tag: Tag, idx: u32) -> Option<String> {
-    let parts: Vec<Arc<str>> = match tag {
-        Tag::Str => vec![dex.string(idx)?],
-        Tag::Class => vec![dex.type_descriptor(idx)?],
-        Tag::Field => {
-            let f = dex.field(idx)?;
-            vec![f.class, Arc::from("->"), f.name, Arc::from(":"), f.ty]
-        }
-        Tag::Method => {
-            let m = dex.method(idx)?;
-            let proto = m.proto?;
-            let mut parts = Vec::with_capacity(proto.params.len().saturating_add(6));
-            parts.extend([m.class, Arc::from("->"), m.name, Arc::from("(")]);
-            parts.extend(proto.params);
-            parts.extend([Arc::from(")"), proto.ret]);
-            parts
-        }
+/// A key's text, or why there is none.
+enum KeyText {
+    Key(String),
+    Bad,
+    NoEdge,
+}
+
+/// The tagged key of id `idx` for `what`, within `MAX_KEY_BYTES`.
+fn key_text(dex: &Dex, what: Slot, idx: u32) -> KeyText {
+    let Some((tag, parts)) = key_parts(dex, what, idx) else {
+        return KeyText::Bad;
+    };
+    let Some(parts) = parts else {
+        return KeyText::NoEdge;
     };
     let len = parts.iter().fold(1usize, |n, p| n.saturating_add(p.len()));
     if len > MAX_KEY_BYTES {
-        return None;
+        return KeyText::Bad;
     }
     let mut out = String::with_capacity(len);
     out.push(tag.char());
     for p in &parts {
         out.push_str(p);
     }
-    Some(out)
+    KeyText::Key(out)
+}
+
+/// The parts of a key and its tag; `None` for a bad reference, `Some((_,
+/// None))` for no edge.
+fn key_parts(dex: &Dex, what: Slot, idx: u32) -> Option<(Tag, Option<Vec<Arc<str>>>)> {
+    let parts = match what {
+        Slot::Str => (Tag::Str, vec![dex.string(idx)?]),
+        Slot::Class => (Tag::Class, vec![dex.type_descriptor(idx)?]),
+        Slot::MethodClass => (Tag::Class, vec![dex.method(idx)?.class]),
+        Slot::FieldClass => (Tag::Class, vec![dex.field(idx)?.class]),
+        Slot::ElementClass => {
+            let desc = dex.type_descriptor(idx)?;
+            let element = desc.trim_start_matches('[');
+            // Only an array of a class names one.
+            if element.len() == desc.len() || !element.starts_with('L') {
+                return Some((Tag::Class, None));
+            }
+            (Tag::Class, vec![Arc::from(element)])
+        }
+        Slot::Field => {
+            let f = dex.field(idx)?;
+            (
+                Tag::Field,
+                vec![f.class, Arc::from("->"), f.name, Arc::from(":"), f.ty],
+            )
+        }
+        Slot::Method => {
+            let m = dex.method(idx)?;
+            let proto = m.proto?;
+            let mut parts = Vec::with_capacity(proto.params.len().saturating_add(6));
+            parts.extend([m.class, Arc::from("->"), m.name, Arc::from("(")]);
+            parts.extend(proto.params);
+            parts.extend([Arc::from(")"), proto.ret]);
+            (Tag::Method, parts)
+        }
+    };
+    Some((parts.0, Some(parts.1)))
 }
 
 /// Makes room for one more item, growing by doubling (at least 1,024) but
@@ -988,7 +1185,7 @@ mod tests {
             0x001c, pin as u16, // const-class
             0x001f, pin as u16, // check-cast
             0x0020, pin as u16, // instance-of
-            0x0023, pin as u16, // new-array names a type too, but not a class use
+            0x0023, pin as u16, // new-array of a non-array type: no element class
             0x001f, arr as u16, // check-cast to the array type
         ];
         b.class("LNet;", vec![(m, code)]);
@@ -1054,6 +1251,186 @@ mod tests {
     }
 
     #[test]
+    fn class_uses_include_static_calls_and_field_access() {
+        let mut b = B::default();
+        let get = b.m(
+            "Ljavax/crypto/Cipher;",
+            "getInstance",
+            "Ljavax/crypto/Cipher;",
+            &["Ljava/lang/String;"],
+        );
+        let key = b.f("LConstants;", "KEY", "Ljava/lang/String;");
+        let flag = b.f("LConstants;", "flag", "Z");
+        let m = b.m("LApp;", "go", "V", &[]);
+        let mut code = vec![0x1071, get, 0x0000]; // invoke-static {v0}
+        code.extend([0x0062, key]); // sget-object at 3
+        code.extend([0x005c, flag]); // iput-boolean at 5
+        b.class("LApp;", vec![(m, code)]);
+        let d = b.dex();
+        let index = build(&[("classes.dex", &d)]);
+        let at = "LApp;->go()V".to_string();
+        assert_eq!(
+            sites(&index, XrefTarget::Class("Ljavax/crypto/Cipher;".into())),
+            vec![("classes.dex".into(), at.clone(), 0, XrefUse::Uses)]
+        );
+        assert_eq!(
+            sites(&index, XrefTarget::Class("LConstants;".into())),
+            vec![
+                ("classes.dex".into(), at.clone(), 3, XrefUse::Uses),
+                ("classes.dex".into(), at.clone(), 5, XrefUse::Uses),
+            ]
+        );
+        // The method answer is unchanged.
+        assert_eq!(
+            sites(
+                &index,
+                method(
+                    "Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;"
+                )
+            ),
+            vec![("classes.dex".into(), at, 0, XrefUse::Call)]
+        );
+    }
+
+    #[test]
+    fn class_uses_include_new_array_element_class() {
+        let mut b = B::default();
+        let one = b.t("[Lcom/x/Pin;");
+        let two = b.t("[[Lcom/x/Pin;");
+        let ints = b.t("[I");
+        let m = b.m("LApp;", "go", "V", &[]);
+        let code = vec![
+            0x0023,
+            one as u16, // new-array at 0
+            0x1024,
+            two as u16,
+            0x0000, // filled-new-array {v0} at 2
+            0x0125,
+            one as u16,
+            0x0000, // filled-new-array/range {v0} at 5
+            0x0023,
+            ints as u16, // new-array int[] at 8: no class
+        ];
+        b.class("LApp;", vec![(m, code)]);
+        let d = b.dex();
+        let index = build(&[("classes.dex", &d)]);
+        assert_eq!(
+            sites(&index, XrefTarget::Class("Lcom/x/Pin;".into()))
+                .iter()
+                .map(|s| (s.2, s.3))
+                .collect::<Vec<_>>(),
+            vec![(0, XrefUse::Uses), (2, XrefUse::Uses), (5, XrefUse::Uses)]
+        );
+        assert!(sites(&index, XrefTarget::Class("I".into())).is_empty());
+        assert!(sites(&index, XrefTarget::Class("[I".into())).is_empty());
+        assert_eq!(index.edge_count(), 3);
+        assert_eq!(index.skipped(), 0);
+        assert!(index.partial.is_empty(), "{:?}", index.partial);
+    }
+
+    #[test]
+    fn one_class_edge_per_site() {
+        let mut b = B::default();
+        // A new-instance, a call on the same class and a field read of it:
+        // each site gives one class edge, never two.
+        let foo = b.t("LFoo;");
+        let init = b.m("LFoo;", "<init>", "V", &[]);
+        let f = b.f("LFoo;", "x", "I");
+        let m = b.m("LFoo;", "go", "V", &[]);
+        let code = vec![
+            0x0022, foo as u16, // new-instance at 0
+            0x1070, init, 0x0000, // invoke-direct {v0} at 2
+            0x0052, f, // iget at 5
+        ];
+        b.class("LFoo;", vec![(m, code)]);
+        let d = b.dex();
+        let index = build(&[("classes.dex", &d)]);
+        let offs: Vec<u32> = sites(&index, XrefTarget::Class("LFoo;".into()))
+            .iter()
+            .map(|s| s.2)
+            .collect();
+        assert_eq!(offs, vec![0, 2, 5]);
+        assert_eq!(index.edge_count(), 5);
+    }
+
+    /// `LCfg;` with static fields `KEY:String` = "s3cr3t-api-key" and
+    /// `TYPE:Class` = `Lcom/x/Impl;`, and a method reading `KEY`.
+    fn static_values_dex() -> Dex {
+        let mut b = B::default();
+        let key = b.f("LCfg;", "KEY", "Ljava/lang/String;");
+        let ty = b.f("LCfg;", "TYPE", "Ljava/lang/Class;");
+        let secret = b.s("s3cr3t-api-key");
+        let imp = b.t("Lcom/x/Impl;");
+        let m = b.m("LCfg;", "read", "V", &[]);
+        b.class("LCfg;", vec![(m, vec![0x0062, key])]);
+        let c = b.spec.classes.last_mut().unwrap();
+        c.static_fields = vec![(u32::from(key), 0x19), (u32::from(ty), 0x19)];
+        // encoded_array: 2 values, String(secret), Type(imp).
+        c.static_values = Some(vec![0x02, 0x17, secret as u8, 0x18, imp as u8]);
+        b.dex()
+    }
+
+    #[test]
+    fn string_in_static_initial_value_has_user() {
+        let d = static_values_dex();
+        let index = build(&[("classes.dex", &d)]);
+        assert_eq!(
+            sites(&index, XrefTarget::Str("s3cr3t-api-key".into())),
+            vec![(
+                "classes.dex".into(),
+                "LCfg;->KEY:Ljava/lang/String;".into(),
+                0,
+                XrefUse::Uses
+            )]
+        );
+        // And the field's readers lead on from there.
+        assert_eq!(
+            sites(
+                &index,
+                XrefTarget::Field("LCfg;->KEY:Ljava/lang/String;".into())
+            ),
+            vec![(
+                "classes.dex".into(),
+                "LCfg;->read()V".into(),
+                0,
+                XrefUse::Read
+            )]
+        );
+        assert!(index.partial.is_empty(), "{:?}", index.partial);
+    }
+
+    #[test]
+    fn type_in_static_initial_value_is_class_use() {
+        let d = static_values_dex();
+        let index = build(&[("classes.dex", &d)]);
+        assert_eq!(
+            sites(&index, XrefTarget::Class("Lcom/x/Impl;".into())),
+            vec![(
+                "classes.dex".into(),
+                "LCfg;->TYPE:Ljava/lang/Class;".into(),
+                0,
+                XrefUse::Uses
+            )]
+        );
+    }
+
+    #[test]
+    fn huge_first_definition_doesnt_hide_a_later_one() {
+        let mut b = B::default();
+        let target = b.m("LT;", "t", "V", &[]);
+        let m = b.m("LT;", "go", "V", &[]);
+        let mut huge = invoke_static(target);
+        huge.resize(XREF_UNITS_PER_METHOD, 0x0000);
+        // Two classes define the same method id: the huge one first.
+        b.class("LT;", vec![(m, huge)]);
+        b.class("LT;", vec![(m, invoke_static(target))]);
+        let d = b.dex();
+        let index = build(&[("classes.dex", &d)]);
+        assert_eq!(sites(&index, method("LT;->t()V")).len(), 1);
+        assert_eq!(index.partial.len(), 1, "{:?}", index.partial);
+    }
+
+    #[test]
     fn huge_method_skipped_with_note() {
         let mut b = B::default();
         let target = b.m("LT;", "t", "V", &[]);
@@ -1102,8 +1479,9 @@ mod tests {
         };
         let index = build_with(&[("classes.dex".to_string(), &d)], later(), caps);
         assert_eq!(index.edge_count(), 4);
+        // Each call is two edges: the method and its class.
         let (got, more) = index.query(&method("LT;->t()V"), 100);
-        assert_eq!(got.len(), 4);
+        assert_eq!(got.len(), 2);
         assert!(!more);
         assert_eq!(index.partial.len(), 1, "{:?}", index.partial);
         assert!(
@@ -1155,7 +1533,8 @@ mod tests {
         let d = b.dex();
         let index = build(&[("classes.dex", &d)]);
         assert_eq!(index.skipped(), 4);
-        assert_eq!(index.edge_count(), 2);
+        // The call and the read, each with its class use.
+        assert_eq!(index.edge_count(), 4);
         assert_eq!(sites(&index, method("LT;->t()V")).len(), 1);
         assert_eq!(sites(&index, XrefTarget::Field("LT;->f:I".into())).len(), 1);
         assert_eq!(index.partial.len(), 1, "{:?}", index.partial);
