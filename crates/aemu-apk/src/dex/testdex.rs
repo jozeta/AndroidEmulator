@@ -107,6 +107,9 @@ pub(crate) struct DexSpec {
     pub classes: Vec<ClassSpec>,
     /// Raw `encoded_array` bytes of each call site item.
     pub call_sites: Vec<Vec<u8>>,
+    /// The item each call site id points to (by `call_sites` index); empty
+    /// for one id per item.
+    pub call_site_ids: Vec<usize>,
     /// `(kind, field or method id)` of each method handle.
     pub method_handles: Vec<(u16, u16)>,
 }
@@ -122,6 +125,7 @@ impl Default for DexSpec {
             methods: Vec::new(),
             classes: Vec::new(),
             call_sites: Vec::new(),
+            call_site_ids: Vec::new(),
             method_handles: Vec::new(),
         }
     }
@@ -388,8 +392,13 @@ impl DexSpec {
             }
             align4(&mut v);
             let ids_off = at(&v);
-            for o in &item_offs {
-                v.extend(o.to_le_bytes());
+            let ids: Vec<usize> = if self.call_site_ids.is_empty() {
+                (0..item_offs.len()).collect()
+            } else {
+                self.call_site_ids.clone()
+            };
+            for &k in &ids {
+                v.extend(item_offs[k].to_le_bytes());
             }
             let handles_off = at(&v);
             for (kind, member) in &self.method_handles {
@@ -401,7 +410,7 @@ impl DexSpec {
             map_off = at(&v);
             v.extend(2u32.to_le_bytes());
             for (ty, n, off) in [
-                (7u16, self.call_sites.len(), ids_off),
+                (7u16, ids.len(), ids_off),
                 (8u16, self.method_handles.len(), handles_off),
             ] {
                 v.extend(ty.to_le_bytes());

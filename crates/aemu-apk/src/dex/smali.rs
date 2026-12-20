@@ -11,28 +11,37 @@
 //!   methods are decoded one at a time and dropped; nothing recurses and
 //!   nothing indexes.
 //! - **Plain text:** every name, type and string is escaped (baksmali's
-//!   string escapes; names and types keep printable ASCII and escape the
-//!   rest as `\uXXXX`, where baksmali writes them raw), so the text is
-//!   printable ASCII and newlines only, plus the `…` of our own notes.
+//!   string escapes; names and types keep printable ASCII, double `\` and
+//!   escape the rest as `\uXXXX`, where baksmali writes them raw), so the
+//!   text is printable ASCII and newlines only, plus the `…` of our own
+//!   notes.
 //! - **Links** carry raw keys in the xref index's forms (`Lcls;`,
 //!   `Lcls;->name(params)ret`, `Lcls;->name:type`, a string's content), so
-//!   a link can be passed straight to an xref query.
+//!   a link can be passed straight to an xref query; a key longer than
+//!   [`MAX_KEY_TEXT`] gives no link (measured before it is built).
 //! - **Caps:** at most [`MAX_METHODS_PER_REQUEST`] methods and
 //!   [`MAX_SMALI_BYTES`] of text and link keys per request; past the bytes
-//!   the text ends with [`CUT_LINE`].
+//!   the text ends with [`CUT_LINE`]. Every line is built within the room
+//!   left (a hostile prototype of 65,535 huge types costs no more than the
+//!   room), and one that runs out ends with [`CUT_MARK`]. Call site arrays
+//!   are read once per item per request, within one value budget for the
+//!   request ([`CALL_SITE_LIMIT`] past it).
 //! - **Not shown:** annotations and local-variable debug entries (one
 //!   [`ANNOTATIONS_NOT_SHOWN`] line stands for them: in the class header
 //!   when the class has an annotations directory, in a method when its
 //!   debug info has local entries), hidden-API flags, and baksmali's
 //!   comments for duplicate members and static finals set in `<clinit>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Range;
 
 use super::insn::{Decoded, Insn, MAX_INSNS_PER_METHOD, Payload, Regs, decode_method};
-use super::model::{ClassDef, CodeItem, Dex, EncodedMethod, EncodedValue, FieldRef, MethodRef};
+use super::model::{
+    CallSiteValues, ClassDef, CodeItem, Dex, EncodedMethod, EncodedValue, FieldRef, MethodRef,
+    ProtoRef,
+};
 use super::opcodes::{Format, IndexKind, op_info};
 
 /// Most methods one request prints; a class view pages its methods.
@@ -47,10 +56,26 @@ pub const ANNOTATIONS_NOT_SHOWN: &str = "# annotations not shown";
 
 /// What each line's record is charged against [`MAX_SMALI_BYTES`].
 const LINE_RECORD: usize = std::mem::size_of::<LineInfo>();
+/// Longest link key: a reference whose key is longer gets no link. 4 KiB
+/// is far past any real class, member or prototype, and keeps a request's
+/// keys small next to its text.
+pub const MAX_KEY_TEXT: usize = 4 << 10;
+/// How a line cut while it was built ends.
+pub const CUT_MARK: &str = "…    # cut";
+/// What an `invoke-custom` shows once the request's budget for call site
+/// values is spent.
+pub const CALL_SITE_LIMIT: &str = "# call site not decoded (limit)";
+
 /// Most bytes of one flat value (a call site's arguments); past it `…`.
 const MAX_FLAT_VALUE: usize = 64 << 10;
-/// Code units per indent step, as baksmali indents.
+/// Spaces per indent step, as baksmali indents.
 const INDENT: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Call site arrays decoded on this thread (tests count them).
+    static CALL_SITE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A method of a class: its position in the direct or the virtual list.
 /// In a class's order (and in `LineInfo::method`), the direct methods come
@@ -230,6 +255,7 @@ struct Out {
     /// Bytes charged: the text, the link keys and the line records.
     spent: usize,
     cut: bool,
+    sites: CallSites,
 }
 
 impl Out {
@@ -249,10 +275,7 @@ impl Out {
             .saturating_add(LINE_RECORD);
         let room = MAX_SMALI_BYTES.saturating_sub(CUT_LINE.len().saturating_add(1));
         if self.spent.saturating_add(need) > room {
-            self.text.push_str(CUT_LINE);
-            self.text.push('\n');
-            self.lines.push(LineInfo::default());
-            self.cut = true;
+            self.end();
             return false;
         }
         self.text.extend(std::iter::repeat_n(' ', indent));
@@ -261,6 +284,46 @@ impl Out {
         self.lines.push(info);
         self.spent = self.spent.saturating_add(need);
         true
+    }
+
+    /// The cut line; nothing more is added.
+    fn end(&mut self) {
+        self.text.push_str(CUT_LINE);
+        self.text.push('\n');
+        self.lines.push(LineInfo::default());
+        self.cut = true;
+    }
+
+    /// An empty line to build within the room left: what a line at
+    /// `indent` may still hold besides its cut mark, a link of at most
+    /// [`MAX_KEY_TEXT`], its record and the cut line.
+    fn text(&self, indent: usize) -> Text {
+        let reserve = indent
+            .saturating_add(1)
+            .saturating_add(LINE_RECORD)
+            .saturating_add(MAX_KEY_TEXT)
+            .saturating_add(CUT_MARK.len())
+            .saturating_add(CUT_LINE.len())
+            .saturating_add(1);
+        let room = MAX_SMALI_BYTES
+            .saturating_sub(self.spent)
+            .saturating_sub(reserve);
+        Text::new(if self.cut { 0 } else { room })
+    }
+
+    /// Adds a built line. One cut while it was built (the room ran out)
+    /// ends with [`CUT_MARK`], and ends the request.
+    fn put(&mut self, indent: usize, t: Text, info: LineInfo) -> bool {
+        let Text { mut s, cut, .. } = t;
+        if !cut {
+            return self.line(indent, &s, info);
+        }
+        s.push_str(CUT_MARK);
+        self.line(indent, &s, info);
+        if !self.cut {
+            self.end();
+        }
+        false
     }
 
     fn blank(&mut self) {
@@ -346,22 +409,25 @@ fn info_link(link: Option<LinkTarget>) -> LineInfo {
 }
 
 fn write_class_header(out: &mut Out, dex: &Dex, def: &ClassDef) {
-    let class = type_or_bad(dex, def.class);
-    out.line(
-        0,
-        &format!(".class {}{}", flags(CLASS_FLAGS, def.access), class.0),
-        info_link(class.1),
-    );
+    let mut t = out.text(0);
+    t.push_str(".class ");
+    t.push_str(&flags(CLASS_FLAGS, def.access));
+    let link = type_or_bad(&mut t, dex, def.class);
+    out.put(0, t, info_link(link));
     if let Some(sup) = def.superclass {
-        let sup = type_or_bad(dex, sup);
-        out.line(0, &format!(".super {}", sup.0), info_link(sup.1));
+        let mut t = out.text(0);
+        t.push_str(".super ");
+        let link = type_or_bad(&mut t, dex, sup);
+        out.put(0, t, info_link(link));
     }
     if let Some(src) = def.source_file {
-        let text = match dex.string(src) {
-            Some(s) => quoted(&s),
-            None => bad("string", src),
-        };
-        out.line(0, &format!(".source {text}"), LineInfo::default());
+        let mut t = out.text(0);
+        t.push_str(".source ");
+        match dex.string(src) {
+            Some(s) => quoted(&mut t, &s),
+            None => t.push_str(&bad("string", src)),
+        }
+        out.put(0, t, LineInfo::default());
     }
     if !def.complete {
         out.line(
@@ -373,9 +439,14 @@ fn write_class_header(out: &mut Out, dex: &Dex, def: &ClassDef) {
     if !def.interfaces.is_empty() {
         out.blank();
         out.line(0, "# interfaces", LineInfo::default());
-        for &t in def.interfaces.iter() {
-            let t = type_or_bad(dex, t);
-            out.line(0, &format!(".implements {}", t.0), info_link(t.1));
+        for &ty in def.interfaces.iter() {
+            if out.cut {
+                return;
+            }
+            let mut t = out.text(0);
+            t.push_str(".implements ");
+            let link = type_or_bad(&mut t, dex, ty);
+            out.put(0, t, info_link(link));
         }
     }
     if def.annotations_off != 0 {
@@ -412,29 +483,25 @@ fn write_fields(out: &mut Out, dex: &Dex, def: &ClassDef) {
                 out.blank();
             }
             let value = if with_values { values.get(k) } else { None };
-            let (head, link) = match dex.field(field.field) {
-                Some(f) => (
-                    format!(
-                        ".field {}{}:{}",
-                        flags(FIELD_FLAGS, field.access),
-                        simple_name(&f.name),
-                        type_text(&f.ty)
-                    ),
-                    Some(LinkTarget::Field(field_key(&f))),
-                ),
-                None => (
-                    format!(
-                        ".field {}{}",
-                        flags(FIELD_FLAGS, field.access),
-                        bad("field", field.field)
-                    ),
-                    None,
-                ),
+            let mut head = out.text(0);
+            head.push_str(".field ");
+            head.push_str(&flags(FIELD_FLAGS, field.access));
+            let link = match dex.field(field.field) {
+                Some(f) => {
+                    simple_name(&mut head, &f.name);
+                    head.push(':');
+                    type_text(&mut head, &f.ty);
+                    field_key(&f)
+                }
+                None => {
+                    head.push_str(&bad("field", field.field));
+                    None
+                }
             };
             match value {
                 Some(v) => write_field_value(out, dex, head, v, info_link(link)),
                 None => {
-                    out.line(0, &head, info_link(link));
+                    out.put(0, head, info_link(link));
                 }
             }
         }
@@ -444,7 +511,7 @@ fn write_fields(out: &mut Out, dex: &Dex, def: &ClassDef) {
 /// `head = value`, an array over several lines as baksmali writes it
 /// (`{`, one element per line indented by four, `,` between, `}`), without
 /// recursion.
-fn write_field_value(out: &mut Out, dex: &Dex, head: String, value: &EncodedValue, info: LineInfo) {
+fn write_field_value(out: &mut Out, dex: &Dex, head: Text, value: &EncodedValue, info: LineInfo) {
     struct Frame<'a> {
         items: std::slice::Iter<'a, EncodedValue>,
         indent: usize,
@@ -465,8 +532,9 @@ fn write_field_value(out: &mut Out, dex: &Dex, head: String, value: &EncodedValu
             match v {
                 EncodedValue::Array(items) if !items.is_empty() => {
                     pending.1.push('{');
-                    out.line(pending.0, &pending.1, take_info());
-                    pending = (indent, String::new());
+                    let (at, line) = std::mem::replace(&mut pending, (indent, Text::new(0)));
+                    out.put(at, line, take_info());
+                    pending = (indent, out.text(indent));
                     stack.push(Frame {
                         items: items.iter(),
                         indent: indent.saturating_add(INDENT),
@@ -474,48 +542,60 @@ fn write_field_value(out: &mut Out, dex: &Dex, head: String, value: &EncodedValu
                     });
                 }
                 EncodedValue::Array(_) => pending.1.push_str("{}"),
-                other => pending.1.push_str(&scalar_value(dex, other)),
+                other => scalar_value(&mut pending.1, dex, other),
             }
             continue;
         }
         let Some(top) = stack.last_mut() else { break };
         match top.items.next() {
             Some(item) => {
+                let indent = top.indent;
                 if !top.first {
                     pending.1.push(',');
-                    out.line(pending.0, &pending.1, take_info());
+                    let (at, line) = std::mem::replace(&mut pending, (indent, Text::new(0)));
+                    out.put(at, line, take_info());
                 }
                 top.first = false;
-                pending = (top.indent, String::new());
-                next = Some((item, top.indent));
+                pending = (indent, out.text(indent));
+                next = Some((item, indent));
             }
             None => {
                 let indent = top.indent.saturating_sub(INDENT);
                 stack.pop();
-                out.line(pending.0, &pending.1, take_info());
-                pending = (indent, "}".to_string());
+                let (at, line) = std::mem::replace(&mut pending, (indent, Text::new(0)));
+                out.put(at, line, take_info());
+                pending = (indent, out.text(indent));
+                pending.1.push('}');
             }
         }
     }
-    out.line(pending.0, &pending.1, take_info());
+    let (at, line) = pending;
+    out.put(at, line, take_info());
 }
 
 // ---- Methods ----
 
 /// The method's text up to its name and prototype, and its key.
-fn method_head(dex: &Dex, em: &EncodedMethod) -> (String, Option<LinkTarget>, Option<MethodRef>) {
-    let fl = flags(METHOD_FLAGS, em.access);
+fn method_head(
+    out: &Out,
+    dex: &Dex,
+    em: &EncodedMethod,
+) -> (Text, Option<LinkTarget>, Option<MethodRef>) {
+    let mut t = out.text(0);
+    t.push_str(".method ");
+    t.push_str(&flags(METHOD_FLAGS, em.access));
     match dex.method(em.method) {
         Some(m) if m.proto.is_some() => {
-            let text = format!(".method {fl}{}", method_desc(&m, false).unwrap_or_default());
-            let key = method_key(&m).map(LinkTarget::Method);
-            (text, key, Some(m))
+            let key = m.proto.as_ref().and_then(|proto| {
+                method_desc(&mut t, &m, proto, false);
+                method_key(&m, proto)
+            });
+            (t, key, Some(m))
         }
-        _ => (
-            format!(".method {fl}{}", bad("method", em.method)),
-            None,
-            None,
-        ),
+        _ => {
+            t.push_str(&bad("method", em.method));
+            (t, None, None)
+        }
     }
 }
 
@@ -525,8 +605,8 @@ fn write_method(out: &mut Out, dex: &Dex, pos: usize, em: &EncodedMethod) {
         offset,
         link,
     };
-    let (head, key, mref) = method_head(dex, em);
-    out.line(0, &head, at(None, key));
+    let (head, key, mref) = method_head(out, dex, em);
+    out.put(0, head, at(None, key));
     if em.code_off == 0 {
         out.line(0, ".end method", at(None, None));
         return;
@@ -563,11 +643,12 @@ fn write_method(out: &mut Out, dex: &Dex, pos: usize, em: &EncodedMethod) {
                 .flatten()
                 .and_then(|s| dex.string(s));
             if let Some(name) = name {
-                out.line(
-                    INDENT,
-                    &format!(".param p{reg}, {}    # {}", quoted(&name), type_text(ty)),
-                    at(None, None),
-                );
+                let mut t = out.text(INDENT);
+                let _ = write!(t, ".param p{reg}, ");
+                quoted(&mut t, &name);
+                t.push_str("    # ");
+                type_text(&mut t, ty);
+                out.put(INDENT, t, at(None, None));
             }
             reg = reg.saturating_add(if matches!(&**ty, "J" | "D") { 2 } else { 1 });
         }
@@ -917,27 +998,35 @@ impl<'a> Body<'a> {
                         self.label_text(place.start, LABEL_ORDER, "try_start_"),
                         self.label_text(place.last, TRY_END_ORDER, "try_end_")
                     );
-                    let text = match ty {
-                        None => format!(
-                            ".catchall {range} {}",
-                            self.label_text(handler, LABEL_ORDER, "catchall_")
-                        ),
+                    let mut text = out.text(INDENT);
+                    match ty {
+                        None => {
+                            let label = self.label_text(handler, LABEL_ORDER, "catchall_");
+                            let _ = write!(text, ".catchall {range} {label}");
+                        }
                         Some(ty) => {
                             let label = self.label_text(handler, LABEL_ORDER, "catch_");
                             match self.dex.type_descriptor(ty) {
-                                Some(d) => format!(".catch {} {range} {label}", type_text(&d)),
-                                None => format!(".catch {range} {label}    {}", bad("type", ty)),
+                                Some(d) => {
+                                    text.push_str(".catch ");
+                                    type_text(&mut text, &d);
+                                    let _ = write!(text, " {range} {label}");
+                                }
+                                None => {
+                                    let _ = write!(
+                                        text,
+                                        ".catch {range} {label}    {}",
+                                        bad("type", ty)
+                                    );
+                                }
                             }
                         }
-                    };
-                    out.line(INDENT, &text, at(Some(LinkTarget::Label(handler))));
+                    }
+                    out.put(INDENT, text, at(Some(LinkTarget::Label(handler))));
                 }
                 Item::Insn(k) => {
-                    let Some(insn) = self.decoded.insns.get(k) else {
-                        continue;
-                    };
-                    for (text, link) in self.insn_lines(insn) {
-                        out.line(INDENT, &text, at(link));
+                    if let Some(insn) = self.decoded.insns.get(k) {
+                        self.write_insn(out, insn, at);
                     }
                 }
                 Item::Payload(addr) => {
@@ -951,35 +1040,43 @@ impl<'a> Body<'a> {
 
     /// An instruction's line (two when a `31t` names no valid payload: a
     /// note, then the instruction commented out with its offset).
-    fn insn_lines(&self, insn: &Insn) -> Vec<(String, Option<LinkTarget>)> {
+    fn write_insn(&self, out: &mut Out, insn: &Insn, at: impl Fn(Option<LinkTarget>) -> LineInfo) {
         let info = op_info(insn.op);
         let name = info.name;
         let mut link = None;
-        let reference = |kind: IndexKind, idx: u32, link: &mut Option<LinkTarget>| {
-            let (text, l) = self.reference(kind, idx);
-            if link.is_none() {
-                *link = l;
-            }
-            text
-        };
-        let index = insn.index;
         let lit = insn.literal.unwrap_or_default();
         let a = self.nth(insn, 0);
         let b = self.nth(insn, 1);
-        let text = match info.format {
-            Format::F10x => name.to_string(),
-            Format::F12x | Format::F22x | Format::F32x => format!("{name} {a}, {b}"),
-            Format::F11n => format!("{name} {a}, {}", signed_int_or_long(lit)),
-            Format::F11x => format!("{name} {a}"),
+        let mut t = out.text(INDENT);
+        // The instruction's reference (and its link, the first one's).
+        let mut reference = |t: &mut Text, kind: IndexKind, idx: Option<u32>, out: &mut Out| {
+            if let Some(idx) = idx {
+                let l = self.reference(t, &mut out.sites, insn.op, kind, idx);
+                if link.is_none() {
+                    link = l;
+                }
+            }
+        };
+        let index = insn.index.map(|(_, i)| i);
+        let kind = insn.index.map_or(IndexKind::None, |(k, _)| k);
+        match info.format {
+            Format::F10x => t.push_str(name),
+            Format::F12x | Format::F22x | Format::F32x => {
+                let _ = write!(t, "{name} {a}, {b}");
+            }
+            Format::F11n => {
+                let _ = write!(t, "{name} {a}, {}", signed_int_or_long(lit));
+            }
+            Format::F11x => {
+                let _ = write!(t, "{name} {a}");
+            }
             Format::F10t | Format::F20t | Format::F30t => {
                 let target = self.target(insn, &mut link);
-                format!("{name} {target}")
+                let _ = write!(t, "{name} {target}");
             }
             Format::F20bc => {
-                let r = index
-                    .map(|(k, i)| reference(k, i, &mut link))
-                    .unwrap_or_default();
-                format!("{name} {lit}, {r}")
+                let _ = write!(t, "{name} {lit}, ");
+                reference(&mut t, kind, index, out);
             }
             Format::F21t | Format::F22t | Format::F31t => {
                 let regs = if info.format == Format::F22t {
@@ -989,69 +1086,62 @@ impl<'a> Body<'a> {
                 };
                 if info.format == Format::F31t && self.target_of(insn).is_none() {
                     let rel = insn.target.unwrap_or_default();
-                    return vec![
-                        ("# invalid payload reference".to_string(), None),
-                        (format!("#{name} {regs}, {}", offset_text(rel)), None),
-                    ];
+                    out.line(INDENT, "# invalid payload reference", at(None));
+                    out.line(
+                        INDENT,
+                        &format!("#{name} {regs}, {}", offset_text(rel)),
+                        at(None),
+                    );
+                    return;
                 }
                 let target = self.target(insn, &mut link);
-                format!("{name} {regs}, {target}")
+                let _ = write!(t, "{name} {regs}, {target}");
             }
             Format::F21s | Format::F21h | Format::F31i | Format::F51l => {
-                let mut s = format!("{name} {a}, {}", signed_int_or_long(lit));
+                let _ = write!(t, "{name} {a}, {}", signed_int_or_long(lit));
                 if matches!(insn.op, 0x16..=0x19) {
-                    s.push_str(&double_comment(lit));
+                    t.push_str(&double_comment(lit));
                 } else {
-                    s.push_str(&float_comment(lit as i32));
+                    t.push_str(&float_comment(lit as i32));
                 }
-                s
             }
             Format::F21c | Format::F31c => {
-                let r = index
-                    .map(|(k, i)| reference(k, i, &mut link))
-                    .unwrap_or_default();
-                format!("{name} {a}, {r}")
+                let _ = write!(t, "{name} {a}, ");
+                reference(&mut t, kind, index, out);
             }
             Format::F22b | Format::F22s => {
-                format!("{name} {a}, {b}, {}", signed_int_or_long(lit))
+                let _ = write!(t, "{name} {a}, {b}, {}", signed_int_or_long(lit));
             }
             Format::F22c => {
-                let r = index
-                    .map(|(k, i)| reference(k, i, &mut link))
-                    .unwrap_or_default();
-                format!("{name} {a}, {b}, {r}")
+                let _ = write!(t, "{name} {a}, {b}, ");
+                reference(&mut t, kind, index, out);
             }
             Format::F22cs => {
-                let i = index.map(|(_, i)| i).unwrap_or_default();
-                format!("{name} {a}, {b}, field@{i:#x}")
+                let _ = write!(t, "{name} {a}, {b}, field@{:#x}", index.unwrap_or_default());
             }
-            Format::F23x => format!("{name} {a}, {b}, {}", self.nth(insn, 2)),
+            Format::F23x => {
+                let _ = write!(t, "{name} {a}, {b}, {}", self.nth(insn, 2));
+            }
             Format::F35c | Format::F3rc => {
-                let r = index
-                    .map(|(k, i)| reference(k, i, &mut link))
-                    .unwrap_or_default();
-                format!("{name} {}, {r}", self.regs(&insn.regs))
+                let _ = write!(t, "{name} {}, ", self.regs(&insn.regs));
+                reference(&mut t, kind, index, out);
             }
             Format::F35ms | Format::F3rms => {
-                let i = index.map(|(_, i)| i).unwrap_or_default();
-                format!("{name} {}, vtable@{i}", self.regs(&insn.regs))
+                let i = index.unwrap_or_default();
+                let _ = write!(t, "{name} {}, vtable@{i}", self.regs(&insn.regs));
             }
             Format::F35mi | Format::F3rmi => {
-                let i = index.map(|(_, i)| i).unwrap_or_default();
-                format!("{name} {}, inline@{i}", self.regs(&insn.regs))
+                let i = index.unwrap_or_default();
+                let _ = write!(t, "{name} {}, inline@{i}", self.regs(&insn.regs));
             }
             Format::F45cc | Format::F4rcc => {
-                let r = index
-                    .map(|(_, i)| reference(IndexKind::Method, i, &mut link))
-                    .unwrap_or_default();
-                let p = insn
-                    .index2
-                    .map(|i| reference(IndexKind::Proto, i, &mut link))
-                    .unwrap_or_default();
-                format!("{name} {}, {r}, {p}", self.regs(&insn.regs))
+                let _ = write!(t, "{name} {}, ", self.regs(&insn.regs));
+                reference(&mut t, IndexKind::Method, index, out);
+                t.push_str(", ");
+                reference(&mut t, IndexKind::Proto, insn.index2, out);
             }
-        };
-        vec![(text, link)]
+        }
+        out.put(INDENT, t, at(link));
     }
 
     /// A branch's label (and its link), or its offset when the target lies
@@ -1070,33 +1160,67 @@ impl<'a> Body<'a> {
     }
 
     /// A reference as smali writes it, and its link; a bad index as a
-    /// comment.
-    fn reference(&self, kind: IndexKind, idx: u32) -> (String, Option<LinkTarget>) {
+    /// comment. `op` is the instruction's: the array-making ones link
+    /// their element class, as the xref index keys them.
+    fn reference(
+        &self,
+        t: &mut Text,
+        sites: &mut CallSites,
+        op: u8,
+        kind: IndexKind,
+        idx: u32,
+    ) -> Option<LinkTarget> {
         let dex = self.dex;
-        let found = match kind {
-            IndexKind::String => dex
-                .string(idx)
-                .map(|s| (quoted(&s), Some(LinkTarget::Str(s.to_string())))),
-            IndexKind::Type => dex
-                .type_descriptor(idx)
-                .map(|d| (type_text(&d), Some(LinkTarget::Class(d.to_string())))),
-            IndexKind::Field => dex
-                .field(idx)
-                .map(|f| (field_desc(&f), Some(LinkTarget::Field(field_key(&f))))),
-            IndexKind::Method | IndexKind::MethodAndProto => dex.method(idx).and_then(|m| {
-                Some((
-                    method_desc(&m, true)?,
-                    method_key(&m).map(LinkTarget::Method),
-                ))
-            }),
-            IndexKind::Proto => dex
-                .proto(idx)
-                .map(|p| (proto_text(&p.params, &p.ret), None)),
-            IndexKind::CallSite => call_site_text(dex, idx).map(|t| (t, None)),
-            IndexKind::MethodHandle => method_handle_text(dex, idx).map(|t| (t, None)),
-            IndexKind::None => None,
-        };
-        found.unwrap_or_else(|| (bad(kind_name(kind), idx), None))
+        match kind {
+            IndexKind::String => {
+                if let Some(s) = dex.string(idx) {
+                    quoted(t, &s);
+                    return key([&*s]).map(LinkTarget::Str);
+                }
+            }
+            IndexKind::Type => {
+                if let Some(d) = dex.type_descriptor(idx) {
+                    type_text(t, &d);
+                    return if matches!(op, 0x23..=0x25) {
+                        element_class(&d)
+                    } else {
+                        key([&*d]).map(LinkTarget::Class)
+                    };
+                }
+            }
+            IndexKind::Field => {
+                if let Some(f) = dex.field(idx) {
+                    field_desc(t, &f);
+                    return field_key(&f);
+                }
+            }
+            IndexKind::Method | IndexKind::MethodAndProto => {
+                if let Some(m) = dex.method(idx)
+                    && let Some(proto) = m.proto.as_ref()
+                {
+                    method_desc(t, &m, proto, true);
+                    return method_key(&m, proto);
+                }
+            }
+            IndexKind::Proto => {
+                if let Some(p) = dex.proto(idx) {
+                    proto_text(t, &p.params, &p.ret);
+                    return None;
+                }
+            }
+            IndexKind::CallSite => {
+                call_site_text(t, dex, idx, sites);
+                return None;
+            }
+            IndexKind::MethodHandle => {
+                if method_handle_text(t, dex, idx).is_some() {
+                    return None;
+                }
+            }
+            IndexKind::None => {}
+        }
+        t.push_str(&bad(kind_name(kind), idx));
+        None
     }
 
     fn write_payload(&self, out: &mut Out, addr: u32, payload: &Payload, pos: usize) {
@@ -1206,6 +1330,16 @@ fn kind_name(kind: IndexKind) -> &'static str {
     }
 }
 
+/// The link of an array type's element class (as the xref index keys
+/// `new-array` and `filled-new-array`); none for a primitive array.
+fn element_class(desc: &str) -> Option<LinkTarget> {
+    let element = desc.trim_start_matches('[');
+    if element.len() == desc.len() || !element.starts_with('L') {
+        return None;
+    }
+    key([element]).map(LinkTarget::Class)
+}
+
 /// A relative offset as baksmali writes one without a label: `+8`, `-3`.
 fn offset_text(rel: i32) -> String {
     if rel >= 0 {
@@ -1231,25 +1365,91 @@ fn comment(note: &str) -> String {
 
 // ---- Names, types, references ----
 
+/// Text built within a byte limit (the room left in the request): past it
+/// nothing more is added and the text is marked cut, so no builder makes
+/// more than the request can hold, whatever the input's sizes.
+struct Text {
+    s: String,
+    limit: usize,
+    cut: bool,
+}
+
+impl Text {
+    fn new(limit: usize) -> Text {
+        Text {
+            s: String::new(),
+            limit,
+            cut: false,
+        }
+    }
+
+    fn push_str(&mut self, part: &str) {
+        if self.cut {
+            return;
+        }
+        let room = self.limit.saturating_sub(self.s.len());
+        if part.len() <= room {
+            self.s.push_str(part);
+            return;
+        }
+        let mut end = room;
+        while end > 0 && !part.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.s.push_str(part.get(..end).unwrap_or_default());
+        self.cut = true;
+    }
+
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    /// Runs `f` with at most `max` more bytes; past them `…` is added and
+    /// the text goes on (a flat value's own cap).
+    fn within(&mut self, max: usize, f: impl FnOnce(&mut Text)) {
+        if self.cut {
+            return;
+        }
+        let outer = self.limit;
+        let inner = outer.min(self.s.len().saturating_add(max));
+        self.limit = inner;
+        f(self);
+        self.limit = outer;
+        if self.cut && inner < outer {
+            self.cut = false;
+            self.push('…');
+        }
+    }
+}
+
+impl fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
 /// `\uXXXX` for each UTF-16 unit of `c`, lowercase hex.
-fn push_unit_escapes(out: &mut String, c: char) {
+fn push_unit_escapes(out: &mut impl fmt::Write, c: char) {
     let mut buf = [0u16; 2];
     for u in c.encode_utf16(&mut buf) {
         let _ = write!(out, "\\u{u:04x}");
     }
 }
 
-/// A name or type part: printable ASCII as is, the rest as `\uXXXX`.
-fn escape_name(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// A name or type part: printable ASCII as is (`\` doubled, so an escape
+/// can't be faked), the rest as `\uXXXX`.
+fn escape_name(t: &mut Text, s: &str) {
     for c in s.chars() {
-        if (' '..='~').contains(&c) {
-            out.push(c);
-        } else {
-            push_unit_escapes(&mut out, c);
+        if t.cut {
+            return;
+        }
+        match c {
+            '\\' => t.push_str("\\\\"),
+            ' '..='~' => t.push(c),
+            _ => push_unit_escapes(t, c),
         }
     }
-    out
 }
 
 /// Unicode's space separators (`Character.SPACE_SEPARATOR`), which make
@@ -1264,95 +1464,116 @@ fn is_space_separator(c: char) -> bool {
 
 /// A member or class name segment, in backticks when it has a space
 /// (BaksmaliWriter.writeSimpleName).
-fn simple_name(s: &str) -> String {
-    let name = escape_name(s);
-    if s.chars().any(is_space_separator) {
-        format!("`{name}`")
-    } else {
-        name
+fn simple_name(t: &mut Text, s: &str) {
+    let quote = s.chars().any(is_space_separator);
+    if quote {
+        t.push('`');
+    }
+    escape_name(t, s);
+    if quote {
+        t.push('`');
     }
 }
 
 /// A type descriptor as smali writes it: array marks, then a class with
 /// each segment a simple name, or a primitive. Anything else is escaped
 /// as is.
-fn type_text(desc: &str) -> String {
+fn type_text(t: &mut Text, desc: &str) {
     let dims = desc.bytes().take_while(|b| *b == b'[').count();
     // `[` is one byte, so `dims` is a character boundary.
     let base = desc.get(dims..).unwrap_or_default();
-    let mut out = "[".repeat(dims);
+    t.push_str(desc.get(..dims).unwrap_or_default());
     match base.strip_prefix('L').and_then(|b| b.strip_suffix(';')) {
         Some(inner) => {
-            out.push('L');
+            t.push('L');
             for (k, segment) in inner.split('/').enumerate() {
-                if k > 0 {
-                    out.push('/');
+                if t.cut {
+                    return;
                 }
-                out.push_str(&simple_name(segment));
+                if k > 0 {
+                    t.push('/');
+                }
+                simple_name(t, segment);
             }
-            out.push(';');
+            t.push(';');
         }
-        None => out.push_str(&escape_name(base)),
-    }
-    out
-}
-
-/// A type index as text and its link, or a bad-index comment.
-fn type_or_bad(dex: &Dex, t: u32) -> (String, Option<LinkTarget>) {
-    match dex.type_descriptor(t) {
-        Some(d) => (type_text(&d), Some(LinkTarget::Class(d.to_string()))),
-        None => (bad("type", t), None),
+        None => escape_name(t, base),
     }
 }
 
-fn proto_text<S: AsRef<str>>(params: &[S], ret: &str) -> String {
-    let mut s = String::from("(");
+/// A type index as text, with its link; a bad one as a comment.
+fn type_or_bad(t: &mut Text, dex: &Dex, idx: u32) -> Option<LinkTarget> {
+    match dex.type_descriptor(idx) {
+        Some(d) => {
+            type_text(t, &d);
+            key([&*d]).map(LinkTarget::Class)
+        }
+        None => {
+            t.push_str(&bad("type", idx));
+            None
+        }
+    }
+}
+
+fn proto_text<S: AsRef<str>>(t: &mut Text, params: &[S], ret: &str) {
+    t.push('(');
     for p in params {
-        s.push_str(&type_text(p.as_ref()));
+        if t.cut {
+            return;
+        }
+        type_text(t, p.as_ref());
     }
-    s.push(')');
-    s.push_str(&type_text(ret));
-    s
+    t.push(')');
+    type_text(t, ret);
 }
 
-/// `Lcls;->name(params)ret`, or `name(params)ret` without the class;
-/// `None` when the prototype couldn't be read.
-fn method_desc(m: &MethodRef, with_class: bool) -> Option<String> {
-    let proto = m.proto.as_ref()?;
-    let mut s = String::new();
+/// `Lcls;->name(params)ret`, or `name(params)ret` without the class.
+fn method_desc(t: &mut Text, m: &MethodRef, proto: &ProtoRef, with_class: bool) {
     if with_class {
-        s.push_str(&type_text(&m.class));
-        s.push_str("->");
+        type_text(t, &m.class);
+        t.push_str("->");
     }
-    s.push_str(&simple_name(&m.name));
-    s.push_str(&proto_text(&proto.params, &proto.ret));
+    simple_name(t, &m.name);
+    proto_text(t, &proto.params, &proto.ret);
+}
+
+/// A key's parts joined, or `None` when it would be longer than
+/// [`MAX_KEY_TEXT`] (measured before anything is built).
+fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<String> {
+    let parts = parts.into_iter();
+    let mut len = 0usize;
+    for p in parts.clone() {
+        len = len.saturating_add(p.len());
+        if len > MAX_KEY_TEXT {
+            return None;
+        }
+    }
+    let mut s = String::with_capacity(len);
+    for p in parts {
+        s.push_str(p);
+    }
     Some(s)
 }
 
 /// The xref index's method key: raw `Lcls;->name(params)ret`.
-fn method_key(m: &MethodRef) -> Option<String> {
-    let proto = m.proto.as_ref()?;
-    let mut s = format!("{}->{}(", m.class, m.name);
-    for p in &proto.params {
-        s.push_str(p);
-    }
-    s.push(')');
-    s.push_str(&proto.ret);
-    Some(s)
+fn method_key(m: &MethodRef, proto: &ProtoRef) -> Option<LinkTarget> {
+    let head = [&*m.class, "->", &*m.name, "("];
+    let params = proto.params.iter().map(|p| &**p);
+    let tail = [")", &*proto.ret];
+    key(head.into_iter().chain(params).chain(tail)).map(LinkTarget::Method)
 }
 
-fn field_desc(f: &FieldRef) -> String {
-    format!(
-        "{}->{}:{}",
-        type_text(&f.class),
-        simple_name(&f.name),
-        type_text(&f.ty)
-    )
+fn field_desc(t: &mut Text, f: &FieldRef) {
+    type_text(t, &f.class);
+    t.push_str("->");
+    simple_name(t, &f.name);
+    t.push(':');
+    type_text(t, &f.ty);
 }
 
 /// The xref index's field key: raw `Lcls;->name:type`.
-fn field_key(f: &FieldRef) -> String {
-    format!("{}->{}:{}", f.class, f.name, f.ty)
+fn field_key(f: &FieldRef) -> Option<LinkTarget> {
+    key([&*f.class, "->", &*f.name, ":", &*f.ty]).map(LinkTarget::Field)
 }
 
 const HANDLE_KINDS: [&str; 9] = [
@@ -1367,166 +1588,236 @@ const HANDLE_KINDS: [&str; 9] = [
     "invoke-interface",
 ];
 
-/// Method handle `i` as `kind@member`; `None` when it is bad.
-fn method_handle_text(dex: &Dex, i: u32) -> Option<String> {
+/// Method handle `i` as `kind@member`; `None` (nothing written) when it
+/// is bad.
+fn method_handle_text(t: &mut Text, dex: &Dex, i: u32) -> Option<()> {
     let h = dex.method_handle(i)?;
     let kind = HANDLE_KINDS.get(usize::from(h.kind))?;
-    let member = if h.kind <= 3 {
-        field_desc(&dex.field(h.member)?)
+    if h.kind <= 3 {
+        let f = dex.field(h.member)?;
+        t.push_str(kind);
+        t.push('@');
+        field_desc(t, &f);
     } else {
-        method_desc(&dex.method(h.member)?, true)?
-    };
-    Some(format!("{kind}@{member}"))
+        let m = dex.method(h.member)?;
+        let proto = m.proto.as_ref()?;
+        t.push_str(kind);
+        t.push('@');
+        method_desc(t, &m, proto, true);
+    }
+    Some(())
+}
+
+/// Most call site values one request decodes, summed over every call site
+/// it reads (nested values counted).
+const MAX_CALL_SITE_VALUES: usize = super::MAX_ENCODED_VALUES;
+
+/// The call sites one request has read, by item offset (ids that share an
+/// item are read once), and the values it may still spend on new ones.
+struct CallSites {
+    read: HashMap<u32, CallSiteValues>,
+    values_left: usize,
+}
+
+impl Default for CallSites {
+    fn default() -> CallSites {
+        CallSites {
+            read: HashMap::new(),
+            values_left: MAX_CALL_SITE_VALUES,
+        }
+    }
+}
+
+impl CallSites {
+    /// The values of the call site item at `off`, read once per request.
+    fn get(&mut self, dex: &Dex, off: u32) -> &CallSiteValues {
+        let left = &mut self.values_left;
+        self.read.entry(off).or_insert_with(|| {
+            if *left == 0 {
+                return CallSiteValues::OverLimit;
+            }
+            #[cfg(test)]
+            CALL_SITE_READS.with(|n| n.set(n.get() + 1));
+            let (values, spent) = dex.call_site_at(off, *left);
+            *left = left.saturating_sub(spent);
+            values
+        })
+    }
 }
 
 /// Call site `i` as baksmali writes it:
-/// `call_site_N("name", (proto)ret, extra…)@Lcls;->linker(…)…`; `None`
-/// when it is bad (fewer than three values, wrong kinds, or a linker that
-/// isn't an `invoke-static` method handle).
-fn call_site_text(dex: &Dex, i: u32) -> Option<String> {
-    let values = dex.call_site(i)?;
-    let (
-        [
-            EncodedValue::MethodHandle(h),
-            EncodedValue::String(name),
-            EncodedValue::MethodType(p),
-        ],
-        extras,
-    ) = values.split_first_chunk::<3>()?
-    else {
-        return None;
+/// `call_site_N("name", (proto)ret, extra…)@Lcls;->linker(…)…`. A bad one
+/// (fewer than three values, wrong kinds, or a linker that isn't an
+/// `invoke-static` method handle) prints as a bad index, one past the
+/// request's value budget as [`CALL_SITE_LIMIT`].
+fn call_site_text(t: &mut Text, dex: &Dex, i: u32, sites: &mut CallSites) {
+    let values = match dex.call_site_offset(i) {
+        Some(off) => sites.get(dex, off),
+        None => &CallSiteValues::Bad,
     };
-    let handle = dex.method_handle(*h)?;
-    if handle.kind != 4 {
-        return None;
-    }
-    let linker = method_desc(&dex.method(handle.member)?, true)?;
-    let proto = dex.proto(*p)?;
-    let mut s = format!(
-        "call_site_{i}({}, {}",
-        quoted(&dex.string(*name)?),
-        proto_text(&proto.params, &proto.ret)
-    );
-    for v in extras {
-        s.push_str(", ");
-        s.push_str(&flat_value(dex, v));
-        if s.len() > MAX_FLAT_VALUE {
-            s.push('…');
-            break;
+    let values = match values {
+        CallSiteValues::Read(values) => values,
+        CallSiteValues::OverLimit => return t.push_str(CALL_SITE_LIMIT),
+        CallSiteValues::Bad => return t.push_str(&bad("call site", i)),
+    };
+    let parts = || {
+        let (
+            [
+                EncodedValue::MethodHandle(h),
+                EncodedValue::String(name),
+                EncodedValue::MethodType(p),
+            ],
+            extras,
+        ) = values.split_first_chunk::<3>()?
+        else {
+            return None;
+        };
+        let handle = dex.method_handle(*h).filter(|h| h.kind == 4)?;
+        let linker = dex.method(handle.member)?;
+        linker.proto.as_ref()?;
+        Some((dex.string(*name)?, dex.proto(*p)?, extras, linker))
+    };
+    let Some((name, proto, extras, linker)) = parts() else {
+        return t.push_str(&bad("call site", i));
+    };
+    let _ = write!(t, "call_site_{i}(");
+    quoted(t, &name);
+    t.push_str(", ");
+    proto_text(t, &proto.params, &proto.ret);
+    t.within(MAX_FLAT_VALUE, |t| {
+        for v in extras {
+            if t.cut {
+                return;
+            }
+            t.push_str(", ");
+            flat_value(t, dex, v);
         }
+    });
+    t.push_str(")@");
+    if let Some(proto) = linker.proto.as_ref() {
+        method_desc(t, &linker, proto, true);
     }
-    s.push_str(")@");
-    s.push_str(&linker);
-    Some(s)
 }
 
 // ---- Values ----
 
 /// A value that isn't an array, as BaksmaliWriter.writeEncodedValue
 /// writes it.
-fn scalar_value(dex: &Dex, v: &EncodedValue) -> String {
+fn scalar_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
     match v {
-        EncodedValue::Byte(b) => integral(i64::from(*b), Some('t')),
-        EncodedValue::Short(s) => integral(i64::from(*s), Some('s')),
-        EncodedValue::Char(c) => char_literal(*c),
-        EncodedValue::Int(i) => integral(i64::from(*i), None),
-        EncodedValue::Long(l) => integral(*l, Some('L')),
-        EncodedValue::Float(f) => format!("{}f", java_float(*f)),
-        EncodedValue::Double(d) => java_double(*d),
+        EncodedValue::Byte(b) => t.push_str(&integral(i64::from(*b), Some('t'))),
+        EncodedValue::Short(s) => t.push_str(&integral(i64::from(*s), Some('s'))),
+        EncodedValue::Char(c) => t.push_str(&char_literal(*c)),
+        EncodedValue::Int(i) => t.push_str(&integral(i64::from(*i), None)),
+        EncodedValue::Long(l) => t.push_str(&integral(*l, Some('L'))),
+        EncodedValue::Float(f) => {
+            let _ = write!(t, "{}f", java_float(*f));
+        }
+        EncodedValue::Double(d) => t.push_str(&java_double(*d)),
         EncodedValue::MethodType(p) => match dex.proto(*p) {
-            Some(p) => proto_text(&p.params, &p.ret),
-            None => bad("proto", *p),
+            Some(p) => proto_text(t, &p.params, &p.ret),
+            None => t.push_str(&bad("proto", *p)),
         },
         EncodedValue::MethodHandle(h) => {
-            method_handle_text(dex, *h).unwrap_or_else(|| bad("method handle", *h))
+            if method_handle_text(t, dex, *h).is_none() {
+                t.push_str(&bad("method handle", *h));
+            }
         }
         EncodedValue::String(s) => match dex.string(*s) {
-            Some(s) => quoted(&s),
-            None => bad("string", *s),
+            Some(s) => quoted(t, &s),
+            None => t.push_str(&bad("string", *s)),
         },
-        EncodedValue::Type(t) => type_or_bad(dex, *t).0,
+        EncodedValue::Type(ty) => {
+            type_or_bad(t, dex, *ty);
+        }
         EncodedValue::Field(f) => match dex.field(*f) {
-            Some(f) => field_desc(&f),
-            None => bad("field", *f),
+            Some(f) => field_desc(t, &f),
+            None => t.push_str(&bad("field", *f)),
         },
-        EncodedValue::Method(m) => dex
-            .method(*m)
-            .and_then(|m| method_desc(&m, true))
-            .unwrap_or_else(|| bad("method", *m)),
+        EncodedValue::Method(m) => {
+            if let Some(mref) = dex.method(*m)
+                && let Some(proto) = mref.proto.as_ref()
+            {
+                method_desc(t, &mref, proto, true);
+            } else {
+                t.push_str(&bad("method", *m));
+            }
+        }
         EncodedValue::Enum(f) => match dex.field(*f) {
-            Some(f) => format!(".enum {}", field_desc(&f)),
-            None => bad("field", *f),
+            Some(f) => {
+                t.push_str(".enum ");
+                field_desc(t, &f);
+            }
+            None => t.push_str(&bad("field", *f)),
         },
-        EncodedValue::Array(_) => "{…}".to_string(),
-        EncodedValue::Annotation => "# annotation not shown".to_string(),
-        EncodedValue::Null => "null".to_string(),
-        EncodedValue::Boolean(b) => b.to_string(),
+        EncodedValue::Array(_) => t.push_str("{…}"),
+        EncodedValue::Annotation => t.push_str("# annotation not shown"),
+        EncodedValue::Null => t.push_str("null"),
+        EncodedValue::Boolean(b) => t.push_str(if *b { "true" } else { "false" }),
     }
 }
 
-/// A value on one line, arrays as `{a, b}`, without recursion and within
-/// `MAX_FLAT_VALUE` bytes.
-fn flat_value(dex: &Dex, v: &EncodedValue) -> String {
-    let mut s = String::new();
+/// A value on one line, arrays as `{a, b}`, without recursion, within the
+/// text's limit.
+fn flat_value(t: &mut Text, dex: &Dex, v: &EncodedValue) {
     let mut stack: Vec<(std::slice::Iter<'_, EncodedValue>, bool)> = Vec::new();
     let mut next = Some(v);
-    while s.len() <= MAX_FLAT_VALUE {
+    while !t.cut {
         if let Some(v) = next.take() {
             match v {
                 EncodedValue::Array(items) => {
-                    s.push('{');
+                    t.push('{');
                     stack.push((items.iter(), true));
                 }
-                other => s.push_str(&scalar_value(dex, other)),
+                other => scalar_value(t, dex, other),
             }
             continue;
         }
         let Some((items, first)) = stack.last_mut() else {
-            return s;
+            return;
         };
         match items.next() {
             Some(item) => {
                 if !*first {
-                    s.push_str(", ");
+                    t.push_str(", ");
                 }
                 *first = false;
                 next = Some(item);
             }
             None => {
-                s.push('}');
+                t.push('}');
                 stack.pop();
             }
         }
     }
-    s.push('…');
-    s
 }
 
 /// baksmali's escapes inside quotes: printable ASCII as is with `\'`,
 /// `\"` and `\\`; `\n`, `\r`, `\t`; every other UTF-16 unit as `\uXXXX`.
-fn escape_into(out: &mut String, c: char) {
-    match c {
-        '\'' | '"' | '\\' => {
-            out.push('\\');
-            out.push(c);
+fn escape_into(out: &mut impl fmt::Write, c: char) {
+    let _ = match c {
+        '\'' | '"' | '\\' => out.write_char('\\').and_then(|()| out.write_char(c)),
+        ' '..='~' => out.write_char(c),
+        '\n' => out.write_str("\\n"),
+        '\r' => out.write_str("\\r"),
+        '\t' => out.write_str("\\t"),
+        _ => {
+            push_unit_escapes(out, c);
+            Ok(())
         }
-        ' '..='~' => out.push(c),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        _ => push_unit_escapes(out, c),
-    }
+    };
 }
 
 /// A string literal as baksmali writes it (writeQuotedString).
-fn quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().saturating_add(2));
-    out.push('"');
+fn quoted(t: &mut Text, s: &str) {
+    t.push('"');
     for c in s.chars() {
-        escape_into(&mut out, c);
+        if t.cut {
+            return;
+        }
+        escape_into(t, c);
     }
-    out.push('"');
-    out
+    t.push('"');
 }
 
 /// A char value as baksmali writes it (writeCharEncodedValue).
@@ -2194,6 +2485,23 @@ mod tests {
         golden(&out, include_str!("fixtures/invokes.smali"));
     }
 
+    fn quoted_text(s: &str) -> String {
+        let mut t = Text::new(usize::MAX);
+        quoted(&mut t, s);
+        t.s
+    }
+
+    #[test]
+    fn names_double_a_backslash() {
+        // `é` typed in a name must not read like an escaped `é`.
+        let mut t = Text::new(usize::MAX);
+        type_text(&mut t, "Lcom/x/A\\u00e9;");
+        assert_eq!(t.s, "Lcom/x/A\\\\u00e9;");
+        let mut t = Text::new(usize::MAX);
+        type_text(&mut t, "Lcom/x/A\u{e9};");
+        assert_eq!(t.s, "Lcom/x/A\\u00e9;");
+    }
+
     #[test]
     fn string_escapes_match_baksmali() {
         // StringUtils/DexFormattedWriter.writeQuotedString: printable ASCII
@@ -2201,7 +2509,7 @@ mod tests {
         // bidi marks, non-ASCII, each UTF-16 unit of a surrogate pair) as
         // \uXXXX in lowercase hex.
         assert_eq!(
-            quoted("a\n\t\r\"'\\é\u{202e}\u{1F600}\u{0}\u{7f}~"),
+            quoted_text("a\n\t\r\"'\\é\u{202e}\u{1F600}\u{0}\u{7f}~"),
             "\"a\\n\\t\\r\\\"\\'\\\\\\u00e9\\u202e\\ud83d\\ude00\\u0000\\u007f~\""
         );
         // Through a method: a const-string, a name and a type with
@@ -2520,20 +2828,17 @@ mod tests {
         insns.push(0x000e);
         let out = one_method_smali(b, method(m, 9, Some(code(1, 0, insns))), false);
         assert!(out.text.ends_with(&format!("{CUT_LINE}\n")), "no cut line");
-        // The cap counts the text, the link keys and the line records:
-        // each line here is 390,002 bytes of escapes plus a 130,000-byte
-        // key.
-        let links: usize = out
-            .lines
-            .iter()
-            .filter_map(|l| match &l.link {
-                Some(LinkTarget::Str(k)) => Some(k.len()),
-                _ => None,
-            })
-            .sum();
-        assert!(out.text.len() + links <= MAX_SMALI_BYTES);
-        assert!(out.text.len() + links > MAX_SMALI_BYTES - 530_000);
-        assert_eq!(out.text.matches("const-string").count(), 8);
+        // Each line is 390,002 bytes of escapes; its 130,000-byte key is
+        // past `MAX_KEY_TEXT`, so it has no link. Ten lines fit whole, the
+        // eleventh is cut while it is built, then the cut line.
+        assert!(
+            !out.lines
+                .iter()
+                .any(|l| matches!(l.link, Some(LinkTarget::Str(_))))
+        );
+        assert_eq!(out.text.matches("const-string").count(), 11);
+        assert_eq!(out.text.matches(CUT_MARK).count(), 1);
+        assert!(out.text.len() > MAX_SMALI_BYTES - 10_000);
         assert!(!out.text.contains(".end method"));
     }
 
@@ -2588,6 +2893,8 @@ mod tests {
         let mut b = B::default();
         let callee = b.m("Lcom/example/K;", "callee", "V", &["[I", "J"]);
         let fld = b.f("Lcom/example/K;", "count", "I");
+        let elems = b.t("[[Lcom/example/E;");
+        let ints = b.t("[I");
         let m = b.m("Lcom/example/K;", "caller", "V", &[]);
         let insns = vec![
             0x0071,
@@ -2595,11 +2902,15 @@ mod tests {
             0x0000, // invoke-static {}, callee
             0x0060,
             fld as u16, // sget v0, count
+            0x1023,
+            elems as u16, // new-array v0, v1, [[Lcom/example/E;
+            0x1023,
+            ints as u16, // new-array v0, v1, [I
             0x000e,
         ];
         b.class(
             "Lcom/example/K;",
-            vec![method(m, 9, Some(code(1, 0, insns)))],
+            vec![method(m, 9, Some(code(2, 0, insns)))],
             vec![],
         );
         let dex = b.dex();
@@ -2616,6 +2927,7 @@ mod tests {
                     XrefTarget::Method(k.clone())
                 }
                 Some(LinkTarget::Field(k)) => XrefTarget::Field(k.clone()),
+                Some(LinkTarget::Class(k)) => XrefTarget::Class(k.clone()),
                 _ => continue,
             };
             let (sites, _) = index.query(&target, MAX_XREF_RESULTS);
@@ -2624,12 +2936,202 @@ mod tests {
             assert_eq!(Some(sites[0].offset), info.offset);
             asked += 1;
         }
-        assert_eq!(asked, 2);
+        // The callee, the field and the class array's element class (the
+        // primitive array has no key, so no link).
+        assert_eq!(asked, 3);
+        let element = out.lines.iter().find(|l| l.offset == Some(5)).unwrap();
+        assert_eq!(
+            element.link,
+            Some(LinkTarget::Class("Lcom/example/E;".into()))
+        );
+        let primitive = out.lines.iter().find(|l| l.offset == Some(7)).unwrap();
+        assert_eq!(primitive.link, None);
         // The method header's own key answers "Who calls this".
         assert_eq!(
             out.lines[0].link,
             Some(LinkTarget::Method("Lcom/example/K;->caller()V".into()))
         );
+    }
+
+    #[test]
+    fn huge_proto_text_is_bounded() {
+        let mut b = B::default();
+        // One type of 65,533 control characters (six bytes each once
+        // escaped), named by each of 65,535 parameters: about 25 GB of
+        // text if it were built whole.
+        let huge = b.t(&format!("L{};", "\u{1}".repeat(65_533)));
+        let shorty = b.s(&format!("V{}", "L".repeat(65_535)));
+        let ret = b.t("V");
+        b.spec.protos.push(ProtoSpec {
+            shorty,
+            ret,
+            params: vec![huge as u16; 65_535],
+        });
+        let proto = (b.spec.protos.len() - 1) as u16;
+        let class = b.t("Lcom/example/H;") as u16;
+        let name = b.s("h");
+        b.spec.methods.push((class, proto, name));
+        let big = (b.spec.methods.len() - 1) as u32;
+        let run = b.m("Lcom/example/H;", "run", "V", &[]);
+        let insns = vec![0x0071, big as u16, 0x0000, 0x000e];
+        b.class(
+            "Lcom/example/H;",
+            vec![
+                method(big, 0x109, None),
+                method(run, 9, Some(code(1, 0, insns))),
+            ],
+            vec![],
+        );
+        let dex = b.dex();
+        let started = Instant::now();
+        let class_view = class_smali(&dex, 0, 0..MAX_METHODS_PER_REQUEST);
+        let method_view = method_smali(&dex, 0, MethodPos::Direct(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        check(&class_view);
+        check(&method_view);
+        // The header is cut while it is built, then the request ends.
+        let header = class_view
+            .text
+            .lines()
+            .find(|l| l.starts_with(".method"))
+            .unwrap();
+        assert!(header.ends_with(CUT_MARK), "{}", &header[..80]);
+        assert!(class_view.text.ends_with(&format!("{CUT_LINE}\n")));
+        // The invoke naming it is cut too.
+        let invoke = method_view
+            .text
+            .lines()
+            .find(|l| l.contains("invoke-static"))
+            .unwrap();
+        assert!(invoke.ends_with(CUT_MARK));
+        // Its key is far past `MAX_KEY_TEXT`: no link.
+        for out in [&class_view, &method_view] {
+            assert!(
+                out.lines
+                    .iter()
+                    .all(|l| l.link.as_ref().is_none_or(|k| k.len() <= MAX_KEY_TEXT))
+            );
+        }
+    }
+
+    #[test]
+    fn cut_key_gives_no_link() {
+        let mut b = B::default();
+        let long_class = format!("Lcom/example/{};", "a".repeat(MAX_KEY_TEXT));
+        let callee = b.m(&long_class, "f", "V", &[]);
+        let fld = b.f(&long_class, "g", "I");
+        let s = b.s(&"s".repeat(MAX_KEY_TEXT + 1));
+        let ty = b.t(&long_class);
+        let ok = b.m("Lcom/example/K;", "ok", "V", &[]);
+        let m = b.m("Lcom/example/K;", "run", "V", &[]);
+        let insns = vec![
+            0x0071,
+            callee as u16,
+            0x0000, // invoke-static {}, callee
+            0x0060,
+            fld as u16, // sget v0, g
+            0x001a,
+            s as u16, // const-string v0, "sss…"
+            0x0022,
+            ty as u16, // new-instance v0, long class
+            0x0071,
+            ok as u16,
+            0x0000, // invoke-static {}, ok
+            0x000e,
+        ];
+        let out = one_method_smali(b, method(m, 9, Some(code(1, 0, insns))), false);
+        // The long names fit the request: printed whole, but their keys are
+        // past `MAX_KEY_TEXT`, so only `ok` (and the header) link.
+        assert!(!out.text.contains(CUT_MARK));
+        assert_eq!(out.text.matches(&long_class).count(), 3);
+        let links: Vec<(Option<u32>, &LinkTarget)> = out
+            .lines
+            .iter()
+            .filter_map(|l| l.link.as_ref().map(|k| (l.offset, k)))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (None, &LinkTarget::Method("Lcom/example/K;->run()V".into())),
+                (
+                    Some(9),
+                    &LinkTarget::Method("Lcom/example/K;->ok()V".into())
+                ),
+            ]
+        );
+    }
+
+    /// A call site array of `n` values: a method handle, then ints.
+    fn call_site_array(n: u32) -> Vec<u8> {
+        let mut v = uleb(n);
+        v.extend([0x16, 0x00]);
+        for _ in 1..n {
+            v.extend([0x04, 0x07]);
+        }
+        v
+    }
+
+    /// A method of `ids` `invoke-custom {}` instructions, naming call
+    /// sites 0 to `ids - 1`.
+    fn invoke_custom_method(b: &mut B, ids: u16) -> MethodSpec {
+        let m = b.m("Lcom/example/C;", "run", "V", &[]);
+        let mut insns = Vec::new();
+        for k in 0..ids {
+            insns.extend([0x00fc, k, 0x0000]);
+        }
+        insns.push(0x000e);
+        method(m, 9, Some(code(1, 0, insns)))
+    }
+
+    #[test]
+    fn many_invoke_custom_on_one_call_site_decoded_once() {
+        let mut b = B::default();
+        b.spec.version = 39;
+        let three = b.m("Lcom/example/C;", "three", "V", &["I"]);
+        // A linker that isn't invoke-static: bad only once read whole.
+        b.spec.method_handles = vec![(5, three as u16)];
+        b.spec.call_sites = vec![call_site_array(60_000)];
+        b.spec.call_site_ids = vec![0; 300];
+        let m = invoke_custom_method(&mut b, 300);
+        CALL_SITE_READS.with(|n| n.set(0));
+        let started = Instant::now();
+        let out = one_method_smali(b, m, false);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(CALL_SITE_READS.with(|n| n.get()), 1);
+        assert_eq!(out.text.matches("# bad call site index").count(), 300);
+    }
+
+    #[test]
+    fn call_site_values_have_a_request_budget() {
+        let mut b = B::default();
+        b.spec.version = 39;
+        let three = b.m("Lcom/example/C;", "three", "V", &["I"]);
+        b.spec.method_handles = vec![(5, three as u16)];
+        // Two arrays of 40,000 values: the second is past the budget.
+        b.spec.call_sites = vec![call_site_array(40_000), call_site_array(40_000)];
+        b.spec.call_site_ids = vec![0, 1, 1, 0];
+        let m = invoke_custom_method(&mut b, 4);
+        CALL_SITE_READS.with(|n| n.set(0));
+        let out = one_method_smali(b, m, false);
+        assert_eq!(CALL_SITE_READS.with(|n| n.get()), 2);
+        let lines: Vec<&str> = out
+            .text
+            .lines()
+            .filter(|l| l.contains("invoke-custom"))
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[0].ends_with("# bad call site index 0x0"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].ends_with(CALL_SITE_LIMIT), "{}", lines[1]);
+        assert!(lines[2].ends_with(CALL_SITE_LIMIT));
+        assert!(lines[3].ends_with("# bad call site index 0x3"));
     }
 
     #[test]

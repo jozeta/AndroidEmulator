@@ -295,6 +295,16 @@ pub struct MethodHandleRef {
     pub member: u32,
 }
 
+/// A call site item's values, as [`Dex::call_site_at`] read them.
+#[derive(Debug, Clone)]
+pub enum CallSiteValues {
+    Read(Vec<EncodedValue>),
+    /// Damaged, or past a value cap.
+    Bad,
+    /// More values than the caller allowed.
+    OverLimit,
+}
+
 /// A method's code item. `insns` is the byte range of its instructions in
 /// `Dex::bytes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -760,15 +770,30 @@ impl Dex {
         out
     }
 
-    /// Call site `i`: its `call_site_item`, an encoded array (method
-    /// handle, name, method type, then any extra arguments) decoded within
-    /// the value caps. `None` when the file has no such call site or the
-    /// item can't be read. Found through the map list, read on request.
-    pub fn call_site(&self, i: u32) -> Option<Vec<EncodedValue>> {
+    /// The offset of call site `i`'s `call_site_item`; `None` when the file
+    /// has no such call site. Found through the map list, read on request.
+    /// Several ids may share one item.
+    pub fn call_site_offset(&self, i: u32) -> Option<u32> {
         let table = self.map_section(MAP_CALL_SITE_IDS)?;
-        let off = self.entry(table, i, 4)?.u32().ok()?;
+        self.entry(table, i, 4)?.u32().ok()
+    }
+
+    /// The `call_site_item` at `off`: an encoded array (method handle,
+    /// name, method type, then any extra arguments) decoded within the
+    /// value caps and at most `max_values` values (nested ones counted),
+    /// with the values spent reading it (charged whether or not it was
+    /// read).
+    pub fn call_site_at(&self, off: u32, max_values: usize) -> (CallSiteValues, usize) {
         let mut budget = Budget::new(self.data().len());
-        read_static_values(self.data(), off, &mut budget, true).ok()
+        budget.items_left = max_values;
+        let read = read_static_values(self.data(), off, &mut budget, true);
+        let spent = max_values.saturating_sub(budget.items_left);
+        let values = match read {
+            Ok(values) => CallSiteValues::Read(values),
+            Err(Cut::Items) => CallSiteValues::OverLimit,
+            Err(_) => CallSiteValues::Bad,
+        };
+        (values, spent)
     }
 
     /// Method handle `i`: its kind and its field or method id (unchecked).

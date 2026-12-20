@@ -19,16 +19,16 @@ pub use insn::{
     decode_method,
 };
 pub use model::{
-    CatchHandler, ClassData, ClassDef, CodeItem, DebugInfo, Dex, EncodedField, EncodedMethod,
-    EncodedValue, FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK, MethodHandleRef,
-    MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH, NOTE_ITEM_CAP,
-    NOTE_MEMORY_CAP, NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT,
+    CallSiteValues, CatchHandler, ClassData, ClassDef, CodeItem, DebugInfo, Dex, EncodedField,
+    EncodedMethod, EncodedValue, FieldRef, MAX_PROTO_PARAMS, MODEL_PER_BYTE, MODEL_SLACK,
+    MethodHandleRef, MethodRef, NO_INDEX, NOTE_CLASS_DATA_DAMAGED, NOTE_CONTAINER_MISMATCH,
+    NOTE_ITEM_CAP, NOTE_MEMORY_CAP, NOTE_PROTO_UNREADABLE, NOTE_STATIC_VALUES, NOTE_STRING_CUT,
     NOTE_STRINGS_UNCHECKED, NOTE_TRAILING_BYTES, ProtoRef, TryItem, parse_dex,
 };
 pub use opcodes::{Format, IndexKind, OPCODES, OpInfo, UNUSED_NAME, is_unused, op_info};
 pub use smali::{
-    ANNOTATIONS_NOT_SHOWN, CUT_LINE, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
-    MAX_SMALI_BYTES, MethodPos, SmaliText, class_smali, method_smali,
+    ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, LineInfo, LinkTarget, MAX_KEY_TEXT,
+    MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MethodPos, SmaliText, class_smali, method_smali,
 };
 pub use xref::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
