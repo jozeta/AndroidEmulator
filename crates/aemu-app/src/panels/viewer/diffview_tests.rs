@@ -251,3 +251,60 @@ fn compare_from_files_menu_sets_left_and_right() {
     assert!(has_part(&t, "− a"), "{t:?}");
     assert!(has_part(&t, "+ b"), "{t:?}");
 }
+
+#[test]
+fn files_menu_compare_with_large_left_says_why() {
+    let ctx = Context::default();
+    let mut out = Vec::new();
+    let mut v = Viewer::open_comparing(
+        ID,
+        PATH.into(),
+        OTHER.into(),
+        &BuildSlot::default(),
+        &mut out,
+    );
+    let mut big = parts(PATH, b"a\n", true);
+    big.facts.size = 5 * 1024 * 1024;
+    v.content(big);
+    let t = shown(&ctx, &mut v);
+    assert!(
+        has_part(&t, "Compare needs both files under 4 MiB; a.txt is "),
+        "{t:?}"
+    );
+    assert!(!has_part(&t, "identical"), "{t:?}");
+    // The right side's answer, if it still comes, changes nothing.
+    v.content(parts(OTHER, b"b\n", false));
+    let t = shown(&ctx, &mut v);
+    assert!(!has_part(&t, "+ b"), "{t:?}");
+    assert!(has_part(&t, "Compare needs both files"), "{t:?}");
+    assert!(v.mode().is_some(), "the paged view stays usable");
+}
+
+#[test]
+fn a_range_click_without_hex_says_why() {
+    let ctx = Context::default();
+    let mut v = viewer(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    v.compare_to(CompareTarget::Device(OTHER.into()), &mut Vec::new());
+    v.content(parts(OTHER, &[0, 1, 9, 9, 4, 5, 6, 8], false));
+    v.remove_mode(Mode::Hex);
+    let t = shown(&ctx, &mut v);
+    let first = t
+        .iter()
+        .find(|s| s.contains("0x00000002"))
+        .expect("row")
+        .clone();
+    click_text(&ctx, &mut v, &first);
+    let t = shown(&ctx, &mut v);
+    assert!(has_part(&t, "no hex view"), "{t:?}");
+}
+
+#[test]
+fn the_header_says_unsaved_edits_are_compared() {
+    let ctx = Context::default();
+    let mut v = viewer(b"one\n");
+    v.set_text("mine\n");
+    v.compare_to(CompareTarget::Device(OTHER.into()), &mut Vec::new());
+    v.content(parts(OTHER, b"one\n", false));
+    let t = shown(&ctx, &mut v);
+    assert!(has_part(&t, "(with unsaved edits)"), "{t:?}");
+}

@@ -572,6 +572,8 @@ pub struct Viewer {
     save: save::SaveFlow,
     /// Compare with a backup or another file (its picker or its result).
     compare: Option<diffview::Compare>,
+    /// Why a Compare ended without a result (shown under the header).
+    compare_note: Option<String>,
 }
 
 impl std::fmt::Debug for Viewer {
@@ -631,6 +633,7 @@ impl Viewer {
             had_keys: false,
             save: save::SaveFlow::default(),
             compare: None,
+            compare_note: None,
         }
     }
 
@@ -661,6 +664,7 @@ impl Viewer {
         if update.truncated {
             // The size of a link is never its facts' size: it comes with
             // the pages.
+            self.compare_left_too_big(self.facts.facts.as_ref().map_or(0, |f| f.size));
             self.facts.size = Size::MoreThan(EDIT_CAP as u64);
             self.facts.file_type = Some(file_type(&update.bytes));
             let mut src = PagedSource::new(self.path.clone());
@@ -1037,6 +1041,9 @@ impl Viewer {
                     .truncate(),
             );
         });
+        if let Some(note) = &self.compare_note {
+            small(ui, note);
+        }
         match &self.state {
             State::Loading | State::Queued(_) | State::Building(_) => {
                 ui.horizontal(|ui| {

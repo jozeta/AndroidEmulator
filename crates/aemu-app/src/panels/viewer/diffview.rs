@@ -191,6 +191,23 @@ impl Viewer {
         }
     }
 
+    /// The open file turned out to be over the cap (it opens in pages): a
+    /// Compare that waits ends, and its other side's answer is ignored.
+    pub(super) fn compare_left_too_big(&mut self, size: u64) {
+        if self.compare.take().is_none() {
+            return;
+        }
+        let how = if size > EDIT_CAP as u64 {
+            format_bytes(size)
+        } else {
+            "over 4 MiB".to_owned()
+        };
+        self.compare_note = Some(format!(
+            "Compare needs both files under 4 MiB; {} is {how}",
+            file_name(&self.path)
+        ));
+    }
+
     /// "Compare with…": the picker opens and the file's backups are asked
     /// for.
     pub fn open_compare(&mut self, out: &mut Vec<Command>) {
@@ -198,6 +215,7 @@ impl Viewer {
             return;
         }
         self.compare = Some(Compare::choosing());
+        self.compare_note = None;
         out.push(Command::Tool {
             id: self.id.clone(),
             cmd: ToolCommand::ListBackups {
@@ -241,6 +259,7 @@ impl Viewer {
                 ToolCommand::ReadFile { path: path.clone() }
             }
         };
+        self.compare_note = None;
         let c = self.compare.get_or_insert_with(Compare::choosing);
         c.note = None;
         c.target = Some(target);
@@ -355,6 +374,7 @@ impl Viewer {
     pub(super) fn compare_ui(&mut self, ui: &mut Ui) {
         self.compare_settle();
         let name = file_name(&self.path);
+        let edited = self.is_dirty();
         let mut jump = None;
         if let Some(c) = &self.compare {
             let other = match &c.target {
@@ -369,7 +389,10 @@ impl Viewer {
                 Some(CompareTarget::Device(p)) => sanitize_line(&truncate(p, 120), false),
                 None => String::new(),
             };
-            ui.add(Label::new(RichText::new(format!("{name}  ↔  {other}")).strong()).truncate());
+            let edits = if edited { " (with unsaved edits)" } else { "" };
+            ui.add(
+                Label::new(RichText::new(format!("{name}{edits}  ↔  {other}")).strong()).truncate(),
+            );
             match &c.phase {
                 Phase::Choosing => {}
                 Phase::Reading | Phase::Got(_) => {
@@ -392,12 +415,15 @@ impl Viewer {
         self.compare = None;
         self.selection = None;
         let path = self.path.clone();
-        if let State::Ready(r) = &mut self.state
-            && r.modes.contains(&Mode::Hex)
-        {
-            r.mode = Mode::Hex;
-            r.sync(&path);
-            r.hex.jump_to(offset, len);
+        if let State::Ready(r) = &mut self.state {
+            if r.modes.contains(&Mode::Hex) {
+                r.mode = Mode::Hex;
+                r.sync(&path);
+                r.hex.jump_to(offset, len);
+            } else {
+                self.compare_note =
+                    Some("This file has no hex view, so the range can't be shown".to_owned());
+            }
         }
     }
 
@@ -490,6 +516,14 @@ impl Viewer {
             Some(PickerAct::Target(t)) => self.compare_to(t, out),
             Some(PickerAct::Path) => self.compare_to(CompareTarget::Device(path_text), out),
             None => {}
+        }
+    }
+
+    /// Takes a view off the list the file offers.
+    #[cfg(test)]
+    pub fn remove_mode(&mut self, mode: Mode) {
+        if let State::Ready(r) = &mut self.state {
+            r.modes.retain(|m| *m != mode);
         }
     }
 

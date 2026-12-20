@@ -566,7 +566,7 @@ pub enum ToolCommand {
         request: u64,
     },
     /// The bytes of backup `id` of `path` (for Compare); answers
-    /// `BackupContent`, or `Failed`.
+    /// `BackupContent`, or `BackupReadFailed`.
     ReadBackup {
         path: String,
         id: crate::BackupId,
