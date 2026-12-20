@@ -13,12 +13,14 @@
 //!   A `.dynsym` section that matches it gives `source = SectionHeaders`; one
 //!   that disagrees or is damaged is noted and not used. The `.dynsym`
 //!   section stands in only when the dynamic segment can't be read (noted).
-//! - **Section headers only add:** the section list, `.symtab` symbols
-//!   (`from_symtab`) and the string sections. A damaged `.symtab` or PLT
+//! - **Section headers only add:** the section list and `.symtab` symbols
+//!   (`from_symtab`); strings come from the `PT_LOAD` bytes (section names
+//!   decide nothing; see `native_strings`). A damaged `.symtab` or PLT
 //!   section header drops only that table, with a note; too many section
-//!   headers or a wrong `e_shentsize` drops the section list
-//!   (`sections_unreadable`). Dynamic symbols that can't be read at all set
-//!   `symbols_unreadable`: exports and imports are unknown, not empty.
+//!   headers, a wrong `e_shentsize` or a header table past the file drops the
+//!   section list (`sections_unreadable`). Dynamic symbols that can't be read
+//!   at all set `symbols_unreadable`, and PLT relocations that can't be read
+//!   set `plt_unreadable`: unknown, not empty.
 //! - **Exports** are defined, global or weak, visible dynamic functions and
 //!   objects; **imports** are undefined dynamic symbols, plus `DT_NEEDED`.
 //! - **PLT slots** are the `.rela.plt`/`.rel.plt` (or `DT_JMPREL`) entries in
@@ -112,6 +114,8 @@ const NOTE_SHENTSIZE: &str = "Section headers were ignored: their entry size is 
      the library was read through PT_DYNAMIC";
 const NOTE_TOO_MANY_SECTIONS: &str = "Section headers were ignored: there are more than 4096; \
      the library was read through PT_DYNAMIC";
+const NOTE_SECTIONS_PAST_FILE: &str = "Section headers were ignored: their table runs past \
+     the end of the file; the library was read through PT_DYNAMIC";
 const NOTE_DYNSYM_MALFORMED: &str =
     "The .dynsym section header is malformed; the dynamic symbols were read through PT_DYNAMIC";
 const NOTE_DYNSYM_MALFORMED_ONLY: &str = "The .dynsym section header is malformed";
@@ -137,6 +141,8 @@ const NOTE_SYMENT: &str = "DT_SYMENT gives the wrong symbol size; the dynamic se
 const NOTE_DYNSYM_PAST: &str = "The dynamic symbol table lies outside the file";
 const NOTE_PLT_KIND: &str = "The PLT relocation kind is unknown; PLT slots weren't read";
 const NOTE_PLT_UNREADABLE: &str = "The PLT relocations lie outside the file";
+const NOTE_PLT_NO_SYMBOLS: &str =
+    "The PLT slots can't be named: the dynamic symbols are unreadable";
 const NOTE_NEEDED_UNREADABLE: &str = "The needed libraries' names are unreadable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +229,9 @@ pub struct ElfInfo {
     /// The dynamic symbols couldn't be read: exports and imports are
     /// unreadable, not empty.
     pub symbols_unreadable: bool,
+    /// The library has PLT relocations (`DT_JMPREL` or a PLT section) that
+    /// couldn't be read: `plt` is unreadable, not "no PLT".
+    pub plt_unreadable: bool,
 }
 
 /// What `native_strings` found.
@@ -232,11 +241,11 @@ pub struct NativeStrings {
     pub strings: Vec<(u64, String)>,
     /// Something was left out (a cap, a cut run, an area past the file).
     pub truncated: bool,
-    /// Read from the non-executable `PT_LOAD` segments because no named
-    /// string section could be read.
+    /// Read from the `PT_LOAD` segments (the normal case); false when no
+    /// segment could be read and the named string sections were used.
     pub from_segments: bool,
-    /// Neither a string section nor a non-executable segment could be read:
-    /// the strings are unreadable, not empty.
+    /// Neither a segment nor a named string section could be read: the
+    /// strings are unreadable, not empty.
     pub unreadable: bool,
 }
 
@@ -278,6 +287,7 @@ pub(crate) fn parse_with(bytes: &[u8], limit: usize) -> (Result<ElfInfo, ApkErro
         notes: Vec::new(),
         truncated: false,
         symbols_unreadable: false,
+        plt_unreadable: false,
         left: limit,
         used: 0,
     };
@@ -303,6 +313,7 @@ struct Out {
     notes: Vec<String>,
     truncated: bool,
     symbols_unreadable: bool,
+    plt_unreadable: bool,
     left: usize,
     used: usize,
 }
@@ -491,23 +502,27 @@ struct SectionTable {
     ignored: Option<&'static str>,
 }
 
-/// The section headers. Too many of them, or a wrong `e_shentsize`, makes
-/// them ignored (the loader doesn't need them); a table past the file is
-/// `Malformed`.
+/// The section headers. Too many of them, a wrong `e_shentsize`, or a table
+/// that runs past the file makes them ignored (the loader doesn't need
+/// them), with the reason.
 fn read_sections(bytes: &[u8], h: &Header) -> Result<SectionTable, ApkError> {
     if h.shoff == 0 {
         return Ok(SectionTable::default());
     }
+    let ignored = |why| {
+        Ok(SectionTable {
+            ignored: Some(why),
+            ..SectionTable::default()
+        })
+    };
     let l = h.layout;
     if usize::from(h.shentsize) != l.shdr() {
-        return Ok(SectionTable {
-            ignored: Some(NOTE_SHENTSIZE),
-            ..SectionTable::default()
-        });
+        return ignored(NOTE_SHENTSIZE);
     }
-    let first = table(bytes, h.shoff, 1, l.shdr()).ok_or(bad(PART_SECTIONS, h.shoff))?;
-    let first = raw_section(l, &mut Reader::new(first, PART_SECTIONS))
-        .map_err(|_| bad(PART_SECTIONS, h.shoff))?;
+    let Some(first) = table(bytes, h.shoff, 1, l.shdr()) else {
+        return ignored(NOTE_SECTIONS_PAST_FILE);
+    };
+    let first = raw_section(l, &mut Reader::new(first, PART_SECTIONS))?;
     let count = if h.shnum == 0 {
         first.size
     } else {
@@ -526,7 +541,13 @@ fn read_sections(bytes: &[u8], h: &Header) -> Result<SectionTable, ApkError> {
             ..SectionTable::default()
         });
     }
-    let all = table(bytes, h.shoff, count, l.shdr()).ok_or(bad(PART_SECTIONS, h.shoff))?;
+    let Some(all) = table(bytes, h.shoff, count, l.shdr()) else {
+        return Ok(SectionTable {
+            phnum,
+            ignored: Some(NOTE_SECTIONS_PAST_FILE),
+            ..SectionTable::default()
+        });
+    };
     let mut r = Reader::new(all, PART_SECTIONS);
     let mut secs = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -1202,7 +1223,9 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
             "The {name} section header is malformed; it wasn't read"
         ));
     }
-    if let (Some(d), Some(t)) = (&d, &dyn_table)
+    // PLT relocations that exist but can't be read set `plt_unreadable`, so
+    // they never look like "no PLT".
+    if let Some(d) = &d
         && let Some(jmprel) = d.jmprel
     {
         let rela = match d.pltrel {
@@ -1210,13 +1233,28 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
             Some(DT_REL) => Some(false),
             _ => None,
         };
-        match (rela, map.at_most(jmprel, d.pltrelsz)) {
-            (None, _) => out.cut(NOTE_PLT_KIND),
-            (_, None) => out.cut(NOTE_PLT_UNREADABLE),
-            (Some(rela), Some(relocs)) => read_plt(l, relocs, rela, t, out),
+        let failed = match (rela, map.at_most(jmprel, d.pltrelsz), &dyn_table) {
+            (None, _, _) => Some(NOTE_PLT_KIND),
+            (_, None, _) => Some(NOTE_PLT_UNREADABLE),
+            (_, _, None) => Some(NOTE_PLT_NO_SYMBOLS),
+            (Some(rela), Some(relocs), Some(t)) => {
+                read_plt(l, relocs, rela, t, out);
+                None
+            }
+        };
+        if let Some(why) = failed {
+            out.cut(why);
+            out.plt_unreadable = true;
         }
-    } else if let Some((Ok((relocs, rela, t)), _)) = plt_section {
-        read_plt(l, relocs, rela, &t, out);
+    } else {
+        match plt_section {
+            Some((Ok((relocs, rela, t)), _)) => read_plt(l, relocs, rela, &t, out),
+            Some((Err(()), _)) => {
+                out.truncated = true;
+                out.plt_unreadable = true;
+            }
+            None => {}
+        }
     }
 
     // Needed libraries, named through DT_STRTAB or the dynamic section's link.
@@ -1276,6 +1314,7 @@ fn parse_into(bytes: &[u8], out: &mut Out) -> Result<ElfInfo, ApkError> {
         truncated: out.truncated,
         sections_unreadable: ignored.is_some(),
         symbols_unreadable: out.symbols_unreadable,
+        plt_unreadable: out.plt_unreadable,
     })
 }
 
@@ -1303,36 +1342,39 @@ fn plt_from_section<'a>(
     Ok((relocs, rela, t))
 }
 
-/// Printable ASCII runs of at least 4 bytes in `.rodata`, `.data.rel.ro` and
-/// `.data`, each with its virtual address. When no such section starts in
-/// the file (no section headers, names unreadable or renamed, offsets past
-/// the file), the non-executable `PT_LOAD` segments are scanned instead
-/// (`from_segments`); when none of those can be read either, the result is
-/// `unreadable`, never a silent empty list. At most `MAX_NATIVE_STRINGS`
-/// strings and `MAX_NATIVE_STRING_BYTES` of text; a run is cut at
+/// Printable ASCII runs of at least 4 bytes in the file bytes of every
+/// `PT_LOAD` segment, executable ones included (`from_segments`), each with
+/// its virtual address from its segment. Section names decide nothing, so
+/// renaming sections or moving `.rodata` into an executable segment hides
+/// nothing. File ranges are read once: a range two segments share is read
+/// for the first (by file offset) only. Only when no `PT_LOAD` starts in the
+/// file are the sections named `.rodata`, `.data.rel.ro` and `.data` read
+/// instead; when those can't be read either, the result is `unreadable`,
+/// never a silent empty list. At most `MAX_NATIVE_STRINGS` strings and
+/// `MAX_NATIVE_STRING_BYTES` of text; a run is cut at
 /// `MAX_NATIVE_STRING_LEN`; at most the file's length is scanned in all.
 pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> NativeStrings {
     let starts_in_file = |offset: u64| usize::try_from(offset).is_ok_and(|o| o < bytes.len());
-    let named: Vec<(u64, u64, u64)> = info
-        .sections
+    let segs: Vec<(u64, u64, u64)> = info
+        .segments
         .iter()
-        .filter(|s| {
-            s.kind != SHT_NOBITS
-                && STRING_SECTIONS.contains(&s.name.as_str())
-                && starts_in_file(s.offset)
-        })
-        .map(|s| (s.addr, s.offset, s.size))
+        .filter(|s| s.filesz > 0 && starts_in_file(s.offset))
+        .map(|s| (s.vaddr, s.offset, s.filesz))
         .collect();
-    let (areas, from_segments) = if named.is_empty() {
-        let segs = info
-            .segments
+    let (areas, from_segments) = if segs.is_empty() {
+        let named = info
+            .sections
             .iter()
-            .filter(|s| !s.exec && starts_in_file(s.offset))
-            .map(|s| (s.vaddr, s.offset, s.filesz))
+            .filter(|s| {
+                s.kind != SHT_NOBITS
+                    && STRING_SECTIONS.contains(&s.name.as_str())
+                    && starts_in_file(s.offset)
+            })
+            .map(|s| (s.addr, s.offset, s.size))
             .collect();
-        (segs, true)
+        (once_each(named), false)
     } else {
-        (named, false)
+        (once_each(segs), true)
     };
     if areas.is_empty() {
         return NativeStrings {
@@ -1347,6 +1389,25 @@ pub fn native_strings(bytes: &[u8], info: &ElfInfo) -> NativeStrings {
         from_segments,
         unreadable: false,
     }
+}
+
+/// `areas` (vaddr, offset, size) in file order with every file byte in at
+/// most one of them: each is cut to start past the bytes the ones before it
+/// cover (its vaddr moved with it); one wholly covered is dropped.
+fn once_each(mut areas: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
+    areas.sort_by_key(|&(_, offset, _)| offset);
+    let mut covered = 0u64;
+    let mut out = Vec::with_capacity(areas.len());
+    for (vaddr, offset, size) in areas {
+        let end = offset.saturating_add(size);
+        let start = offset.max(covered);
+        if start >= end {
+            continue;
+        }
+        out.push((vaddr.wrapping_add(start - offset), start, end - start));
+        covered = end;
+    }
+    out
 }
 
 /// The strings of `areas` (vaddr, offset, size) with the caps.
@@ -1801,19 +1862,37 @@ mod tests {
             from_segments,
             unreadable,
         } = native_strings(&built.bytes, &info);
-        assert!(!truncated && !from_segments && !unreadable);
+        // Every PT_LOAD's bytes are read, so the dynamic string table's
+        // names are there too; only the runs of 4 or more.
+        assert!(!truncated && from_segments && !unreadable);
         let (ro, _) = built.blob(".rodata");
         let (data, _) = built.blob(".data");
         let ro = BASE + ro as u64;
         let data = BASE + data as u64;
-        assert_eq!(
-            strings,
-            [
-                (ro + 4, "hello".to_string()),
-                (ro + 11, "world!".to_string()),
-                (data, "secret1".to_string()),
-            ]
-        );
+        for want in [
+            (ro + 4, "hello".to_string()),
+            (ro + 11, "world!".to_string()),
+            (data, "secret1".to_string()),
+        ] {
+            assert!(strings.contains(&want), "{want:?} in {strings:?}");
+        }
+        assert!(strings.iter().any(|(_, s)| s == "liblog.so"));
+        assert!(strings.iter().all(|(_, s)| s.len() >= 4 && s != "abc"));
+        // Each file byte is read once: no string twice at one address.
+        let mut at: Vec<u64> = strings.iter().map(|(a, _)| *a).collect();
+        at.sort_unstable();
+        at.dedup();
+        assert_eq!(at.len(), strings.len());
+        // Overlapping PT_LOADs are read once too: the first now covers the
+        // whole file.
+        let mut doubled = build(&basic(true));
+        let at = doubled.pfilesz_at(0);
+        let len = doubled.bytes.len() as u64;
+        doubled.put_word(at, len);
+        let info = parse_elf(&doubled.bytes).unwrap();
+        let again = native_strings(&doubled.bytes, &info);
+        let hellos = again.strings.iter().filter(|(_, s)| s == "hello").count();
+        assert_eq!(hellos, 1, "{:?}", again.strings);
         // The count cap.
         let mut spec = basic(true);
         spec.rodata = b"abcd\0".repeat(MAX_NATIVE_STRINGS + 10);
@@ -1846,10 +1925,6 @@ mod tests {
             parse_elf(&built.bytes),
             Err(ApkError::Unsupported(_))
         ));
-    }
-
-    fn malformed(r: Result<ElfInfo, ApkError>) -> bool {
-        matches!(r, Err(ApkError::Malformed { .. }))
     }
 
     /// A library whose `.dynsym` header is damaged: the table is reported
@@ -2045,27 +2120,154 @@ mod tests {
 
     #[test]
     fn strings_unreadable_is_flagged() {
-        // No section headers and no non-executable segment.
+        // No section headers and no PT_LOAD in the file.
         let mut spec = basic(true);
         spec.section_headers = false;
         let mut built = build(&spec);
-        let at = built.pflags_at(1);
-        built.put_u32(at, 5);
+        for i in 0..2 {
+            let at = built.poffset_at(i);
+            built.put_word(at, 0x7fff_0000);
+        }
         let info = parse_elf(&built.bytes).unwrap();
         let strings = native_strings(&built.bytes, &info);
         assert!(strings.unreadable);
         assert!(strings.strings.is_empty());
-        // String sections past the file, and no segment to fall back to.
+        // String sections past the file too.
         let mut built = build(&basic(true));
         for name in [".rodata", ".data.rel.ro", ".data"] {
             let at = built.offset_at(name);
             built.put_word(at, 0x7fff_0000);
         }
-        let at = built.pflags_at(1);
-        built.put_u32(at, 5);
+        for i in 0..2 {
+            let at = built.poffset_at(i);
+            built.put_word(at, 0x7fff_0000);
+        }
         let info = parse_elf(&built.bytes).unwrap();
         let strings = native_strings(&built.bytes, &info);
         assert!(strings.unreadable);
+    }
+
+    #[test]
+    fn strings_from_sections_when_no_readable_load() {
+        let mut built = build(&basic(true));
+        for i in 0..2 {
+            let at = built.poffset_at(i);
+            built.put_word(at, 0x7fff_0000);
+        }
+        let info = parse_elf(&built.bytes).unwrap();
+        let strings = native_strings(&built.bytes, &info);
+        assert!(!strings.unreadable && !strings.from_segments);
+        let (ro, _) = built.blob(".rodata");
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + ro as u64 + 4, "hello".to_string()))
+        );
+    }
+
+    #[test]
+    fn renamed_rodata_strings_still_found() {
+        let mut built = build(&basic(true));
+        // ".rodata" -> ".xodata", and the string sections' names elsewhere.
+        let (off, size) = built.blob(".shstrtab");
+        for b in &mut built.bytes[off..off + size] {
+            if *b == b'r' || *b == b'a' {
+                *b = b'x';
+            }
+        }
+        let info = parse_elf(&built.bytes).unwrap();
+        assert!(!info.sections.iter().any(|s| s.name == ".rodata"));
+        let strings = native_strings(&built.bytes, &info);
+        assert!(!strings.unreadable);
+        let (ro, _) = built.blob(".rodata");
+        let (data, _) = built.blob(".data");
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + ro as u64 + 4, "hello".to_string()))
+        );
+        assert!(
+            strings
+                .strings
+                .contains(&(BASE + data as u64, "secret1".to_string()))
+        );
+    }
+
+    #[test]
+    fn rodata_in_exec_segment_strings_found() {
+        for class64 in [true, false] {
+            let mut built = build(&basic(class64));
+            // Both PT_LOADs executable: .rodata sits in an exec segment.
+            let at = built.pflags_at(1);
+            built.put_u32(at, 5);
+            let info = parse_elf(&built.bytes).unwrap();
+            assert!(info.segments.iter().all(|s| s.exec));
+            let strings = native_strings(&built.bytes, &info);
+            assert!(!strings.unreadable);
+            let (ro, _) = built.blob(".rodata");
+            assert!(
+                strings
+                    .strings
+                    .contains(&(BASE + ro as u64 + 11, "world!".to_string()))
+            );
+            // Renamed sections as well: the segment bytes still give them.
+            let (off, size) = built.blob(".shstrtab");
+            for b in &mut built.bytes[off..off + size] {
+                if *b == b'.' {
+                    *b = b'_';
+                }
+            }
+            let info = parse_elf(&built.bytes).unwrap();
+            let strings = native_strings(&built.bytes, &info);
+            assert!(!strings.unreadable);
+            assert!(
+                strings
+                    .strings
+                    .contains(&(BASE + ro as u64 + 11, "world!".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_plt_is_flagged() {
+        for class64 in [true, false] {
+            let word = if class64 { 8 } else { 4 };
+            let find = |built: &Built, tag: u64| {
+                let (off, size) = built.blob(".dynamic");
+                (off..off + size).step_by(2 * word).find(|&at| {
+                    let mut v = [0u8; 8];
+                    v[..word].copy_from_slice(&built.bytes[at..at + word]);
+                    u64::from_le_bytes(v) == tag
+                })
+            };
+            // An unknown DT_PLTREL.
+            let mut built = build(&basic(class64));
+            let at = find(&built, 20).unwrap();
+            built.put_word(at + word, 99);
+            let info = parse_elf(&built.bytes).unwrap();
+            assert!(info.plt.is_empty() && info.plt_unreadable && info.truncated);
+            // DT_JMPREL mapped by no PT_LOAD.
+            let mut built = build(&basic(class64));
+            let at = find(&built, 23).unwrap();
+            built.put_word(at + word, 0x10);
+            let info = parse_elf(&built.bytes).unwrap();
+            assert!(info.plt.is_empty() && info.plt_unreadable);
+            assert!(!info.notes.is_empty());
+            // A damaged PLT section and no DT_JMPREL to fall back to.
+            let mut built = build(&basic(class64));
+            let at = find(&built, 23).unwrap();
+            built.put_word(at, 0x7000_0000);
+            let name = if class64 { ".rela.plt" } else { ".rel.plt" };
+            let at = built.entsize_at(name);
+            built.put_word(at, 0);
+            let info = parse_elf(&built.bytes).unwrap();
+            assert!(info.plt.is_empty() && info.plt_unreadable);
+            // A library with no PLT at all is not unreadable.
+            let mut spec = basic(class64);
+            spec.plt.clear();
+            let info = parse_elf(&build(&spec).bytes).unwrap();
+            assert!(info.plt.is_empty() && !info.plt_unreadable);
+        }
     }
 
     #[test]
@@ -2150,11 +2352,18 @@ mod tests {
     }
 
     #[test]
-    fn shnum_over_file_is_malformed() {
-        let mut built = build(&basic(true));
-        let at = built.shnum_at();
-        built.put_u16(at, 4000);
-        assert!(malformed(parse_elf(&built.bytes)));
+    fn shnum_over_file_falls_back_to_dynamic() {
+        for class64 in [true, false] {
+            let mut built = build(&basic(class64));
+            let at = built.shnum_at();
+            built.put_u16(at, 4000);
+            sections_ignored(&built.bytes);
+            // A section header table starting past the file: the same.
+            let mut built = build(&basic(class64));
+            let at = if class64 { 40 } else { 32 };
+            built.put_word(at, 0x7fff_0000);
+            sections_ignored(&built.bytes);
+        }
     }
 
     #[test]

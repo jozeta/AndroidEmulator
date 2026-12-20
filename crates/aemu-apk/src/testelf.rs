@@ -159,8 +159,26 @@ impl Built {
         self.header(name) + if self.class64 { 32 } else { 20 }
     }
 
-    /// Where `p_flags` sits in program header `i` (0 and 1 are the two
+    /// Where `p_offset` sits in program header `i` (0 and 1 are the two
     /// `PT_LOAD`s, 2 is `PT_DYNAMIC`).
+    pub(crate) fn poffset_at(&self, i: usize) -> usize {
+        if self.class64 {
+            64 + 56 * i + 8
+        } else {
+            52 + 32 * i + 4
+        }
+    }
+
+    /// Where `p_filesz` sits in program header `i`.
+    pub(crate) fn pfilesz_at(&self, i: usize) -> usize {
+        if self.class64 {
+            64 + 56 * i + 32
+        } else {
+            52 + 32 * i + 16
+        }
+    }
+
+    /// Where `p_flags` sits in program header `i`.
     pub(crate) fn pflags_at(&self, i: usize) -> usize {
         if self.class64 {
             64 + 56 * i + 4
