@@ -1200,6 +1200,110 @@ pub(crate) async fn download(
     Ok(out)
 }
 
+/// The most names an upload tries for one item: `name`, `name (2).ext`, ...
+/// up to `name (99).ext`; past that the item is refused.
+pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
+
+/// The device script that picks the first free name for an upload into the
+/// folder `$1` (`""` for `/`): `$2` is the name, `$3` and `$4` the parts
+/// around the number (see [`upload_parts`]), `$5` `f` for a file or `d` for a
+/// folder, `$6` the marker, `$7` the most names to try. A name is taken when
+/// `[ -e ]` or `[ -L ]` says so. A file's free name is also claimed at once
+/// as an empty file made under `set -C` (`O_EXCL`), so nothing that appears
+/// between the check and the push is ever replaced, and the file is known to
+/// be this upload's own. A folder's name is only checked (`adb push` into an
+/// existing folder would nest it). The answer is in-band, `<marker>:<n>` for
+/// the `n`th name or `<marker>:full`: the script always exits 0.
+const UPLOAD_NAME_SCRIPT: &str = r#"aemu_upload() { i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; f="$1/$n"; if [ ! -e "$f" ] && [ ! -L "$f" ]; then if [ "$5" = d ] || (set -C; : > "$f") 2>/dev/null; then printf '%s:%s' "$6" "$i"; return; fi; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#;
+
+/// The two parts of `name` around an upload's number, so that the script's
+/// `<stem> (<n>)<ext>` is [`candidate_spaced`]`(name, n)` for `n >= 2`.
+fn upload_parts(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => (stem, &name[stem.len()..]),
+        _ => (name, ""),
+    }
+}
+
+/// The arguments of [`UPLOAD_NAME_SCRIPT`] (`dir` without its trailing `/`).
+fn upload_name_args<'a>(
+    dir: &'a str,
+    name: &'a str,
+    folder: bool,
+    marker: &'a str,
+    most: &'a str,
+) -> Vec<&'a str> {
+    let (stem, ext) = upload_parts(name);
+    let kind = if folder { "d" } else { "f" };
+    vec![
+        "sh",
+        "-c",
+        UPLOAD_NAME_SCRIPT,
+        "sh",
+        dir,
+        name,
+        stem,
+        ext,
+        kind,
+        marker,
+        most,
+    ]
+}
+
+/// Which of an upload's names the script picked: `Ok(Some(n))`, or
+/// `Ok(None)` when every name was taken. Anything else (no marker, a number
+/// out of range) is `Err`: the device didn't run the script.
+fn read_upload_choice(out: &str, marker: &str) -> Result<Option<u32>, ()> {
+    let tail = out
+        .rsplit_once(&format!("{marker}:"))
+        .map(|(_, t)| t.trim())
+        .ok_or(())?;
+    if tail == "full" {
+        return Ok(None);
+    }
+    match tail.parse::<u32>() {
+        Ok(n) if (1..=UPLOAD_MAX_NAMES).contains(&n) => Ok(Some(n)),
+        _ => Err(()),
+    }
+}
+
+/// The first free name for `name` in `dir` on the device (see
+/// [`UPLOAD_NAME_SCRIPT`]); for a file, that name is already claimed for
+/// this upload as an empty file.
+async fn upload_name(t: &Target, dir: &str, name: &str, folder: bool) -> Result<String, UserError> {
+    let marker = fresh_marker();
+    let most = UPLOAD_MAX_NAMES.to_string();
+    let args = upload_name_args(dir, name, folder, &marker, &most);
+    let failed = |details: String| {
+        uerr(
+            format!("Couldn't upload {name}"),
+            "Check that the folder exists and can be written to.",
+            details,
+        )
+    };
+    let out = t
+        .adb
+        .shell(&t.serial, &args)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    match read_upload_choice(&out, &marker) {
+        Ok(Some(n)) => Ok(candidate_spaced(name, n)),
+        Ok(None) => Err(uerr(
+            format!("Couldn't upload {name}"),
+            format!(
+                "Every name from {name} to {} is taken in that folder, and Upload never replaces anything. Rename or remove one and try again.",
+                candidate_spaced(name, UPLOAD_MAX_NAMES)
+            ),
+            "",
+        )),
+        Err(()) => Err(failed(aemu_adb::sanitize_line(&out, false))),
+    }
+}
+
+/// Uploads `local` into `remote_dir`. Nothing on the device is ever
+/// replaced: each item goes to its first free name (`name`, `name (2).ext`,
+/// ... up to [`UPLOAD_MAX_NAMES`]), picked on the device just before it is
+/// pushed. A cancel or a failed push removes only the file this upload made.
 pub(crate) async fn push(
     core: &SharedCore,
     id: &str,
@@ -1221,39 +1325,67 @@ pub(crate) async fn push(
             missing.display().to_string(),
         ));
     }
+    let mut names = Vec::with_capacity(local.len());
+    for p in local {
+        match p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            Some(n) if valid_entry_name(&n) => names.push(n),
+            _ => {
+                return Err(uerr(
+                    "Couldn't upload that item",
+                    "Its name can't be used on the device. Rename it on this computer first.",
+                    "",
+                ));
+            }
+        }
+    }
+    let dir = remote_dir.trim_end_matches('/');
     let t = target(core, id).await?;
     let cancel = super::cancel_signal();
-    for p in local {
-        let name = p.file_name().map_or_else(
-            || p.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let copying = t.adb.push(&t.serial, p, remote_dir);
+    let mut uploaded = Vec::with_capacity(local.len());
+    for (p, name) in local.iter().zip(&names) {
+        let folder = p.is_dir();
+        // Not raced with a cancel: the claim must be known before anything
+        // is removed.
+        let chosen = upload_name(&t, dir, name, folder).await?;
+        let remote = format!("{dir}/{chosen}");
+        let fail = |details: String, next: &str| {
+            uerr(format!("Couldn't upload {name}"), next.to_owned(), details)
+        };
+        if cancel.is_cancelled() {
+            return Ok(vec![cancelled_upload(&t, &remote, folder).await]);
+        }
+        if validate_remote_path(&remote).is_err() {
+            if !folder {
+                let _ = remove_created(&t, &remote).await;
+            }
+            return Err(fail(String::new(), "That path is too long for the device."));
+        }
+        let copying = t.adb.push(&t.serial, p, &remote);
         let done = tokio::select! {
             r = copying => r,
             // The adb child dies with the dropped future; what it had written
-            // on the device is removed.
+            // is removed when it is this upload's own.
             () = cancel.cancelled() => {
-                return Ok(vec![remove_partial(&t, remote_dir, p).await]);
+                return Ok(vec![cancelled_upload(&t, &remote, folder).await]);
             }
         };
-        done.map_err(|e| match e {
-            AdbError::DeviceRefused { reason } => uerr(
-                format!("Couldn't upload {name}"),
-                "The device refused. See Details.",
-                reason,
-            ),
-            e => uerr(
-                format!("Couldn't upload {name}"),
-                "Check that the folder exists and can be written to.",
-                e.to_string(),
-            ),
-        })?;
+        if let Err(e) = done {
+            if !folder {
+                let _ = remove_created(&t, &remote).await;
+            }
+            return Err(match e {
+                AdbError::DeviceRefused { reason } => {
+                    fail(reason, "The device refused. See Details.")
+                }
+                e => fail(
+                    e.to_string(),
+                    "Check that the folder exists and can be written to.",
+                ),
+            });
+        }
+        uploaded.push(chosen);
     }
-    let mut out = vec![ToolUpdate::Done(format!(
-        "Uploaded {} item(s) to {remote_dir}",
-        local.len()
-    ))];
+    let mut out = vec![ToolUpdate::Done(uploaded_notice(&uploaded, remote_dir))];
     out.push(match list_files(&t, remote_dir).await {
         Ok(u) => u,
         Err(e) => ToolUpdate::Failed(e),
@@ -1261,23 +1393,42 @@ pub(crate) async fn push(
     Ok(out)
 }
 
-/// After a cancelled push: removes the file that was being written on the
-/// device (`rm -f -- <dir>/<name>`) and says what happened. A folder that was
-/// being pushed is not removed: it may have existed before.
-async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdate {
-    let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return ToolUpdate::Done("Cancelled".into());
-    };
-    if local.is_dir() {
+/// How many names an upload's notice lists before "and N more".
+const UPLOAD_NAMES_SHOWN: usize = 5;
+
+/// "Uploaded <name> to <dir>", or for several items their count and names,
+/// each as it is on the device.
+fn uploaded_notice(names: &[String], remote_dir: &str) -> String {
+    if let [one] = names {
+        return format!("Uploaded {one} to {remote_dir}");
+    }
+    let mut list = names
+        .iter()
+        .take(UPLOAD_NAMES_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > UPLOAD_NAMES_SHOWN {
+        list.push_str(&format!(" and {} more", names.len() - UPLOAD_NAMES_SHOWN));
+    }
+    format!("Uploaded {} items to {remote_dir}: {list}", names.len())
+}
+
+/// Removes `remote`, a file this upload made (`rm -f -- <path>`).
+async fn remove_created(t: &Target, remote: &str) -> Result<String, AdbError> {
+    t.adb.shell(&t.serial, &["rm", "-f", "--", remote]).await
+}
+
+/// After a cancel of the upload to `remote`: a file there is this upload's
+/// own (its name was free and claimed for it), so it is removed; a folder is
+/// left, with a note.
+async fn cancelled_upload(t: &Target, remote: &str, folder: bool) -> ToolUpdate {
+    if folder {
         return ToolUpdate::Done(format!(
-            "Cancelled. A partly uploaded {name} folder may remain in {remote_dir}"
+            "Cancelled. A partly uploaded folder may remain at {remote}"
         ));
     }
-    let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
-    if validate_remote_path(&remote).is_err() {
-        return ToolUpdate::Done("Cancelled".into());
-    }
-    match t.adb.shell(&t.serial, &["rm", "-f", "--", &remote]).await {
+    match remove_created(t, remote).await {
         Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly uploaded {remote}")),
         Err(e) => ToolUpdate::Done(format!(
             "Cancelled. Couldn't remove the partly uploaded {remote}: {e}"
@@ -1301,6 +1452,52 @@ mod tests {
 
     /// Every device script is given a placeholder `sh` as `$0` and its
     /// values from `$1` on, so no value is ever taken for the shell's name.
+    /// The upload script numbers names as `candidate_spaced` does, claims a
+    /// file's name, only checks a folder's, never touches a taken name, and
+    /// says `full` after the most names.
+    #[test]
+    fn upload_name_script_matches_candidate_spaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        for name in ["a.txt", "archive.tar.gz", ".bashrc", "plain", "x."] {
+            std::fs::write(dir.path().join(name), "old").unwrap();
+            let args = upload_name_args(d, name, false, "MK", "99");
+            let out = run_local(&args, dir.path());
+            let out = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(read_upload_choice(&out, "MK"), Ok(Some(2)), "{name}: {out}");
+            let made = dir.path().join(candidate_spaced(name, 2));
+            assert_eq!(std::fs::read(&made).unwrap(), b"", "{name}: claimed");
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"old");
+        }
+        std::fs::create_dir(dir.path().join("f.d")).unwrap();
+        let args = upload_name_args(d, "f.d", true, "MK", "99");
+        let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
+        assert_eq!(read_upload_choice(&out, "MK"), Ok(Some(2)));
+        assert!(
+            !dir.path().join("f (2).d").exists(),
+            "a folder is only checked"
+        );
+        let args = upload_name_args(d, "a.txt", false, "MK", "2");
+        let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
+        assert_eq!(read_upload_choice(&out, "MK"), Ok(None));
+        assert_eq!(read_upload_choice("oops", "MK"), Err(()));
+        assert_eq!(read_upload_choice("MK:100", "MK"), Err(()));
+    }
+
+    #[test]
+    fn uploaded_notice_names_each_item_as_on_the_device() {
+        let one = ["a (2).txt".to_string()];
+        assert_eq!(
+            uploaded_notice(&one, "/sdcard"),
+            "Uploaded a (2).txt to /sdcard"
+        );
+        let many: Vec<String> = (1..=7).map(|i| format!("f{i}")).collect();
+        assert_eq!(
+            uploaded_notice(&many, "/sdcard"),
+            "Uploaded 7 items to /sdcard: f1, f2, f3, f4, f5 and 2 more"
+        );
+    }
+
     #[test]
     fn device_scripts_take_their_values_from_one_on() {
         let dir = tempfile::tempdir().unwrap();

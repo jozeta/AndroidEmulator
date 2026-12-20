@@ -33,6 +33,8 @@ const OTHER_KIND: &str = "This kind of item can't be opened or downloaded.";
 const FILES_ONLY: &str = "Only regular files can be compared";
 /// Why Download… waits.
 const DOWNLOADING: &str = "A download is running; one at a time.";
+/// Under Download… when a folder is chosen (decision 13).
+const FOLDER_CAP_NOTE: &str = "A folder's size is unknown; its download stops at 2 GiB.";
 /// Why Upload… waits.
 const UPLOADING: &str = "Uploading…";
 
@@ -382,15 +384,20 @@ fn copy_path_item(
 /// Download… of every chosen item.
 fn download_item(ui: &mut Ui, f: &Facts, items: &mut MenuLog) -> Option<MenuAction> {
     let download = f.download();
-    menu_item(
+    let clicked = menu_item(
         ui,
         "Download…",
         download.as_ref().map(|_| ()).map_err(|e| *e),
         items,
-    )
-    .then_some(())
-    .and(download.ok())
-    .map(MenuAction::Download)
+    );
+    // Decision 13: a folder's size is unknown, so say where it stops first.
+    if download.as_ref().is_ok_and(|d| d.iter().any(|i| i.folder)) {
+        small_note(ui, FOLDER_CAP_NOTE);
+    }
+    clicked
+        .then_some(())
+        .and(download.ok())
+        .map(MenuAction::Download)
 }
 
 /// Rename… (one item) and Delete… (every chosen item; it asks first).
@@ -1150,6 +1157,52 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, ToolCommand::ListBackups { .. })),
             "{out:?}"
+        );
+    }
+
+    /// Decision 13: a folder's size is unknown, so Download… says where it
+    /// stops before it runs.
+    #[test]
+    fn download_folder_shows_2_gib_note() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        // alpha (1) is a folder.
+        let at = row_at(&v, 1);
+        right_click(&ctx, &mut v, at);
+        let texts = texts_of(&ctx, &mut v);
+        let note = texts
+            .iter()
+            .find(|(t, _)| t == FOLDER_CAP_NOTE)
+            .map(|(_, r)| *r)
+            .expect("the note is drawn");
+        let download = item(&v, "Download…").rect;
+        assert!(
+            note.top() >= download.bottom() - 1.0 && note.top() < download.bottom() + 30.0,
+            "under Download…: {note:?} {download:?}"
+        );
+        // A file and a folder chosen together: the note too.
+        pass(&ctx, &mut v, key_with(Key::Escape, Modifiers::NONE));
+        v.nav.click(1, Modifiers::NONE);
+        v.nav.click(4, Modifiers::COMMAND);
+        let at = row_at(&v, 4);
+        right_click(&ctx, &mut v, at);
+        let texts = texts_of(&ctx, &mut v);
+        assert!(texts.iter().any(|(t, _)| t == FOLDER_CAP_NOTE));
+    }
+
+    #[test]
+    fn download_files_only_no_note() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        v.nav.click(3, Modifiers::NONE);
+        v.nav.click(4, Modifiers::COMMAND);
+        let at = row_at(&v, 4);
+        right_click(&ctx, &mut v, at);
+        assert!(item(&v, "Download…").enabled);
+        let texts = texts_of(&ctx, &mut v);
+        assert!(
+            texts.iter().all(|(t, _)| !t.contains("2 GiB")),
+            "no cap note for files"
         );
     }
 }

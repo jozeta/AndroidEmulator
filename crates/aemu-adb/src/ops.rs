@@ -989,13 +989,14 @@ impl Adb {
         }
     }
 
-    /// `adb push <local> <remote_dir>`.
-    pub async fn push(&self, serial: &str, local: &Path, remote_dir: &str) -> Result<(), AdbError> {
+    /// `adb push <local> <remote>`: `remote` is a folder to copy into or the
+    /// full path the copy gets (Upload picks a free one first).
+    pub async fn push(&self, serial: &str, local: &Path, remote: &str) -> Result<(), AdbError> {
         validate_serial(serial)?;
-        validate_remote_path(remote_dir)?;
+        validate_remote_path(remote)?;
         let mut argv = os(&["-s", serial, "push"]);
         argv.push(local_arg(local));
-        argv.push(remote_dir.into());
+        argv.push(remote.into());
         self.exec(&argv, TRANSFER_TIMEOUT).await?.into_stdout()?;
         Ok(())
     }

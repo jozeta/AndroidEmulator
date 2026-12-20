@@ -249,7 +249,11 @@ fn cancelling_a_folder_pull_leaves_no_temporary_folder() {
 #[test]
 fn cancelling_a_push_removes_the_partial_file_on_the_device() {
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok("*push*", "").then("sleep 30")]);
+    h.with_adb(&[
+        // Upload's free-name script: the name is free.
+        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        AdbRule::ok("*\" push \"*", "").then("sleep 30"),
+    ]);
     let id = h.running(DeviceKind::Research);
     let local = h.tmp.path().join("big.bin");
     std::fs::write(&local, "x").unwrap();

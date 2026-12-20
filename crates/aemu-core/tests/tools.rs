@@ -1161,6 +1161,8 @@ fn a_transfer_for_a_stopped_device_fails_and_ends_its_action() {
 fn a_cancelled_push_shows_no_more_progress_while_it_cleans_up() {
     let mut h = Harness::new();
     h.with_adb(&[
+        // Upload's free-name script: the name is free.
+        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
         AdbRule::ok("*\" push \"*", "").then("sleep 5"),
         // Removing the partial file takes a while.
         AdbRule::ok("*\"'rm' '-f'\"*", "").then("sleep 2"),
@@ -1197,7 +1199,11 @@ fn a_cancelled_push_shows_no_more_progress_while_it_cleans_up() {
 #[test]
 fn push_copies_files_into_the_folder_and_relists() {
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD)]);
+    h.with_adb(&[
+        // Upload's free-name script: the name is free.
+        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD),
+    ]);
     let id = h.running(DeviceKind::Research);
     let local = h.tmp.path().join("hello.txt");
     std::fs::write(&local, "hi").unwrap();
@@ -1211,7 +1217,7 @@ fn push_copies_files_into_the_folder_and_relists() {
     );
     let u = h.wait_tool(&id, any_update);
     assert!(
-        matches!(&u, ToolUpdate::Done(m) if m == "Uploaded 1 item(s) to /sdcard/"),
+        matches!(&u, ToolUpdate::Done(m) if m == "Uploaded hello.txt to /sdcard/"),
         "{u:?}"
     );
     let u = h.wait_tool(&id, any_update);
@@ -1223,7 +1229,7 @@ fn push_copies_files_into_the_folder_and_relists() {
     let want = [
         "push".to_string(),
         local.display().to_string(),
-        "/sdcard/".into(),
+        "/sdcard/hello.txt".into(),
     ];
     assert!(lines.windows(3).any(|w| w == want), "{lines:?}");
 
