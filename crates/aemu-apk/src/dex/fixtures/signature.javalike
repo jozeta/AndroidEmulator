@@ -1,0 +1,25 @@
+// Java-like view: not compilable; registers are shown as variables. Smali is exact.
+// source: "Demo.java"
+public final class com.example.Demo extends com.example.Base implements Runnable, java.io.Serializable {
+    public static final int A = 7;
+    private static String[] NAMES;
+
+    private String name;
+    protected transient long[][] grid;
+
+    public Demo(int p1, String p2) {
+        super();
+        p0.name = p2;
+        return;
+    }
+
+    static {
+        v0 = 7;
+        com.example.Demo.A = v0;
+        return;
+    }
+
+    public native void run();
+
+    protected abstract Object compute(long p1, int[] p3, java.util.List p4);
+}

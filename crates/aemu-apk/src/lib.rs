@@ -50,6 +50,10 @@ pub use dex::{
     op_info, parse_dex,
 };
 pub use dex::{
+    JAVALIKE_CUT_LINE, JAVALIKE_CUT_MARK, JAVALIKE_HEADER, MAX_BLOCKS_PER_METHOD, SMALI_LEAD,
+    class_javalike, method_javalike,
+};
+pub use dex::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
     XrefSite, XrefTarget, XrefUse, build_xrefs,
 };

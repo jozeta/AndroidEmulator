@@ -1,0 +1,10 @@
+// Java-like view: not compilable; registers are shown as variables. Smali is exact.
+public static int sum(int p0) {
+    v0 = 0;
+    v1 = 0;
+    while (v1 < p0) {
+        v0 = v0 + v1;
+        v1 = v1 + 1;
+    }
+    return v0;
+}

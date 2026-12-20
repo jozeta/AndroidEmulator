@@ -5,7 +5,9 @@
 //! charged against a budget. Not modelled: annotations, local-variable debug
 //! entries and hidden-API flags.
 
+mod cfg;
 mod insn;
+mod javalike;
 mod model;
 mod mutf8;
 mod opcodes;
@@ -14,9 +16,14 @@ mod smali;
 pub(crate) mod testdex;
 mod xref;
 
+pub use cfg::MAX_BLOCKS_PER_METHOD;
 pub use insn::{
     Decoded, Insn, MAX_DECODE_NOTES, MAX_INSNS_PER_METHOD, MAX_PAYLOAD_ENTRIES, Payload, Regs,
     decode_method,
+};
+pub use javalike::{
+    JAVALIKE_CUT_LINE, JAVALIKE_CUT_MARK, JAVALIKE_HEADER, SMALI_LEAD, class_javalike,
+    method_javalike,
 };
 pub use model::{
     CallSiteValues, CatchHandler, ClassData, ClassDef, CodeItem, DebugInfo, Dex, EncodedField,

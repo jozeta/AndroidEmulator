@@ -1,0 +1,13 @@
+// Java-like view: not compilable; registers are shown as variables. Smali is exact.
+public static String greet(String p0) {
+    v0 = new StringBuilder();
+    v1 = "Hello, ";
+    v0.append(v1);
+    v0 = v0.append(p0);
+    v0 = v0.toString();
+    v1 = com.example.G.TAG;
+    android.util.Log.d(v1, v0);
+    v1 = "/tmp";
+    v2 = new java.io.File(v1);
+    return v0;
+}

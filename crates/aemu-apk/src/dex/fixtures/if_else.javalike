@@ -1,0 +1,9 @@
+// Java-like view: not compilable; registers are shown as variables. Smali is exact.
+public static int sign(int p0) {
+    if (p0 > 0) {
+        v0 = 1;
+    } else {
+        v0 = -1;
+    }
+    return v0;
+}

@@ -76,14 +76,14 @@ pub const CALL_SITE_LIMIT: &str = "# call site not decoded (limit)";
 /// Most bytes of one flat value (a call site's arguments); past it `…`.
 const MAX_FLAT_VALUE: usize = 64 << 10;
 /// Spaces per indent step, as baksmali indents.
-const INDENT: usize = 4;
+pub(super) const INDENT: usize = 4;
 
 #[cfg(test)]
 thread_local! {
     /// Call site arrays decoded on this thread (tests count them).
     static CALL_SITE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Prototype parameters walked on this thread (tests count them).
-    static PARAM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PARAM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A method of a class: its position in the direct or the virtual list.
@@ -112,7 +112,7 @@ pub enum LinkTarget {
 }
 
 impl LinkTarget {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             LinkTarget::Class(t)
             | LinkTarget::Method(t)
@@ -252,42 +252,83 @@ pub fn method_smali(dex: &Dex, class: usize, method: MethodPos) -> SmaliText {
     out.finish(false)
 }
 
-fn class_def(dex: &Dex, class: usize) -> Option<ClassDef> {
+pub(super) fn class_def(dex: &Dex, class: usize) -> Option<ClassDef> {
     dex.class_def(u32::try_from(class).ok()?)
 }
 
-/// The text being built, within [`MAX_SMALI_BYTES`].
-#[derive(Default)]
-struct Out {
+/// The text being built, within [`MAX_SMALI_BYTES`]. The Java-like view
+/// builds its text with this too, with its own cut line and mark.
+pub(super) struct Out {
     text: String,
     lines: Vec<LineInfo>,
     /// Bytes charged: the text, the link keys and the line records.
     spent: usize,
-    cut: bool,
-    memo: Memo,
+    pub(super) cut: bool,
+    pub(super) memo: Memo,
+    /// The last line of a cut text, and how a line cut while built ends.
+    pub(super) cut_line: &'static str,
+    pub(super) cut_mark: &'static str,
+    /// While set to `(at, lead)`, each non-empty line is written as `at`
+    /// spaces, `lead`, then its text indented by what its indent has past
+    /// one step ([`INDENT`]); empty lines are left out. The Java-like view
+    /// writes smali as `// smali:` comments this way.
+    pub(super) lead: Option<(usize, &'static str)>,
+}
+
+impl Default for Out {
+    fn default() -> Out {
+        Out {
+            text: String::new(),
+            lines: Vec::new(),
+            spent: 0,
+            cut: false,
+            memo: Memo::default(),
+            cut_line: CUT_LINE,
+            cut_mark: CUT_MARK,
+            lead: None,
+        }
+    }
 }
 
 impl Out {
+    /// An empty text that ends with this cut line and cut mark.
+    pub(super) fn with_cut(cut_line: &'static str, cut_mark: &'static str) -> Out {
+        Out {
+            cut_line,
+            cut_mark,
+            ..Out::default()
+        }
+    }
+
     /// Adds one line (`s` holds no newline), indented unless empty. Past
     /// the cap the cut line is added instead and nothing more is; returns
     /// whether the line was added.
-    fn line(&mut self, indent: usize, s: &str, info: LineInfo) -> bool {
+    pub(super) fn line(&mut self, indent: usize, s: &str, info: LineInfo) -> bool {
         if self.cut {
             return false;
         }
-        let indent = if s.is_empty() { 0 } else { indent };
+        let (pre, lead, inner) = match self.lead {
+            Some(_) if s.is_empty() => return true,
+            Some((at, lead)) => (at, lead, indent.saturating_sub(INDENT)),
+            None if s.is_empty() => (0, "", 0),
+            None => (indent, "", 0),
+        };
         let link = info.link.as_ref().map_or(0, LinkTarget::len);
-        let need = indent
+        let need = pre
+            .saturating_add(lead.len())
+            .saturating_add(inner)
             .saturating_add(s.len())
             .saturating_add(1)
             .saturating_add(link)
             .saturating_add(LINE_RECORD);
-        let room = MAX_SMALI_BYTES.saturating_sub(CUT_LINE.len().saturating_add(1));
+        let room = MAX_SMALI_BYTES.saturating_sub(self.cut_line.len().saturating_add(1));
         if self.spent.saturating_add(need) > room {
             self.end();
             return false;
         }
-        self.text.extend(std::iter::repeat_n(' ', indent));
+        self.text.extend(std::iter::repeat_n(' ', pre));
+        self.text.push_str(lead);
+        self.text.extend(std::iter::repeat_n(' ', inner));
         self.text.push_str(s);
         self.text.push('\n');
         self.lines.push(info);
@@ -296,8 +337,8 @@ impl Out {
     }
 
     /// The cut line; nothing more is added.
-    fn end(&mut self) {
-        self.text.push_str(CUT_LINE);
+    pub(super) fn end(&mut self) {
+        self.text.push_str(self.cut_line);
         self.text.push('\n');
         self.lines.push(LineInfo::default());
         self.cut = true;
@@ -307,18 +348,22 @@ impl Out {
     /// `indent` may still hold besides its cut mark, a link of at most
     /// [`MAX_KEY_TEXT`] (a string's, at most its own length), its record
     /// and the cut line.
-    fn text(&self, indent: usize) -> Text {
+    pub(super) fn text(&self, indent: usize) -> Text {
         self.text_for(indent, MAX_KEY_TEXT)
     }
 
     /// As [`Out::text`], for a line whose link may be up to `link` bytes.
-    fn text_for(&self, indent: usize, link: usize) -> Text {
+    pub(super) fn text_for(&self, indent: usize, link: usize) -> Text {
+        let lead = self
+            .lead
+            .map_or(0, |(at, lead)| at.saturating_add(lead.len()));
         let reserve = indent
+            .saturating_add(lead)
             .saturating_add(1)
             .saturating_add(LINE_RECORD)
             .saturating_add(link)
-            .saturating_add(CUT_MARK.len())
-            .saturating_add(CUT_LINE.len())
+            .saturating_add(self.cut_mark.len())
+            .saturating_add(self.cut_line.len())
             .saturating_add(1);
         let room = MAX_SMALI_BYTES
             .saturating_sub(self.spent)
@@ -328,12 +373,12 @@ impl Out {
 
     /// Adds a built line. One cut while it was built (the room ran out)
     /// ends with [`CUT_MARK`], and ends the request.
-    fn put(&mut self, indent: usize, t: Text, info: LineInfo) -> bool {
+    pub(super) fn put(&mut self, indent: usize, t: Text, info: LineInfo) -> bool {
         let Text { mut s, cut, .. } = t;
         if !cut {
             return self.line(indent, &s, info);
         }
-        s.push_str(CUT_MARK);
+        s.push_str(self.cut_mark);
         self.line(indent, &s, info);
         if !self.cut {
             self.end();
@@ -341,11 +386,11 @@ impl Out {
         false
     }
 
-    fn blank(&mut self) {
+    pub(super) fn blank(&mut self) {
         self.line(0, "", LineInfo::default());
     }
 
-    fn finish(self, more_methods: bool) -> SmaliText {
+    pub(super) fn finish(self, more_methods: bool) -> SmaliText {
         SmaliText {
             text: self.text,
             lines: self.lines,
@@ -412,7 +457,7 @@ fn flags(table: &[(u32, &str)], access: u32) -> String {
     out
 }
 
-fn bad(kind: &str, i: u32) -> String {
+pub(super) fn bad(kind: &str, i: u32) -> String {
     format!("# bad {kind} index {i:#x}")
 }
 
@@ -732,7 +777,7 @@ struct TryPlace {
     last: u32,
 }
 
-struct Body<'a> {
+pub(super) struct Body<'a> {
     dex: &'a Dex,
     decoded: &'a Decoded,
     /// The first `p` register (registers − ins), when ins fit.
@@ -747,7 +792,7 @@ struct Body<'a> {
 }
 
 impl<'a> Body<'a> {
-    fn new(
+    pub(super) fn new(
         dex: &'a Dex,
         code: &CodeItem,
         decoded: &'a Decoded,
@@ -982,7 +1027,7 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn write(&self, out: &mut Out, pos: usize) {
+    pub(super) fn write(&self, out: &mut Out, pos: usize) {
         for (key, item) in &self.items {
             if out.cut {
                 return;
@@ -1055,7 +1100,12 @@ impl<'a> Body<'a> {
 
     /// An instruction's line (two when a `31t` names no valid payload: a
     /// note, then the instruction commented out with its offset).
-    fn write_insn(&self, out: &mut Out, insn: &Insn, at: impl Fn(Option<LinkTarget>) -> LineInfo) {
+    pub(super) fn write_insn(
+        &self,
+        out: &mut Out,
+        insn: &Insn,
+        at: impl Fn(Option<LinkTarget>) -> LineInfo,
+    ) {
         let info = op_info(insn.op);
         let name = info.name;
         let mut link = None;
@@ -1392,14 +1442,14 @@ fn comment(note: &str) -> String {
 /// Text built within a byte limit (the room left in the request): past it
 /// nothing more is added and the text is marked cut, so no builder makes
 /// more than the request can hold, whatever the input's sizes.
-struct Text {
-    s: String,
+pub(super) struct Text {
+    pub(super) s: String,
     limit: usize,
-    cut: bool,
+    pub(super) cut: bool,
 }
 
 impl Text {
-    fn new(limit: usize) -> Text {
+    pub(super) fn new(limit: usize) -> Text {
         Text {
             s: String::new(),
             limit,
@@ -1407,7 +1457,7 @@ impl Text {
         }
     }
 
-    fn push_str(&mut self, part: &str) {
+    pub(super) fn push_str(&mut self, part: &str) {
         if self.cut {
             return;
         }
@@ -1424,13 +1474,13 @@ impl Text {
         self.cut = true;
     }
 
-    fn push(&mut self, c: char) {
+    pub(super) fn push(&mut self, c: char) {
         self.push_str(c.encode_utf8(&mut [0; 4]));
     }
 
     /// Runs `f` with at most `max` more bytes; past them `…` is added and
     /// the text goes on (a flat value's own cap).
-    fn within(&mut self, max: usize, f: impl FnOnce(&mut Text)) {
+    pub(super) fn within(&mut self, max: usize, f: impl FnOnce(&mut Text)) {
         if self.cut {
             return;
         }
@@ -1454,7 +1504,7 @@ impl fmt::Write for Text {
 }
 
 /// `\uXXXX` for each UTF-16 unit of `c`, lowercase hex.
-fn push_unit_escapes(out: &mut impl fmt::Write, c: char) {
+pub(super) fn push_unit_escapes(out: &mut impl fmt::Write, c: char) {
     let mut buf = [0u16; 2];
     for u in c.encode_utf16(&mut buf) {
         let _ = write!(out, "\\u{u:04x}");
@@ -1463,7 +1513,7 @@ fn push_unit_escapes(out: &mut impl fmt::Write, c: char) {
 
 /// A name or type part: printable ASCII as is (`\` doubled, so an escape
 /// can't be faked), the rest as `\uXXXX`.
-fn escape_name(t: &mut Text, s: &str) {
+pub(super) fn escape_name(t: &mut Text, s: &str) {
     for c in s.chars() {
         if t.cut {
             return;
@@ -1488,7 +1538,7 @@ fn is_space_separator(c: char) -> bool {
 
 /// A member or class name segment, in backticks when it has a space
 /// (BaksmaliWriter.writeSimpleName).
-fn simple_name(t: &mut Text, s: &str) {
+pub(super) fn simple_name(t: &mut Text, s: &str) {
     let quote = s.chars().any(is_space_separator);
     if quote {
         t.push('`');
@@ -1543,7 +1593,7 @@ fn type_or_bad(t: &mut Text, dex: &Dex, idx: u32) -> Option<LinkTarget> {
 /// prototype parameter list's text, so a list named by many references
 /// (or many ids sharing it) is walked once per request.
 #[derive(Default)]
-struct Memo {
+pub(super) struct Memo {
     sites: CallSites,
     /// Lists as printed, by list offset; kept only when made whole, so
     /// they hold no more than the text they were printed into.
@@ -1636,17 +1686,17 @@ fn key_within<'a>(
 }
 
 /// A class, member or prototype key, within [`MAX_KEY_TEXT`].
-fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<String> {
+pub(super) fn key<'a>(parts: impl IntoIterator<Item = &'a str, IntoIter: Clone>) -> Option<String> {
     key_within(MAX_KEY_TEXT, parts)
 }
 
 /// A string's link, within [`MAX_STR_KEY_TEXT`].
-fn str_link(s: &str) -> Option<LinkTarget> {
+pub(super) fn str_link(s: &str) -> Option<LinkTarget> {
     key_within(MAX_STR_KEY_TEXT, [s]).map(LinkTarget::Str)
 }
 
 /// The xref index's method key: raw `Lcls;->name(params)ret`.
-fn method_key(memo: &mut Memo, m: &MethodRef, proto: &ProtoRef) -> Option<LinkTarget> {
+pub(super) fn method_key(memo: &mut Memo, m: &MethodRef, proto: &ProtoRef) -> Option<LinkTarget> {
     let params = memo.params_key(proto)?;
     key([&*m.class, "->", &*m.name, "(", params, ")", &*proto.ret]).map(LinkTarget::Method)
 }
@@ -1660,7 +1710,7 @@ fn field_desc(t: &mut Text, f: &FieldRef) {
 }
 
 /// The xref index's field key: raw `Lcls;->name:type`.
-fn field_key(f: &FieldRef) -> Option<LinkTarget> {
+pub(super) fn field_key(f: &FieldRef) -> Option<LinkTarget> {
     key([&*f.class, "->", &*f.name, ":", &*f.ty]).map(LinkTarget::Field)
 }
 
@@ -1848,7 +1898,7 @@ fn scalar_value(t: &mut Text, dex: &Dex, memo: &mut Memo, v: &EncodedValue) {
 
 /// A value on one line, arrays as `{a, b}`, without recursion, within the
 /// text's limit.
-fn flat_value(t: &mut Text, dex: &Dex, memo: &mut Memo, v: &EncodedValue) {
+pub(super) fn flat_value(t: &mut Text, dex: &Dex, memo: &mut Memo, v: &EncodedValue) {
     let mut stack: Vec<(std::slice::Iter<'_, EncodedValue>, bool)> = Vec::new();
     let mut next = Some(v);
     while !t.cut {
@@ -1898,7 +1948,7 @@ fn escape_into(out: &mut impl fmt::Write, c: char) {
 }
 
 /// A string literal as baksmali writes it (writeQuotedString).
-fn quoted(t: &mut Text, s: &str) {
+pub(super) fn quoted(t: &mut Text, s: &str) {
     t.push('"');
     for c in s.chars() {
         if t.cut {
@@ -1910,7 +1960,7 @@ fn quoted(t: &mut Text, s: &str) {
 }
 
 /// A char value as baksmali writes it (writeCharEncodedValue).
-fn char_literal(c: u16) -> String {
+pub(super) fn char_literal(c: u16) -> String {
     let mut out = String::from("'");
     match char::from_u32(u32::from(c)) {
         Some(ch) => escape_into(&mut out, ch),
@@ -2111,12 +2161,12 @@ fn shortest(sci: &str) -> (String, i64) {
 }
 
 /// Java's `Float.toString`.
-fn java_float(f: f32) -> String {
+pub(super) fn java_float(f: f32) -> String {
     java_fp(f64::from(f), || format!("{:e}", f.abs()))
 }
 
 /// Java's `Double.toString`.
-fn java_double(d: f64) -> String {
+pub(super) fn java_double(d: f64) -> String {
     java_fp(d, || format!("{:e}", d.abs()))
 }
 
@@ -2164,7 +2214,7 @@ fn java_fp(v: f64, sci: impl FnOnce() -> String) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
     use std::sync::Arc;
@@ -2180,8 +2230,8 @@ mod tests {
     /// Builds a DEX by name, as the xref tests do: strings, types, protos,
     /// fields and methods are added on first use.
     #[derive(Default)]
-    struct B {
-        spec: DexSpec,
+    pub(crate) struct B {
+        pub(crate) spec: DexSpec,
     }
 
     fn shorty_char(desc: &str) -> char {
@@ -2192,7 +2242,7 @@ mod tests {
     }
 
     impl B {
-        fn s(&mut self, text: &str) -> u32 {
+        pub(crate) fn s(&mut self, text: &str) -> u32 {
             if let Some(i) = self.spec.strings.iter().position(|x| x == text) {
                 return i as u32;
             }
@@ -2200,7 +2250,7 @@ mod tests {
             (self.spec.strings.len() - 1) as u32
         }
 
-        fn t(&mut self, desc: &str) -> u32 {
+        pub(crate) fn t(&mut self, desc: &str) -> u32 {
             let s = self.s(desc);
             if let Some(i) = self.spec.types.iter().position(|x| *x == s) {
                 return i as u32;
@@ -2209,7 +2259,7 @@ mod tests {
             (self.spec.types.len() - 1) as u32
         }
 
-        fn proto(&mut self, ret: &str, params: &[&str]) -> u32 {
+        pub(crate) fn proto(&mut self, ret: &str, params: &[&str]) -> u32 {
             let mut shorty = String::new();
             shorty.push(shorty_char(ret));
             for p in params {
@@ -2224,7 +2274,7 @@ mod tests {
             (self.spec.protos.len() - 1) as u32
         }
 
-        fn m(&mut self, class: &str, name: &str, ret: &str, params: &[&str]) -> u32 {
+        pub(crate) fn m(&mut self, class: &str, name: &str, ret: &str, params: &[&str]) -> u32 {
             let c = self.t(class) as u16;
             let p = self.proto(ret, params) as u16;
             let n = self.s(name);
@@ -2232,7 +2282,7 @@ mod tests {
             (self.spec.methods.len() - 1) as u32
         }
 
-        fn f(&mut self, class: &str, name: &str, ty: &str) -> u32 {
+        pub(crate) fn f(&mut self, class: &str, name: &str, ty: &str) -> u32 {
             let c = self.t(class) as u16;
             let t = self.t(ty) as u16;
             let n = self.s(name);
@@ -2241,7 +2291,12 @@ mod tests {
         }
 
         /// A class `desc` with these methods.
-        fn class(&mut self, desc: &str, direct: Vec<MethodSpec>, virtuals: Vec<MethodSpec>) {
+        pub(crate) fn class(
+            &mut self,
+            desc: &str,
+            direct: Vec<MethodSpec>,
+            virtuals: Vec<MethodSpec>,
+        ) {
             let class = self.t(desc);
             self.spec.classes.push(ClassSpec {
                 class,
@@ -2251,14 +2306,14 @@ mod tests {
             });
         }
 
-        fn dex(&self) -> Dex {
+        pub(crate) fn dex(&self) -> Dex {
             let mut all = parse_dex(Arc::from(self.spec.write())).unwrap();
             assert_eq!(all.len(), 1);
             all.pop().unwrap()
         }
     }
 
-    fn code(registers: u16, ins: u16, insns: Vec<u16>) -> CodeSpec {
+    pub(crate) fn code(registers: u16, ins: u16, insns: Vec<u16>) -> CodeSpec {
         CodeSpec {
             registers,
             ins,
@@ -2268,7 +2323,7 @@ mod tests {
         }
     }
 
-    fn method(m: u32, access: u32, code: Option<CodeSpec>) -> MethodSpec {
+    pub(crate) fn method(m: u32, access: u32, code: Option<CodeSpec>) -> MethodSpec {
         MethodSpec {
             method: m,
             access,
@@ -2278,7 +2333,7 @@ mod tests {
 
     /// Checks what every result must hold: one `LineInfo` per line, plain
     /// printable ASCII (and the cut line's `…`) only, within the cap.
-    fn check(out: &SmaliText) {
+    pub(crate) fn check(out: &SmaliText) {
         assert_eq!(out.lines.len(), out.text.lines().count(), "line infos");
         assert!(out.text.is_empty() || out.text.ends_with('\n'));
         for c in out.text.chars() {

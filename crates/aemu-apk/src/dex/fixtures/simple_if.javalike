@@ -1,0 +1,7 @@
+// Java-like view: not compilable; registers are shown as variables. Smali is exact.
+public static int abs(int p0) {
+    if (p0 < 0) {
+        p0 = p0 * -1;
+    }
+    return p0;
+}
