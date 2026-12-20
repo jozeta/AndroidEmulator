@@ -21,10 +21,13 @@
 //!   (AArch64: PLT0 32 bytes, entries 16; x86_64: PLT0 16, entries 16, each
 //!   entry's bytes checked) and `.rela.plt` names that slot; otherwise
 //!   nothing, not even a nearby symbol. A PC-relative data reference
-//!   (`adrp`+`add`, `adr`, a literal load, x86_64 `[rip+…]`) gets the string
-//!   when it lies inside a run `native_strings` found, else a covering
-//!   symbol. What couldn't be read (symbols, PLT, strings) is said in
-//!   `notes`.
+//!   (`adrp`+`add`, `adr`, a literal load, x86_64 `[rip+…]`) gets the
+//!   covering symbol; failing that, and only outside executable segments,
+//!   the string run `native_strings` found there (code bytes are never shown
+//!   as a string). What couldn't be read or was cut (symbols, PLT, strings)
+//!   is said in `notes`.
+//! - **Strings** are read once per call when a data reference needs them,
+//!   or once per library with `DisasmStrings` and `disassemble_with`.
 //!
 //! Lookups are binary searches over lists built once per call; instruction
 //! text and notes are plain (control characters become U+FFFD) and capped.
@@ -35,7 +38,7 @@ use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, 
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::{InstDecoder, Opcode, Operand, SizeCode};
 
-use crate::elf::{ElfClass, ElfInfo, Segment, SymKind, native_strings};
+use crate::elf::{ElfClass, ElfInfo, NativeStrings, Segment, SymKind, native_strings};
 
 /// Most bytes of one function disassembled per request.
 pub const MAX_DISASM_BYTES: usize = 64 << 10;
@@ -72,6 +75,8 @@ const NOTE_PLT_NO_SECTION: &str =
     "The PLT can't be found without its section header, so calls into it aren't named";
 const NOTE_PLT_X86: &str = "Calls into the PLT aren't named on 32-bit x86";
 const NOTE_STRINGS: &str = "The library's strings are unreadable, so loads aren't annotated";
+const NOTE_STRINGS_CUT: &str =
+    "The library has more strings than are kept, so some loads aren't annotated";
 const NOTE_PAST_SEGMENT: &str = "The function runs past its segment; the rest isn't shown";
 const NOTE_PAST_FILE: &str = "The segment ends past the file; the rest isn't shown";
 
@@ -127,6 +132,28 @@ pub fn arch_of(info: &ElfInfo) -> Result<Arch, &'static str> {
 /// One function's disassembly (see the module notes). `bytes` is the whole
 /// library file `info` was read from.
 pub fn disassemble(bytes: &[u8], info: &ElfInfo, start: DisasmStart) -> Result<Disasm, String> {
+    disassemble_cached(bytes, info, start, None)
+}
+
+/// `disassemble` with the library's strings built once beforehand
+/// (`DisasmStrings`), so repeated calls on one library don't rescan it.
+pub fn disassemble_with(
+    bytes: &[u8],
+    info: &ElfInfo,
+    start: DisasmStart,
+    strings: &DisasmStrings,
+) -> Result<Disasm, String> {
+    disassemble_cached(bytes, info, start, Some(strings))
+}
+
+/// `cached`: the strings, or `None` to read them when a data reference
+/// first needs them.
+fn disassemble_cached(
+    bytes: &[u8],
+    info: &ElfInfo,
+    start: DisasmStart,
+    cached: Option<&DisasmStrings>,
+) -> Result<Disasm, String> {
     let arch = arch_of(info).map_err(str::to_string)?;
     let names = Names::new(arch, bytes, info);
     let mut notes: Vec<String> = Vec::new();
@@ -187,15 +214,29 @@ pub fn disassemble(bytes: &[u8], info: &ElfInfo, start: DisasmStart) -> Result<D
     }
     notes.extend(names.notes.iter().map(|n| n.to_string()));
 
-    let mut strings: Option<Strings> = None;
+    let mut owned: Option<DisasmStrings> = None;
+    let mut strings_noted = false;
     let mut lines = Vec::with_capacity(raws.len());
     for raw in raws {
         let note = match (raw.branch, raw.data) {
             (Some(t), _) => names.code_name(t),
-            (None, Some(d)) => strings
-                .get_or_insert_with(|| Strings::new(bytes, info, &mut notes))
-                .at(d)
-                .or_else(|| names.nearest(d)),
+            // A symbol always wins; a string only outside executable
+            // segments (decision 23's `.rodata` strings), so code bytes are
+            // never shown as text.
+            (None, Some(d)) => names.nearest(d).or_else(|| {
+                if in_exec(info, d) {
+                    return None;
+                }
+                let strings = match cached {
+                    Some(s) => s,
+                    None => owned.get_or_insert_with(|| DisasmStrings::new(bytes, info)),
+                };
+                if !strings_noted {
+                    strings_noted = true;
+                    notes.extend(strings.notes());
+                }
+                strings.at(d)
+            }),
             (None, None) => None,
         };
         lines.push(DisasmLine {
@@ -267,6 +308,18 @@ fn check_aligned(arch: Arch, addr: u64) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether an executable segment's file bytes cover `addr`.
+fn in_exec(info: &ElfInfo, addr: u64) -> bool {
+    exec_segment(info, addr).is_some()
+}
+
+/// Whether a non-executable segment's file bytes cover `addr`.
+fn in_data(info: &ElfInfo, addr: u64) -> bool {
+    info.segments
+        .iter()
+        .any(|s| !s.exec && addr >= s.vaddr && addr - s.vaddr < s.filesz)
 }
 
 /// The first executable `PT_LOAD` segment whose file bytes cover `addr`.
@@ -433,7 +486,31 @@ fn arm64_line(
     }
     // Anything that names a register may change it: forget its page. A
     // branch (or an indirect one) leaves the straight line: forget all.
-    if branch.is_some() || matches!(insn.opcode, Opcode::BR | Opcode::BLR | Opcode::RET) {
+    if branch.is_some()
+        || matches!(
+            insn.opcode,
+            Opcode::BR
+                | Opcode::BLR
+                | Opcode::RET
+                | Opcode::RETAA
+                | Opcode::RETAB
+                | Opcode::BRAA
+                | Opcode::BRAAZ
+                | Opcode::BRAB
+                | Opcode::BRABZ
+                | Opcode::BLRAA
+                | Opcode::BLRAAZ
+                | Opcode::BLRAB
+                | Opcode::BLRABZ
+                | Opcode::ERET
+                | Opcode::ERETAA
+                | Opcode::ERETAB
+                | Opcode::DRPS
+                | Opcode::SVC
+                | Opcode::HVC
+                | Opcode::SMC
+        )
+    {
         *pages = [None; 31];
     } else {
         for o in &insn.operands {
@@ -746,22 +823,46 @@ impl<'a> Plt<'a> {
     }
 }
 
-/// The library's strings by address, read once per call when a data
-/// reference needs them.
-struct Strings {
+/// The strings data references are annotated with, sorted by address. Build
+/// it once per library (`new`, or `from_native` over the list the Strings
+/// view already has) and pass it to `disassemble_with`, so a call doesn't
+/// scan the library again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisasmStrings {
     /// (address, text) sorted by address.
     list: Vec<(u64, String)>,
+    unreadable: bool,
+    truncated: bool,
 }
 
-impl Strings {
-    fn new(bytes: &[u8], info: &ElfInfo, notes: &mut Vec<String>) -> Strings {
-        let found = native_strings(bytes, info);
-        if found.unreadable {
-            notes.push(NOTE_STRINGS.to_string());
-        }
-        let mut list = found.strings;
+impl DisasmStrings {
+    /// Scans the library with `native_strings`.
+    pub fn new(bytes: &[u8], info: &ElfInfo) -> DisasmStrings {
+        DisasmStrings::from_native(native_strings(bytes, info), info)
+    }
+
+    /// From a `native_strings` result for the same library.
+    /// Only runs in a non-executable segment (and in none that is
+    /// executable) are kept: the Strings view keeps code runs, notes don't.
+    pub fn from_native(found: NativeStrings, info: &ElfInfo) -> DisasmStrings {
+        let mut list: Vec<(u64, String)> = found
+            .strings
+            .into_iter()
+            .filter(|(addr, _)| !in_exec(info, *addr) && in_data(info, *addr))
+            .collect();
         list.sort_by_key(|s| s.0);
-        Strings { list }
+        DisasmStrings {
+            list,
+            unreadable: found.unreadable,
+            truncated: found.truncated,
+        }
+    }
+
+    /// What the notes say about these strings.
+    fn notes(&self) -> impl Iterator<Item = String> {
+        let unreadable = self.unreadable.then(|| NOTE_STRINGS.to_string());
+        let truncated = self.truncated.then(|| NOTE_STRINGS_CUT.to_string());
+        unreadable.into_iter().chain(truncated)
     }
 
     /// The quoted rest of the run `addr` lies in.
@@ -1294,6 +1395,111 @@ mod tests {
         let d = disassemble(&bytes, &info, DisasmStart::Address(CODE)).unwrap();
         assert_eq!(d.lines.len(), 1);
         assert!(d.cut);
+    }
+
+    #[test]
+    fn lea_to_function_named_by_symbol_not_string() {
+        // caller: lea rdi, [rip+9] (-> CODE + 0x10); ret; nops.
+        // thread_fn: push r15; push r14; push r13; push r12; push rbx;
+        // sub rsp, 8; ret -- its bytes read "AWAVAUATSH".
+        let mut code = vec![0x48, 0x8d, 0x3d, 0x09, 0x00, 0x00, 0x00, 0xc3];
+        code.resize(0x10, 0x90);
+        code.extend([
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x08, 0xc3,
+        ]);
+        let (bytes, info) = lib(
+            EM_X86_64,
+            &code,
+            &[],
+            vec![sym("caller", CODE, 8), sym("thread_fn", CODE + 0x10, 14)],
+        );
+        let d = disassemble(&bytes, &info, at("caller")).unwrap();
+        assert_eq!(d.lines[0].text, "lea rdi, [0x10010]");
+        assert_eq!(d.lines[0].note.as_deref(), Some("<thread_fn>"));
+        // With no symbol over it, code gets no note, never its bytes as text.
+        let (bytes, info) = lib(EM_X86_64, &code, &[], vec![sym("caller", CODE, 8)]);
+        let d = disassemble(&bytes, &info, at("caller")).unwrap();
+        assert_eq!(d.lines[0].note, None);
+
+        // AArch64: adr x0, #8 to a function whose words are printable.
+        let code = words(&[0x10000040, 0xd65f03c0, 0x41424344, 0x45464748]);
+        let (bytes, info) = lib(
+            EM_AARCH64,
+            &code,
+            &[],
+            vec![sym("f", CODE, 8), sym("g", CODE + 8, 8)],
+        );
+        let d = disassemble(&bytes, &info, at("f")).unwrap();
+        assert_eq!(d.lines[0].text, "adr x0, 0x10008");
+        assert_eq!(d.lines[0].note.as_deref(), Some("<g>"));
+        let (bytes, info) = lib(EM_AARCH64, &code, &[], vec![sym("f", CODE, 8)]);
+        let d = disassemble(&bytes, &info, at("f")).unwrap();
+        assert_eq!(d.lines[0].note, None);
+    }
+
+    #[test]
+    fn string_note_only_from_data_segment() {
+        let data = b"\0Hello, world\0";
+        // adrp x0, 0x20000; add x0, x0, #1
+        let code = words(&[0x90000080, 0x91000400]);
+        // A symbol over the string wins over it.
+        let mut msg = sym("msg", DATA + 1, 12);
+        msg.kind = SymKind::Object;
+        let (bytes, info) = lib(EM_AARCH64, &code, data, vec![sym("f", CODE, 8), msg]);
+        let d = disassemble(&bytes, &info, at("f")).unwrap();
+        assert_eq!(d.lines[1].note.as_deref(), Some("<msg>"));
+
+        // A string run inside an executable segment is never a note:
+        // adr x0, #8 into "Hello, world" placed in the code.
+        let mut code = words(&[0x10000040, 0xd65f03c0]);
+        code.extend_from_slice(b"Hello, world\0\0\0\0");
+        let (bytes, info) = lib(EM_AARCH64, &code, &[], vec![sym("f", CODE, 8)]);
+        let d = disassemble(&bytes, &info, at("f")).unwrap();
+        assert_eq!(d.lines[0].target, None);
+        assert_eq!(d.lines[0].note, None);
+
+        // The cached form gives the same notes as the plain call.
+        let code = words(&[0x90000080, 0x91000400]);
+        let (bytes, info) = lib(EM_AARCH64, &code, data, vec![sym("f", CODE, 8)]);
+        let strings = DisasmStrings::new(&bytes, &info);
+        let cached = disassemble_with(&bytes, &info, at("f"), &strings).unwrap();
+        assert_eq!(cached, disassemble(&bytes, &info, at("f")).unwrap());
+        assert_eq!(cached.lines[1].note.as_deref(), Some("\"Hello, world\""));
+        let from_view =
+            DisasmStrings::from_native(crate::elf::native_strings(&bytes, &info), &info);
+        assert_eq!(
+            disassemble_with(&bytes, &info, at("f"), &from_view).unwrap(),
+            cached
+        );
+    }
+
+    #[test]
+    fn truncated_strings_are_noted() {
+        let data = b"\0Hello, world\0";
+        let code = words(&[0x90000080, 0x91000400]);
+        let (bytes, info) = lib(EM_AARCH64, &code, data, vec![sym("f", CODE, 8)]);
+        let mut found = crate::elf::native_strings(&bytes, &info);
+        found.truncated = true;
+        let strings = DisasmStrings::from_native(found, &info);
+        let d = disassemble_with(&bytes, &info, at("f"), &strings).unwrap();
+        assert!(
+            d.notes.iter().any(|n| n.contains("more strings")),
+            "{:?}",
+            d.notes
+        );
+    }
+
+    #[test]
+    fn pac_returns_and_supervisor_calls_forget_pages() {
+        // adrp x0, 0x20000; retaa; add x0, x0, #1
+        // adrp x0, 0x20000; svc #0; add x0, x0, #1
+        let data = b"\0Hello, world\0";
+        for mid in [0xd65f0bff, 0xd4000001] {
+            let code = words(&[0x90000080, mid, 0x91000400]);
+            let (bytes, info) = lib(EM_AARCH64, &code, data, vec![sym("f", CODE, 12)]);
+            let d = disassemble(&bytes, &info, at("f")).unwrap();
+            assert_eq!(d.lines[2].note, None, "{:#x} {:?}", mid, d.lines[1].text);
+        }
     }
 
     /// A small seeded generator (xorshift64*).

@@ -63,8 +63,8 @@ pub use dex::{
     XrefSite, XrefTarget, XrefUse, build_xrefs,
 };
 pub use disasm::{
-    ARM32_REFUSED, Arch, Disasm, DisasmLine, DisasmStart, MAX_DISASM_BYTES, MAX_DISASM_INSNS,
-    arch_of, disassemble,
+    ARM32_REFUSED, Arch, Disasm, DisasmLine, DisasmStart, DisasmStrings, MAX_DISASM_BYTES,
+    MAX_DISASM_INSNS, arch_of, disassemble, disassemble_with,
 };
 pub use elf::{
     ElfClass, ElfInfo, JniName, MAX_ELF_MODEL_BYTES, MAX_ELF_NOTES, MAX_LIBS,
