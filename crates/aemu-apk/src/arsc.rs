@@ -20,6 +20,14 @@
 //! entries are read when looked up. A lookup costs one probe per
 //! configuration of the type, and configurations are capped, so no input
 //! makes lookups quadratic.
+//!
+//! Names (P-2): each package header's `typeStrings` (offset 268) and
+//! `keyStrings` (276) point at its type and key string pools; only where
+//! they are are kept at parse time, and a bad pool just leaves names
+//! unknown. `string_resources` and `named_values` decode them on request
+//! and walk every type chunk's entry table once (no lookups), reading each
+//! entry's key (a full entry's `u32` at offset 4, a compact entry's `u16`),
+//! within a count, a text cap and a work limit.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +48,10 @@ const CHUNK_HEADER: usize = 8;
 const TABLE_HEADER: usize = 12;
 /// `ResTable_package` without `typeIdOffset` (AOSP `kMinPackageSize`).
 const PACKAGE_MIN_HEADER: usize = 284;
+/// `ResTable_package.typeStrings` and `keyStrings`: offsets from the package
+/// chunk's start to its type and key string pools.
+const TYPE_STRINGS_AT: usize = 268;
+const KEY_STRINGS_AT: usize = 276;
 const TYPE_ID_OFFSET_AT: usize = 284;
 /// `ResTable_typeSpec`: chunk header, id, two reserved fields, entry count.
 const TYPE_SPEC_HEADER: usize = 16;
@@ -147,6 +159,37 @@ pub struct ResourceTable {
     spec_overflow: HashSet<u16>,
     /// Package ids that more than one package chunk has.
     shared_packages: HashSet<u8>,
+    /// Each package chunk's type and key pools, in file order; a type
+    /// chunk's `package` indexes it. Decoded only when names are asked for.
+    packages: Vec<PackageNames>,
+}
+
+/// Where a package chunk's type and key string pools are in the table's
+/// bytes, as (position, length); `None` when the package has none or its
+/// offset doesn't point at a string pool chunk inside the package.
+#[derive(Debug, Clone, Copy, Default)]
+struct PackageNames {
+    types: Option<(usize, usize)>,
+    keys: Option<(usize, usize)>,
+}
+
+/// A package's decoded name pools (a pool that doesn't parse is `None`).
+struct NamePools {
+    types: Option<StringPool>,
+    keys: Option<StringPool>,
+}
+
+impl NamePools {
+    /// The name of the type whose own id (before the package's type id
+    /// offset) is `own`: entry `own - 1` of the type pool, as `LoadedArsc`
+    /// reads it.
+    fn type_name(&self, own: u8) -> Option<&str> {
+        self.types.as_ref()?.get(u32::from(own).checked_sub(1)?)
+    }
+
+    fn key_name(&self, key: u32) -> Option<&str> {
+        self.keys.as_ref()?.get(key)
+    }
 }
 
 impl std::fmt::Debug for ResourceTable {
@@ -177,6 +220,10 @@ struct TypeChunk {
     layout: Layout,
     /// The configuration is all zero after its size field.
     is_default: bool,
+    /// The package chunk it is in (an index into `ResourceTable::packages`).
+    package: usize,
+    /// The chunk's own type id, before the package's type id offset.
+    own: u8,
 }
 
 /// A chunk header, checked against the bytes from `pos` to `end`.
@@ -216,12 +263,9 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
     let table = bytes.get(..size).ok_or(file.err(4))?;
     let r = Reader::new(table, "resource table");
     let mut strings: Option<StringPool> = None;
-    let mut types: HashMap<u16, Vec<TypeChunk>> = HashMap::new();
-    let mut specs: HashMap<u16, Vec<(usize, u32)>> = HashMap::new();
-    let mut spec_overflow = HashSet::new();
+    let mut ix = PackageIndex::default();
     let mut package_ids = HashSet::new();
     let mut shared_packages = HashSet::new();
-    let mut type_chunks = 0usize;
     let mut packages = 0u32;
     let mut pos = header;
     while pos < size {
@@ -239,15 +283,7 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
                         offset: pos as u64,
                     });
                 }
-                let id = parse_package(
-                    table,
-                    pos,
-                    &c,
-                    &mut types,
-                    &mut specs,
-                    &mut spec_overflow,
-                    &mut type_chunks,
-                )?;
+                let id = parse_package(table, pos, &c, &mut ix)?;
                 if !package_ids.insert(id) {
                     shared_packages.insert(id);
                 }
@@ -259,11 +295,38 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
     Ok(ResourceTable {
         bytes: table.to_vec(),
         strings: strings.unwrap_or_default(),
-        types,
-        specs,
-        spec_overflow,
+        types: ix.types,
+        specs: ix.specs,
+        spec_overflow: ix.spec_overflow,
         shared_packages,
+        packages: ix.names,
     })
+}
+
+/// What `parse_package` fills in, over every package chunk.
+#[derive(Default)]
+struct PackageIndex {
+    types: HashMap<u16, Vec<TypeChunk>>,
+    specs: HashMap<u16, Vec<(usize, u32)>>,
+    spec_overflow: HashSet<u16>,
+    /// Type chunks so far, against `MAX_TYPE_CHUNKS`.
+    type_chunks: usize,
+    names: Vec<PackageNames>,
+}
+
+/// The string pool chunk a package header's `typeStrings` or `keyStrings`
+/// offset (from the package chunk's start) points at, as (position,
+/// length) in the table, when it is a whole string pool chunk inside the
+/// package. Anything else is `None`: names are optional, so a bad pool
+/// never refuses the table.
+fn name_pool(r: &Reader<'_>, pos: usize, c: &Chunk, field: usize) -> Option<(usize, usize)> {
+    let off = r.at(pos.checked_add(field)?).ok()?.u32().ok()? as usize;
+    if off < c.header || off >= c.len {
+        return None;
+    }
+    let at = pos.checked_add(off)?;
+    let pool = chunk_at(r, at, pos.checked_add(c.len)?).ok()?;
+    (pool.kind == RES_STRING_POOL_TYPE).then_some((at, pool.len))
 }
 
 /// Indexes the type chunks of the package chunk at `pos`; returns its
@@ -276,10 +339,7 @@ fn parse_package(
     table: &[u8],
     pos: usize,
     c: &Chunk,
-    types: &mut HashMap<u16, Vec<TypeChunk>>,
-    specs: &mut HashMap<u16, Vec<(usize, u32)>>,
-    spec_overflow: &mut HashSet<u16>,
-    type_chunks: &mut usize,
+    ix: &mut PackageIndex,
 ) -> Result<u8, ApkError> {
     let r = Reader::new(table, "resource package");
     if c.header < PACKAGE_MIN_HEADER {
@@ -296,6 +356,11 @@ fn parse_package(
         return Err(r.err(pos + TYPE_ID_OFFSET_AT));
     }
     let end = pos + c.len;
+    let names_at = ix.names.len();
+    ix.names.push(PackageNames {
+        types: name_pool(&r, pos, c, TYPE_STRINGS_AT),
+        keys: name_pool(&r, pos, c, KEY_STRINGS_AT),
+    });
     let mut has_spec = [false; 256];
     let mut at = pos + c.header;
     while at < end {
@@ -307,29 +372,32 @@ fn parse_package(
                     *seen = true;
                 }
                 let key = (u16::from(package) << 8) | u16::from(id);
-                let list = specs.entry(key).or_default();
+                let list = ix.specs.entry(key).or_default();
                 if list.len() < MAX_SPECS_PER_TYPE {
                     list.push((at + child.header, count));
                 } else {
-                    spec_overflow.insert(key);
+                    ix.spec_overflow.insert(key);
                 }
             }
             RES_TABLE_TYPE_TYPE => {
-                let (id, chunk) = type_chunk(&r, at, &child, type_id_offset)?;
+                let (id, mut chunk) = type_chunk(&r, at, &child, type_id_offset)?;
+                chunk.package = names_at;
                 if !has_spec.get(usize::from(id)).copied().unwrap_or(false) {
                     return Err(ApkError::Malformed {
                         part: "resource type (no type spec before it)",
                         offset: at as u64,
                     });
                 }
-                *type_chunks += 1;
-                if *type_chunks > MAX_TYPE_CHUNKS {
+                ix.type_chunks += 1;
+                if ix.type_chunks > MAX_TYPE_CHUNKS {
                     return Err(ApkError::TooLarge("resource configurations"));
                 }
                 let key = (u16::from(package) << 8) | u16::from(id);
-                types.entry(key).or_default().push(chunk);
+                ix.types.entry(key).or_default().push(chunk);
             }
-            _ => {} // Type and key string pools, libraries, overlays: unused.
+            // Type and key string pools (found through the header above),
+            // libraries, overlays.
+            _ => {}
         }
         at += child.len;
     }
@@ -415,8 +483,323 @@ fn type_chunk(
             entries: at + entries_start,
             layout,
             is_default,
+            // Set by `parse_package`.
+            package: 0,
+            own,
         },
     ))
+}
+
+/// Most string resources (id and value pairs) the code index takes from one
+/// app (decision 15).
+pub const MAX_RES_STRINGS: usize = 200_000;
+/// Most bytes of text (values and names) one `string_resources` or
+/// `named_values` call keeps; past it the list is cut.
+const MAX_RES_TEXT: usize = 64 << 20;
+/// Work allowed per `string_resources` or `named_values` call, on top of
+/// `RES_WORK_PER_BYTE` per table byte: one unit per entry slot visited and
+/// per byte of text compared, so a table that points many entries at one
+/// long string can't make the listing slow.
+const RES_WORK_BASE: u64 = 256 << 20;
+const RES_WORK_PER_BYTE: u64 = 8;
+
+// More `Res_value` data types, for the raw value text.
+const TYPE_NULL: u8 = 0x00;
+const TYPE_ATTRIBUTE: u8 = 0x02;
+const TYPE_FLOAT: u8 = 0x04;
+const TYPE_DIMENSION: u8 = 0x05;
+const TYPE_FRACTION: u8 = 0x06;
+const TYPE_FIRST_COLOR: u8 = 0x1c;
+const TYPE_LAST_COLOR: u8 = 0x1f;
+/// `Res_value::DATA_NULL_EMPTY`: `@empty`.
+const DATA_NULL_EMPTY: u32 = 1;
+
+/// One value of a string resource (`@string/<name>`) in some configuration.
+/// `name` is the entry's key from the package's key pool, `None` when the
+/// key can't be read (then [`ResString::label`] shows the id). The texts
+/// come from the APK: display cleans them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResString {
+    pub id: u32,
+    pub name: Option<String>,
+    pub value: String,
+}
+
+impl std::fmt::Debug for ResString {
+    // Lengths only: values can be secrets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResString")
+            .field("id", &format_args!("{:#010x}", self.id))
+            .field("name_len", &self.name.as_ref().map(String::len))
+            .field("value_len", &self.value.len())
+            .finish()
+    }
+}
+
+impl ResString {
+    /// `@string/<name>`, or `@0x7f0c0001` when the name is unknown.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("@string/{name}"),
+            None => format!("@{:#010x}", self.id),
+        }
+    }
+}
+
+/// The work spent by one listing, against its limit.
+struct Work {
+    used: u64,
+    limit: u64,
+}
+
+impl Work {
+    /// Charges `n` units; false once the limit is passed.
+    fn charge(&mut self, n: usize) -> bool {
+        self.used = self.used.saturating_add(n as u64);
+        self.used <= self.limit
+    }
+}
+
+impl ResourceTable {
+    /// Every value of every string resource (entries of the type the type
+    /// pool names `string`, whose value is a string), each distinct value
+    /// of an id once, ordered by id and then by configuration in file
+    /// order; at most `max`. References aren't listed (their target is).
+    /// The flag is true when the list was cut: by `max`, by the text cap or
+    /// by the work limit.
+    pub fn string_resources(&self, max: usize) -> (Vec<ResString>, bool) {
+        let pools = self.name_pools();
+        let r = Reader::new(&self.bytes, "resource entry");
+        let mut work = self.work();
+        let mut seen: HashSet<(u32, &str)> = HashSet::new();
+        let mut out = Vec::new();
+        let mut kept = 0usize;
+        for (key, c) in self.chunks_in_order() {
+            let Some(names) = pools.get(c.package) else {
+                continue;
+            };
+            if names.type_name(c.own) != Some("string") {
+                continue;
+            }
+            for (index, at) in slots(r, c) {
+                if !work.charge(1) {
+                    return (sorted(out), true);
+                }
+                let Some((TYPE_STRING, data)) = entry_value(&r, c, at) else {
+                    continue;
+                };
+                let Some(value) = self.strings.get(data) else {
+                    continue;
+                };
+                let id = (u32::from(key) << 16) | u32::from(index);
+                if !work.charge(value.len()) {
+                    return (sorted(out), true);
+                }
+                if seen.contains(&(id, value)) {
+                    continue;
+                }
+                let name = entry_key(&r, c, at).and_then(|k| names.key_name(k));
+                let cost = value.len().saturating_add(name.map_or(0, str::len));
+                if out.len() >= max || kept.saturating_add(cost) > MAX_RES_TEXT {
+                    return (sorted(out), true);
+                }
+                kept += cost;
+                seen.insert((id, value));
+                out.push(ResString {
+                    id,
+                    name: name.map(str::to_string),
+                    value: value.to_string(),
+                });
+            }
+        }
+        (sorted(out), false)
+    }
+
+    /// Every entry of every type, for the Resources tab: (id, `type/key`
+    /// when both names can be read, the raw value as text). Each distinct
+    /// value of an id is listed once, ordered by id and then by
+    /// configuration in file order. Strings are their text, references
+    /// `@0x7f…`, attributes `?0x7f…`, colors `#aarrggbb`, maps `(map)`, and
+    /// an entry that can't be read `(unreadable)`. At most `max` items, the
+    /// text cap and the work limit; a cut list is shorter than the table.
+    pub fn named_values(&self, max: usize) -> Vec<(u32, Option<String>, String)> {
+        let pools = self.name_pools();
+        let r = Reader::new(&self.bytes, "resource entry");
+        let mut work = self.work();
+        let mut seen: HashSet<(u32, std::borrow::Cow<'_, str>)> = HashSet::new();
+        let mut out = Vec::new();
+        let mut kept = 0usize;
+        'all: for (key, c) in self.chunks_in_order() {
+            let names = pools.get(c.package);
+            let type_name = names.and_then(|n| n.type_name(c.own));
+            for (index, at) in slots(r, c) {
+                if !work.charge(1) {
+                    break 'all;
+                }
+                let id = (u32::from(key) << 16) | u32::from(index);
+                let text = self.raw_text(&r, c, at);
+                if !work.charge(text.len()) {
+                    break 'all;
+                }
+                // A clone of a borrowed text is a pointer; owned texts
+                // (numbers, references) are short.
+                if seen.contains(&(id, text.clone())) {
+                    continue;
+                }
+                let name = type_name
+                    .zip(entry_key(&r, c, at).and_then(|k| names.and_then(|n| n.key_name(k))));
+                let cost = text
+                    .len()
+                    .saturating_add(name.map_or(0, |(t, k)| t.len() + 1 + k.len()));
+                if out.len() >= max || kept.saturating_add(cost) > MAX_RES_TEXT {
+                    break 'all;
+                }
+                kept += cost;
+                out.push((id, name.map(|(t, k)| format!("{t}/{k}")), text.to_string()));
+                seen.insert((id, text));
+            }
+        }
+        out.sort_by_key(|v| v.0);
+        out
+    }
+
+    /// The raw value of the entry at `at` as text (see `named_values`).
+    fn raw_text(&self, r: &Reader<'_>, c: &TypeChunk, at: usize) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        let Some((kind, data)) = entry_value(r, c, at) else {
+            return Cow::Borrowed(if entry_is_map(r, c, at) {
+                "(map)"
+            } else {
+                "(unreadable)"
+            });
+        };
+        Cow::Owned(match kind {
+            TYPE_STRING => match self.strings.get(data) {
+                Some(s) => return Cow::Borrowed(s),
+                None => format!("(string {data} missing)"),
+            },
+            TYPE_NULL if data == DATA_NULL_EMPTY => "@empty".to_string(),
+            TYPE_NULL => "@null".to_string(),
+            TYPE_REFERENCE if data == 0 => "@null".to_string(),
+            TYPE_REFERENCE => format!("@{data:#010x}"),
+            TYPE_ATTRIBUTE => format!("?{data:#010x}"),
+            TYPE_FLOAT => f32::from_bits(data).to_string(),
+            TYPE_INT_DEC => (data as i32).to_string(),
+            TYPE_INT_HEX => format!("{data:#x}"),
+            TYPE_INT_BOOLEAN => (data != 0).to_string(),
+            TYPE_FIRST_COLOR..=TYPE_LAST_COLOR => format!("#{data:08x}"),
+            TYPE_DIMENSION => format!("(dimension {data:#010x})"),
+            TYPE_FRACTION => format!("(fraction {data:#010x})"),
+            kind => format!("(type {kind:#04x}) {data:#010x}"),
+        })
+    }
+
+    fn work(&self) -> Work {
+        Work {
+            used: 0,
+            limit: RES_WORK_BASE
+                .saturating_add(RES_WORK_PER_BYTE.saturating_mul(self.bytes.len() as u64)),
+        }
+    }
+
+    /// Every package chunk's name pools, decoded (each within the string
+    /// pool's own caps).
+    fn name_pools(&self) -> Vec<NamePools> {
+        let parse = |p: Option<(usize, usize)>| {
+            let (at, len) = p?;
+            StringPool::parse(self.bytes.get(at..at.checked_add(len)?)?).ok()
+        };
+        self.packages
+            .iter()
+            .map(|p| NamePools {
+                types: parse(p.types),
+                keys: parse(p.keys),
+            })
+            .collect()
+    }
+
+    /// Every type chunk with its (package id << 8 | type id), by that key
+    /// and then in file order.
+    fn chunks_in_order(&self) -> impl Iterator<Item = (u16, &TypeChunk)> + '_ {
+        let mut keys: Vec<u16> = self.types.keys().copied().collect();
+        keys.sort_unstable();
+        keys.into_iter().flat_map(move |k| {
+            self.types
+                .get(&k)
+                .into_iter()
+                .flatten()
+                .map(move |c| (k, c))
+        })
+    }
+}
+
+/// Sorts by id, keeping the file order of one id's configurations.
+fn sorted(mut list: Vec<ResString>) -> Vec<ResString> {
+    list.sort_by_key(|r| r.id);
+    list
+}
+
+/// Every entry a type chunk has: (entry index, where the entry starts),
+/// read straight from its entry table (no lookups).
+fn slots<'a>(r: Reader<'a>, c: &'a TypeChunk) -> impl Iterator<Item = (u16, usize)> + 'a {
+    (0..c.count).filter_map(move |i| {
+        let i = i as usize;
+        let (index, rel) = match c.layout {
+            Layout::Dense => {
+                let off = r.at(c.offsets.checked_add(i * 4)?).ok()?.u32().ok()?;
+                if off == NO_ENTRY {
+                    return None;
+                }
+                (u16::try_from(i).ok()?, off as usize)
+            }
+            Layout::Offset16 => {
+                let off = r.at(c.offsets.checked_add(i * 2)?).ok()?.u16().ok()?;
+                if off == NO_ENTRY16 {
+                    return None;
+                }
+                (u16::try_from(i).ok()?, usize::from(off) * 4)
+            }
+            Layout::Sparse => {
+                let mut p = r.at(c.offsets.checked_add(i * 4)?).ok()?;
+                let index = p.u16().ok()?;
+                let off = p.u16().ok()?;
+                (index, usize::from(off) * 4)
+            }
+        };
+        Some((index, c.entries.checked_add(rel)?))
+    })
+}
+
+/// The key (an index into the package's key pool) of the entry at `at`: a
+/// full entry's `key` (`u32` at offset 4), a compact entry's `u16` at
+/// offset 0.
+fn entry_key(r: &Reader<'_>, c: &TypeChunk, at: usize) -> Option<u32> {
+    if at & 3 != 0 || at.checked_add(ENTRY_HEADER)? > c.end {
+        return None;
+    }
+    let mut e = r.at(at).ok()?;
+    let size_or_key = e.u16().ok()?;
+    let flags = e.u16().ok()?;
+    if flags & FLAG_COMPACT != 0 {
+        return Some(u32::from(size_or_key));
+    }
+    if usize::from(size_or_key) < ENTRY_HEADER {
+        return None;
+    }
+    e.u32().ok()
+}
+
+/// Whether the entry at `at` is a whole map entry (style, plural, array).
+fn entry_is_map(r: &Reader<'_>, c: &TypeChunk, at: usize) -> bool {
+    if at & 3 != 0 || at.checked_add(ENTRY_HEADER).is_none_or(|e| e > c.end) {
+        return false;
+    }
+    let Ok(mut e) = r.at(at) else {
+        return false;
+    };
+    let size = e.u16().map(usize::from).unwrap_or(0);
+    let flags = e.u16().unwrap_or(0);
+    flags & FLAG_COMPACT == 0 && flags & FLAG_COMPLEX != 0 && size >= ENTRY_HEADER
 }
 
 impl ResourceTable {
@@ -698,6 +1081,12 @@ pub(crate) mod tests {
         Compact(u8, u32),
         /// A map entry (style, plural), no simple value.
         Complex,
+        /// A full entry with key-pool index `key` and (type, data).
+        Keyed(u8, u32, u32),
+        /// A compact entry with key-pool index `key` and (type, data).
+        CompactKeyed(u8, u32, u16),
+        /// A map entry with key-pool index `key`.
+        ComplexKeyed(u32),
     }
 
     const STR: u8 = 0x03;
@@ -732,10 +1121,25 @@ pub(crate) mod tests {
                 out.extend_from_slice(&(0x0008u16 | (u16::from(t) << 8)).to_le_bytes());
                 out.extend_from_slice(&d.to_le_bytes());
             }
-            Val::Complex => {
+            Val::Complex => out = entry_bytes(Val::ComplexKeyed(0)),
+            Val::Keyed(t, d, key) => {
+                out.extend_from_slice(&8u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&key.to_le_bytes());
+                out.extend_from_slice(&8u16.to_le_bytes());
+                out.push(0);
+                out.push(t);
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            Val::CompactKeyed(t, d, key) => {
+                out.extend_from_slice(&key.to_le_bytes());
+                out.extend_from_slice(&(0x0008u16 | (u16::from(t) << 8)).to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            Val::ComplexKeyed(key) => {
                 out.extend_from_slice(&16u16.to_le_bytes());
                 out.extend_from_slice(&1u16.to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes()); // key
+                out.extend_from_slice(&key.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes()); // parent
                 out.extend_from_slice(&0u32.to_le_bytes()); // count
             }
@@ -1402,6 +1806,358 @@ pub(crate) mod tests {
                     let id = 0x7f00_0000 | ((1 + rng.below(3) as u32) << 16) | rng.below(48) as u32;
                     let _ = t.string_value(id);
                 }
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    // ---- names from the type and key pools ----
+
+    /// One type of a named table: its id and configurations (layout,
+    /// entries, mcc; mcc 0 is the default configuration).
+    type NamedType = (u8, Vec<(Layout, Vec<Option<Val>>, u16)>);
+
+    /// A package chunk (0x7f) with a type pool and a key pool after its
+    /// header, as aapt2 writes them (`typeStrings` at 268, `keyStrings` at
+    /// 276, offsets from the package chunk's start).
+    fn named_package(type_names: &[&str], key_names: &[&str], types: &[NamedType]) -> Vec<u8> {
+        let tpool = pool_chunk(
+            &type_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            false,
+        );
+        let kpool = pool_chunk(
+            &key_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            true,
+        );
+        let header_size = 288u32;
+        let mut header = 0x7fu32.to_le_bytes().to_vec();
+        header.extend_from_slice(&[0u8; 256]);
+        header.extend_from_slice(&header_size.to_le_bytes()); // typeStrings
+        header.extend_from_slice(&(type_names.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(header_size + tpool.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(key_names.len() as u32).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // typeIdOffset
+        let mut body = tpool;
+        body.extend(kpool);
+        for (tid, configs) in types {
+            let n = configs.iter().map(|c| c.1.len()).max().unwrap_or(0);
+            body.extend(spec_chunk(*tid, n));
+            for (layout, vals, mcc) in configs {
+                body.extend(type_chunk_mcc(*tid, &(*layout, vals.clone()), *mcc));
+            }
+        }
+        chunk(0x0200, &header, &body)
+    }
+
+    fn named_table(
+        strings: &[&str],
+        type_names: &[&str],
+        key_names: &[&str],
+        types: &[NamedType],
+    ) -> Vec<u8> {
+        table(strings, &[named_package(type_names, key_names, types)])
+    }
+
+    /// A table whose `string` type (id 2) holds `entries` as (key name,
+    /// value) in the default configuration. Other modules' tests use it.
+    pub(crate) fn named_string_table(entries: &[(&str, &str)]) -> Vec<u8> {
+        let values: Vec<&str> = entries.iter().map(|e| e.1).collect();
+        let keys: Vec<&str> = entries.iter().map(|e| e.0).collect();
+        let vals = (0..entries.len())
+            .map(|i| Some(Val::Keyed(STR, i as u32, i as u32)))
+            .collect();
+        named_table(
+            &values,
+            &["attr", "string"],
+            &keys,
+            &[(0x02, vec![(Layout::Dense, vals, 0)])],
+        )
+    }
+
+    fn res(id: u32, name: Option<&str>, value: &str) -> ResString {
+        ResString {
+            id,
+            name: name.map(str::to_string),
+            value: value.to_string(),
+        }
+    }
+
+    #[test]
+    fn string_resources_named_from_key_pool() {
+        let bytes = named_table(
+            &["My app", "sk_live_123", "attr text"],
+            &["attr", "string"],
+            &["app_name", "api_key", "an_attr"],
+            &[
+                // An `attr` type holding a string is not a string resource.
+                (
+                    0x01,
+                    vec![(Layout::Dense, vec![Some(Val::Keyed(STR, 2, 2))], 0)],
+                ),
+                (
+                    0x02,
+                    vec![(
+                        Layout::Sparse,
+                        vec![
+                            Some(Val::Keyed(STR, 0, 0)),
+                            None,
+                            Some(Val::Keyed(STR, 1, 1)),
+                            // A reference isn't listed: its target is.
+                            Some(Val::Keyed(REF, 0x7f02_0000, 0)),
+                        ],
+                        0,
+                    )],
+                ),
+            ],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let (list, truncated) = t.string_resources(100);
+        assert!(!truncated);
+        assert_eq!(
+            list,
+            vec![
+                res(0x7f02_0000, Some("app_name"), "My app"),
+                res(0x7f02_0002, Some("api_key"), "sk_live_123"),
+            ]
+        );
+        assert_eq!(list[0].label(), "@string/app_name");
+        // The lookups the manifest uses still work.
+        assert_eq!(t.string_value(0x7f02_0002), Some("sk_live_123"));
+        // The Resources tab sees every type, with type and key names.
+        let all = t.named_values(100);
+        assert!(all.contains(&(
+            0x7f01_0000,
+            Some("attr/an_attr".to_string()),
+            "attr text".to_string()
+        )));
+        assert!(all.contains(&(
+            0x7f02_0003,
+            Some("string/app_name".to_string()),
+            "@0x7f020000".to_string()
+        )));
+    }
+
+    #[test]
+    fn every_configuration_value_listed_once() {
+        let bytes = named_table(
+            // "Hi" twice in the pool, at two indexes.
+            &["Hi", "Hej", "Hi"],
+            &["string"],
+            &["greeting"],
+            &[(
+                0x01,
+                vec![
+                    (Layout::Dense, vec![Some(Val::Keyed(STR, 0, 0))], 0),
+                    (Layout::Dense, vec![Some(Val::Keyed(STR, 1, 0))], 240),
+                    (Layout::Offset16, vec![Some(Val::Keyed(STR, 2, 0))], 310),
+                    (Layout::Dense, vec![Some(Val::Keyed(STR, 1, 0))], 311),
+                ],
+            )],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let (list, truncated) = t.string_resources(100);
+        assert!(!truncated);
+        assert_eq!(
+            list,
+            vec![
+                res(0x7f01_0000, Some("greeting"), "Hi"),
+                res(0x7f01_0000, Some("greeting"), "Hej"),
+            ]
+        );
+        let (list, truncated) = t.string_resources(1);
+        assert_eq!(list, vec![res(0x7f01_0000, Some("greeting"), "Hi")]);
+        assert!(truncated);
+        assert_eq!(t.named_values(100).len(), 2);
+        assert_eq!(t.named_values(1).len(), 1);
+    }
+
+    #[test]
+    fn key_index_past_pool_shows_id() {
+        let bytes = named_table(
+            &["secret"],
+            &["string"],
+            &["only_key"],
+            &[(
+                0x01,
+                vec![(
+                    Layout::Dense,
+                    vec![
+                        Some(Val::Keyed(STR, 0, 99)),
+                        Some(Val::CompactKeyed(STR, 0, 7)),
+                    ],
+                    0,
+                )],
+            )],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let (list, _) = t.string_resources(100);
+        assert_eq!(
+            list,
+            vec![
+                res(0x7f01_0000, None, "secret"),
+                res(0x7f01_0001, None, "secret")
+            ]
+        );
+        assert_eq!(list[0].label(), "@0x7f010000");
+        assert_eq!(
+            t.named_values(10).first(),
+            Some(&(0x7f01_0000, None, "secret".to_string()))
+        );
+        // A table without name pools has no type named "string", so no
+        // string resources; the Resources tab still lists it, unnamed.
+        let plain = parse_arsc(&sample()).unwrap();
+        assert_eq!(plain.string_resources(100), (vec![], false));
+        let all = plain.named_values(100);
+        assert!(!all.is_empty());
+        assert!(all.iter().all(|(_, name, _)| name.is_none()));
+    }
+
+    #[test]
+    fn compact_entries_read_their_key() {
+        let bytes = named_table(
+            &["a", "b"],
+            &["string"],
+            &["first", "second"],
+            &[(
+                0x01,
+                vec![(
+                    Layout::Sparse,
+                    vec![
+                        Some(Val::CompactKeyed(STR, 1, 1)),
+                        Some(Val::CompactKeyed(STR, 0, 0)),
+                    ],
+                    0,
+                )],
+            )],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let (list, _) = t.string_resources(10);
+        assert_eq!(
+            list,
+            vec![
+                res(0x7f01_0000, Some("second"), "b"),
+                res(0x7f01_0001, Some("first"), "a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn named_values_render_raw_values() {
+        let bytes = named_table(
+            &[],
+            &["integer", "bool", "color", "style"],
+            &["n", "neg", "flag", "tint", "theme", "hex"],
+            &[
+                (
+                    0x01,
+                    vec![(
+                        Layout::Dense,
+                        vec![
+                            Some(Val::Keyed(INT, 42, 0)),
+                            Some(Val::Keyed(INT, (-3i32) as u32, 1)),
+                            Some(Val::Keyed(0x11, 0xff, 5)),
+                        ],
+                        0,
+                    )],
+                ),
+                (
+                    0x02,
+                    vec![(Layout::Dense, vec![Some(Val::Keyed(0x12, u32::MAX, 2))], 0)],
+                ),
+                (
+                    0x03,
+                    vec![(
+                        Layout::Dense,
+                        vec![Some(Val::Keyed(0x1c, 0xff11_2233, 3))],
+                        0,
+                    )],
+                ),
+                (
+                    0x04,
+                    vec![(Layout::Dense, vec![Some(Val::ComplexKeyed(4))], 0)],
+                ),
+            ],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        let all = t.named_values(100);
+        let text = |id: u32| {
+            all.iter()
+                .find(|v| v.0 == id)
+                .map(|v| (v.1.clone().unwrap_or_default(), v.2.clone()))
+                .unwrap()
+        };
+        assert_eq!(text(0x7f01_0000), ("integer/n".into(), "42".into()));
+        assert_eq!(text(0x7f01_0001), ("integer/neg".into(), "-3".into()));
+        assert_eq!(text(0x7f01_0002), ("integer/hex".into(), "0xff".into()));
+        assert_eq!(text(0x7f02_0000), ("bool/flag".into(), "true".into()));
+        assert_eq!(text(0x7f03_0000), ("color/tint".into(), "#ff112233".into()));
+        assert_eq!(text(0x7f04_0000), ("style/theme".into(), "(map)".into()));
+    }
+
+    #[test]
+    fn arsc_names_random_bytes_never_panic() {
+        let start = Instant::now();
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let valid = named_table(
+            &["x", "y", "z"],
+            &["string", "color"],
+            &["k0", "k1", "k2"],
+            &[
+                (
+                    0x01,
+                    vec![
+                        (
+                            Layout::Sparse,
+                            vec![
+                                Some(Val::Keyed(STR, 0, 0)),
+                                Some(Val::CompactKeyed(STR, 1, 1)),
+                            ],
+                            0,
+                        ),
+                        (
+                            Layout::Offset16,
+                            vec![None, Some(Val::Keyed(STR, 2, 2))],
+                            240,
+                        ),
+                    ],
+                ),
+                (
+                    0x02,
+                    vec![(
+                        Layout::Dense,
+                        vec![Some(Val::Keyed(0x1c, 1, 0)), Some(Val::ComplexKeyed(1))],
+                        0,
+                    )],
+                ),
+            ],
+        );
+        assert_eq!(parse_arsc(&valid).unwrap().string_resources(10).0.len(), 3);
+        for len in 0..valid.len() {
+            let mut cut = valid[..len].to_vec();
+            if cut.len() >= 8 {
+                let l = cut.len() as u32;
+                cut[4..8].copy_from_slice(&l.to_le_bytes());
+            }
+            if let Ok(t) = parse_arsc(&cut) {
+                let _ = t.string_resources(10);
+                let _ = t.named_values(10);
+            }
+        }
+        for _ in 0..20_000 {
+            let mut v = valid.clone();
+            for _ in 0..1 + rng.below(8) {
+                let at = rng.below(v.len());
+                v[at] = match rng.below(4) {
+                    0 => 0xFF,
+                    1 => 0x00,
+                    2 => 0x80,
+                    _ => rng.next() as u8,
+                };
+            }
+            if let Ok(t) = parse_arsc(&v) {
+                let (list, _) = t.string_resources(10);
+                assert!(list.len() <= 10);
+                assert!(t.named_values(10).len() <= 10);
             }
         }
         assert!(start.elapsed() < Duration::from_secs(10));
