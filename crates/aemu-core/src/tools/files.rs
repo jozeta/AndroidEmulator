@@ -767,6 +767,11 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
     if items.len() > MAX_PASTE_ITEMS {
         return Some(format!("Paste at most {MAX_PASTE_ITEMS} items at a time"));
     }
+    // A path outside the user areas is refused by the paste itself, before
+    // anything runs, with that reason (it says more than a split would).
+    if aemu_adb::protected_path(dest) || items.iter().any(|i| aemu_adb::protected_path(i)) {
+        return None;
+    }
     let want = DataAccess::for_change(t, dest);
     let split = items
         .iter()

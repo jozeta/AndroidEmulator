@@ -1239,6 +1239,12 @@ fn push_copies_files_into_the_folder_and_relists() {
     h.with_adb(&[
         // Upload's free-name script: the name is free.
         AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        // On a Research device the file goes to a new staging folder, is
+        // handed to the shell user, who fills the claimed name: each step
+        // prints its marker, the last argument.
+        AdbRule::ok("*mkdir*aemu-edit-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
+        AdbRule::ok("*\"chown -hR\"*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
+        AdbRule::ok("*\"cat < \"*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -1263,12 +1269,22 @@ fn push_copies_files_into_the_folder_and_relists() {
         "{u:?}"
     );
     let lines = argv(&h.adb_log);
-    let want = [
-        "push".to_string(),
-        local.display().to_string(),
-        "/sdcard/hello.txt".into(),
-    ];
-    assert!(lines.windows(3).any(|w| w == want), "{lines:?}");
+    // Pushed into staging as root, then copied into the claimed name as
+    // the shell user (never pushed straight into shared storage).
+    assert!(
+        lines.windows(3).any(|w| w[0] == "push"
+            && w[1] == local.display().to_string()
+            && w[2].starts_with("/data/local/tmp/aemu-edit-")
+            && w[2].ends_with("/f")),
+        "{lines:?}"
+    );
+    let text = lines.join(" ");
+    let fill = text
+        .split(" -P ")
+        .find(|call| call.contains("cat < "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(fill.contains("'su' '2000'"), "{fill}");
+    assert!(fill.contains("'/sdcard/hello.txt'"), "{fill}");
 
     // A missing local path is refused before anything is pushed.
     let before = argv(&h.adb_log).len();
