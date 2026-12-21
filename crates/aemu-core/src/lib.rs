@@ -34,6 +34,7 @@ mod history;
 mod hsts;
 mod intercept;
 mod intruder;
+mod launcher;
 mod logevents;
 mod logquery;
 mod media;
@@ -80,6 +81,10 @@ pub use aemu_apk::{
     Protection, ProtectionBase, ResourceTable, SigningSchemes, UsesPermission, XmlAttr, XmlElement,
     analyze_apks, classify, classify_permissions, manifest_from_xml, open_apk, package_facts,
     parse_arsc, parse_axml, parse_nsc, platform_protection, render_xml,
+};
+/// The intent-filter model the launcher's "Open link…" is prefilled from.
+pub use aemu_apk::{
+    DataSpec, IntentFilterInfo, MAX_LINK_EXAMPLES, PathKind, PathSpec, link_examples,
 };
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
@@ -197,6 +202,12 @@ pub use intruder::{
     count_payload_file, expand, host_port, load_payloads, positions, request_count,
 };
 pub use intruder::{COUNT_CHANGED, FILE_CHANGED};
+pub use launcher::{
+    Extra, ExtraType, LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec, LaunchText,
+    MAX_CATEGORIES, MAX_COMPONENT_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT, MAX_INTENT_NAME,
+    MAX_LAUNCH_OUTPUT, MAX_PROVIDER_PATH, NOTE_SENT_AS_TYPED, NOTE_SHELL_USER, NOTE_TIMED_OUT,
+    ProviderQuery, launch_argv, preview_line,
+};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,

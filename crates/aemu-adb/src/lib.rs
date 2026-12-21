@@ -181,10 +181,18 @@ fn device_quote(arg: &str) -> String {
 fn device_argv(serial: &str, service: &str, args: &[&str]) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec!["-s".into(), serial.into(), service.into()];
     if !args.is_empty() {
-        let line: Vec<String> = args.iter().map(|a| device_quote(a)).collect();
-        argv.push(line.join(" ").into());
+        argv.push(device_line(args).into());
     }
     argv
+}
+
+/// The one device command line [`device_argv`] sends for `args`: every
+/// argument single-quoted for the device's `sh` (`'` becomes `'\''`) and
+/// joined with spaces. For showing the exact line before it runs (the
+/// component launcher's preview); it is not a check of the arguments.
+pub fn device_line(args: &[&str]) -> String {
+    let line: Vec<String> = args.iter().map(|a| device_quote(a)).collect();
+    line.join(" ")
 }
 
 /// [`device_argv`] for `shell` with a pty forced on the device:

@@ -711,6 +711,16 @@ pub enum ToolCommand {
         path: String,
         id: crate::BackupId,
     },
+    /// Launches one of an app's exported components (the component
+    /// launcher): the command is built from the app's report (cached, or
+    /// made now) and the checked fields of `spec`, and runs as the shell
+    /// user (through `su 2000` on a Research device). Answers
+    /// `LaunchResult`, or `LaunchFailed` when it was refused or couldn't
+    /// start; both carry `request`.
+    Launch {
+        spec: crate::LaunchSpec,
+        request: u64,
+    },
 }
 
 impl ToolCommand {
@@ -962,6 +972,24 @@ pub enum ToolUpdate {
     BackupReadFailed {
         path: String,
         id: crate::BackupId,
+        error: UserError,
+    },
+    /// `Launch` `request` ran: `line` is the exact device command line,
+    /// `output` its output made plain (at most `MAX_LAUNCH_OUTPUT`; `cut`
+    /// when more was dropped), `exit` its exit code (`None` when it was
+    /// stopped after `LAUNCH_TIMEOUT`, which the output's last line says, or
+    /// ended without one).
+    LaunchResult {
+        request: u64,
+        line: crate::LaunchText,
+        output: crate::LaunchText,
+        exit: Option<i32>,
+        cut: bool,
+    },
+    /// `Launch` `request` was refused (a field, the component, or su
+    /// couldn't switch to the shell user) or couldn't start: nothing ran.
+    LaunchFailed {
+        request: u64,
         error: UserError,
     },
     /// The answer of `ResolveItem`: where `path` really is.
@@ -1696,6 +1724,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ReadBackup { path, id } => Some((path.clone(), id.clone())),
         _ => None,
     };
+    let launch_request = match &cmd {
+        ToolCommand::Launch { request, .. } => Some(*request),
+        _ => None,
+    };
     let props_path = match &cmd {
         ToolCommand::FileProperties { request, path, .. } => Some((*request, path.clone())),
         _ => None,
@@ -1849,6 +1881,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                         error,
                     }]
                 }
+                Err(error) if launch_request.is_some() => vec![ToolUpdate::LaunchFailed {
+                    request: launch_request.unwrap_or_default(),
+                    error,
+                }],
                 Err(error) if backup_read.is_some() => match backup_read {
                     Some((path, id)) => vec![ToolUpdate::BackupReadFailed { path, id, error }],
                     None => vec![ToolUpdate::Failed(error)],
@@ -2108,6 +2144,9 @@ async fn run(
         ToolCommand::ListBackups { path } => Ok(vec![save::list_backups(core, id, path).await]),
         ToolCommand::ReadBackup { path, id: backup } => {
             one(save::read_backup(core, id, path, backup).await)
+        }
+        ToolCommand::Launch { spec, request } => {
+            one(crate::launcher::launch(core, id, &spec, request).await)
         }
         // Done in `handle`.
         ToolCommand::ShellInput { .. }

@@ -1307,6 +1307,12 @@ impl Tools {
             ToolUpdate::BackupReadFailed { path, id, error } => {
                 self.files.viewer_backup_failed(&path, &id, &error.title);
             }
+            // No form sends `Launch` yet (the launcher forms come with the
+            // App report's Exported components); a refusal still says why.
+            ToolUpdate::LaunchResult { .. } => {}
+            ToolUpdate::LaunchFailed { error, .. } => {
+                self.set_notice(Message::error(error));
+            }
             ToolUpdate::Recent {
                 dir,
                 minutes,
