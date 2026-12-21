@@ -3299,4 +3299,43 @@ mod close_prompts {
         );
         assert!(v.db_unsaved(), "nothing dropped");
     }
+
+    /// Fix round 3: Save in the prompt before a library Stop (Restart,
+    /// Delete, or a close) hands over to the database's Save flow and keeps
+    /// what was asked for: it goes on once the changes are saved, and is
+    /// dropped when the Save is cancelled (nothing runs by surprise later).
+    #[test]
+    fn a_held_action_goes_on_after_the_database_save() {
+        use crate::panels::viewer::save::DeviceAction;
+        let stop = AfterEdits::Device(DeviceAction::Stop);
+        let (_dirs, mut t) = editing_tools(2);
+        let mut out = vec![];
+        assert!(t.files.ask_edits(stop.clone()));
+        t.files.edits_choice("d", PromptChoice::Save, &mut out);
+        assert!(t.files.edits_prompt.is_none(), "handed over");
+        assert_eq!(t.files.take_edits_done("d", &mut out), None, "still saving");
+        let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+        db.prepared(Ok(clean_prep()));
+        assert_eq!(
+            t.files.take_edits_done("d", &mut out),
+            None,
+            "the confirm waits"
+        );
+        // Saved: the Stop goes on.
+        let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+        db.saved_for_test();
+        assert_eq!(t.files.take_edits_done("d", &mut out), Some(stop.clone()));
+        assert_eq!(t.files.take_edits_done("d", &mut out), None, "once");
+        // The Save dialog closed without saving: the Stop is dropped.
+        let (_dirs, mut t) = editing_tools(2);
+        assert!(t.files.ask_edits(stop));
+        t.files.edits_choice("d", PromptChoice::Save, &mut out);
+        let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+        db.prepared(Ok(clean_prep()));
+        db.close_save();
+        assert_eq!(t.files.take_edits_done("d", &mut out), None);
+        let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+        db.saved_for_test();
+        assert_eq!(t.files.take_edits_done("d", &mut out), None, "never later");
+    }
 }

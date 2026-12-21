@@ -362,6 +362,10 @@ pub struct FilesView {
     /// The prompt before something closes the viewer's unsaved edits; the
     /// device window draws it (and asks it before closing).
     pub edits_prompt: Option<EditsPrompt>,
+    /// What waited on the prompt when its Save handed over to the Database
+    /// view's own Save flow: it goes on once the changes are saved, and is
+    /// dropped when that flow closes without saving.
+    db_then: Option<AfterEdits>,
     /// The device's name and kind (the viewer's Save dialogs name it).
     pub device_name: String,
     device_kind: Option<DeviceKind>,
@@ -896,6 +900,9 @@ impl FilesView {
                     match v.db_save_ready() {
                         Ok(()) => {
                             v.db_ask_save();
+                            if prompt.then != AfterEdits::Nothing {
+                                self.db_then = Some(prompt.then.clone());
+                            }
                             self.edits_prompt = None;
                         }
                         Err(reason) => prompt.blocked = Some(reason),
@@ -927,6 +934,19 @@ impl FilesView {
     /// The prompt's Save ended clean: what was waiting goes on (closing or
     /// opening a file here; the rest is returned for the window).
     pub fn take_edits_done(&mut self, id: &str, out: &mut Vec<Command>) -> Option<AfterEdits> {
+        if let Some(then) = self.db_then.take() {
+            match self.viewer.as_ref() {
+                Some(v) if v.db_unsaved() => {
+                    // Still saving or asking: it waits; closed unsaved: dropped.
+                    if v.is_saving() || v.db_save_open() {
+                        self.db_then = Some(then);
+                    }
+                    return None;
+                }
+                Some(_) => return self.after_edits(id, then, out),
+                None => return None,
+            }
+        }
         if self.edits_prompt.as_ref()?.state != EditsState::Saved {
             return None;
         }

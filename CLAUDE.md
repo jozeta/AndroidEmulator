@@ -116,7 +116,8 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   checks then run. **Back, opening another file, the window close and quit ask about a Database
   view's unsaved changes** with the text editor's prompt (`Viewer::edits_prompt` with
   `EditsPrompt::database`; `unsaved_name` and `edit_save` count `db_unsaved`): Save hands over to the
-  database's own Save flow (`db_ask_save`) and drops what waited, Save is off with `DEVICE_DOWN` while
+  database's own Save flow (`db_ask_save`), and what waited (`FilesView::db_then`) goes on once the
+  changes are saved (dropped when that flow closes unsaved), Save is off with `DEVICE_DOWN` while
   the device is stopped; Close workspace leaves the open file alone.
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1. **CA private keys (every secret the app keeps) are owner-only
@@ -277,7 +278,9 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   shared storage on Research devices; swept at device-up after a day untouched), and ONE run as the
   upload's user moves it into place (`UPLOAD_PLACE_SCRIPT`: `cd -P`, the checks again, the claim proven
   by id; a file written to `./.aemu-upload-<marker>` under `set -C` and hard-linked to the name, or
-  `mv -n` where links don't work; a folder entered and `cp -R` into it; refusals `aemu-place:<code>`,
+  `mv -n` where links don't work; a folder (claimed under `umask 077`) entered, checked to be the claim
+  and empty, and as root owner-only and root's (`ls -ldn`), then `cp -R` into it and `chmod` to the mode
+  adbd's umask gives (fix round 3); refusals `aemu-place:<code>`,
   `PlaceFailure`; limit `upload_copy_limit`, 600 s plus 1 s per MiB, at most 12 h);
   `UPLOAD_UNDO_SCRIPT` removes the claim on a failure or cancel only while it is still the claim; Upload
   is refused outside the user areas (`UPLOAD_OUTSIDE`); one Paste runs as one user, so on Research devices

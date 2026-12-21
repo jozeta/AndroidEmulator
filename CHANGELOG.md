@@ -208,7 +208,9 @@ screenshots of the new views yet.
   (inside app and user storage, never shared storage as root) and checks that the claimed name is
   still the one this upload made; anything else is refused and nothing is written. Upload still never
   replaces anything, and a folder outside app and user storage is refused ("Use the Shell tab for
-  system files"). The move into place has a limit that grows with the item (10 minutes plus a second
+  system files"). A folder is claimed owner-only and copied into only while it is still the claim and
+  still empty (as root, also only while it is owner-only and root's), so an app can't plant a link in
+  it for the copy to follow; it then gets the same permissions as before. The move into place has a limit that grows with the item (10 minutes plus a second
   per MiB, at most 12 hours), and the device-up sweep keeps an upload's staging folder for a day.
 - Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
   Leftover staging folders are now removed only after an hour untouched, and a staging that runs
@@ -228,7 +230,8 @@ screenshots of the new views yet.
   still caught. Before, a device stop closed the view and dropped the changes without asking.
 - **Closing a Database view with unsaved changes asks first.** Back, opening another file, the
   window's close and quit ask "Save your edits to <file>?" as for a text file, with Save, Discard and
-  Cancel. Save opens the database's own Save dialog (close again once it is saved); while the device
+  Cancel. Save opens the database's own Save dialog, and what you asked for (closing the file or the
+  window, or the library's Stop, Restart or Delete) goes on once the changes are saved; while the device
   is stopped Save is off with its reason under it. Close workspace leaves the open file as it is. A
   device's Stop, Restart or Delete from the library asks the same way first.
 

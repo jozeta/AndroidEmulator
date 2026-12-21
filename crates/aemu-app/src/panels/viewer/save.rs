@@ -1125,6 +1125,11 @@ impl Viewer {
             .map_or_else(|| Err(NOT_OPEN.to_owned()), |p| p.save_ready())
     }
 
+    /// Whether the Database view's Save flow shows.
+    pub fn db_save_open(&self) -> bool {
+        self.db_pane().is_some_and(|p| p.save_open())
+    }
+
     /// The Database view's Save…: its own flow (the copy is prepared, then
     /// its confirm shows), as the button does.
     pub fn db_ask_save(&mut self) {
@@ -1202,7 +1207,7 @@ impl Viewer {
 }
 
 /// The prompt's note for a Database view's changes.
-pub const DB_PROMPT_SAVE: &str = "These are unsaved changes in the database's edit copy. Save opens its Save dialog; close again once it is saved.";
+pub const DB_PROMPT_SAVE: &str = "These are unsaved changes in the database's edit copy. Save opens its Save dialog; what you asked for goes on once they are saved.";
 
 /// The unsaved-edit prompt's contents; the choice made in this pass.
 pub fn edits_prompt_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {

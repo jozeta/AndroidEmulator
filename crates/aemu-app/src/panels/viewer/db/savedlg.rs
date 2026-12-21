@@ -434,6 +434,20 @@ impl DbPane {
         self.save.stage = None;
     }
 
+    /// Whether the Save flow shows (preparing, its confirm, writing or its
+    /// result).
+    pub fn save_open(&self) -> bool {
+        self.save.stage.is_some()
+    }
+
+    /// Test only: a save that ended clean (the changes saved, the dialog
+    /// closed).
+    #[cfg(test)]
+    pub fn saved_for_test(&mut self) {
+        self.changes.clear();
+        self.save = SaveFlow::default();
+    }
+
     /// Closes the dialog (never while a preparation or a save runs).
     pub fn close_save(&mut self) {
         if !self.save.busy() {
