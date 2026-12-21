@@ -4,6 +4,22 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **SQLite editor.** A SQLite file opens as a database in the viewer: tables, views, indexes and
+  triggers with their row counts, Rows with a filter row under the headers, Structure, Info with a
+  quick check, and **Search all tables** (plain or regex, Case; secret hits, keys too, stay hidden
+  until **Show secret text**; typing in a filter waits 300 ms). Edit cells, **Add row** and **Delete
+  rows**, or run any SQL, on a copy taken with the owning app stopped; the Changes list shows each
+  change and **Undo** takes it back. **Save** asks first, names the file and the device, stops the
+  app, keeps a backup, writes and verifies; it restores by itself if the write fails. **Restore
+  backup...** puts a database backup back. **Export database...** saves a copy of the database to the
+  computer. Android-only collations make a table read-only. The hex view of a database file is
+  read-only and the text save never writes one. This replaces the separate "Open in Database
+  browser".
+- **Fixed: a second text save hanging the app.** Saving the same file again while a save was running
+  could hang the app (a file-viewer bug from before the SQLite editor).
+- **Changed: the browse copy refuses a database reached through a file link**, with the reason
+  shown, like every other device read.
+
 - **Files: a file browser.** The Files tab has a places sidebar, a breadcrumb path bar (⌘L or Ctrl+L
   edits it), a status bar, sortable columns (Name, Size, Kind, Modified; optional Permissions, Owner,
   Group, SELinux label) with icons, a `..` row in place of Up, multi-select, type-to-select, inline
@@ -27,7 +43,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
   orders, float, double, Unix time), Copy as hex, base64, C array or Python bytes, and Strings (ASCII
   and UTF-16 runs with offsets). **Decode selection** (base64, hex, URL, gzip, zlib), **Compare with…**
   (a line or byte diff against the backup or another device file; each side under 4 MiB), file facts
-  and **Open in Database browser** for SQLite files.
+  and the Database view for SQLite files (the hex view of a database is read-only).
 - **Files: Save and backups.** Save asks first, naming the file and the device, writes through a
   staging copy on the device checked by SHA-256, writes into the opened file in place and checks it
   again; refuses links; asks again when the file changed on the device. Every first write keeps an

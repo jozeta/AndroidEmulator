@@ -1643,8 +1643,8 @@ typing hex or text, with a visible **Insert/Overwrite** switch, delete, and undo
 big endian), float, double and Unix time (seconds and milliseconds). **Copy as…** copies a selection
 as hex, base64, a C array or a Python bytes literal (at most 1 MiB). **Strings** lists the printable
 ASCII and UTF-16 runs with their offsets and a minimum length, with a jump to each (at most 50 000
-runs; the list says when it is cut). The file's facts and, for a SQLite file, **Open in Database
-browser** are in the viewer too.
+runs; the list says when it is cut). The file's facts and, for a SQLite file, the Database view
+are in the viewer too (**Open as hex** shows the raw bytes, read-only).
 
 **Find and replace.** ⌘F (Ctrl+F) opens Find in the text view, with **Case**, **Whole word** and
 **Regex**, a match count, next and previous (⌘G, Shift+⌘G), **Replace** and **Replace all** (`$1`
@@ -1692,24 +1692,55 @@ minutes, 1 hour, 1 day or a number of minutes you type (1 to 10,080), newest fir
 ever starts at `/`, `/proc`, `/sys` or `/dev`. On Play Store devices both work only where the Files
 tab can read: shared storage and a debuggable app's data folder.
 
-**Open a database.** A SQLite file shows in the viewer with an **Open in Database browser** button. It
-copies the file (and its `-wal`, so recent changes are included) into a private folder of the app,
-at most 256 MiB together, and opens the copy read-only; the file on the device is never changed. A
-"Copying…" strip with **Cancel** shows while it copies. The tables and views are listed on the left
-(click one to show it; its number of rows appears beside it), its rows on the right, 100 a page, with
-**Previous** and **Next** under them; click a column title to sort by it, and again to reverse.
-Expand **SQL** to type one read-only statement (a `SELECT`, also with `WITH`) and press **Run** (or
-Enter); **Stop** ends a slow query, and a query stops by itself after 5 seconds. Results are capped
-at 10,000 rows; writes, `ATTACH`, settings `PRAGMA`s and extensions are refused, and errors show as
-one line of text. **Export CSV** saves what the grid shows to `Downloads/AndroidEmulator` (no question asked; the
-notice has **Show in Finder**, **Show in Explorer** on Windows); text that starts with `=`, `+`, `-`,
-`@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it as text instead of
-running it, and text with a quote, comma, semicolon, tab or line break is quoted so a spreadsheet
-that splits on `;` or tabs keeps it in one cell. A table's row count shows `?` when it couldn't be
-counted (hover for why). A copy that gets no data from the device for 30 seconds is given up.
-**Back** returns to the viewer and deletes the copy; copies are also deleted when the window closes
-or the device stops. Long text cells are cut to 200 characters (rest the pointer on one to read up
-to 2,000) and blobs show their size and first 64 bytes as hex.
+**Open a database.** A SQLite file opens in the viewer's Database view. The app copies the file (with
+its `-wal` and `-journal`, so recent changes are included) into a private folder, at most 256 MiB
+together, and opens the copy; a "Copying..." strip with **Cancel** shows while it copies. The file on
+the device is not changed until you save. On the left are tables, views, indexes and triggers (a
+table's row count beside it); the tabs are **Rows**, **Structure** and **Info** (with a quick check).
+
+**Browse.** Rows are 100 a page, with **Previous** and **Next**; click a column title to sort by it,
+and again to reverse. The filter row under the headers narrows the rows. A cell opens in a panel
+with its full value (text, JSON, hex), **Copy** and **Save cell to file...**. Long text cells are
+cut in the grid and blobs show their size and first bytes as hex. **Search all tables** looks for
+text in every table: **Case** (off by default) and **Regex** (off by default; `.`, `\w`, `\d` and
+`\s` match ASCII only unless the pattern starts with `(?u)`), at most 2,000 hits and 60 seconds,
+with **Stop**; each cell is scanned up to 64 KiB. Hits that look like secrets, their keys too, are
+hidden until **Show secret text** (per window, never saved); click a hit to select its row. Expand
+**SQL** to type a statement and press **Run**; a statement stops after 5 seconds or at **Stop**,
+results are capped at 10,000 rows, and `ATTACH`, settings `PRAGMA`s and extensions are refused.
+**Export CSV** saves what the grid shows to `Downloads/AndroidEmulator`; text that starts with `=`,
+`+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and a field with a quote, comma,
+semicolon, tab or line break is quoted. **Export database...** saves a copy of the database.
+
+**Edit.** Editing works on a copy taken with the owning app stopped (a running app is stopped; a
+debuggable app on a Play Store device is reached through `run-as`, while other users' data and
+`user_de` need a Research device). Edit a cell, **Add row**, **Delete rows**, or run SQL that
+changes data; each change goes to the **Changes** list, and **Undo** takes the last one back (at
+most 1,000 changes; a value up to 4 MiB by hand and up to 64 MiB from a file). A table with an
+Android-only collation, no usable key or a shadowed row id is read-only, with the reason shown.
+**Enforce foreign keys** is off at the start of each edit copy (the app's own setting can't be
+known); foreign key problems are warnings, never blockers. **Discard changes** throws the edit copy
+away.
+
+**Save to the device.** **Save** runs an integrity check on the changed copy first (a damaged result
+blocks the save) and then asks, naming the database and the device. When you confirm, the app is
+stopped, the device's file is checked against the baseline (a database that changed meanwhile is
+refused), a backup of what is there is kept on your computer, the new file is written through a
+staging copy and checked by SHA-256, the old `-wal` and `-journal` are removed, and the result is
+verified. If a step after the removal fails, the backup is written back by itself. **Open the app**
+starts the app again afterwards. While it saves, the dialog's **Hide** closes only the dialog: Close
+and Discard are refused until the save ends, and Back, closing the window, stopping the device and
+quit wait for it. A save is refused when any of the device's files is over 256 MiB.
+
+**Restore a backup.** **Restore backup...** lists the backups of this database with their local
+24-hour times and, after a confirm, writes one back the same way (the current file is backed up
+first) and reopens the database. If the write-back never answers, the message says "The restore may
+not have finished...": check the file before using it. Backups are owner-only files on your computer
+(200 files and 1 GiB per device), never in a workspace export.
+
+**Back** returns to the viewer and deletes the copies; copies are also deleted when the window closes
+or the device stops (unsaved changes in an edit copy are lost then). A copy that gets no data from
+the device for 30 seconds is given up. Screenshots of the Database view are pending (the owner's).
 
 **Shell.** The Shell tab is a terminal on every device. On a Research device it is a root shell:
 everything you type runs as root, so be careful (the header says "Root shell"). On a Play Store
@@ -1974,8 +2005,8 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Signing digest.** The Details card shows the digest PackageManager reports, not a hash of the
   signing certificate.
 - **CPU % is an average** since the process started, not the current load.
-- **Databases are copies.** The SQLite browser reads a copy taken when you open it; later changes on
-  the device don't show until you open it again.
+- **Databases are copies.** The Database view works on a copy taken when you open it; later changes on
+  the device don't show until you open it again, and a save is refused if the device's file changed.
 - **Clipboard depends on the image.** Without the emulator's clipboard service the section is off.
 - **Backups on Android 12 and later** leave out the data of apps that aren't debuggable.
 - **Recording with a bare file name.** Emulators that refuse a path for a recording are recognised
