@@ -89,10 +89,14 @@ pub enum Editable {
     ReadOnly(String),
 }
 
-/// One table, view, index or trigger. Names are plain text.
+/// One table, view, index or trigger. Names are plain text, except `raw`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaObject {
     pub name: String,
+    /// The exact name, untrusted and never shown: what rows, cell and edit
+    /// requests name the table by (two tables can look the same once made
+    /// plain).
+    pub raw: String,
     pub kind: ObjectKind,
     /// The table it belongs to (its own name for tables and views).
     pub table: String,
@@ -454,6 +458,7 @@ fn list_schema(
         out.push((
             SchemaObject {
                 name: plain_name(&entry.name),
+                raw: entry.name.clone(),
                 kind,
                 table: plain_name(&entry.table),
                 count: None,
@@ -558,6 +563,9 @@ fn table_kinds(conn: &Connection) -> Result<HashMap<String, TableFacts>, Fail> {
 /// A column as `pragma_table_xinfo` gives it.
 struct RawColumn {
     name: String,
+    /// `name` is the column's exact name (UTF-8, not cut), so it can find
+    /// the column again.
+    exact: bool,
     pk: i64,
     /// 0 normal, 1 hidden in a virtual table, 2 and 3 generated.
     hidden: i64,
@@ -568,8 +576,11 @@ fn xinfo(conn: &Connection, raw_table: &str) -> Result<Vec<RawColumn>, Fail> {
         let mut stmt =
             conn.prepare("SELECT name, pk, hidden FROM pragma_table_xinfo(?1, 'main') LIMIT ?2")?;
         let rows = stmt.query_map((raw_table, MAX_COLUMNS as i64), |row| {
+            let exact = matches!(row.get_ref(0)?, ValueRef::Text(b)
+                if b.len() <= MAX_TEXT && std::str::from_utf8(b).is_ok());
             Ok(RawColumn {
                 name: text_of(row.get_ref(0)?),
+                exact,
                 pk: row.get(1).unwrap_or(0),
                 hidden: row.get(2).unwrap_or(0),
             })
@@ -664,7 +675,9 @@ fn raw_key(columns: &[RawColumn], without_rowid: bool) -> Option<KeyCols> {
     }
     let mut key: Vec<&RawColumn> = columns.iter().filter(|c| c.pk > 0).collect();
     key.sort_by_key(|c| c.pk);
-    (!key.is_empty()).then(|| KeyCols::Pk(key.into_iter().map(|c| c.name.clone()).collect()))
+    // A key column whose exact name can't be read can't find rows.
+    (!key.is_empty() && key.iter().all(|c| c.exact))
+        .then(|| KeyCols::Pk(key.into_iter().map(|c| c.name.clone()).collect()))
 }
 
 /// The first rowid name no column shadows.

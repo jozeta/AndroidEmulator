@@ -1098,12 +1098,24 @@ mod tests {
             ticket: 5,
             on: true,
         });
-        worker.send(DbRequest::Query {
+        worker.send(DbRequest::Execute {
             ticket: 6,
             sql: "UPDATE t SET a = a + 10".into(),
         });
-        let got = wait_for(&worker, 6, Duration::from_secs(5));
-        assert_eq!(got.len(), 6, "{got:?}");
+        // Query only reads, even on an edit copy.
+        worker.send(DbRequest::Query {
+            ticket: 7,
+            sql: "UPDATE t SET a = a + 100".into(),
+        });
+        let got = wait_for(&worker, 7, Duration::from_secs(5));
+        assert_eq!(got.len(), 7, "{got:?}");
+        assert_eq!(
+            got[6],
+            DbResponse {
+                ticket: 7,
+                reply: DbReply::Rows(Err(SqlError::Denied(crate::USE_RUN.into())))
+            }
+        );
         assert!(
             matches!(&got[0], DbResponse { ticket: 1, reply: DbReply::Schema(Ok(o)) }
                 if o.len() == 1 && o[0].count == Some(2)
@@ -1132,8 +1144,8 @@ mod tests {
             &got[5],
             DbResponse {
                 ticket: 6,
-                reply: DbReply::Rows(Ok(_))
-            }
+                reply: DbReply::Executed(Ok(crate::SqlOutcome::Changed(c)))
+            } if c.rows == 2
         ));
         drop(worker);
         let db = Database::open(&work).unwrap();

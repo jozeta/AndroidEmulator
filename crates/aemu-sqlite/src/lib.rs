@@ -83,6 +83,11 @@ pub const SUPER_JOURNAL: &str =
     "The database's journal refers to another file, so it can't be edited here.";
 /// The last 8 bytes of a journal that names a super-journal.
 const SUPER_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+/// Why an edit copy's `query` refused a statement that would write.
+pub const USE_RUN: &str = "Use Run to change data.";
+/// Why a table named by its shown name can't be picked.
+const LOOKALIKE_TABLES: &str =
+    "Two tables have names that look the same here; use the SQL box to tell them apart.";
 /// Rows a query returns at most.
 pub const MAX_QUERY_ROWS: usize = 10_000;
 /// Rows a table page returns at most.
@@ -560,9 +565,9 @@ impl Database {
 
     /// Runs one statement of user SQL: at most [`MAX_SQL_LEN`] bytes, under
     /// the authorizer, the time limit and [`MAX_QUERY_ROWS`]. Read-only, only
-    /// a query that reads runs. In edit mode the keyword gate goes first, and
-    /// a statement without result columns runs to its end and answers with
-    /// no columns.
+    /// a query that reads runs. In edit mode the keyword gate goes first,
+    /// and a statement that would write is refused with [`USE_RUN`]: changes
+    /// go through [`Database::execute`], which records them.
     pub fn query(&self, sql: &str) -> Result<QueryResult, SqlError> {
         if sql.len() > MAX_SQL_LEN {
             return Err(SqlError::TooLong);
@@ -574,9 +579,10 @@ impl Database {
             authz::gate(sql)?;
             return self.run(true, |conn| {
                 let mut stmt = conn.prepare(sql)?;
-                if stmt.column_count() == 0 {
-                    stmt.raw_execute()?;
-                    return Ok(QueryResult::default());
+                // Changes go only through `execute` and `apply`, which
+                // record them (Undo replays that record).
+                if !stmt.readonly() {
+                    return Err(Fail::Own(SqlError::Denied(USE_RUN.into())));
                 }
                 collect(&mut stmt, [], MAX_QUERY_ROWS)
             });
@@ -749,10 +755,26 @@ pub(crate) fn raw_columns(
 /// The real name of the table or view listed as `shown`; the first one wins
 /// when two names read the same once made plain.
 pub(crate) fn find_table(conn: &Connection, shown: &str) -> Result<String, Fail> {
+    let mut found = raw_tables(conn)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| plain_name(name) == shown);
+    let first = found
+        .next()
+        .ok_or_else(|| Fail::Own(SqlError::Other("No such table or view.".into())))?;
+    if found.next().is_some() {
+        return Err(Fail::Own(SqlError::Other(LOOKALIKE_TABLES.into())));
+    }
+    Ok(first)
+}
+
+/// The table or view named exactly `raw` (as [`SchemaObject::raw`] gives
+/// it), for edits and reads by key: never a look-alike.
+pub(crate) fn find_table_exact(conn: &Connection, raw: &str) -> Result<String, Fail> {
     raw_tables(conn)?
         .into_iter()
         .map(|(name, _)| name)
-        .find(|name| plain_name(name) == shown)
+        .find(|name| name == raw)
         .ok_or_else(|| Fail::Own(SqlError::Other("No such table or view.".into())))
 }
 

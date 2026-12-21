@@ -165,6 +165,15 @@ mod tests {
     use rusqlite::limits::Limit;
     use std::path::{Path, PathBuf};
 
+    /// Runs user SQL as the SQL box does ([`Database::execute`]; in read
+    /// mode that is `query`), answering with its rows (none for a change).
+    fn exec(db: &Database, sql: &str) -> Result<crate::QueryResult, SqlError> {
+        db.execute(sql, Path::new("")).map(|outcome| match outcome {
+            crate::SqlOutcome::Rows(rows) => rows,
+            crate::SqlOutcome::Changed(_) => crate::QueryResult::default(),
+        })
+    }
+
     fn fixture(dir: &Path, sql: &str) -> PathBuf {
         let path = dir.join("app.db");
         let conn = rusqlite::Connection::open(&path).unwrap();
@@ -190,10 +199,10 @@ mod tests {
         );
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
         assert_eq!(db.mode(), OpenMode::Edit);
-        db.query("UPDATE t SET a = 2").unwrap();
+        exec(&db, "UPDATE t SET a = 2").unwrap();
         assert_eq!(db.conn.changes(), 1);
         assert_eq!(
-            db.query("SELECT a FROM t").unwrap().rows,
+            exec(&db, "SELECT a FROM t").unwrap().rows,
             vec![vec![Cell::Int(2)]]
         );
         drop(db);
@@ -219,13 +228,13 @@ mod tests {
              END;",
         );
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
-        db.query("INSERT INTO t VALUES (1)").unwrap();
+        exec(&db, "INSERT INTO t VALUES (1)").unwrap();
         assert_eq!(
-            db.query("SELECT count(*) FROM log").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM log").unwrap().rows,
             vec![vec![Cell::Int(1)]]
         );
         assert_eq!(
-            db.query("SELECT count(*) FROM t").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM t").unwrap().rows,
             vec![vec![Cell::Int(2)]]
         );
         assert_eq!(pragma_int(&db, "recursive_triggers"), 0);
@@ -264,7 +273,7 @@ mod tests {
             "SELECT load_extension('x')".to_string(),
             "  -- a comment\n/* and one more */ vacuum".to_string(),
         ] {
-            let r = db.query(&sql);
+            let r = exec(&db, &sql);
             assert!(
                 matches!(&r, Err(SqlError::Denied(m)) if !m.is_empty()),
                 "{sql}: {r:?}"
@@ -274,7 +283,7 @@ mod tests {
         assert!(!dir.path().join("x").exists());
         // The connection still works and nothing changed.
         assert_eq!(
-            db.query("SELECT count(*) FROM t").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM t").unwrap().rows,
             vec![vec![Cell::Int(1)]]
         );
         assert_eq!(pragma_int(&db, "writable_schema"), 0);
@@ -286,15 +295,15 @@ mod tests {
         let path = fixture(dir.path(), "CREATE TABLE t(a);");
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
         assert_eq!(
-            db.query("PRAGMA journal_mode=OFF"),
+            exec(&db, "PRAGMA journal_mode=OFF"),
             Err(SqlError::Denied(DENY_PRAGMA.into()))
         );
         assert_eq!(
-            db.query("CREATE TEMP TABLE x(a)"),
+            exec(&db, "CREATE TEMP TABLE x(a)"),
             Err(SqlError::Denied(DENY_TEMP.into()))
         );
         // A later refusal doesn't carry an earlier reason.
-        let r = db.query("SELECT load_extension('x')");
+        let r = exec(&db, "SELECT load_extension('x')");
         assert_eq!(r, Err(SqlError::Denied(DENY_FUNCTION.into())));
         // The keyword gate answers before anything is prepared.
         for (sql, reason) in [
@@ -310,7 +319,11 @@ mod tests {
             ("RELEASE s", DENY_TRANSACTION),
         ] {
             assert_eq!(gate(sql), Err(SqlError::Denied(reason.into())), "{sql}");
-            assert_eq!(db.query(sql), Err(SqlError::Denied(reason.into())), "{sql}");
+            assert_eq!(
+                exec(&db, sql),
+                Err(SqlError::Denied(reason.into())),
+                "{sql}"
+            );
         }
         assert_eq!(gate("SELECT 1"), Ok(()));
         assert!(!dir.path().join("y.db").exists());
@@ -321,24 +334,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path(), "CREATE TABLE t(a, b);");
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
-        let info = db.query("PRAGMA table_info(t)").unwrap();
+        let info = exec(&db, "PRAGMA table_info(t)").unwrap();
         assert_eq!(info.rows.len(), 2);
-        db.query("PRAGMA user_version = 7").unwrap();
+        exec(&db, "PRAGMA user_version = 7").unwrap();
         assert_eq!(
-            db.query("PRAGMA user_version").unwrap().rows,
+            exec(&db, "PRAGMA user_version").unwrap().rows,
             vec![vec![Cell::Int(7)]]
         );
-        db.query("PRAGMA application_id = 9").unwrap();
+        exec(&db, "PRAGMA application_id = 9").unwrap();
         assert_eq!(pragma_int(&db, "application_id"), 9);
-        assert!(db.query("PRAGMA index_list(t)").is_ok());
-        assert!(db.query("PRAGMA foreign_key_list(t)").is_ok());
+        assert!(exec(&db, "PRAGMA index_list(t)").is_ok());
+        assert!(exec(&db, "PRAGMA foreign_key_list(t)").is_ok());
         // Every other pragma, even one that only reads, is refused.
         assert!(matches!(
-            db.query("PRAGMA temp.user_version = 1"),
+            exec(&db, "PRAGMA temp.user_version = 1"),
             Err(SqlError::Denied(_))
         ));
         assert!(matches!(
-            db.query("PRAGMA foreign_keys = ON"),
+            exec(&db, "PRAGMA foreign_keys = ON"),
             Err(SqlError::Denied(_))
         ));
     }
@@ -363,7 +376,7 @@ mod tests {
             "DROP TABLE z",
             "DELETE FROM t",
         ] {
-            let r = db.query(sql);
+            let r = exec(&db, sql);
             assert!(r.is_ok(), "{sql}: {r:?}");
         }
     }
@@ -400,7 +413,7 @@ mod tests {
             "{:?}",
             r.rows[0][0]
         );
-        let r = db.query(&format!("SELECT zeroblob({})", (64 << 20) + 1));
+        let r = exec(&db, &format!("SELECT zeroblob({})", (64 << 20) + 1));
         assert!(
             matches!(&r, Err(SqlError::Other(m)) if m.contains("too big to show")),
             "{r:?}"
@@ -435,7 +448,7 @@ mod tests {
     }
 
     fn columns(db: &Database, table: &str) -> Vec<String> {
-        db.query(&format!("PRAGMA table_info({table})"))
+        exec(db, &format!("PRAGMA table_info({table})"))
             .unwrap()
             .rows
             .into_iter()
@@ -461,15 +474,15 @@ mod tests {
     fn alter_rename_table_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let db = alter_fixture(dir.path());
-        let r = db.query("ALTER TABLE o RENAME TO o2");
+        let r = exec(&db, "ALTER TABLE o RENAME TO o2");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(master(&db, "table"), vec!["o2"]);
         assert_eq!(
-            db.query("SELECT a FROM o2").unwrap().rows,
+            exec(&db, "SELECT a FROM o2").unwrap().rows,
             vec![vec![Cell::Int(1)]]
         );
         assert_eq!(
-            db.query("SELECT a FROM ov").unwrap().rows,
+            exec(&db, "SELECT a FROM ov").unwrap().rows,
             vec![vec![Cell::Int(1)]],
             "the view follows the rename"
         );
@@ -479,7 +492,7 @@ mod tests {
     fn alter_rename_column_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let db = alter_fixture(dir.path());
-        let r = db.query("ALTER TABLE o RENAME COLUMN a TO c");
+        let r = exec(&db, "ALTER TABLE o RENAME COLUMN a TO c");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(columns(&db, "o"), vec!["c", "b"]);
         assert_eq!(master(&db, "index"), vec!["o_a"]);
@@ -489,7 +502,7 @@ mod tests {
     fn alter_drop_column_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let db = alter_fixture(dir.path());
-        let r = db.query("ALTER TABLE o DROP COLUMN b");
+        let r = exec(&db, "ALTER TABLE o DROP COLUMN b");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(columns(&db, "o"), vec!["a"]);
     }
@@ -498,7 +511,7 @@ mod tests {
     fn alter_add_column_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
         let db = alter_fixture(dir.path());
-        let r = db.query("ALTER TABLE o ADD COLUMN z TEXT DEFAULT 'q'");
+        let r = exec(&db, "ALTER TABLE o ADD COLUMN z TEXT DEFAULT 'q'");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(columns(&db, "o"), vec!["a", "b", "z"]);
     }
@@ -513,7 +526,7 @@ mod tests {
             "CREATE TEMP TRIGGER x AFTER INSERT ON o BEGIN SELECT 1; END",
             "CREATE TABLE temp.x(a)",
         ] {
-            let r = db.query(sql);
+            let r = exec(&db, sql);
             assert!(matches!(r, Err(SqlError::Denied(_))), "{sql}: {r:?}");
         }
         // The schema table itself: refused (by the authorizer or by
@@ -523,12 +536,12 @@ mod tests {
             "UPDATE temp.sqlite_master SET sql = 'x'",
             "DELETE FROM temp.sqlite_master",
         ] {
-            let r = db.query(sql);
+            let r = exec(&db, sql);
             assert!(r.is_err(), "{sql}: {r:?}");
         }
-        db.query("ALTER TABLE o RENAME TO o2").unwrap();
+        exec(&db, "ALTER TABLE o RENAME TO o2").unwrap();
         assert_eq!(
-            db.query("SELECT count(*) FROM temp.sqlite_master")
+            exec(&db, "SELECT count(*) FROM temp.sqlite_master")
                 .unwrap()
                 .rows,
             vec![vec![Cell::Int(0)]]
@@ -551,17 +564,17 @@ mod tests {
             db.conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH).unwrap(),
             EDIT_SQL_LENGTH
         );
-        let r = db.query("ALTER TABLE o ADD COLUMN z");
+        let r = exec(&db, "ALTER TABLE o ADD COLUMN z");
         assert!(r.is_ok(), "{r:?}");
-        db.query("INSERT INTO o VALUES (2, 3)").unwrap();
+        exec(&db, "INSERT INTO o VALUES (2, 3)").unwrap();
         assert_eq!(
-            db.query("SELECT count(*) FROM log").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM log").unwrap().rows,
             vec![vec![Cell::Int(1)]]
         );
         assert!(db.schema(false).is_ok());
         // User SQL is still capped before it reaches SQLite.
         let long = format!("SELECT '{}'", "x".repeat(crate::MAX_SQL_LEN));
-        assert_eq!(db.query(&long), Err(SqlError::TooLong));
+        assert_eq!(exec(&db, &long), Err(SqlError::TooLong));
         // Read mode keeps its own limit.
         let ro = Database::open(&path).unwrap();
         assert_eq!(
@@ -605,27 +618,27 @@ mod tests {
                 "{limit:?}"
             );
         }
-        let r = db.query("ALTER TABLE o ADD COLUMN z");
+        let r = exec(&db, "ALTER TABLE o ADD COLUMN z");
         assert!(r.is_ok(), "{r:?}");
-        let r = db.query("INSERT INTO o VALUES (2, 3)");
+        let r = exec(&db, "INSERT INTO o VALUES (2, 3)");
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(
-            db.query("SELECT x FROM deep").unwrap().rows,
+            exec(&db, "SELECT x FROM deep").unwrap().rows,
             vec![vec![Cell::Int(151)]]
         );
         assert_eq!(
-            db.query("SELECT count(*) FROM many").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM many").unwrap().rows,
             vec![vec![Cell::Int(150)]]
         );
         assert_eq!(
-            db.query("SELECT count(*) FROM o").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM o").unwrap().rows,
             vec![vec![Cell::Int(2)]]
         );
         assert!(db.schema(false).is_ok());
         assert_eq!(db.structure("wide").unwrap().columns.len(), 1_000);
         // User SQL keeps the text cap.
         let long = format!("SELECT '{}'", "x".repeat(crate::MAX_SQL_LEN));
-        assert_eq!(db.query(&long), Err(SqlError::TooLong));
+        assert_eq!(exec(&db, &long), Err(SqlError::TooLong));
     }
 
     /// A chain of views, each reading the one below twice, compiles to a
@@ -641,25 +654,25 @@ mod tests {
             EDIT_VDBE_OP
         );
         let terms: Vec<String> = (0..400).map(|i| format!("a*{i}")).collect();
-        db.query(&format!(
-            "CREATE VIEW v0 AS SELECT {} AS a FROM t",
-            terms.join("+")
-        ))
+        exec(
+            &db,
+            &format!("CREATE VIEW v0 AS SELECT {} AS a FROM t", terms.join("+")),
+        )
         .unwrap();
         for level in 1..=15 {
             let below = level - 1;
-            db.query(&format!(
+            exec(&db, &format!(
                 "CREATE VIEW v{level} AS SELECT a FROM v{below} UNION ALL SELECT a FROM v{below}"
             ))
             .unwrap();
         }
         let start = std::time::Instant::now();
-        let r = db.query("SELECT count(*) FROM v15");
+        let r = exec(&db, "SELECT count(*) FROM v15");
         assert!(r.is_err(), "{r:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
         // The connection still works afterwards.
         assert_eq!(
-            db.query("SELECT count(*) FROM v2").unwrap().rows,
+            exec(&db, "SELECT count(*) FROM v2").unwrap().rows,
             vec![vec![Cell::Int(4)]]
         );
     }
@@ -688,11 +701,11 @@ mod tests {
         let path = fixture(dir.path(), "CREATE TABLE t(a);");
         let db = Database::open(&path).unwrap();
         assert_eq!(
-            db.query("SELECT foo(1)"),
+            exec(&db, "SELECT foo(1)"),
             Err(SqlError::Syntax("no such function: foo".into()))
         );
         assert_eq!(
-            db.query("SELECT _TOKENIZE('a', 1, 'b', ' ')"),
+            exec(&db, "SELECT _TOKENIZE('a', 1, 'b', ' ')"),
             Err(SqlError::Syntax("no such function: _TOKENIZE".into()))
         );
     }
@@ -703,16 +716,16 @@ mod tests {
         let path = fixture(dir.path(), "CREATE TABLE t(a);");
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
         assert_eq!(
-            db.query("SELECT uper('a')"),
+            exec(&db, "SELECT uper('a')"),
             Err(SqlError::Syntax("no such function: uper".into()))
         );
         assert_eq!(
-            db.query("SELECT readfile('/etc/passwd')"),
+            exec(&db, "SELECT readfile('/etc/passwd')"),
             Err(SqlError::Syntax("no such function: readfile".into()))
         );
         // A function only Android has gets the Android-only message.
         assert_eq!(
-            db.query("SELECT phone_numbers_equal('1', '2')"),
+            exec(&db, "SELECT phone_numbers_equal('1', '2')"),
             Err(SqlError::Other(crate::android_only_query(
                 "phone_numbers_equal"
             )))
@@ -757,7 +770,11 @@ mod tests {
             ("; ;ATTACH 'y' AS y", DENY_ATTACH),
             (";BEGIN", DENY_TRANSACTION),
         ] {
-            assert_eq!(db.query(sql), Err(SqlError::Denied(reason.into())), "{sql}");
+            assert_eq!(
+                exec(&db, sql),
+                Err(SqlError::Denied(reason.into())),
+                "{sql}"
+            );
         }
     }
 }

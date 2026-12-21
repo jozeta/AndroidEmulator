@@ -1,12 +1,14 @@
 //! Rows of a table with the key each was found by, filtered by parameters
 //! only, and whole cells read by key.
 //!
-//! Names come only from the database itself ([`find_table`], [`raw_columns`])
-//! matched back from what was listed, and go into SQL only through
-//! [`quote_ident`]; every value the user typed is a `?n` parameter. Keys and
-//! cells are read from untrusted data: keys over [`MAX_KEY_BYTES`] leave
-//! their row without one, and a cell larger than the cap is reported by its
-//! length, never loaded or cut.
+//! Tables and columns are named by their exact names
+//! ([`SchemaObject::raw`](crate::SchemaObject), [`RowsPage::raw_columns`]),
+//! never by the plain names shown, which can look the same for two of them;
+//! an exact name must be one the database has, and goes into SQL only
+//! through [`quote_ident`]. Every value the user typed is a `?n` parameter.
+//! Keys and cells are read from untrusted data: a key over [`MAX_KEY_BYTES`]
+//! leaves its row without one, and a cell larger than the cap is reported by
+//! its length, never loaded or cut.
 
 use std::fmt;
 use std::io::Write as _;
@@ -15,17 +17,24 @@ use std::path::Path;
 use rusqlite::types::{Assign, ValueRef};
 use rusqlite::{Connection, Row, Statement, ToSql};
 
+use crate::edit::RaisedLimits;
 use crate::schema::{KeyCols, key_columns};
 use crate::{
     CELL_EDIT_CAP, CELL_FILE_CAP, Database, Fail, MAX_PAGE_ROWS, MAX_RESULT_BYTES, QueryResult,
-    SqlError, cell_cost, cell_of, find_table, plain_name, quote_ident, raw_columns,
+    SqlError, cell_cost, cell_of, find_table_exact, plain_name, quote_ident,
 };
+use rusqlite::limits::Limit;
 
 /// Why an edit or a cell read found no row (or not the rows it expected).
 pub const ROW_GONE: &str = "The row is gone or changed; reload the page.";
-/// Bytes a key value may have; a row whose key is longer has no key (it
-/// can't be edited, decision 4).
+/// Bytes a row's whole key may have; a row whose key is longer has no key
+/// (it can't be edited, decision 4).
 const MAX_KEY_BYTES: usize = 4 << 10;
+/// Bytes of a column name that can be named exactly; a longer one can't be
+/// edited, filtered or sorted by.
+const MAX_EXACT_NAME: usize = 64 << 10;
+/// Columns a table lists at most (as `lib.rs`'s `MAX_COLUMNS`).
+const MAX_LISTED_COLUMNS: i64 = 1_000;
 /// Filters one page may have (each is at most one parameter).
 const MAX_FILTERS: usize = 64;
 /// Why a table or view's rows can't be read one by one.
@@ -99,7 +108,7 @@ pub enum FilterOp {
 /// One column's filter; `value` is ignored by `IsNull` and `NotNull`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ColumnFilter {
-    /// The column as listed.
+    /// The column's exact name ([`RowsPage::raw_columns`]).
     pub column: String,
     pub op: FilterOp,
     pub value: String,
@@ -115,8 +124,10 @@ impl fmt::Debug for ColumnFilter {
     }
 }
 
-/// A page of a table: sorted by a column as listed (`true` = descending),
-/// filtered (all filters hold), at most [`MAX_PAGE_ROWS`] rows.
+/// A page of a table: sorted by a column (`true` = descending), filtered
+/// (all filters hold), at most [`MAX_PAGE_ROWS`] rows. The table and the
+/// columns are exact names ([`crate::SchemaObject::raw`],
+/// [`RowsPage::raw_columns`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RowsQuery {
     pub table: String,
@@ -145,7 +156,11 @@ impl fmt::Debug for RowsQuery {
 /// without a key, or a row whose key can't be used).
 #[derive(Clone, PartialEq)]
 pub struct RowsPage {
+    /// Column names here are plain, for showing only.
     pub result: QueryResult,
+    /// The exact name of each column of `result`, untrusted and never
+    /// shown: what filters, sorts, cells and edits name the column by.
+    pub raw_columns: Vec<String>,
     pub keys: Vec<Option<RowKey>>,
 }
 
@@ -217,11 +232,16 @@ pub fn like_pattern(text: &str) -> String {
 }
 
 impl Database {
-    /// A page of `q.table` (a name as listed) with each row's key; the key
-    /// is selected as extra columns after the table's own, which the result
-    /// leaves out. Sorting adds the key as a tie-break, so pages don't
-    /// overlap.
+    /// A page of `q.table` with each row's key; the key is selected as
+    /// extra columns after the table's own, which the result leaves out (its
+    /// bytes still count toward [`MAX_RESULT_BYTES`]). Sorting adds the key
+    /// as a tie-break, so pages don't overlap.
     pub fn rows(&self, q: &RowsQuery) -> Result<RowsPage, SqlError> {
+        self.rows_within(q, MAX_RESULT_BYTES)
+    }
+
+    /// As [`Database::rows`] with another byte budget.
+    pub(crate) fn rows_within(&self, q: &RowsQuery, budget: usize) -> Result<RowsPage, SqlError> {
         if q.filters.len() > MAX_FILTERS {
             return Err(SqlError::Other(format!(
                 "At most {MAX_FILTERS} filters at once."
@@ -231,14 +251,15 @@ impl Database {
         let limit = q.limit.min(MAX_PAGE_ROWS) as usize;
         self.run(true, |conn| {
             let mut stmt = conn.prepare(&sql)?;
-            collect_keyed(&mut stmt, &params, limit, key.as_ref())
+            collect_keyed(&mut stmt, &params, limit, key.as_ref(), budget)
         })
     }
 
     /// The whole value of `column` in the row of `table` found by `key`
-    /// (names as listed). Its type and byte length are read first, so a
-    /// value over [`CELL_EDIT_CAP`] is never loaded: it reads as
-    /// [`FullValue::TooLarge`].
+    /// (exact names). Its type and byte length are read first, so a value
+    /// over [`CELL_EDIT_CAP`] is never loaded: it reads as
+    /// [`FullValue::TooLarge`]. The cap counts bytes as stored: text of a
+    /// UTF-16 database is read as UTF-8, which can be up to 1.5 times that.
     pub fn cell(&self, table: &str, key: &RowKey, column: &str) -> Result<FullValue, SqlError> {
         let (sql, params) = self.run(false, |conn| {
             cell_sql(conn, table, key, column, CELL_EDIT_CAP)
@@ -260,7 +281,8 @@ impl Database {
         })
     }
 
-    /// Writes the whole value of a cell (up to [`CELL_FILE_CAP`]) to `dest`,
+    /// Writes the whole value of a cell (up to [`CELL_FILE_CAP`], in either
+    /// mode) to `dest`,
     /// a new owner-only file (never over an existing one): text and blobs
     /// as their bytes, numbers as their text. A NULL has nothing to write.
     /// Returns the bytes written.
@@ -276,6 +298,10 @@ impl Database {
         })?;
         let mut file = create_private(dest)?;
         let read = self.run(true, |conn| {
+            // The read mode's value limit (16 MiB) is raised for this read
+            // only; the statement loads nothing over the cap.
+            let _limits =
+                RaisedLimits::raise(conn, &[(Limit::SQLITE_LIMIT_LENGTH, CELL_FILE_CAP as i32)]);
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
             let row = rows
@@ -335,19 +361,36 @@ pub(crate) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// The real name of the column of `raw_table` listed as `shown`.
-pub(crate) fn find_column(conn: &Connection, raw_table: &str, shown: &str) -> Result<String, Fail> {
-    raw_columns(conn, raw_table)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .find(|name| plain_name(name) == shown)
-        .ok_or_else(|| Fail::Own(SqlError::Other("No such column in this table.".into())))
+/// The column of `raw_table` named exactly `raw` (never a look-alike).
+pub(crate) fn find_column(conn: &Connection, raw_table: &str, raw: &str) -> Result<String, Fail> {
+    let found = || -> rusqlite::Result<bool> {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM pragma_table_xinfo(?1, 'main') WHERE hidden <> 1 LIMIT ?2",
+        )?;
+        let mut rows = stmt.query((raw_table, MAX_LISTED_COLUMNS))?;
+        while let Some(row) = rows.next()? {
+            if let ValueRef::Text(name) = row.get_ref(0)?
+                && name.len() <= MAX_EXACT_NAME
+                && name == raw.as_bytes()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if found()? {
+        Ok(raw.to_string())
+    } else {
+        Err(Fail::Own(SqlError::Other(
+            "No such column in this table.".into(),
+        )))
+    }
 }
 
-/// The real table name and key columns of `shown`, refusing a view or a
+/// The table named exactly `raw` and its key columns, refusing a view or a
 /// table without a key.
-pub(crate) fn keyed_table(conn: &Connection, shown: &str) -> Result<(String, KeyCols), Fail> {
-    let raw = find_table(conn, shown)?;
+pub(crate) fn keyed_table(conn: &Connection, raw: &str) -> Result<(String, KeyCols), Fail> {
+    let raw = find_table_exact(conn, raw)?;
     let key = key_columns(conn, &raw)?.ok_or(Fail::Own(SqlError::Other(NO_KEY.into())))?;
     Ok((raw, key))
 }
@@ -380,7 +423,7 @@ fn rows_sql(
     conn: &Connection,
     q: &RowsQuery,
 ) -> Result<(String, Vec<SqlValue>, Option<KeyCols>), Fail> {
-    let raw = find_table(conn, &q.table)?;
+    let raw = find_table_exact(conn, &q.table)?;
     let key = key_columns(conn, &raw)?;
     let key_names = key.as_ref().map(KeyCols::sql_names).unwrap_or_default();
     let mut sql = String::from("SELECT *");
@@ -442,25 +485,32 @@ fn rows_sql(
 }
 
 /// As `collect`, with the last `key.width()` columns read as each row's key
-/// and left out of the result.
+/// and left out of the result. Keys and the exact column names count
+/// toward `budget` as the cells do.
 fn collect_keyed(
     stmt: &mut Statement<'_>,
     params: &[SqlValue],
     max_rows: usize,
     key: Option<&KeyCols>,
+    budget: usize,
 ) -> Result<RowsPage, Fail> {
     let key_width = key.map_or(0, KeyCols::width);
     let width = stmt.column_count().saturating_sub(key_width);
     let columns: Vec<String> = stmt.column_names().take(width).map(plain_name).collect();
+    let raw_columns: Vec<String> = stmt
+        .column_names()
+        .take(width)
+        .map(str::to_string)
+        .collect();
+    let mut bytes: usize = raw_columns.iter().map(String::len).sum();
     let mut result = QueryResult {
         columns,
         ..QueryResult::default()
     };
     let mut keys = Vec::new();
-    let mut bytes = 0usize;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     while let Some(row) = rows.next()? {
-        if result.rows.len() >= max_rows || bytes > MAX_RESULT_BYTES {
+        if result.rows.len() >= max_rows || bytes > budget {
             result.truncated = true;
             break;
         }
@@ -471,16 +521,43 @@ fn collect_keyed(
             cells.push(cell);
         }
         result.rows.push(cells);
-        keys.push(match key {
+        let row_key = match key {
             Some(key) => read_key(row, width, key)?,
             None => None,
-        });
+        };
+        bytes += key_cost(row_key.as_ref());
+        keys.push(row_key);
     }
-    Ok(RowsPage { result, keys })
+    Ok(RowsPage {
+        result,
+        raw_columns,
+        keys,
+    })
 }
 
-/// The key in columns `from..` of `row`, or `None` when a part can't find
-/// the row again (NULL, text that isn't UTF-8, over [`MAX_KEY_BYTES`]).
+/// What a kept key counts toward a page's byte budget.
+fn key_cost(key: Option<&RowKey>) -> usize {
+    let parts = match key {
+        Some(RowKey::Pk(parts)) => parts.as_slice(),
+        _ => &[],
+    };
+    std::mem::size_of::<Option<RowKey>>()
+        + parts
+            .iter()
+            .map(|p| {
+                std::mem::size_of::<SqlValue>()
+                    + match p {
+                        SqlValue::Text(t) => t.len(),
+                        SqlValue::Blob(b) => b.len(),
+                        _ => 0,
+                    }
+            })
+            .sum::<usize>()
+}
+
+/// The key in columns `from..` of `row`, or `None` when it can't find the
+/// row again (a NULL part, text that isn't UTF-8, or text and blobs over
+/// [`MAX_KEY_BYTES`] in all).
 fn read_key(row: &Row<'_>, from: usize, key: &KeyCols) -> rusqlite::Result<Option<RowKey>> {
     if let KeyCols::Rowid(_) = key {
         return Ok(match row.get_ref(from)? {
@@ -489,16 +566,24 @@ fn read_key(row: &Row<'_>, from: usize, key: &KeyCols) -> rusqlite::Result<Optio
         });
     }
     let mut parts = Vec::with_capacity(key.width());
+    let mut total = 0usize;
     for i in 0..key.width() {
-        let part = match row.get_ref(from + i)? {
+        let value = row.get_ref(from + i)?;
+        if let ValueRef::Text(b) | ValueRef::Blob(b) = value {
+            total = total.saturating_add(b.len());
+            if total > MAX_KEY_BYTES {
+                return Ok(None);
+            }
+        }
+        let part = match value {
             ValueRef::Integer(v) => SqlValue::Int(v),
             ValueRef::Real(v) => SqlValue::Real(v),
-            ValueRef::Text(b) if b.len() <= MAX_KEY_BYTES => match std::str::from_utf8(b) {
+            ValueRef::Text(b) => match std::str::from_utf8(b) {
                 Ok(t) => SqlValue::Text(t.to_string()),
                 Err(_) => return Ok(None),
             },
-            ValueRef::Blob(b) if b.len() <= MAX_KEY_BYTES => SqlValue::Blob(b.to_vec()),
-            _ => return Ok(None),
+            ValueRef::Blob(b) => SqlValue::Blob(b.to_vec()),
+            ValueRef::Null => return Ok(None),
         };
         parts.push(part);
     }
@@ -893,6 +978,86 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// Browsing, a cell between the read mode's 16 MiB value limit and
+    /// 64 MiB is still saved whole.
+    #[test]
+    fn cell_to_file_saves_a_20_mib_cell_while_browsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a); INSERT INTO t VALUES (zeroblob(20 << 20));",
+        );
+        let db = Database::open(&path).unwrap();
+        let out = dir.path().join("big.bin");
+        assert_eq!(
+            db.cell_to_file("t", &RowKey::Rowid(1), "a", &out),
+            Ok(20 << 20)
+        );
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 20 << 20);
+        // The read mode's limit is back afterwards.
+        assert!(db.query("SELECT zeroblob(20000000)").is_err());
+    }
+
+    #[test]
+    fn wide_blob_keys_count_toward_page_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE w(k BLOB PRIMARY KEY, v) WITHOUT ROWID;
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100)
+             INSERT INTO w SELECT randomblob(4000), x FROM c;",
+        );
+        let db = Database::open(&path).unwrap();
+        // Visible cells alone cost about 100 * 300 bytes: well under 100 KiB.
+        let page = db.rows_within(&query("w"), 100 << 10).unwrap();
+        assert!(page.result.truncated);
+        assert!(page.result.rows.len() < 30, "{}", page.result.rows.len());
+        assert!(page.keys.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_key_over_4_kib_in_total_leaves_the_row_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE w(a BLOB, b BLOB, PRIMARY KEY (a, b)) WITHOUT ROWID;
+             INSERT INTO w VALUES (zeroblob(3000), zeroblob(3000)), (zeroblob(10), zeroblob(10));",
+        );
+        let db = Database::open(&path).unwrap();
+        let mut q = query("w");
+        q.order = Some(("a".into(), true));
+        let page = db.rows(&q).unwrap();
+        assert_eq!(page.keys[0], None);
+        assert!(page.keys[1].is_some());
+    }
+
+    #[test]
+    fn pages_carry_the_exact_column_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(\"a\u{200b}\", a); INSERT INTO t VALUES ('hidden', 'shown');",
+        );
+        let db = Database::open(&path).unwrap();
+        let page = db.rows(&query("t")).unwrap();
+        assert_eq!(page.result.columns, vec!["a", "a"]);
+        assert_eq!(page.raw_columns, vec!["a\u{200b}", "a"]);
+        // Filters and cells name the column exactly.
+        let mut q = query("t");
+        q.filters = vec![filter("a", FilterOp::Eq, "shown")];
+        assert_eq!(db.rows(&q).unwrap().result.rows.len(), 1);
+        q.filters = vec![filter("a\u{200b}", FilterOp::Eq, "shown")];
+        assert_eq!(db.rows(&q).unwrap().result.rows.len(), 0);
+        assert_eq!(
+            db.cell("t", &RowKey::Rowid(1), "a\u{200b}").unwrap(),
+            FullValue::Text(b"hidden".to_vec())
+        );
+        assert_eq!(
+            db.cell("t", &RowKey::Rowid(1), "a").unwrap(),
+            FullValue::Text(b"shown".to_vec())
+        );
     }
 
     #[test]

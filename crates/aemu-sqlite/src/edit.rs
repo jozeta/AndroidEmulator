@@ -3,8 +3,9 @@
 //! ([`Database::execute`]); and the copy for Export database
 //! ([`Database::snapshot_to`]).
 //!
-//! Grid SQL is built only from real names matched back from what was listed
-//! (through [`quote_ident`]) and `?n` parameters. A grid edit runs inside its
+//! Grid SQL is built only from exact names the database has (never a
+//! look-alike of a shown name), through [`quote_ident`], and `?n`
+//! parameters. A grid edit runs inside its
 //! own savepoint, so one that doesn't change the rows its keys name is
 //! rolled back whole.
 
@@ -21,7 +22,8 @@ use crate::rows::{
 use crate::schema::{KeyCols, editable_of, key_columns};
 use crate::{
     BROWSE_ONLY, CELL_FILE_CAP, Database, Editable, Fail, MAINT_TIMEOUT, MAX_QUERY_ROWS,
-    MAX_SQL_LEN, OpenMode, QueryResult, SqlError, authz, collect, find_table, plain, quote_ident,
+    MAX_SQL_LEN, OpenMode, QueryResult, SqlError, authz, collect, find_table_exact, plain,
+    quote_ident,
 };
 
 /// Rows one grid delete may name.
@@ -172,7 +174,13 @@ impl Change {
         let mut out = String::with_capacity(self.sql.len().min(4 * SHOWN_LINE));
         let mut chars = self.sql.chars().peekable();
         let mut quote: Option<char> = None;
+        let mut stopped = false;
         while let Some(c) = chars.next() {
+            // Far past what is shown, even after `plain` drops characters.
+            if out.len() > 16 * SHOWN_LINE {
+                stopped = true;
+                break;
+            }
             match quote {
                 Some(close) => {
                     out.push(c);
@@ -211,7 +219,7 @@ impl Change {
         }
         let line = plain(&out, out.len(), false);
         if line.chars().count() <= SHOWN_LINE {
-            return line;
+            return if stopped { line + "…" } else { line };
         }
         let mut cut: String = line.chars().take(SHOWN_LINE - 1).collect();
         cut.push('…');
@@ -311,6 +319,18 @@ impl Database {
         }
         let expired = || self.guard.past_deadline();
         let plan = self.run(false, |conn| plan_edit(conn, &edit, &expired))?;
+        // A row can't hold more than one file's worth: refuse files that
+        // together couldn't fit before reading any of them.
+        let mut from_files = 0u64;
+        for param in &plan.params {
+            if let EditValue::FromFile(path) = param {
+                let len = std::fs::metadata(path).map_or(0, |m| m.len());
+                from_files = from_files.saturating_add(len);
+            }
+        }
+        if from_files > (CELL_FILE_CAP + GRID_ROW_ROOM as usize) as u64 {
+            return Err(SqlError::Other(FILE_TOO_LARGE.into()));
+        }
         let mut values = Vec::with_capacity(plan.params.len());
         for param in plan.params {
             values.push(match param {
@@ -328,7 +348,7 @@ impl Database {
             Ok(conn.execute_batch(SAVEPOINT)?)
         })?;
         let ran = {
-            let _limits = GridLimits::raise(&self.conn);
+            let _limits = RaisedLimits::grid(&self.conn);
             self.run(true, |conn| {
                 let mut stmt = conn.prepare(&plan.sql)?;
                 let rows = stmt.execute(rusqlite::params_from_iter(values.iter()))? as u64;
@@ -416,31 +436,32 @@ impl Database {
     /// owner-only file (never over an existing one) at an absolute path. In
     /// edit mode the copy is checkpointed (`PASSIVE`) and its main file
     /// copied; a read-only copy can't be checkpointed, so it is copied page
-    /// by page through SQLite's backup. Returns the size written.
+    /// by page through SQLite's backup into the file made here (opened
+    /// again without following a link, and checked to be that same file).
+    /// Returns the size written. A failed copy is removed if it is still
+    /// the file made here.
     pub fn snapshot_to(&self, dest: &Path) -> Result<u64, SqlError> {
         if !dest.is_absolute() {
             return Err(SqlError::Other("The path is not absolute.".into()));
         }
-        let file = create_private(dest)?;
+        let dest = resolved(dest)?;
+        let file = create_private(&dest)?;
         let copied = match self.mode {
-            OpenMode::Edit => self.checkpoint_copy(file),
-            OpenMode::ReadOnly => {
-                drop(file);
-                self.backup_into(dest)
-            }
+            OpenMode::Edit => self.checkpoint_copy(&file),
+            OpenMode::ReadOnly => self.backup_into(&dest, &file),
         };
         let size = copied.and_then(|()| {
-            std::fs::metadata(dest)
+            file.metadata()
                 .map(|m| m.len())
                 .map_err(|_| SqlError::Other("The copy can't be read.".into()))
         });
-        if size.is_err() {
-            let _ = std::fs::remove_file(dest);
+        if size.is_err() && same_file(&dest, &file) {
+            let _ = std::fs::remove_file(&dest);
         }
         size
     }
 
-    fn checkpoint_copy(&self, mut file: std::fs::File) -> Result<(), SqlError> {
+    fn checkpoint_copy(&self, mut file: &std::fs::File) -> Result<(), SqlError> {
         self.run_for(MAINT_TIMEOUT, false, |conn| {
             let (busy, log, done): (i64, i64, i64) =
                 conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
@@ -459,13 +480,35 @@ impl Database {
         file.sync_all().map_err(failed)
     }
 
-    fn backup_into(&self, dest: &Path) -> Result<(), SqlError> {
+    /// Copies the database page by page into `dest`, which must still be
+    /// the file `made` (created empty by us): opened without following a
+    /// link and compared by device and inode before anything is written.
+    /// The target keeps no journal (a failed copy is removed anyway).
+    pub(crate) fn backup_into(&self, dest: &Path, made: &std::fs::File) -> Result<(), SqlError> {
         use rusqlite::ffi;
+        let dest = resolved(dest)?;
         let target = Connection::open_with_flags(
-            dest,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            &dest,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| SqlError::Other("The copy couldn't be opened.".into()))?;
+        if !same_file(&dest, made) {
+            return Err(SqlError::Other(
+                "The export file was replaced before it was written; nothing was copied.".into(),
+            ));
+        }
+        let unprepared = |_| SqlError::Other("The copy couldn't be prepared.".into());
+        let mode: String = target
+            .query_row("PRAGMA journal_mode=OFF", [], |r| r.get(0))
+            .map_err(unprepared)?;
+        if !mode.eq_ignore_ascii_case("off") {
+            return Err(SqlError::Other("The copy couldn't be prepared.".into()));
+        }
+        target
+            .execute_batch("PRAGMA synchronous=OFF")
+            .map_err(unprepared)?;
         let failed = || Fail::Own(SqlError::Other("The database couldn't be copied.".into()));
         self.run_for(MAINT_TIMEOUT, false, |conn| {
             // SAFETY: both connections are open for the whole block and used
@@ -487,6 +530,9 @@ impl Database {
                         break;
                     }
                     let busy = rc == ffi::SQLITE_BUSY || rc == ffi::SQLITE_LOCKED;
+                    if busy {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     if (rc != ffi::SQLITE_OK && !busy) || self.guard.past_deadline() {
                         ffi::sqlite3_backup_finish(backup);
                         return Err(if self.guard.past_deadline() {
@@ -539,7 +585,7 @@ fn plan_edit(
     let (GridEdit::Set { table, .. }
     | GridEdit::Insert { table, .. }
     | GridEdit::Delete { table, .. }) = edit;
-    let raw = find_table(conn, table)?;
+    let raw = find_table_exact(conn, table)?;
     if let Editable::ReadOnly(reason) = editable_of(conn, OpenMode::Edit, &raw, expired)? {
         return Err(Fail::Own(SqlError::Denied(reason)));
     }
@@ -692,34 +738,80 @@ fn keep_value(
     Err(failed())
 }
 
-/// The value and parameter limits a grid statement needs, raised while it
-/// runs and put back when dropped: a row holding a value of
-/// [`CELL_FILE_CAP`] is a little larger than the value, and a delete binds
-/// one parameter per key value.
-struct GridLimits<'a> {
+/// `dest` with the links in its folder's path resolved, so SQLite's
+/// `NOFOLLOW` (which refuses a link anywhere in the path, and macOS's
+/// `/var` is one) refuses only a link as the file itself. Elsewhere than
+/// Unix SQLite makes no such check, and the path is kept as given.
+fn resolved(dest: &Path) -> Result<PathBuf, SqlError> {
+    if !cfg!(unix) {
+        return Ok(dest.to_path_buf());
+    }
+    let bad = || SqlError::Other("The export folder can't be found.".into());
+    let name = dest.file_name().ok_or_else(bad)?;
+    let folder = dest.parent().ok_or_else(bad)?;
+    Ok(std::fs::canonicalize(folder).map_err(|_| bad())?.join(name))
+}
+
+/// Whether `path` is (still) the regular file `file` is open on: the same
+/// device and inode on Unix; elsewhere, a regular file and not a link.
+fn same_file(path: &Path, file: &std::fs::File) -> bool {
+    let Ok(at_path) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !at_path.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .is_ok_and(|m| m.dev() == at_path.dev() && m.ino() == at_path.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+/// Connection limits raised while one of our own statements runs and put
+/// back when dropped.
+pub(crate) struct RaisedLimits<'a> {
     conn: &'a Connection,
     saved: Vec<(Limit, i32)>,
 }
 
-impl<'a> GridLimits<'a> {
-    fn raise(conn: &'a Connection) -> Self {
+impl<'a> RaisedLimits<'a> {
+    pub(crate) fn raise(conn: &'a Connection, limits: &[(Limit, i32)]) -> Self {
         let mut saved = Vec::new();
-        for (limit, value) in [
-            (
-                Limit::SQLITE_LIMIT_LENGTH,
-                CELL_FILE_CAP as i32 + GRID_ROW_ROOM,
-            ),
-            (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, GRID_VARIABLES),
-        ] {
+        for &(limit, value) in limits {
             if let Ok(old) = conn.set_limit(limit, value) {
                 saved.push((limit, old));
             }
         }
-        GridLimits { conn, saved }
+        RaisedLimits { conn, saved }
+    }
+
+    /// The value and parameter limits a grid statement needs: a row holding
+    /// a value of [`CELL_FILE_CAP`] is a little larger than the value, and a
+    /// delete binds one parameter per key value. Undo's replay of a
+    /// [`ChangeSource::Grid`] change (T4) must run under these too, or a
+    /// recorded 64 MiB `Set` or 1 000-key delete won't replay.
+    pub(crate) fn grid(conn: &'a Connection) -> Self {
+        Self::raise(
+            conn,
+            &[
+                (
+                    Limit::SQLITE_LIMIT_LENGTH,
+                    CELL_FILE_CAP as i32 + GRID_ROW_ROOM,
+                ),
+                (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, GRID_VARIABLES),
+            ],
+        )
     }
 }
 
-impl Drop for GridLimits<'_> {
+impl Drop for RaisedLimits<'_> {
     fn drop(&mut self) {
         for (limit, old) in self.saved.drain(..) {
             let _ = self.conn.set_limit(limit, old);
@@ -732,7 +824,7 @@ mod tests {
     use super::*;
     use crate::{
         BROWSE_ONLY, Cell, Database, FullValue, QUERY_TIMEOUT, READ_ONLY_VIEW, RowKey, SqlValue,
-        android_only,
+        USE_RUN, android_only,
     };
     use std::path::{Path, PathBuf};
 
@@ -1260,6 +1352,179 @@ mod tests {
         );
         assert!(!shown.contains(secret), "{shown}");
         assert!(!shown.contains("777777"), "{shown}");
+    }
+
+    /// Reads `t`'s two columns of row 1 with a plain connection.
+    fn both(path: &Path, table: &str) -> (String, String) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            &format!("SELECT * FROM {} WHERE rowid = 1", quote_ident(table)),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lookalike_column_names_edit_the_column_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(\"a\u{200b}\", a); INSERT INTO t VALUES ('hidden', 'shown');",
+        );
+        let values = dir.path().join("values");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let text = |s: &str| EditValue::Value(SqlValue::Text(s.into()));
+        // The second column shown as "a" is the one named exactly "a".
+        let page = db
+            .rows(&crate::RowsQuery {
+                table: "t".into(),
+                order: None,
+                filters: vec![],
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        let second = page.raw_columns[1].clone();
+        db.apply(set("t", RowKey::Rowid(1), &second, text("EDITED")), &values)
+            .unwrap();
+        let first = page.raw_columns[0].clone();
+        db.apply(set("t", RowKey::Rowid(1), &first, text("also")), &values)
+            .unwrap();
+        drop(db);
+        assert_eq!(both(&path, "t"), ("also".into(), "EDITED".into()));
+        // A name that is only a look-alike of a real one is no column.
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        assert!(
+            db.apply(set("t", RowKey::Rowid(1), "a\u{200c}", text("x")), &values)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lookalike_table_names_edit_the_table_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE \"t\u{200b}\"(a, b); INSERT INTO \"t\u{200b}\" VALUES ('hidden', 1);
+             CREATE TABLE t(a, b); INSERT INTO t VALUES ('shown', 1);",
+        );
+        let values = dir.path().join("values");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let schema = db.schema(false).unwrap();
+        let raws: Vec<&str> = schema.iter().map(|o| o.raw.as_str()).collect();
+        assert_eq!(raws, vec!["t", "t\u{200b}"]);
+        assert!(schema.iter().all(|o| o.name == "t"));
+        db.apply(
+            set(
+                "t",
+                RowKey::Rowid(1),
+                "a",
+                EditValue::Value(SqlValue::Int(7)),
+            ),
+            &values,
+        )
+        .unwrap();
+        db.apply(
+            set(
+                "t\u{200b}",
+                RowKey::Rowid(1),
+                "a",
+                EditValue::Value(SqlValue::Int(8)),
+            ),
+            &values,
+        )
+        .unwrap();
+        assert_eq!(
+            db.cell("t\u{200b}", &RowKey::Rowid(1), "a").unwrap(),
+            FullValue::Int(8)
+        );
+        // T1's lookups by shown name refuse the ambiguity instead of
+        // guessing.
+        assert!(db.structure("t").is_err());
+        assert!(db.count("t").is_err());
+        assert!(
+            db.apply(
+                set(
+                    "t\u{200c}",
+                    RowKey::Rowid(1),
+                    "a",
+                    EditValue::Value(SqlValue::Int(9))
+                ),
+                &values
+            )
+            .is_err()
+        );
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let a: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT a FROM t), (SELECT a FROM \"t\u{200b}\")",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a, (7, 8));
+    }
+
+    #[test]
+    fn edit_query_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _values) = nine(dir.path());
+        for sql in [
+            "DELETE FROM t",
+            "UPDATE t SET a = 0",
+            "INSERT INTO t VALUES (1)",
+            "CREATE TABLE z(a)",
+            "PRAGMA user_version = 3",
+            "UPDATE t SET a = 0 RETURNING a",
+        ] {
+            assert_eq!(
+                db.query(sql),
+                Err(SqlError::Denied(USE_RUN.into())),
+                "{sql}"
+            );
+        }
+        assert_eq!(db.count("t").unwrap(), 9);
+        assert_eq!(USE_RUN, "Use Run to change data.");
+        // Reads still run.
+        assert_eq!(db.query("SELECT count(*) FROM t").unwrap().rows.len(), 1);
+        assert_eq!(db.query("PRAGMA table_info(t)").unwrap().rows.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_target_swapped_for_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
+        let db = Database::open(&path).unwrap();
+        let victim = dir.path().join("victim.db");
+        std::fs::write(&victim, b"keep me").unwrap();
+
+        // Swapped for a link after it was made.
+        let dest = dir.path().join("export-1.db");
+        let made = create_private(&dest).unwrap();
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        assert!(db.backup_into(&dest, &made).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+
+        // Swapped for another plain file.
+        let dest = dir.path().join("export-2.db");
+        let made = create_private(&dest).unwrap();
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::copy(&victim, &dest).unwrap();
+        assert!(db.backup_into(&dest, &made).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep me");
+
+        // Untouched, it works, and leaves no journal behind.
+        let dest = dir.path().join("export-3.db");
+        let made = create_private(&dest).unwrap();
+        db.backup_into(&dest, &made).unwrap();
+        let mut journal = dest.as_os_str().to_owned();
+        journal.push("-journal");
+        assert!(!Path::new(&journal).exists());
+        assert!(db.snapshot_to(&dir.path().join("export-4.db")).unwrap() > 0);
     }
 
     #[test]
