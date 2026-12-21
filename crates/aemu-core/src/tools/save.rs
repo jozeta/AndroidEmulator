@@ -285,13 +285,26 @@ pub(crate) fn shared_storage(path: &str) -> bool {
     under && !app_owned(&parts)
 }
 
-/// Whether a path's `parts` pass through `Android/data` or `Android/obb`
-/// (any case): bind-mounted app folders on ext4, which stay root's.
+/// Whether a path's `parts` lie below `Android/data/` or `Android/obb/`
+/// (any case) right at a volume's root (`sdcard`, `storage/emulated/<n>`,
+/// `storage/self/primary`, `data/media/<n>`, `storage/<volume id>`):
+/// bind-mounted app folders on ext4, which stay root's. Never those folders
+/// themselves, nor an `Android/data` deeper down (fix round 2), as the
+/// device's guard reads it (`aemu_adb::root_shared_fn`).
 pub(crate) fn app_owned(parts: &[&str]) -> bool {
-    parts.windows(2).any(|w| {
-        matches!(w, [a, b] if a.eq_ignore_ascii_case("android")
-            && (b.eq_ignore_ascii_case("data") || b.eq_ignore_ascii_case("obb")))
-    })
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let volume_id =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let rest: &[&str] = match parts {
+        ["sdcard", rest @ ..] | ["storage", "self", "primary", rest @ ..] => rest,
+        ["storage", "emulated", n, rest @ ..] | ["data", "media", n, rest @ ..] if number(n) => {
+            rest
+        }
+        ["storage", v, rest @ ..] if *v != "emulated" && *v != "self" && volume_id(v) => rest,
+        _ => return false,
+    };
+    matches!(rest, [a, b, _, ..] if a.eq_ignore_ascii_case("android")
+        && (b.eq_ignore_ascii_case("data") || b.eq_ignore_ascii_case("obb")))
 }
 
 /// Whether only root can save `path` (the viewer's disabled reason), by the
@@ -2678,6 +2691,36 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         ] {
             assert!(!super::super::access::media_backing(p), "{p}");
         }
+    }
+
+    /// Fix round 2: `Android/data` and `Android/obb` count as root's only
+    /// right below a volume's root and only below the folder itself, as the
+    /// device's guard (`aemu_adb::root_shared_fn`) reads them.
+    #[test]
+    fn the_android_data_exemption_is_anchored_to_the_volume_root() {
+        for p in [
+            "/sdcard/Download/Android/data/x",
+            "/storage/emulated/0/Download/Android/data/x",
+            "/sdcard/Android/data",
+            "/storage/emulated/0/Android/DATA",
+            "/storage/emulated/0/Android/obb",
+            "/sdcard/a/Android/obb/b/c",
+        ] {
+            assert!(shared_storage(p), "{p}");
+        }
+        for p in [
+            "/sdcard/Android/data/pkg/f",
+            "/storage/emulated/0/Android/data/pkg",
+            "/storage/emulated/10/android/OBB/pkg/x",
+            "/storage/self/primary/Android/data/pkg/f",
+            "/storage/1234-ABCD/Android/data/pkg/f",
+        ] {
+            assert!(!shared_storage(p), "{p}");
+        }
+        let media = super::super::access::media_backing;
+        assert!(media("/data/media/0/Download/Android/data/x"));
+        assert!(media("/data/media/0/Android/data"));
+        assert!(!media("/data/media/0/Android/data/pkg/f"));
     }
 
     /// 75, 76 and 77 each have their own reason, none of them the unsafe

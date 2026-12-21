@@ -550,7 +550,8 @@ fn plain_answer(out: &str) -> Option<String> {
 
 /// The `case` patterns of the places below a user area's root, as the
 /// device-side scripts check a resolved path (mirroring [`protected_path`];
-/// no area root matches).
+/// no area root matches). Exported for the core's Upload scripts.
+#[macro_export]
 macro_rules! user_areas {
     () => {
         "/storage/emulated/[0-9]*/?*|/storage/self/primary/?*|/data/media/[0-9]*/?*|/data/local/tmp/?*|/data/data/?*/?*|/data/user/[0-9]*/?*/?*|/data/user_de/[0-9]*/?*/?*"
@@ -559,10 +560,15 @@ macro_rules! user_areas {
 
 /// The device-side guard that keeps root out of shared storage (fix round
 /// 1, I-1): the shell function `aemu_rs <resolved path>` succeeds when the
-/// script runs as root (uid 0) and the path is in shared storage
-/// (`/storage`, `/sdcard`, `/data/media`, `/mnt`), except in `Android/data`
-/// and `Android/obb` (any case), which stay root's (bind-mounted app folders
-/// on ext4). The file scripts call it on every resolved path they change, so
+/// path is in shared storage (`/storage`, `/sdcard`, `/data/media`, `/mnt`)
+/// and the script runs as root (uid 0), or its user can't be told (`id`
+/// fails or prints no number: fails closed). Exempt, and so root's, is only
+/// what lies below `Android/data/` or `Android/obb/` (any case) right at a
+/// volume's root: `/storage/emulated/<n>/`, `/storage/self/primary/`,
+/// `/sdcard/`, `/data/media/<n>/` or `/storage/<volume id>/`
+/// (bind-mounted app folders on ext4); never those folders themselves, nor
+/// an `Android/data` deeper down (fix round 2). The file scripts call it on
+/// every resolved path they change, so
 /// a link from app data or `/data/local/tmp` into shared storage, or a
 /// `/data/media/<n>` path, is refused with exit 73
 /// ([`AdbError::SharedStorageAsRoot`]): shared storage is changed only as
@@ -571,7 +577,7 @@ macro_rules! user_areas {
 #[macro_export]
 macro_rules! root_shared_fn {
     () => {
-        r#"aemu_rs() { [ "$(id -u)" = 0 ] || return 1; case "$1" in /storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*) ;; *) return 1;; esac; l=$(printf '%s/' "$1" | tr 'A-Z' 'a-z'); case "$l" in */android/data/*|*/android/obb/*) return 1;; esac; return 0; }
+        r#"aemu_rs() { case "$1" in /storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*) ;; *) return 1;; esac; u=$(id -u) || return 0; case "$u" in 0) ;; ""|*[!0-9]*) return 0;; *) return 1;; esac; case "$1" in /storage/emulated/*) k=n; r=${1#/storage/emulated/};; /storage/self/primary/*) k=n; r=0/${1#/storage/self/primary/};; /sdcard/*) k=n; r=0/${1#/sdcard/};; /data/media/*) k=n; r=${1#/data/media/};; /storage/*) k=v; r=${1#/storage/};; *) return 0;; esac; case "$r" in */*) ;; *) return 0;; esac; v=${r%%/*}; case "$k$v" in n|v|n*[!0-9]*|v*[!0-9A-Fa-f-]*) return 0;; esac; l=$(printf '%s' "${r#*/}" | tr 'A-Z' 'a-z') || return 0; case "$l" in android/data/?*|android/obb/?*) return 1;; esac; return 0; }
 "#
     };
 }
@@ -5147,7 +5153,7 @@ exec("/bin/$name", @out) or die "exec: $!\n";
     // ---- Fix round 1, I-1: root never changes shared storage ----
 
     /// The root check of the device-side shared-storage guard.
-    const ROOT_CHECK: &str = r#"[ "$(id -u)" = 0 ]"#;
+    const ROOT_CHECK: &str = r#"u=$(id -u)"#;
     /// The guard's list of shared-storage places, as the device sees them.
     const SHARED_LIST: &str = "/storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*";
 
@@ -5165,8 +5171,9 @@ exec("/bin/$name", @out) or die "exec: $!\n";
             "the shared list is in the script"
         );
         script
-            .replace(ROOT_CHECK, "true")
+            .replace(ROOT_CHECK, "u=0")
             .replace(SHARED_LIST, &format!("{}/shared/*", root.display()))
+            .replace("/storage/emulated/", &format!("{}/shared/", root.display()))
     }
 
     /// A user area with `shared/0/a.txt`, `shared/0/Android/data/x` and
@@ -5254,5 +5261,75 @@ exec("/bin/$name", @out) or die "exec: $!\n";
             err.to_string(),
             "shared storage is changed only as the shell user, so nothing was changed"
         );
+    }
+
+    // ---- Fix round 2: the guard's exemption is anchored, and it fails closed ----
+
+    /// Runs only the guard `aemu_rs <path>` with a stand-in `id` (`id_body`
+    /// its shell text): "refuse" when it refuses root, else "allow".
+    fn guard_says(id_body: &str, path: &str) -> String {
+        let (_t, root) = real_tmp();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let id = bin.join("id");
+        std::fs::write(&id, format!("#!/bin/sh\n{id_body}\n")).expect("id");
+        std::fs::set_permissions(&id, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("mode");
+        let script = format!(
+            "{}aemu_rs \"$1\" && echo refuse || echo allow",
+            root_shared_fn!()
+        );
+        let path_var = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script, "sh", path])
+            .env("PATH", path_var)
+            .output()
+            .expect("sh");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// `Android/data` and `Android/obb` stay root's only right below a
+    /// volume's root, and only below the folder itself: a deep
+    /// `Download/Android/data/x`, or `Android/data` itself, is refused.
+    #[test]
+    fn the_android_data_exemption_is_anchored_to_the_volume_root() {
+        for refused in [
+            "/sdcard/Download/Android/data/x",
+            "/storage/emulated/0/Download/Android/data/x",
+            "/storage/emulated/0/a/b/android/OBB/x",
+            "/sdcard/Android/data",
+            "/storage/emulated/0/Android/DATA",
+            "/storage/emulated/0/Android/obb",
+            "/data/media/0/Android/data",
+            "/data/media/0/Download/Android/data/x",
+            "/storage/emulated/0/a.txt",
+            "/mnt/user/0/emulated/0/Android/data/pkg/f",
+        ] {
+            assert_eq!(guard_says("echo 0", refused), "refuse", "{refused}");
+        }
+        for allowed in [
+            "/sdcard/Android/data/pkg/f",
+            "/storage/emulated/0/Android/data/pkg",
+            "/storage/emulated/10/android/OBB/pkg/x",
+            "/storage/self/primary/Android/data/pkg/f",
+            "/data/media/0/Android/data/pkg/f",
+            "/storage/1234-ABCD/Android/data/pkg/f",
+            "/data/local/tmp/x",
+            "/data/data/com.x/files/f",
+        ] {
+            assert_eq!(guard_says("echo 0", allowed), "allow", "{allowed}");
+        }
+    }
+
+    /// The guard refuses shared storage when the user id can't be told (`id`
+    /// fails or prints nothing); the shell user is never refused.
+    #[test]
+    fn the_guard_fails_closed_when_the_user_is_unknown() {
+        let shared = "/storage/emulated/0/a.txt";
+        assert_eq!(guard_says("exit 1", shared), "refuse");
+        assert_eq!(guard_says("exit 0", shared), "refuse");
+        assert_eq!(guard_says("echo x", shared), "refuse");
+        assert_eq!(guard_says("echo 2000", shared), "allow");
+        assert_eq!(guard_says("exit 1", "/data/local/tmp/x"), "allow");
     }
 }
