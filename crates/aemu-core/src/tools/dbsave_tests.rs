@@ -64,8 +64,9 @@ printf '%s %s' "$c" "$m""#,
             c = pop("c", &format!("{d}/codes"), "0"),
         )),
         AdbRule::ok("*\"no 80\"*", "").then(&format!(
-            r#"{m}; {s}; {p}; k=${{s#*aemu-edit-}}; k=${{k%/f}}
-cp '{d}/staged/'"$k" '{dev}/'"${{p##*/}}"; printf '0 %s' "$m""#,
+            r#"{m}; {s}; {p}; {c}; k=${{s#*aemu-edit-}}; k=${{k%/f}}
+if [ "$c" = 0 ]; then cp '{d}/staged/'"$k" '{dev}/'"${{p##*/}}"; fi; printf '%s %s' "$c" "$m""#,
+            c = pop("c", &format!("{d}/create-codes"), "0"),
             m = arg("m", 2),
             s = arg("s", 4),
             p = arg("p", 5),
@@ -271,6 +272,7 @@ impl Setup {
 const FAST: SaveTimes = SaveTimes {
     stable_gap: std::time::Duration::from_millis(200),
     stable_limit: std::time::Duration::from_secs(3),
+    stage_cap: SAVE_TIMES.stage_cap,
 };
 
 fn plenty(_: &Path) -> std::io::Result<u64> {
@@ -1123,6 +1125,7 @@ async fn a_write_that_never_settles_restores_nothing() {
     let times = SaveTimes {
         stable_gap: std::time::Duration::from_millis(200),
         stable_limit: std::time::Duration::from_secs(1),
+        ..FAST
     };
     let u = s.save_timed(s.request(base(OLD, None)), &times).await;
     let (e, outcome) = failed(&u);
@@ -1212,6 +1215,10 @@ impl Setup {
     }
 
     async fn restore(&self, id: &BackupId) -> ToolUpdate {
+        self.restore_timed(id, &FAST).await
+    }
+
+    async fn restore_timed(&self, id: &BackupId, times: &SaveTimes) -> ToolUpdate {
         let copies = [self.copy.clone()];
         let req = DbRestoreRequest {
             path: REMOTE.to_owned(),
@@ -1219,7 +1226,7 @@ impl Setup {
             pinned: vec![],
             request: 7,
         };
-        restore_database_on(&self.t, &self.store, &self.dev_id, req, &copies, &FAST).await
+        restore_database_on(&self.t, &self.store, &self.dev_id, req, &copies, times).await
     }
 
     /// This device's backups folder.
@@ -1575,4 +1582,154 @@ fn debug_of_restore_request_shows_lengths() {
     let text = format!("{req:?}");
     assert!(!text.contains("secret"), "{text}");
     assert!(text.contains("path_len"), "{text}");
+}
+
+// ---- Fix round 1 (T8 review) ----
+
+/// [`FAST`] with a staging cap of `cap` bytes.
+fn capped(cap: u64) -> SaveTimes {
+    SaveTimes {
+        stage_cap: cap,
+        ..FAST
+    }
+}
+
+/// I1: a device part too large to stage could never be written back, so
+/// the restore stops with nothing written once the backup shows it.
+#[tokio::test]
+async fn restore_refuses_when_current_parts_exceed_the_staging_cap() {
+    assert_eq!(SAVE_TIMES.stage_cap, crate::tools::DB_COPY_CAP);
+    // The main file (28 bytes) over a 20-byte cap.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    let u = s.restore_timed(&rec.id, &capped(20)).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, TOO_LARGE_TO_RESTORE);
+    assert_eq!(
+        TOO_LARGE_TO_RESTORE,
+        "This database is too large to restore safely."
+    );
+    let k = s.kinds();
+    assert!(!k.contains(&"push") && !k.contains(&"write"), "{k:?}");
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    // A -wal over the cap, the same.
+    let s = Setup::new(OLD, Some(&[b'w'; 64]));
+    let rec = s.record(&[(DbPart::Main, NEW)]);
+    let u = s.restore_timed(&rec.id, &capped(40)).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, TOO_LARGE_TO_RESTORE);
+    assert!(!e.next_step.contains("Restore…"));
+    assert!(!s.kinds().contains(&"write"));
+    assert_eq!(s.device("a.db-wal").unwrap(), [b'w'; 64]);
+}
+
+/// I1 in the save: the device's state it would write back must fit too.
+#[tokio::test]
+async fn save_refuses_when_current_parts_exceed_the_staging_cap() {
+    let s = Setup::new(OLD, Some(&[b'w'; 64]));
+    let mut req = s.request(base(OLD, None));
+    req.overwrite_changed = true;
+    let u = s.save_timed(req, &capped(40)).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, TOO_LARGE_TO_SAVE);
+    assert_eq!(
+        TOO_LARGE_TO_SAVE,
+        "This database is too large to save safely."
+    );
+    let k = s.kinds();
+    assert!(!k.contains(&"push") && !k.contains(&"write"), "{k:?}");
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+}
+
+/// I1: a chosen record too large to stage is refused before the device.
+#[tokio::test]
+async fn a_record_over_the_staging_cap_is_refused_before_the_device() {
+    let s = Setup::new(OLD, None);
+    let rec = s.record(&[(DbPart::Main, NEW)]);
+    let u = s.restore_timed(&rec.id, &capped(20)).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, TOO_LARGE_TO_RESTORE);
+    assert!(s.kinds().is_empty(), "{:?}", s.kinds());
+}
+
+/// M3: a refused restore names the restore, never the save.
+#[tokio::test]
+async fn restore_refusals_name_the_restore() {
+    for (code, says) in [("78", "restore again"), ("75", "then restore")] {
+        let s = Setup::new(NEW, None);
+        let rec = s.record(&[(DbPart::Main, OLD)]);
+        s.set("codes", &format!("{code}\n"));
+        let u = s.restore(&rec.id).await;
+        let (e, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched);
+        assert!(e.next_step.contains(says), "{code}: {e:?}");
+        assert!(!e.next_step.contains("save"), "{code}: {e:?}");
+    }
+    // The save keeps its own word.
+    let s = Setup::new(OLD, None);
+    s.set("codes", "78\n");
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (e, _) = failed(&u);
+    assert!(e.next_step.contains("save again"), "{e:?}");
+}
+
+/// M2: a write-back whose record is gone says so, never "use Restore…".
+#[tokio::test]
+async fn a_gone_backup_is_not_offered_for_restore() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    for ext in ["bak", "json"] {
+        std::fs::remove_file(s.backup_dir().join(format!("{}.{ext}", rec.id.as_str()))).unwrap();
+    }
+    let owner = DbOwner {
+        package: "com.x".into(),
+        user: 0,
+    };
+    let back = restore_backup(
+        &s.t,
+        &DataAccess::Root,
+        &owner,
+        10123,
+        REMOTE,
+        &s.store,
+        &s.dev_id,
+        &rec,
+    )
+    .await;
+    assert_eq!(back.outcome, DbSaveOutcome::RestoreFailed);
+    assert!(back.gone);
+    assert_eq!(back.text(DbSaveOutcome::text), Some(BACKUP_GONE));
+    assert_eq!(
+        BACKUP_GONE,
+        "The backup of the database as it was before is gone from this computer, so it couldn't be written back."
+    );
+    assert!(s.kinds().is_empty());
+}
+
+/// M7: code 81 on the main file, and a failed -wal, both put back what was
+/// there.
+#[tokio::test]
+async fn a_restore_left_with_mismatched_parts_writes_the_state_before_back() {
+    let s = Setup::new(NEW, Some(b"new frames"));
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    s.set("codes", "81\n");
+    let u = s.restore(&rec.id).await;
+    let (_, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert_eq!(s.device("a.db-wal").unwrap(), b"new frames");
+    // The main file written, its -wal refused.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+    s.set("create-codes", "72\n");
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(e.next_step, RESTORE_UNDONE_CHECKED);
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert!(s.device("a.db-wal").is_none());
 }

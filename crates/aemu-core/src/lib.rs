@@ -255,6 +255,7 @@ pub use tools::{
     SEARCH_STOPPED, SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime,
     keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
 };
+pub use tools::{BACKUP_GONE, TOO_LARGE_TO_RESTORE, TOO_LARGE_TO_SAVE};
 pub use tools::{
     CHECK_AGAIN, DATABASE_BACKUP_ELSEWHERE, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome,
     DbSaveRequest, EDIT_NEEDS_ROOT, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED, NO_OWNER,

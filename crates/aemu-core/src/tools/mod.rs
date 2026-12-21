@@ -28,6 +28,7 @@ pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copi
 pub use dbowner::{
     DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
 };
+pub use dbsave::{BACKUP_GONE, TOO_LARGE_TO_RESTORE, TOO_LARGE_TO_SAVE};
 pub use dbsave::{
     CHECK_AGAIN, DbSaveOutcome, DbSaveRequest, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED,
     RESTORE_FAILED, RESTORE_MAYBE_CHECKED, RESTORE_MAYBE_UNCHECKED, RESTORE_NOT_UNDONE,
@@ -1134,6 +1135,13 @@ pub enum ToolUpdate {
     /// the edit copy's `base/` couldn't be made the new baseline: the copy
     /// should be closed and opened again (a Discard would bring back the
     /// state before this save).
+    ///
+    /// As the answer of `RestoreDatabase`, `baseline` is the device's
+    /// state after the restore (it may name a `-wal` and a `-journal`) and
+    /// `baseline_kept` is always false: it describes the device only and
+    /// must never become an open edit copy's baseline (a later Save would
+    /// then overwrite the restored state without a conflict); an open
+    /// copy of that database is to be opened again.
     DatabaseSaved {
         path: String,
         request: u64,
@@ -1155,8 +1163,10 @@ pub enum ToolUpdate {
         request: u64,
         changed: Vec<crate::DbPart>,
     },
-    /// `SaveDatabase` `request` failed; `outcome` says what the device
-    /// holds now (untouched, the backup written back, or neither).
+    /// `SaveDatabase` (or `RestoreDatabase`) `request` failed; `outcome`
+    /// says what the device holds now (untouched, the backup written back,
+    /// or neither). A backup may have been taken (and older ones pruned)
+    /// even when nothing was written: list the backups again after it.
     DatabaseSaveFailed {
         path: String,
         request: u64,

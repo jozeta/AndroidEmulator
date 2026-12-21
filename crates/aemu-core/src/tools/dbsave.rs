@@ -49,7 +49,7 @@
 #![deny(clippy::indexing_slicing)]
 
 use super::access::DataAccess;
-use super::dbcopy::{CopyRef, FreeSpace, beside, copy_owner_only};
+use super::dbcopy::{CopyRef, DB_COPY_CAP, FreeSpace, beside, copy_owner_only};
 use super::dbowner::{
     DbHashes, DbOwner, app_uid, check_owner, db_edit_block, db_owner, resolve_owned,
     running_or_error, stop_owner,
@@ -210,18 +210,50 @@ pub const SAVE_RUNNING: &str = "Wait for the save to finish.";
 const SAVE_CANCELLED: &str = "The database was closed before it was written; nothing was written.";
 
 /// How long a save waits for a file whose write didn't answer: two hashes
-/// `stable_gap` apart must agree, within `stable_limit`.
+/// `stable_gap` apart must agree, within `stable_limit`; and the largest
+/// file that can be staged (`stage_cap`), which every part a save or
+/// restore may have to write back must fit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SaveTimes {
     pub stable_gap: Duration,
     pub stable_limit: Duration,
+    pub stage_cap: u64,
 }
 
 /// [`SaveTimes`] on a device.
 pub(crate) const SAVE_TIMES: SaveTimes = SaveTimes {
     stable_gap: Duration::from_secs(5),
     stable_limit: Duration::from_secs(60),
+    stage_cap: DB_COPY_CAP,
 };
+
+/// Said when a part of the device's database (or of the chosen backup) is
+/// larger than can be staged: what was there could never be written back.
+pub const TOO_LARGE_TO_RESTORE: &str = "This database is too large to restore safely.";
+/// The same for a save.
+pub const TOO_LARGE_TO_SAVE: &str = "This database is too large to save safely.";
+/// Said when the backup to write back is no longer on this computer.
+pub const BACKUP_GONE: &str = "The backup of the database as it was before is gone from this computer, so it couldn't be written back.";
+
+/// What writing a backup back after a failed write gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteBack {
+    pub outcome: DbSaveOutcome,
+    /// The backup was gone before it could be read: it isn't kept either.
+    pub gone: bool,
+}
+
+impl WriteBack {
+    /// What the dialog says: [`BACKUP_GONE`] when the backup is gone, else
+    /// `text` of the outcome (the save's or the restore's wording).
+    pub fn text(&self, text: fn(&DbSaveOutcome) -> Option<&'static str>) -> Option<&'static str> {
+        if self.gone {
+            Some(BACKUP_GONE)
+        } else {
+            text(&self.outcome)
+        }
+    }
+}
 
 /// What the Save dialog says after `DatabaseSaved`.
 pub fn saved_text(app: &str) -> String {
@@ -688,28 +720,29 @@ async fn remove_staged(staged: Vec<Staged>) {
     }
 }
 
-/// What a write code that wrote nothing means for the user.
-fn untouched_reason(code: &str) -> Option<&'static str> {
+/// What a write code that wrote nothing means for the user; `verb` names
+/// the action ("save" or "restore").
+fn untouched_reason(code: &str, verb: &str) -> Option<String> {
     Some(match code {
-        "70" => "The database became a link since it was checked; nothing was written through it.",
-        "71" => "The database is no longer a regular file; nothing was written.",
-        "73" => "The copy on the device couldn't be read back. Nothing was changed; try again.",
-        "74" => "The folder can be changed by other apps; saving as root here isn't safe",
-        "75" => {
-            "A folder on the database's path changed while saving; nothing was written. Open it again, then save."
+        "70" => {
+            "The database became a link since it was checked; nothing was written through it."
+                .to_owned()
         }
-        "76" => {
-            "The folder's owner or permissions couldn't be read on the device, so nothing was written. Try again in a moment."
+        "71" => "The database is no longer a regular file; nothing was written.".to_owned(),
+        "73" => {
+            "The copy on the device couldn't be read back. Nothing was changed; try again."
+                .to_owned()
         }
-        "77" => {
-            "The database or its folder belongs to another user than its app, so it can't be saved safely; nothing was written."
-        }
-        "78" => {
-            "The app was running when the database was to be written, so nothing was written. Close it and save again."
-        }
-        "79" => {
-            "The database's -wal, -shm or -journal isn't a regular file, so it can't be removed; nothing was changed."
-        }
+        "74" => "The folder can be changed by other apps; writing as root here isn't safe".to_owned(),
+        "75" => format!(
+            "A folder on the database's path changed while it was written; nothing was written. Open it again, then {verb}."
+        ),
+        "76" => "The folder's owner or permissions couldn't be read on the device, so nothing was written. Try again in a moment.".to_owned(),
+        "77" => "The database or its folder belongs to another user than its app, so it can't be written safely; nothing was written.".to_owned(),
+        "78" => format!(
+            "The app was running when the database was to be written, so nothing was written. Close it and {verb} again."
+        ),
+        "79" => "The database's -wal, -shm or -journal isn't a regular file, so it can't be removed; nothing was changed.".to_owned(),
         _ => return None,
     })
 }
@@ -820,11 +853,13 @@ pub(crate) async fn write_parts(
                 ));
             }
             Some(c) => {
+                // Writing a backup back is a restore (the save's own
+                // write-back drops this reason).
                 let nothing = (*part == DbPart::Main)
-                    .then(|| untouched_reason(c))
+                    .then(|| untouched_reason(c, "restore"))
                     .flatten();
                 written = Err(match nothing {
-                    Some(reason) => fail(reason, format!("code {c}"), PartsLeft::Untouched),
+                    Some(reason) => fail(&reason, format!("code {c}"), PartsLeft::Untouched),
                     None => fail(
                         "The backup couldn't be written on the device.",
                         format!("code {c}"),
@@ -996,6 +1031,12 @@ pub(crate) async fn save_database_on(
             "",
         );
     }
+    // Held for the rest of the save (another save's prune can't take it),
+    // and it must be one that can be written back.
+    let _held = store.hold(&backup.id);
+    if !fits_staging(&backup, times) {
+        return a.refused(TOO_LARGE_TO_SAVE, "");
+    }
 
     // Staged and checked.
     if cancelled() {
@@ -1053,20 +1094,14 @@ pub(crate) async fn save_database_on(
                 DbSaveOutcome::WriteUncertain { restored: None },
             );
         }
-        let outcome = match restore_backup(
-            t, &access, &owner, uid, &resolved, store, device, &backup,
-        )
-        .await
-        {
-            DbSaveOutcome::Restored { verified } => DbSaveOutcome::WriteUncertain {
-                restored: Some(verified),
-            },
-            other => other,
-        };
+        let back = uncertain(
+            restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await,
+        );
+        let outcome = back.outcome;
         return a.failed(
             uerr(
                 a.title(),
-                outcome.text().unwrap_or_default(),
+                back.text(DbSaveOutcome::text).unwrap_or_default(),
                 "The device didn't answer the write.",
             ),
             outcome,
@@ -1081,8 +1116,8 @@ pub(crate) async fn save_database_on(
                 "The database couldn't be checked after the write: {details}"
             )),
         },
-        Some(c) => match untouched_reason(c) {
-            Some(reason) => return a.refused(reason, ""),
+        Some(c) => match untouched_reason(c, a.verb) {
+            Some(reason) => return a.refused(&reason, ""),
             None if c == "72" => Some(
                 "Writing the database stopped part-way (the device may be out of space)."
                     .to_owned(),
@@ -1120,11 +1155,29 @@ pub(crate) async fn save_database_on(
     };
 
     // The write failed or can't be told: the backup goes back.
-    let outcome = restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await;
+    let back = restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await;
     a.failed(
-        uerr(a.title(), outcome.text().unwrap_or_default(), cause),
-        outcome,
+        uerr(
+            a.title(),
+            back.text(DbSaveOutcome::text).unwrap_or_default(),
+            cause,
+        ),
+        back.outcome,
     )
+}
+
+/// A write-back after a write whose answer never came: "may have been
+/// written" with whether the write-back was checked.
+fn uncertain(back: WriteBack) -> WriteBack {
+    match back.outcome {
+        DbSaveOutcome::Restored { verified } => WriteBack {
+            outcome: DbSaveOutcome::WriteUncertain {
+                restored: Some(verified),
+            },
+            ..back
+        },
+        _ => back,
+    }
 }
 
 /// Why Restore in the Database view refuses a text backup.
@@ -1194,8 +1247,16 @@ impl fmt::Debug for DbRestoreRequest {
     }
 }
 
+/// Whether every part of `backup` can be staged (`times.stage_cap`), so
+/// that it can be written back.
+fn fits_staging(backup: &BackupInfo, times: &SaveTimes) -> bool {
+    backup.parts.iter().all(|p| p.size <= times.stage_cap)
+}
+
 /// Why a record can't be restored here.
 enum RecordError {
+    /// A part is larger than can be staged.
+    TooLarge,
     /// Not a backup of that path on that device (any more).
     Gone,
     /// A text backup.
@@ -1207,16 +1268,20 @@ enum RecordError {
 
 /// Record `id`'s parts, main first, each checked against its sidecar
 /// (`read_database`): only a database record of `path` on `device` whose
-/// parts make one database. Blocking.
+/// parts make one database, each no larger than `times.stage_cap`.
+/// Blocking.
 fn read_record(
     store: &BackupStore,
     device: &str,
     path: &str,
     id: &BackupId,
+    times: &SaveTimes,
 ) -> Result<Vec<(DbPart, PathBuf, String)>, RecordError> {
     match store.list(device, path).iter().find(|b| b.id == *id) {
         None => return Err(RecordError::Gone),
         Some(b) if !b.is_database() => return Err(RecordError::Text),
+        // `read_database` checks each part's size against the same sidecar.
+        Some(b) if !fits_staging(b, times) => return Err(RecordError::TooLarge),
         Some(_) => {}
     }
     let parts = store
@@ -1337,7 +1402,8 @@ pub(crate) async fn restore_database_on(
             req.path.clone(),
             req.id.clone(),
         );
-        tokio::task::spawn_blocking(move || read_record(&s, &d, &p, &id))
+        let times = *times;
+        tokio::task::spawn_blocking(move || read_record(&s, &d, &p, &id, &times))
             .await
             .unwrap_or_else(|_| {
                 Err(RecordError::Damaged(std::io::Error::other(
@@ -1354,6 +1420,7 @@ pub(crate) async fn restore_database_on(
             );
         }
         Err(RecordError::Text) => return a.refused(TEXT_BACKUP_ELSEWHERE, ""),
+        Err(RecordError::TooLarge) => return a.refused(TOO_LARGE_TO_RESTORE, ""),
         Err(RecordError::Damaged(e)) => {
             return a.refused(
                 "That backup couldn't be read or doesn't match its record, so nothing was written. Choose another backup of this database.",
@@ -1428,11 +1495,17 @@ pub(crate) async fn restore_database_on(
         Ok(b) => b,
         Err(e) => return a.failed(e, DbSaveOutcome::Untouched),
     };
+    // Held for the rest of the restore: it is what goes back on a failure.
+    let _before = store.hold(&backup.id);
     if !backup_matches(&backup, &state) {
         return a.refused(
             "The database changed on the device while it was backed up, so nothing was written. Try again.",
             "",
         );
+    }
+    // What was there must be one that can be written back.
+    if !fits_staging(&backup, times) {
+        return a.refused(TOO_LARGE_TO_RESTORE, "");
     }
 
     // The app must still be stopped.
@@ -1478,23 +1551,27 @@ pub(crate) async fn restore_database_on(
     };
 
     // The write failed or can't be told: what was there goes back.
-    let outcome = if left == PartsLeft::NoAnswer {
+    let back = if left == PartsLeft::NoAnswer {
         if wait_until_stable(t, &access, &resolved, times).await {
-            match restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await {
-                DbSaveOutcome::Restored { verified } => DbSaveOutcome::WriteUncertain {
-                    restored: Some(verified),
-                },
-                other => other,
-            }
+            uncertain(
+                restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await,
+            )
         } else {
-            DbSaveOutcome::WriteUncertain { restored: None }
+            WriteBack {
+                outcome: DbSaveOutcome::WriteUncertain { restored: None },
+                gone: false,
+            }
         }
     } else {
         restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await
     };
     a.failed(
-        uerr(a.title(), outcome.restore_text().unwrap_or_default(), cause),
-        outcome,
+        uerr(
+            a.title(),
+            back.text(DbSaveOutcome::restore_text).unwrap_or_default(),
+            cause,
+        ),
+        back.outcome,
     )
 }
 
@@ -1570,23 +1647,35 @@ async fn restore_backup(
     store: &BackupStore,
     device: &str,
     backup: &BackupInfo,
-) -> DbSaveOutcome {
+) -> WriteBack {
     // Held: another save's backup may prune while this one is written.
     let _held = store.hold(&backup.id);
+    // `Err(true)`: the record is gone (no file, or no longer listed).
     let parts = {
-        let (s, d, id) = (store.clone(), device.to_owned(), backup.id.clone());
-        tokio::task::spawn_blocking(move || s.read_database(&d, &id))
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::other("the read stopped")))
+        let (s, d, id, p) = (
+            store.clone(),
+            device.to_owned(),
+            backup.id.clone(),
+            backup.path.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            s.read_database(&d, &id).map_err(|e| {
+                e.kind() == std::io::ErrorKind::NotFound
+                    || !s.list(&d, &p).iter().any(|b| b.id == id)
+            })
+        })
+        .await
+        .unwrap_or(Err(false))
     };
-    match parts {
+    let (outcome, gone) = match parts {
         Ok(parts) => match write_parts(t, access, owner, uid, resolved, &parts).await {
-            Ok(PartsCheck::Verified) => DbSaveOutcome::Restored { verified: true },
-            Ok(PartsCheck::Unchecked(_)) => DbSaveOutcome::Restored { verified: false },
-            Err(_) => DbSaveOutcome::RestoreFailed,
+            Ok(PartsCheck::Verified) => (DbSaveOutcome::Restored { verified: true }, false),
+            Ok(PartsCheck::Unchecked(_)) => (DbSaveOutcome::Restored { verified: false }, false),
+            Err(_) => (DbSaveOutcome::RestoreFailed, false),
         },
-        Err(_) => DbSaveOutcome::RestoreFailed,
-    }
+        Err(gone) => (DbSaveOutcome::RestoreFailed, gone),
+    };
+    WriteBack { outcome, gone }
 }
 
 /// The slot of the resolved file (a prefix keeps it apart from the
