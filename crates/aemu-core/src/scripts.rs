@@ -614,8 +614,23 @@ fn run(
             store
                 .rename(&from, &to)
                 .map_err(|e| refused("Couldn't rename the script", &e))?;
-            // The facts under the new name, for the pane that asked.
-            store.load(&to).ok().map(|(_, facts)| facts)
+            // Every window follows the new name (fix round 1, m-1).
+            core.emit(Event::ScriptRenamed {
+                from,
+                to: to.clone(),
+            });
+            // The facts under the new name, for the pane that asked; the
+            // request is always answered, a failed read back too (m-2).
+            match store.load(&to) {
+                Ok((_, facts)) => Some(facts),
+                Err(e) => {
+                    // The list still shows the new name.
+                    if let Ok(list) = store.list() {
+                        core.emit(Event::Scripts(list));
+                    }
+                    return Err(refused("Renamed the script, but couldn't read it back", &e));
+                }
+            }
         }
         ScriptCommand::Delete(name) => {
             store

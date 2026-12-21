@@ -161,6 +161,8 @@ struct RenameDialog {
     text: String,
     /// Why the store refused the last try (our words), until the next.
     failed: Option<String>,
+    /// The field takes the keyboard at its next draw (when it opens).
+    focus: bool,
 }
 
 /// What the tab knows when the section draws.
@@ -337,6 +339,7 @@ impl ScriptsPane {
                 text: name.clone(),
                 from: name,
                 failed: None,
+                focus: true,
             });
             return;
         }
@@ -424,6 +427,16 @@ impl ScriptsPane {
                 }
             }
             Event::ScriptDone { request, result } => self.on_done(*request, result),
+            // Every window follows a rename (fix round 1, m-1); the asking
+            // one's dialog closes, its request still waits for its answer.
+            Event::ScriptRenamed { from, to } => {
+                self.follow_rename(from, to);
+                if self.rename.as_ref().is_some_and(|d| d.from == *from)
+                    && self.renaming.as_ref().is_some_and(|(_, f)| f == from)
+                {
+                    self.rename = None;
+                }
+            }
             _ => {}
         }
     }
@@ -447,6 +460,8 @@ impl ScriptsPane {
     /// the wait and says why.
     fn on_done(&mut self, request: u64, result: &Result<ScriptInfo, aemu_core::UserError>) {
         if let Some((_, from)) = self.renaming.take_if(|(r, _)| *r == request) {
+            // Always the end of the wait (m-2): a rename that worked but
+            // couldn't be read back answers with its reason too.
             match result {
                 Ok(info) => {
                     self.follow_rename(&from, &info.name);
@@ -772,7 +787,7 @@ impl ScriptsPane {
         let Some(mut d) = self.rename.take() else {
             return;
         };
-        let problem = self.rename_problem(&d.from, &d.text);
+        let mut problem = None;
         let mut close = false;
         let mut send = false;
         let response = Modal::new(Id::unique(("frida-rename", cx.device))).show(ui.ctx(), |ui| {
@@ -786,7 +801,13 @@ impl ScriptsPane {
                     .char_limit(NAME_CHARS)
                     .desired_width(f32::INFINITY),
             );
+            if std::mem::take(&mut d.focus) {
+                field.request_focus();
+            }
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // Checked after the field ran: the name as typed in this frame
+            // (fix round 1, m-6).
+            problem = self.rename_problem(&d.from, &d.text);
             muted(ui, "Lowercase letters, digits and hyphens, at most 48.");
             if let Some(why) = problem {
                 warn(ui, why);
@@ -1535,6 +1556,86 @@ mod tests {
                 .iter()
                 .any(|t| t == "Show file, Rename and Delete need a saved script."),
             "{shown:?}"
+        );
+    }
+
+    /// Fix round 1, m-1: a window that didn't ask follows a rename too
+    /// (its editor, and so its saved choice).
+    #[test]
+    fn another_window_follows_a_rename() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.pane.on_event(&Event::ScriptRenamed {
+            from: "probe".into(),
+            to: "probe-2".into(),
+        });
+        assert_eq!(b.pane.selected_name().as_deref(), Some("probe-2"));
+        // Its next Save goes to the new name, never the old one again.
+        b.pane.open.as_mut().unwrap().dirty = true;
+        let out = b.click(SAVE_LABEL);
+        assert!(
+            matches!(scripts(&out).as_slice(), [ScriptCommand::Save { name, .. }] if name == "probe-2"),
+            "{out:?}"
+        );
+    }
+
+    /// Fix round 1, m-2: a rename that worked but couldn't be read back
+    /// ends the wait: the window follows the broadcast, says why, and
+    /// Rename can be used again.
+    #[test]
+    fn a_rename_answered_with_an_error_after_it_worked_ends_the_wait() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.click(RENAME_LABEL);
+        type_new_name(&mut b, "probe-2");
+        let out = b.click(RENAME_CONFIRM);
+        b.pane.on_event(&Event::ScriptRenamed {
+            from: "probe".into(),
+            to: "probe-2".into(),
+        });
+        b.pane.on_event(&Event::ScriptDone {
+            request: request(&out),
+            result: Err(aemu_core::UserError {
+                title: "Renamed the script, but couldn't read it back".into(),
+                next_step: "A script is at most 256 KiB.".into(),
+                details: String::new(),
+            }),
+        });
+        assert!(b.pane.renaming.is_none(), "not waiting any more");
+        assert_eq!(b.pane.selected_name().as_deref(), Some("probe-2"));
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with("Renamed the script, but couldn't read it back")),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|t| t == RENAMING), "{shown:?}");
+    }
+
+    /// Fix round 1, m-6: the dialog checks the name typed in this frame:
+    /// typing and Enter in one pass sends the new name (the field has the
+    /// keyboard when the dialog opens).
+    #[test]
+    fn the_rename_dialog_checks_the_name_typed_this_frame() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.click(RENAME_LABEL);
+        b.pass(vec![]);
+        let (out, _) = b.pass(vec![
+            egui::Event::Text("-2".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(
+            matches!(scripts(&out).as_slice(), [ScriptCommand::Rename { from, to }]
+                if from == "probe" && to.contains("-2") && to != "probe"),
+            "{out:?}"
         );
     }
 }

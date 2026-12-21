@@ -423,3 +423,64 @@ fn a_requested_rename_answers_with_the_new_name_or_why_not() {
     assert_eq!(e.title, "Couldn't rename the script");
     assert_eq!(e.next_step, "A script with that name exists already.");
 }
+
+/// Fix round 1, m-1: a rename is said to every window
+/// (`Event::ScriptRenamed`), so each follows it, not only the one that
+/// asked.
+#[test]
+fn a_rename_is_broadcast_to_every_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = aemu_platform::AppPaths::from_root(tmp.path().join("data"));
+    let (core, events) = crate::test_core(paths);
+    let store = ScriptStore::new(core.paths.scripts.clone());
+    store.save("probe", "x();").unwrap();
+    run(
+        &core,
+        &store,
+        ScriptCommand::Rename {
+            from: "probe".into(),
+            to: "probe-2".into(),
+        },
+    )
+    .unwrap();
+    let seen: Vec<Event> = events.try_iter().collect();
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, Event::ScriptRenamed { from, to }
+            if from == "probe" && to == "probe-2")),
+        "{seen:?}"
+    );
+}
+
+/// Fix round 1, m-2: a rename that worked but whose script can't be read
+/// back still answers its request (an `Err` with the reason), after the
+/// broadcast, so the asking window never waits forever.
+#[test]
+fn a_rename_whose_read_back_fails_still_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = aemu_platform::AppPaths::from_root(tmp.path().join("data"));
+    let (core, events) = crate::test_core(paths);
+    let store = ScriptStore::new(core.paths.scripts.clone());
+    store.save("probe", "x();").unwrap();
+    // Too large to load (written past the store, as a stand-in for a file
+    // changed meanwhile): the rename works, the read back doesn't.
+    let big = "x".repeat(MAX_SCRIPT_BYTES + 1);
+    std::fs::write(store.dir().join("s-probe.js"), big).unwrap();
+    let e = run(
+        &core,
+        &store,
+        ScriptCommand::Rename {
+            from: "probe".into(),
+            to: "probe-2".into(),
+        },
+    )
+    .expect_err("answered with why");
+    assert_eq!(e.title, "Renamed the script, but couldn't read it back");
+    assert!(store.dir().join("s-probe-2.js").exists());
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, Event::ScriptRenamed { .. })),
+        "the windows still follow"
+    );
+}

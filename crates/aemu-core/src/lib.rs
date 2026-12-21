@@ -716,6 +716,12 @@ pub enum Event {
         request: u64,
         result: Result<ScriptInfo, UserError>,
     },
+    /// Script `from` is now `to` (sent to every window before the asking
+    /// window's `ScriptDone`): each follows it.
+    ScriptRenamed {
+        from: String,
+        to: String,
+    },
     /// Every workspace (at start and after every change).
     Workspaces(Vec<WorkspaceSummary>),
     /// Workspace `id`'s notes as saved (after `WorkspaceCommand::SetNotes`);
