@@ -24,7 +24,9 @@ mod dbowner;
 mod dbsave;
 mod dbstage;
 pub use dbcopy::{DB_COPY_CAP, copy_state_unknown};
-pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
+pub(crate) use dbcopy::{
+    DIR_PREFIX as DB_COPY_PREFIX, DbCopy, KeptCopies, STALE_DB_AGE, copies_dir,
+};
 pub use dbowner::{
     DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
 };
@@ -70,7 +72,7 @@ pub(crate) use shell::ShellMsg;
 pub use shell::{MAX_SHELLS, ShellId};
 pub(crate) mod untar;
 
-use crate::state::{SharedCore, next_epoch, not_running, uerr};
+use crate::state::{Live, SharedCore, next_epoch, not_running, uerr};
 use crate::{Event, devices};
 use aemu_adb::{Adb, serial_for_console_port};
 use aemu_avd::DeviceKind;
@@ -1487,6 +1489,21 @@ impl Ticket {
 
 /// Runs a tool command in the background and answers with `Event::Tool`.
 /// Stopping, closing and typing into the shell are done right here.
+/// A device's runtime entry ended with `copies`: its edit copies are kept
+/// for its next run (see [`KeptCopies`]); the browse copies come back for
+/// the caller to drop outside the live lock.
+#[must_use = "drop the browse copies outside the lock"]
+pub(crate) fn park_copies(core: &SharedCore, id: &str, copies: Vec<DbCopy>) -> Vec<DbCopy> {
+    core.kept_db_copies.keep(id, copies)
+}
+
+/// A new runtime entry of device `id`, with the edit copies kept from its
+/// last run.
+pub(crate) fn with_kept_copies(core: &SharedCore, id: &str, mut entry: Live) -> Live {
+    entry.db_copies.extend(core.kept_db_copies.take(id));
+    entry
+}
+
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let mut ticket = Ticket::default();
     match &cmd {
@@ -1565,6 +1582,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 }
             }
             drop(copies);
+            // The window closed: the copies kept through a stop go too.
+            if matches!(cmd, ToolCommand::CloseAll) {
+                drop(core.kept_db_copies.take(&id));
+            }
             return;
         }
         ToolCommand::CloseDatabase(local) => {
@@ -1578,7 +1599,9 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 }
             };
             match copy {
-                Ok(copy) => drop(copy),
+                Ok(Some(copy)) => drop(copy),
+                // A stopped device's view closed: its kept copy goes.
+                Ok(None) => drop(core.kept_db_copies.remove(&id, local)),
                 Err(()) => emit(
                     core,
                     &id,

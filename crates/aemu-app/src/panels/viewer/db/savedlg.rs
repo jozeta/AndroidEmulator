@@ -36,7 +36,7 @@ pub const NOT_EDITING: &str =
 /// Save is off: nothing was changed.
 pub const NO_CHANGES: &str = "No changes to save.";
 /// Save is off: the device isn't running.
-pub const DEVICE_DOWN: &str = "The device stopped. Save is off until it runs again.";
+pub const DEVICE_DOWN: &str = "The device stopped. Start it again to save.";
 /// Said under the failure's text: the copy itself is never changed by a
 /// save.
 pub const CHANGES_KEPT: &str = "Your changes are still in the copy.";

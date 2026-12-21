@@ -1270,11 +1270,13 @@ impl FilesView {
         self.rows_hl.device_stopped();
         // A file with unsaved edits stays open with them (Save off until
         // the device runs again), and so does a question about them; so
-        // does a database save or restore that writes, to take its answer.
+        // does a Database view with unsaved changes (its edit copy is kept
+        // by the core too), and a database save or restore that writes, to
+        // take its answer.
         let mut viewer = self
             .viewer
             .take()
-            .filter(|v| v.is_device_down() || v.is_dirty() || v.db_writing());
+            .filter(|v| v.is_device_down() || v.is_dirty() || v.db_unsaved() || v.db_writing());
         if let Some(v) = viewer.as_mut() {
             v.set_device_down(true);
         }

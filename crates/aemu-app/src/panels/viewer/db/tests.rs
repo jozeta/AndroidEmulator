@@ -3078,3 +3078,92 @@ fn a_pager_click_during_the_filter_pause_starts_at_the_first_page() {
     assert_eq!(q.offset, 0);
     assert_eq!(q.filters[0].value, "note");
 }
+
+/// The Files tab of device "d" with `APP_DB` open on "Pixel 9" in edit
+/// mode with `changes` unsaved changes: the folders kept and the tab.
+fn editing_tools(changes: usize) -> (Vec<tempfile::TempDir>, crate::panels::Tools) {
+    let (dir, local) = sample();
+    let mut t = crate::panels::Tools::default();
+    let mut out = vec![];
+    t.files.open_found("d", APP_DB, &mut out);
+    t.files
+        .viewer_content(parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    let v = t.files.viewer.as_mut().unwrap();
+    v.settle();
+    v.set_device("Pixel 9", DeviceKind::Research);
+    t.apply(ToolUpdate::DatabaseCopy {
+        remote: APP_DB.into(),
+        local,
+    });
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.start_edit();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!()
+    };
+    let (work, copy) = edit_copy_of(request, APP_DB);
+    t.apply(ToolUpdate::DatabaseEditCopy(Box::new(copy)));
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.fill_changes_for_test(changes);
+    (vec![dir, work], t)
+}
+
+/// A device that stops by itself keeps a Database view's unsaved changes,
+/// as the text editor keeps its edits (owner decision 2026-12-21): the
+/// edit copy and its Changes list stay, Save is off with its reason as
+/// small text, and Save works again once the device runs.
+#[test]
+fn a_device_stop_keeps_unsaved_database_changes_with_save_off() {
+    let ctx = Context::default();
+    assert_eq!(
+        super::savedlg::DEVICE_DOWN,
+        "The device stopped. Start it again to save."
+    );
+    let (_dirs, mut t) = editing_tools(2);
+    let work = {
+        let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+        let EditState::Editing(copy) = db.edit_state() else {
+            panic!()
+        };
+        copy.paths.work.clone()
+    };
+    // Every frame the device stays down.
+    t.files.device_stopped();
+    t.files.device_stopped();
+    let v = t.files.viewer.as_mut().expect("the view stays");
+    assert!(v.is_device_down());
+    let (_, text, out) = viewer_pass(&ctx, v, vec![]);
+    assert!(text.contains(super::savedlg::DEVICE_DOWN), "{text}");
+    assert!(
+        !out.iter().any(|c| matches!(
+            c,
+            Command::Tool {
+                cmd: ToolCommand::CloseDatabase(_),
+                ..
+            }
+        )),
+        "the edit copy stays: {out:?}"
+    );
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert_eq!(db.unsaved_changes(), 2, "the Changes list stays");
+    assert!(db.edit_state().is_editing());
+    assert_eq!(db.save_ready(), Err(super::savedlg::DEVICE_DOWN.to_owned()));
+    // Running again: Save is back (the core checks the owner, the uid and
+    // the hash again when it saves).
+    t.files.device_running();
+    let v = t.files.viewer.as_mut().unwrap();
+    let (_, text, _) = viewer_pass(&ctx, v, vec![]);
+    assert!(!text.contains(super::savedlg::DEVICE_DOWN), "{text}");
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert_eq!(db.save_ready(), Ok(()));
+    let EditState::Editing(copy) = db.edit_state() else {
+        panic!()
+    };
+    assert_eq!(copy.paths.work, work, "the same edit copy");
+    // Without unsaved changes the view goes with the device, as before.
+    let (_dirs, mut t) = editing_tools(0);
+    t.files.device_stopped();
+    assert!(t.files.viewer.is_none());
+}

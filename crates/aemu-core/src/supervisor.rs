@@ -108,7 +108,9 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     }
     let lost = removed.and_then(|mut l| {
         let lost = l.recording.is_some().then(|| l.display_name.clone());
-        drop(l.disconnect());
+        // Edit copies are kept for the next run (their view keeps its
+        // unsaved changes); browse copies go.
+        drop(crate::tools::park_copies(core, id, l.disconnect()));
         lost
     });
     if let Some(name) = lost {
@@ -155,8 +157,9 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
             None => (None, Vec::new(), false),
         }
     };
-    // Deleted after the lock is let go.
-    drop(copies);
+    // Deleted after the lock is let go (edit copies are kept for the next
+    // run).
+    drop(crate::tools::park_copies(core, id, copies));
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
     crate::frida::device_gone(core, id);
@@ -194,7 +197,11 @@ pub(crate) fn start_device(
                 "",
             ));
         }
-        let mut entry = Live::new(RunState::Starting, avd.display_name.clone(), tx);
+        let mut entry = crate::tools::with_kept_copies(
+            core,
+            id,
+            Live::new(RunState::Starting, avd.display_name.clone(), tx),
+        );
         entry.capture_known = true;
         live.insert(id.to_string(), entry);
     }
@@ -677,7 +684,11 @@ pub(crate) async fn rediscover(core: &SharedCore) {
             }
         };
         let (tx, rx) = unbounded_channel();
-        let mut live = Live::new(RunState::Running, avd.display_name.clone(), tx);
+        let mut live = crate::tools::with_kept_copies(
+            core,
+            &avd.id,
+            Live::new(RunState::Running, avd.display_name.clone(), tx),
+        );
         live.console_port = info.console_port;
         live.grpc_port = info.grpc_port;
         live.emulator_pid = Some(info.pid);

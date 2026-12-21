@@ -255,6 +255,7 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     ensure_stopped(core, &avd, "delete")?;
     let guard = core.mark_busy(id).ok_or_else(|| busy(&avd.display_name))?;
     core.live().remove(id);
+    drop(core.kept_db_copies.take(id));
     core.frames.remove(id);
     let home = core.paths.avd_home.clone();
     let ui = crate::ui_state::UiStateStore::new(&core.paths.root);

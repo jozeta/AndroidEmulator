@@ -102,8 +102,12 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   refuses Close and Discard while a save runs**; Back, window close, device stop and quit wait for it,
   and the Saving dialog has Hide. Search hides secret hits, keys too, until Show secret text; filter
   typing is debounced (300 ms). The separate "Open in Database browser" is gone: the viewer's
-  Database view replaces it (Open as hex stays). Parked for the owner: a device stop drops a Database
-  view with unsaved edit-copy changes without a prompt.
+  Database view replaces it (Open as hex stays). **A device stop keeps a Database view with unsaved
+  changes** (owner decision 2026-12-21, as the text editor): the core keeps its edit copy past the
+  device's runtime entry (`tools::KeptCopies`; browse copies still go, and `CloseDatabase`, `CloseAll`
+  and a device delete drop kept ones), the next run takes it back, and Save is off with "The device
+  stopped. Start it again to save." until the device runs; the save's usual owner, uid and hash
+  checks then run.
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1. **CA private keys (every secret the app keeps) are owner-only
   files** in the data folder, `keys/<account>.key` (0700 folder, 0600 files; on Windows a

@@ -185,6 +185,11 @@ screenshots of the new views yet.
   between marked ones after it reached its limit. It now stops before the first one it skipped.
 - Fixed: "Hook this" on a static initializer (`<clinit>`) is refused with its reason in the core
   too, never a template that always fails.
+- **A Database view keeps its unsaved changes when the device stops.** As the text editor keeps its
+  edits, the edit copy and its Changes list stay, and Save is off with "The device stopped. Start it
+  again to save." under it. Once the device runs again Save works, and the save checks the app, its
+  user id and the database's hash on the device as always, so a database that changed meanwhile is
+  still caught. Before, a device stop closed the view and dropped the changes without asking.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 

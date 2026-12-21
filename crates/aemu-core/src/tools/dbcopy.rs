@@ -5,7 +5,8 @@
 //! `<data>/tmp/db-<random>/` that only the owner can read; a read that gets
 //! no data for [`DB_IDLE`] is given up. The copy is what SQLite opens, read-only; the device's
 //! file is never touched. Copies are dropped when the database closes, on
-//! `CloseAll`, when the device stops, and by a sweep at the next start.
+//! `CloseAll`, when the device stops (an edit copy is kept through a stop,
+//! see [`KeptCopies`]), and by a sweep at the next start.
 
 use super::access::DataAccess;
 use super::dbowner::{
@@ -222,6 +223,56 @@ impl Drop for DbCopy {
             }
             Ok(()) => {}
         }
+    }
+}
+
+/// The edit copies of devices that stopped (owner decision 2026-12-21):
+/// a Database view keeps its unsaved changes through a device stop, as the
+/// text editor keeps its edits, so its copy (owner-only, in its own
+/// `db-<hex>` folder) must outlive the device's runtime entry. They go back
+/// into the device's next runtime entry ([`super::with_kept_copies`]), where
+/// a save finds them again (and checks the owner, the uid and the hash as
+/// always); `CloseDatabase`, `CloseAll` and a delete of the device drop
+/// them. Browse copies still go with the device. A save that runs while the
+/// device stops is not cancelled here: its device steps fail on their own.
+#[derive(Default)]
+pub(crate) struct KeptCopies(std::sync::Mutex<std::collections::HashMap<String, Vec<DbCopy>>>);
+
+impl KeptCopies {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<DbCopy>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps the edit copies among `copies` for device `id`. Returns the
+    /// rest, for the caller to drop (deleting them) outside any lock.
+    #[must_use = "drop the browse copies outside the lock"]
+    pub(crate) fn keep(&self, id: &str, copies: Vec<DbCopy>) -> Vec<DbCopy> {
+        let (edit, browse): (Vec<DbCopy>, Vec<DbCopy>) =
+            copies.into_iter().partition(|c| c.edit.is_some());
+        if !edit.is_empty() {
+            self.map().entry(id.to_owned()).or_default().extend(edit);
+        }
+        browse
+    }
+
+    /// Takes every copy kept for device `id`.
+    #[must_use = "the copies are deleted when dropped"]
+    pub(crate) fn take(&self, id: &str) -> Vec<DbCopy> {
+        self.map().remove(id).unwrap_or_default()
+    }
+
+    /// Takes the copy kept for device `id` whose file is `local`.
+    pub(crate) fn remove(&self, id: &str, local: &Path) -> Option<DbCopy> {
+        let mut map = self.map();
+        let list = map.get_mut(id)?;
+        let i = list.iter().position(|c| c.file() == local)?;
+        let copy = list.remove(i);
+        if list.is_empty() {
+            map.remove(id);
+        }
+        Some(copy)
     }
 }
 
@@ -1390,6 +1441,94 @@ mod tests {
         );
         drop(copies);
         assert!(!dir.exists(), "dropping what came back deletes it");
+    }
+
+    /// A copy folder `db-<hex>` in `root` with a file; an edit copy when
+    /// `edit`.
+    fn copy_in(root: &Path, hex: &str, edit: bool) -> DbCopy {
+        let dir = root.join(format!("db-{hex}"));
+        std::fs::create_dir_all(dir.join(WORK_DIR)).unwrap();
+        std::fs::write(dir.join(WORK_DIR).join("a.db"), b"x").unwrap();
+        DbCopy {
+            file: dir.join(WORK_DIR).join("a.db"),
+            dir,
+            edit: edit.then(|| EditOrigin {
+                remote: "/data/data/com.x/databases/a.db".into(),
+                owner: DbOwner {
+                    package: "com.x".into(),
+                    user: 0,
+                },
+            }),
+            save: SaveLock::default(),
+        }
+    }
+
+    /// A device stop keeps its edit copies (their unsaved changes stay with
+    /// the Database view); browse copies go back to be deleted. The next
+    /// run takes the kept ones back, and a close of the view deletes one.
+    #[test]
+    fn edit_copies_are_kept_through_a_device_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let edit = copy_in(tmp.path(), "00000000000000a1", true);
+        let other = copy_in(tmp.path(), "00000000000000b2", true);
+        let browse = copy_in(tmp.path(), "00000000000000c3", false);
+        let (edit_dir, other_dir, browse_dir) =
+            (edit.dir.clone(), other.dir.clone(), browse.dir.clone());
+        let other_file = other.file.clone();
+        let kept = KeptCopies::default();
+        let gone = kept.keep("d", vec![edit, browse, other]);
+        assert_eq!(gone.len(), 1);
+        drop(gone);
+        assert!(!browse_dir.exists(), "a browse copy goes with the device");
+        assert!(edit_dir.exists() && other_dir.exists());
+        // Another device's are its own.
+        assert!(kept.take("e").is_empty());
+        // The view closed while the device was stopped.
+        drop(kept.remove("d", &other_file).expect("kept"));
+        assert!(!other_dir.exists());
+        assert!(kept.remove("d", &other_file).is_none());
+        // The next run takes the rest back.
+        let back = kept.take("d");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].dir, edit_dir);
+        assert!(kept.take("d").is_empty());
+        assert!(edit_dir.exists());
+        drop(back);
+        assert!(!edit_dir.exists());
+    }
+
+    /// A stopped device's kept copy is deleted by `CloseDatabase` (the view
+    /// closed) and by `CloseAll` (the window closed); a new run's entry
+    /// starts with the kept ones.
+    #[tokio::test]
+    async fn closing_a_stopped_device_s_view_deletes_its_kept_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = aemu_platform::AppPaths::from_root(tmp.path().join("data"));
+        let (core, _rx) = crate::test_core(paths);
+        let a = copy_in(tmp.path(), "00000000000000a1", true);
+        let b = copy_in(tmp.path(), "00000000000000b2", true);
+        let (a_dir, a_file, b_dir) = (a.dir.clone(), a.file.clone(), b.dir.clone());
+        drop(super::super::park_copies(&core, "d", vec![a, b]));
+        assert!(a_dir.exists() && b_dir.exists());
+        super::super::handle(
+            &core,
+            "d".into(),
+            super::super::ToolCommand::CloseDatabase(a_file),
+        );
+        assert!(!a_dir.exists(), "the view's close deletes it");
+        assert!(b_dir.exists());
+        super::super::handle(&core, "d".into(), super::super::ToolCommand::CloseAll);
+        assert!(!b_dir.exists(), "the window's close deletes the rest");
+        let c = copy_in(tmp.path(), "00000000000000c3", true);
+        let c_dir = c.dir.clone();
+        drop(super::super::park_copies(&core, "d", vec![c]));
+        let (tx, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        let entry = crate::state::Live::new(crate::RunState::Starting, "Phone".into(), tx);
+        let entry = super::super::with_kept_copies(&core, "d", entry);
+        assert_eq!(entry.db_copies.len(), 1);
+        assert!(c_dir.exists());
+        drop(entry);
+        assert!(!c_dir.exists());
     }
 
     #[test]

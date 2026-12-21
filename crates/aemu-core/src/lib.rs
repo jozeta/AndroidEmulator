@@ -1177,6 +1177,7 @@ fn build_core(
         busy: Mutex::default(),
         root_lock: tokio::sync::Mutex::new(()),
         edit_sweeps: Default::default(),
+        kept_db_copies: Default::default(),
         keys,
         certs: Mutex::new(None),
         certs_tx,

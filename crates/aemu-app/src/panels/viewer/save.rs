@@ -340,6 +340,12 @@ impl Viewer {
         }
     }
 
+    /// The Database view's edit copy has changes not saved yet (a device
+    /// stop keeps them, with Save off until the device runs again).
+    pub fn db_unsaved(&self) -> bool {
+        self.db_pane().is_some_and(|p| p.unsaved_changes() > 0)
+    }
+
     /// A database save or restore is writing on the device now (the quit,
     /// a window close and a device stop wait for it).
     pub fn db_writing(&self) -> bool {
