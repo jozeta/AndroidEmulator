@@ -240,8 +240,8 @@ pub use tlsreject::{
 pub use tools::{
     AccessKind, CHANGED_ON_DEVICE, EDIT_CAP, FileFacts, FileProperties, FileType, FolderTotals,
     HEX_PAGE, Hashes, MAX_FACT_BYTES, MAX_PAGES_PER_READ, MAX_TOTAL_ITEMS, STAGING_PREFIX,
-    SaveRequest, VIEW_CAP, access_kind, file_type, save_needs_root, valid_package_name,
-    valid_permission,
+    SaveRequest, VIEW_CAP, access_kind, file_type, is_database_file, is_db_companion,
+    save_needs_root, valid_package_name, valid_permission,
 };
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
@@ -257,12 +257,12 @@ pub use tools::{
 };
 pub use tools::{BACKUP_GONE, TOO_LARGE_TO_RESTORE, TOO_LARGE_TO_SAVE};
 pub use tools::{
-    CHECK_AGAIN, DATABASE_BACKUP_ELSEWHERE, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome,
-    DbSaveRequest, EDIT_NEEDS_ROOT, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED, NO_OWNER,
-    OwnerFacts, RESTORE_FAILED, RESTORE_MAYBE_CHECKED, RESTORE_MAYBE_UNCHECKED, RESTORE_NOT_UNDONE,
-    RESTORE_UNDONE_CHECKED, RESTORE_UNDONE_UNCHECKED, RESTORE_UNSETTLED, RESTORED_CHECKED,
-    RESTORED_UNCHECKED, SAVE_RUNNING, TEXT_BACKUP_ELSEWHERE, UNSETTLED, db_edit_block, db_owner,
-    saved_text,
+    CHECK_AGAIN, DATABASE_BACKUP_ELSEWHERE, DB_EDIT_ELSEWHERE, DbEditCopy, DbHashes, DbOwner,
+    DbSaveOutcome, DbSaveRequest, EDIT_NEEDS_ROOT, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED,
+    NO_OWNER, OwnerFacts, RESTORE_FAILED, RESTORE_MAYBE_CHECKED, RESTORE_MAYBE_UNCHECKED,
+    RESTORE_NOT_UNDONE, RESTORE_UNDONE_CHECKED, RESTORE_UNDONE_UNCHECKED, RESTORE_UNSETTLED,
+    RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, TEXT_BACKUP_ELSEWHERE, UNSETTLED,
+    db_edit_block, db_owner, saved_text,
 };
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,

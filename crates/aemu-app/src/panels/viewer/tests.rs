@@ -4,8 +4,8 @@ use crate::panels::editor::edit_id;
 use crate::panels::hexview::HexSource;
 use crate::panels::table::testing;
 use aemu_core::{
-    DecodeKind, DownloadItem, FileFacts, FileMatch, FileProperties, FileType, Hashes, LineEnding,
-    SearchEncoding, SearchStats, StringRun, TextEncoding, ToolUpdate,
+    DB_EDIT_ELSEWHERE, DecodeKind, DownloadItem, FileFacts, FileMatch, FileProperties, FileType,
+    Hashes, LineEnding, SearchEncoding, SearchStats, StringRun, TextEncoding, ToolUpdate,
 };
 use egui::{Context, Event, Key, Modifiers, Shape};
 
@@ -1274,4 +1274,37 @@ fn paged_text_previous_and_next_buttons_step_inside_the_file() {
     click_button(&ctx, v, "Previous");
     let (_, text, _) = pass(&ctx, v, vec![]);
     assert!(text.contains("Page 64 of 64"), "{text}");
+}
+
+#[test]
+fn hex_of_a_database_is_read_only_with_the_reason() {
+    let ctx = Context::default();
+    let (mut v, _) = opened_at("/x/a.db", OpenAs::Hex, None);
+    v.content(parts("/x/a.db", b"SQLite format 3\0abc", false));
+    v.settle();
+    assert_eq!(v.mode(), Some(Mode::Hex));
+    assert!(!v.hex().expect("hex").is_editable());
+    assert_eq!(v.note(), Some(DB_EDIT_ELSEWHERE));
+    let (_, text, _) = pass(&ctx, &mut v, vec![]);
+    assert!(text.contains(DB_EDIT_ELSEWHERE), "small text: {text}");
+    // The text view of it can't be edited either.
+    v.set_mode(Mode::Text);
+    assert!(v.editor().expect("editor").is_read_only());
+}
+
+#[test]
+fn hex_of_a_wal_is_read_only() {
+    for name in ["a.db-wal", "a.db-shm", "a.db-journal"] {
+        let path = format!("/x/{name}");
+        let (mut v, _) = opened_at(&path, OpenAs::Hex, None);
+        v.content(parts(&path, &[0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 1], false));
+        v.settle();
+        assert!(!v.hex().expect("hex").is_editable(), "{name}");
+        assert_eq!(v.note(), Some(DB_EDIT_ELSEWHERE), "{name}");
+        assert!(v.editor().is_none_or(|e| e.is_read_only()), "{name}");
+    }
+    // An empty journal decodes as text but still isn't edited as text.
+    let v = loaded("/x/a.db-journal", b"");
+    assert_eq!(v.note(), Some(DB_EDIT_ELSEWHERE));
+    assert!(v.editor().is_none_or(|e| e.is_read_only()));
 }

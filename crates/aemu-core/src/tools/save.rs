@@ -27,7 +27,7 @@
 use super::access::DataAccess;
 use super::fileread::{
     BadFacts, EDIT_CAP, FACTS_OUTPUT_CAP, FACTS_TIMEOUT, FileFacts, error_line, facts_args,
-    file_head_args, parse_facts,
+    file_head_args, is_database_file, parse_facts,
 };
 use super::files::{bad_path, name_for_text};
 use super::props::parse_hash;
@@ -481,6 +481,11 @@ pub(crate) async fn save_on(
     if !plain_path(&req.path) {
         return a.failed(bad_path(), false);
     }
+    // Database files and their companions are written only by the Database
+    // save, which stops the app and handles the journal.
+    if is_database_file(&req.path, &req.bytes) {
+        return a.refused(DB_EDIT_ELSEWHERE, "");
+    }
     if req.bytes.len() > EDIT_CAP {
         return a.refused("Files over 4 MiB can't be saved from the viewer.", "");
     }
@@ -521,6 +526,20 @@ pub(crate) async fn save_on(
     }
     if !facts.regular {
         return a.refused("Only a regular file can be saved.", "");
+    }
+    // What is on the device now may have become a database since it was
+    // opened: its first bytes, read before anything else is done.
+    match read_head(t, &access, path).await {
+        Ok(head) if is_database_file(&req.path, &head) => {
+            return a.refused(DB_EDIT_ELSEWHERE, "");
+        }
+        Ok(_) => {}
+        Err(details) => {
+            return a.refused(
+                "The file couldn't be read on the device, so nothing was written. Try again in a moment.",
+                details,
+            );
+        }
     }
 
     // Changed since it was opened?
@@ -688,6 +707,19 @@ async fn read_current(t: &Target, access: &DataAccess, path: &str) -> Result<Vec
     }
 }
 
+/// The first 16 bytes of the file (the length of a SQLite magic).
+async fn read_head(t: &Target, access: &DataAccess, path: &str) -> Result<Vec<u8>, String> {
+    let marker = fresh_marker();
+    let words = file_head_args(path, "16", &marker);
+    match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(mut bytes) => {
+            bytes.truncate(16);
+            Ok(bytes)
+        }
+        other => Err(step_error(other)),
+    }
+}
+
 /// The in-place write may or may not have happened.
 fn uncertain(name: &str, details: String) -> UserError {
     uerr(
@@ -840,6 +872,10 @@ async fn stage_and_write(
 /// Why Restore (and Compare) of the text path refuse a database backup.
 pub const DATABASE_BACKUP_ELSEWHERE: &str =
     "This is a database backup: restore it from the Database view.";
+
+/// Why the text and hex save refuse a database file or its companion.
+pub const DB_EDIT_ELSEWHERE: &str =
+    "Databases are edited in the Database view, which stops the app and handles its journal.";
 
 /// Why a backup can't be read here.
 enum BackupError {
@@ -1102,6 +1138,7 @@ mod tests {
     use super::*;
     use crate::filebackup::BackupStore;
     use crate::sha256_hex;
+    use crate::tools::is_db_companion;
     use crate::tools::{Target, ToolUpdate};
     use aemu_adb::Adb;
     use aemu_avd::DeviceKind;
@@ -1305,7 +1342,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "sha", "read", "mkdir", "exec-in", "sha", "write",
+                "sha", "rm"
             ]
         );
         match &r.update {
@@ -1335,13 +1373,73 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(r.log.contains(&format!("'{FILE}'")), "{}", r.log);
     }
 
+    const MAGIC: &[u8] = b"SQLite format 3\0rest of the file";
+
+    fn assert_db_refused(r: &Run) {
+        let (error, touched) = failed(&r.update);
+        assert!(!touched);
+        assert_eq!(error.next_step, DB_EDIT_ELSEWHERE);
+        assert!(
+            !r.kinds
+                .iter()
+                .any(|k| matches!(*k, "mkdir" | "exec-in" | "write" | "sweep" | "rm")),
+            "no staging or write: {:?}",
+            r.kinds
+        );
+    }
+
+    #[tokio::test]
+    async fn text_save_refuses_sqlite_bytes() {
+        let r = run_save(Fake::default(), request(MAGIC, true), DeviceKind::Research).await;
+        assert_db_refused(&r);
+        assert!(r.store.list(DEVICE, FILE).is_empty(), "no backup");
+        assert_eq!(
+            DB_EDIT_ELSEWHERE,
+            "Databases are edited in the Database view, which stops the app and handles its journal."
+        );
+    }
+
+    #[tokio::test]
+    async fn text_save_refuses_a_device_file_that_became_sqlite() {
+        let f = Fake {
+            current: MAGIC.to_vec(),
+            ..Fake::default()
+        };
+        let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+        assert_db_refused(&r);
+        assert_eq!(r.kinds, ["resolve", "facts", "read"]);
+        assert!(r.store.list(DEVICE, FILE).is_empty(), "no backup");
+    }
+
+    #[tokio::test]
+    async fn text_save_refuses_companions() {
+        for name in ["a.db-wal", "a.db-shm", "a.db-journal"] {
+            let mut req = request(NEW, true);
+            req.path = format!("/data/data/com.x/databases/{name}");
+            let dir = tempfile::tempdir().unwrap();
+            let rules = rules(dir.path(), &Fake::default(), &req.bytes);
+            let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
+            let store = BackupStore::new(dir.path().join("backups"));
+            let u = save_on(&t, &store, DEVICE, req.clone()).await;
+            let ToolUpdate::SaveFailed { error, touched, .. } = u else {
+                panic!("expected SaveFailed for {name}");
+            };
+            assert!(!touched);
+            assert_eq!(error.next_step, DB_EDIT_ELSEWHERE, "{name}");
+            assert!(kinds(&log).is_empty(), "{name}: nothing reached the device");
+        }
+        assert!(is_db_companion("/x/a.db-wal") && !is_db_companion("/x/a.db"));
+        assert!(is_database_file("/x/a.bin", b"SQLite format 3\0"));
+        assert!(!is_database_file("/x/a.bin", b"SQLite format 3"));
+    }
+
     #[tokio::test]
     async fn no_backup_when_not_first_write() {
         let r = run_save(Fake::default(), request(NEW, false), DeviceKind::Research).await;
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         match &r.update {
@@ -1365,7 +1463,11 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             }
             other => panic!("expected SaveConflict, got {other:?}"),
         }
-        assert_eq!(r.kinds, ["resolve", "facts", "sha"], "nothing written");
+        assert_eq!(
+            r.kinds,
+            ["resolve", "facts", "read", "sha"],
+            "nothing written"
+        );
         assert!(r.store.list(DEVICE, FILE).is_empty());
         assert_eq!(
             CHANGED_ON_DEVICE,
@@ -1386,7 +1488,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         match &r.update {
@@ -1519,7 +1621,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "rm"
+                "resolve", "facts", "read", "sha", "read", "mkdir", "exec-in", "sha", "rm"
             ]
         );
         assert!(!r.kinds.contains(&"write"));
@@ -1556,7 +1658,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "sha", "read", "mkdir", "exec-in", "sha", "write",
+                "sha", "rm"
             ]
         );
     }
@@ -1613,7 +1716,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "facts", "sha", "read", "sweep", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "facts", "read", "sha", "read", "sweep", "mkdir", "exec-in", "sha", "write", "sha",
+                "rm"
             ]
         );
         // Every call runs as the app.
@@ -1626,7 +1730,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             assert!(c.contains("run-as") && c.contains("com.x"), "{c}");
         }
         // The leftover sweep names the app's cache, the staging is inside it.
-        let sweep = calls[3];
+        let sweep = calls[4];
         assert!(sweep.contains("'/data/data/com.x/cache'"), "{sweep}");
         let staging = |c: &str| -> String {
             let at = c
@@ -1634,11 +1738,11 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
                 .expect("staging path");
             c[at..at + "/data/data/com.x/cache/aemu-edit-".len() + 16].to_owned()
         };
-        let made = staging(calls[4]);
+        let made = staging(calls[5]);
         let hex = &made["/data/data/com.x/cache/aemu-edit-".len()..];
         assert_eq!(hex.len(), 16);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{hex}");
-        assert_eq!(staging(calls[9]), made, "the same folder is removed");
+        assert_eq!(staging(calls[10]), made, "the same folder is removed");
         assert!(!r.log.contains("/data/local/tmp"), "{}", r.log);
     }
 
@@ -1704,7 +1808,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             kinds(&log),
             [
-                "resolve", "facts", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
             ]
         );
         assert_eq!(store.list(DEVICE, FILE).len(), 2);
@@ -1775,7 +1879,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             kinds(&log),
             [
-                "sweep", "resolve", "facts", "sha", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "sweep", "resolve", "facts", "read", "sha", "mkdir", "exec-in", "sha", "write",
+                "sha", "rm"
             ]
         );
         let text = log_text(&log);
@@ -2258,7 +2363,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             assert_eq!(
                 r.kinds,
                 [
-                    "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                    "facts", "read", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
                 ],
                 "{path}"
             );
@@ -2294,7 +2399,8 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(
             r.kinds,
             [
-                "resolve", "facts", "sha", "read", "mkdir", "exec-in", "sha", "write", "sha", "rm"
+                "resolve", "facts", "read", "sha", "read", "mkdir", "exec-in", "sha", "write",
+                "sha", "rm"
             ]
         );
         match &r.update {
@@ -2316,7 +2422,7 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
                 "only the real path after resolving: {c}"
             );
         }
-        for k in [1, 2, 3, 7, 8] {
+        for k in [1, 2, 3, 4, 8, 9] {
             assert!(calls[k].contains(&format!("'{FILE}'")), "{}", calls[k]);
         }
         // A resolution that isn't a plain absolute path is refused.

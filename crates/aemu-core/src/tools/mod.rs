@@ -40,7 +40,7 @@ mod props;
 pub use access::{AccessKind, access_kind};
 pub use fileread::{
     EDIT_CAP, FileFacts, FileType, HEX_PAGE, MAX_FACT_BYTES, MAX_PAGES_PER_READ, VIEW_CAP,
-    file_type,
+    file_type, is_database_file, is_db_companion,
 };
 pub use props::{FileProperties, FolderTotals, Hashes, MAX_TOTAL_ITEMS};
 mod files;
@@ -55,7 +55,8 @@ mod logcat;
 mod processes;
 mod save;
 pub use save::{
-    CHANGED_ON_DEVICE, DATABASE_BACKUP_ELSEWHERE, STAGING_PREFIX, SaveRequest, save_needs_root,
+    CHANGED_ON_DEVICE, DATABASE_BACKUP_ELSEWHERE, DB_EDIT_ELSEWHERE, STAGING_PREFIX, SaveRequest,
+    save_needs_root,
 };
 pub(crate) use save::{Sweeps as EditSweeps, on_device_up as save_on_device_up};
 mod search;

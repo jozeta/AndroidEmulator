@@ -8,8 +8,8 @@ use super::save::{
 use super::*;
 use crate::workspaces::testing::{click, texts};
 use aemu_core::{
-    BackupId, BackupInfo, CHANGED_ON_DEVICE, FileFacts, OffsetDateTime, SaveRequest, UserError,
-    sha256_hex,
+    BackupId, BackupInfo, CHANGED_ON_DEVICE, DB_EDIT_ELSEWHERE, FileFacts, OffsetDateTime,
+    SaveRequest, UserError, sha256_hex,
 };
 use egui::Context;
 
@@ -565,4 +565,41 @@ fn hex_undo_to_saved_bytes_after_save_with_later_edits_is_clean() {
     assert_eq!(now_bytes(&v), b"\xa0\x01\x02\x03");
     assert!(!v.is_dirty());
     assert!(v.unsaved_name().is_none());
+}
+
+#[test]
+fn save_is_off_for_database_files_with_the_reason() {
+    let ctx = Context::default();
+    for (path, bytes) in [
+        (
+            "/data/data/com.x/databases/a.db",
+            &b"SQLite format 3\0abc"[..],
+        ),
+        (
+            "/data/data/com.x/databases/a.db-wal",
+            &b"\x37\x7f\x06\x82"[..],
+        ),
+        ("/data/data/com.x/databases/a.db-journal", &b""[..]),
+    ] {
+        let mut v = viewer_with(path, bytes, FileFacts::default());
+        assert_eq!(
+            v.save_blocked().as_deref(),
+            Some(DB_EDIT_ELSEWHERE),
+            "{path}"
+        );
+        assert!(
+            has(
+                &shown(&ctx, &mut v, DeviceKind::Research),
+                DB_EDIT_ELSEWHERE
+            ),
+            "under the Save button: {path}"
+        );
+        v.ask_save();
+        assert!(has(
+            &shown(&ctx, &mut v, DeviceKind::Research),
+            DB_EDIT_ELSEWHERE
+        ));
+        let (out, _) = click_text(&ctx, &mut v, "Save");
+        assert!(saves(&out).is_empty(), "disabled: {path}");
+    }
 }

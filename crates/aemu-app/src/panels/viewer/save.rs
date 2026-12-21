@@ -20,8 +20,9 @@ use crate::panels::workspace::PromptChoice;
 use crate::theme;
 use crate::widgets::primary_button;
 use aemu_core::{
-    BackupInfo, CHANGED_ON_DEVICE, Command, DeviceKind, EncodeError, OffsetDateTime, SaveRequest,
-    ToolCommand, UserError, sanitize_line, save_needs_root,
+    BackupInfo, CHANGED_ON_DEVICE, Command, DB_EDIT_ELSEWHERE, DeviceKind, EncodeError,
+    OffsetDateTime, SaveRequest, ToolCommand, UserError, is_db_companion, sanitize_line,
+    save_needs_root,
 };
 use egui::{Button, Id, Label, Modal, RichText, ScrollArea, Ui};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -216,6 +217,10 @@ impl Viewer {
             .and_then(|f| f.link_target.as_deref())
         {
             return Some(link_reason(target));
+        }
+        // A database or its companion: only the Database view saves it.
+        if self.is_sqlite() || is_db_companion(&self.path) {
+            return Some(DB_EDIT_ELSEWHERE.to_owned());
         }
         match &self.state {
             State::Ready(_) => {}

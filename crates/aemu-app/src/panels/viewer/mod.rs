@@ -45,7 +45,7 @@ use aemu_core::{
     Command, DeviceKind, DownloadItem, EDIT_CAP, EncodeError, FileFacts, FileMatch, FileProperties,
     FileType, HEX_PAGE, HexFile, Highlighter, LineEnding, MAX_PREF_ROWS, PrefEntry, SearchStats,
     StringRun, TextEncoding, ToolCommand, ViewKind, decode_latin1, encode_text, file_type,
-    hex_rows, minify_json, minify_xml, pretty_json, pretty_xml, sanitize_line,
+    hex_rows, is_database_file, minify_json, minify_xml, pretty_json, pretty_xml, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
 use std::ops::Range;
@@ -329,7 +329,9 @@ impl Ready {
             None => (None, false),
         };
         let mut hex = HexView::in_memory(file, b.bytes.clone());
-        let hex_bytes = if encoding.is_some() {
+        // A database (or its companion) stays read-only hex: only the
+        // Database view writes it.
+        let hex_bytes = if encoding.is_some() || is_database_file(path, &b.bytes) {
             b.bytes.clone()
         } else {
             hex.enable_editing();

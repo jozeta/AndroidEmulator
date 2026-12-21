@@ -17,8 +17,9 @@
 use super::super::highlight::Lang;
 use super::super::syntax::detect_lang;
 use aemu_core::{
-    DecodedText, EDIT_CAP, FileType, PrefEntry, ViewKind, decode_text, detect, file_type,
-    parse_axml, parse_shared_prefs, parse_shared_prefs_partial, render_xml,
+    DB_EDIT_ELSEWHERE, DecodedText, EDIT_CAP, FileType, PrefEntry, ViewKind, decode_text, detect,
+    file_type, is_database_file, parse_axml, parse_shared_prefs, parse_shared_prefs_partial,
+    render_xml,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -82,7 +83,10 @@ impl Built {
         let file_type = file_type(&bytes);
         let kind = detect(path, &bytes);
         let nul = bytes.iter().take(SNIFF).any(|b| *b == 0);
-        let special = matches!(file_type, FileType::Axml | FileType::Abx | FileType::Sqlite);
+        // A database or its companion is never edited as text or hex here.
+        let database = is_database_file(path, &bytes);
+        let special =
+            database || matches!(file_type, FileType::Axml | FileType::Abx | FileType::Sqlite);
         let text = if special || nul {
             None
         } else {
@@ -93,6 +97,7 @@ impl Built {
         }
         let mut rendered = None;
         let note = match file_type {
+            _ if database => Some(DB_EDIT_ELSEWHERE),
             FileType::Axml => match parse_axml(&bytes) {
                 Ok(root) => {
                     rendered = Some(render_xml(&root, EDIT_CAP));

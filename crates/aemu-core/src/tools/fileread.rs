@@ -82,6 +82,23 @@ impl FileType {
     }
 }
 
+/// The first bytes of every SQLite database file.
+pub(crate) const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Whether `path` names a database's companion file (`-wal`, `-shm` or
+/// `-journal`).
+pub fn is_db_companion(path: &str) -> bool {
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// Whether `path` and its first bytes `head` make a database file or one of
+/// its companions: only the Database view may write those.
+pub fn is_database_file(path: &str, head: &[u8]) -> bool {
+    is_db_companion(path) || head.starts_with(SQLITE_MAGIC)
+}
+
 /// The type of a file whose first bytes are `head`, by its magic number;
 /// text when its first 8 KiB hold no NUL and decode as UTF-8 (a character
 /// cut by the end of that window doesn't count against it).
