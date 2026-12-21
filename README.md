@@ -462,6 +462,33 @@ quitting the app, and a workbench of an installed app is closed (with a note) wh
 shows it was updated on the device. Everything comes from the APK and is shown as plain text, cut to
 a safe length.
 
+**Read a method as smali or Java-like.** In a workbench, open the **Code** tab: the left column lists
+the packages with their class counts; click one to list its classes, 2 000 to a page with
+**Previous** and **Next** (a class that couldn't be read whole says "partly unreadable"). Click a
+class to see its header, fields and methods, 64 methods to a page with **Previous methods** and
+**Next methods**, as **Smali** or **Java-like**. Click a method's `.method` line to open that method
+alone, then switch between **Smali** (exact, in baksmali's syntax), **Java-like** (a reading aid,
+never compilable: registers stay variables and anything it can't rebuild is kept as `// smali:`
+lines) and **Hex** (the method's code item: a 16-byte header, then its instructions). Switching keeps
+the instruction you were reading at the top. References in the code are drawn as links: click a class
+or method to open it (Back returns), a field to open its class, a string to list its uses, or a label
+(`:cond_0`, `:goto_1`) to scroll to it in the same method; right-click a link for **Find uses** and
+**Copy**. The method's header has **Who calls this**, **Hook this** and **Copy as smali** (also from
+the Java-like view). **Hook this** makes a Frida script that logs each call of that exact overload
+(its parameter types filled in): a workbench opened from an installed app hands it to that device's
+window, whose **Frida** tab opens with the template and a **Copy** button; a workbench opened on a
+file has no device, so the template is copied to the clipboard and the window says "Template
+copied". A static initializer (`<clinit>`) can't be hooked, and the button says so.
+
+**Find who calls a method or uses a string.** **Who calls this** on a method, **Find uses** on a
+link's right-click menu, or **Find uses** on a Strings hit opens the **Xrefs** tab with every use
+found: the method that calls, reads, writes or uses it (drawn as a link), the instruction's offset and
+the DEX file. Click a method to open it in the Code tab scrolled to that instruction (a field's
+static value opens the field's class). The first query builds an index of the app's code, which can
+take a while on a large app; at most 2 000 uses are listed. When the index stopped at a limit (a huge
+method, too many references or its time limit), each limit is listed as "Partial: …", because some
+uses may be missing. A query that failed has **Retry**.
+
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
 "Frida needs root. Use a Research device." and offers no buttons). Open the **Frida** tab and click
 **Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box

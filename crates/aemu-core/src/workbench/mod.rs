@@ -19,6 +19,8 @@ pub use memory::WORKBENCH_MEMORY_BUDGET;
 #[cfg(test)]
 mod code_tests;
 pub(crate) mod hex;
+mod hook;
+pub use hook::{HookTemplate, java_method_hook};
 mod native;
 mod search;
 mod session;

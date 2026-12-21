@@ -457,6 +457,12 @@ impl HexPane {
         self.shown.as_ref()
     }
 
+    /// The file being opened and where it will go, while it opens.
+    #[cfg(test)]
+    pub fn opening(&self) -> Option<(&HexFile, u64)> {
+        self.opening.as_ref().map(|o| (&o.file, o.jump))
+    }
+
     pub fn release_keys(&mut self) {
         if let Some(v) = &mut self.view {
             v.release_keys();

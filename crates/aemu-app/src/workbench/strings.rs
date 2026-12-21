@@ -7,8 +7,8 @@
 //! `clean` (a hit's snippet is already plain from the core, so its ranges
 //! stay exact); nothing is hover-only. `Debug` shows lengths only.
 
-use super::Ask;
 use super::nav::Place;
+use super::{Ask, StepReasons, step_buttons};
 use crate::panels::app_report::clean;
 use crate::panels::menu::small_note;
 use crate::theme::{Palette, palette_of};
@@ -39,6 +39,15 @@ const NO_KIND: &str = "Choose at least one kind to search";
 const NAME_CUT: &str = "The name is cut here; search for the class itself";
 const NOT_DEFINED: &str = "This app only refers to it, so there is no code to open";
 const KEY_TOO_LONG: &str = "Too long to look up";
+/// Said when Back or Forward restored a search text whose results are gone.
+pub const SEARCH_AGAIN: &str = "Search again to see these results.";
+const RES_PAGES: StepReasons = StepReasons {
+    back: "Previous",
+    forward: "Next",
+    no_back: "First page",
+    no_forward: "Last page",
+    neither: "All values are on this page",
+};
 
 /// The manifest's lines, plain (`clean`), and whether some were left out.
 pub fn manifest_lines(text: &str) -> (Vec<String>, bool) {
@@ -251,16 +260,10 @@ impl ResourcesView {
                 end,
                 self.total
             ));
-            let earlier = self.from > 0;
-            if ui.add_enabled(earlier, Button::new("Previous")).clicked() {
-                go = Some(self.from.saturating_sub(RES_PAGE));
-            }
-            let later = end < self.total;
-            if ui.add_enabled(later, Button::new("Next")).clicked() {
-                go = Some(end);
-            }
-            if !earlier && !later {
-                small_note(ui, "All values are on this page");
+            match step_buttons(ui, &RES_PAGES, self.from > 0, end < self.total) {
+                -1 => go = Some(self.from.saturating_sub(RES_PAGE)),
+                1 => go = Some(end),
+                _ => {}
             }
         });
         if let Some(from) = go {
@@ -319,6 +322,10 @@ pub struct StringsView {
     pub kinds: SearchKinds,
     pub(super) ask: Ask,
     results: Option<CodeResults>,
+    /// The text of the search the results (or the one waited for) are of.
+    results_for: Option<String>,
+    /// Back or Forward restored another text: its results are gone.
+    stale: bool,
 }
 
 impl Default for StringsView {
@@ -330,6 +337,8 @@ impl Default for StringsView {
             kinds: SearchKinds::ALL,
             ask: Ask::default(),
             results: None,
+            results_for: None,
+            stale: false,
         }
     }
 }
@@ -384,7 +393,31 @@ impl StringsView {
     pub fn start(&mut self) -> Option<(u64, CodeSearch)> {
         let search = self.query().ok()?;
         let request = self.ask.begin();
+        self.results_for = Some(self.text.clone());
+        self.stale = false;
         Some((request, search))
+    }
+
+    /// Back or Forward came to a search with text `q`: the text returns,
+    /// and results of another text are dropped (Search again shows them).
+    pub fn restore(&mut self, q: String) {
+        if q.is_empty() {
+            return;
+        }
+        if self.results_for.as_deref() != Some(q.as_str())
+            && (self.results.is_some() || self.ask.waiting())
+        {
+            self.results = None;
+            self.results_for = None;
+            self.ask = Ask::default();
+            self.stale = true;
+        }
+        self.text = q;
+    }
+
+    #[cfg(test)]
+    pub fn has_results(&self) -> bool {
+        self.results.is_some()
     }
 
     pub fn answer(&mut self, request: u64, update: WorkbenchUpdate) -> Result<(), WorkbenchUpdate> {
@@ -448,6 +481,9 @@ impl StringsView {
             });
         }
         self.ask.status_ui(ui, "Searching…");
+        if self.stale && self.results.is_none() {
+            small_note(ui, SEARCH_AGAIN);
+        }
         let results = self.results.as_ref()?;
         let p = palette_of(ui);
         ui.label(format!("{} hits", results.hits.len()));
@@ -523,7 +559,7 @@ fn hit_row(ui: &mut Ui, hit: &CodeHit, font: &FontId, p: &Palette) -> Option<Hit
                 action = Some(HitAction::FindUses(key.clone()));
             }
         }
-        (None, CodeKind::String) => {
+        (None, CodeKind::String | CodeKind::Class) => {
             ui.add_enabled(false, Button::new("Find uses").small());
             small_note(ui, KEY_TOO_LONG);
         }
@@ -839,5 +875,60 @@ mod tests {
             shown.iter().any(|t| t.contains("Only the first")),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn class_hit_without_key_says_why_find_uses_is_off() {
+        let mut v = StringsView {
+            text: "Main".into(),
+            ..StringsView::default()
+        };
+        let (request, _) = v.start().expect("starts");
+        let mut h = hit(CodeKind::Class, "com.ex.Main");
+        h.key = None;
+        assert!(
+            v.answer(
+                request,
+                WorkbenchUpdate::SearchResults(CodeResults {
+                    hits: vec![h],
+                    more: false,
+                    notes: vec![],
+                }),
+            )
+            .is_ok()
+        );
+        let shown = draw(|ui| {
+            v.ui(ui, WorkbenchId(1), &mut vec![]);
+        });
+        assert!(shown.iter().any(|t| t == "Find uses"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == KEY_TOO_LONG), "{shown:?}");
+    }
+
+    #[test]
+    fn resources_first_and_last_page_say_why() {
+        let mut r = ResourcesView::default();
+        let request = r.ask.begin();
+        let rows: Vec<ResourceRow> = (0..RES_PAGE)
+            .map(|n| ResourceRow {
+                apk: "base.apk".into(),
+                id: 0x7f01_0000 + n as u32,
+                name: format!("string/s{n}"),
+                value: "v".into(),
+            })
+            .collect();
+        assert!(
+            r.answer(
+                request,
+                WorkbenchUpdate::Resources {
+                    rows,
+                    total: RES_PAGE + 5,
+                    notes: vec![],
+                    cut: false,
+                },
+            )
+            .is_ok()
+        );
+        let shown = draw(|ui| r.ui(ui, WorkbenchId(1), &mut vec![]));
+        assert!(shown.iter().any(|t| t == "First page"), "{shown:?}");
     }
 }

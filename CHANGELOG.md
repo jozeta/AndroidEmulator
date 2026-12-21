@@ -12,6 +12,21 @@ All notable changes to AndroidEmulator are listed here, newest first.
   likely secrets marked, **Find uses** and **Open**. Back and Forward (⌘[ and ⌘]) and a breadcrumb
   follow the places opened. At most four are open at once; closing one, quitting, or an update of the
   app it came from removes its copy.
+- **Workbench: DEX code browser.** The **Code** tab lists packages, then a package's classes (2 000
+  to a page), then a class (64 methods to a page) or one method as **Smali**, **Java-like** or
+  **Hex** (its code item); switching keeps the instruction at the top. Classes, methods, fields,
+  strings and labels in the code are links (click to open or scroll; right-click for **Find uses**
+  and **Copy**). A method's header has **Who calls this**, **Hook this** (a Frida hook of that exact
+  overload: handed to the device window's Frida tab, or copied with "Template copied" when the
+  workbench has no device) and **Copy as smali**.
+- **Workbench: cross-references.** The **Xrefs** tab lists each use with its method (a link that
+  opens the method at that instruction), offset and kind, and "Partial: …" notes when the index
+  stopped at a limit.
+- **Fixed (workbench):** a single disabled Back, Forward, Previous or Next button now says why
+  ("Nothing to go back to", "Nothing ahead", "First page", "Last page"); a class hit too long to look
+  up shows a disabled **Find uses** with its reason, as a string hit does; a failed class list or
+  summary has **Retry**; going Back to an earlier search no longer shows a later search's results
+  ("Search again to see these results").
 - **Changed: an Unpin run's row reads "Bypass: Unpin".** Unpin is now one part of a bypass run,
   which can also hold the root-detection and screenshot bypasses (their buttons come with the Frida
   tab's update); a new bypass of an app restarts it with every part it already had.

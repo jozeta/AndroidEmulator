@@ -27,10 +27,6 @@ pub enum Place {
     /// A class by its descriptor (`Lcom/a/B;`).
     Class(String),
     /// A method by its key (`Lcls;->name(params)ret`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the DEX browser's method links (M6 T18) open it")
-    )]
     Method(String, CodeView),
     /// The Strings tab with this query.
     Strings(String),

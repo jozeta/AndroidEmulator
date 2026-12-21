@@ -799,6 +799,19 @@ impl App {
         for command in workbench_out {
             self.send(command);
         }
+        // "Hook this" templates go to their device's window (its Frida
+        // tab), or to the clipboard when that window isn't open.
+        let actions = self.workbenches.take_actions();
+        for done in crate::device_window::hand_off_workbench_actions(&self.windows, actions) {
+            if let Some(text) = done.copy {
+                ctx.copy_text(text);
+            }
+            if let Some(viewport) = done.focus {
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+                ctx.request_repaint_of(viewport);
+            }
+            self.workbenches.notice(ctx, done.request, done.note);
+        }
         for message in orphans.iter().filter_map(banner_for) {
             self.state.push_message(message);
         }

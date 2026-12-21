@@ -14,13 +14,18 @@
 //! as plain text through `clean`, nothing is hover-only, and `Debug` shows
 //! lengths only.
 //!
-//! This task (M6 T17) draws the files, hex, manifest, resources and
-//! strings; the Code, Xrefs and Native tabs show the core's lists and text
-//! plainly until T18 and T19 build their browsers.
+//! The Code tab is the DEX browser (`code.rs`) and the Xrefs tab lists
+//! uses (`xrefs.rs`). "Hook this" on a method makes the Java method hook
+//! template: a workbench of an installed app hands it to that device's
+//! window as a [`WorkbenchAction`] (its Frida tab); one opened on a file
+//! has no device and copies it ("Template copied"). The Native tab shows
+//! the core's lists plainly until T19 builds its views.
 
+pub mod code;
 pub mod files;
 pub mod nav;
 pub mod strings;
+pub mod xrefs;
 
 pub use nav::{Nav, Place};
 
@@ -29,29 +34,116 @@ use crate::panels::menu::small_note;
 use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
-    ClassRow, CodeView, Command, HexFile, MAX_METHODS_PER_REQUEST, NativeLibRow, UserError,
-    WORKBENCH_APP_CHANGED, WorkbenchCommand, WorkbenchId, WorkbenchSource, WorkbenchSummary,
-    WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, split_entry_key,
+    Command, HexFile, NativeLibRow, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
+    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, java_method_hook,
+    split_entry_key,
 };
-use egui::{
-    Button, CentralPanel, Id, Key, Label, Modifiers, Panel, RichText, ScrollArea, Ui, ViewportId,
-};
+use code::{CodeAction, CodePane};
+use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, ScrollArea, Ui, ViewportId};
 use files::{HexPane, TreeCache, TreeClick};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use strings::{HitAction, ManifestView, ResourcesView, StringsView};
+use xrefs::{XrefOpen, XrefsPane};
 
 /// Characters of a title, name or line shown.
 const TITLE_LIMIT: usize = 120;
 const NAME_LIMIT: usize = 300;
-const LINE_LIMIT: usize = 2_000;
 const NOTE_LIMIT: usize = 400;
-/// Classes listed per package.
-const CLASS_PAGE: usize = 2_000;
 /// Opens whose window closed before their id came, remembered at most.
+/// The core answers every Open at once (a refusal or a progress note), so
+/// an orphan waits a moment at most; 64 is far past what a user can close
+/// in that moment.
 const MAX_ORPHANS: usize = 64;
+
+/// Said when a hook template was put on the clipboard.
+pub const TEMPLATE_COPIED: &str = "Template copied";
+/// Said when a hook template went to the device window's Frida tab.
+pub const TEMPLATE_SENT: &str = "The hook template is in the device window's Frida tab";
+/// Said when the device window that should take a template isn't open.
+pub const TEMPLATE_COPIED_NO_WINDOW: &str =
+    "Template copied: the device's window isn't open, so it can't take the template";
+
+/// What a workbench window asks the app to do outside it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum WorkbenchAction {
+    /// Open this hook template (a new unsaved script named after
+    /// `name_hint`) in the device window's Frida tab. `abi` is the
+    /// library's ABI for a native hook (`None` for Java).
+    HookTemplate {
+        name_hint: String,
+        text: String,
+        abi: Option<String>,
+    },
+}
+
+impl fmt::Debug for WorkbenchAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkbenchAction::HookTemplate {
+                name_hint,
+                text,
+                abi,
+            } => write!(
+                f,
+                "HookTemplate(name_hint: {} bytes, text: {} bytes, abi: {:?} bytes)",
+                name_hint.len(),
+                text.len(),
+                abi.as_ref().map(String::len)
+            ),
+        }
+    }
+}
+
+/// The labels of a pair of step buttons and why each is off: one reason
+/// when one is off, `neither` when both are.
+#[derive(Clone, Copy)]
+pub struct StepReasons {
+    pub back: &'static str,
+    pub forward: &'static str,
+    pub no_back: &'static str,
+    pub no_forward: &'static str,
+    pub neither: &'static str,
+}
+
+/// The reason shown beside a pair of step buttons, if any is off.
+pub fn step_reason(r: &StepReasons, can_back: bool, can_forward: bool) -> Option<&'static str> {
+    match (can_back, can_forward) {
+        (false, false) => Some(r.neither),
+        (false, true) => Some(r.no_back),
+        (true, false) => Some(r.no_forward),
+        (true, true) => None,
+    }
+}
+
+/// Two step buttons with the reason for an off one as small text: -1 or 1
+/// for the one clicked, else 0.
+pub fn step_buttons(ui: &mut Ui, r: &StepReasons, can_back: bool, can_forward: bool) -> i8 {
+    let mut step = 0;
+    if ui.add_enabled(can_back, Button::new(r.back)).clicked() {
+        step = -1;
+    }
+    if ui
+        .add_enabled(can_forward, Button::new(r.forward))
+        .clicked()
+    {
+        step = 1;
+    }
+    if let Some(reason) = step_reason(r, can_back, can_forward) {
+        small_note(ui, reason);
+    }
+    step
+}
+
+const NAV_STEPS: StepReasons = StepReasons {
+    back: "◀ Back",
+    forward: "Forward ▶",
+    no_back: "Nothing to go back to",
+    no_forward: "Nothing ahead",
+    neither: "Back and Forward (Cmd/Ctrl+[ and ]) follow the places you open",
+};
 
 /// The tabs of a workbench window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,304 +282,6 @@ impl Ask {
     }
 }
 
-/// Packages with their class counts.
-type Packages = Vec<(String, u32)>;
-
-/// The Code tab: the packages, a package's classes and a class's or
-/// method's smali (T18 builds the full browser on these).
-#[derive(Default)]
-struct CodePane {
-    packages_ask: Ask,
-    /// (package, class count) and the class index's notes.
-    packages: Option<(Packages, Vec<String>)>,
-    classes_ask: Ask,
-    classes: Option<(String, Vec<ClassRow>)>,
-    asked_package: String,
-    code_ask: Ask,
-    asked_place: Option<Place>,
-    /// The place shown, its lines (plain) and whether methods were left out.
-    code: Option<(Place, Vec<String>, bool)>,
-}
-
-impl CodePane {
-    fn ensure(&mut self, id: WorkbenchId, out: &mut Vec<WorkbenchCommand>) {
-        if self.packages.is_none() && self.packages_ask.idle() {
-            let request = self.packages_ask.begin();
-            out.push(WorkbenchCommand::Packages { id, request });
-        }
-    }
-
-    fn package(&mut self, id: WorkbenchId, package: String, out: &mut Vec<WorkbenchCommand>) {
-        self.ensure(id, out);
-        self.code = None;
-        self.asked_place = None;
-        if self.classes.as_ref().is_some_and(|(p, _)| *p == package) {
-            return;
-        }
-        let request = self.classes_ask.begin();
-        self.asked_package.clone_from(&package);
-        out.push(WorkbenchCommand::Classes {
-            id,
-            package,
-            from: 0,
-            n: CLASS_PAGE,
-            request,
-        });
-    }
-
-    fn open(&mut self, id: WorkbenchId, place: Place, out: &mut Vec<WorkbenchCommand>) {
-        if self.code.as_ref().is_some_and(|(p, ..)| *p == place) {
-            return;
-        }
-        let request = self.code_ask.begin();
-        let command = match &place {
-            Place::Class(class) => WorkbenchCommand::ClassView {
-                id,
-                class: class.clone(),
-                view: CodeView::Smali,
-                methods: 0..MAX_METHODS_PER_REQUEST,
-                request,
-            },
-            Place::Method(method, view) => WorkbenchCommand::MethodView {
-                id,
-                method: method.clone(),
-                view: *view,
-                request,
-            },
-            _ => return,
-        };
-        self.asked_place = Some(place);
-        out.push(command);
-    }
-
-    /// An answer for this tab (with a hex place to show for `CodeAt`), or
-    /// the update back.
-    fn answer(
-        &mut self,
-        request: u64,
-        update: WorkbenchUpdate,
-    ) -> Result<Option<Place>, WorkbenchUpdate> {
-        let update = match self.packages_ask.take(request, update) {
-            Ok(Some(WorkbenchUpdate::Packages { packages, notes })) => {
-                self.packages = Some((packages, notes));
-                return Ok(None);
-            }
-            Ok(_) => return Ok(None),
-            Err(u) => u,
-        };
-        let update = match self.classes_ask.take(request, update) {
-            Ok(Some(WorkbenchUpdate::Classes(rows))) => {
-                self.classes = Some((std::mem::take(&mut self.asked_package), rows));
-                return Ok(None);
-            }
-            Ok(_) => return Ok(None),
-            Err(u) => u,
-        };
-        match self.code_ask.take(request, update)? {
-            Some(WorkbenchUpdate::Code(text)) => {
-                let lines = text.text.lines().map(|l| clean(l, LINE_LIMIT)).collect();
-                if let Some(place) = self.asked_place.take() {
-                    self.code = Some((place, lines, text.more_methods));
-                }
-                Ok(None)
-            }
-            Some(WorkbenchUpdate::CodeAt { file, offset, .. }) => {
-                self.asked_place = None;
-                Ok(Some(Place::Hex(file, offset)))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn ui(
-        &mut self,
-        ui: &mut Ui,
-        id: WorkbenchId,
-        out: &mut Vec<WorkbenchCommand>,
-    ) -> Option<Place> {
-        self.ensure(id, out);
-        let mut go = None;
-        self.packages_ask.status_ui(ui, "Reading the classes…");
-        self.classes_ask.status_ui(ui, "Listing the classes…");
-        self.code_ask.status_ui(ui, "Printing the code…");
-        if let Some((_, notes)) = &self.packages {
-            for note in notes {
-                small_note(ui, &clean(note, NOTE_LIMIT));
-            }
-        }
-        if let Some((_, lines, more)) = &self.code {
-            if *more {
-                small_note(
-                    ui,
-                    "More methods follow; only the first ones are printed here.",
-                );
-            }
-            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-            ScrollArea::both()
-                .id_salt("wb-code")
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, lines.len(), |ui, range| {
-                    for line in lines.get(range).unwrap_or(&[]) {
-                        ui.add(Label::new(RichText::new(line).monospace()).extend());
-                    }
-                });
-            return None;
-        }
-        let Some((packages, _)) = &self.packages else {
-            return None;
-        };
-        if packages.is_empty() {
-            small_note(ui, "No classes were found in this APK's DEX files.");
-            return None;
-        }
-        ui.columns(2, |cols| {
-            let [left, right] = cols else {
-                return;
-            };
-            let row_h = left.spacing().interact_size.y;
-            ScrollArea::vertical()
-                .id_salt("wb-packages")
-                .auto_shrink([false, false])
-                .show_rows(left, row_h, packages.len(), |ui, range| {
-                    for (pkg, count) in packages.get(range).unwrap_or(&[]) {
-                        let chosen = self.classes.as_ref().is_some_and(|(p, _)| p == pkg);
-                        let text = format!("{} ({count})", nav::package_label(pkg));
-                        if ui.selectable_label(chosen, text).clicked() {
-                            go = Some(Place::Package(pkg.clone()));
-                        }
-                    }
-                });
-            match &self.classes {
-                Some((_, rows)) => {
-                    if rows.len() >= CLASS_PAGE {
-                        small_note(
-                            right,
-                            &format!("The first {CLASS_PAGE} classes are listed."),
-                        );
-                    }
-                    let row_h = right.spacing().interact_size.y;
-                    ScrollArea::vertical()
-                        .id_salt("wb-classes")
-                        .auto_shrink([false, false])
-                        .show_rows(right, row_h, rows.len(), |ui, range| {
-                            for c in rows.get(range).unwrap_or(&[]) {
-                                let mut text = clean(&c.name, NAME_LIMIT);
-                                if !c.complete {
-                                    text.push_str(" (partly unreadable)");
-                                }
-                                if ui.selectable_label(false, text).clicked() {
-                                    go = Some(Place::Class(c.key.clone()));
-                                }
-                            }
-                        });
-                }
-                None => small_note(right, "Choose a package to list its classes."),
-            }
-        });
-        go
-    }
-}
-
-/// The Xrefs tab: the uses of one target (T18 opens the sites).
-#[derive(Default)]
-struct XrefsPane {
-    ask: Ask,
-    target: Option<XrefTarget>,
-    sites: Vec<XrefRow>,
-    more: bool,
-    partial: Vec<String>,
-    loaded: bool,
-}
-
-impl XrefsPane {
-    fn find(&mut self, id: WorkbenchId, target: XrefTarget, out: &mut Vec<WorkbenchCommand>) {
-        if self.target.as_ref() == Some(&target) && (self.loaded || self.ask.waiting()) {
-            return;
-        }
-        let request = self.ask.begin();
-        self.target = Some(target.clone());
-        self.loaded = false;
-        self.sites.clear();
-        self.partial.clear();
-        self.more = false;
-        out.push(WorkbenchCommand::Xrefs {
-            id,
-            target,
-            request,
-        });
-    }
-
-    fn answer(&mut self, request: u64, update: WorkbenchUpdate) -> Result<(), WorkbenchUpdate> {
-        if let Some(WorkbenchUpdate::Xrefs {
-            sites,
-            more,
-            partial,
-        }) = self.ask.take(request, update)?
-        {
-            self.sites = sites;
-            self.more = more;
-            self.partial = partial;
-            self.loaded = true;
-        }
-        Ok(())
-    }
-
-    fn ui(&mut self, ui: &mut Ui) {
-        let Some(target) = &self.target else {
-            small_note(
-                ui,
-                "Choose Find uses on a hit in the Strings tab to list where it is used.",
-            );
-            return;
-        };
-        ui.label(RichText::new(nav::target_label(target)).strong());
-        self.ask
-            .status_ui(ui, "Finding uses (the first time builds the index)…");
-        for note in &self.partial {
-            small_note(ui, &clean(note, NOTE_LIMIT));
-        }
-        if !self.loaded {
-            return;
-        }
-        ui.label(format!("{} uses", self.sites.len()));
-        if self.more {
-            small_note(ui, "Only the first uses are listed.");
-        }
-        let p = palette_of(ui);
-        let row_h = ui.spacing().interact_size.y;
-        ScrollArea::both()
-            .id_salt("wb-xrefs")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, self.sites.len(), |ui, range| {
-                for s in self.sites.get(range).unwrap_or(&[]) {
-                    ui.horizontal(|ui| {
-                        let kind = match s.kind {
-                            XrefUse::Call => "calls",
-                            XrefUse::Read => "reads",
-                            XrefUse::Write => "writes",
-                            XrefUse::Uses => "uses",
-                        };
-                        ui.label(RichText::new(kind).small().color(p.muted));
-                        ui.add(
-                            Label::new(RichText::new(clean(&s.shown, NAME_LIMIT)).monospace())
-                                .extend(),
-                        );
-                        let at = if s.on_field {
-                            "static value".to_owned()
-                        } else {
-                            format!("at {:#x}", s.offset)
-                        };
-                        ui.label(
-                            RichText::new(format!("{at} · {}", clean(&s.dex, 120)))
-                                .small()
-                                .color(p.muted),
-                        );
-                    });
-                }
-            });
-    }
-}
-
 /// The Native tab: the libraries and their notes (T19 builds the views).
 #[derive(Default)]
 struct NativePane {
@@ -607,6 +401,13 @@ pub struct WorkbenchWindow {
     xrefs: XrefsPane,
     native: NativePane,
     out: Vec<WorkbenchCommand>,
+    /// What the app is asked to do (a hook template for the device).
+    actions: Vec<WorkbenchAction>,
+    /// Text to put on the clipboard in the next pass.
+    clipboard: Option<String>,
+    /// The last thing done (a copy, a template sent), said under the
+    /// breadcrumb.
+    notice: Option<String>,
 }
 
 /// What `Opened` said.
@@ -661,6 +462,9 @@ impl WorkbenchWindow {
             xrefs: XrefsPane::default(),
             native: NativePane::default(),
             out: Vec::new(),
+            actions: Vec::new(),
+            clipboard: None,
+            notice: None,
         }
     }
 
@@ -703,6 +507,7 @@ impl WorkbenchWindow {
         if let Some(h) = &mut self.hex {
             all.extend(h.take_commands());
         }
+        all.extend(self.code.take_commands());
         all
     }
 
@@ -724,6 +529,7 @@ impl WorkbenchWindow {
     /// failed there (a view asks only for what it neither holds nor waits
     /// for).
     fn go(&mut self, place: Place) {
+        self.notice = None;
         self.nav.go(place.clone());
         self.visit(place);
     }
@@ -746,7 +552,50 @@ impl WorkbenchWindow {
         {
             h.release_keys();
         }
+        if tab != WbTab::Code {
+            self.code.release_keys();
+        }
         self.tab = tab;
+    }
+
+    /// What the Code tab asked for.
+    fn code_action(&mut self, action: CodeAction) {
+        match action {
+            CodeAction::Go(place) => self.go(place),
+            CodeAction::Hook(key) => self.hook(&key),
+            CodeAction::Copy(text, note) => {
+                self.clipboard = Some(text);
+                self.notice = Some(note.to_owned());
+            }
+        }
+    }
+
+    /// A row of the Xrefs tab: its method, scrolled to the use.
+    fn open_xref(&mut self, open: XrefOpen) {
+        self.go(open.place);
+        if let Some(anchor) = open.anchor {
+            self.code.scroll_to(anchor);
+        }
+    }
+
+    /// "Hook this" on method `key`: the template goes to the device's
+    /// window, or (no device) to the clipboard.
+    fn hook(&mut self, key: &str) {
+        let Some(t) = java_method_hook(key) else {
+            self.notice = Some(code::NOT_HOOKABLE.to_owned());
+            return;
+        };
+        if self.device.is_some() {
+            self.actions.push(WorkbenchAction::HookTemplate {
+                name_hint: t.name_hint,
+                text: t.text,
+                abi: None,
+            });
+            self.notice = Some(TEMPLATE_SENT.to_owned());
+        } else {
+            self.clipboard = Some(t.text);
+            self.notice = Some(TEMPLATE_COPIED.to_owned());
+        }
     }
 
     /// Shows `place` (no history step).
@@ -777,11 +626,7 @@ impl WorkbenchWindow {
             Place::Resources => self.resources.ensure(id, out),
             Place::Package(p) => self.code.package(id, p, out),
             place @ (Place::Class(_) | Place::Method(..)) => self.code.open(id, place, out),
-            Place::Strings(q) => {
-                if !q.is_empty() {
-                    self.strings.text = q;
-                }
-            }
+            Place::Strings(q) => self.strings.restore(q),
             Place::Xrefs(t) => self.xrefs.find(id, t, out),
             Place::Lib(..) | Place::Disasm(..) => self.native.ensure(id, out),
         }
@@ -863,7 +708,7 @@ impl WorkbenchWindow {
             return;
         };
         let update = match self.code.answer(request, update) {
-            Ok(Some(place)) => return self.go(place),
+            Ok(Some(action)) => return self.code_action(action),
             Ok(None) => return,
             Err(u) => u,
         };
@@ -924,6 +769,9 @@ impl WorkbenchWindow {
             }
             return;
         }
+        if let Some(text) = self.clipboard.take() {
+            ui.ctx().copy_text(text);
+        }
         let back = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::OpenBracket));
         let forward = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::CloseBracket));
         if back {
@@ -938,7 +786,7 @@ impl WorkbenchWindow {
             .default_size(300.0)
             .show(ui, |ui| {
                 ui.label(RichText::new(title).strong());
-                self.summary_ui(ui);
+                self.summary_ui(ui, id);
                 if left_out > 0 {
                     small_note(
                         ui,
@@ -979,9 +827,12 @@ impl WorkbenchWindow {
         });
     }
 
-    fn summary_ui(&mut self, ui: &mut Ui) {
+    fn summary_ui(&mut self, ui: &mut Ui, id: WorkbenchId) {
         self.summary_ask
             .status_ui(ui, "Counting classes and secrets…");
+        if self.summary_ask.failed.is_some() && ui.button("Retry").clicked() {
+            self.retry_summary(id);
+        }
         let Some(s) = &self.summary else {
             return;
         };
@@ -1010,22 +861,8 @@ impl WorkbenchWindow {
         let mut go = None;
         let (can_back, can_forward) = (self.nav.can_back(), self.nav.can_forward());
         let mut step = 0i8;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(can_back, Button::new("◀ Back")).clicked() {
-                step = -1;
-            }
-            if ui
-                .add_enabled(can_forward, Button::new("Forward ▶"))
-                .clicked()
-            {
-                step = 1;
-            }
-            if !can_back && !can_forward {
-                small_note(
-                    ui,
-                    "Back and Forward (Cmd/Ctrl+[ and ]) follow the places you open",
-                );
-            }
+        ui.horizontal_wrapped(|ui| {
+            step = step_buttons(ui, &NAV_STEPS, can_back, can_forward);
             for (i, (label, place)) in self.nav.breadcrumb().into_iter().enumerate() {
                 if i > 0 {
                     ui.label("›");
@@ -1043,6 +880,15 @@ impl WorkbenchWindow {
         if let Some(place) = go {
             self.go(place);
         }
+        if let Some(n) = &self.notice {
+            small_note(ui, n);
+        }
+    }
+
+    /// Asks for the summary again (after it failed).
+    fn retry_summary(&mut self, id: WorkbenchId) {
+        let request = self.summary_ask.begin();
+        self.out.push(WorkbenchCommand::Summary { id, request });
     }
 
     fn tab_ui(&mut self, ui: &mut Ui, id: WorkbenchId) {
@@ -1071,11 +917,16 @@ impl WorkbenchWindow {
                 }
             }
             WbTab::Code => {
-                if let Some(place) = self.code.ui(ui, id, &mut self.out) {
-                    self.go(place);
+                let hex_id = Id::unique(("wb-method-hex", self.open_request));
+                if let Some(action) = self.code.ui(ui, id, hex_id, &mut self.out) {
+                    self.code_action(action);
                 }
             }
-            WbTab::Xrefs => self.xrefs.ui(ui),
+            WbTab::Xrefs => {
+                if let Some(open) = self.xrefs.ui(ui, id, &mut self.out) {
+                    self.open_xref(open);
+                }
+            }
             WbTab::Native => self.native.ui(ui, id, &mut self.out),
         }
     }
@@ -1174,6 +1025,35 @@ impl WorkbenchWindows {
         out
     }
 
+    /// What the windows ask of the app: each with its window (its open
+    /// request) and the device it came from.
+    pub fn take_actions(&mut self) -> Vec<(u64, String, WorkbenchAction)> {
+        let mut all = Vec::new();
+        for h in &self.windows {
+            let mut w = lock(&h.state);
+            let actions = std::mem::take(&mut w.actions);
+            if let Some(device) = w.device.clone() {
+                all.extend(
+                    actions
+                        .into_iter()
+                        .map(|a| (w.open_request, device.clone(), a)),
+                );
+            }
+        }
+        all
+    }
+
+    /// Says `text` in the window opened by `request` (and redraws it).
+    pub fn notice(&self, ctx: &egui::Context, request: u64, text: &str) {
+        for h in &self.windows {
+            let mut w = lock(&h.state);
+            if w.open_request == request {
+                w.notice = Some(text.to_owned());
+                ctx.request_repaint_of(h.viewport);
+            }
+        }
+    }
+
     /// Closes every window (at quit): their `Close` commands.
     pub fn close_all(&mut self) -> Vec<Command> {
         for h in &self.windows {
@@ -1203,8 +1083,9 @@ impl WorkbenchWindows {
                     // A gone core is reported by the main window.
                     let _ = commands.send(Command::Workbench(c));
                 }
-                if w.closed {
-                    // The main window drops it (and sends Close) next pass.
+                if w.closed || !w.actions.is_empty() {
+                    // The main window drops it (and sends Close), or hands
+                    // its actions on, next pass.
                     ui.ctx().request_repaint_of(ViewportId::ROOT);
                 }
             });
@@ -1604,5 +1485,147 @@ mod tests {
         );
         assert_eq!(set.with(0, |w| w.hex_file()), None);
         assert!(out.is_empty());
+    }
+
+    // ---- T17 review Minors, fixed in T18 ----
+
+    #[test]
+    fn one_disabled_step_button_says_why() {
+        assert_eq!(
+            step_reason(&NAV_STEPS, false, true),
+            Some("Nothing to go back to")
+        );
+        assert_eq!(step_reason(&NAV_STEPS, true, false), Some("Nothing ahead"));
+        assert_eq!(step_reason(&NAV_STEPS, true, true), None);
+        assert_eq!(
+            step_reason(&NAV_STEPS, false, false),
+            Some(NAV_STEPS.neither)
+        );
+        // Drawn: two places opened, so nothing is ahead.
+        let mut set = WorkbenchWindows::default();
+        open_one(&mut set, 5);
+        set.with(0, |w| {
+            w.go(Place::Manifest);
+            w.go(Place::Resources);
+        });
+        let shown = draw(&set, 0);
+        assert!(shown.iter().any(|t| t == "Nothing ahead"), "{shown:?}");
+        set.with(0, |w| {
+            w.back();
+            w.back();
+        });
+        let shown = draw(&set, 0);
+        assert!(
+            shown.iter().any(|t| t == "Nothing to go back to"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn failed_packages_and_summary_can_be_retried() {
+        let mut set = WorkbenchWindows::default();
+        open_one(&mut set, 5);
+        let summary = set
+            .sync()
+            .into_iter()
+            .find_map(|c| match c {
+                Command::Workbench(WorkbenchCommand::Summary { request, .. }) => Some(request),
+                _ => None,
+            })
+            .expect("summary asked");
+        let mut out = vec![];
+        set.route(
+            WorkbenchId(5),
+            summary,
+            WorkbenchUpdate::Failed(uerr("Counting took too long", "")),
+            &mut out,
+        );
+        set.with(0, |w| w.choose_tab(WbTab::Code));
+        let shown = draw(&set, 0);
+        let packages = workbench_commands(set.sync())
+            .into_iter()
+            .find_map(|c| match c {
+                WorkbenchCommand::Packages { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("the Code tab asks for the packages");
+        assert!(shown.iter().any(|t| t == "Retry"), "{shown:?}");
+        set.route(
+            WorkbenchId(5),
+            packages,
+            WorkbenchUpdate::Failed(uerr("The class index took too long", "")),
+            &mut out,
+        );
+        let shown = draw(&set, 0);
+        assert_eq!(
+            shown.iter().filter(|t| *t == "Retry").count(),
+            2,
+            "the summary's and the Code tab's: {shown:?}"
+        );
+        set.with(0, |w| {
+            w.retry_summary(WorkbenchId(5));
+            let id = WorkbenchId(5);
+            let mut out = vec![];
+            w.code.retry_failed(id, &mut out);
+            w.out.extend(out);
+        });
+        let sent = workbench_commands(set.sync());
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, WorkbenchCommand::Summary { .. })),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, WorkbenchCommand::Packages { .. })),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn back_to_another_search_drops_its_results() {
+        let mut set = WorkbenchWindows::default();
+        open_one(&mut set, 5);
+        set.with(0, |w| {
+            w.strings.text = "token".into();
+            let (request, _) = w.strings.start().expect("starts");
+            w.nav.go(Place::Strings("token".into()));
+            assert!(
+                w.strings
+                    .answer(
+                        request,
+                        WorkbenchUpdate::SearchResults(aemu_core::CodeResults {
+                            hits: vec![],
+                            more: false,
+                            notes: vec![],
+                        }),
+                    )
+                    .is_ok()
+            );
+            w.strings.text = "password".into();
+            let (request, _) = w.strings.start().expect("starts");
+            w.nav.go(Place::Strings("password".into()));
+            assert!(
+                w.strings
+                    .answer(
+                        request,
+                        WorkbenchUpdate::SearchResults(aemu_core::CodeResults {
+                            hits: vec![],
+                            more: false,
+                            notes: vec![],
+                        }),
+                    )
+                    .is_ok()
+            );
+            assert!(w.strings.has_results());
+            w.back();
+            assert_eq!(w.strings.text, "token");
+            assert!(!w.strings.has_results(), "password's results are gone");
+        });
+        let shown = draw(&set, 0);
+        assert!(
+            shown.iter().any(|t| t == strings::SEARCH_AGAIN),
+            "{shown:?}"
+        );
     }
 }

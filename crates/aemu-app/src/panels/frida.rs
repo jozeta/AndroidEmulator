@@ -63,6 +63,32 @@ const DOWNLOADING_TEXT: &str = "Downloading Frida…";
 /// install ends once each of them has ended (installed, failed or refused).
 const FRIDA_PACKAGES: u64 = 2;
 
+/// Characters of a pending hook template shown as its preview.
+const HOOK_PREVIEW: usize = 200;
+
+/// A hook template from the workbench ("Hook this"), held until the Scripts
+/// editor (M6 T21) opens it as a new unsaved script. Until then the tab
+/// shows it with Copy and Dismiss. Its text is the app's names in a
+/// template: plain, never logged; `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingHook {
+    pub name_hint: String,
+    pub text: String,
+    pub abi: Option<String>,
+}
+
+impl std::fmt::Debug for PendingHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PendingHook(name_hint: {} bytes, text: {} bytes, abi: {:?} bytes)",
+            self.name_hint.len(),
+            self.text.len(),
+            self.abi.as_ref().map(String::len)
+        )
+    }
+}
+
 /// The tab's state for one device window.
 #[derive(Debug)]
 pub struct FridaTab {
@@ -116,6 +142,9 @@ pub struct FridaTab {
     /// "How to use Frida" is open (closed at first; never saved).
     help_open: bool,
     pub traces: TraceView,
+    /// The latest hook template from a workbench, for the Scripts editor
+    /// (M6 T21 opens it there and drops this card).
+    pub pending_hook: Option<PendingHook>,
 }
 
 /// The help's steps: a title and its plain text (never Markdown), naming
@@ -234,6 +263,7 @@ impl Default for FridaTab {
             scroll_to_run: None,
             help_open: false,
             traces: TraceView::default(),
+            pending_hook: None,
         }
     }
 }
@@ -685,6 +715,47 @@ impl FridaTab {
         }
     }
 
+    /// The hook template a workbench sent: its name, the start of its
+    /// text, Copy and Dismiss.
+    pub fn pending_hook_ui(&mut self, ui: &mut Ui) {
+        let Some(hook) = &self.pending_hook else {
+            return;
+        };
+        let mut dismiss = false;
+        ui.group(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Hook template from the workbench: {}",
+                    plain(&hook.name_hint, 64)
+                ))
+                .strong(),
+            );
+            let preview = hook
+                .text
+                .lines()
+                .find(|l| l.starts_with("const "))
+                .unwrap_or_default();
+            ui.add(Label::new(
+                RichText::new(plain(preview, HOOK_PREVIEW)).monospace(),
+            ));
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(hook.text.clone());
+                }
+                if ui.button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+            muted(
+                ui,
+                "Copy puts the whole template on the clipboard, to paste into a script.",
+            );
+        });
+        if dismiss {
+            self.pending_hook = None;
+        }
+    }
+
     /// The tab. `apps`: the Apps tab's list (the package choice).
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -698,6 +769,7 @@ impl FridaTab {
         out: &mut Vec<Command>,
     ) {
         let has_loaded = traces.is_some_and(|t| !t.loaded().is_empty());
+        self.pending_hook_ui(ui);
         if device == DeviceKind::PlayStore {
             // No buttons: Frida needs root.
             ui.label(RichText::new(FRIDA_NEEDS_ROOT).strong());
@@ -2158,5 +2230,29 @@ mod tests {
             .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, runs));
         assert!(b.drawn().iter().any(|t| t == TOO_MANY));
         assert!(TOO_MANY.contains(&MAX_RUNS_PER_DEVICE.to_string()));
+    }
+
+    #[test]
+    fn a_pending_hook_template_is_shown_with_copy_and_dismiss() {
+        let mut tab = FridaTab {
+            pending_hook: Some(PendingHook {
+                name_hint: "hook-login-check".into(),
+                text: "const CLASS_NAME = \"com.ex.Login\";".into(),
+                abi: None,
+            }),
+            ..FridaTab::default()
+        };
+        let ctx = egui::Context::default();
+        let shown = crate::workspaces::testing::texts(&ctx, |ui| tab.pending_hook_ui(ui));
+        assert!(
+            shown.iter().any(|t| t.contains("hook-login-check")),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "Copy"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Dismiss"), "{shown:?}");
+        assert!(
+            shown.iter().any(|t| t.contains("com.ex.Login")),
+            "the template's start is shown as text: {shown:?}"
+        );
     }
 }

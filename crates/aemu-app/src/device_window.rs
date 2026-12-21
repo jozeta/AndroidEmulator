@@ -561,6 +561,50 @@ pub fn hand_off_events_and_highlights(
     (repaint, orphans)
 }
 
+/// What became of one workbench action: the workbench (its open request)
+/// and what it says, the text to copy when the device's window isn't open,
+/// and the device window to bring forward when it took the action.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookHandOff {
+    pub request: u64,
+    pub note: &'static str,
+    pub copy: Option<String>,
+    pub focus: Option<ViewportId>,
+}
+
+/// Hands each workbench action (from `WorkbenchWindows::take_actions`) to
+/// its device's window; a device whose window isn't open gets nothing, and
+/// the template is copied instead.
+pub fn hand_off_workbench_actions(
+    windows: &BTreeMap<String, DeviceWindow>,
+    actions: Vec<(u64, String, crate::workbench::WorkbenchAction)>,
+) -> Vec<HookHandOff> {
+    use crate::workbench::{TEMPLATE_COPIED_NO_WINDOW, TEMPLATE_SENT, WorkbenchAction};
+    actions
+        .into_iter()
+        .map(|(request, device, action)| match windows.get(&device) {
+            Some(w) => {
+                w.open_hook_template(action);
+                HookHandOff {
+                    request,
+                    note: TEMPLATE_SENT,
+                    copy: None,
+                    focus: Some(w.viewport()),
+                }
+            }
+            None => {
+                let WorkbenchAction::HookTemplate { text, .. } = action;
+                HookHandOff {
+                    request,
+                    note: TEMPLATE_COPIED_NO_WINDOW,
+                    copy: Some(text),
+                    focus: None,
+                }
+            }
+        })
+        .collect()
+}
+
 /// What one device window shows and remembers between passes.
 pub struct WindowState {
     device: DeviceSummary,
@@ -897,6 +941,26 @@ impl DeviceWindow {
     ) -> Self {
         lock(&self.state).tools.traces = Some(crate::panels::traces::SharedTraces(source));
         self
+    }
+
+    /// A hook template from a workbench of this device's app: the Frida tab
+    /// opens with it held for the Scripts editor (M6 T21 opens it there).
+    pub fn open_hook_template(&self, action: crate::workbench::WorkbenchAction) {
+        let mut st = lock(&self.state);
+        match action {
+            crate::workbench::WorkbenchAction::HookTemplate {
+                name_hint,
+                text,
+                abi,
+            } => {
+                st.tools.frida.pending_hook = Some(crate::panels::frida::PendingHook {
+                    name_hint,
+                    text,
+                    abi,
+                });
+            }
+        }
+        st.tools.open(crate::panels::PanelKind::Frida);
     }
 
     /// What the core said about Frida on this device.
@@ -8014,5 +8078,39 @@ mod tests {
             "typed text reached the device: {out:?}"
         );
         assert_eq!(lock(&w.state).tools.logcat.bar.save_name, "Er");
+    }
+
+    #[test]
+    fn hook_template_opens_the_frida_tab() {
+        use crate::workbench::{TEMPLATE_COPIED_NO_WINDOW, TEMPLATE_SENT, WorkbenchAction};
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "d".to_owned(),
+            DeviceWindow::new(device("d", RunState::Running), None),
+        );
+        let action = WorkbenchAction::HookTemplate {
+            name_hint: "hook-login-check".into(),
+            text: "// the template".into(),
+            abi: None,
+        };
+        let out = hand_off_workbench_actions(
+            &windows,
+            vec![(7, "d".into(), action.clone()), (8, "gone".into(), action)],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].request, 7);
+        assert_eq!(out[0].note, TEMPLATE_SENT);
+        assert_eq!(out[0].copy, None);
+        assert_eq!(out[0].focus, Some(windows["d"].viewport()));
+        assert_eq!(out[1].request, 8);
+        assert_eq!(out[1].note, TEMPLATE_COPIED_NO_WINDOW);
+        assert_eq!(out[1].copy.as_deref(), Some("// the template"));
+        assert_eq!(out[1].focus, None);
+        let st = lock(&windows["d"].state);
+        assert_eq!(st.tools.panel, Some(PanelKind::Frida));
+        let hook = st.tools.frida.pending_hook.as_ref().expect("held for T21");
+        assert_eq!(hook.name_hint, "hook-login-check");
+        assert_eq!(hook.text, "// the template");
+        assert!(!format!("{hook:?}").contains("template"));
     }
 }
