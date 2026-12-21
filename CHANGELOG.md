@@ -182,6 +182,13 @@ screenshots of the new views yet.
   list with only you), as on macOS. Saving Frida output under a new name now also works on drives
   without hard links (FAT, exFAT), still never replacing an existing file.
 - Fixed: on a text with very many secrets, the editor's secret marking could leave one unmarked
+- **Every change in shared storage on a Research device runs as the shell user.** Upload, Delete,
+  Rename, New file, New folder and Paste in `/sdcard` and `/storage` now drop to the shell user the same
+  way, and are refused (nothing changed) if the drop fails. Upload there first sends the item to a
+  private staging folder on the device and the shell user copies it into its free name, so Upload still
+  never replaces anything. A Paste between shared storage and app data or `/data/local/tmp` is refused
+  on Research devices with its reason (one paste runs as one user); Download the items and Upload them
+  instead. Play Store devices are unchanged.
   between marked ones after it reached its limit. It now stops before the first one it skipped.
 - Fixed: "Hook this" on a static initializer (`<clinit>`) is refused with its reason in the core
   too, never a template that always fails.

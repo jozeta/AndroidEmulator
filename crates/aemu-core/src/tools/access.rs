@@ -15,21 +15,11 @@ pub(crate) enum DataAccess {
     /// `run-as <package>` for a path inside that app's private data.
     RunAs(String),
     /// The shell user reached from a root adbd (Research devices) through
-    /// `su 2000`, behind [`SHELL_USER_GUARD`]: the command runs only when
-    /// the uid really is the shell user's, never as root. Only the save of
-    /// shared storage uses it (see `save::save_on`).
+    /// `su 2000`, behind [`aemu_adb::SHELL_USER_GUARD`]: the command runs
+    /// only when the uid really is the shell user's, never as root. Every
+    /// change of shared storage uses it (see [`DataAccess::for_change`]).
     ShellUser,
 }
-
-/// The shell user's uid.
-pub(crate) const SHELL_UID: &str = "2000";
-/// Runs as `sh -c` under `su 2000` before every [`DataAccess::ShellUser`]
-/// command: exits 125 (the command never runs and prints no marker, so the
-/// step fails) unless the uid is the shell user's, else runs the command in
-/// its place.
-pub(crate) const SHELL_USER_GUARD: &str = r#"[ "$(id -u)" = 2000 ] || exit 125; exec "$@""#;
-/// `$0` of [`SHELL_USER_GUARD`].
-const SHELL_USER_GUARD_NAME: &str = "aemu-shell-user";
 
 /// Who reads a device path, for the viewer's Properties: the same rule as
 /// `DataAccess::for_path` (see [`access_kind`]).
@@ -66,21 +56,26 @@ impl DataAccess {
         }
     }
 
+    /// The access that changes `path` on this target: as
+    /// [`DataAccess::for_path`], except shared storage where adbd runs as
+    /// root (Research devices), which is changed only as the shell user
+    /// ([`DataAccess::ShellUser`]; a failed drop refuses, never root). The
+    /// save, Restore, Upload, Delete, Rename, New file and folder and Paste
+    /// all go by it.
+    pub(crate) fn for_change(t: &Target, path: &str) -> DataAccess {
+        if t.root && super::save::shared_storage(path) {
+            DataAccess::ShellUser
+        } else {
+            DataAccess::for_path(t, path)
+        }
+    }
+
     /// The argv words to put before a command: empty, `run-as <package>`,
     /// or `su 2000 sh -c <guard> <name>` for [`DataAccess::ShellUser`].
     pub(crate) fn prefix(&self) -> Vec<String> {
         match self {
             DataAccess::RunAs(p) => vec!["run-as".to_owned(), p.clone()],
-            DataAccess::ShellUser => [
-                "su",
-                SHELL_UID,
-                "sh",
-                "-c",
-                SHELL_USER_GUARD,
-                SHELL_USER_GUARD_NAME,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
+            DataAccess::ShellUser => aemu_adb::shell_user_prefix(),
             DataAccess::Root | DataAccess::Shell => Vec::new(),
         }
     }
@@ -113,6 +108,7 @@ fn app_data_package(path: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use aemu_adb::Adb;
+    use aemu_adb::SHELL_USER_GUARD;
     use aemu_avd::DeviceKind;
     use std::path::PathBuf;
 

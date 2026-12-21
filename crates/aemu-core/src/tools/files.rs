@@ -3,7 +3,6 @@
 //! by the owner only (unix), because it can contain an app's private data.
 
 use super::access::DataAccess;
-use super::access::access_kind;
 use super::untar::{self, UntarError};
 use super::{FileOpRequest, Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
@@ -684,6 +683,17 @@ pub(crate) async fn file_op(
     id: &str,
     req: FileOpRequest,
 ) -> Result<Vec<ToolUpdate>, UserError> {
+    // Checked before the device is looked up.
+    op_plan(req.clone())?;
+    let t = target(core, id).await?;
+    file_op_on(&t, req).await
+}
+
+/// [`file_op`] on the device `t`.
+pub(crate) async fn file_op_on(
+    t: &Target,
+    req: FileOpRequest,
+) -> Result<Vec<ToolUpdate>, UserError> {
     let parent = req.parent();
     let OpPlan {
         op,
@@ -691,8 +701,7 @@ pub(crate) async fn file_op(
         summary,
         verb,
     } = op_plan(req)?;
-    let t = target(core, id).await?;
-    let prefix = DataAccess::for_path(&t, &at).prefix();
+    let prefix = DataAccess::for_change(t, &at).prefix();
     match t.adb.fs_op(&t.serial, &prefix, op).await {
         Ok(()) => Ok(vec![ToolUpdate::FileOpDone { parent, summary }]),
         Err(AdbError::ProtectedPath) => Err(outside_user_storage()),
@@ -716,6 +725,10 @@ pub const MAX_PASTE_ITEMS: usize = 1000;
 
 /// Shown when the items and the destination are reached differently.
 const TWO_APPS: &str = "Copying between two apps' folders needs root";
+/// Shown on a Research device when a paste crosses between shared storage
+/// (changed only as the shell user) and a place changed as root: one paste
+/// runs as one user.
+pub(crate) const SHARED_STORAGE_SPLIT: &str = "On a Research device, shared storage is changed only as the shell user and other folders as root, so Paste can't cross between them. Download the items and Upload them instead.";
 
 /// Why `error` of a paste's checks means "can't paste", in plain words; `None`
 /// when it is a real failure to report as one.
@@ -742,7 +755,11 @@ fn paste_refusal(error: &AdbError) -> Option<String> {
 }
 
 /// The refusal for a paste that doesn't depend on the device, if any: no
-/// items, too many, or items reached differently from `dest`.
+/// items, too many, or items changed as another user than `dest` (one
+/// paste runs as one user: `PASTE_SCRIPT` with one access for both sides).
+/// On a Research device that is shared storage (the shell user) against
+/// any place changed as root: refused rather than run as root on either
+/// side.
 fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
     if items.is_empty() {
         return Some("Nothing to paste".into());
@@ -750,11 +767,20 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
     if items.len() > MAX_PASTE_ITEMS {
         return Some(format!("Paste at most {MAX_PASTE_ITEMS} items at a time"));
     }
-    let want = access_kind(t.root, dest);
-    items
+    let want = DataAccess::for_change(t, dest);
+    let split = items
         .iter()
-        .any(|i| access_kind(t.root, i) != want)
-        .then(|| TWO_APPS.to_owned())
+        .map(|i| DataAccess::for_change(t, i))
+        .find(|a| *a != want)?;
+    let shell_user = [&want, &split].contains(&&DataAccess::ShellUser);
+    Some(
+        if shell_user {
+            SHARED_STORAGE_SPLIT
+        } else {
+            TWO_APPS
+        }
+        .to_owned(),
+    )
 }
 
 /// The refusal of a paste whose check the device couldn't answer.
@@ -782,19 +808,36 @@ pub(crate) async fn paste_plan(
         Ok(t) => t,
         Err(e) => return Ok(plan(Vec::new(), Some(e.title))),
     };
-    if let Some(reason) = paste_precheck(&t, &items, &dest) {
-        return Ok(plan(Vec::new(), Some(reason)));
+    Ok(paste_plan_on(&t, items, dest, mode).await)
+}
+
+/// [`paste_plan`] on the device `t`.
+pub(crate) async fn paste_plan_on(
+    t: &Target,
+    items: Vec<String>,
+    dest: String,
+    mode: PasteMode,
+) -> ToolUpdate {
+    let plan = |existing: Vec<String>, refusal: Option<String>| ToolUpdate::PastePlan {
+        dest: dest.clone(),
+        mode,
+        items: items.clone(),
+        existing,
+        refusal,
+    };
+    if let Some(reason) = paste_precheck(t, &items, &dest) {
+        return plan(Vec::new(), Some(reason));
     }
-    let prefix = DataAccess::for_path(&t, &dest).prefix();
+    let prefix = DataAccess::for_change(t, &dest).prefix();
     match t
         .adb
         .paste_conflicts(&t.serial, &prefix, &items, &dest)
         .await
     {
-        Ok(existing) => Ok(plan(existing, None)),
+        Ok(existing) => plan(existing, None),
         Err(e) => match paste_refusal(&e) {
-            Some(reason) => Ok(plan(Vec::new(), Some(reason))),
-            None => Ok(plan(Vec::new(), Some(PASTE_CHECK_FAILED.to_owned()))),
+            Some(reason) => plan(Vec::new(), Some(reason)),
+            None => plan(Vec::new(), Some(PASTE_CHECK_FAILED.to_owned())),
         },
     }
 }
@@ -811,10 +854,21 @@ pub(crate) async fn paste(
     replace: Vec<String>,
 ) -> Result<Vec<ToolUpdate>, UserError> {
     let t = target(core, id).await?;
-    if let Some(reason) = paste_precheck(&t, &items, &dest) {
+    paste_on(&t, items, dest, mode, replace).await
+}
+
+/// [`paste`] on the device `t`.
+pub(crate) async fn paste_on(
+    t: &Target,
+    items: Vec<String>,
+    dest: String,
+    mode: PasteMode,
+    replace: Vec<String>,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    if let Some(reason) = paste_precheck(t, &items, &dest) {
         return Err(uerr("Couldn't paste", reason, ""));
     }
-    let prefix = DataAccess::for_path(&t, &dest).prefix();
+    let prefix = DataAccess::for_change(t, &dest).prefix();
     let total = items.len();
     let (done, failure) = match t
         .adb
@@ -1205,6 +1259,23 @@ pub(crate) async fn download(
     Ok(out)
 }
 
+/// Fills an upload's claimed empty file `$2` from the staged copy `$1`, as
+/// the shell user: `$2` must still be an empty regular file and no link
+/// (this upload's own claim), else nothing is written. Prints the marker
+/// `$3` only when the copy worked.
+const UPLOAD_FILL_SCRIPT: &str = r#"[ ! -L "$2" ] && [ -f "$2" ] && [ ! -s "$2" ] && [ -r "$1" ] && cat < "$1" > "$2" && printf %s "$3""#;
+/// Copies the staged folder `$1` into the new folder `$2`, as the shell
+/// user: `mkdir` claims `$2` (it fails on an existing name, so nothing is
+/// ever merged into or replaced), then `cp -R` copies `$1`'s contents, dot
+/// files too. Prints the marker `$3` only when both worked.
+const UPLOAD_TREE_SCRIPT: &str = r#"mkdir -- "$2" && cp -R -- "$1/." "$2/" && printf %s "$3""#;
+/// Hands the staging folder `$1` (root's, in `/data/local/tmp`) to the
+/// shell user so it can read the pushed copy: `chown -hR` (a link is
+/// changed itself, never what it points to), then touches the folder.
+/// Prints the marker `$2`.
+const UPLOAD_HANDOVER_SCRIPT: &str =
+    r#"chown -hR 2000:2000 -- "$1" && touch -c -- "$1" && printf %s "$2""#;
+
 /// The most names an upload tries for one item: `name`, `name (2).ext`, ...
 /// up to `name (99).ext`; past that the item is refused.
 pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
@@ -1273,12 +1344,19 @@ fn read_upload_choice(out: &str, marker: &str) -> Result<Option<u32>, ()> {
 }
 
 /// The first free name for `name` in `dir` on the device (see
-/// [`UPLOAD_NAME_SCRIPT`]); for a file, that name is already claimed for
-/// this upload as an empty file.
-async fn upload_name(t: &Target, dir: &str, name: &str, folder: bool) -> Result<String, UserError> {
+/// [`UPLOAD_NAME_SCRIPT`]), asked as `user` (see [`upload_user`]); for a
+/// file, that name is already claimed for this upload as an empty file.
+async fn upload_name(
+    t: &Target,
+    user: &DataAccess,
+    dir: &str,
+    name: &str,
+    folder: bool,
+) -> Result<String, UserError> {
     let marker = fresh_marker();
     let most = UPLOAD_MAX_NAMES.to_string();
-    let args = upload_name_args(dir, name, folder, &marker, &most);
+    let argv = user.wrap(&upload_name_args(dir, name, folder, &marker, &most));
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     let failed = |details: String| {
         uerr(
             format!("Couldn't upload {name}"),
@@ -1343,40 +1421,59 @@ pub(crate) async fn push(
             }
         }
     }
-    let dir = remote_dir.trim_end_matches('/');
     let t = target(core, id).await?;
+    push_on(&t, local, &names, remote_dir).await
+}
+
+/// The uploads of [`push`] on the device `t`: `names` are the items'
+/// checked names.
+async fn push_on(
+    t: &Target,
+    local: &[PathBuf],
+    names: &[String],
+    remote_dir: &str,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    let dir = remote_dir.trim_end_matches('/');
     let cancel = super::cancel_signal();
     let mut uploaded = Vec::with_capacity(local.len());
-    for (p, name) in local.iter().zip(&names) {
+    for (p, name) in local.iter().zip(names) {
         let folder = p.is_dir();
+        let user = upload_user(t, &format!("{dir}/{name}"));
         // Not raced with a cancel: the claim must be known before anything
         // is removed.
-        let chosen = upload_name(&t, dir, name, folder).await?;
+        let chosen = upload_name(t, &user, dir, name, folder).await?;
         let remote = format!("{dir}/{chosen}");
         let fail = |details: String, next: &str| {
             uerr(format!("Couldn't upload {name}"), next.to_owned(), details)
         };
         if cancel.is_cancelled() {
-            return Ok(vec![cancelled_upload(&t, &remote, folder).await]);
+            return Ok(vec![cancelled_upload(t, &user, &remote, folder).await]);
         }
         if validate_remote_path(&remote).is_err() {
             if !folder {
-                let _ = remove_created(&t, &remote).await;
+                let _ = remove_created(t, &user, &remote).await;
             }
             return Err(fail(String::new(), "That path is too long for the device."));
         }
-        let copying = t.adb.push(&t.serial, p, &remote);
+        let copying = async {
+            if user == DataAccess::ShellUser {
+                push_as_shell_user(t, p, &remote, folder).await
+            } else {
+                t.adb.push(&t.serial, p, &remote).await
+            }
+        };
         let done = tokio::select! {
             r = copying => r,
-            // The adb child dies with the dropped future; what it had written
-            // is removed when it is this upload's own.
+            // The adb child dies with the dropped future (a staging folder's
+            // guard removes it); what it had written is removed when it is
+            // this upload's own.
             () = cancel.cancelled() => {
-                return Ok(vec![cancelled_upload(&t, &remote, folder).await]);
+                return Ok(vec![cancelled_upload(t, &user, &remote, folder).await]);
             }
         };
         if let Err(e) = done {
             if !folder {
-                let _ = remove_created(&t, &remote).await;
+                let _ = remove_created(t, &user, &remote).await;
             }
             return Err(match e {
                 AdbError::DeviceRefused { reason } => {
@@ -1391,7 +1488,7 @@ pub(crate) async fn push(
         uploaded.push(chosen);
     }
     let mut out = vec![ToolUpdate::Done(uploaded_notice(&uploaded, remote_dir))];
-    out.push(match list_files(&t, remote_dir).await {
+    out.push(match list_files(t, remote_dir).await {
         Ok(u) => u,
         Err(e) => ToolUpdate::Failed(e),
     });
@@ -1419,21 +1516,110 @@ fn uploaded_notice(names: &[String], remote_dir: &str) -> String {
     format!("Uploaded {} items to {remote_dir}: {list}", names.len())
 }
 
-/// Removes `remote`, a file this upload made (`rm -f -- <path>`).
-async fn remove_created(t: &Target, remote: &str) -> Result<String, AdbError> {
-    t.adb.shell(&t.serial, &["rm", "-f", "--", remote]).await
+/// Removes `remote`, a file this upload made (`rm -f -- <path>`), as
+/// `user`.
+async fn remove_created(t: &Target, user: &DataAccess, remote: &str) -> Result<String, AdbError> {
+    let argv = user.wrap(&["rm", "-f", "--", remote]);
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    t.adb.shell(&t.serial, &args).await
+}
+
+/// Who an upload to `path` runs as on the device: the shell user (behind
+/// `su 2000` and its uid guard) for shared storage on a Research device,
+/// where adbd runs as root ([`DataAccess::for_change`]); else adbd itself,
+/// as before (no prefix).
+fn upload_user(t: &Target, path: &str) -> DataAccess {
+    match DataAccess::for_change(t, path) {
+        DataAccess::ShellUser => DataAccess::ShellUser,
+        _ => DataAccess::Root,
+    }
+}
+
+/// The longest the shell user's copy into place may take (as long as an
+/// `adb push`).
+const UPLOAD_COPY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Uploads `local` to `remote` (its claimed free name) as the shell user
+/// from a root adbd. `adb push` can't drop privileges, so: a new owner-only
+/// staging folder `aemu-edit-<16 hex>` is made in `/data/local/tmp` (as
+/// root; apps can't reach it), the item is pushed into it, the folder is
+/// handed to the shell user ([`UPLOAD_HANDOVER_SCRIPT`], links never
+/// followed), and the shell user copies it into place
+/// ([`UPLOAD_FILL_SCRIPT`] fills the file's own empty claim,
+/// [`UPLOAD_TREE_SCRIPT`] makes the folder new), so Upload still never
+/// replaces anything and root never writes in shared storage. A failed
+/// drop prints no marker: refused. The staging folder is removed on every
+/// way out (its guard, when this is dropped).
+async fn push_as_shell_user(
+    t: &Target,
+    local: &Path,
+    remote: &str,
+    folder: bool,
+) -> Result<(), AdbError> {
+    use super::save::{MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, Staging, Step, staging_dir};
+    let refused = |what: &str, s: Step| AdbError::DeviceRefused {
+        reason: format!("{what}: {}", super::save::step_error(s)),
+    };
+    let root = DataAccess::Root;
+    let (dir, _) = staging_dir(&root);
+    // Armed before the folder is made: a lost answer still removes it.
+    let staging = Staging::new(t, &root, &dir);
+    let marker = fresh_marker();
+    let words = ["sh", "-c", MKDIR_SCRIPT, "sh", &dir, &marker];
+    match super::save::step(t, &root, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(_) => {}
+        other => return Err(refused("the staging folder couldn't be made", other)),
+    }
+    let staged = format!("{dir}/{}", if folder { "d" } else { "f" });
+    t.adb.push(&t.serial, local, &staged).await?;
+    let marker = fresh_marker();
+    let words = ["sh", "-c", UPLOAD_HANDOVER_SCRIPT, "sh", &dir, &marker];
+    match super::save::step(t, &root, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(_) => {}
+        other => {
+            return Err(refused(
+                "the copy couldn't be handed to the shell user",
+                other,
+            ));
+        }
+    }
+    let marker = fresh_marker();
+    let script = if folder {
+        UPLOAD_TREE_SCRIPT
+    } else {
+        UPLOAD_FILL_SCRIPT
+    };
+    let words = ["sh", "-c", script, "sh", &staged, remote, &marker];
+    let user = DataAccess::ShellUser;
+    let copied = super::save::step(
+        t,
+        &user,
+        &words,
+        &marker,
+        SMALL_OUTPUT_CAP,
+        UPLOAD_COPY_TIMEOUT,
+    )
+    .await;
+    staging.remove().await;
+    match copied {
+        Step::Done(_) => Ok(()),
+        other => Err(refused(
+            "the copy into place as the shell user failed (the device couldn't switch to the shell user, or the name was taken meanwhile)",
+            other,
+        )),
+    }
 }
 
 /// After a cancel of the upload to `remote`: a file there is this upload's
-/// own (its name was free and claimed for it), so it is removed; a folder is
-/// left, with a note.
-async fn cancelled_upload(t: &Target, remote: &str, folder: bool) -> ToolUpdate {
+/// own (its name was free and claimed for it), so it is removed (as
+/// `user`); a folder is left, with a note.
+async fn cancelled_upload(t: &Target, user: &DataAccess, remote: &str, folder: bool) -> ToolUpdate {
     if folder {
         return ToolUpdate::Done(format!(
             "Cancelled. A partly uploaded folder may remain at {remote}"
         ));
     }
-    match remove_created(t, remote).await {
+    match remove_created(t, user, remote).await {
         Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly uploaded {remote}")),
         Err(e) => ToolUpdate::Done(format!(
             "Cancelled. Couldn't remove the partly uploaded {remote}: {e}"
@@ -1589,5 +1775,355 @@ mod tests {
             list_failure_next(DeviceKind::Research, "/data/data/com.example.app"),
             "See Details."
         );
+    }
+
+    /// Shared storage on a Research device is changed as the shell user
+    /// (owner decision 2026-12-21): every write drops to uid 2000 through
+    /// `su` behind the uid guard, refuses when the drop fails, and never
+    /// runs again as root. Other places and Play Store devices are as
+    /// before.
+    mod shell_user_writes {
+        use super::*;
+        use aemu_adb::Adb;
+        use aemu_testkit::scripts::{AdbRule, scripted_adb};
+
+        const LAST: &str = r#"eval "m=\${$#}""#;
+        const SU: &str = "'su' '2000' 'sh' '-c' '[ \"$(id -u)\" = 2000 ] || exit 125;";
+
+        fn target_with(dir: &Path, rules: &[AdbRule], kind: DeviceKind) -> (Target, PathBuf) {
+            let (bin, log) = scripted_adb(dir, rules);
+            let t = Target {
+                adb: Adb::new(bin, 5137, vec![]),
+                serial: "emulator-5554".into(),
+                kind,
+                root: kind == DeviceKind::Research,
+                generation: 0,
+                progress: Default::default(),
+            };
+            (t, log)
+        }
+
+        /// The device calls, each as its argv lines joined with spaces.
+        fn calls(log: &Path) -> Vec<String> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .split("-P\n5137\n")
+                .filter(|c| !c.is_empty())
+                .map(|c| c.trim_end().replace('\n', " "))
+                .collect()
+        }
+
+        fn ops(dir: &str) -> Vec<FileOpRequest> {
+            vec![
+                FileOpRequest::Delete(format!("{dir}/a")),
+                FileOpRequest::Rename {
+                    path: format!("{dir}/a"),
+                    new_name: "b".into(),
+                },
+                FileOpRequest::NewFolder {
+                    parent: dir.into(),
+                    name: "d".into(),
+                },
+                FileOpRequest::NewFile {
+                    parent: dir.into(),
+                    name: "n.txt".into(),
+                },
+            ]
+        }
+
+        #[tokio::test]
+        async fn file_changes_in_shared_storage_drop_to_the_shell_user() {
+            for (kind, dir, su) in [
+                (DeviceKind::Research, "/sdcard/Download", true),
+                (DeviceKind::Research, "/storage/emulated/0/Music", true),
+                (DeviceKind::Research, "/data/local/tmp", false),
+                (DeviceKind::Research, "/data/data/com.x/files", false),
+                (DeviceKind::PlayStore, "/sdcard/Download", false),
+            ] {
+                for req in ops(dir) {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let (t, log) = target_with(tmp.path(), &[], kind);
+                    file_op_on(&t, req.clone()).await.expect("done");
+                    let c = calls(&log);
+                    assert_eq!(c.len(), 1, "{req:?}: {c:?}");
+                    assert_eq!(c[0].contains(SU), su, "{kind:?} {req:?}: {}", c[0]);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_drop_refuses_the_change_and_runs_nothing_as_root() {
+            for req in ops("/sdcard/Download") {
+                let tmp = tempfile::tempdir().unwrap();
+                let rules = [AdbRule::ok("*\"'su' '2000'\"*", "").exit(125)];
+                let (t, log) = target_with(tmp.path(), &rules, DeviceKind::Research);
+                let e = file_op_on(&t, req.clone()).await.expect_err("refused");
+                assert!(e.title.starts_with("Couldn't"), "{e:?}");
+                assert!(e.details.contains("shell user"), "{e:?}");
+                let c = calls(&log);
+                assert_eq!(c.len(), 1, "never tried again: {c:?}");
+                assert!(c[0].contains(SU), "{}", c[0]);
+            }
+        }
+
+        #[tokio::test]
+        async fn paste_in_shared_storage_drops_to_the_shell_user() {
+            let items = vec!["/sdcard/Download/a.txt".to_owned()];
+            let tmp = tempfile::tempdir().unwrap();
+            let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+            let plan =
+                paste_plan_on(&t, items.clone(), "/sdcard/Music".into(), PasteMode::Copy).await;
+            assert!(
+                matches!(&plan, ToolUpdate::PastePlan { refusal: None, .. }),
+                "{plan:?}"
+            );
+            paste_on(
+                &t,
+                items.clone(),
+                "/sdcard/Music".into(),
+                PasteMode::Move,
+                vec![],
+            )
+            .await
+            .expect("pasted");
+            let c = calls(&log);
+            assert_eq!(c.len(), 2, "{c:?}");
+            for call in &c {
+                assert!(call.contains(SU), "{call}");
+            }
+            // A failed drop: refused, the one call only.
+            let tmp = tempfile::tempdir().unwrap();
+            let rules = [AdbRule::ok("*\"'su' '2000'\"*", "").exit(125)];
+            let (t, log) = target_with(tmp.path(), &rules, DeviceKind::Research);
+            let e = paste_on(
+                &t,
+                items.clone(),
+                "/sdcard/Music".into(),
+                PasteMode::Move,
+                vec![],
+            )
+            .await
+            .expect_err("refused");
+            assert!(e.details.contains("shell user"), "{e:?}");
+            assert_eq!(calls(&log).len(), 1);
+            // Play Store: as before.
+            let tmp = tempfile::tempdir().unwrap();
+            let (t, log) = target_with(tmp.path(), &[], DeviceKind::PlayStore);
+            paste_on(&t, items, "/sdcard/Music".into(), PasteMode::Copy, vec![])
+                .await
+                .expect("pasted");
+            assert!(!calls(&log)[0].contains("'su'"));
+        }
+
+        /// One Paste runs as one user (decision 8's one `DataAccess`), so
+        /// on a Research device a paste between shared storage (the shell
+        /// user) and app data or `/data/local/tmp` (root) is refused before
+        /// the device is asked, with its reason.
+        #[tokio::test]
+        async fn paste_across_the_shell_user_boundary_is_refused_on_research() {
+            for (items, dest) in [
+                (vec!["/data/data/com.x/files/a.db"], "/sdcard/Download"),
+                (vec!["/sdcard/Download/a.txt"], "/data/local/tmp"),
+                (
+                    vec!["/sdcard/Download/a.txt", "/data/local/tmp/b"],
+                    "/sdcard/Music",
+                ),
+            ] {
+                let items: Vec<String> = items.iter().map(|i| (*i).to_owned()).collect();
+                let tmp = tempfile::tempdir().unwrap();
+                let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+                let plan = paste_plan_on(&t, items.clone(), dest.into(), PasteMode::Copy).await;
+                let ToolUpdate::PastePlan {
+                    refusal: Some(reason),
+                    ..
+                } = plan
+                else {
+                    panic!("refused: {plan:?}");
+                };
+                assert_eq!(reason, SHARED_STORAGE_SPLIT);
+                let e = paste_on(&t, items, dest.into(), PasteMode::Copy, vec![])
+                    .await
+                    .expect_err("refused");
+                assert_eq!(e.next_step, SHARED_STORAGE_SPLIT);
+                assert!(calls(&log).is_empty(), "nothing ran");
+            }
+            // Root on both sides is unchanged.
+            let tmp = tempfile::tempdir().unwrap();
+            let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+            let items = vec!["/data/data/com.x/files/a".to_owned()];
+            paste_on(&t, items, "/data/local/tmp".into(), PasteMode::Copy, vec![])
+                .await
+                .expect("pasted");
+            assert!(!calls(&log)[0].contains("'su'"));
+        }
+
+        /// The fake device for an upload: the name claim answers its first
+        /// name (`<marker>:1`), every marked step its marker.
+        fn upload_rules() -> Vec<AdbRule> {
+            vec![
+                AdbRule::ok("*aemu_upload*", "")
+                    .then(r#"eval "m=\${$(($# - 1))}"; printf '%s:1' "$m""#),
+                AdbRule::ok("*\"'ls'\"*", ""),
+                AdbRule::ok("*\"'sh' '-c'\"*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
+            ]
+        }
+
+        fn local_file(dir: &Path) -> PathBuf {
+            let p = dir.join("a.txt");
+            std::fs::write(&p, b"hello").unwrap();
+            p
+        }
+
+        /// `adb push` can't drop privileges: on a Research device the item
+        /// is pushed (as root) into a new staging folder in
+        /// `/data/local/tmp`, handed to the shell user, and copied into its
+        /// claimed free name as uid 2000; root never writes in shared
+        /// storage. The staging folder is removed.
+        #[tokio::test]
+        async fn upload_to_shared_storage_copies_into_place_as_the_shell_user() {
+            let tmp = tempfile::tempdir().unwrap();
+            let local = local_file(tmp.path());
+            let (t, log) = target_with(tmp.path(), &upload_rules(), DeviceKind::Research);
+            let names = vec!["a.txt".to_owned()];
+            push_on(&t, &[local], &names, "/sdcard/Download")
+                .await
+                .expect("uploaded");
+            let c = calls(&log);
+            let claim = c
+                .iter()
+                .position(|x| x.contains("aemu_upload"))
+                .expect("claim");
+            assert!(c[claim].contains(SU), "the claim: {}", c[claim]);
+            let push = c.iter().position(|x| x.contains(" push ")).expect("push");
+            assert!(claim < push);
+            assert!(
+                c[push].contains("/data/local/tmp/aemu-edit-"),
+                "staged, never pushed into shared storage: {}",
+                c[push]
+            );
+            assert!(!c[push].contains("/sdcard"), "{}", c[push]);
+            let handover = c.iter().position(|x| x.contains("chown")).expect("chown");
+            assert!(push < handover && !c[handover].contains("'su'"));
+            assert!(c[handover].contains("-hR"), "links never followed");
+            let fill = c.iter().position(|x| x.contains("cat")).expect("fill");
+            assert!(handover < fill);
+            assert!(c[fill].contains(SU), "the copy: {}", c[fill]);
+            assert!(c[fill].contains("'/sdcard/Download/a.txt'"), "{}", c[fill]);
+            let rm = c.iter().rposition(|x| x.contains("rm -rf")).expect("rm");
+            assert!(fill < rm && c[rm].contains("aemu-edit-"), "{c:?}");
+            // Every call into shared storage went through su.
+            for x in c.iter().filter(|x| x.contains("/sdcard")) {
+                assert!(x.contains(SU) || x.contains("'ls'"), "{x}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_drop_refuses_the_upload_before_anything_is_pushed() {
+            let tmp = tempfile::tempdir().unwrap();
+            let local = local_file(tmp.path());
+            let mut rules = vec![AdbRule::ok("*\"'su' '2000'\"*", "").exit(125)];
+            rules.extend(upload_rules());
+            let (t, log) = target_with(tmp.path(), &rules, DeviceKind::Research);
+            let names = vec!["a.txt".to_owned()];
+            let e = push_on(&t, &[local], &names, "/sdcard/Download")
+                .await
+                .expect_err("refused");
+            assert!(e.title.contains("Couldn't upload"), "{e:?}");
+            let c = calls(&log);
+            assert_eq!(c.len(), 1, "nothing else ran: {c:?}");
+            assert!(c[0].contains(SU));
+        }
+
+        #[tokio::test]
+        async fn other_uploads_are_pushed_as_before() {
+            for (kind, dir) in [
+                (DeviceKind::PlayStore, "/sdcard/Download"),
+                (DeviceKind::Research, "/data/local/tmp"),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let local = local_file(tmp.path());
+                let (t, log) = target_with(tmp.path(), &upload_rules(), kind);
+                let names = vec!["a.txt".to_owned()];
+                push_on(&t, &[local], &names, dir).await.expect("uploaded");
+                let c = calls(&log);
+                assert!(!c.iter().any(|x| x.contains("'su'")), "{c:?}");
+                assert!(
+                    c.iter()
+                        .any(|x| x.contains(" push ") && x.ends_with(&format!("{dir}/a.txt"))),
+                    "{c:?}"
+                );
+            }
+        }
+
+        /// The shell user's copy into place, run here: a file fills only
+        /// its own empty claim (never a file with bytes, never a link); a
+        /// folder is made new (never merged into an existing one) and gets
+        /// every item, dot files too.
+        #[test]
+        fn the_copy_into_place_never_overwrites() {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = tmp.path();
+            let fill = |dest: &str| {
+                let staged = d.join("staged");
+                let dest = d.join(dest);
+                run_local(
+                    &[
+                        "sh",
+                        "-c",
+                        UPLOAD_FILL_SCRIPT,
+                        "sh",
+                        s(&staged),
+                        s(&dest),
+                        "MK",
+                    ],
+                    d,
+                )
+                .stdout
+            };
+            std::fs::write(d.join("staged"), b"new").unwrap();
+            std::fs::write(d.join("claim"), b"").unwrap();
+            assert_eq!(fill("claim"), b"MK");
+            assert_eq!(std::fs::read(d.join("claim")).unwrap(), b"new");
+            std::fs::write(d.join("taken"), b"old").unwrap();
+            assert!(fill("taken").is_empty());
+            assert_eq!(std::fs::read(d.join("taken")).unwrap(), b"old");
+            std::os::unix::fs::symlink(d.join("elsewhere"), d.join("link")).unwrap();
+            assert!(fill("link").is_empty());
+            assert!(!d.join("elsewhere").exists());
+            // A folder.
+            let src = d.join("tree");
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::write(src.join(".hidden"), b"h").unwrap();
+            std::fs::write(src.join("sub").join("f"), b"f").unwrap();
+            let tree = |dest: &str| {
+                let dest = d.join(dest);
+                run_local(
+                    &[
+                        "sh",
+                        "-c",
+                        UPLOAD_TREE_SCRIPT,
+                        "sh",
+                        s(&src),
+                        s(&dest),
+                        "MK",
+                    ],
+                    d,
+                )
+                .stdout
+            };
+            assert_eq!(tree("dest"), b"MK");
+            assert_eq!(std::fs::read(d.join("dest").join(".hidden")).unwrap(), b"h");
+            assert_eq!(
+                std::fs::read(d.join("dest").join("sub").join("f")).unwrap(),
+                b"f"
+            );
+            std::fs::create_dir(d.join("there")).unwrap();
+            assert!(tree("there").is_empty());
+            assert!(!d.join("there").join("sub").exists(), "nothing merged");
+        }
+
+        fn s(p: &Path) -> &str {
+            p.to_str().unwrap()
+        }
     }
 }

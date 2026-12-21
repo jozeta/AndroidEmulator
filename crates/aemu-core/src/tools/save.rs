@@ -248,8 +248,10 @@ pub(crate) fn plain_path(path: &str) -> bool {
 /// FUSE (or sdcardfs), where no one can make a link. Not a path with an
 /// empty, `.` or `..` part (`/sdcard/../data/...` would leave it), and not
 /// `Android/data` or `Android/obb` in any case: those are bind-mounted from
-/// the app folders on ext4, where an app can make links.
-fn shared_storage(path: &str) -> bool {
+/// the app folders on ext4, where an app can make links. Every change there
+/// (the save, Restore, Upload, Delete, Rename, New file and folder, Paste)
+/// runs as the shell user (see `DataAccess::for_change`).
+pub(crate) fn shared_storage(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
@@ -510,15 +512,7 @@ pub(crate) async fn save_on(
     // Shared storage as the shell user: where adbd runs as root, every step
     // drops to it through `su 2000` behind the uid guard (a failed drop
     // fails the step; nothing falls back to root).
-    let access = if shared_storage(&req.path) {
-        if t.root {
-            DataAccess::ShellUser
-        } else {
-            DataAccess::Shell
-        }
-    } else {
-        DataAccess::for_path(t, &req.path)
-    };
+    let access = DataAccess::for_change(t, &req.path);
     // As root, every step works on the real path: the parent resolved once
     // here (`/data/user/0` is a link), the base name as opened, so a link
     // there is still refused below. The answer and the backup keep the

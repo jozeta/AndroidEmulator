@@ -455,8 +455,9 @@ fn checked_paste(
 }
 
 /// The error of a device-side file script (`FS_SCRIPT`, `PASTE_SCRIPT`,
-/// `PASTE_CONFLICTS_SCRIPT`) that exited non-zero, by its exit code; any
-/// other failure gives the first line of its output, or `fallback`.
+/// `PASTE_CONFLICTS_SCRIPT`) that exited non-zero, by its exit code (125:
+/// the shell user's guard refused, so the script never ran); any other
+/// failure gives the first line of its output, or `fallback`.
 fn script_refusal(exec: &Exec, fallback: &str) -> AdbError {
     let refused = |reason: &str| AdbError::DeviceRefused {
         reason: reason.to_owned(),
@@ -467,6 +468,11 @@ fn script_refusal(exec: &Exec, fallback: &str) -> AdbError {
         Some(67) => AdbError::ProtectedPath,
         Some(68) => refused("an item with that name already exists"),
         Some(69) => refused("an item can't be pasted into itself or into the folder it came from"),
+        // The shell user's guard (see `SHELL_USER_GUARD`): the command
+        // never ran.
+        Some(125) => {
+            refused("the device couldn't switch to the shell user, so nothing was changed")
+        }
         _ => {
             let reason = match first_nonempty_line(&exec.stderr) {
                 r if r.is_empty() => first_nonempty_line(&exec.stdout),
@@ -486,13 +492,42 @@ fn split_path(path: &str) -> (&str, &str) {
     }
 }
 
-/// The words to put before a device command: nothing, or `run-as <package>`
-/// with a valid package name. Anything else is refused.
+/// The shell user's uid.
+pub const SHELL_UID: &str = "2000";
+/// Runs as `sh -c` under `su 2000` before every command of the shell user
+/// reached from a root adbd (Research devices; see [`shell_user_prefix`]):
+/// exits 125 (the command never runs) unless the uid is the shell user's,
+/// else runs the command in its place.
+pub const SHELL_USER_GUARD: &str = r#"[ "$(id -u)" = 2000 ] || exit 125; exec "$@""#;
+/// `$0` of [`SHELL_USER_GUARD`].
+pub const SHELL_USER_GUARD_NAME: &str = "aemu-shell-user";
+
+/// The words that run a command as the shell user from a root adbd:
+/// `su 2000 sh -c <guard> aemu-shell-user`. A failed drop runs nothing.
+pub fn shell_user_prefix() -> Vec<String> {
+    [
+        "su",
+        SHELL_UID,
+        "sh",
+        "-c",
+        SHELL_USER_GUARD,
+        SHELL_USER_GUARD_NAME,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// The words to put before a device command: nothing, `run-as <package>`
+/// with a valid package name, or exactly [`shell_user_prefix`]. Anything
+/// else is refused.
 fn checked_prefix(prefix: &[String]) -> Result<Vec<&str>, AdbError> {
     match prefix {
         [] => Ok(Vec::new()),
         [run_as, package] if run_as == "run-as" && valid_package_name(package) => {
             Ok(vec!["run-as", package.as_str()])
+        }
+        words if words == shell_user_prefix().as_slice() => {
+            Ok(words.iter().map(String::as_str).collect())
         }
         _ => Err(AdbError::InvalidPackage),
     }
@@ -1243,7 +1278,8 @@ impl Adb {
     /// device-side script (see `FS_SCRIPT`) that resolves the folder and
     /// checks the user areas again before it acts on `./<name>`. Every path
     /// and name is one argv entry, never part of a command line. `prefix` is
-    /// empty or `run-as <package>`.
+    /// empty, `run-as <package>` or [`shell_user_prefix`] (shared storage on
+    /// a Research device: a failed drop exits 125 and changes nothing).
     pub async fn fs_op(&self, serial: &str, prefix: &[String], op: FsOp) -> Result<(), AdbError> {
         validate_serial(serial)?;
         let prefix = checked_prefix(prefix)?;
@@ -4231,6 +4267,91 @@ exec("/bin/$name", @out) or die "exec: $!\n";
     /// The last part of a path: its name.
     fn name_of(path: &str) -> &str {
         path.rsplit('/').next().unwrap_or(path)
+    }
+
+    /// The shell user's prefix (shared storage on Research devices) is
+    /// accepted by every file change and Paste, and the script runs behind
+    /// it as one command; look-alikes are refused before the device is
+    /// asked. A failed drop (the guard's 125) is a refusal that says
+    /// nothing was changed, and nothing is tried again without it.
+    #[tokio::test]
+    async fn file_changes_take_the_shell_user_prefix_and_refuse_look_alikes() {
+        let user = shell_user_prefix();
+        assert_eq!(
+            user,
+            [
+                "su",
+                "2000",
+                "sh",
+                "-c",
+                SHELL_USER_GUARD,
+                "aemu-shell-user"
+            ]
+        );
+        let quoted: Vec<String> = user.iter().map(|w| format!("'{w}'")).collect();
+        let ops = [
+            FsOp::Delete("/sdcard/a".into()),
+            FsOp::Mkdir("/sdcard/d".into()),
+            FsOp::NewFile("/sdcard/n.txt".into()),
+            FsOp::Rename {
+                from: "/sdcard/a".into(),
+                to: "/sdcard/b".into(),
+            },
+            paste(
+                &["/sdcard/Download/a"],
+                "/sdcard/Music",
+                PasteMode::Copy,
+                &[],
+            ),
+        ];
+        for op in ops {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (adb, log) = adb_with(tmp.path(), &[]);
+            adb.fs_op(S, &user, op.clone()).await.expect("ran");
+            let c = calls(&log);
+            assert_eq!(c.len(), 1, "{op:?}: {c:?}");
+            let at = c[0].iter().position(|w| w == "'su'").expect("su");
+            assert_eq!(&c[0][at..at + 6], quoted.as_slice(), "{op:?}");
+            assert_eq!(&c[0][at + 6..at + 8], ["'sh'", "'-c'"], "{op:?}");
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let items = vec!["/sdcard/Download/a".to_owned()];
+        adb.paste_conflicts(S, &user, &items, "/sdcard/Music")
+            .await
+            .expect("ran");
+        assert!(calls(&log)[0].contains(&"'su'".to_owned()));
+        // Look-alikes: another uid, another guard, a cut prefix.
+        let mut other_uid = user.clone();
+        other_uid[1] = "0".into();
+        let mut other_guard = user.clone();
+        other_guard[4] = "exec \"$@\"".into();
+        let cut = user[..4].to_vec();
+        for bad in [other_uid, other_guard, cut] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (adb, log) = adb_with(tmp.path(), &[]);
+            let e = adb
+                .fs_op(S, &bad, FsOp::Delete("/sdcard/a".into()))
+                .await
+                .expect_err("refused");
+            assert!(matches!(e, AdbError::InvalidPackage), "{e:?}");
+            assert!(calls(&log).is_empty(), "nothing ran: {bad:?}");
+        }
+        // The drop failed: refused, said so, and only the one call.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'su' '2000'\"*", "").exit(125)],
+        );
+        let e = adb
+            .fs_op(S, &user, FsOp::Delete("/sdcard/a".into()))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&e, AdbError::DeviceRefused { reason } if reason.contains("shell user") && reason.contains("nothing was changed")),
+            "{e:?}"
+        );
+        assert_eq!(calls(&log).len(), 1);
     }
 
     #[tokio::test]
