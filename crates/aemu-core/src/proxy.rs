@@ -1028,16 +1028,58 @@ pub(crate) fn write_replacing(
 }
 
 /// As [`write_replacing`], but the finished temporary file is hard-linked
-/// into place: it never replaces anything at `dest`, a link included.
+/// into place: it never replaces anything at `dest`, a link included. On a
+/// drive without hard links (FAT, exFAT) the file is made instead with an
+/// exclusive create at `dest` (owner-only, never over a file or a link),
+/// then filled from the temporary file and synced: it is visible before it
+/// is whole, and removed again if that fails.
 pub(crate) fn write_new(
     dest: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
 ) -> Result<(), String> {
+    write_new_with(dest, write, |tmp, dest| std::fs::hard_link(tmp, dest))
+}
+
+/// [`write_new`] with the hard link made by `link` (tests stand in a drive
+/// without links).
+fn write_new_with(
+    dest: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     write_private(dest, write, |tmp, dest| {
-        let linked = std::fs::hard_link(tmp, dest);
+        let placed = match link(tmp, dest) {
+            Err(e) if links_unsupported(&e) => copy_to_new(tmp, dest),
+            other => other,
+        };
         let _ = std::fs::remove_file(tmp);
-        linked
+        placed
     })
+}
+
+/// Whether a hard link failed because the drive has none.
+fn links_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED: what Windows says for
+    // a hard link on FAT.
+    cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50))
+}
+
+/// Copies `from` into a new owner-only file at `dest` (an exclusive create:
+/// an existing file or link there is an error, nothing replaced), synced;
+/// on a failure after the create, the new file is removed.
+fn copy_to_new(from: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut out = aemu_platform::create_owner_only_file(dest)?;
+    let copied = std::fs::File::open(from)
+        .and_then(|mut f| std::io::copy(&mut f, &mut out))
+        .and_then(|_| out.sync_all());
+    if copied.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(dest);
+    }
+    copied
 }
 
 /// An owner-only temporary file beside `dest`, written by `write`, synced,
@@ -1055,8 +1097,10 @@ fn write_private(
         _ => Path::new("."),
     };
     let tmp = dir.join(format!(".{}.{}.part", name.to_string_lossy(), random_hex()));
-    let file =
-        aemu_platform::create_private_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // Owner-only from the start: 0600 on Unix, a protected DACL with only
+    // the user on Windows.
+    let file = aemu_platform::create_owner_only_file(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut out = std::io::BufWriter::new(file);
     let written = write(&mut out).and_then(|()| {
         let file = out.into_inner().map_err(|e| e.error().to_string())?;
@@ -2435,6 +2479,85 @@ mod tests {
     use aemu_proxy::{FlowState, NewFlow, Protocol, StoreLimits, Transport};
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
+
+    fn hello(out: &mut std::io::BufWriter<std::fs::File>) -> Result<(), String> {
+        out.write_all(b"hello").map_err(|e| e.to_string())
+    }
+
+    /// No `.part` file left beside a destination.
+    fn no_parts(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part"))
+    }
+
+    /// Both writers leave an owner-only file (on Windows a protected DACL
+    /// with only the user, as `create_owner_only_file` makes it).
+    #[test]
+    fn written_files_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a.txt");
+        write_replacing(&a, hello).unwrap();
+        let b = tmp.path().join("b.txt");
+        write_new(&b, hello).unwrap();
+        for p in [&a, &b] {
+            assert_eq!(std::fs::read(p).unwrap(), b"hello");
+            let f = std::fs::File::open(p).unwrap();
+            assert!(aemu_platform::is_owner_only(&f).unwrap(), "{}", p.display());
+        }
+        assert!(no_parts(tmp.path()));
+    }
+
+    /// On a drive without hard links, `write_new` makes the file with an
+    /// exclusive create at its name instead, and still never replaces
+    /// anything there (a file or a link).
+    #[test]
+    fn write_new_without_hard_links_creates_exclusively() {
+        let unsupported = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out.txt");
+        write_new_with(&dest, hello, unsupported).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        let f = std::fs::File::open(&dest).unwrap();
+        assert!(aemu_platform::is_owner_only(&f).unwrap());
+        assert!(no_parts(tmp.path()));
+        // An existing file stays as it was.
+        let err = write_new_with(
+            &dest,
+            |out| out.write_all(b"other").map_err(|e| e.to_string()),
+            unsupported,
+        )
+        .unwrap_err();
+        assert!(!err.contains("other"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        assert!(no_parts(tmp.path()));
+        // Another link error is reported as it is, nothing made.
+        let fresh = tmp.path().join("fresh.txt");
+        let denied = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        };
+        assert!(write_new_with(&fresh, hello, denied).is_err());
+        assert!(!fresh.exists());
+        assert!(no_parts(tmp.path()));
+    }
+
+    /// A link at the name is never followed by the fallback.
+    #[cfg(unix)]
+    #[test]
+    fn write_new_fallback_never_writes_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.txt");
+        let dest = tmp.path().join("out.txt");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        let unsupported = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        };
+        assert!(write_new_with(&dest, hello, unsupported).is_err());
+        assert!(!target.exists());
+        assert!(no_parts(tmp.path()));
+    }
 
     #[cfg(unix)]
     #[test]

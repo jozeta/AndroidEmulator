@@ -235,9 +235,6 @@ fn class_of(descriptor: &str) -> Option<String> {
 
 /// Why "Hook this" can't make a template of method `key`.
 pub fn hook_problem(key: &str) -> Option<&'static str> {
-    if key.contains("-><clinit>(") {
-        return Some(CLINIT_NOT_HOOKABLE);
-    }
     java_method_hook(key).err().map(refusal_text)
 }
 
@@ -248,6 +245,7 @@ pub fn refusal_text(r: HookRefusal) -> &'static str {
         HookRefusal::Ambiguous => HOOK_AMBIGUOUS,
         HookRefusal::TooLong => HOOK_TOO_LONG,
         HookRefusal::Cut => HOOK_NAME_CUT,
+        HookRefusal::StaticInitializer => CLINIT_NOT_HOOKABLE,
     }
 }
 

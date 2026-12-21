@@ -44,6 +44,10 @@ pub enum HookRefusal {
     /// The reader cut the name (no NUL before its table's end), so it isn't
     /// the name the library resolves.
     Cut,
+    /// A static initializer (`<clinit>`): it runs once, before a hook can be
+    /// placed, and `Java.use` has no overload for it, so its template would
+    /// always fail.
+    StaticInitializer,
 }
 
 /// The name suggested when the method's names give nothing usable.
@@ -59,7 +63,8 @@ const NAME_BREAKERS: &[char] = &['(', ')', ';', '/', '.', '[', '<', '>'];
 /// `[Ljava.lang.String;`). The key is built from raw DEX names, so it is
 /// read strictly: one `->`, names without [`NAME_BREAKERS`] (`<init>` and
 /// `<clinit>` aside), parameters that parse whole, one return descriptor
-/// that ends the key. A name the template would cut (over
+/// that ends the key; a well-formed `<clinit>` is then refused
+/// ([`HookRefusal::StaticInitializer`]). A name the template would cut (over
 /// `MAX_TEMPLATE_INPUT` characters) is refused too: the template must name
 /// exactly the method shown, or not be made.
 pub fn java_method_hook(key: &str) -> Result<HookTemplate, HookRefusal> {
@@ -80,6 +85,9 @@ pub fn java_method_hook(key: &str) -> Result<HookTemplate, HookRefusal> {
     match descriptor(ret, true) {
         Ok((_, len)) if len == ret.len() => {}
         Ok(_) | Err(_) => return Err(HookRefusal::Ambiguous),
+    }
+    if name == "<clinit>" {
+        return Err(HookRefusal::StaticInitializer);
     }
     let too_long = |t: &str| t.chars().count() > MAX_TEMPLATE_INPUT;
     if too_long(&class) || too_long(name) || params.iter().any(|p| too_long(p)) {
@@ -350,11 +358,29 @@ mod tests {
         for key in [
             "Lc;->a(J)V",
             "La;->m(J)V",
-            "La/b/C$D;-><clinit>()V",
+            "La/b/C$D;-><init>()V",
             "La;->m(I)[Ljava/lang/String;",
         ] {
             assert!(java_method_hook(key).is_ok(), "{key:?}");
         }
+    }
+
+    /// A static initializer runs once, before a hook can be placed, and
+    /// `Java.use` has no overload for it: no template that always fails.
+    #[test]
+    fn a_static_initializer_makes_no_template() {
+        for key in ["La/b/C$D;-><clinit>()V", "La;-><clinit>()V"] {
+            assert_eq!(
+                java_method_hook(key),
+                Err(HookRefusal::StaticInitializer),
+                "{key:?}"
+            );
+        }
+        // Still read strictly first: a malformed key stays malformed.
+        assert_eq!(
+            java_method_hook("La;-><clinit>"),
+            Err(HookRefusal::Malformed)
+        );
     }
 
     // ---- M6 T19: the native export hook ----

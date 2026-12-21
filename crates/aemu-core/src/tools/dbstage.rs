@@ -100,7 +100,7 @@ fn staging_dir_ok(access: &DataAccess, dir: &str) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     let parent_ok = match access {
         DataAccess::RunAs(package) => parent == format!("/data/data/{package}/cache"),
-        DataAccess::Root | DataAccess::Shell => parent == "/data/local/tmp",
+        DataAccess::Root | DataAccess::Shell | DataAccess::ShellUser => parent == "/data/local/tmp",
     };
     hex_ok && parent_ok
 }
@@ -179,7 +179,9 @@ async fn send(
             .push(&t.serial, local, staged)
             .await
             .map_err(|e| format!("The copy couldn't be sent to the device: {e}"))?,
-        DataAccess::RunAs(_) => send_chunks(t, access, local, staged).await?,
+        DataAccess::RunAs(_) | DataAccess::ShellUser => {
+            send_chunks(t, access, local, staged).await?
+        }
     }
     // `push` and `exec-in` prove nothing: this is the only proof the bytes
     // arrived whole.

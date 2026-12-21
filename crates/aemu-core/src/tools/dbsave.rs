@@ -673,7 +673,7 @@ async fn run_write(
     let marker = fresh_marker();
     let outer = match dest.access {
         DataAccess::Root => ROOT_WRITE_SCRIPT,
-        DataAccess::Shell | DataAccess::RunAs(_) => WRITE_SCRIPT,
+        DataAccess::Shell | DataAccess::ShellUser | DataAccess::RunAs(_) => WRITE_SCRIPT,
     };
     let words = [
         "sh",

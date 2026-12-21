@@ -561,9 +561,15 @@ esac"#
 /// path (with `/data/media/<n>` read as `/storage/emulated/<n>`, a FUSE view
 /// that `pwd -P` doesn't join) and by file identity (`-ef`, before the
 /// `rm`: a source reached by another name is never removed); then it
-/// works in the destination on `./<name>` (the item is reached through its
-/// resolved folder). A replace removes the existing item first (`rm -rf`),
-/// then `cp -a` or `mv` runs. Exit codes: 64 bad argument, 66 a folder can't
+/// works in the destination on `./<name>`. The item's folder is held open
+/// as fd 4 right after its check, and `mv`/`cp` reach the item only
+/// through `/proc/$$/fd/4/<name>` (the shell's own descriptor: Android's
+/// mksh doesn't pass fds above 2 opened by `exec` on to commands), so a
+/// folder on its path swapped for a link after the check (final review
+/// M-1) changes nothing: the folder that was checked is the one used.
+/// The descriptor's folder is checked with `ls -d` before anything is
+/// removed (66 when it can't be reached; a missing item is still 72). A replace removes the existing item
+/// first (`rm -rf`), then `cp -a` or `mv` runs. Exit codes: 64 bad argument, 66 a folder can't
 /// be entered, 67 outside user storage, 68 the name exists (no replace), 69
 /// into itself or its own folder, 72 `rm`, `cp` or `mv` failed.
 pub const PASTE_SCRIPT: &str = concat!(
@@ -576,6 +582,8 @@ area() { case "$1" in "#,
 cd -P -- "$1" 2>/dev/null || exit 66
 s=$(pwd -P) || exit 66
 area "$s/$2" || exit 67
+exec 4< . || exit 66
+p=/proc/$$/fd/4
 cd -P -- "$3" 2>/dev/null || exit 66
 t=$(pwd -P) || exit 66
 area "$t/$2" || exit 67
@@ -586,15 +594,16 @@ if [ "$sv" = "$tv" ] || [ "$s" -ef "$t" ]; then exit 69; fi
 case "$tv/" in "$sv/$2/"*) exit 69;; esac
 case "$sv/" in "$tv/$2/"*) exit 69;; esac
 if [ ! -L "$s/$2" ] && under "$t" "$s/$2"; then exit 69; fi
+ls -d -- "$p/" >/dev/null 2>&1 || exit 66
 if [ -e "./$2" ] || [ -L "./$2" ]; then
   [ "$5" = 1 ] || exit 68
   if [ ! -L "./$2" ] && { [ "$s/$2" -ef "./$2" ] || under "$s" "./$2"; }; then exit 69; fi
   rm -rf -- "./$2" || exit 72
 fi
 if [ "$4" = move ]; then
-  mv -- "$s/$2" "./$2" || exit 72
+  mv -- "$p/$2" "./$2" || exit 72
 else
-  cp -a -- "$s/$2" "./$2" || exit 72
+  cp -a -- "$p/$2" "./$2" || exit 72
 fi"#
 );
 
@@ -4037,17 +4046,166 @@ mod new_file_and_paste_tests {
     }
 
     fn run(script: &str, args: &[&str]) -> (Option<i32>, String) {
+        run_with(script, args, &[])
+    }
+
+    /// Stand-ins for `mv`, `cp` and `ls`, first on `PATH` in every script
+    /// run here. Each resolves an argument `/proc/<pid>/fd/<n>/<rest>` the
+    /// way Linux does (through the folder open on the script's fd `<n>`,
+    /// whatever its path is now; macOS has no such links), and refuses one
+    /// whose pid isn't the script's. With `AEMU_SWAP_ON` naming it, the
+    /// command first swaps the folder `AEMU_SWAP_DIR` for a link to
+    /// `AEMU_SWAP_TO` (a hostile app winning the race), then runs.
+    const FD_SHIM: &str = r#"use strict; use Cwd qw(getcwd);
+my $name = shift @ARGV;
+if (($ENV{AEMU_SWAP_ON} // '') eq $name) {
+  my $d = $ENV{AEMU_SWAP_DIR};
+  if (-d $d && !-l $d) { rename($d, "$d.real") or die "swap: $!\n"; symlink($ENV{AEMU_SWAP_TO}, $d) or die "link: $!\n"; }
+}
+my $pp = getppid(); my @out;
+for my $x (@ARGV) {
+  my $y = $x;
+  if ($y =~ m{\A/proc/(\d+)/fd/(\d+)/(.*)\z}s) {
+    die "not the script's pid\n" unless $1 == $pp;
+    my ($fd, $rest) = ($2, $3); my $here = getcwd();
+    open(my $h, "<&=", $fd) or die "fd: $!\n"; chdir($h) or die "fchdir: $!\n";
+    my $d = getcwd(); chdir($here) or die "back: $!\n"; $y = "$d/$rest";
+  }
+  push @out, $y;
+}
+exec("/bin/$name", @out) or die "exec: $!\n";
+"#;
+
+    /// The folder of the [`FD_SHIM`] stand-ins (made once).
+    fn shim_dir() -> &'static Path {
+        static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = tempfile::tempdir().expect("shim dir");
+            let shim = dir.path().join("fd-shim.pl");
+            std::fs::write(&shim, FD_SHIM).expect("shim");
+            for name in ["mv", "cp", "ls"] {
+                let p = dir.path().join(name);
+                std::fs::write(
+                    &p,
+                    format!(
+                        "#!/bin/sh\nexec perl \"{}\" {name} \"$@\"\n",
+                        shim.display()
+                    ),
+                )
+                .expect("stand-in");
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            }
+            dir
+        })
+        .path()
+    }
+
+    fn run_with(script: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
+        let path = format!(
+            "{}:{}",
+            shim_dir().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
             .arg("sh")
             .args(args)
+            .env("PATH", path)
+            .envs(env.iter().copied())
             .output()
             .expect("sh");
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
+    }
+
+    /// The item's folder, swapped for a link to a folder outside every user
+    /// area between the check and the `mv` or `cp` (final review M-1): the
+    /// item that was checked is what is pasted, and nothing outside the
+    /// areas is moved, copied or removed.
+    #[test]
+    fn paste_source_swapped_for_a_link_after_the_check_reaches_only_the_checked_folder() {
+        for (mode, cmd) in [("move", "mv"), ("copy", "cp")] {
+            let (_t, root) = real_tmp();
+            let (_o, outside) = real_tmp();
+            let script = with_area(PASTE_SCRIPT, &root);
+            let secret = outside.join("secret");
+            std::fs::create_dir_all(&secret).expect("secret dir");
+            std::fs::write(secret.join("f"), "secret").expect("secret");
+            let sub = root.join("app/sub");
+            std::fs::create_dir_all(&sub).expect("dir");
+            std::fs::write(sub.join("f"), "mine").expect("item");
+            let dst = root.join("dst");
+            std::fs::create_dir_all(&dst).expect("dst");
+            let env = [
+                ("AEMU_SWAP_ON", cmd),
+                ("AEMU_SWAP_DIR", s(&sub)),
+                ("AEMU_SWAP_TO", s(&secret)),
+            ];
+            let (code, _) = run_with(&script, &[s(&sub), "f", s(&dst), mode, "0"], &env);
+            assert!(
+                std::fs::symlink_metadata(&sub)
+                    .expect("swapped")
+                    .file_type()
+                    .is_symlink(),
+                "{mode}: the swap ran"
+            );
+            assert_eq!(
+                std::fs::read_to_string(secret.join("f")).expect("secret kept"),
+                "secret",
+                "{mode}"
+            );
+            assert_eq!(code, Some(0), "{mode}");
+            assert_eq!(
+                std::fs::read_to_string(dst.join("f")).expect("pasted"),
+                "mine",
+                "{mode}: the checked item was pasted"
+            );
+        }
+        // The folder is held right after its check, and the item is never
+        // reached again by the path string.
+        let pin = PASTE_SCRIPT.find("exec 4< .").expect("pin");
+        let checked = PASTE_SCRIPT.find(r#"area "$s/$2""#).expect("check");
+        let dest = PASTE_SCRIPT.find(r#"cd -P -- "$3""#).expect("dest");
+        assert!(checked < pin && pin < dest);
+        assert!(!PASTE_SCRIPT.contains(r#"mv -- "$s/$2""#));
+        assert!(!PASTE_SCRIPT.contains(r#"cp -a -- "$s/$2""#));
+        assert!(PASTE_SCRIPT.contains(r#"mv -- "$p/$2" "./$2""#));
+        assert!(PASTE_SCRIPT.contains(r#"cp -a -- "$p/$2" "./$2""#));
+    }
+
+    /// Where the held folder can't be reached (no `/proc`), the paste stops
+    /// with 66 before a replace removes anything.
+    #[test]
+    fn paste_without_the_held_folder_removes_nothing() {
+        let (_t, root) = real_tmp();
+        let script = with_area(PASTE_SCRIPT, &root);
+        std::fs::create_dir_all(root.join("src")).expect("dir");
+        std::fs::write(root.join("src/f"), "new").expect("file");
+        std::fs::create_dir_all(root.join("dst")).expect("dir");
+        std::fs::write(root.join("dst/f"), "old").expect("old");
+        let plain_path = std::env::var("PATH").unwrap_or_default();
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        let (code, _) = run_with(
+            &script,
+            &[s(&src), "f", s(&dst), "move", "1"],
+            &[("PATH", plain_path.as_str())],
+        );
+        if Path::new("/proc/self/fd").is_dir() {
+            return; // Linux: the real descriptor works.
+        }
+        assert_eq!(code, Some(66));
+        assert_eq!(
+            std::fs::read_to_string(root.join("dst/f")).expect("kept"),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/f")).expect("kept"),
+            "new"
+        );
     }
 
     /// A temporary folder by its real path (`pwd -P` answers that one).

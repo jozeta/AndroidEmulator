@@ -169,6 +169,22 @@ screenshots of the new views yet.
   our `threw`); in the Flows path cell the path (never the ✎ ↻ ⇄ marks); and in the Raw view never
   the rebuilt `HTTP/1.1` or `HTTP/2` on the first line (only the method and path, or the status),
   "(no response)", the binary body line or the cut mark.
+- **Security: Paste on a Research device copies or moves only the item that was checked.** The
+  item's folder is now held open right after its check and the copy or move reaches the item only
+  through it, so an app that swaps a folder on the item's path for a link during the paste can no
+  longer make the root copy or move pick up a system file instead.
+- **Saving a file in shared storage on a Research device runs as the shell user.** Every step of the
+  save (and of Restore backup) now drops from root to the shell user through `su 2000`, behind a
+  check of the user id; if that drop fails, the save is refused and nothing is written as root.
+- Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
+  Leftover staging folders are now removed only after an hour untouched.
+- Fixed: Frida output and traffic exports saved on Windows are now owner-only (a protected access
+  list with only you), as on macOS. Saving Frida output under a new name now also works on drives
+  without hard links (FAT, exFAT), still never replacing an existing file.
+- Fixed: on a text with very many secrets, the editor's secret marking could leave one unmarked
+  between marked ones after it reached its limit. It now stops before the first one it skipped.
+- Fixed: "Hook this" on a static initializer (`<clinit>`) is refused with its reason in the core
+  too, never a template that always fails.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 

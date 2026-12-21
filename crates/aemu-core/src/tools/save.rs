@@ -17,7 +17,8 @@
 //! is removed on every way out (a guard spawns the removal when the save
 //! itself is dropped); leftovers in `/data/local/tmp` are swept before the
 //! first save after each device-up (see [`Sweeps`]), an app's in its
-//! `cache/` before that app's next save.
+//! `cache/` before that app's next save, both only once untouched for an
+//! hour, so a sweep never removes a live save's folder.
 //!
 //! Every device command is one quoted line through `device_argv`, with each
 //! path its own argument. Device output is hostile: only a marker, a code
@@ -161,11 +162,20 @@ printf '%s/%s\n%s' "$p" "$n" "$2""#;
 /// Removes the staging folder `$1`, then prints the marker `$2`.
 pub(crate) const RM_SCRIPT: &str = r#"rm -rf -- "$1"; printf %s "$2""#;
 /// Removes an app's leftover staging folders in its cache folder `$1`
-/// (`run-as`), then prints the marker `$2`.
-pub(crate) const CACHE_SWEEP_SCRIPT: &str = r#"rm -rf -- "$1"/aemu-edit-*; printf %s "$2""#;
-/// The device-up sweep of every leftover staging folder in
-/// `/data/local/tmp`; prints the marker `$1`.
-pub(crate) const SWEEP_SCRIPT: &str = r#"rm -rf -- /data/local/tmp/aemu-edit-*; printf %s "$1""#;
+/// (`run-as`), then prints the marker `$2`. Only a folder untouched for
+/// over an hour (`-mmin +60`) goes: two saves of one app may run at once
+/// (the write slot is per file), and a live save's folder is never that old
+/// (every save step has a time limit of at most 240 s).
+pub(crate) const CACHE_SWEEP_SCRIPT: &str = r#"for d in "$1"/aemu-edit-*; do
+[ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
+done; printf %s "$2""#;
+/// The device-up sweep of the leftover staging folders in
+/// `/data/local/tmp`, by the same age rule as [`CACHE_SWEEP_SCRIPT`] (a
+/// sweep that failed runs again later, while other saves of the device may
+/// run); prints the marker `$1`.
+pub(crate) const SWEEP_SCRIPT: &str = r#"for d in /data/local/tmp/aemu-edit-*; do
+[ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
+done; printf %s "$1""#;
 
 /// A request to write `bytes` to `path` (see `ToolCommand::SaveFile`).
 #[derive(Clone, PartialEq, Eq)]
@@ -302,7 +312,9 @@ pub(crate) fn staging_dir(access: &DataAccess) -> (String, Option<String>) {
             let cache = format!("/data/data/{package}/cache");
             (format!("{cache}/{name}"), Some(cache))
         }
-        DataAccess::Root | DataAccess::Shell => (format!("{TMP_STAGING_ROOT}/{name}"), None),
+        DataAccess::Root | DataAccess::Shell | DataAccess::ShellUser => {
+            (format!("{TMP_STAGING_ROOT}/{name}"), None)
+        }
     }
 }
 
@@ -495,8 +507,15 @@ pub(crate) async fn save_on(
             "No hash of the opened file",
         );
     }
+    // Shared storage as the shell user: where adbd runs as root, every step
+    // drops to it through `su 2000` behind the uid guard (a failed drop
+    // fails the step; nothing falls back to root).
     let access = if shared_storage(&req.path) {
-        DataAccess::Shell
+        if t.root {
+            DataAccess::ShellUser
+        } else {
+            DataAccess::Shell
+        }
     } else {
         DataAccess::for_path(t, &req.path)
     };
@@ -509,7 +528,7 @@ pub(crate) async fn save_on(
             Ok(real) => real,
             Err((next_step, details)) => return a.refused(next_step, details),
         },
-        DataAccess::Shell | DataAccess::RunAs(_) => req.path.clone(),
+        DataAccess::Shell | DataAccess::ShellUser | DataAccess::RunAs(_) => req.path.clone(),
     };
     let path = real.as_str();
 
@@ -783,7 +802,7 @@ async fn stage_and_write(
     // As root, the write runs as the folder's owner (see the script).
     let script = match access {
         DataAccess::Root => ROOT_WRITE_SCRIPT,
-        DataAccess::Shell | DataAccess::RunAs(_) => WRITE_SCRIPT,
+        DataAccess::Shell | DataAccess::ShellUser | DataAccess::RunAs(_) => WRITE_SCRIPT,
     };
     let words = [
         "sh",
@@ -1087,7 +1106,9 @@ pub(crate) async fn sweep_staging(t: &Target) -> Result<(), String> {
 /// run (and after each snapshot load, which starts a new generation), not
 /// at the device-up itself: that would need `adb root` at every boot of a
 /// Research device and race the other device-up jobs. Saves of one device
-/// wait for its sweep, so a sweep never removes a save's own staging.
+/// wait for its sweep; a sweep that failed runs again at a later save while
+/// others may still run, so it (like the app cache sweep) removes only
+/// folders untouched for over an hour.
 #[derive(Default)]
 pub(crate) struct Sweeps {
     devices: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<u64>>>>>,
@@ -1885,10 +1906,12 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         );
         let text = log_text(&log);
         assert!(
-            text.contains("rm -rf -- /data/local/tmp/aemu-edit-*"),
+            text.contains("for d in /data/local/tmp/aemu-edit-*"),
             "{text}"
         );
         assert!(SWEEP_SCRIPT.contains("/data/local/tmp/aemu-edit-*"));
+        let minutes = "-mmin +60";
+        assert!(SWEEP_SCRIPT.contains(minutes) && CACHE_SWEEP_SCRIPT.contains(minutes));
         // A device-up makes it due again; so does a new adbd generation.
         sweeps.device_up(DEVICE);
         sweeps.ensure_swept(&t, DEVICE).await;
@@ -2370,6 +2393,20 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             let w = write_call(&r);
             assert!(!w.contains("cd -P") && !w.contains("su \"$o\""), "{w}");
             assert!(r.log.contains("/data/local/tmp/aemu-edit-"), "{path}");
+            // adbd runs as root here: every step drops to the shell user
+            // through `su 2000`, behind the guard that checks the uid.
+            let calls: Vec<&str> = r
+                .log
+                .split("-P\n5137\n")
+                .filter(|c| !c.is_empty())
+                .collect();
+            assert_eq!(calls.len(), r.kinds.len());
+            for c in calls {
+                assert!(
+                    c.contains("'su' '2000' 'sh' '-c' '[ \"$(id -u)\" = 2000 ] || exit 125;"),
+                    "{path}: {c}"
+                );
+            }
         }
         assert!(shared_storage("/sdcard"));
         assert!(!shared_storage("/sdcardx/a"));
@@ -2381,6 +2418,116 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(!shared_storage("/sdcard/Android/data/com.x/a"));
         assert!(!shared_storage("/storage/emulated/0/android/OBB/com.x/a"));
         assert!(shared_storage("/sdcard/Android/media/a"));
+    }
+
+    /// Runs `script` locally under sh with `args`; its stdout.
+    fn sh_out(script: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Makes the staging folder `name` in `cache` as a save does (the
+    /// folder, then its staged copy).
+    fn stage_locally(cache: &Path, name: &str) -> PathBuf {
+        let dir = cache.join(name);
+        assert_eq!(sh_out(MKDIR_SCRIPT, &[dir.to_str().unwrap(), "MK"]), "MK");
+        std::fs::write(dir.join(STAGED_NAME), b"staged").unwrap();
+        dir
+    }
+
+    /// Ages a folder: its modification time `minutes` ago.
+    fn age(dir: &Path, minutes: u64) {
+        let when = std::time::SystemTime::now() - Duration::from_secs(minutes * 60);
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// Two saves of one app at once (two files, two write slots): the
+    /// second's cache sweep leaves the first's live staging folder alone and
+    /// removes only a leftover untouched for over an hour (final review).
+    #[test]
+    fn a_cache_sweep_keeps_another_save_s_live_staging() {
+        let cache = tempfile::tempdir().unwrap();
+        let first = stage_locally(cache.path(), "aemu-edit-00000000000000a1");
+        let leftover = stage_locally(cache.path(), "aemu-edit-00000000000000b2");
+        age(&leftover, 61);
+        let recent = stage_locally(cache.path(), "aemu-edit-00000000000000c3");
+        age(&recent, 30);
+        let other = cache.path().join("keep-me");
+        std::fs::create_dir(&other).unwrap();
+        age(&other, 600);
+        // The second save sweeps before making its own folder.
+        let out = sh_out(CACHE_SWEEP_SCRIPT, &[cache.path().to_str().unwrap(), "MK"]);
+        assert_eq!(out, "MK");
+        assert_eq!(std::fs::read(first.join(STAGED_NAME)).unwrap(), b"staged");
+        assert!(recent.exists());
+        assert!(!leftover.exists(), "an old leftover goes");
+        assert!(other.exists(), "only staging folders go");
+        let second = stage_locally(cache.path(), "aemu-edit-00000000000000d4");
+        assert!(first.exists() && second.exists());
+    }
+
+    /// The device-up sweep of `/data/local/tmp` (also run again when an
+    /// earlier one failed, while other saves of the device run) keeps a live
+    /// staging folder too.
+    #[test]
+    fn the_device_up_sweep_keeps_a_live_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let script = SWEEP_SCRIPT.replace(TMP_STAGING_ROOT, root.to_str().unwrap());
+        assert_ne!(script, SWEEP_SCRIPT);
+        let live = stage_locally(&root, "aemu-edit-00000000000000a1");
+        let leftover = stage_locally(&root, "aemu-edit-00000000000000b2");
+        age(&leftover, 120);
+        assert_eq!(sh_out(&script, &["MK"]), "MK");
+        assert!(live.join(STAGED_NAME).exists());
+        assert!(!leftover.exists());
+    }
+
+    /// When `su 2000` can't drop to the shell user (the guard refuses, or
+    /// su fails), the save of shared storage on a Research device stops
+    /// before anything is written; it never runs as root instead.
+    #[tokio::test]
+    async fn sdcard_save_on_research_refuses_when_su_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(NEW, true);
+        req.path = "/sdcard/notes.txt".to_owned();
+        let mut all = vec![AdbRule::ok("*\"'su' '2000'\"*", "su: uid 2000 not allowed\n").exit(1)];
+        all.extend(rules(dir.path(), &Fake::default(), &req.bytes));
+        let (t, log) = target_with(dir.path(), &all, DeviceKind::Research);
+        let store = BackupStore::new(dir.path().join("backups"));
+        let update = save_on(&t, &store, DEVICE, req).await;
+        assert!(
+            matches!(update, ToolUpdate::SaveFailed { touched: false, .. }),
+            "{update:?}"
+        );
+        let k = kinds(&log);
+        assert!(!k.contains(&"write") && !k.contains(&"exec-in"), "{k:?}");
+        assert!(!log_text(&log).contains("r=70"));
+        // Every call went through su: nothing ran as root.
+        for c in log_text(&log).split("-P\n5137\n").filter(|c| !c.is_empty()) {
+            assert!(c.contains("'su' '2000'"), "{c}");
+        }
+    }
+
+    /// A Play Store device's adbd already runs as the shell user: no su.
+    #[tokio::test]
+    async fn sdcard_save_on_play_store_has_no_su() {
+        let mut req = request(NEW, true);
+        req.path = "/sdcard/notes.txt".to_owned();
+        let r = run_save(Fake::default(), req, DeviceKind::PlayStore).await;
+        assert!(
+            matches!(r.update, ToolUpdate::FileSaved { .. }),
+            "{:?}",
+            r.update
+        );
+        assert!(!r.log.contains("'su'"), "{}", r.log);
     }
 
     /// On a root device the path is resolved once on the device, first;

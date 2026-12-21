@@ -14,7 +14,22 @@ pub(crate) enum DataAccess {
     Shell,
     /// `run-as <package>` for a path inside that app's private data.
     RunAs(String),
+    /// The shell user reached from a root adbd (Research devices) through
+    /// `su 2000`, behind [`SHELL_USER_GUARD`]: the command runs only when
+    /// the uid really is the shell user's, never as root. Only the save of
+    /// shared storage uses it (see `save::save_on`).
+    ShellUser,
 }
+
+/// The shell user's uid.
+pub(crate) const SHELL_UID: &str = "2000";
+/// Runs as `sh -c` under `su 2000` before every [`DataAccess::ShellUser`]
+/// command: exits 125 (the command never runs and prints no marker, so the
+/// step fails) unless the uid is the shell user's, else runs the command in
+/// its place.
+pub(crate) const SHELL_USER_GUARD: &str = r#"[ "$(id -u)" = 2000 ] || exit 125; exec "$@""#;
+/// `$0` of [`SHELL_USER_GUARD`].
+const SHELL_USER_GUARD_NAME: &str = "aemu-shell-user";
 
 /// Who reads a device path, for the viewer's Properties: the same rule as
 /// `DataAccess::for_path` (see [`access_kind`]).
@@ -51,10 +66,21 @@ impl DataAccess {
         }
     }
 
-    /// The argv words to put before a command: empty, or `run-as <package>`.
+    /// The argv words to put before a command: empty, `run-as <package>`,
+    /// or `su 2000 sh -c <guard> <name>` for [`DataAccess::ShellUser`].
     pub(crate) fn prefix(&self) -> Vec<String> {
         match self {
             DataAccess::RunAs(p) => vec!["run-as".to_owned(), p.clone()],
+            DataAccess::ShellUser => [
+                "su",
+                SHELL_UID,
+                "sh",
+                "-c",
+                SHELL_USER_GUARD,
+                SHELL_USER_GUARD_NAME,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             DataAccess::Root | DataAccess::Shell => Vec::new(),
         }
     }
@@ -98,6 +124,41 @@ mod tests {
             root,
             generation: 0,
             progress: Default::default(),
+        }
+    }
+
+    /// `ShellUser` puts `su 2000` and the guard before the command, and the
+    /// guard runs nothing under any other uid (as here).
+    #[cfg(unix)]
+    #[test]
+    fn shell_user_drops_through_su_behind_the_guard() {
+        let argv = DataAccess::ShellUser.wrap(&["sh", "-c", "x"]);
+        assert_eq!(
+            argv,
+            [
+                "su",
+                "2000",
+                "sh",
+                "-c",
+                SHELL_USER_GUARD,
+                "aemu-shell-user",
+                "sh",
+                "-c",
+                "x"
+            ]
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let made = dir.path().join("made");
+        let status = std::process::Command::new("sh")
+            .args(["-c", SHELL_USER_GUARD, "aemu-shell-user", "touch"])
+            .arg(&made)
+            .status()
+            .expect("sh");
+        if status.code() == Some(125) {
+            assert!(!made.exists(), "the command never ran");
+        } else {
+            // Only the shell user's uid gets past the guard.
+            assert!(made.exists());
         }
     }
 
@@ -213,6 +274,7 @@ mod tests {
                     DataAccess::Root => AccessKind::Root,
                     DataAccess::Shell => AccessKind::Shell,
                     DataAccess::RunAs(pkg) => AccessKind::RunAs(pkg),
+                    DataAccess::ShellUser => panic!("for_path never picks ShellUser"),
                 };
                 assert_eq!(access_kind(root, p), want, "{p}");
             }

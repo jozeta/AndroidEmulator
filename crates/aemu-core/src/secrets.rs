@@ -190,12 +190,17 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 /// Every secret-looking range in the whole of `text` (no [`SCAN_LIMIT`], no
 /// windows, so no match is lost at a window's edge), sorted by start and
 /// merged like [`scan`]'s, at most `max_hits` of them. The flag says the cap
-/// cut: the ranges kept are then the first ones, in text order. Each rule is
+/// cut: the ranges kept are then the first ones, in text order, and none
+/// starts at or after a match the cap dropped (so no unmarked secret lies
+/// between marked ranges). Each rule is
 /// one linear pass of the regex engine.
 pub fn scan_all(text: &str, max_hits: usize) -> (Vec<SecretHit>, bool) {
     let c = compiled();
     let mut all: Vec<SecretHit> = Vec::new();
     let mut cut = false;
+    // Where the first match a capped rule dropped may start: the end of its
+    // last kept one (a rule's matches don't overlap).
+    let mut dropped_from = usize::MAX;
     for idx in c.set.matches(text).iter() {
         let (Some(rule), Some(re)) = (SECRET_RULES.get(idx), c.regexes.get(idx)) else {
             continue;
@@ -206,13 +211,22 @@ pub fn scan_all(text: &str, max_hits: usize) -> (Vec<SecretHit>, bool) {
             start: m.start(),
             end: m.end(),
         }));
-        // A rule past the cap: its later matches all start after the kept
-        // ones, so the first `max_hits` overall are still right.
-        cut |= all.len() - before > max_hits;
+        if all.len() - before > max_hits {
+            cut = true;
+            if let Some(last) = all.last() {
+                dropped_from = dropped_from.min(last.end);
+            }
+        }
     }
     all.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
     let mut out: Vec<SecretHit> = Vec::new();
     for h in all {
+        // Past a capped rule's dropped matches nothing more is marked: the
+        // other rules' ranges there would leave those matches unmarked
+        // between marked ones (their own ranges may merge into fewer slots).
+        if h.start >= dropped_from {
+            break;
+        }
         if let Some(last) = out.last_mut().filter(|l| h.start < l.end) {
             last.end = last.end.max(h.end);
             continue;
@@ -341,6 +355,36 @@ mod tests {
         assert_eq!(hits.len(), 5);
         assert!(hits.windows(2).all(|w| w[0].end <= w[1].start));
         assert_eq!(hits[0].start, 0);
+    }
+
+    /// A rule past the cap whose kept matches were merged into fewer ranges
+    /// (another rule's range covers several): no range after one of its
+    /// dropped matches is marked, so no secret is left unmarked between
+    /// marked ones.
+    #[test]
+    fn scan_all_marks_nothing_past_a_capped_rule_s_dropped_match() {
+        let key = |c: char| format!("AKIA{}", c.to_string().repeat(16)); // secret-scan:allow
+        // One `password` range over four AWS keys, then three more keys,
+        // then an email address (another rule, after the dropped keys).
+        let text = format!(
+            "token={}-{}-{}-{} {} {} {} someone@example.com",
+            key('A'),
+            key('B'),
+            key('C'),
+            key('D'),
+            key('E'),
+            key('F'),
+            key('G')
+        );
+        let (hits, cut) = scan_all(&text, 4);
+        assert!(cut);
+        let f = text.find(&key('F')).unwrap();
+        assert!(
+            hits.iter().all(|h| h.end <= f),
+            "a range after the unmarked key F: {hits:?}"
+        );
+        let e = text.find(&key('E')).unwrap();
+        assert!(hits.iter().any(|h| h.start == e), "{hits:?}");
     }
 
     #[test]
