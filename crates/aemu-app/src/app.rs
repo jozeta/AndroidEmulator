@@ -787,6 +787,13 @@ impl App {
         // The workbench answers, then the windows' commands and a Close for
         // each window closed.
         let mut workbench_out = vec![];
+        let devices = &self.state.devices;
+        self.workbenches.set_device_abis(|device| {
+            devices
+                .iter()
+                .find(|d| d.id == device)
+                .map(|d| d.abi.clone())
+        });
         for (id, request, update) in std::mem::take(&mut self.state.workbench_events) {
             if let Some(viewport) = self
                 .workbenches

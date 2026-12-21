@@ -32,7 +32,6 @@ pub enum Place {
     Strings(String),
     Xrefs(XrefTarget),
     Lib(String, NativeViewKind),
-    #[expect(dead_code, reason = "the Native tab's disassembly (M6 T19) opens it")]
     Disasm(String, DisasmStart),
 }
 

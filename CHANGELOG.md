@@ -23,6 +23,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
 - **Workbench: cross-references.** The **Xrefs** tab lists each use with its method (a link that
   opens the method at that instruction), offset and kind, and "Partial: …" notes when the index
   stopped at a limit.
+- **Workbench: native libraries.** The **Native** tab lists the APK's native libraries (the device's
+  ABI first, marked "this device") with their counts, and opens a library's **Sections**,
+  **Symbols**, **Imports**, **Exports** and **Strings** as paged tables with a filter (`Java_*` exports
+  with their decoded `class.method`, `JNI_OnLoad` marked, unreadable tables said as such) and one
+  function's **Disassembly** (AArch64, x86-64 and x86, from a symbol or a typed address, branch
+  targets as links, cut at 64 KiB; ARM32 says it isn't disassembled). **Hook this** on an export or
+  a disassembly makes a native hook script; it is off, with its reason, for a library of another ABI
+  than the device's and when a name couldn't be written into the script exactly.
 - **Fixed (workbench):** a single disabled Back, Forward, Previous or Next button now says why
   ("Nothing to go back to", "Nothing ahead", "First page", "Last page"); a class hit too long to look
   up shows a disabled **Find uses** with its reason, as a string hit does; a failed class list or

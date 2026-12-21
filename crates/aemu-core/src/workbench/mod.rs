@@ -20,7 +20,7 @@ pub use memory::WORKBENCH_MEMORY_BUDGET;
 mod code_tests;
 pub(crate) mod hex;
 mod hook;
-pub use hook::{HookRefusal, HookTemplate, java_method_hook};
+pub use hook::{HookRefusal, HookTemplate, NATIVE_NAME_CAP, java_method_hook, native_export_hook};
 mod native;
 mod search;
 mod session;
@@ -43,8 +43,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub use aemu_apk::{
-    Arch, CodeKind, Disasm, DisasmLine, DisasmStart, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
-    MAX_XREF_RESULTS, SmaliText, XrefTarget, XrefUse,
+    ARM32_REFUSED, Arch, CodeKind, Disasm, DisasmLine, DisasmStart, LineInfo, LinkTarget,
+    MAX_METHODS_PER_REQUEST, MAX_XREF_RESULTS, SmaliText, XrefTarget, XrefUse,
 };
 pub use code::{
     BUILD_LIMIT, ClassRow, CodeView, MAX_CODE_ROWS, MAX_INDEXED_CLASSES, MAX_RESIDENT_DEX,

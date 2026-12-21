@@ -493,6 +493,27 @@ take a while on a large app; at most 2 000 uses are listed. When the index stopp
 method, too many references or its time limit), each limit is listed as "Partial: …", because some
 uses may be missing. A query that failed has **Retry**.
 
+**Inspect and disassemble a native library.** In a workbench, open the **Native** tab: it lists every
+`lib/<abi>/*.so` in the APK with its ABI, size and counts (exports, imports, needed libraries, JNI
+functions, and whether it has `JNI_OnLoad`), or why it couldn't be read. In a workbench of an
+installed app, the libraries for the device's own ABI come first, marked "this device". Click a
+library to open it, then switch between **Sections**, **Symbols**, **Imports** (the needed libraries,
+then the undefined symbols), **Exports** and **Strings** (printable text in the data sections, sorted
+by address; a string that crosses a segment boundary is shown in parts). Each table comes in pages of
+5 000 rows with **Previous** and **Next**, and **Filter** narrows the page shown by name, detail or
+hex address. `Java_*` exports are highlighted with their decoded Java `class.method`, and
+`JNI_OnLoad` is marked. A table that couldn't be read says so (for example "The symbols couldn't be
+read, so none are listed"), and a list cut at a limit says what was left out. **Disassemble** on a
+function row, or an address typed in hex under **Disassemble at**, shows that function (AArch64,
+x86-64 or x86; at most 64 KiB, with "… cut at 64 KiB" past it) as address, bytes, instruction and
+note; branch and call targets are links that open the target (Back returns). 32-bit ARM libraries
+aren't disassembled ("ARM32 isn't disassembled"). **Hook this** on an export row or the disassembly's
+header makes a Frida script that waits for the library and logs each call of that symbol, handed to
+the device window's **Frida** tab or copied, as for a method. It is off, with the reason under it,
+when the library is for another ABI than the device runs ("This library is for x86_64; the device
+runs arm64-v8a"), for a data object, for a disassembly opened at an address (it needs a symbol), or
+when the name couldn't be put in the script exactly.
+
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
 "Frida needs root. Use a Research device." and offers no buttons). Open the **Frida** tab and click
 **Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box

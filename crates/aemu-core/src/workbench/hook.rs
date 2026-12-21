@@ -1,12 +1,15 @@
 //! "Hook this" on a method of the DEX browser (M6 decision 2): the method's
 //! key (`Lcls;->name(params)ret`, hostile text from the APK) as the *Java
 //! method hook* template for that exact overload, and a script name to
-//! suggest. Everything from the key goes into the template as JSON string
+//! suggest. "Hook this" on a native symbol (M6 T19) makes the *Native
+//! export hook* of that library and symbol, only when both names are
+//! exactly the ones in the APK. Everything from the key goes into the template as JSON string
 //! literals (`java_hook_template`); nothing here logs, and `Debug` shows
 //! lengths only.
 
 use aemu_frida::{
-    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, MAX_TEMPLATE_PARAMS, java_hook_template, valid_script_name,
+    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, MAX_TEMPLATE_PARAMS, java_hook_template,
+    native_hook_template, valid_script_name,
 };
 use std::fmt;
 
@@ -82,6 +85,44 @@ pub fn java_method_hook(key: &str) -> Result<HookTemplate, HookRefusal> {
     Ok(HookTemplate {
         name_hint: name_hint(&class, name),
         text: java_hook_template(&class, name, Some(&params)),
+    })
+}
+
+/// The longest symbol name a native hook takes: the ELF reader keeps at
+/// most `MAX_SYMBOL_NAME` bytes and stops before a character that would
+/// pass it, so a name within 3 bytes of that cap may have been cut.
+pub const NATIVE_NAME_CAP: usize = aemu_apk::MAX_SYMBOL_NAME - 4;
+
+/// Whether `name` is text exactly as the APK holds it: nothing the readers
+/// replaced (U+FFFD), and no control or invisible character, which the
+/// readers replace or the views leave out.
+fn exact_text(name: &str) -> bool {
+    !name.chars().any(|c| {
+        c == char::REPLACEMENT_CHARACTER || c.is_control() || aemu_adb::is_invisible_format(c)
+    })
+}
+
+/// The Native export hook of `symbol` in the library whose entry key is
+/// `lib_key` (`<apk>/lib/<abi>/<file>`): Frida finds a module by its file
+/// name, so the template names the key's last part. Both names must be
+/// exact (see [`exact_text`]) and whole: a symbol name the ELF reader may
+/// have cut ([`NATIVE_NAME_CAP`]) or a file name the template would cut is
+/// refused, never shortened.
+pub fn native_export_hook(lib_key: &str, symbol: &str) -> Result<HookTemplate, HookRefusal> {
+    let (_, entry) = super::split_entry_key(lib_key).ok_or(HookRefusal::Malformed)?;
+    let file = entry.rsplit('/').next().unwrap_or(entry);
+    if file.is_empty() || symbol.is_empty() {
+        return Err(HookRefusal::Malformed);
+    }
+    if !exact_text(file) || !exact_text(symbol) {
+        return Err(HookRefusal::Ambiguous);
+    }
+    if symbol.len() > NATIVE_NAME_CAP || file.chars().count() > MAX_TEMPLATE_INPUT {
+        return Err(HookRefusal::TooLong);
+    }
+    Ok(HookTemplate {
+        name_hint: name_hint("", symbol),
+        text: native_hook_template(file, symbol),
     })
 }
 
@@ -284,6 +325,71 @@ mod tests {
             "La;->m(I)[Ljava/lang/String;",
         ] {
             assert!(java_method_hook(key).is_ok(), "{key:?}");
+        }
+    }
+
+    // ---- M6 T19: the native export hook ----
+
+    const LIB: &str = "base.apk/lib/arm64-v8a/libnative.so";
+
+    #[test]
+    fn native_hook_names_library_and_symbol_exactly() {
+        let t = native_export_hook(LIB, "Java_com_ex_Native_check").expect("plain names");
+        assert!(
+            t.text.contains(r#"const LIB = "libnative.so";"#),
+            "{}",
+            t.text
+        );
+        assert!(
+            t.text
+                .contains(r#"const SYMBOL = "Java_com_ex_Native_check";"#),
+            "{}",
+            t.text
+        );
+        assert_eq!(t.name_hint, "hook-java-com-ex-native-check");
+        assert!(valid_script_name(&t.name_hint));
+        // Hostile but exact text stays a literal.
+        let t = native_export_hook(LIB, "x\"+alert(1)+\"").expect("exact");
+        assert!(
+            t.text.contains(r#"const SYMBOL = "x\"+alert(1)+\"";"#),
+            "{}",
+            t.text
+        );
+        assert!(!format!("{t:?}").contains("alert"));
+    }
+
+    #[test]
+    fn native_hook_refuses_what_it_cant_name_exactly() {
+        for symbol in ["a\u{fffd}b", "a\u{202e}b", "a\u{7}b", "a\nb"] {
+            assert_eq!(
+                native_export_hook(LIB, symbol),
+                Err(HookRefusal::Ambiguous),
+                "{symbol:?}"
+            );
+        }
+        assert_eq!(
+            native_export_hook("base.apk/lib/arm64-v8a/lib\u{fffd}.so", "f"),
+            Err(HookRefusal::Ambiguous)
+        );
+        // A name the ELF reader may have cut at its cap.
+        let long = "a".repeat(aemu_apk::MAX_SYMBOL_NAME);
+        assert_eq!(native_export_hook(LIB, &long), Err(HookRefusal::TooLong));
+        let fits = "a".repeat(NATIVE_NAME_CAP);
+        assert!(native_export_hook(LIB, &fits).is_ok());
+        assert_eq!(
+            native_export_hook(LIB, &"a".repeat(NATIVE_NAME_CAP + 1)),
+            Err(HookRefusal::TooLong)
+        );
+        for (lib, symbol) in [
+            ("base.apk", "f"),
+            ("base.apk/lib/arm64-v8a/", "f"),
+            (LIB, ""),
+        ] {
+            assert_eq!(
+                native_export_hook(lib, symbol),
+                Err(HookRefusal::Malformed),
+                "{lib:?} {symbol:?}"
+            );
         }
     }
 

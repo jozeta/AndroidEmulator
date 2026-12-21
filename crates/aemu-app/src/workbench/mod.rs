@@ -18,11 +18,15 @@
 //! uses (`xrefs.rs`). "Hook this" on a method makes the Java method hook
 //! template: a workbench of an installed app hands it to that device's
 //! window as a [`WorkbenchAction`] (its Frida tab); one opened on a file
-//! has no device and copies it ("Template copied"). The Native tab shows
-//! the core's lists plainly until T19 builds its views.
+//! has no device and copies it ("Template copied"). The Native tab
+//! (`native.rs`) lists the native libraries and shows a library's tables
+//! and disassembly; its "Hook this" makes the Native export hook the same
+//! way, only for a library of the device's ABI (the app tells each window
+//! its device's ABI through `WorkbenchWindows::set_device_abis`).
 
 pub mod code;
 pub mod files;
+pub mod native;
 pub mod nav;
 pub mod strings;
 pub mod xrefs;
@@ -34,13 +38,14 @@ use crate::panels::menu::small_note;
 use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
-    Command, HexFile, NativeLibRow, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
+    Command, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
     WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, java_method_hook,
-    split_entry_key,
+    native_export_hook, split_entry_key,
 };
 use code::{CodeAction, CodePane};
-use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, ScrollArea, Ui, ViewportId};
+use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, Ui, ViewportId};
 use files::{HexPane, TreeCache, TreeClick};
+use native::{NativeAction, NativePane};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::Sender;
@@ -282,98 +287,6 @@ impl Ask {
     }
 }
 
-/// The Native tab: the libraries and their notes (T19 builds the views).
-#[derive(Default)]
-struct NativePane {
-    ask: Ask,
-    libs: Option<(Vec<NativeLibRow>, Vec<String>)>,
-}
-
-impl NativePane {
-    fn ensure(&mut self, id: WorkbenchId, out: &mut Vec<WorkbenchCommand>) {
-        if self.libs.is_none() && self.ask.idle() {
-            let request = self.ask.begin();
-            out.push(WorkbenchCommand::NativeLibs { id, request });
-        }
-    }
-
-    fn answer(&mut self, request: u64, update: WorkbenchUpdate) -> Result<(), WorkbenchUpdate> {
-        if let Some(WorkbenchUpdate::Native { libs, notes }) = self.ask.take(request, update)? {
-            self.libs = Some((libs, notes));
-        }
-        Ok(())
-    }
-
-    fn ui(&mut self, ui: &mut Ui, id: WorkbenchId, out: &mut Vec<WorkbenchCommand>) {
-        self.ensure(id, out);
-        self.ask.status_ui(ui, "Reading the native libraries…");
-        if self.ask.failed.is_some() && ui.button("Retry").clicked() {
-            self.ask.clear();
-        }
-        let Some((libs, notes)) = &self.libs else {
-            return;
-        };
-        for note in notes {
-            small_note(ui, &clean(note, NOTE_LIMIT));
-        }
-        if libs.is_empty() {
-            small_note(ui, "This APK has no native libraries.");
-            return;
-        }
-        let p = palette_of(ui);
-        ScrollArea::vertical()
-            .id_salt("wb-native")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for lib in libs {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(clean(&lib.file, NAME_LIMIT)).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} · {}",
-                                clean(&lib.abi, 40),
-                                crate::model::format_bytes(lib.size),
-                                clean(&lib.apk, 120)
-                            ))
-                            .small()
-                            .color(p.muted),
-                        );
-                    });
-                    match &lib.error {
-                        Some(e) => {
-                            ui.colored_label(p.warn_text, clean(e, NOTE_LIMIT));
-                        }
-                        None => {
-                            let onload = if lib.jni_onload { ", JNI_OnLoad" } else { "" };
-                            small_note(
-                                ui,
-                                &format!(
-                                    "{} exports, {} imports, {} needed libraries, {} JNI functions{onload}",
-                                    lib.exports, lib.imports, lib.needed, lib.jni
-                                ),
-                            );
-                        }
-                    }
-                    let flags = [
-                        (lib.truncated, "Lists were cut at their caps."),
-                        (lib.sections_unreadable, "The section list couldn't be read."),
-                        (lib.symbols_unreadable, "The symbols couldn't be read."),
-                        (lib.plt_unreadable, "The import stubs couldn't be read."),
-                    ];
-                    for (on, text) in flags {
-                        if on {
-                            small_note(ui, text);
-                        }
-                    }
-                    for note in &lib.notes {
-                        small_note(ui, &clean(note, NOTE_LIMIT));
-                    }
-                    ui.separator();
-                }
-            });
-    }
-}
-
 /// One workbench window's state.
 pub struct WorkbenchWindow {
     id: Option<WorkbenchId>,
@@ -381,6 +294,8 @@ pub struct WorkbenchWindow {
     source: WorkbenchSource,
     /// The device an installed app's workbench came from.
     device: Option<String>,
+    /// That device's ABI (`arm64-v8a`), when the app knows it.
+    device_abi: Option<String>,
     tab: WbTab,
     nav: Nav,
     closed: bool,
@@ -444,6 +359,7 @@ impl WorkbenchWindow {
             open_request,
             source,
             device,
+            device_abi: None,
             tab: WbTab::Hex,
             nav: Nav::default(),
             closed: false,
@@ -489,6 +405,14 @@ impl WorkbenchWindow {
     #[cfg(test)]
     pub fn nav(&self) -> &Nav {
         &self.nav
+    }
+
+    /// The ABI of the device this window's app came from (`None` when it
+    /// isn't known, or for a file).
+    pub fn set_device_abi(&mut self, abi: Option<String>) {
+        if self.device.is_some() {
+            self.device_abi = abi;
+        }
     }
 
     /// The user closed the window.
@@ -581,18 +505,46 @@ impl WorkbenchWindow {
     /// "Hook this" on method `key`: the template goes to the device's
     /// window, or (no device) to the clipboard.
     fn hook(&mut self, key: &str) {
-        let t = match java_method_hook(key) {
-            Ok(t) => t,
-            Err(r) => {
-                self.notice = Some(code::refusal_text(r).to_owned());
-                return;
-            }
+        match java_method_hook(key) {
+            Ok(t) => self.hand_off(t, None),
+            Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
+        }
+    }
+
+    /// What the Native tab asked for.
+    fn native_action(&mut self, action: NativeAction) {
+        match action {
+            NativeAction::Go(place) => self.go(place),
+            NativeAction::Hook { lib, symbol } => self.native_hook(&lib, &symbol),
+        }
+    }
+
+    /// "Hook this" on `symbol` of library `lib`: checked again here (the
+    /// device's ABI, the names), then handed off as a Java hook is.
+    fn native_hook(&mut self, lib: &str, symbol: &str) {
+        let Some(row) = self.native.lib(lib).cloned() else {
+            self.notice = Some("That library isn't in this app".to_owned());
+            return;
         };
+        if let Some(reason) = native::native_hook_problem(&row, symbol, self.device_abi.as_deref())
+        {
+            self.notice = Some(reason);
+            return;
+        }
+        match native_export_hook(lib, symbol) {
+            Ok(t) => self.hand_off(t, Some(row.abi)),
+            Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
+        }
+    }
+
+    /// A template goes to the device's window, or (no device) to the
+    /// clipboard.
+    fn hand_off(&mut self, t: HookTemplate, abi: Option<String>) {
         if self.device.is_some() {
             self.actions.push(WorkbenchAction::HookTemplate {
                 name_hint: t.name_hint,
                 text: t.text,
-                abi: None,
+                abi,
             });
             self.notice = Some(TEMPLATE_SENT.to_owned());
         } else {
@@ -631,7 +583,8 @@ impl WorkbenchWindow {
             place @ (Place::Class(_) | Place::Method(..)) => self.code.open(id, place, out),
             Place::Strings(q) => self.strings.restore(q),
             Place::Xrefs(t) => self.xrefs.find(id, t, out),
-            Place::Lib(..) | Place::Disasm(..) => self.native.ensure(id, out),
+            Place::Lib(key, kind) => self.native.show_lib(id, key, kind, out),
+            Place::Disasm(key, start) => self.native.show_disasm(id, key, start, out),
         }
     }
 
@@ -930,7 +883,12 @@ impl WorkbenchWindow {
                     self.open_xref(open);
                 }
             }
-            WbTab::Native => self.native.ui(ui, id, &mut self.out),
+            WbTab::Native => {
+                let abi = self.device_abi.clone();
+                if let Some(action) = self.native.ui(ui, id, abi.as_deref(), &mut self.out) {
+                    self.native_action(action);
+                }
+            }
         }
     }
 }
@@ -1044,6 +1002,16 @@ impl WorkbenchWindows {
             }
         }
         all
+    }
+
+    /// Tells each window of an installed app its device's ABI (`abi_of`
+    /// the device's id), for the Native tab's "this device" and Hook this.
+    pub fn set_device_abis(&self, abi_of: impl Fn(&str) -> Option<String>) {
+        for h in &self.windows {
+            let mut w = lock(&h.state);
+            let abi = w.device.as_deref().and_then(&abi_of);
+            w.set_device_abi(abi);
+        }
     }
 
     /// Says `text` in the window opened by `request` (and redraws it).
