@@ -5,7 +5,10 @@
 //! bidi characters made harmless, cut to a limit) and is drawn as plain text.
 //! Long lists draw only the rows on screen.
 
+use super::launcher::{LauncherForm, NO_DEVICE, action_buttons, show_launcher};
 use super::marks::{TextMarks, append_marked};
+use super::menu::small_note;
+use super::viewer::next_request;
 use crate::model::format_bytes;
 use crate::theme::palette_of;
 use crate::widgets::muted;
@@ -13,12 +16,13 @@ use aemu_core::{
     AppReport, ClassifiedPermission, Command, ComponentKind, Exported, ExportedComponent,
     FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, Note,
     NoteLevel, PackageFacts, PermissionClass, Protection, ProtectionBase, ReportSection,
-    ToolCommand, UserError, sanitize_line,
+    ToolCommand, ToolUpdate, UserError, WorkbenchCommand, WorkbenchId, WorkbenchSource,
+    WorkbenchSummary, WorkbenchUpdate, sanitize_line,
 };
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    CollapsingHeader, Id, Label, Response, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
-    vec2,
+    Align, Button, CollapsingHeader, Id, Label, Layout, Response, RichText, ScrollArea, Sense,
+    TextEdit, TextStyle, Ui, vec2,
 };
 use std::ops::Range;
 use std::path::PathBuf;
@@ -50,6 +54,8 @@ const LIST_HEIGHT: f32 = 260.0;
 const ROW_PAD: f32 = 6.0;
 /// Space between a row's marks.
 const MARK_GAP: f32 = 10.0;
+/// DEX entries Android doesn't load, named in the Workbench section.
+const MAX_NOT_LOADED_SHOWN: usize = 8;
 /// Shown for a value the APK doesn't give.
 const DASH: &str = "–";
 
@@ -111,6 +117,14 @@ pub struct ReportView {
     /// A jump opens the header once (the user can fold it again while the
     /// report loads).
     open_header: bool,
+    /// The launcher form open under the exported components, if any.
+    pub launcher: Option<LauncherForm>,
+    /// Launches go through `su 2000` (a Research device).
+    pub shell_user: bool,
+    /// The Workbench section's counts: a short session of its own.
+    wb: WorkbenchProbe,
+    /// "Open in workbench" was clicked: the app opens the window.
+    wb_open: Option<WorkbenchSource>,
 }
 
 impl ReportView {
@@ -161,6 +175,10 @@ impl ReportView {
             marks: TextMarks::default(),
             pending_section: None,
             open_header: false,
+            launcher: None,
+            shell_user: false,
+            wb: WorkbenchProbe::default(),
+            wb_open: None,
         }
     }
 
@@ -210,6 +228,222 @@ impl ReportView {
             self.pending_section = None;
         }
     }
+
+    /// What the workbench opens for this report.
+    pub fn workbench_source(&self) -> WorkbenchSource {
+        match &self.source {
+            Source::App(package) => WorkbenchSource::App {
+                device: self.device.clone(),
+                package: package.clone(),
+            },
+            Source::File(path) => WorkbenchSource::File(path.clone()),
+        }
+    }
+
+    /// "Open in workbench": the app opens the window (see
+    /// [`ReportView::take_workbench_open`]).
+    pub fn open_in_workbench(&mut self) {
+        self.wb_open = Some(self.workbench_source());
+    }
+
+    /// The workbench to open, once.
+    pub fn take_workbench_open(&mut self) -> Option<WorkbenchSource> {
+        self.wb_open.take()
+    }
+
+    /// An answer of the core's workbench for this report's summary
+    /// session: the commands it calls for, or the update back when it
+    /// isn't this report's.
+    pub fn workbench_update(
+        &mut self,
+        id: WorkbenchId,
+        request: u64,
+        update: WorkbenchUpdate,
+    ) -> Result<Vec<Command>, WorkbenchUpdate> {
+        self.wb.answer(id, request, update)
+    }
+
+    /// The view goes: what its summary session leaves to clean up.
+    pub fn abandon(&mut self) -> Leftover {
+        self.wb.abandon()
+    }
+
+    /// A launch's answer for this report's form; false when not its own.
+    pub fn launch_update(&mut self, update: &ToolUpdate) -> bool {
+        self.launcher
+            .as_mut()
+            .is_some_and(|f| f.take_update(update))
+    }
+}
+
+/// What a gone report's summary session leaves: a `Close` to send, or the
+/// open request whose id hasn't come yet (closed when it does).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Leftover {
+    pub close: Option<WorkbenchId>,
+    pub orphan: Option<u64>,
+}
+
+/// Where the Workbench section's counts are.
+#[derive(Debug, Default)]
+enum ProbeState {
+    /// Not asked yet (the section hasn't been opened).
+    #[default]
+    Idle,
+    /// The session opens (the APK is pulled or copied, then read).
+    Opening,
+    /// The session is open and its summary asked for.
+    Asking,
+    Done(WorkbenchSummary),
+    Failed(String),
+}
+
+/// The Workbench section's short session: opened when the section first
+/// opens, asked for its `Summary`, and closed as soon as that (or a
+/// failure) comes. Its requests come from the same sequence as the
+/// workbench windows', so the app can't mistake one for the other.
+#[derive(Debug, Default)]
+struct WorkbenchProbe {
+    state: ProbeState,
+    open_request: u64,
+    /// The session's id, from the open's first answer until it is closed.
+    id: Option<WorkbenchId>,
+    ask: u64,
+    progress: Option<String>,
+}
+
+impl WorkbenchProbe {
+    /// The `Open` to send, the first time only.
+    fn start(&mut self, source: WorkbenchSource) -> Option<Command> {
+        if !matches!(self.state, ProbeState::Idle) {
+            return None;
+        }
+        self.open_request = next_request();
+        self.state = ProbeState::Opening;
+        self.progress = None;
+        Some(Command::Workbench(WorkbenchCommand::Open {
+            source,
+            request: self.open_request,
+        }))
+    }
+
+    /// Asks again after a failure (in the next pass that draws it).
+    fn retry(&mut self) {
+        if matches!(self.state, ProbeState::Failed(_)) {
+            self.state = ProbeState::Idle;
+        }
+    }
+
+    fn fail(&mut self, e: &UserError) -> Vec<Command> {
+        self.state = ProbeState::Failed(crate::workbench::user_text(e));
+        // A refused open's id names no session: closing it does nothing.
+        self.id
+            .take()
+            .map(|id| Command::Workbench(WorkbenchCommand::Close(id)))
+            .into_iter()
+            .collect()
+    }
+
+    fn answer(
+        &mut self,
+        id: WorkbenchId,
+        request: u64,
+        update: WorkbenchUpdate,
+    ) -> Result<Vec<Command>, WorkbenchUpdate> {
+        let known = self.id.is_none_or(|k| k == id);
+        match self.state {
+            ProbeState::Opening if request == self.open_request && known => {
+                self.id = Some(id);
+                Ok(match update {
+                    WorkbenchUpdate::Progress(t) => {
+                        self.progress = Some(clean(&t, NOTE_LIMIT));
+                        vec![]
+                    }
+                    WorkbenchUpdate::Opened { .. } => {
+                        self.ask = next_request();
+                        self.state = ProbeState::Asking;
+                        vec![Command::Workbench(WorkbenchCommand::Summary {
+                            id,
+                            request: self.ask,
+                        })]
+                    }
+                    WorkbenchUpdate::Failed(e) => self.fail(&e),
+                    _ => vec![],
+                })
+            }
+            ProbeState::Asking if request == self.ask && self.id == Some(id) => Ok(match update {
+                WorkbenchUpdate::Summary(s) => {
+                    self.state = ProbeState::Done(s);
+                    self.id = None;
+                    vec![Command::Workbench(WorkbenchCommand::Close(id))]
+                }
+                WorkbenchUpdate::Failed(e) => self.fail(&e),
+                _ => vec![],
+            }),
+            // The core removed the session (the app changed on the device).
+            ProbeState::Opening | ProbeState::Asking if request == 0 && self.id == Some(id) => {
+                Ok(match update {
+                    WorkbenchUpdate::Failed(e) => {
+                        let _ = self.fail(&e);
+                        vec![]
+                    }
+                    _ => vec![],
+                })
+            }
+            _ => Err(update),
+        }
+    }
+
+    /// The view goes: the session to close, or the open whose id hasn't
+    /// come yet.
+    fn abandon(&mut self) -> Leftover {
+        let left = match self.state {
+            ProbeState::Opening | ProbeState::Asking => match self.id {
+                Some(id) => Leftover {
+                    close: Some(id),
+                    orphan: None,
+                },
+                None => Leftover {
+                    close: None,
+                    orphan: Some(self.open_request),
+                },
+            },
+            _ => Leftover::default(),
+        };
+        self.id = None;
+        self.state = ProbeState::Idle;
+        left
+    }
+}
+
+fn plural(n: u32, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// The summary's counts as lines of the app's own words.
+pub fn summary_lines(s: &WorkbenchSummary) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "{} · {} · {}",
+            plural(s.dex_files, "DEX file", "DEX files"),
+            plural(s.classes, "class", "classes"),
+            plural(s.methods, "method", "methods")
+        ),
+        format!(
+            "{} · {}",
+            plural(s.libs, "native library", "native libraries"),
+            plural(s.jni_exports, "JNI export", "JNI exports")
+        ),
+        plural(s.likely_secrets, "likely secret", "likely secrets"),
+    ];
+    if s.likely_secrets > 0 {
+        lines.push("The workbench's Strings tab lists them (Find likely secrets).".to_owned());
+    }
+    lines
 }
 
 // ---- Text helpers (everything from the APK goes through `clean`) --------
@@ -707,7 +941,7 @@ pub fn show_report_body(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Comman
             if view.manifest.is_some() {
                 manifest_text_view(ui, view);
             } else {
-                sections(ui, view, &report);
+                sections(ui, view, &report, out);
             }
         }
     }
@@ -718,7 +952,7 @@ fn warn_label(ui: &mut Ui, text: &str) {
     ui.add(Label::new(RichText::new(text).strong().color(warn)).wrap());
 }
 
-fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &mut Vec<Command>) {
     // Said in words at the top, not on hover: part of the app wasn't checked.
     if is_incomplete(r) {
         warn_label(ui, &format!("Incomplete: {NOTE_INCOMPLETE}"));
@@ -745,8 +979,12 @@ fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     let h = CollapsingHeader::new(format!("Exported components ({})", r.exported.len()))
         .default_open(false)
         .open(opened(ReportSection::Exported))
-        .show(ui, |ui| components_section(ui, view, r));
+        .show(ui, |ui| components_section(ui, view, r, out));
     scroll(ReportSection::Exported, &h.header_response);
+    CollapsingHeader::new("Workbench")
+        .id_salt(("report-workbench", view.uid))
+        .default_open(false)
+        .show(ui, |ui| workbench_section(ui, view, out));
     let h = CollapsingHeader::new("Package")
         .default_open(false)
         .open(opened(ReportSection::Package))
@@ -986,32 +1224,133 @@ fn permissions_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     copy_note(ui, view.copy_note);
 }
 
-fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &mut Vec<Command>) {
     let unprotected = r.exported.iter().filter(|c| c.unprotected).count();
     muted(
         ui,
         format!("{} exported, {unprotected} unprotected", r.exported.len()),
     );
+    // Only an installed app's report launches; a file's says why, in words.
+    let device = match view.source {
+        Source::App(_) => Some(view.device.clone()),
+        Source::File(_) => None,
+    };
+    if device.is_none() {
+        small_note(ui, NO_DEVICE);
+    }
     filter_field(ui, &mut view.component_filter, "Filter components");
     let rows = filter_components(&r.exported, &view.component_filter);
+    let mut pick = None;
     if rows.is_empty() {
         muted(ui, "No exported components match.");
-        return;
+    } else {
+        let h = row_height(ui);
+        list(ui, "report-components", rows.len(), |ui, i| {
+            let Some(c) = rows.get(i) else { return };
+            let size = vec2(ui.available_width(), h);
+            let layout = Layout::right_to_left(Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                for (action, label) in action_buttons(c).into_iter().rev() {
+                    if ui
+                        .add_enabled(device.is_some(), Button::new(label))
+                        .clicked()
+                    {
+                        pick = Some((i, action));
+                    }
+                }
+                let (detail, names) = component_detail_parts(c);
+                let (_, copied) = info_row(
+                    ui,
+                    Id::unique(("comp", &view.source, i)),
+                    &c.component.name,
+                    &component_marks(c),
+                    (&detail, &names),
+                    (&view.hl, &mut view.marks),
+                );
+                note_copy(&mut view.copy_note, copied);
+            });
+        });
     }
-    list(ui, "report-components", rows.len(), |ui, i| {
-        let Some(c) = rows.get(i) else { return };
-        let (detail, names) = component_detail_parts(c);
-        let (_, copied) = info_row(
-            ui,
-            Id::unique(("comp", &view.source, i)),
-            &c.component.name,
-            &component_marks(c),
-            (&detail, &names),
-            (&view.hl, &mut view.marks),
-        );
-        note_copy(&mut view.copy_note, copied);
-    });
     copy_note(ui, view.copy_note);
+    if let Some(c) = pick.and_then(|(i, action)| rows.get(i).map(|c| (c, action))) {
+        view.launcher = Some(LauncherForm::new(c.0, c.1));
+    }
+    if let Some(form) = &mut view.launcher {
+        form.shell_user = view.shell_user;
+        ui.separator();
+        show_launcher(ui, form, r, device.as_deref(), out);
+        if form.closed {
+            view.launcher = None;
+        }
+    }
+}
+
+/// The Workbench section: the counts (asked the first time it opens) and
+/// "Open in workbench".
+fn workbench_section(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Command>) {
+    if let Some(cmd) = view.wb.start(view.workbench_source()) {
+        out.push(cmd);
+    }
+    match &view.wb.state {
+        ProbeState::Idle | ProbeState::Opening | ProbeState::Asking => {
+            let text = view
+                .wb
+                .progress
+                .clone()
+                .unwrap_or_else(|| "Reading the APK's code and libraries…".to_owned());
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, text);
+            });
+        }
+        ProbeState::Done(s) => {
+            for line in summary_lines(s) {
+                muted(ui, line);
+            }
+            if !s.not_loaded.is_empty() {
+                let names: Vec<String> = s
+                    .not_loaded
+                    .iter()
+                    .take(MAX_NOT_LOADED_SHOWN)
+                    .map(|n| clean(n, NAME_LIMIT))
+                    .collect();
+                let more = s.not_loaded.len().saturating_sub(MAX_NOT_LOADED_SHOWN);
+                let tail = if more > 0 {
+                    format!(" … {more} more")
+                } else {
+                    String::new()
+                };
+                small_note(
+                    ui,
+                    &format!("DEX that Android doesn't load: {}{tail}", names.join(", ")),
+                );
+            }
+        }
+        ProbeState::Failed(why) => {
+            let why = why.clone();
+            warn_label(ui, &why);
+            if ui.button("Try again").clicked() {
+                view.wb.retry();
+            }
+        }
+    }
+    if ui.button("Open in workbench").clicked() {
+        view.open_in_workbench();
+    }
+    small_note(
+        ui,
+        "The workbench shows the APK's files, manifest, resources, code, strings and native libraries.",
+    );
+}
+
+/// The Workbench section alone (other modules' tests).
+#[cfg(test)]
+pub(crate) fn show_workbench_section_for_tests(
+    ui: &mut Ui,
+    view: &mut ReportView,
+    out: &mut Vec<Command>,
+) {
+    workbench_section(ui, view, out);
 }
 
 fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
@@ -1467,8 +1806,184 @@ pub(crate) mod tests {
     fn sections_open(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         manifest_section(ui, view, r);
         permissions_section(ui, view, r);
-        components_section(ui, view, r);
+        components_section(ui, view, r, &mut vec![]);
         package_section(ui, view, r);
+    }
+
+    #[test]
+    fn workbench_section_asks_summary_once_and_opens_window() {
+        use aemu_core::{WorkbenchCommand, WorkbenchSummary};
+        let mut view = ReportView::for_app("dev-1", "com.example.app");
+        view.state = ReportState::Loaded(Arc::new(report()));
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        for _ in 0..3 {
+            run(&ctx, |ui| workbench_section(ui, &mut view, &mut out));
+        }
+        let [Command::Workbench(WorkbenchCommand::Open { source, request })] = out.as_slice()
+        else {
+            panic!("one Open: {out:?}");
+        };
+        let open = *request;
+        assert_eq!(
+            source,
+            &WorkbenchSource::App {
+                device: "dev-1".into(),
+                package: "com.example.app".into()
+            },
+            "the device window's key"
+        );
+        // Another request's answer isn't this report's.
+        let id = WorkbenchId(9);
+        let other = view.workbench_update(id, open + 1000, WorkbenchUpdate::Progress("x".into()));
+        assert!(other.is_err());
+        // The open's progress, then its end: the summary is asked once.
+        assert!(matches!(
+            view.workbench_update(id, open, WorkbenchUpdate::Progress("Pulling".into())),
+            Ok(c) if c.is_empty()
+        ));
+        let opened = WorkbenchUpdate::Opened {
+            title: "com.example.app 1.2".into(),
+            apks: vec!["base.apk".into()],
+            entries: 3,
+            dex_magic: vec![],
+            left_out: 0,
+        };
+        let cmds = view.workbench_update(id, open, opened).expect("its own");
+        let [
+            Command::Workbench(WorkbenchCommand::Summary {
+                id: sid,
+                request: ask,
+            }),
+        ] = cmds.as_slice()
+        else {
+            panic!("{cmds:?}");
+        };
+        assert_eq!(*sid, id);
+        let ask = *ask;
+        // Drawing again asks nothing more.
+        let mut more = vec![];
+        for _ in 0..2 {
+            run(&ctx, |ui| workbench_section(ui, &mut view, &mut more));
+        }
+        assert!(more.is_empty(), "{more:?}");
+        let summary = WorkbenchSummary {
+            dex_files: 3,
+            classes: 1200,
+            methods: 9000,
+            libs: 2,
+            jni_exports: 5,
+            likely_secrets: 4,
+            not_loaded: vec!["base.apk!/assets/\u{202e}x.dex".into()],
+        };
+        let cmds = view
+            .workbench_update(id, ask, WorkbenchUpdate::Summary(summary))
+            .expect("its own");
+        assert!(
+            matches!(cmds.as_slice(), [Command::Workbench(WorkbenchCommand::Close(c))] if *c == id),
+            "the session ends once the counts came: {cmds:?}"
+        );
+        let shown = run(&ctx, |ui| workbench_section(ui, &mut view, &mut more)).join("\n");
+        for part in [
+            "3 DEX files",
+            "1200 classes",
+            "9000 methods",
+            "2 native libraries",
+            "5 JNI exports",
+            "4 likely secrets",
+            "Open in workbench",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
+        assert!(more.is_empty(), "{more:?}");
+        // Nothing is left to close.
+        assert_eq!(view.abandon(), Leftover::default());
+        // Open in workbench: the window opens on the same source, once.
+        assert_eq!(view.take_workbench_open(), None);
+        view.open_in_workbench();
+        assert_eq!(
+            view.take_workbench_open(),
+            Some(WorkbenchSource::App {
+                device: "dev-1".into(),
+                package: "com.example.app".into()
+            })
+        );
+        assert_eq!(view.take_workbench_open(), None);
+        // A view that goes while its session opens leaves it to close.
+        let mut gone = ReportView::for_app("dev-1", "com.example.app");
+        let mut out = vec![];
+        run(&ctx, |ui| workbench_section(ui, &mut gone, &mut out));
+        let Some(Command::Workbench(WorkbenchCommand::Open { request, .. })) = out.first() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(
+            gone.abandon(),
+            Leftover {
+                close: None,
+                orphan: Some(*request)
+            }
+        );
+        let mut known = ReportView::for_app("dev-1", "com.example.app");
+        let mut out = vec![];
+        run(&ctx, |ui| workbench_section(ui, &mut known, &mut out));
+        let Some(Command::Workbench(WorkbenchCommand::Open { request, .. })) = out.first() else {
+            panic!("{out:?}");
+        };
+        let _ = known.workbench_update(
+            WorkbenchId(4),
+            *request,
+            WorkbenchUpdate::Progress("p".into()),
+        );
+        assert_eq!(
+            known.abandon(),
+            Leftover {
+                close: Some(WorkbenchId(4)),
+                orphan: None
+            }
+        );
+    }
+
+    #[test]
+    fn components_get_launch_buttons_and_one_form() {
+        let mut view = ReportView::for_app("d", "com.example.app");
+        let r = report();
+        view.state = ReportState::Loaded(Arc::new(r.clone()));
+        let ctx = egui::Context::default();
+        let shown = run(&ctx, |ui| {
+            components_section(ui, &mut view, &r, &mut vec![])
+        });
+        assert!(shown.iter().any(|t| t == "Launch"), "{shown:?}");
+        view.launcher = Some(LauncherForm::new(
+            &r.exported[0],
+            aemu_core::LaunchAction::StartActivity,
+        ));
+        let shown = run(&ctx, |ui| {
+            components_section(ui, &mut view, &r, &mut vec![])
+        });
+        let line = aemu_core::preview_line(
+            &[
+                "am",
+                "start",
+                "-W",
+                "-n",
+                "com.example.app/com.example.app.Main",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(shown.contains(&line), "{shown:?}");
+        // A file's report says why it can't launch, without hover.
+        let mut file = ReportView::for_file("d", PathBuf::from("/x/a.apk"));
+        file.state = ReportState::Loaded(Arc::new(r.clone()));
+        let shown = run(&ctx, |ui| {
+            components_section(ui, &mut file, &r, &mut vec![])
+        });
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == crate::panels::launcher::NO_DEVICE),
+            "{shown:?}"
+        );
     }
 
     #[test]
@@ -1484,7 +1999,9 @@ pub(crate) mod tests {
         assert!(component_marks(&component("x.Z", false, true)).is_empty());
         let mut view = ReportView::for_app("d", "com.example.app");
         let ctx = egui::Context::default();
-        let all = run(&ctx, |ui| components_section(ui, &mut view, &r));
+        let all = run(&ctx, |ui| {
+            components_section(ui, &mut view, &r, &mut vec![])
+        });
         assert!(all.iter().any(|t| t == "Unprotected"), "{all:?}");
         assert!(
             all.iter().any(|t| t.contains("exported (implicit)")),
@@ -1600,7 +2117,7 @@ pub(crate) mod tests {
             all.iter().any(|t| t.contains(NOTE_NSC_INCOMPLETE)),
             "{all:?}"
         );
-        let all = run(&ctx, |ui| sections(ui, &mut view, &r));
+        let all = run(&ctx, |ui| sections(ui, &mut view, &r, &mut vec![]));
         assert!(all.iter().any(|t| t.contains("Incomplete")), "{all:?}");
     }
 
@@ -1706,7 +2223,7 @@ pub(crate) mod tests {
         let size = (700.0, 900.0);
         let mut at = None;
         let mut o = ctx.run_ui(crate::panels::table::testing::input(size, vec![]), |ui| {
-            components_section(ui, &mut view, &r)
+            components_section(ui, &mut view, &r, &mut vec![])
         });
         for s in &o.shapes {
             if let egui::Shape::Text(t) = &s.shape
@@ -1721,7 +2238,7 @@ pub(crate) mod tests {
         let [down, up] = crate::panels::table::testing::click_at(at);
         for events in [down, up] {
             let mut o = ctx.run_ui(crate::panels::table::testing::input(size, events), |ui| {
-                components_section(ui, &mut view, &r)
+                components_section(ui, &mut view, &r, &mut vec![])
             });
             for c in &o.platform_output.commands {
                 if let egui::OutputCommand::CopyText(t) = c {
@@ -1737,7 +2254,9 @@ pub(crate) mod tests {
             copied[0]
         );
         assert!(view.copy_note);
-        let all = run(&ctx, |ui| components_section(ui, &mut view, &r));
+        let all = run(&ctx, |ui| {
+            components_section(ui, &mut view, &r, &mut vec![])
+        });
         assert!(
             all.iter().any(|t| t.contains("hidden characters")),
             "{all:?}"
@@ -1863,7 +2382,7 @@ pub(crate) mod tests {
                 let mut o = ctx.run_ui(tall.clone(), |ui| {
                     manifest_section(ui, &mut view, &r);
                     permissions_section(ui, &mut view, &r);
-                    components_section(ui, &mut view, &r);
+                    components_section(ui, &mut view, &r, &mut vec![]);
                     package_section(ui, &mut view, &r);
                 });
                 o.textures_delta.clear();
@@ -1922,7 +2441,7 @@ pub(crate) mod tests {
         let mut marked = vec![];
         for _ in 0..3 {
             let mut o = ctx.run_ui(screen(), |ui| {
-                components_section(ui, &mut view, &r);
+                components_section(ui, &mut view, &r, &mut vec![]);
             });
             o.textures_delta.clear();
             marked = marked_in(&o.shapes);

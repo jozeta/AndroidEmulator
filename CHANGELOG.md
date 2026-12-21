@@ -4,6 +4,15 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Launch an app's exported components.** In App analysis, **Exported components** has **Launch**,
+  **Open link…** (browsable deep links, prefilled from the filters' example links), **Send broadcast**,
+  **Start service** and **Query provider** buttons. One form under the list takes the action,
+  categories, data, typed extras (collapsed) or the provider's authority, path and the collapsed
+  projection, selection and sort (sent as typed), shows the exact command as you type (a field error
+  names the field and turns **Run** off), and shows the output with its time and exit code. Research
+  devices run it as the shell user, never as root. A new collapsed **Workbench** section in the report
+  shows the app's code counts and **Open in workbench**; "Analyze an APK file..." windows get it too,
+  with the launch buttons off and the reason shown.
 - **APK workbench.** **Open APK in workbench…** in the library's footer opens an APK file in its own
   read-only window: the entry list (sizes, a DEX badge, odd names marked, a note when the list is
   capped) with counts and the DEX files Android doesn't load, a paged Hex view of the APK or any

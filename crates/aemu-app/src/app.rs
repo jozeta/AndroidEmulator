@@ -795,11 +795,42 @@ impl App {
                 .map(|d| d.abi.clone())
         });
         for (id, request, update) in std::mem::take(&mut self.state.workbench_events) {
+            // An answer no workbench window waits for may be an App report's
+            // summary session's (its device window's).
+            let update = if self.workbenches.claims(id, request) {
+                update
+            } else {
+                let mut pending = Err(update);
+                for w in self.windows.values() {
+                    let Err(u) = pending else { break };
+                    pending = w.workbench_update(id, request, u).map(|()| w.viewport());
+                }
+                match pending {
+                    Ok(viewport) => {
+                        ctx.request_repaint_of(viewport);
+                        continue;
+                    }
+                    Err(update) => update,
+                }
+            };
             if let Some(viewport) = self
                 .workbenches
                 .route(id, request, update, &mut workbench_out)
             {
                 ctx.request_repaint_of(viewport);
+            }
+        }
+        // "Open in workbench" from the App reports, and the Close commands
+        // their summary sessions left.
+        for w in self.windows.values() {
+            let (opens, commands) = w.take_workbench();
+            workbench_out.extend(commands);
+            for source in opens {
+                workbench_out.push(crate::workbench::open_workbench(
+                    &mut self.workbenches,
+                    source,
+                ));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
         workbench_out.extend(self.workbenches.sync());

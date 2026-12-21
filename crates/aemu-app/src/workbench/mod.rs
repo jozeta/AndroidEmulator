@@ -939,6 +939,19 @@ impl WorkbenchWindows {
         self.windows.len()
     }
 
+    /// Whether an answer is a window's, or an orphaned open's (which
+    /// [`WorkbenchWindows::route`] closes).
+    pub fn claims(&self, id: WorkbenchId, request: u64) -> bool {
+        self.orphans.contains(&request)
+            || self.windows.iter().any(|h| {
+                let w = lock(&h.state);
+                match w.id {
+                    Some(known) => known == id,
+                    None => request == w.open_request,
+                }
+            })
+    }
+
     /// Hands an answer to its window (its viewport, to repaint); an answer
     /// to an open whose window is gone gets `Close(id)` in `out`.
     pub fn route(
@@ -1072,6 +1085,12 @@ impl WorkbenchWindows {
                 }
             });
         }
+    }
+
+    /// Queues `action` as if window `i` asked for it (tests).
+    #[cfg(test)]
+    pub(crate) fn push_action(&self, i: usize, action: WorkbenchAction) {
+        lock(&self.windows[i].state).actions.push(action);
     }
 
     #[cfg(test)]

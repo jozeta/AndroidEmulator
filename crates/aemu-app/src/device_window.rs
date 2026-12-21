@@ -957,6 +957,26 @@ impl DeviceWindow {
         self
     }
 
+    /// The workbench windows this window's reports asked for, and the
+    /// workbench commands they left to send (the app does both).
+    pub fn take_workbench(&self) -> (Vec<aemu_core::WorkbenchSource>, Vec<Command>) {
+        lock(&self.state).tools.apps.take_workbench()
+    }
+
+    /// A workbench answer no workbench window took: one of this window's
+    /// reports may own it; given back when none does.
+    pub fn workbench_update(
+        &self,
+        id: aemu_core::WorkbenchId,
+        request: u64,
+        update: aemu_core::WorkbenchUpdate,
+    ) -> Result<(), aemu_core::WorkbenchUpdate> {
+        lock(&self.state)
+            .tools
+            .apps
+            .workbench_update(id, request, update)
+    }
+
     /// A hook template from a workbench of this device's app: the Frida tab
     /// opens with it held for the Scripts editor (M6 T21 opens it there).
     pub fn open_hook_template(&self, action: crate::workbench::WorkbenchAction) {
@@ -8126,6 +8146,69 @@ mod tests {
         assert_eq!(hook.name_hint, "hook-login-check");
         assert_eq!(hook.text, "// the template");
         assert!(!format!("{hook:?}").contains("template"));
+    }
+
+    #[test]
+    fn workbench_from_app_report_routes_hook_to_its_window() {
+        use crate::workbench::{TEMPLATE_SENT, WorkbenchAction, WorkbenchWindows, open_workbench};
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "dev-1".to_owned(),
+            DeviceWindow::new(device("dev-1", RunState::Running), None),
+        );
+        windows.insert(
+            "dev-2".to_owned(),
+            DeviceWindow::new(device("dev-2", RunState::Running), None),
+        );
+        let w = &windows["dev-1"];
+        {
+            let mut st = lock(&w.state);
+            let mut out = vec![];
+            st.tools.apps.open_detail("dev-1", "com.ex", &mut out);
+            let detail = st.tools.apps.detail.as_mut().expect("open");
+            detail.report.open_in_workbench();
+        }
+        let (opens, _) = w.take_workbench();
+        let [source] = opens.as_slice() else {
+            panic!("{opens:?}");
+        };
+        assert_eq!(
+            source,
+            &aemu_core::WorkbenchSource::App {
+                device: "dev-1".into(),
+                package: "com.ex".into()
+            },
+            "the device window's key"
+        );
+        let mut set = WorkbenchWindows::default();
+        let cmd = open_workbench(&mut set, source.clone());
+        assert!(matches!(cmd, Command::Workbench(_)));
+        set.push_action(
+            0,
+            WorkbenchAction::HookTemplate {
+                name_hint: "hook-x".into(),
+                text: "// hook".into(),
+                abi: None,
+            },
+        );
+        let done = hand_off_workbench_actions(&windows, set.take_actions());
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].note, TEMPLATE_SENT);
+        assert_eq!(done[0].focus, Some(windows["dev-1"].viewport()));
+        assert!(
+            lock(&windows["dev-1"].state)
+                .tools
+                .frida
+                .pending_hook
+                .is_some()
+        );
+        assert!(
+            lock(&windows["dev-2"].state)
+                .tools
+                .frida
+                .pending_hook
+                .is_none()
+        );
     }
 
     #[test]

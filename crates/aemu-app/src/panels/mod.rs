@@ -36,6 +36,7 @@ pub mod inspector;
 pub mod intercept;
 pub mod intruder;
 pub mod keys;
+pub mod launcher;
 pub mod lines;
 pub mod listnav;
 pub mod logbuffer;
@@ -1307,11 +1308,15 @@ impl Tools {
             ToolUpdate::BackupReadFailed { path, id, error } => {
                 self.files.viewer_backup_failed(&path, &id, &error.title);
             }
-            // No form sends `Launch` yet (the launcher forms come with the
-            // App report's Exported components); a refusal still says why.
-            ToolUpdate::LaunchResult { .. } => {}
-            ToolUpdate::LaunchFailed { error, .. } => {
-                self.set_notice(Message::error(error));
+            // The App report's launcher form takes its own answer; one for a
+            // form that is gone is dropped, but a refusal still says why.
+            ToolUpdate::LaunchResult { .. } => {
+                self.apps.launch_update(&update);
+            }
+            ToolUpdate::LaunchFailed { ref error, .. } => {
+                if !self.apps.launch_update(&update) {
+                    self.set_notice(Message::error(error.clone()));
+                }
             }
             ToolUpdate::Recent {
                 dir,

@@ -12,9 +12,11 @@ use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
     AppAction, AppDetail, AppReport, Command, DeviceKind, HighlightSource, Highlighter, JumpTarget,
-    PackageInfo, ReportSection, ToolCommand, UserError, backup_key, keys, valid_package_name,
+    PackageInfo, ReportSection, ToolCommand, ToolUpdate, UserError, backup_key, keys,
+    valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -67,7 +69,16 @@ pub struct AppsView {
     pub rows_hl: RowLister<(), AppRows>,
     /// The marks of the package names drawn.
     marks: TextMarks,
+    /// Workbench commands the reports' summary sessions left to send.
+    workbench_out: Vec<Command>,
+    /// Summary opens of reports gone before the open's id came: the first
+    /// answer to one gets its `Close` (at most [`MAX_WB_ORPHANS`] kept).
+    wb_orphans: VecDeque<u64>,
 }
+
+/// Summary opens of gone reports remembered at most (the core answers an
+/// open at once, so one waits a moment at most).
+const MAX_WB_ORPHANS: usize = 32;
 
 /// The Apps list's matches: one list, replaced on each refresh.
 #[derive(Debug, Default)]
@@ -181,7 +192,9 @@ impl AppsView {
         if let Some(hl) = &self.hl {
             view.report.set_highlighter(hl);
         }
-        self.detail = Some(view);
+        if let Some(old) = self.detail.replace(view) {
+            self.retire(old.report);
+        }
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::AppDetail(package.to_owned()),
@@ -191,7 +204,8 @@ impl AppsView {
     /// Starts the report of the APK file `path` in a window of its own.
     pub fn open_file_report(&mut self, id: &str, path: PathBuf, out: &mut Vec<Command>) {
         if self.file_reports.len() >= MAX_FILE_REPORTS {
-            self.file_reports.remove(0);
+            let old = self.file_reports.remove(0);
+            self.retire(old);
         }
         let mut view = ReportView::for_file(id, path);
         if let Some(hl) = &self.hl {
@@ -288,7 +302,33 @@ impl AppsView {
 
     /// Back to the list.
     pub fn close_detail(&mut self) {
-        self.detail = None;
+        if let Some(old) = self.detail.take() {
+            self.retire(old.report);
+        }
+    }
+
+    /// A report goes: its summary session is closed (now, or when its id
+    /// comes).
+    fn retire(&mut self, mut view: ReportView) {
+        let left = view.abandon();
+        if let Some(id) = left.close {
+            self.workbench_out
+                .push(Command::Workbench(aemu_core::WorkbenchCommand::Close(id)));
+        }
+        if let Some(request) = left.orphan {
+            self.wb_orphans.push_back(request);
+            if self.wb_orphans.len() > MAX_WB_ORPHANS {
+                self.wb_orphans.pop_front();
+            }
+        }
+    }
+
+    /// A launch's answer: the open report's form takes its own; false when
+    /// none does.
+    pub fn launch_update(&mut self, update: &ToolUpdate) -> bool {
+        self.detail
+            .as_mut()
+            .is_some_and(|d| d.report.launch_update(update))
     }
 
     /// The info card arrived; an answer for an app that isn't the open one
@@ -331,7 +371,7 @@ impl AppsView {
 
     /// What the device said is out of date: the detail view closes.
     fn forget_device_state(&mut self) {
-        self.detail = None;
+        self.close_detail();
         self.known_debuggable.clear();
     }
 
@@ -490,6 +530,7 @@ impl AppsView {
             return;
         };
         let package = view.package.clone();
+        view.report.shell_user = device == DeviceKind::Research;
         let changing = busy.is(&keys::app_setting(&package));
         let actions = app_detail::ui(ui, view, device, &backup, changing);
         out.append(&mut view.outbox);
@@ -510,10 +551,68 @@ impl AppsView {
 }
 
 impl AppsView {
+    /// The workbench windows the reports asked for ("Open in workbench")
+    /// and the workbench commands their summary sessions left to send.
+    pub fn take_workbench(&mut self) -> (Vec<aemu_core::WorkbenchSource>, Vec<Command>) {
+        let opens = self
+            .detail
+            .as_mut()
+            .map(|d| &mut d.report)
+            .into_iter()
+            .chain(self.file_reports.iter_mut())
+            .filter_map(ReportView::take_workbench_open)
+            .collect();
+        (opens, std::mem::take(&mut self.workbench_out))
+    }
+
+    /// An answer of the core's workbench that no window took: a report's
+    /// summary session's, or given back.
+    pub fn workbench_update(
+        &mut self,
+        id: aemu_core::WorkbenchId,
+        request: u64,
+        update: aemu_core::WorkbenchUpdate,
+    ) -> Result<(), aemu_core::WorkbenchUpdate> {
+        if let Some(at) = self.wb_orphans.iter().position(|r| *r == request) {
+            self.wb_orphans.remove(at);
+            self.workbench_out
+                .push(Command::Workbench(aemu_core::WorkbenchCommand::Close(id)));
+            return Ok(());
+        }
+        let mut update = update;
+        let views = self
+            .detail
+            .as_mut()
+            .map(|d| &mut d.report)
+            .into_iter()
+            .chain(self.file_reports.iter_mut());
+        for view in views {
+            match view.workbench_update(id, request, update) {
+                Ok(commands) => {
+                    self.workbench_out.extend(commands);
+                    return Ok(());
+                }
+                Err(back) => update = back,
+            }
+        }
+        Err(update)
+    }
+
     /// The windows of the APK file reports; a closed one is dropped.
     fn file_report_windows(&mut self, ctx: &egui::Context, out: &mut Vec<Command>) {
-        self.file_reports
-            .retain_mut(|view| app_report::show_file_window(ctx, view, out));
+        let mut closed = Vec::new();
+        let mut kept = Vec::new();
+        for mut view in std::mem::take(&mut self.file_reports) {
+            if app_report::show_file_window(ctx, &mut view, out) {
+                kept.push(view);
+            } else {
+                closed.push(view);
+            }
+        }
+        self.file_reports = kept;
+        for view in closed {
+            self.retire(view);
+        }
     }
 
     /// The running backup as the detail view shows it.
@@ -1064,6 +1163,68 @@ mod tests {
         v.close_detail();
         v.set_report(id, report_of("gone"));
         assert!(v.detail.is_none());
+    }
+
+    #[test]
+    fn a_gone_reports_summary_session_is_closed() {
+        use aemu_core::{WorkbenchCommand, WorkbenchId, WorkbenchUpdate};
+        let ctx = egui::Context::default();
+        // The Workbench section asks once it is drawn.
+        let open_section = |v: &mut AppsView, out: &mut Vec<Command>| {
+            let report = &mut v.detail.as_mut().expect("open").report;
+            report.state = app_report::ReportState::Loaded(report_of("com.ex"));
+            let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app_report::show_workbench_section_for_tests(ui, report, out);
+            });
+            o.textures_delta.clear();
+        };
+        let open_request = |out: &[Command]| {
+            out.iter()
+                .find_map(|c| match c {
+                    Command::Workbench(WorkbenchCommand::Open { request, .. }) => Some(*request),
+                    _ => None,
+                })
+                .expect("an Open")
+        };
+        let mut v = AppsView::default();
+        let mut out = vec![];
+        v.open_detail("d", "com.ex", &mut out);
+        open_section(&mut v, &mut out);
+        let request = open_request(&out);
+        // Its id came: Back closes the session.
+        let id = WorkbenchId(5);
+        assert!(
+            v.workbench_update(id, request, WorkbenchUpdate::Progress("p".into()))
+                .is_ok()
+        );
+        v.close_detail();
+        let (_, cmds) = v.take_workbench();
+        assert!(
+            matches!(cmds.as_slice(), [Command::Workbench(WorkbenchCommand::Close(c))] if *c == id),
+            "{cmds:?}"
+        );
+        // Gone before its id came: the first answer gets the Close.
+        let mut out = vec![];
+        v.open_detail("d", "com.ex", &mut out);
+        open_section(&mut v, &mut out);
+        let request = open_request(&out);
+        v.open_detail("d", "com.other", &mut out);
+        assert!(v.take_workbench().1.is_empty());
+        let id = WorkbenchId(6);
+        assert!(
+            v.workbench_update(id, request, WorkbenchUpdate::Progress("p".into()))
+                .is_ok()
+        );
+        let (_, cmds) = v.take_workbench();
+        assert!(
+            matches!(cmds.as_slice(), [Command::Workbench(WorkbenchCommand::Close(c))] if *c == id),
+            "{cmds:?}"
+        );
+        // Once: a second answer is nobody's.
+        assert!(
+            v.workbench_update(id, request, WorkbenchUpdate::Progress("p".into()))
+                .is_err()
+        );
     }
 
     #[test]

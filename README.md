@@ -431,7 +431,27 @@ Click a row, or press Enter on it, to copy its name. **Analyze an APK file...** 
 opens the same report for an `.apk` on this computer, in its own window, with no device. Everything
 comes from the APK, which is untrusted: it is shown as plain text, with control and direction
 characters made visible, cut to a safe length. If two analyses are already running you are told to try
-again in a moment.
+again in a moment. Under the components, the collapsed **Workbench** section reads the app's code the
+first time you open it and shows its counts (DEX files, classes, methods, native libraries, JNI exports,
+likely secrets, and any DEX file Android doesn't load); **Open in workbench** opens the app (or, in an
+"Analyze an APK file..." window, the file) in a workbench window.
+
+**Launch an exported component.** In an app's **App analysis**, open **Exported components**: each
+exported activity has **Launch** (and **Open link…** when one of its intent filters is a browsable VIEW
+filter, a deep link), each receiver **Send broadcast**, each service **Start service** and each provider
+**Query provider**. A click opens one form under the list. Launch, broadcast and service take an
+**Action**, **Categories** (separated by commas, at most 8), **Data** (a URI with a scheme) and, under
+the collapsed **Extras**, up to 16 typed extras (String, Int, Bool or Uri, sent as `--es`, `--ei`,
+`--ez` or `--eu`). **Open link…** starts with the first example link the filters give and lists the
+others with **Use** (path patterns are shown as text); the link goes to this app only. **Query
+provider** takes one of the provider's authorities, a **Path**, and under the collapsed **Projection,
+selection, sort** three fields that are sent as typed to the app's provider. **Command** shows the
+exact line that runs, and it changes as you type; a field that breaks its rule shows its name and the
+rule there instead, and **Run** stays off. **Run** runs it once and shows the time (24-hour), the exit
+code and the output (plain text, at most 256 KiB, stopped after 20 s). On a Research device the command
+runs as the shell user through `su 2000`, never as root, and the form says so; if su can't switch,
+nothing runs. Only components of the app's own report can be launched; an "Analyze an APK file..."
+window shows the buttons off with "Install the app on a device to launch its components".
 
 **Open an APK in the workbench.** The workbench is a window for reading one APK in depth, read-only.
 Click **Open APK in workbench…** in the library's footer and choose an `.apk` file: the app copies it
