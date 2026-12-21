@@ -3266,4 +3266,37 @@ mod close_prompts {
         assert!(v.is_saving(), "the database's Save flow started");
         assert!(v.db_unsaved());
     }
+
+    /// Fix round 2, item 4: the quit's Save of a Database view, as the
+    /// window runs it (`DeviceWindow::save_edit_now`: the prompt asked with
+    /// nothing waiting, then its Save). The database's own Save flow starts
+    /// and the quit waits while the copy is made ready; once the confirm
+    /// shows (the user's click, never the quit's), the quit hears "not
+    /// saved" and stops with its note (`QuitGate::feed_edits`), and the
+    /// changes stay.
+    #[test]
+    fn the_quit_s_save_hands_a_database_view_to_its_save_dialog() {
+        use crate::panels::viewer::save::EditSave;
+        let (_dirs, mut t) = editing_tools(2);
+        assert_eq!(t.files.unsaved_edit().as_deref(), Some("a.db"));
+        let mut out = vec![];
+        assert!(t.files.ask_edits(AfterEdits::Nothing));
+        t.files.edits_choice("d", PromptChoice::Save, &mut out);
+        assert!(t.files.edits_prompt.is_none(), "handed over");
+        let v = t.files.viewer.as_mut().unwrap();
+        assert_eq!(v.edit_save(), EditSave::Saving, "the quit waits");
+        let db = v.database_mut().unwrap();
+        db.prepared(Ok(clean_prep()));
+        assert!(
+            matches!(db.save_stage(), Some(SaveStage::Ready(_))),
+            "the confirm shows"
+        );
+        let v = t.files.viewer.as_ref().unwrap();
+        assert_eq!(
+            v.edit_save(),
+            EditSave::Failed,
+            "the quit stops and says why"
+        );
+        assert!(v.db_unsaved(), "nothing dropped");
+    }
 }

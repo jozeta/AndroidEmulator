@@ -264,14 +264,23 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   devices through `su 2000` behind the uid guard, `aemu_adb::shell_user_prefix`, and a failed drop
   refuses, never root); `/data/media/<n>/…` is refused as root with the way round (`MEDIA_BACKING`,
   `DataAccess::change_refusal`); **every root write script refuses a resolved path in shared storage**
-  (`aemu_adb::root_shared_fn!`'s `aemu_rs`: `/storage`, `/sdcard`, `/data/media`, `/mnt`, except
-  `Android/data` and `Android/obb`, which stay root: exit 73 in `FS_SCRIPT`/`PASTE_SCRIPT`/the conflict
+  (`aemu_adb::root_shared_fn!`'s `aemu_rs`: `/storage`, `/sdcard`, `/data/media`, `/mnt`, fail-closed
+  when `id -u` gives no number; exempt, so root's, is only what lies below `Android/data/` or
+  `Android/obb/` right at a volume root (`/storage/emulated/<n>`, `/storage/self/primary`, `/sdcard`,
+  `/data/media/<n>`, `/storage/<volume id>`), never those folders themselves or a deeper `Android/data`;
+  the host's `save::app_owned` reads it the same way: exit 73 in `FS_SCRIPT`/`PASTE_SCRIPT`/the conflict
   check as `AdbError::SharedStorageAsRoot`, 82 in the save's root write, the Upload claim's `:shared`;
-  all `SHARED_AS_ROOT`); Upload there pushes (as root) into a new `/data/local/tmp/aemu-upload-<hex>/`
-  (swept at device-up after a day untouched; the shell user's copy has `upload_copy_limit`, 600 s plus
-  1 s per MiB, at most 12 h), hands
-  it to uid 2000 (`chown -hR`) and the shell user fills the claimed empty file or makes the folder new
-  (`mkdir`, then `cp -R`), so it still never overwrites; one Paste runs as one user, so on Research devices
+  all `SHARED_AS_ROOT`); **Upload never pushes into the destination** (fix round 2): the claim
+  (`UPLOAD_NAME_SCRIPT`, `cd -P`, the area check, `aemu_rs`, a file claimed with `set -C`, a folder by
+  `mkdir`, its inode answered as the claim's id) runs as the upload's user, the item is pushed by adbd
+  into a new owner-only `/data/local/tmp/aemu-upload-<hex>/` (handed to uid 2000 with `chown -hR` for
+  shared storage on Research devices; swept at device-up after a day untouched), and ONE run as the
+  upload's user moves it into place (`UPLOAD_PLACE_SCRIPT`: `cd -P`, the checks again, the claim proven
+  by id; a file written to `./.aemu-upload-<marker>` under `set -C` and hard-linked to the name, or
+  `mv -n` where links don't work; a folder entered and `cp -R` into it; refusals `aemu-place:<code>`,
+  `PlaceFailure`; limit `upload_copy_limit`, 600 s plus 1 s per MiB, at most 12 h);
+  `UPLOAD_UNDO_SCRIPT` removes the claim on a failure or cancel only while it is still the claim; Upload
+  is refused outside the user areas (`UPLOAD_OUTSIDE`); one Paste runs as one user, so on Research devices
   a paste between shared storage and a root place is refused with its reason (`SHARED_STORAGE_SPLIT`);
   **Upload never overwrites** (a free `name (N).ext`, up to 99), Download never overwrites on the host, and
   Download, Pull and a multi-split Export APK add `.txt` to auto-run file names (`untar::host_file_name`);

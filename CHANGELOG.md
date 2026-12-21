@@ -195,11 +195,21 @@ screenshots of the new views yet.
   `/sdcard` or `/storage/emulated` instead. As a backstop, every change the app makes as root on the
   device refuses a path that turns out to lead into shared storage (through a link, for example), so
   "Shared storage is changed only as the shell user" and nothing changes; a Move out of shared storage
-  never removes the source as root. `Android/data` and `Android/obb` (apps' own folders, which the shell
-  user can't change) are still changed as root.
-- Upload into shared storage on a Research device: the shell user's copy into place now has a limit
-  that grows with the item (10 minutes plus a second per MiB, at most 12 hours), and the device-up
-  sweep keeps an upload's staging folder for a day, so a long push is never cut short.
+  never removes the source as root. Only the apps' own folders inside `Android/data` and `Android/obb`
+  right at the top of the storage (which the shell user can't change) are still changed as root; the
+  `Android/data` and `Android/obb` folders themselves, and a folder of that name anywhere deeper (such
+  as `Download/Android/data`), count as shared storage. If the device can't tell which user a change
+  runs as, a change in shared storage is refused.
+- **Security: Upload writes only into the folder that was checked.** Before, the free name was
+  claimed and then the item was pushed into the folder by its path in a separate step, so on a
+  Research device an app that swapped its folder for a link in between could make the root push
+  write, or replace a file, wherever the link led. Every upload now goes to a private staging folder
+  on the device first and is moved into place in one step that enters the folder, checks it again
+  (inside app and user storage, never shared storage as root) and checks that the claimed name is
+  still the one this upload made; anything else is refused and nothing is written. Upload still never
+  replaces anything, and a folder outside app and user storage is refused ("Use the Shell tab for
+  system files"). The move into place has a limit that grows with the item (10 minutes plus a second
+  per MiB, at most 12 hours), and the device-up sweep keeps an upload's staging folder for a day.
 - Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
   Leftover staging folders are now removed only after an hour untouched, and a staging that runs
   long (a database restore sent in many pieces) touches its folders after each piece and part, so
@@ -219,7 +229,8 @@ screenshots of the new views yet.
 - **Closing a Database view with unsaved changes asks first.** Back, opening another file, the
   window's close and quit ask "Save your edits to <file>?" as for a text file, with Save, Discard and
   Cancel. Save opens the database's own Save dialog (close again once it is saved); while the device
-  is stopped Save is off with its reason under it. Close workspace leaves the open file as it is.
+  is stopped Save is off with its reason under it. Close workspace leaves the open file as it is. A
+  device's Stop, Restart or Delete from the library asks the same way first.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 
