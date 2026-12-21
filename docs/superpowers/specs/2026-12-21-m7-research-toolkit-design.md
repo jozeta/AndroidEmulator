@@ -1184,10 +1184,10 @@ the device's own loopback, where nothing listens). As root, in a new script besi
   - `-m owner --uid-owner U -d 10.0.2.0/24 -j RETURN` (never touch the host alias, the DNS aliases
     or the gateway, so the proxy's own path and DNS stay direct);
   - `-m owner --uid-owner U -d 127.0.0.0/8 -j RETURN`;
-  - `-m owner --uid-owner U -p tcp --dport 443 -j DNAT --to-destination 10.0.2.2:<tls port>`;
-  - `-m owner --uid-owner U -p tcp --dport 80 -j DNAT --to-destination 10.0.2.2:<http port>`;
+  - `-m owner --uid-owner U -p tcp --dport 443 -j DNAT --to-destination 10.0.2.2:<U's tls port>`;
+  - `-m owner --uid-owner U -p tcp --dport 80 -j DNAT --to-destination 10.0.2.2:<U's http port>` (each uid has its own pair, D21.7);
   - `-m owner --uid-owner U -p tcp -j RETURN` as a **counting rule** for other ports (D21.4).
-- The host isolation chain (`AEMU_HOST`, `allow_only`) gains the two transparent ports, which are
+- The host isolation chain (`AEMU_HOST`, `allow_only`) gains each redirected uid's two transparent ports, which are
   ephemeral ports like the listener, so the redirected connections aren't refused by our own rules.
 - The QUIC block is already on while the proxy is on, so UDP 443 falls back to TCP and is caught.
 
@@ -1214,9 +1214,11 @@ checked with `-C` afterwards as `UNBLOCK_SH` does) on:
 - device-up: a stale-rule sweep flushes and removes `AEMU_REDIR` and `AEMU_REDIR6`, as the QUIC
   block's cleanup does.
 
-**D21.7 The proxy side.** `aemu-proxy` gets two **transparent listeners per device** (TLS and
-HTTP), on 127.0.0.1, started with the first redirect on the device and stopped with the last. The
-redirected client speaks to them as if they were the server, so:
+**D21.7 The proxy side.** `aemu-proxy` gets two **transparent listeners per redirected uid** (TLS
+and HTTP), on 127.0.0.1, started with that uid's redirect and stopped with it. The uid's `nat`
+rules point at its own pair, so the listener a connection arrives on names the uid. Amendment from
+the pre-flight on 2026-12-22: one pair per redirected uid, because a shared pair can't give D21.8's
+certain attribution. The redirected client speaks to them as if they were the server, so:
 - TLS (port 443): the listener reads the ClientHello (at most 16 KiB, a bounded parser of hostile
   input, `aemu-proxy` `sni.rs`), takes the SNI host name, then opens an internal connection to the
   device's normal listener, sends `CONNECT <sni>:443`, and relays the ClientHello and the rest.

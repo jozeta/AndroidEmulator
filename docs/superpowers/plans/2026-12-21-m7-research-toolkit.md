@@ -147,7 +147,9 @@ The spec's Calls stand as approved. These are the gaps this plan settled; each i
 15. **The UI dump** is one `sh -c` script with the file name as `$1`. A dump failure prints `aemu-ui-fail:` followed by `uiautomator`'s text, which is shown as returned (T25).
 16. **`list_apps`** runs a new `Adb::packages_with_versions` (`pm list packages -U --show-versioncode`, plus `-s`/`-3` for system and user apps) (T39).
 17. **Lab per-challenge notes** live in `lab.json`'s progress entries (at most 64 KiB each). They are autosaved like workspace notes and exported with `lab.json` (T31).
-18. **One transparent listener pair per redirected uid**, not per device. With two apps redirected, only the port tells which uid connected, and D21.8 needs certainty (T27, T28).
+18. **One transparent listener pair per redirected uid**, not per device. With two apps redirected, only the port tells which uid connected, and D21.8 needs certainty (T27, T28). The spec's D21.7 was amended to match on 2026-12-22.
+
+**Pre-flight rulings (2026-12-22).** A conflict scan before the build found 41 points, all ruled by the owner. Each ruling is written into the task it affects and cited as "pre-flight #N", so every task brief carries its own rulings. No task was added or renumbered.
 
 ## Global Constraints
 
@@ -191,11 +193,22 @@ The spec's Calls stand as approved. These are the gaps this plan settled; each i
   - 24-hour times everywhere (`hourCycle`-free formatting with `%H:%M`);
   - only phone or traffic text is highlighted (`TextMarks::of_parts`).
 - **TDD:** every task starts with failing tests. User-visible changes get an "Unreleased" line in `CHANGELOG.md` in the task that adds them.
+  - A test shown with only a comment for its body (`{ /* … */ }`) is a description of the assertions to write. An empty or assert-free body is a defect (pre-flight #25).
+  - Pass several test filters after `--`: `cargo test -p <crate> -- a b`. `cargo test` takes only one name before `--` (pre-flight #10).
+  - Assertions about our JS check our own asset's text, never the packed bundle, which always contains the vendored `frida-java-bridge` (pre-flight #26).
+- **Exhaustive matches in the app (pre-flight #1):** `aemu-app` matches these with no `_` arm:
+  - `Event` in `view_state.rs`;
+  - `ToolUpdate` in `panels/mod.rs` `apply`;
+  - `RunUpdate` and `RunKind` in `panels/frida.rs`;
+  - `TimelineItem` in `panels/timeline.rs`.
+
+  A task that adds a variant to one of them adds the app's arm in the same task (store or ignore it, with no UI yet) and lists and stages that file.
 - **Commits:**
   - the author is the git default (`25682725+jozeta@users.noreply.github.com`), with no AI attribution;
-  - run each git command on its own, stage only the files the task touched, and never use `--no-verify`.
+  - run each git command on its own, and never use `--no-verify`;
+  - check `git status` first, then stage the task's files by path. A directory is staged whole only when the task created it (pre-flight #18). A task whose probe records its result "under this task" also stages this plan file. The commit lines below list each task's files; add any further file the task really touched, by path.
 - **Reviews:**
-  - `/security-review` runs at the end of the tasks marked **[SR]** (F2, F4, F6, F9, F12, F14, F15, F19, F20, F21 and every parser);
+  - `/security-review` runs at the end of the tasks marked **[SR]** (F2, F4, F6, F9, F12, F14, F15, F19, F20, F21 and every parser). Every new parser of device, app or user text also gets a seeded `*_mutations_never_panic` test (pre-flight #16);
   - `/code-review high` runs on the whole branch in T41.
 
 ## Review Focus
@@ -274,6 +287,8 @@ crates/aemu-core/src/lab.rs               lab packs, flag check, progress, write
 crates/aemu-core/src/patch/{mod,signkey,install}.rs   patch flow, signing key, install (F19)
 crates/aemu-core/src/tools/logring.rs     per-device log ring (D20.9)
 crates/aemu-core/src/mcp_tools.rs         McpQuery and the read-only tools (F20)
+crates/aemu-core/src/mcp_tools_scan.rs    test only: the source scan of mcp_tools.rs (pre-flight #6)
+crates/aemu-core/src/mcp.rs               the AI connection switch, token and listener lifecycle (F20)
 crates/aemu-app/src/panels/device/{mod,location,phone,power,sensors,network,screen}.rs   Device tab
 crates/aemu-app/src/panels/{classes,watch,memsearch,keystore,deeplinks,sweep,lab,patch,assessment}.rs
 crates/aemu-app/src/mcp_settings.rs       AI connection section
@@ -332,9 +347,8 @@ async fn set_gps_sends_fix_with_8_satellites_not_passive() {
     c.set_gps(&GpsFix { lat: 59.3293, lon: 18.0686, alt_m: 0.0, speed_mps: 0.0, bearing_deg: 0.0 }).await.unwrap();
     assert!(fake.calls().contains(&"set_gps lat=59.3293 lon=18.0686 alt=0 speed=0 bearing=0 sats=8 passive=false".into()));
 }
-#[tokio::test]
-async fn phone_responses_map_to_fixed_messages() {
-    // fake.phone_response set to BadNumber(2), InvalidAction(3), RadioOff(5), ActionFailed(4)
+#[test]
+fn phone_results_have_fixed_messages() {
     assert_eq!(PhoneResult::BadNumber.message(), Some("The number isn't valid"));
     assert_eq!(PhoneResult::InvalidAction.message(), Some("No call in that state"));
     assert_eq!(PhoneResult::RadioOff.message(), Some("The phone radio is off"));
@@ -354,6 +368,7 @@ fn network_and_gsm_lines_render_from_typed_values_only() {
 ```
 
   More tests:
+  - `phone_response_codes_map_through_fake` (pre-flight #24): set `fake.phone_response` to each code 0–5, call `send_sms`, and assert `Ok`, `Failed` (BadOperation 1), `BadNumber`, `InvalidAction`, `Failed` (ActionFailed 4) and `RadioOff`;
   - `sms_records_sender_and_text_lengths_only_in_debug`;
   - `phone_ops_map_to_proto_operations` (all 7);
   - `fingerprint_records_touch_id`;
@@ -364,13 +379,13 @@ fn network_and_gsm_lines_render_from_typed_values_only() {
   - `gsm_data_states_render` (all 7 words);
   - `speed_caps_1_to_1_000_000_kbps`, `delay_caps_0_to_60_000_ms` (plan call 3);
   - fake console: `fake_console_records_network_lines`.
-- [ ] **Step 2: Run** `cargo test -p aemu-emulator sim netcmd console grpc` and `cargo test -p aemu-testkit`. Expected: FAIL (types and methods not defined).
+- [ ] **Step 2: Run** `cargo test -p aemu-emulator -- sim netcmd console grpc` and `cargo test -p aemu-testkit`. Expected: FAIL (types and methods not defined).
 - [ ] **Step 3: Implement** the types and methods (see Interfaces). `GpsState` carries `satellites: 8` and `passiveUpdate: false` (D1.3). Validation lives in `render()` and in the typed constructors; no `String` reaches the console. The fake records each RPC as one line, in the style of `set_physical_model`, and answers the configured values.
 - [ ] **Step 4: Run the gate.** Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-emulator crates/aemu-testkit
+git add crates/aemu-emulator/src/sim.rs crates/aemu-emulator/src/netcmd.rs crates/aemu-emulator/src/grpc.rs crates/aemu-emulator/src/console.rs crates/aemu-emulator/src/lib.rs crates/aemu-emulator/tests/grpc.rs crates/aemu-emulator/tests/console.rs crates/aemu-testkit/src/fake_grpc.rs crates/aemu-testkit/src/fake_console.rs
 git commit -m "Add typed simulation RPCs and console network commands with fakes"
 ```
 
@@ -422,6 +437,8 @@ fn flutter_needs_both_libs_in_one_abi() {
   - `deflated_bomb_bundle_reads_16_bytes_only`;
   - `head_reader_mutations_never_panic` (seeded, 10 000);
   - `report_and_summary_carry_frameworks`.
+
+  Flutter needs both libraries in one ABI, the stricter reading of D3.1's "any ABI", kept (pre-flight #40). Framework notes get `Masvs::Info` in T21 (pre-flight #31).
 - [ ] **Step 3: Run** `cargo test -p aemu-apk frameworks`. Expected: FAIL.
 - [ ] **Step 4: Implement.**
   - **Entry matching:** only `lib/<abi>/<file>`, `assets/…` and `assemblies/…` names, compared exactly.
@@ -432,7 +449,7 @@ fn flutter_needs_both_libs_in_one_abi() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-apk crates/aemu-core/src/workbench crates/aemu-app/src/panels/app_report.rs crates/aemu-app/src/workbench/mod.rs CHANGELOG.md
+git add crates/aemu-apk/src/frameworks.rs crates/aemu-apk/src/lib.rs crates/aemu-apk/src/report.rs crates/aemu-core/src/workbench/search.rs crates/aemu-app/src/panels/app_report.rs crates/aemu-app/src/workbench/mod.rs CHANGELOG.md
 git commit -m "Detect Flutter, React Native, Xamarin, Unity, Cordova and Capacitor apps"
 ```
 
@@ -442,19 +459,21 @@ git commit -m "Detect Flutter, React Native, Xamarin, Unity, Cordova and Capacit
 - Modify:
   - `crates/aemu-frida/src/script.rs` (templates, the descriptor parser);
   - `crates/aemu-core/src/scripts.rs` (template facts);
-  - `crates/aemu-core/src/workbench/hook.rs` ("Call this…" prefill);
+  - `crates/aemu-core/src/workbench/hook.rs` ("Call this…" prefill; `frida_params` moves out, see below);
   - `crates/aemu-app/src/panels/scripts.rs`, `crates/aemu-app/src/workbench/code.rs`.
 
 **Interfaces:**
-- Consumes: `MAX_SCRIPT_BYTES`, `MAX_TEMPLATE_INPUT`, the JSON-literal helper `js_string`, `hook::frida_params`.
+- Consumes: `MAX_SCRIPT_BYTES`, `MAX_TEMPLATE_INPUT`, the JSON-literal helper `js_string`.
 - Produces:
+  - **One descriptor parser (pre-flight #22):** the private `frida_params` in `aemu-core` `workbench/hook.rs` moves into `aemu-frida` `script.rs` as `pub fn java_params(list: &str) -> Result<Vec<String>, ScriptError>`. `parse_overload` and `hook.rs` both call it (`hook.rs` maps the error to its `HookRefusal`). No second copy; `hook.rs`'s existing tests stay green;
   - `pub struct Overload { pub class: String, pub method: String, pub params: Vec<String> /* Java names */, pub is_static: bool }`, from `pub fn parse_overload(key: &str /* Lcls;->m(II)V */) -> Result<Overload, ScriptError>`;
   - `pub enum TryValues { Range { from: i64, to: i64, step: i64 }, List(Vec<String>) }` and `pub enum StopWhen { Returns(String /* JSON */), NoThrow }`;
   - `pub fn call_static_template(o: &Overload, args_json: &str) -> Result<String, ScriptError>`;
   - `pub fn call_instance_template(o: &Overload, args_json: &str, first_n: u32 /*1–100*/) -> Result<String, ScriptError>`;
   - `pub fn try_every_template(o: &Overload, values: &TryValues, stop: &StopWhen) -> Result<(String, TemplateFacts), ScriptError>`;
   - `pub struct TemplateFacts { pub target: String /* Class.method */, pub calls: u64, pub per_second: u32 }`;
-  - core: `ScriptsPane` remembers `(sha256_of_text, TemplateFacts)`, and the fact line shows only while the text still hashes to it;
+  - **Input caps (pre-flight #23):** each argument and each list line is at most `MAX_TEMPLATE_INPUT` (1 KiB); the list as a whole only has to fit the script within `MAX_SCRIPT_BYTES`;
+  - app (`aemu-app` `panels/scripts.rs`, pre-flight #34): `ScriptsPane` remembers `(sha256_of_text, TemplateFacts)`, and the fact line shows only while the text still hashes to it;
   - workbench: `pub fn call_this(key: &str) -> Result<HookTemplate, HookRefusal>`, prefilled.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -478,14 +497,17 @@ fn every_input_is_a_json_string_literal() {
 
   More tests:
   - `list_over_10_000_lines_refused`;
+  - `list_line_over_1_kib_refused`;
   - `list_script_over_256_kib_refused`;
   - `instance_first_n_1_to_100`;
   - `progress_once_a_second_and_yield_every_1000` (asserts the template text holds `PROGRESS_MS = 1000` and `YIELD_EVERY = 1000`);
   - `overload_parser_rejects_malformed`;
-  - `fact_line_text` (`"Calls `com.a.Pin.check` up to 10000 times, about R a second."`);
-  - `fact_line_gone_after_edit`;
+  - `overload_parser_mutations_never_panic` (seeded, 10 000; pre-flight #16);
+  - `hook_rs_uses_the_shared_params_parser` (`java_method_hook` still gives today's texts);
+  - `fact_line_text` (`"Calls `com.a.Pin.check` up to 10000 times, about R a second."`), in `aemu-app`;
+  - `fact_line_gone_after_edit`, in `aemu-app`;
   - `call_this_static_and_instance`.
-- [ ] **Step 2: Run** `cargo test -p aemu-frida script` and `cargo test -p aemu-core scripts`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-frida script`, `cargo test -p aemu-core workbench::hook` and `cargo test -p aemu-app scripts`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - **Arguments:** typed as JSON values; the template's runtime parses `ARGS_JSON` and matches each to the overload's parameter type, with a clear error on a mismatch.
   - **Try every value:** reports progress once a second and yields every 1 000 calls; `per_second` is an estimate shown with "about".
@@ -494,7 +516,7 @@ fn every_input_is_a_json_string_literal() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida/src/script.rs crates/aemu-core/src/scripts.rs crates/aemu-core/src/workbench/hook.rs crates/aemu-app/src/panels/scripts.rs crates/aemu-app/src/workbench/code.rs CHANGELOG.md
+git add crates/aemu-frida/src/script.rs crates/aemu-frida/src/lib.rs crates/aemu-core/src/scripts.rs crates/aemu-core/src/workbench/hook.rs crates/aemu-app/src/panels/scripts.rs crates/aemu-app/src/workbench/code.rs CHANGELOG.md
 git commit -m "Add method call and try-every-value script templates"
 ```
 
@@ -502,7 +524,9 @@ git commit -m "Add method call and try-every-value script templates"
 
 **Files:**
 - Create: `crates/aemu-core/src/sim.rs`.
-- Modify: `crates/aemu-core/src/{lib.rs,tools/mod.rs}`.
+- Modify:
+  - `crates/aemu-core/src/{lib.rs,tools/mod.rs,state.rs}` (the battery snapshot per runtime entry);
+  - `crates/aemu-app/src/panels/mod.rs`: the `ToolUpdate::Sim` arm in `apply`, ignored until T7 (pre-flight #1).
 
 **Interfaces:**
 - Consumes: T1's types and client methods, `SharedCore::client`.
@@ -513,6 +537,7 @@ git commit -m "Add method call and try-every-value script templates"
     - `Fingerprint(u8)`;
     - `SetBattery(BatteryState)`, `ResetBattery`;
     - `SetSensor { target: SensorTarget, values: Vec<f32> }`, `SetPosture(Posture)`, `ProbeHinge`;
+  - `pub enum SimCommandKind` (pre-flight #33): a field-less mirror of `SimCommand`, one variant each, used to say which command is `Done`;
   - `pub enum SimUpdate { Done(SimCommandKind), PhoneReply(PhoneResult), HingePresent(bool), BatteryBaseline(BatteryState), Failed(UserError) }`;
   - `ToolCommand::Sim(SimCommand)`, `ToolUpdate::Sim(SimUpdate)`;
   - validators:
@@ -545,11 +570,13 @@ fn sms_sender_rule() {
 }
 #[tokio::test]
 async fn fingerprint_presses_then_releases_after_500_ms() {
-    // fake records "send_fingerprint touching=true id=3" then, ≥ 500 ms later, "… touching=false id=3"
+    // assert: fake records "send_fingerprint touching=true id=3" then, ≥ 500 ms later, "… touching=false id=3"
 }
 #[tokio::test]
-async fn first_battery_change_snapshots_and_reset_restores() { /* get_battery once, then set; ResetBattery sets the snapshot */ }
+async fn first_battery_change_snapshots_and_reset_restores() { /* assert: get_battery recorded once before the first set; ResetBattery sends the snapshot's values */ }
 ```
+
+  The comment bodies above say what to assert; an empty body is a defect (pre-flight #25).
 
   More tests:
   - `fingers_1_to_10_only`;
@@ -574,7 +601,7 @@ async fn first_battery_change_snapshots_and_reset_restores() { /* get_battery on
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core/src/sim.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs
+git add crates/aemu-core/src/sim.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-core/src/state.rs crates/aemu-app/src/panels/mod.rs
 git commit -m "Add device simulation commands to the core"
 ```
 
@@ -595,7 +622,8 @@ git commit -m "Add device simulation commands to the core"
   - `pub fn open_route(path: &Path) -> Result<Vec<Track>, RouteError>` (`take(cap + 1)`, `.kmz` → `Kmz`);
   - `pub enum Repeat { Off, Loop, BackAndForth }`;
   - `pub struct PlayPlan { pub points: Vec<RoutePoint>, pub multiplier: u8 /*1,2,5,10*/, pub kmh: f64 /*1–500*/, pub repeat: Repeat }`;
-  - `pub fn fixes(plan: &PlayPlan) -> impl Iterator<Item = (Duration /*from start*/, GpsFix, usize /*current index*/)>`: pure, 1 Hz at most;
+  - `pub fn fixes(plan: &PlayPlan) -> impl Iterator<Item = (Duration /*from start*/, GpsFix, usize /*current index*/)>`: pure, the schedule of points (timed intervals clamped to 0.2–60 s, then divided by the multiplier, so 10× is faster; pre-flight #41);
+  - `pub fn sends(plan: &PlayPlan) -> impl Iterator<Item = (Duration, GpsFix, usize)>`, which the playback task uses: `fixes()` thinned to **at most one `setGps` per second** (D1.5). When several points fall due within a second, only the newest is sent (pre-flight #14);
   - `SimCommand::{PlayRoute(PlayPlan), PauseRoute, StopRoute}`, `SimUpdate::RouteAt { index: usize, playing: bool }`;
   - `pub fn great_circle_m(a: &RoutePoint, b: &RoutePoint) -> f64`, `pub fn bearing_deg(a, b) -> f64`.
 
@@ -614,11 +642,17 @@ fn non_finite_coordinate_refuses_file_naming_line() {
 }
 #[test]
 fn timed_points_replay_at_recorded_intervals_clamped() {
-    // points 0 s, 0.1 s, 100 s apart → intervals 0.2 s and 60 s at 1×; at 10× the 60 s gap is 6 s
+    // assert: points 0 s, 0.1 s, 100 s apart → schedule intervals 0.2 s and 60 s at 1×; at 10× the 60 s gap is 6 s
 }
 #[test]
-fn untimed_points_interpolate_at_kmh_and_emit_at_most_1_hz() { /* default 50 km/h; consecutive emissions ≥ 1 s apart */ }
+fn sends_at_most_one_fix_a_second() {
+    // assert: five points scheduled 0.2 s apart produce one setGps in that second, carrying the newest point
+}
+#[test]
+fn untimed_points_interpolate_at_kmh_and_emit_at_most_1_hz() { /* assert: default 50 km/h; consecutive emissions ≥ 1 s apart */ }
 ```
+
+  The comment bodies say what to assert; an empty body is a defect (pre-flight #25).
 
   More tests:
   - `gpx_trkpt_rtept_wpt_in_document_order`;
@@ -637,12 +671,12 @@ fn untimed_points_interpolate_at_kmh_and_emit_at_most_1_hz() { /* default 50 km/
 - [ ] **Step 3: Implement.**
   - **Parser:** `quick-xml`'s pull reader with an explicit depth counter; refuses `Event::DocType` and any `<!ENTITY`; counts lines from byte offsets.
   - **Playback:** one tokio task per device sends `set_gps` and reports the index. It is cancelled by `StopRoute`, `CloseStream`, `device_gone` and `quit`.
-  - **Timeline:** a route start or stop records a marker; T6 adds the marker store, and until then this is a no-op hook `netcond::mark`, wired in T6.
+  - **Timeline:** no marker call in this task; `netcond.rs` doesn't exist yet. T6 wires `mark` into `geo/play.rs` (pre-flight #7).
 - [ ] **Step 4: Run the gate**, then `/security-review`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core/src/geo crates/aemu-core/src/lib.rs crates/aemu-core/src/sim.rs crates/aemu-core/src/commands.rs crates/aemu-core/src/supervisor.rs
+git add crates/aemu-core/src/geo/mod.rs crates/aemu-core/src/geo/route.rs crates/aemu-core/src/geo/play.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/sim.rs crates/aemu-core/src/commands.rs crates/aemu-core/src/supervisor.rs
 git commit -m "Read GPX and KML routes and play them back over gRPC"
 ```
 
@@ -652,8 +686,12 @@ git commit -m "Read GPX and KML routes and play them back over gRPC"
 - Create: `crates/aemu-core/src/netcond.rs`.
 - Modify:
   - `crates/aemu-core/src/{timeline.rs,lib.rs,tools/mod.rs,geo/play.rs}`;
-  - `crates/aemu-adb/src/ops.rs` (Doze and Standby argv);
-  - `crates/aemu-testkit/src/scripts.rs` (canned `am get-inactive`).
+  - `crates/aemu-testkit/src/scripts.rs` (canned `am get-inactive`);
+  - `crates/aemu-adb/tests/live_adb.rs`: an ignored live test for Standby set and read (spec §11, pre-flight #19);
+  - `crates/aemu-app/src/panels/timeline.rs`: the new `merge_timeline` argument (`&[]` until T7) and an ignored `TimelineItem::Marker` arm (pre-flight #1, #8);
+  - `crates/aemu-app/src/panels/mod.rs` (the `ToolUpdate::Net` arm) and `crates/aemu-app/src/view_state.rs` (the `Event::TimelineMarkers` arm), both ignored until T7 (pre-flight #1).
+
+`aemu-adb` `ops.rs` doesn't change: the argv functions return `LaunchError`, an `aemu-core` type, so they live in `netcond.rs` (pre-flight #9).
 
 **Interfaces:**
 - Consumes: T1 `ConsoleCommand` network/gsm, `media::console`, `device_argv`, `valid_package_name`.
@@ -661,7 +699,7 @@ git commit -m "Read GPX and KML routes and play them back over gRPC"
   - `pub enum NetCommand { Speed(NetSpeed), Delay(NetDelay), Status, GsmData(GsmState), GsmVoice(GsmState), GsmSignal { rssi: u8, ber: u8 }, GsmProfile(u8), EnterDoze, LeaveDoze, SetInactive { package: String, inactive: bool }, GetInactive(String) }`;
   - `ToolCommand::Net(NetCommand)`, `ToolUpdate::Net(NetReply { text: String /* device or console reply, plain */ })`;
   - `pub const NOTE_WIFI: &str = "May not slow Wi-Fi. To test mobile conditions, turn Wi-Fi off on the device.";`;
-  - `pub fn doze_argv(enter: bool) -> Vec<Vec<String>>`: enter → `[["dumpsys","deviceidle","force-idle"]]`; leave → `[["dumpsys","deviceidle","unforce"],["dumpsys","battery","reset"]]`;
+  - in `netcond.rs`: `pub fn doze_argv(enter: bool) -> Vec<Vec<String>>`: enter → `[["dumpsys","deviceidle","force-idle"]]`; leave → `[["dumpsys","deviceidle","unforce"],["dumpsys","battery","reset"]]`;
   - `pub fn standby_argv(pkg: &str, inactive: bool) -> Result<Vec<Vec<String>>, LaunchError>`: inactive → `dumpsys battery unplug`, then `am set-inactive <pkg> true`;
   - `pub fn parse_inactive(out: &str) -> Option<bool>` (`Idle=true`/`Idle=false`);
   - `TimelineItem::Marker(u64)`, `pub struct Marker { pub id: u64, pub at_ms: i64, pub what: MarkerKind }`, `MarkerKind { DozeOn, DozeOff, StandbyOn(String), StandbyOff(String), NetSpeed, NetDelay, RouteStarted, RouteStopped }`;
@@ -679,15 +717,20 @@ fn doze_and_standby_argv_exact() {
     assert!(standby_argv("com.a;reboot", true).is_err());
 }
 #[test]
-fn markers_only_for_our_actions_and_capped_at_1000() { /* 1 001 marks keep the newest 1 000; a GetInactive read adds none */ }
+fn markers_only_for_our_actions_and_capped_at_1000() { /* assert: 1 001 marks keep the newest 1 000; a GetInactive read adds none */ }
 ```
+
+  The comment body says what to assert (pre-flight #25).
 
   More tests:
   - `parse_inactive_reads_idle_true_false`;
+  - `parse_inactive_mutations_never_panic` (seeded; pre-flight #16);
+  - `live_standby_set_and_read` (`#[ignore]`, `aemu-adb` `tests/live_adb.rs`);
+  - `route_start_and_stop_mark` (the `mark` call wired into `geo/play.rs`, pre-flight #7);
   - `console_line_reaches_fake_console` (the T1 fake asserts `network delay 40:100`);
   - `merge_timeline_orders_markers_with_flows_and_lines`;
   - `wifi_note_text_exact`.
-- [ ] **Step 2: Run** `cargo test -p aemu-core netcond timeline`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-core -- netcond timeline`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - **Doze and Standby:** they run through `target(...)` and `device_argv`; replies are capped at 64 KiB and plain.
   - **Markers:** recorded only after the command succeeds.
@@ -696,7 +739,7 @@ fn markers_only_for_our_actions_and_capped_at_1000() { /* 1 001 marks keep the n
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core/src/netcond.rs crates/aemu-core/src/timeline.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-core/src/geo/play.rs crates/aemu-adb/src/ops.rs crates/aemu-testkit/src/scripts.rs
+git add crates/aemu-core/src/netcond.rs crates/aemu-core/src/timeline.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-core/src/geo/play.rs crates/aemu-testkit/src/scripts.rs crates/aemu-adb/tests/live_adb.rs crates/aemu-app/src/panels/timeline.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/view_state.rs
 git commit -m "Add network speed and delay, cellular state, Doze, App Standby and Timeline markers"
 ```
 
@@ -706,6 +749,7 @@ git commit -m "Add network speed and delay, cellular state, Doze, App Standby an
 - Create: `crates/aemu-app/src/panels/device/{mod.rs,location.rs,phone.rs,power.rs,sensors.rs,network.rs,screen.rs}` (`screen.rs` empty until T25).
 - Modify:
   - `crates/aemu-app/src/panels/{mod.rs,app_detail.rs,timeline.rs}`, `crates/aemu-app/src/device_window.rs`;
+  - `crates/aemu-app/src/view_state.rs` and `panels/mod.rs`: fill in the `Event::TimelineMarkers`, `ToolUpdate::Sim` and `ToolUpdate::Net` arms that T4 and T6 left ignored; `panels/timeline.rs` passes the device's markers to `merge_timeline`;
   - `crates/aemu-core/src/ui_state.rs`.
 
 **Interfaces:**
@@ -739,7 +783,7 @@ git commit -m "Add network speed and delay, cellular state, Doze, App Standby an
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app/src/panels crates/aemu-app/src/device_window.rs crates/aemu-core/src/ui_state.rs CHANGELOG.md
+git add crates/aemu-app/src/panels/device crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/app_detail.rs crates/aemu-app/src/panels/timeline.rs crates/aemu-app/src/view_state.rs crates/aemu-app/src/device_window.rs crates/aemu-core/src/ui_state.rs CHANGELOG.md
 git commit -m "Add the Device tab: location, routes, phone, fingerprint, battery, sensors and network"
 ```
 
@@ -778,7 +822,8 @@ fn new_parts_follow_screenshots_in_order() {
 }
 #[test]
 fn antifrida_filters_exact_words_and_sets_tracerpid_zero() {
-    let js = bypass_bundle(&[BypassPart::AntiFrida]);
+    // Our asset's text, never the bundle: the vendored bridge holds 'frida' too (pre-flight #26).
+    let js = ANTIFRIDA.source;
     for w in ["frida", "gum-js-loop", "gmain", "gdbus", "linjector", "pool-frida", "aemu-fs", "aemu-fi"] { assert!(js.contains(&format!("'{w}'"))); }
     for f in ["/proc/self/maps", "/proc/self/smaps", "/proc/self/status"] { assert!(js.contains(f)); }
     assert!(js.contains("TracerPid"));
@@ -786,7 +831,7 @@ fn antifrida_filters_exact_words_and_sets_tracerpid_zero() {
 }
 #[test]
 fn emulator_operator_is_itu_test_network_and_imei_is_luhn_valid() {
-    let js = bypass_bundle(&[BypassPart::Emulator]);
+    let js = EMULATOR.source; // the asset's text (pre-flight #26)
     assert!(js.contains("'001'") && js.contains("'01'") && js.contains("'Carrier'"));
     assert!(luhn_ok(&extract_imei(&js)));
 }
@@ -802,12 +847,13 @@ fn emulator_operator_is_itu_test_network_and_imei_is_luhn_valid() {
   - `parts_can_be_also_on_script_runs`;
   - `ui_notes_always_shown_as_small_text`.
 - [ ] **Step 3: Run** `cargo test -p aemu-frida bundle`. Expected: FAIL.
+  Every JS-content test reads `ANTIFRIDA.source`/`EMULATOR.source`, not the packed bundle (pre-flight #26).
 - [ ] **Step 4: Implement** per D2.2 and D2.3: our own JS, one `try` per hook, reports `hooked`/`missing`. In the UI, a click restarts with the union of parts (`FridaCommand::Bypass`).
 - [ ] **Step 5: Run the gate**, then `/security-review`.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida/runs.rs crates/aemu-app/src/panels/frida.rs CHANGELOG.md
+git add crates/aemu-frida/js/bypass/antifrida.js crates/aemu-frida/js/bypass/emulator.js crates/aemu-frida/src/bundle.rs crates/aemu-frida/src/bundle_tests.rs crates/aemu-core/src/frida/runs.rs crates/aemu-app/src/panels/frida.rs CHANGELOG.md
 git commit -m "Add Frida-detection and emulator-detection bypass parts"
 ```
 
@@ -823,7 +869,9 @@ git commit -m "Add Frida-detection and emulator-detection bypass parts"
 - Consumes: `ElfInfo.segments`, `Symbol`, `native_hook_refusal`, the session's library bytes.
 - Produces:
   - `pub fn native_offset_template(lib: &str, abi: &str, offset: u64, expect: [u8; 8], label: &str) -> String`, which replaces the polling `native_hook_template` for every native "Hook this";
-  - core: `pub fn hook_offset(info: &ElfInfo, vaddr: u64) -> Option<u64>` = `vaddr − page_align_down(min PT_LOAD p_vaddr)` (page 4096);
+  - core: `pub fn hook_offset(info: &ElfInfo, vaddr: u64) -> Option<u64>` = `vaddr − page_align_down(min PT_LOAD p_vaddr)` (page 4096). It is pure: refusing addresses outside every load is `native_address_hook`'s job (pre-flight #35);
+  - core: `pub fn vaddr_of_offset(info: &ElfInfo, offset: u64) -> Option<u64>`, its inverse, sharing one `load_bias(info)` helper; T10 uses it (pre-flight #30);
+  - `OFFSET` is written as a number formatted from our own `u64`, never from text. The template says so in a comment, since M6's rule makes every *text* input a JSON string literal (pre-flight #35);
   - `pub fn function_bytes(bytes: &[u8], info: &ElfInfo, vaddr: u64) -> Option<[u8; 8]>` (through `PT_LOAD`);
   - `pub fn native_address_hook(lib_key: &str, abi: &str, vaddr: u64, label: &str, info: &ElfInfo, bytes: &[u8]) -> Result<HookTemplate, HookRefusal>`.
 
@@ -837,7 +885,8 @@ git commit -m "Add Frida-detection and emulator-detection bypass parts"
 ```rust
 #[test]
 fn offset_is_vaddr_minus_page_aligned_lowest_load() {
-    let info = elf_with_loads(&[(0x1234, 0x1000), (0x20000, 0x8000)]);
+    // (p_vaddr, filesz); the address lies inside the first load (pre-flight #35)
+    let info = elf_with_loads(&[(0x1234, 0x8000), (0x20000, 0x8000)]);
     assert_eq!(hook_offset(&info, 0x5678), Some(0x5678 - 0x1000));
 }
 #[test]
@@ -855,7 +904,8 @@ fn template_checks_abi_and_bytes_and_has_no_timeout() {
   - `abi_map_arm64_x64_ia32`;
   - `unexported_function_from_disassembly_hookable`;
   - `already_loaded_module_handled_first`;
-  - `address_outside_any_load_refused`;
+  - `address_outside_any_load_refused` (through `native_address_hook`);
+  - `vaddr_of_offset_inverts_hook_offset`;
   - `offset_never_typed_by_user` (the UI sends a vaddr from a row; no free field);
   - `arm32_lib_refused_with_reason`.
 - [ ] **Step 3: Run** `cargo test -p aemu-frida script` and `cargo test -p aemu-core workbench::hook`. Expected: FAIL.
@@ -864,7 +914,7 @@ fn template_checks_abi_and_bytes_and_has_no_timeout() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-frida/src/script.rs crates/aemu-core/src/workbench crates/aemu-app/src/workbench/native.rs CHANGELOG.md
+git add crates/aemu-frida/src/script.rs crates/aemu-core/src/workbench/hook.rs crates/aemu-core/src/workbench/native.rs crates/aemu-app/src/workbench/native.rs CHANGELOG.md
 git commit -m "Hook native functions by offset, waiting for the library and checking ABI and bytes"
 ```
 
@@ -875,42 +925,52 @@ git commit -m "Hook native functions by offset, waiting for the library and chec
 - Modify:
   - `crates/aemu-frida/src/{trace.rs,bundle.rs}`;
   - `crates/aemu-core/src/{traces.rs,workspace/mod.rs}`;
+  - `crates/aemu-core/src/workbench/{mod.rs,native.rs}` (`OpenNativeAt`; pre-flight #36);
   - `crates/aemu-app/src/panels/traces.rs`.
 
 **Interfaces:**
-- Consumes: `Preset`, `trace_bundle`, `TraceEvent`, `WorkbenchCommand` (open a library at an offset).
+- Consumes: `Preset`, `trace_bundle`, `TraceEvent`, `WorkbenchCommand` (open a library at an offset), T9's `vaddr_of_offset`.
 - Produces:
   - `Preset::Jni` (id `jni`, label "JNI registrations");
   - the JNI event layout in `TraceEvent.args`: `[class, method, signature, module, "0x<offset>"]`;
   - `pub fn jni_target(e: &TraceEvent) -> Option<(String /*module*/, u64 /*offset*/)>`;
-  - `WorkbenchCommand::OpenNativeAt { id, lib_file: String, offset: u64, request }`;
+  - `WorkbenchCommand::OpenNativeAt { id, lib_file: String, offset: u64, request }`. The offset is the runtime one (address − `module.base`). The core converts it with T9's `vaddr_of_offset` before it opens the disassembly (pre-flight #30);
   - the trace view row action "Open in workbench" (or "Open the app in the workbench first").
 
 - [ ] **Step 1 (probe):**
   - **JNI slot:** confirm from the JNI specification's "Interface Function Table" that `RegisterNatives` is index 215, so its byte offset is 215 × `Process.pointerSize`. Record the URL and date.
-  - **Compatibility:** write `jni_trace_session_left_out_by_1_4_0_reader`. It builds an `.aemutraffic` with `traces/x.json` naming `"presets":["jni"]` and reads it with today's `load_attachments` before adding the variant. Assert the flows load and `left_out == 1` (P-3).
+  - **Compatibility probe:** before adding the variant, build an `.aemutraffic` with `traces/x.json` naming `"presets":["jni"]`, read it with today's `load_attachments`, and record here that the flows load and `left_out == 1` (P-3). This check can't stay in the suite: once `Preset::Jni` exists, `"jni"` is known (pre-flight #5).
+  - **Permanent test:** `unknown_preset_trace_left_out_session_opens` does the same with `"presets":["future"]`, a name no version knows, and asserts the flows load and `left_out == 1`.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust
 #[test]
 fn jni_preset_uses_table_slot_215() {
-    let js = trace_bundle(&[Preset::Jni]);
+    // jni.js's own text: every bundle carries the vendored bridge, which names _ZN3art symbols (pre-flight #3)
+    let js = JNI.source;
     assert!(js.contains("215 * Process.pointerSize"));
     assert!(!js.contains("_ZN3art"));
+    assert!(trace_bundle(&[Preset::Jni]).contains(JNI.path));
 }
+// in workspace/mod.rs, beside the private frida_plan (pre-flight #4)
 #[test]
 fn jni_never_written_to_frida_plan() {
-    let entry = plan_entry_from_runs(&[RunKind::Trace(vec![Preset::Crypto, Preset::Jni])]);
-    assert_eq!(entry.presets, vec![Preset::Crypto]);
+    let plan = frida_plan(&[("com.a".into(), RunKind::Trace(vec![Preset::Crypto, Preset::Jni]))]);
+    assert_eq!(plan[0].presets, vec![Preset::Crypto]);
+    assert!(frida_plan(&[("com.a".into(), RunKind::Trace(vec![Preset::Jni]))]).is_empty());
 }
 ```
+
+  `frida_plan` drops `Preset::Jni` in both its `kept` filter and the preset merge, so a JNI-only trace keeps nothing.
 
   More tests:
   - `jni_event_has_names_and_offset_only` (no argument values);
   - `jni_target_parses_module_and_hex_offset`;
+  - `jni_event_mutations_never_panic` (seeded; pre-flight #16);
+  - `open_native_at_maps_offset_to_vaddr` (a library whose lowest `PT_LOAD` isn't at 0; pre-flight #30);
   - `session_format_stays_3_with_jni_trace`;
   - `open_in_workbench_needs_open_session_reason`.
-- [ ] **Step 3: Run** `cargo test -p aemu-frida trace` and `cargo test -p aemu-core traces workspace`. Expected: FAIL.
+- [ ] **Step 3: Run** `cargo test -p aemu-frida trace` and `cargo test -p aemu-core -- traces workspace workbench`. Expected: FAIL.
 - [ ] **Step 4: Implement.**
   - **CHANGELOG:** the line of plan call 5.
   - **Workspace plan:** filter `Preset::Jni` where the plan is built from runs.
@@ -918,7 +978,7 @@ fn jni_never_written_to_frida_plan() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/traces.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-core/src/workbench crates/aemu-app/src/panels/traces.rs CHANGELOG.md
+git add crates/aemu-frida/js/trace/jni.js crates/aemu-frida/src/trace.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/traces.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-core/src/workbench/mod.rs crates/aemu-core/src/workbench/native.rs crates/aemu-app/src/panels/traces.rs CHANGELOG.md docs/superpowers/plans/2026-12-21-m7-research-toolkit.md
 git commit -m "Add the JNI registrations trace preset with links into the workbench"
 ```
 
@@ -928,7 +988,9 @@ git commit -m "Add the JNI registrations trace preset with links into the workbe
 - Create: `crates/aemu-core/src/deeplinks.rs`, `crates/aemu-adb/src/applinks.rs`, `crates/aemu-app/src/panels/deeplinks.rs`.
 - Modify:
   - `crates/aemu-core/src/{lib.rs,tools/mod.rs}`, `crates/aemu-adb/src/lib.rs`;
-  - `crates/aemu-app/src/panels/app_report.rs`, `crates/aemu-app/src/panels/launcher.rs`.
+  - `crates/aemu-app/src/panels/{mod.rs,app_report.rs,launcher.rs}` (`mod.rs`: the `ToolUpdate::AppLinks` arm, pre-flight #1);
+  - `crates/aemu-testkit/src/scripts.rs` (canned `pm get-app-links`, pre-flight #36);
+  - `crates/aemu-adb/tests/live_adb.rs`: an ignored live test for `pm get-app-links` (spec §11, pre-flight #19).
 
 **Interfaces:**
 - Consumes: `Component.filters`, `IntentFilterInfo::is_browsable_view`, `DataSpec`, `PathKind`, `LaunchAction::OpenLink`, `LauncherForm`.
@@ -964,7 +1026,8 @@ fn allsafe_like_filter_gives_try_link() {
   - `below_api_31_answers_needs_android_12`;
   - `reverify_argv_exact` (`pm verify-app-links --re-verify <pkg>`, with `valid_package_name`);
   - `parse_app_links_mutations_never_panic`;
-  - `states_explained_in_our_words`.
+  - `states_explained_in_our_words`;
+  - `live_app_links_state` (`#[ignore]`, `aemu-adb` `tests/live_adb.rs`).
 - [ ] **Step 2: Run** `cargo test -p aemu-core deeplinks` and `cargo test -p aemu-adb applinks`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - **Try:** prefills the launcher's OpenLink.
@@ -974,7 +1037,7 @@ fn allsafe_like_filter_gives_try_link() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core/src/deeplinks.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-adb crates/aemu-testkit crates/aemu-app/src/panels CHANGELOG.md
+git add crates/aemu-core/src/deeplinks.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-adb/src/applinks.rs crates/aemu-adb/src/lib.rs crates/aemu-adb/tests/live_adb.rs crates/aemu-testkit/src/scripts.rs crates/aemu-app/src/panels/deeplinks.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/app_report.rs crates/aemu-app/src/panels/launcher.rs CHANGELOG.md
 git commit -m "List deep links and show App Links verification state"
 ```
 
@@ -982,13 +1045,15 @@ git commit -m "List deep links and show App Links verification state"
 
 ## Wave (b): F8, F6, F9, F11, F12, F10, F13, F14 (Tasks 12–25)
 
-### Task 12: Inspection run plumbing
+### Task 12: Inspection run plumbing [SR]
 
 **Files:**
 - Create: `crates/aemu-frida/src/inspect.rs`, `crates/aemu-core/src/frida/inspect.rs`.
 - Modify:
   - `crates/aemu-frida/src/{lib.rs,bundle.rs}`;
-  - `crates/aemu-core/src/frida/{runs.rs,mod.rs}`.
+  - `crates/aemu-core/src/frida/{runs.rs,mod.rs}`;
+  - `crates/aemu-core/src/workspace/mod.rs`: `frida_plan`'s two exhaustive `RunKind` matches. Watch, DexDump and Inspect runs keep nothing, as `Script` does (pre-flight #2);
+  - `crates/aemu-app/src/panels/frida.rs`: the `RunKind` arms (labels "Watch", "Dex dump", "Inspect") and an ignored `RunUpdate::Inspect` arm, filled in by T15 (pre-flight #1).
 
 **Interfaces:**
 - Consumes: `reserve`, `start_run`, `spawn_reserved`, `Packed`, `Pump`, `RunNonce`, `app_pid`, `setNonce`.
@@ -996,7 +1061,7 @@ git commit -m "List deep links and show App Links verification state"
   - `aemu-frida`:
     - `pub enum InspectKind { Classes, Watch, DexDump, Memory, Keystore }`;
     - `pub fn inspect_bundle(kind: InspectKind, config_json: &str, also: &[BypassPart], nonce: &RunNonce) -> Result<String, ScriptError>`. The config is a JSON literal module `/inspect/config.js`, never code;
-    - `pub enum InspectLine { Ready, Done, Dropped(u64), Hooks{..}, Payload(serde_json::Value /* nonce-checked, ≤ 64 KiB */), Error(String), Console(String) }`;
+    - `pub enum InspectLine { Ready, Done, Dropped(u64), Hooks{..}, Payload(serde_json::Value /* nonce-checked, ≤ 64 KiB */), Error(String), Console(String) }`. Its `Debug` is hand-written and shows lengths only, never payload values; so is `InspectUpdate`'s (pre-flight #21);
     - `pub fn parse_inspect_line(line: &str, nonce: &RunNonce) -> InspectLine`;
   - `aemu-core`:
     - `pub enum Inspect { Classes, Memory, Keystore }`;
@@ -1016,7 +1081,7 @@ async fn inspect_runs_beside_a_long_run_but_one_per_app() {
     assert!(reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Keystore), false).is_err());
 }
 #[test]
-fn forged_payload_without_nonce_is_console() { /* {"aemu":1,"kind":"payload"} without the nonce → InspectLine::Console */ }
+fn forged_payload_without_nonce_is_console() { /* assert: {"aemu":1,"kind":"payload"} without the nonce → InspectLine::Console (pre-flight #25) */ }
 #[test]
 fn consent_texts_exact() {
     assert_eq!(consent_text(&RunKind::DexDump { also: vec![] }, "com.a", &ConsentFacts::default()),
@@ -1031,16 +1096,19 @@ fn consent_texts_exact() {
   - `short_run_ends_after_done`;
   - `config_is_json_literal_not_code`;
   - `host_lines_per_second_still_applies`;
-  - `play_store_device_refused_needs_research`.
-- [ ] **Step 2: Run** `cargo test -p aemu-frida inspect` and `cargo test -p aemu-core frida`. Expected: FAIL.
+  - `play_store_device_refused_needs_research`;
+  - `parse_inspect_line_mutations_never_panic` (seeded random, mutation and truncation, 20 000; pre-flight #16);
+  - `inspect_line_debug_shows_lengths_only` (a payload holding `secret-token` doesn't print it; pre-flight #21);
+  - `new_run_kinds_add_nothing_to_frida_plan` (in `workspace/mod.rs`; pre-flight #2).
+- [ ] **Step 2: Run** `cargo test -p aemu-frida inspect` and `cargo test -p aemu-core -- frida workspace`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - **Pump:** gets an `InspectMode` that hands payloads to the per-kind handler (filled in T13–T19).
   - **Events and output:** payloads are never logged; `RunUpdate` gets `Inspect(InspectUpdate)`, whose variants T13–T19 add.
-- [ ] **Step 4: Run the gate.**
+- [ ] **Step 4: Run the gate**, then `/security-review` (the payload parser; pre-flight #16).
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida
+git add crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/lib.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-core/src/frida/runs.rs crates/aemu-core/src/frida/mod.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-app/src/panels/frida.rs
 git commit -m "Add the run kinds and plumbing for watch, dump and inspection runs"
 ```
 
@@ -1074,7 +1142,7 @@ git commit -m "Add the run kinds and plumbing for watch, dump and inspection run
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida
+git add crates/aemu-frida/js/inspect/classes.js crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-core/src/lib.rs
 git commit -m "List an app's loaded classes and their overloads"
 ```
 
@@ -1100,9 +1168,9 @@ git commit -m "List an app's loaded classes and their overloads"
 - [ ] **Step 1: Write the failing tests.**
 
 ```rust
+/// No constructor is needed, so the only possible error is the missing `Serialize` (pre-flight #20):
 /// ```compile_fail
-/// let v = aemu_core::WatchValue::for_tests("x");
-/// serde_json::to_string(&v).unwrap();
+/// fn f(v: &aemu_core::WatchValue) { serde_json::to_string(v).unwrap(); }
 /// ```
 fn _watch_value_is_not_serialize() {}
 
@@ -1112,7 +1180,7 @@ fn watch_value_debug_shows_length_only() {
 }
 #[test]
 fn value_rendering_rules_in_script() {
-    let js = inspect_bundle(InspectKind::Watch, r#"{"methods":[],"backtraces":false,"toString":false}"#, &[], &nonce()).unwrap();
+    let js = WATCH.source; // the asset's text (pre-flight #26)
     assert!(js.contains("STRING_MAX = 4096") && js.contains("BYTES_MAX = 1024") && js.contains("ARRAY_MAX = 16") && js.contains("FRAMES_MAX = 16"));
     assert!(js.contains("toUri(0)"));
 }
@@ -1124,16 +1192,18 @@ fn value_rendering_rules_in_script() {
   - `keeps_last_5000_calls_each_16_kib`;
   - `device_total_64_mib_drops_oldest_and_says_so` ("Older calls removed");
   - `watch_store_dropped_on_run_end_window_close_device_stop_and_quit` (Review Focus 1);
-  - `watch_value_never_reaches_persisted_types`: a source-scan test that reads `ui_state.rs`, `traces.rs`, `workspace/*.rs`, `aemu-proxy` `session.rs` and `mcp_tools.rs` (once T39 exists, add it there) and asserts none names `WatchValue` or `WatchCall`;
+  - `watch_value_never_reaches_persisted_types`: a source-scan test that reads `ui_state.rs`, `traces.rs`, `workspace/*.rs` and `aemu-proxy` `session.rs`, and asserts none names `WatchValue` or `WatchCall`.
+    - **The scan cut (pre-flight #6):** every source scan reads only the text before a file's first `#[cfg(test)]`. A test's own banned-word list can then never trip it.
+    - T39 adds `mcp_tools.rs` to this scan;
   - `to_string_opt_in_off_by_default`;
   - `consent_text_exact` ("Watch N methods in `<package>` as root? Arguments and return values are shown in full on screen and kept in memory only.").
 - [ ] **Step 2: Run** `cargo test -p aemu-core frida::inspect` and `cargo test -p aemu-core --doc`. Expected: FAIL.
-- [ ] **Step 3: Implement** per D8.3–D8.5. `WatchValue` is built only by the watch handler (and `for_tests` under `cfg(test)` / the doc test's feature-free constructor is `#[doc(hidden)]`).
+- [ ] **Step 3: Implement** per D8.3–D8.5. `WatchValue` is built only by the watch handler; `for_tests` exists only under `cfg(test)`, with no public or `#[doc(hidden)]` constructor (pre-flight #20).
 - [ ] **Step 4: Run the gate**, then `/security-review`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core
+git add crates/aemu-frida/js/inspect/watch.js crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-core/src/frida/mod.rs crates/aemu-core/src/lib.rs
 git commit -m "Watch method calls with full values kept in memory only"
 ```
 
@@ -1141,7 +1211,7 @@ git commit -m "Watch method calls with full values kept in memory only"
 
 **Files:**
 - Create: `crates/aemu-app/src/panels/{classes.rs,watch.rs}`.
-- Modify: `crates/aemu-app/src/panels/{frida.rs,marks.rs}`.
+- Modify: `crates/aemu-app/src/panels/{mod.rs,frida.rs,marks.rs}`. `frida.rs` fills in the `RunUpdate::Inspect` arm that T12 left ignored.
 
 **Interfaces:**
 - Consumes: T13 `ClassListing`, T14 `WatchCall`, `TextMarks::of_parts`, `secrets::scan`.
@@ -1156,13 +1226,13 @@ git commit -m "Watch method calls with full values kept in memory only"
   - `no_save_export_or_copy_all_actions`;
   - `consent_every_run_no_dont_ask`;
   - `times_are_24_hour`.
-- [ ] **Step 2: Run** `cargo test -p aemu-app classes watch`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-app -- classes watch`. Expected: FAIL.
 - [ ] **Step 3: Implement.** The views pull pages through `CoreHandle::watch_calls`.
 - [ ] **Step 4: Run the gate.**
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app/src/panels CHANGELOG.md
+git add crates/aemu-app/src/panels/classes.rs crates/aemu-app/src/panels/watch.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/frida.rs crates/aemu-app/src/panels/marks.rs CHANGELOG.md
 git commit -m "Add the Classes view and watched calls to the Frida tab"
 ```
 
@@ -1211,7 +1281,8 @@ fn memory_dump_names_from_nonce_and_counter_only() {
   - `folder_removed_at_run_end_and_swept_at_device_up`;
   - `pull_capped_at_128_mib`;
   - `stack_capped_at_16_frames`;
-  - `dump_list_memory_only` (source scan as in T14).
+  - `dump_list_memory_only` (source scan as in T14, with its cut at `#[cfg(test)]`; pre-flight #6);
+  - `dump_payload_mutations_never_panic` (seeded; pre-flight #16).
 - [ ] **Step 2: Run** `cargo test -p aemu-core frida::inspect`. Expected: FAIL.
 - [ ] **Step 3: Implement** per D6.1–D6.3.
   - **Hooks:** `BaseDexClassLoader`, `InMemoryDexClassLoader` (a single `ByteBuffer` and `ByteBuffer[]`), and `DexFile.loadDex` and its constructor.
@@ -1221,7 +1292,7 @@ fn memory_dump_names_from_nonce_and_counter_only() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida crates/aemu-adb/src/ops.rs
+git add crates/aemu-frida/js/inspect/dexdump.js crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-core/src/frida/mod.rs crates/aemu-adb/src/ops.rs
 git commit -m "Record DEX files an app loads at runtime"
 ```
 
@@ -1250,7 +1321,7 @@ git commit -m "Record DEX files an app loads at runtime"
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core/src/workbench crates/aemu-app CHANGELOG.md
+git add crates/aemu-core/src/workbench/mod.rs crates/aemu-core/src/workbench/session.rs crates/aemu-app/src/panels/frida.rs crates/aemu-app/src/workbench/mod.rs CHANGELOG.md
 git commit -m "Open dumped DEX files in the workbench"
 ```
 
@@ -1285,8 +1356,10 @@ fn app_process_rule() {
 #[test]
 fn regex_runs_on_host_only_with_prefix_at_least_3_bytes() {
     assert!(MemPattern::text_then_regex("FL", "FLAG\\{.*\\}").is_err());
-    let js = inspect_bundle(InspectKind::Memory, &config_for(&MemPattern::text_then_regex("FLA", "FLAG\\{[^}]+\\}").unwrap()), &[], &nonce()).unwrap();
-    assert!(!js.contains("RegExp") && !js.contains("FLAG\\\\{[^}]+"));
+    // memory.js's own text, not the bundle (pre-flight #26); the config holds the prefix only
+    assert!(!MEMORY.source.contains("RegExp"));
+    let config = config_for(&MemPattern::text_then_regex("FLA", "FLAG\\{[^}]+\\}").unwrap());
+    assert!(!config.contains("[^}]+"));
 }
 ```
 
@@ -1297,7 +1370,8 @@ fn regex_runs_on_host_only_with_prefix_at_least_3_bytes() {
   - `skips_agent_ranges_and_guard_pages`;
   - `secret_hits_hidden_until_show_secret_text`;
   - `copy_hit_copies_row_as_shown`;
-  - `hits_memory_only_source_scan`;
+  - `hits_memory_only_source_scan` (cut at `#[cfg(test)]`, as T14; pre-flight #6);
+  - `hit_payload_mutations_never_panic` (seeded; pre-flight #16);
   - `consent_text_exact` ("Search the memory of `<process>` (pid N) as root? Hits are shown on screen and kept in memory only.");
   - `regex_size_limit_1_mib`.
 - [ ] **Step 2: Run** `cargo test -p aemu-core frida::inspect` and `cargo test -p aemu-app memsearch`. Expected: FAIL.
@@ -1308,7 +1382,7 @@ fn regex_runs_on_host_only_with_prefix_at_least_3_bytes() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida crates/aemu-app/src/panels CHANGELOG.md
+git add crates/aemu-frida/js/inspect/memory.js crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-app/src/panels/memsearch.rs crates/aemu-app/src/panels/processes.rs crates/aemu-app/src/panels/mod.rs CHANGELOG.md
 git commit -m "Search an app process's memory from the Processes tab"
 ```
 
@@ -1334,7 +1408,7 @@ git commit -m "Search an app process's memory from the Processes tab"
 ```rust
 #[test]
 fn keystore_script_never_reads_key_material() {
-    let js = inspect_bundle(InspectKind::Keystore, "{}", &[], &nonce()).unwrap();
+    let js = KEYSTORE.source; // the asset's text (pre-flight #26)
     assert!(!js.contains("getEncoded") && !js.contains("getPrivateExponent"));
 }
 ```
@@ -1345,7 +1419,8 @@ fn keystore_script_never_reads_key_material() {
   - `key_use_names_alias_or_unknown`;
   - `no_data_iv_or_output_sent` (asserts no `doFinal`/`update` arguments are read);
   - `copy_as_markdown_plain`;
-  - `not_in_mcp_source_scan`;
+  - `not_in_mcp_source_scan` (cut at `#[cfg(test)]`, as T14; T39 adds `mcp_tools.rs` to it; pre-flight #6);
+  - `keystore_payload_mutations_never_panic` (seeded; pre-flight #16);
   - `spawn_if_not_running`.
 - [ ] **Step 2: Run** `cargo test -p aemu-frida inspect` and `cargo test -p aemu-core frida::inspect`. Expected: FAIL.
 - [ ] **Step 3: Implement** per D11.2–D11.4: `KeyInfo` through `KeyFactory`/`SecretKeyFactory` `getKeySpec(…, KeyInfo.class)`.
@@ -1353,7 +1428,7 @@ fn keystore_script_never_reads_key_material() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-core/src/frida crates/aemu-app/src/panels CHANGELOG.md
+git add crates/aemu-frida/js/inspect/keystore.js crates/aemu-frida/src/inspect.rs crates/aemu-frida/src/bundle.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-app/src/panels/keystore.rs crates/aemu-app/src/panels/app_detail.rs crates/aemu-app/src/panels/mod.rs CHANGELOG.md
 git commit -m "Show an app's Android Keystore entries and key use"
 ```
 
@@ -1406,7 +1481,7 @@ fn traversal_list_depths_1_to_8_four_encodings() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-core/src/launcher.rs crates/aemu-app/src/panels/launcher.rs crates/aemu-testkit CHANGELOG.md
+git add crates/aemu-core/src/launcher.rs crates/aemu-app/src/panels/launcher.rs crates/aemu-testkit/src/scripts.rs CHANGELOG.md docs/superpowers/plans/2026-12-21-m7-research-toolkit.md
 git commit -m "Add content provider insert, update, delete, read and traversal probes"
 ```
 
@@ -1414,7 +1489,10 @@ git commit -m "Add content provider insert, update, delete, read and traversal p
 
 **Files:**
 - Create: `crates/aemu-core/src/{masvs.rs,assessment.rs}`.
-- Modify: `crates/aemu-core/src/{lib.rs,workspace/store.rs,workspace/bundle.rs,workspace/import.rs}`.
+- Modify:
+  - `crates/aemu-core/src/{lib.rs,workspace/mod.rs,workspace/store.rs,workspace/bundle.rs,workspace/import.rs}`;
+  - `crates/aemu-apk/src/{lib.rs,report.rs,manifest.rs}` (`ALL_NOTES`; pre-flight #36);
+  - `crates/aemu-app/src/view_state.rs`: an `Event::Suppressions` arm that stores the list, shown by T22 (pre-flight #1).
 
 **Interfaces:**
 - Consumes: `FindingKind::ALL`, `RejectReason`, the `NOTE_*` constants, `WorkspaceStore`, the atomic write helper.
@@ -1422,7 +1500,10 @@ git commit -m "Add content provider insert, update, delete, read and traversal p
   - `pub enum Masvs { Storage, Crypto, Auth, Network, Platform, Code, Resilience, Privacy, Backend, Info }` with `title()`;
   - `pub struct MasvsRow { pub category: Masvs, pub mastg: &'static [&'static str] }`;
   - `pub enum MasvsSource<'a> { Finding(FindingKind), Note(&'a str), Reject(&'a RejectReason), Exported(ComponentKind), DeepLinkUnverified, BypassHooked(BypassPart), WorkbenchSecret }`;
-  - `pub fn masvs_for(s: MasvsSource) -> MasvsRow`;
+  - `pub fn masvs_for(s: MasvsSource) -> MasvsRow`. Rows the spec doesn't name (pre-flight #31):
+    - `BypassHooked` of Root, Emulator and AntiFrida → RESILIENCE 0045, 0049, 0048 (D10.1);
+    - `BypassHooked` of Unpin, Screenshots and Flutter → `Masvs::Info`, no MASTG;
+    - T2's framework notes (any text from `framework_note`) → `Masvs::Info`;
   - `pub const MASTG_CHECKED: &str = "2026-12-21";`;
   - `pub enum SuppressKey { Finding { kind: FindingKind, host: String, path: String }, Note { package: String, note: String }, Reject { package: String, host: String, reason: String } }`;
   - `pub struct Suppression { pub key: SuppressKey, pub reason: String /*1–500*/, pub at: OffsetDateTime }`;
@@ -1439,6 +1520,10 @@ fn every_source_has_a_row() {
     for k in FindingKind::ALL { let _ = masvs_for(MasvsSource::Finding(k)); }
     for n in aemu_apk::ALL_NOTES { let _ = masvs_for(MasvsSource::Note(n)); } // ALL_NOTES added to aemu-apk in this task
     for r in [RejectReason::CertificateTransparency, RejectReason::CaNotInstalled, RejectReason::UserCaNotTrusted, RejectReason::Pinning { config_pins: true }, RejectReason::Unknown] { let _ = masvs_for(MasvsSource::Reject(&r)); }
+    for p in BypassPart::ALL { let _ = masvs_for(MasvsSource::BypassHooked(p)); } // pre-flight #31
+    assert_eq!(masvs_for(MasvsSource::BypassHooked(BypassPart::Root)).category, Masvs::Resilience);
+    assert_eq!(masvs_for(MasvsSource::BypassHooked(BypassPart::Unpin)).category, Masvs::Info);
+    assert_eq!(masvs_for(MasvsSource::Note(&framework_note(&Framework::Flutter))).category, Masvs::Info);
 }
 #[test]
 fn spec_rows_exact() {
@@ -1448,25 +1533,26 @@ fn spec_rows_exact() {
     assert_eq!(masvs_for(MasvsSource::Note(NOTE_INCOMPLETE)).category, Masvs::Info);
 }
 #[test]
-fn suppression_needs_reason_1_to_500_and_caps_at_5000() { /* … */ }
+fn suppression_needs_reason_1_to_500_and_caps_at_5000() { /* assert: reason "" and 501 chars refused, 1 and 500 accepted; the 5 001st entry refused (pre-flight #25) */ }
 ```
 
   `every_source_has_a_row` is the match-exhaustiveness guard: the table is a `match` with no `_` arm for `FindingKind` and `RejectReason`, and `ALL_NOTES` is checked against every `pub const NOTE_` by a source scan of `report.rs` and `manifest.rs`.
 
   More tests:
   - `assessment_json_atomic_owner_only`;
+  - `assessment_json_mutations_never_panic` (a hostile `assessment.json` in an import; seeded; pre-flight #16);
   - `suppression_keys_per_source`;
   - `no_workspace_menu_disabled_reason` ("Open a workspace to record this");
   - `export_and_import_carry_assessment_json`;
   - `bundle_1_5_imports_under_1_4_rules` (§10: unknown names skipped);
   - `suppressed_hidden_and_shown_marked`.
-- [ ] **Step 3: Run** `cargo test -p aemu-core masvs assessment workspace`. Expected: FAIL.
+- [ ] **Step 3: Run** `cargo test -p aemu-core -- masvs assessment workspace`. Expected: FAIL.
 - [ ] **Step 4: Implement.**
 - [ ] **Step 5: Run the gate.**
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-apk/src/lib.rs crates/aemu-apk/src/report.rs
+git add crates/aemu-core/src/masvs.rs crates/aemu-core/src/assessment.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-core/src/workspace/store.rs crates/aemu-core/src/workspace/bundle.rs crates/aemu-core/src/workspace/import.rs crates/aemu-apk/src/lib.rs crates/aemu-apk/src/report.rs crates/aemu-apk/src/manifest.rs crates/aemu-app/src/view_state.rs
 git commit -m "Map findings to MASVS and MASTG and record suppressions per workspace"
 ```
 
@@ -1476,7 +1562,8 @@ git commit -m "Map findings to MASVS and MASTG and record suppressions per works
 - Create: `crates/aemu-app/src/panels/assessment.rs`.
 - Modify:
   - `crates/aemu-core/src/assessment.rs`, `crates/aemu-core/src/workspace/bundle.rs` (the preview's secret check);
-  - `crates/aemu-app/src/panels/{findings.rs,app_report.rs,tlsreject.rs,workspace.rs}`, `crates/aemu-app/src/export_dialog.rs`.
+  - `crates/aemu-app/src/panels/{mod.rs,findings.rs,app_report.rs,tlsreject.rs,workspace.rs}`, `crates/aemu-app/src/export_dialog.rs`;
+  - `crates/aemu-app/src/view_state.rs`: hands T21's `Event::Suppressions` to the views.
 
 **Interfaces:**
 - Consumes: T21, `export_preview`'s secret check, `TraceStore`, the workspace manifest.
@@ -1489,20 +1576,21 @@ git commit -m "Map findings to MASVS and MASTG and record suppressions per works
   - `groups_by_category_with_mastg_counts_and_first_5_examples`;
   - `backend_heading_separate`;
   - `suppressed_section_with_reasons`;
-  - `lab_progress_included_when_loaded` (wired in T31; an empty lab section until then);
   - `notes_appended`;
   - `time_range_24_hour_with_utc_offset` (e.g., `2026-12-21 09:05 +01:00`);
   - `secret_looking_text_listed_and_left_out_unless_ticked`;
   - `no_launcher_history_or_script_names`;
   - `tags_shown_in_findings_app_analysis_tls_rejections`;
   - `not_an_issue_asks_reason`.
-- [ ] **Step 2: Run** `cargo test -p aemu-core assessment` and `cargo test -p aemu-app assessment findings`. Expected: FAIL.
+
+  Lab progress in the report is T31's test `assessment_report_includes_lab_progress`, not this task's (pre-flight #27).
+- [ ] **Step 2: Run** `cargo test -p aemu-core assessment` and `cargo test -p aemu-app -- assessment findings`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the gate.**
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-app CHANGELOG.md
+git add crates/aemu-core/src/assessment.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-core/src/workspace/bundle.rs crates/aemu-app/src/panels/assessment.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/findings.rs crates/aemu-app/src/panels/app_report.rs crates/aemu-app/src/panels/tlsreject.rs crates/aemu-app/src/panels/workspace.rs crates/aemu-app/src/export_dialog.rs crates/aemu-app/src/view_state.rs CHANGELOG.md
 git commit -m "Write the MASVS assessment report and show tags and suppressions"
 ```
 
@@ -1513,16 +1601,16 @@ git commit -m "Write the MASVS assessment report and show tags and suppressions"
 - Modify:
   - `crates/aemu-apk/src/{lib.rs,dex/smali.rs,dex/javalike.rs}`;
   - `crates/aemu-platform/src/paths.rs` (`AppPaths::annotations`);
-  - `crates/aemu-core/src/{lib.rs,workbench/code.rs,workbench/search.rs}`.
+  - `crates/aemu-core/src/{lib.rs,workbench/mod.rs,workbench/code.rs,workbench/search.rs}`.
 
 **Interfaces:**
-- Consumes: `class_smali`, `class_javalike`, `SmaliText`, the workbench session's base APK SHA-256.
+- Consumes: `class_smali`, `class_javalike`, `SmaliText`, the workbench session's base APK SHA-256 and its class set.
 - Produces:
   - `pub struct RenameMap { classes, methods, fields: HashMap<String /*real key*/, (String /*new*/, RenameOrigin)> }` with `RenameOrigin { User, Mapping }`;
   - `pub fn valid_rename(s: &str) -> bool` (`[A-Za-z_$][A-Za-z0-9_$]{0,127}`);
   - `pub struct PrintOptions<'a> { pub renames: Option<&'a RenameMap>, pub comments: Option<&'a CommentMap> }`;
   - `class_smali_with`/`class_javalike_with(…, &PrintOptions)` add `# was <real>` and `/* was <real> */` lines, and `// note:` comment lines;
-  - `pub fn parse_mapping(bytes: &[u8]) -> MappingResult { map: RenameMap, skipped: u64, unknown_classes: u64 }`;
+  - `pub fn parse_mapping(bytes: &[u8], known_class: &dyn Fn(&str) -> bool) -> MappingResult { map: RenameMap, skipped: u64, unknown_classes: u64 }`. The core's `ImportMapping` passes the session's class set, so classes not in the APK can be counted (pre-flight #28);
   - `pub const MAX_MAPPING_BYTES: u64 = 32 << 20; pub const MAX_MAPPING_LINES: usize = 2_000_000; pub const MAX_MAPPING_LINE: usize = 64 * 1024;`;
   - `AnnotationStore` at `<data>/annotations/a-<sha256>.json`:
     - caps 10 000 renames, 10 000 comments of 4 KiB, 500 bookmarks, 16 MiB per file;
@@ -1534,15 +1622,17 @@ git commit -m "Write the MASVS assessment report and show tags and suppressions"
 ```rust
 #[test]
 fn mapping_reads_classes_and_members_skips_comments() {
-    let m = parse_mapping(b"# {\"id\":\"r8\"}\ncom.app.Login -> a.b:\n    1:3:boolean check(java.lang.String) -> a\n    java.lang.String token -> b\n");
+    let m = parse_mapping(b"# {\"id\":\"r8\"}\ncom.app.Login -> a.b:\n    1:3:boolean check(java.lang.String) -> a\n    java.lang.String token -> b\n", &|c| c == "La/b;");
     assert_eq!(m.map.classes.get("La/b;").unwrap().0, "com.app.Login");
     assert_eq!(m.skipped, 0);
 }
 #[test]
-fn hook_copy_xref_and_editor_use_real_names() {
-    // with a rename map loaded: java_method_hook(key) text, Copy as smali, xref keys and the smali editor's text contain "La/b;->a(Ljava/lang/String;)Z", never "check"
+fn hook_copy_and_xref_use_real_names() {
+    // assert: with a rename map loaded, java_method_hook(key) text, Copy as smali and xref keys contain "La/b;->a(Ljava/lang/String;)Z", never "check"
 }
 ```
+
+  The smali editor's real names are tested in T37 (`editor_opens_with_real_names_even_with_renames`), and MCP's in T39 (`workbench_method_max_256_kib_real_names`). Neither exists yet. Comment bodies say what to assert (pre-flight #25).
 
   More tests:
   - `long_lines_skipped_and_counted` (Review Focus 2);
@@ -1555,13 +1645,13 @@ fn hook_copy_xref_and_editor_use_real_names() {
   - `store_caps_and_atomic_owner_only`;
   - `mapping_mutations_never_panic`;
   - `rename_rule_refuses_bad_names`.
-- [ ] **Step 2: Run** `cargo test -p aemu-apk mapping smali javalike` and `cargo test -p aemu-core annotations`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-apk -- mapping smali javalike` and `cargo test -p aemu-core annotations`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the gate**, then `/security-review`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-apk crates/aemu-platform/src/paths.rs crates/aemu-core
+git add crates/aemu-apk/src/mapping.rs crates/aemu-apk/src/lib.rs crates/aemu-apk/src/dex/smali.rs crates/aemu-apk/src/dex/javalike.rs crates/aemu-platform/src/paths.rs crates/aemu-core/src/annotations.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/workbench/mod.rs crates/aemu-core/src/workbench/code.rs crates/aemu-core/src/workbench/search.rs
 git commit -m "Store workbench renames, comments and bookmarks, and import mapping.txt"
 ```
 
@@ -1592,7 +1682,7 @@ git commit -m "Store workbench renames, comments and bookmarks, and import mappi
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app crates/aemu-core/src/workspace CHANGELOG.md
+git add crates/aemu-app/src/workbench/mod.rs crates/aemu-app/src/workbench/code.rs crates/aemu-app/src/workbench/nav.rs crates/aemu-app/src/workbench/strings.rs crates/aemu-app/src/workbench/xrefs.rs crates/aemu-app/src/export_dialog.rs crates/aemu-core/src/workspace/bundle.rs crates/aemu-core/src/workspace/import.rs CHANGELOG.md
 git commit -m "Rename, comment and bookmark code in the workbench"
 ```
 
@@ -1601,8 +1691,10 @@ git commit -m "Rename, comment and bookmark code in the workbench"
 **Files:**
 - Create: `crates/aemu-adb/src/uidump.rs`, `crates/aemu-core/src/uitree.rs`.
 - Modify:
-  - `crates/aemu-app/src/panels/device/screen.rs`, `crates/aemu-app/src/device_window.rs` (the outline);
-  - `crates/aemu-testkit/src/scripts.rs` (`dumpsys window` fixtures for API 30, 34 and 36).
+  - `crates/aemu-core/src/{lib.rs,tools/mod.rs}`, `crates/aemu-adb/src/lib.rs`;
+  - `crates/aemu-app/src/panels/device/screen.rs`, `crates/aemu-app/src/panels/mod.rs` (the `ToolUpdate::Screen` arm), `crates/aemu-app/src/device_window.rs` (the outline);
+  - `crates/aemu-testkit/src/scripts.rs` (`dumpsys window` fixtures for API 30, 34 and 36, and canned `uiautomator dump` output);
+  - `crates/aemu-adb/tests/live_adb.rs`: an ignored live test of the UI dump (spec §11, pre-flight #19).
 
 **Interfaces:**
 - Consumes: `shell_user_prefix`, `device_argv`, `quick-xml`, `Orientation`.
@@ -1611,10 +1703,12 @@ git commit -m "Rename, comment and bookmark code in the workbench"
 
     ```
     out=$(uiautomator dump "$1" 2>&1) || { echo "aemu-ui-fail:$out"; rm -f "$1"; exit 0; }
+    [ -f "$1" ] || { echo "aemu-ui-fail:$out"; exit 0; }
     cat "$1"; rm -f "$1"
     ```
 
-    The marker also fires when `$1` is missing after a 0 exit;
+    The marker also fires when `$1` is missing after a 0 exit, because `uiautomator` can exit 0 without writing the file (the `[ -f "$1" ]` line; pre-flight #29);
+  - `pub fn dump_result(out: &str) -> Result<&str /* XML */, String /* the failure text as returned */>`;
   - `pub fn ui_dump_argv(hex: &str) -> Vec<String>` (`/data/local/tmp/aemu-ui-<hex>.xml`);
   - `pub const MAX_UI_XML: usize = 8 << 20; pub const MAX_UI_NODES: usize = 20_000; pub const MAX_UI_DEPTH: usize = 128; pub const MAX_UI_ATTR: usize = 8 * 1024;`;
   - `pub struct UiNode { pub class, pub resource_id, pub text, pub desc: String, pub bounds: Option<[i32; 4]>, pub clickable, pub password, pub focused, pub enabled, pub scrollable: bool, pub depth: u16 }`;
@@ -1648,6 +1742,8 @@ fn secure_and_overlay_tokens_per_api() {
   - `unparsable_block_unknown_not_guessed`;
   - `research_goes_through_su_2000`;
   - `file_removed_in_same_line`;
+  - `missing_file_after_zero_exit_gives_marker` (checks `UI_DUMP_SH`'s `[ -f "$1" ]` line; pre-flight #29);
+  - `live_ui_dump` (`#[ignore]`, `aemu-adb` `tests/live_adb.rs`);
   - `ui_xml_and_dumpsys_mutations_never_panic`;
   - `no_input_sent` (the fake gRPC records no touch).
 - [ ] **Step 3: Run** `cargo test -p aemu-adb uidump` and `cargo test -p aemu-core uitree`. Expected: FAIL.
@@ -1656,7 +1752,7 @@ fn secure_and_overlay_tokens_per_api() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-adb crates/aemu-core crates/aemu-app crates/aemu-testkit CHANGELOG.md
+git add crates/aemu-adb/src/uidump.rs crates/aemu-adb/src/lib.rs crates/aemu-adb/tests/live_adb.rs crates/aemu-core/src/uitree.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/tools/mod.rs crates/aemu-app/src/panels/device/screen.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/device_window.rs crates/aemu-testkit/src/scripts.rs CHANGELOG.md docs/superpowers/plans/2026-12-21-m7-research-toolkit.md
 git commit -m "Inspect any app's screen hierarchy and window flags"
 ```
 
@@ -1711,7 +1807,8 @@ fn every_pattern_names_its_versions_and_both_abis_covered() {
   - `zero_matches_reports_not_supported_with_range`;
   - `proxy_note_shown_when_no_redirect`;
   - `research_only`.
-- [ ] **Step 3: Run** `cargo test -p aemu-frida flutter bundle`. Expected: FAIL.
+  JS-content tests read `FLUTTER.source`, not the packed bundle (pre-flight #26).
+- [ ] **Step 3: Run** `cargo test -p aemu-frida -- flutter bundle`. Expected: FAIL.
 - [ ] **Step 4: Implement.**
   - **Patterns:** they reach the JS as a JSON literal table.
   - **Scan scope:** only executable ranges of `libflutter.so`.
@@ -1720,7 +1817,7 @@ fn every_pattern_names_its_versions_and_both_abis_covered() {
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-frida crates/aemu-app/src/panels/frida.rs CHANGELOG.md
+git add crates/aemu-frida/js/bypass/flutter.js crates/aemu-frida/src/flutter_patterns.rs crates/aemu-frida/src/bundle.rs crates/aemu-frida/src/bundle_tests.rs crates/aemu-frida/src/lib.rs crates/aemu-app/src/panels/frida.rs CHANGELOG.md docs/superpowers/plans/2026-12-21-m7-research-toolkit.md
 git commit -m "Add a Flutter TLS verification bypass part"
 ```
 
@@ -1730,7 +1827,8 @@ git commit -m "Add a Flutter TLS verification bypass part"
 - Create: `crates/aemu-adb/src/netredir.rs`, `crates/aemu-core/src/redirect.rs`.
 - Modify:
   - `crates/aemu-adb/src/{lib.rs,netquic.rs}`;
-  - `crates/aemu-core/src/{lib.rs,proxy.rs,frida/runs.rs,tools/logcat.rs,commands.rs}`.
+  - `crates/aemu-core/src/{lib.rs,proxy.rs,frida/runs.rs,tools/logcat.rs,commands.rs}`;
+  - `crates/aemu-app/src/view_state.rs`: an `Event::Redirect` arm that stores the rows, shown by T29 (pre-flight #1).
 
 **Interfaces:**
 - Consumes: `packages_with_uid`, `host_isolation_args`, `proxy::{is_on, off_bounded, window_closed, device_gone, quit, on_device_up}`, `logevents`, `app_pid`.
@@ -1751,7 +1849,7 @@ git commit -m "Add a Flutter TLS verification bypass part"
   - `pub(crate) fn on_log_lines(core, device, &[LogLine])`, called at `tools/logcat.rs`'s feed point (plan call 8);
   - the transparent ports join the listener's in `host_isolation_args`' `allow_only`.
 
-  **Plan call 18:** one transparent listener pair per redirected uid, not per device. With two apps on, only the port tells which uid sent a connection, and D21.8 requires certainty. The rules for uid U point at U's pair, and a pair starts with U's redirect and stops with it.
+  **Plan call 18, now spec D21.7 as amended 2026-12-22 (pre-flight #11):** one transparent listener pair per redirected uid, not per device. With two apps on, only the port tells which uid sent a connection, and D21.8 requires certainty. The rules for uid U point at U's pair, and a pair starts with U's redirect and stops with it.
 
 `REDIR_ON_SH` shape. Its arguments are `$1` the uid, `$2` the TLS port and `$3` the HTTP port; each is checked again in the script to be digits only.
 
@@ -1806,6 +1904,7 @@ async fn rules_removed_on_every_way_out() {
   - `our_restart_holds_redirect`;
   - `other_ports_counter_read_every_5_s`;
   - `counter_parse_mutations_never_panic`;
+  - `probe_parse_mutations_never_panic` (seeded; pre-flight #16);
   - `host_isolation_allows_transparent_ports`;
   - `redirect_state_memory_only`.
 - [ ] **Step 2: Run** `cargo test -p aemu-adb netredir` and `cargo test -p aemu-core redirect`. Expected: FAIL.
@@ -1814,7 +1913,7 @@ async fn rules_removed_on_every_way_out() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-adb crates/aemu-core
+git add crates/aemu-adb/src/netredir.rs crates/aemu-adb/src/lib.rs crates/aemu-adb/src/netquic.rs crates/aemu-core/src/redirect.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/proxy.rs crates/aemu-core/src/frida/runs.rs crates/aemu-core/src/tools/logcat.rs crates/aemu-core/src/commands.rs crates/aemu-app/src/view_state.rs
 git commit -m "Redirect one app's web traffic to the proxy with per-uid firewall rules"
 ```
 
@@ -1832,7 +1931,7 @@ git commit -m "Redirect one app's web traffic to the proxy with per-uid firewall
   - `pub const MAX_HELLO: usize = 16 * 1024; pub const MAX_HEAD: usize = 64 * 1024;`;
   - `pub enum HelloParse { NeedMore, Sni(String), NoSni, Malformed }` and `pub fn client_hello_sni(buf: &[u8]) -> HelloParse` (record type 22, handshake type 1, extension 0, host_name type 0; ECH-only → `NoSni`);
   - `pub enum HeadParse { NeedMore, Host { host: String, port: Option<u16> }, NoHost, Malformed }` and `pub fn request_host(buf: &[u8]) -> HeadParse`;
-  - `ProxyEngine::start_transparent(&self, device: &str, uid: u32, packages: Vec<String>) -> Result<(u16 /*tls*/, u16 /*http*/), ProxyError>` and `ProxyEngine::stop_transparent(&self, device: &str, uid: u32)`;
+  - `ProxyEngine::start_transparent(&self, device: &str, uid: u32, packages: Vec<String>) -> Result<(u16 /*tls*/, u16 /*http*/), ProxyError>` and `ProxyEngine::stop_transparent(&self, device: &str, uid: u32)`. These give one pair per redirected uid, per spec D21.7 as amended 2026-12-22 (pre-flight #11);
   - `pub enum AppSource { Inferred, Redirect }` and `FlowSummary.app_source: AppSource` (an optional session field, default `Inferred`, so 1.4.0 reads sessions unchanged);
   - `NO_SNI_ROW` = "No server name in the TLS hello; can't redirect".
 
@@ -1852,7 +1951,7 @@ fn sni_read_and_missing_is_no_sni() {
 }
 #[tokio::test]
 async fn tls_client_through_transparent_listener_appears_with_redirect_source() {
-    // local TLS server; a client connects to the TLS transparent port with SNI "local.test";
+    // assert (pre-flight #25): local TLS server; a client connects to the TLS transparent port with SNI "local.test";
     // the flow has package Some("com.a") and app_source Redirect; the device's accept count is unchanged by the internal hop
 }
 ```
@@ -1868,19 +1967,19 @@ async fn tls_client_through_transparent_listener_appears_with_redirect_source() 
   - `pair_stopped_with_its_uid_redirect`;
   - `shared_uid_label_names_all`;
   - `session_without_app_source_reads_as_inferred`.
-- [ ] **Step 3: Run** `cargo test -p aemu-proxy sni transparent` and `cargo test -p aemu-core redirect uidmap`. Expected: FAIL.
+- [ ] **Step 3: Run** `cargo test -p aemu-proxy -- sni transparent` and `cargo test -p aemu-core -- redirect uidmap`. Expected: FAIL.
 - [ ] **Step 4: Implement.** The internal hop's local port goes into an `internal_ports` set that the accept path checks first, and `RedirectPorts` now calls the engine.
 - [ ] **Step 5: Run the gate**, then `/security-review`.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-proxy crates/aemu-core
+git add crates/aemu-proxy/src/sni.rs crates/aemu-proxy/src/transparent.rs crates/aemu-proxy/src/engine.rs crates/aemu-proxy/src/flow.rs crates/aemu-proxy/src/lib.rs crates/aemu-proxy/src/session.rs crates/aemu-core/src/redirect.rs crates/aemu-core/src/uidmap.rs crates/aemu-core/src/proxy.rs docs/superpowers/plans/2026-12-21-m7-research-toolkit.md
 git commit -m "Accept redirected connections on transparent listeners and attribute them with certainty"
 ```
 
 ### Task 29: The redirect in the UI (F21, D15.4)
 
-**Files:** Modify `crates/aemu-app/src/panels/{app_detail.rs,traffic.rs,frida.rs}`, `README.md` (the D21.7 note).
+**Files:** Modify `crates/aemu-app/src/panels/{mod.rs,app_detail.rs,traffic.rs,frida.rs}`, `crates/aemu-app/src/view_state.rs` (hands T27's `Event::Redirect` rows to the views), `README.md` (the D21.7 note).
 
 **Interfaces:**
 - Consumes: T27 `RedirectCommand`, `redirect_consent`, `Event::Redirect`; T28 `AppSource`; T26 `NOTE_FLUTTER_PROXY`.
@@ -1896,13 +1995,13 @@ git commit -m "Accept redirected connections on transparent listeners and attrib
   - `redirect_rows_show_package_without_inferred`;
   - `other_ports_count_shown`;
   - `flutter_note_button_opens_consent_never_switches`.
-- [ ] **Step 2: Run** `cargo test -p aemu-app app_detail traffic frida`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-app -- app_detail traffic frida`. Expected: FAIL.
 - [ ] **Step 3: Implement.** The README says the original IP isn't known (slirp), so the proxy resolves the host name.
 - [ ] **Step 4: Run the gate.**
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app/src/panels README.md CHANGELOG.md
+git add crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/app_detail.rs crates/aemu-app/src/panels/traffic.rs crates/aemu-app/src/panels/frida.rs crates/aemu-app/src/view_state.rs README.md CHANGELOG.md
 git commit -m "Switch the per-app redirect from the app detail and the Flutter note"
 ```
 
@@ -1910,23 +2009,30 @@ git commit -m "Switch the per-app redirect from the app detail and the Flutter n
 
 **Files:**
 - Create: `crates/aemu-core/src/sweep_activities.rs`, `crates/aemu-app/src/panels/sweep.rs`.
-- Modify: `crates/aemu-core/src/{lib.rs,launcher.rs}`, `crates/aemu-app/src/panels/app_report.rs`.
+- Modify:
+  - `crates/aemu-core/src/{lib.rs,launcher.rs,tools/mod.rs,logevents.rs}`;
+  - `crates/aemu-app/src/panels/{mod.rs,app_report.rs}`.
 
 **Interfaces:**
-- Consumes: `launch_argv` (StartActivity, shell user), `Adb::force_stop`, `EmulatorClient::screenshot_png`, `parse_threadtime`, `DeviceClock`.
+- Consumes: `launch_argv` (StartActivity, shell user), `Adb::force_stop`, `EmulatorClient::screenshot_png`, `parse_threadtime`, `DeviceClock`, `logevents`' crash-marker logic (`Annotator`).
+- **Transport (pre-flight #32):** `ToolCommand::Sweep(SweepCommand)` → `ToolUpdate::Sweep(SweepUpdate)`, with the arm in `panels/mod.rs` `apply`.
 - Produces:
   - `pub const MAX_SWEEP: usize = 200; pub const SWEEP_SETTLE: Duration = Duration::from_secs(2);`;
   - `pub enum SweepResult { Shown, Crashed(String), Refused(String /* the line */), Timeout }`;
   - `SweepCommand::{Start { device: String, package: String, activities: Vec<String> }, Stop(String)}`;
   - `SweepUpdate::{Row { index: usize, name: String, result: SweepResult, png: Option<Vec<u8>> }, Done { stopped: bool }}`;
   - `pub fn sweep_consent(n: usize, package: &str) -> String`: "Launch each of N exported activities of `<package>` in turn, stopping the app between them.";
-  - `pub fn crash_in(lines: &[LogLine], package: &str, pid: u32) -> Option<String>` (plan call 9);
+  - `pub fn crash_in(lines: &[LogLine], package: &str, pid: u32) -> Option<String>` (plan call 9). It doesn't parse crashes itself (pre-flight #12):
+    - it feeds the `logcat -b crash -d` lines through `logevents`' crash markers (`Annotator`), the detector spec D16.1 names;
+    - it returns the text of a crash marker for `package` whose pid is that launch's;
+    - any small `logevents` change this needs (for example a public helper over a slice of lines) is made in `logevents.rs`, not copied;
   - app: `pub fn thumbnail_png(png: &[u8], width: u32 /*360*/) -> Option<Vec<u8>>` and `pub fn save_sheet(dir: &Path, rows: &[SheetRow]) -> io::Result<()>` (a new folder, never overwriting; `index.md` plus PNGs).
 
 - [ ] **Step 1: Write the failing tests.**
   - `over_200_refused_with_filter_hint`;
   - `steps_in_order_force_stop_launch_settle_shot_crash_read` (the scripted adb and the fake gRPC record the order);
-  - `crash_attributed_by_process_and_pid`;
+  - `crash_attributed_by_process_and_pid` (through the `logevents` crash marker);
+  - `crash_lines_mutations_never_panic` (seeded; pre-flight #16);
   - `launch_refusal_shows_its_line`;
   - `timeout_after_20_s`;
   - `stop_any_time`;
@@ -1941,7 +2047,7 @@ git commit -m "Switch the per-app redirect from the app detail and the Flutter n
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-app CHANGELOG.md
+git add crates/aemu-core/src/sweep_activities.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/launcher.rs crates/aemu-core/src/tools/mod.rs crates/aemu-core/src/logevents.rs crates/aemu-app/src/panels/sweep.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/app_report.rs CHANGELOG.md
 git commit -m "Sweep an app's exported activities into a contact sheet"
 ```
 
@@ -1949,7 +2055,10 @@ git commit -m "Sweep an app's exported activities into a contact sheet"
 
 **Files:**
 - Create: `crates/aemu-core/src/lab.rs`.
-- Modify: `crates/aemu-core/src/{lib.rs,workspace/store.rs,workspace/bundle.rs,workspace/import.rs,assessment.rs,highlights/mod.rs}`.
+- Modify:
+  - `crates/aemu-core/src/{lib.rs,workspace/mod.rs,workspace/store.rs,workspace/bundle.rs,workspace/import.rs,assessment.rs,highlights/mod.rs}`;
+  - `crates/aemu-app/src/view_state.rs`: an `Event::Lab` arm that stores the state, shown by T32 (pre-flight #1, #32).
+- **Transport (pre-flight #32):** the `WorkspaceCommand` variants below are answered by `Event::Lab { id, update: LabUpdate }`. `LabUpdate` is `Loaded(LabView)`, `Flag(FlagCheck)`, `Hint { challenge, index }`, `Saved(PathBuf)` or `Failed(UserError)`; its `Debug` shows lengths only.
 
 **Interfaces:**
 - Consumes: `regex::RegexBuilder` (1 MiB limits), `aws_lc_rs::{digest, rand, constant_time}`, `zeroize`, the workspace atomic writes, the export preview's secret check.
@@ -1979,7 +2088,7 @@ fn flag_hash_is_salted_with_id_and_trimmed() {
                hex_sha256(b"00112233445566778899aabbccddeeff:c1:FLAG{abc}"));
 }
 #[test]
-fn typed_flag_text_never_stored() { /* submit a wrong then a right flag; lab.json bytes contain neither */ }
+fn typed_flag_text_never_stored() { /* assert: submit a wrong then a right flag; lab.json bytes contain neither (pre-flight #25) */ }
 ```
 
   More tests:
@@ -2004,7 +2113,7 @@ fn typed_flag_text_never_stored() { /* submit a wrong then a right flag; lab.jso
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core
+git add crates/aemu-core/src/lab.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/workspace/mod.rs crates/aemu-core/src/workspace/store.rs crates/aemu-core/src/workspace/bundle.rs crates/aemu-core/src/workspace/import.rs crates/aemu-core/src/assessment.rs crates/aemu-core/src/highlights/mod.rs crates/aemu-app/src/view_state.rs
 git commit -m "Load lab packs into workspaces and check flags by salted hash"
 ```
 
@@ -2012,7 +2121,7 @@ git commit -m "Load lab packs into workspaces and check flags by salted hash"
 
 **Files:**
 - Create: `crates/aemu-app/src/panels/lab.rs`.
-- Modify: `crates/aemu-app/src/panels/workspace.rs`, `crates/aemu-app/src/export_dialog.rs`.
+- Modify: `crates/aemu-app/src/panels/{mod.rs,workspace.rs}`, `crates/aemu-app/src/export_dialog.rs`, `crates/aemu-app/src/view_state.rs` (hands T31's `Event::Lab` to the Workspace tab).
 
 **Interfaces:**
 - Consumes: T31.
@@ -2037,7 +2146,7 @@ git commit -m "Load lab packs into workspaces and check flags by salted hash"
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app CHANGELOG.md
+git add crates/aemu-app/src/panels/lab.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/workspace.rs crates/aemu-app/src/export_dialog.rs crates/aemu-app/src/view_state.rs CHANGELOG.md
 git commit -m "Add lab mode to the Workspace tab"
 ```
 
@@ -2114,7 +2223,7 @@ fn errors_stop_at_200() { assert_eq!(parse_class(&bad_lines(500), "La;").unwrap_
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-apk
+git add crates/aemu-apk/src/smali crates/aemu-apk/src/lib.rs crates/aemu-apk/src/dex/testdex.rs
 git commit -m "Assemble smali classes with our own assembler"
 ```
 
@@ -2135,7 +2244,7 @@ git commit -m "Assemble smali classes with our own assembler"
     - `StringsFull`: "This DEX has too many strings to add more";
     - `SuperLater`: "The new superclass must be defined before this class";
     - `Incomplete`: "Part of this DEX couldn't be read";
-    - `TooLarge`;
+    - `TooLarge`: "Too large to edit" (an input over `MAX_DEX_BYTES` or an output over `MAX_OUT_DEX`);
     - `SelfCheck(String /* class */)`;
   - `pub struct ReplaceSummary { pub changed: Vec<String>, pub added: Vec<String>, pub removed: Vec<String>, pub ids_added: [u32; 5], pub dropped_annotations: Vec<String>, pub size_before: u64, pub size_after: u64 }`;
   - `pub fn rebuild_with_class(dex: &[u8], class: ClassAst) -> Result<(Vec<u8>, ReplaceSummary), WriteError>`;
@@ -2145,6 +2254,7 @@ The algorithm (D19.4; the tests check the results):
 
 ```
 read_ir:
+  bytes.len() > MAX_DEX_BYTES → TooLarge, before any parsing (pre-flight #13)
   refuse version 041 → Container; a map entry of type 0xF000 (hiddenapi_class_data) → HiddenApi
   read every section by its map entry, each count checked before allocating
   any incomplete part → Incomplete
@@ -2205,7 +2315,7 @@ fn checksum_and_signature_recomputed() {
     assert_eq!(&out[12..32], sha1(&out[32..]).as_slice());
 }
 #[test]
-fn string_index_overflow_refused() { /* 65 535 strings; an unchanged const-string at the top index; the edit adds a lower-sorting string */ }
+fn string_index_overflow_refused() { /* assert StringsFull (pre-flight #25): 65 535 strings; an unchanged const-string at the top index; the edit adds a lower-sorting string */ }
 ```
 
   More tests:
@@ -2220,6 +2330,7 @@ fn string_index_overflow_refused() { /* 65 535 strings; an unchanged const-strin
   - `new_members_without_annotations`;
   - `self_check_failure_returns_error_and_no_bytes`;
   - `output_over_512_mib_refused` (computed sizes only);
+  - `input_over_max_dex_bytes_refused` (a slice one byte over `MAX_DEX_BYTES`; `TooLarge` before any parsing; pre-flight #13);
   - `alignment_of_each_section`;
   - `random_and_truncated_dex_never_panics` (M6's DEX corpus through `read_ir`).
 - [ ] **Step 2: Run** `cargo test -p aemu-apk dex::write`. Expected: FAIL.
@@ -2228,7 +2339,7 @@ fn string_index_overflow_refused() { /* 65 535 strings; an unchanged const-strin
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-apk
+git add crates/aemu-apk/src/dex/write crates/aemu-apk/src/dex/mod.rs crates/aemu-apk/src/lib.rs
 git commit -m "Rebuild one DEX file with a replaced class"
 ```
 
@@ -2243,7 +2354,7 @@ git commit -m "Rebuild one DEX file with a replaced class"
 - Produces:
   - `pub fn repack(src: &Path, replace: &[(String, Vec<u8>)], out: &mut std::fs::File) -> Result<RepackSummary, ZipWriteError>`, where `ZipWriteError::TooLarge` is "Too large to repack" (ZIP64, or more than 65 535 entries);
   - `pub const V2_BLOCK_ID: u32 = 0x7109871a; pub const V3_BLOCK_ID: u32 = 0xf05368c0; pub const SIG_RSA_PKCS1_SHA256: u32 = 0x0103; pub const CHUNK: usize = 1 << 20; pub const STRIPPING_PROTECTION: u32 = 0xbeeff00d;`;
-  - `pub fn sign_apk(unsigned: &Path, dest: &Path, key_pkcs8: &[u8], cert_der: &[u8]) -> Result<(), SignError>`. `aemu-apk` doesn't depend on `aemu-platform`, so the core passes `SecretBytes::expose()` and drops the bytes after;
+  - `pub fn sign_apk(unsigned: &Path, dest: &Path, key_pkcs8: &[u8], cert_der: &[u8]) -> Result<(), SignError>`. It writes to exactly the `dest` it is given and renames nothing. The core passes `<final>.tmp` in the destination folder, runs `verify_apk` on it, and only then renames (pre-flight #38). `aemu-apk` doesn't depend on `aemu-platform`, so the core passes `SecretBytes::expose()` and drops the bytes after;
   - `pub fn verify_apk(path: &Path) -> Result<Verified, VerifyError>`, with `Verified { pub v2: bool, pub v3: bool, pub cert_sha256: String }`.
 
 Repack and alignment:
@@ -2304,7 +2415,9 @@ fn every_single_byte_flip_in_signed_sections_rejected() {
     for off in signed_section_offsets(&signed) { let mut b = signed.clone(); b[off] ^= 1; assert!(verify_bytes(&b).is_err(), "offset {off}"); }
 }
 #[test]
-fn known_answer_digest_frozen() { assert_eq!(hex(&top_digest(&fixed_apk())), FROZEN_TOP_DIGEST); } // computed once in this task, then frozen
+fn known_answer_digest_frozen() { assert_eq!(hex(&top_digest(&fixed_apk())), FROZEN_TOP_DIGEST); }
+// A regression pin, not an independent known answer (pre-flight #38): computed once in this task from our
+// own code, then frozen. Its correctness rests on the Step 1 probe, the byte-flip test and our verifier.
 ```
 
   More tests:
@@ -2319,13 +2432,13 @@ fn known_answer_digest_frozen() { assert_eq!(hex(&top_digest(&fixed_apk())), FRO
   - `chunk_prefixes_a5_and_5a`;
   - `data_descriptor_entries_copied_raw`;
   - `random_signing_blocks_never_panic`.
-- [ ] **Step 3: Run** `cargo test -p aemu-apk zipwrite sign`. Expected: FAIL.
-- [ ] **Step 4: Implement.** Writes go to `<dest>.tmp` in the destination folder; the caller renames only after `verify_apk` passes.
+- [ ] **Step 3: Run** `cargo test -p aemu-apk -- zipwrite sign`. Expected: FAIL.
+- [ ] **Step 4: Implement.** `repack` and `sign_apk` write only to the paths given; the core (T36) chooses `<final>.tmp` beside the destination and renames only after `verify_apk` passes.
 - [ ] **Step 5: Run the gate**, then `/security-review`.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-apk
+git add crates/aemu-apk/src/zipwrite.rs crates/aemu-apk/src/sign crates/aemu-apk/src/apk.rs crates/aemu-apk/src/lib.rs
 git commit -m "Repack APKs with alignment and sign them with APK Signature Scheme v2 and v3"
 ```
 
@@ -2336,8 +2449,10 @@ git commit -m "Repack APKs with alignment and sign them with APK Signature Schem
 - Modify:
   - `crates/aemu-platform/src/paths.rs` (`AppPaths::{patched, signing}`);
   - `crates/aemu-adb/src/ops.rs` (`install_multiple`, `uninstall`);
-  - `crates/aemu-core/src/{lib.rs,workbench/mod.rs,diff.rs,sweep.rs}`;
-  - `crates/aemu-testkit/src/scripts.rs` (canned `dumpsys package` for API 30, 34 and 36).
+  - `crates/aemu-core/src/{lib.rs,commands.rs,workbench/mod.rs,diff.rs,sweep.rs}`;
+  - `crates/aemu-testkit/src/scripts.rs` (canned `dumpsys package` for API 30, 34 and 36);
+  - `crates/aemu-app/src/view_state.rs`: an `Event::Patch` arm that stores the update, shown by T37 (pre-flight #1).
+- **Transport (pre-flight #32):** `Command::Patch(PatchCommand)` → `Event::Patch { request: u64, update: PatchUpdate }`.
 
 **Interfaces:**
 - Consumes: T34 `rebuild_with_class`, T35 `repack`/`sign_apk`/`verify_apk`, `FileKeyStore`, `SecretBytes`, `MAX_SECRET`, `rcgen`, `diff`, the install error mapping of `tools/apps.rs`.
@@ -2350,7 +2465,7 @@ git commit -m "Repack APKs with alignment and sign them with APK Signature Schem
     - `Build { id: WorkbenchId, class: String, smali: String, request: u64 }`;
     - `Create { id: WorkbenchId, request: u64 }`;
     - `List`, `Delete(PathBuf)`, `Reveal(PathBuf)`;
-    - `Install { device: String, apk: PathBuf, accept_older: bool }`;
+    - `Install { device: String, apk: PathBuf, accept_older: bool }`. `apk` is the patched base APK; the core finds its re-signed splits beside it by the shared name stem and installs them together with `install-multiple` (pre-flight #39);
   - `pub enum PatchUpdate { Built(Result<BuildPreview, Vec<SmaliError>>), Created(PathBuf), List { files: Vec<(PathBuf, u64)>, total: u64 }, InstallFacts(InstallFacts), Installed, Failed(UserError) }`;
   - `pub struct BuildPreview { pub diff: Vec<DiffLine>, pub summary: ReplaceSummary }`;
   - `pub fn patched_name(package: &str, version_code: u64, now: OffsetDateTime) -> String` = `<package>-<versionCode>-<YYYYMMDDTHHMMSS>.apk`;
@@ -2372,7 +2487,7 @@ fn names_and_texts_exact() {
     assert!(text.contains("The installed version is newer (50 > 42)") && tick);
 }
 #[tokio::test]
-async fn install_commands_exact_no_r_no_d() { /* scripted adb: shell pm uninstall com.a, then install <path> (no -r, no -d); with splits install-multiple */ }
+async fn install_commands_exact_no_r_no_d() { /* assert (pre-flight #25), scripted adb: shell pm uninstall com.a, then install <path> (no -r, no -d); with splits install-multiple */ }
 ```
 
   More tests:
@@ -2388,6 +2503,9 @@ async fn install_commands_exact_no_r_no_d() { /* scripted adb: shell pm uninstal
   - `install_refused_when_device_stopped_between_confirm_and_run`;
   - `install_errors_mapped_as_install_apk`;
   - `parse_installed_fixtures_api_30_34_36`;
+  - `parse_installed_mutations_never_panic` (seeded; pre-flight #16);
+  - `install_finds_splits_beside_base` (pre-flight #39);
+  - `sign_writes_tmp_and_renames_only_after_verify` (pre-flight #38);
   - `key_in_no_workspace_export_or_mcp` (source scan);
   - `replace_key_warns_uninstall`.
 - [ ] **Step 3: Run** `cargo test -p aemu-core patch`. Expected: FAIL.
@@ -2398,7 +2516,7 @@ async fn install_commands_exact_no_r_no_d() { /* scripted adb: shell pm uninstal
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-platform/src/paths.rs crates/aemu-adb/src/ops.rs crates/aemu-testkit
+git add crates/aemu-core/src/patch crates/aemu-core/src/lib.rs crates/aemu-core/src/commands.rs crates/aemu-core/src/workbench/mod.rs crates/aemu-core/src/diff.rs crates/aemu-core/src/sweep.rs crates/aemu-platform/src/paths.rs crates/aemu-adb/src/ops.rs crates/aemu-testkit/src/scripts.rs crates/aemu-app/src/view_state.rs
 git commit -m "Create, sign and install patched APKs with a local signing key"
 ```
 
@@ -2406,10 +2524,10 @@ git commit -m "Create, sign and install patched APKs with a local signing key"
 
 **Files:**
 - Create: `crates/aemu-app/src/panels/patch.rs`.
-- Modify: `crates/aemu-app/src/workbench/{code.rs,mod.rs}`, `crates/aemu-app/src/panels/editor.rs`.
+- Modify: `crates/aemu-app/src/workbench/{code.rs,mod.rs}`, `crates/aemu-app/src/panels/{mod.rs,editor.rs}`, `crates/aemu-app/src/view_state.rs` (hands T36's `Event::Patch` to the workbench).
 
 **Interfaces:**
-- Consumes: T36 `PatchCommand`/`PatchUpdate`, `panels/editor.rs`, the smali tokenizer.
+- Consumes: T36 `PatchCommand`/`PatchUpdate` (through `Command::Patch`/`Event::Patch`), `panels/editor.rs`, the smali tokenizer.
 - Produces:
   - "Edit smali…" on a class menu (real names, no comments and no annotations);
   - Build: errors with line numbers, or the diff and the summary (dropped annotations listed);
@@ -2433,7 +2551,7 @@ git commit -m "Create, sign and install patched APKs with a local signing key"
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-app CHANGELOG.md
+git add crates/aemu-app/src/panels/patch.rs crates/aemu-app/src/panels/mod.rs crates/aemu-app/src/panels/editor.rs crates/aemu-app/src/workbench/code.rs crates/aemu-app/src/workbench/mod.rs crates/aemu-app/src/view_state.rs CHANGELOG.md
 git commit -m "Edit smali, build, sign and install patched apps from the workbench"
 ```
 
@@ -2441,7 +2559,10 @@ git commit -m "Edit smali, build, sign and install patched apps from the workben
 
 **Files:**
 - Create: `crates/aemu-mcp/{Cargo.toml,src/lib.rs,src/http.rs,src/jsonrpc.rs,src/session.rs,src/limits.rs}`.
-- Modify: the root `Cargo.toml` (`members` and `default-members`).
+- Modify:
+  - the root `Cargo.toml` (`members` and `default-members`);
+  - `crates/aemu-app/src/logging.rs`: `"aemu_mcp"` added to `OWN_CRATES` (now `[&str; 13]`), so its INFO lines reach the log through the redacting writer (pre-flight #15).
+- Crate attributes in `src/lib.rs`, as the other crates have: `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` (pre-flight #15).
 
 **Interfaces:**
 - Consumes: `hyper` (server, http1), `hyper-util` (`TokioIo`), `http-body-util` (`Limited`), `tokio`, `serde_json`, `aws-lc-rs` (`rand`, `constant_time`), `zeroize`.
@@ -2504,7 +2625,8 @@ async fn request_table() {
   - `delete_ends_session_204`;
   - `token_debug_redacted`;
   - `jsonrpc_mutations_never_panic`;
-  - `headers_over_16_kib_refused`.
+  - `headers_over_16_kib_refused`;
+  - `own_crates_lists_aemu_mcp` (in `aemu-app` `logging.rs`).
 - [ ] **Step 2: Run** `cargo test -p aemu-mcp`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
   - **Dependencies:** none of our crates (plan call 13).
@@ -2513,14 +2635,15 @@ async fn request_table() {
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/aemu-mcp
+git add Cargo.toml Cargo.lock crates/aemu-mcp crates/aemu-app/src/logging.rs
 git commit -m "Add a local, token-protected MCP transport crate"
 ```
 
 ### Task 39: The log ring and the read-only MCP tools (F20 D20.6–D20.7, D20.9) [SR]
 
 **Files:**
-- Create: `crates/aemu-core/src/{tools/logring.rs,mcp_tools.rs}`.
+- Create: `crates/aemu-core/src/{tools/logring.rs,mcp_tools.rs,mcp_tools_scan.rs}`.
+- Also: add `mcp_tools.rs` to the source scans of T14 (`watch_value_never_reaches_persisted_types`), T18 (`hits_memory_only_source_scan`) and T19 (`not_in_mcp_source_scan`).
 - Modify:
   - `crates/aemu-core/{Cargo.toml,src/tools/logcat.rs,src/tools/mod.rs,src/lib.rs}`;
   - `crates/aemu-adb/src/ops.rs` (`packages_with_versions`, plan call 16).
@@ -2542,11 +2665,15 @@ git commit -m "Add a local, token-protected MCP transport crate"
 
 ```rust
 #[test]
-fn ring_keeps_newest_5000_or_4_mib() { /* 6 000 short lines → 5 000 kept; 2 000 lines of 4 KiB → within 4 MiB */ }
+fn ring_keeps_newest_5000_or_4_mib() { /* assert (pre-flight #25): 6 000 short lines → 5 000 kept; 2 000 lines of 4 KiB → within 4 MiB */ }
+// In its own file, crates/aemu-core/src/mcp_tools_scan.rs (`#[cfg(test)] mod mcp_tools_scan;`), so the
+// banned words below never appear in the scanned file (pre-flight #6). CoreHandle.commands is a
+// `std::sync::mpsc::Sender<Command>`; there is no `CommandSender` type.
 #[test]
 fn mcp_tools_cannot_send_commands_or_reach_private_data() {
     let src = include_str!("mcp_tools.rs");
-    for banned in ["CommandSender", "SharedCore", "Command::", "WatchValue", "WatchCall", "MemHit", "KeyEntry", "OutputLine", "LabPack", "notes("] {
+    let src = src.split("#[cfg(test)]").next().unwrap();
+    for banned in ["Sender<Command>", "CoreHandle", "SharedCore", "Command::", "WatchValue", "WatchCall", "MemHit", "KeyEntry", "OutputLine", "LabPack", "notes("] {
         assert!(!src.contains(banned), "{banned}");
     }
 }
@@ -2574,21 +2701,22 @@ async fn every_tool_output_is_redacted_and_capped() {
   - `unknown_device_and_session_are_errors`;
   - `control_characters_escaped`;
   - `secret_looking_highlight_words_never_returned`.
-- [ ] **Step 2: Run** `cargo test -p aemu-core logring mcp_tools`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-core -- logring mcp_tools`. Expected: FAIL.
 - [ ] **Step 3: Implement.** Add `aemu-mcp` as an `aemu-core` dependency, and re-export what the app needs.
 - [ ] **Step 4: Run the gate**, then `/security-review`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-adb/src/ops.rs Cargo.lock
+git add crates/aemu-core/Cargo.toml crates/aemu-core/src/tools/logring.rs crates/aemu-core/src/mcp_tools.rs crates/aemu-core/src/mcp_tools_scan.rs crates/aemu-core/src/tools/logcat.rs crates/aemu-core/src/tools/mod.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/frida/inspect.rs crates/aemu-adb/src/ops.rs Cargo.lock
 git commit -m "Answer read-only MCP tools from what the app already holds"
 ```
 
-### Task 40: The AI connection switch, token and settings (F20 D20.2–D20.3, D20.8)
+### Task 40: The AI connection switch, token and settings (F20 D20.2–D20.3, D20.8) [SR]
 
 **Files:**
 - Create: `crates/aemu-core/src/mcp.rs`, `crates/aemu-app/src/mcp_settings.rs`.
-- Modify: `crates/aemu-core/src/{settings.rs,lib.rs,commands.rs,supervisor.rs}`, `crates/aemu-app/src/{dialogs.rs,app.rs}`.
+- Modify: `crates/aemu-core/src/{settings.rs,lib.rs,commands.rs,supervisor.rs}`, `crates/aemu-app/src/{dialogs.rs,app.rs,view_state.rs}` (`view_state.rs`: the `Event::McpState` and `Event::McpActivity` arms; pre-flight #1).
+- **Transport (pre-flight #32):** `Command::Mcp(McpCommand)`; answers are `Event::McpState` and `Event::McpActivity`.
 
 **Interfaces:**
 - Consumes: T38 `McpServer`, `McpToken`, `Activity`; T39 `CoreMcp`; `FileKeyStore`; `Event::CopySecret`.
@@ -2611,13 +2739,13 @@ git commit -m "Answer read-only MCP tools from what the app already holds"
   - `quit_and_off_stop_listener`;
   - `activity_last_200_24_hour_memory_only`;
   - `logs_only_on_off_and_refusal_classes` (captured `tracing` output holds no header values).
-- [ ] **Step 2: Run** `cargo test -p aemu-core mcp settings` and `cargo test -p aemu-app mcp_settings`. Expected: FAIL.
+- [ ] **Step 2: Run** `cargo test -p aemu-core -- mcp settings` and `cargo test -p aemu-app mcp_settings`. Expected: FAIL.
 - [ ] **Step 3: Implement.** The section sits in Settings, titled "AI connection".
-- [ ] **Step 4: Run the gate.**
+- [ ] **Step 4: Run the gate**, then `/security-review` (the token, its copy and the listener's lifecycle; pre-flight #17).
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/aemu-core crates/aemu-app CHANGELOG.md
+git add crates/aemu-core/src/mcp.rs crates/aemu-core/src/settings.rs crates/aemu-core/src/lib.rs crates/aemu-core/src/commands.rs crates/aemu-core/src/supervisor.rs crates/aemu-app/src/mcp_settings.rs crates/aemu-app/src/dialogs.rs crates/aemu-app/src/app.rs crates/aemu-app/src/view_state.rs CHANGELOG.md
 git commit -m "Add the AI connection section: a read-only MCP server, off at every start"
 ```
 
