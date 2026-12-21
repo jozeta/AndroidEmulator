@@ -208,21 +208,19 @@ impl DbSearch {
     }
 }
 
-/// A key's own text, for the secret check only (never shown): the rowid,
-/// or the primary key's values as stored, joined.
-fn key_raw(key: &RowKey) -> String {
+/// Whether any of a key's values looks like a secret. Each text value is
+/// checked on its own (the checker reads at most its first 4 KiB, so values
+/// joined could push a later one out of its window); the Key column shows
+/// at most the first [`NAME_CHARS`] characters of each value, all inside
+/// that window. A rowid, a number or a BLOB (shown as its size) holds no
+/// text to check.
+fn key_secret(key: &RowKey) -> bool {
     match key {
-        RowKey::Rowid(n) => n.to_string(),
-        RowKey::Pk(values) => values
-            .iter()
-            .map(|v| match v {
-                SqlValue::Text(t) => t.clone(),
-                SqlValue::Int(n) => n.to_string(),
-                SqlValue::Real(x) => x.to_string(),
-                SqlValue::Null | SqlValue::Blob(_) => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        RowKey::Rowid(_) => false,
+        RowKey::Pk(values) => values.iter().any(|v| match v {
+            SqlValue::Text(t) => has_secret(t),
+            SqlValue::Null | SqlValue::Int(_) | SqlValue::Real(_) | SqlValue::Blob(_) => false,
+        }),
     }
 }
 
@@ -338,7 +336,7 @@ impl DbPane {
                 s.key_hidden = o
                     .hits
                     .iter()
-                    .map(|h| h.secret || has_secret(&key_raw(&h.key)))
+                    .map(|h| h.secret || key_secret(&h.key))
                     .collect();
                 s.outcome = Some(o);
                 s.error = None;
@@ -824,6 +822,32 @@ mod tests {
         let text = drawn(&mut db);
         assert!(text.contains(&token), "{text}");
         assert!(!text.contains(SECRET_HIDDEN), "{text}");
+    }
+
+    #[test]
+    fn secret_in_a_later_key_value_is_hidden() {
+        let (_dir, mut db) = opened();
+        searching(&mut db, "plain");
+        let token = format!("ghp_{}", "Kp3".repeat(12)); // secret-scan:allow
+        // The first value fills the checker's 4 KiB window on its own.
+        let first = "a".repeat(5 << 10);
+        let mut h = hit("tokens", "note", "plain words", "plain");
+        h.key = RowKey::Pk(vec![
+            aemu_core::sqlite::SqlValue::Text(first),
+            aemu_core::sqlite::SqlValue::Text(token.clone()),
+        ]);
+        answer(
+            &mut db,
+            SearchOutcome {
+                hits: vec![h],
+                tables_searched: 1,
+                ..SearchOutcome::default()
+            },
+        );
+        let text = drawn(&mut db);
+        assert!(!text.contains(&token), "{text}");
+        assert!(text.contains(SECRET_HIDDEN), "{text}");
+        assert!(text.contains("plain words"), "{text}");
     }
 
     #[test]
