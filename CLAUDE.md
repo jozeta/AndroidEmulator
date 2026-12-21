@@ -167,7 +167,11 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
   with at most 256 marks, a step limit and a 150 ms limit per word. **Traffic is matched in the core**
   (`highlights/traffic.rs`, blocking workers, never on the command loop or the proxy path, at most 16
   devices kept); every other source is matched **in the app** over the text it already holds, with the
-  same `Highlighter` the core compiled. **Words that look like secrets are for this run only** (never
+  same `Highlighter` the core compiled. **Only text from the phone or its traffic is marked or listed,
+  never the app's own wording** (owner ruling 2026-12-21): a label that mixes both marks only the
+  phone's ranges (`TextMarks::of_parts`; Findings' `Explained::from_traffic`, the Frida tab's
+  `RunLine`, a trace call's `detail_marks`, App analysis's `from_apk`, the Raw view's placeholder
+  lines). **Words that look like secrets are for this run only** (never
   written, dropped from a hand-edited file); **snippets are redacted by default** (`Show secret text`
   is per window and never saved); **the first word in list order wins the colour** and the secret
   look wins over any highlight; **one entry per text and word** (500 kept per word and source); a

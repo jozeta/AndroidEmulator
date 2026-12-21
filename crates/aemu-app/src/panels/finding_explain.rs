@@ -2,6 +2,10 @@
 //! severity, why that kind matters, and what was seen (names only, never a
 //! value). The Findings column's hover (on its mark) and the inspector's
 //! Overview show the same explanations.
+//!
+//! Highlight words mark and list only what came from the traffic (a
+//! parameter, header, cookie or field name, a technology's version), never
+//! the app's own wording around it.
 
 use super::highlights::clock_now;
 use super::marks::{TextKey, TextMarks, marked_job, text_key};
@@ -12,6 +16,7 @@ use aemu_core::{
 };
 use egui::{Label, RichText, Ui};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Why each kind of finding matters: the risk, in one plain sentence (the
@@ -149,45 +154,84 @@ const NAME_CHARS: usize = 64;
 /// was seen on the flow (names only, never a value; plain text).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explained {
-    /// "Cookie without Secure · Medium".
+    /// "Cookie without Secure · Medium" (the app's words: never marked).
     pub title: String,
     pub why: &'static str,
     /// "Seen in the response cookie sid".
     pub seen: String,
+    /// The part of `seen` that came from the traffic (a name, or a
+    /// technology's version), the only part the highlight words mark or
+    /// list; `None` when all of it is the app's wording.
+    pub from_traffic: Option<Range<usize>>,
+}
+
+impl Explained {
+    /// The text of `seen` that came from the traffic, if any.
+    pub fn traffic_text(&self) -> Option<&str> {
+        self.seen.get(self.from_traffic.clone()?)
+    }
+}
+
+/// `prefix`, `name` and `suffix` as one text, with the range of `name` in
+/// it (`None` for an empty name).
+fn around(prefix: &str, name: &str, suffix: &str) -> (String, Option<Range<usize>>) {
+    let start = prefix.len();
+    let part = (!name.is_empty()).then(|| start..start + name.len());
+    (format!("{prefix}{name}{suffix}"), part)
+}
+
+/// The range of a technology's version in `shown`, its detail as drawn
+/// ("nginx 1.25.3 · Web server · Server header", made plain and maybe
+/// cut): after the name, as much of the plain version as is there.
+fn version_range(shown: &str, rule: &str, version: &str) -> Option<Range<usize>> {
+    let start = format!("{rule} ").len();
+    if !shown.starts_with(&format!("{rule} ")) {
+        return None;
+    }
+    let plain = sanitize_line(version, false);
+    let rest = shown.get(start..)?;
+    let len: usize = rest
+        .chars()
+        .zip(plain.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    (len > 0).then(|| start..start + len)
 }
 
 /// What finding `f` saw, in plain words: where (a name, never a value) and,
-/// for a secret, the rule that matched.
-pub fn seen(f: &Finding) -> String {
+/// for a secret, the rule that matched; with the range of the words that
+/// came from the traffic (the name, or a technology's version).
+pub fn seen(f: &Finding) -> (String, Option<Range<usize>>) {
     let side = match f.side {
         Side::Request => "request",
         Side::Response => "response",
     };
     let name = |n: &str| sanitize_line(&truncate(n, NAME_CHARS), false);
-    let text = if let Where::Url = &f.at {
-        "Seen in the URL".to_owned()
-    } else if let Where::Query(n) = &f.at {
-        format!("Seen in the query parameter {}", name(n))
-    } else if let Where::Header(n) = &f.at {
-        format!("Seen in the {side} header {}", name(n))
-    } else if let Where::Cookie(n) = &f.at {
-        format!("Seen in the {side} cookie {}", name(n))
-    } else if let Where::Body = &f.at {
-        format!("Seen in the {side} body")
-    } else if let Where::Missing(n) = &f.at {
-        format!("The {side} has no {} header", name(n))
-    } else if let Where::Field(n) = &f.at {
-        format!("Seen in the {side} body field {}", name(n))
-    } else if let Some(detail) = f.detail() {
-        // A technology: its name, version, category and what showed it.
-        format!("Seen in the {side}: {}", name(&detail))
-    } else {
-        format!("Seen in the {side}")
+    let (text, part) = match &f.at {
+        Where::Url => ("Seen in the URL".to_owned(), None),
+        Where::Query(n) => around("Seen in the query parameter ", &name(n), ""),
+        Where::Header(n) => around(&format!("Seen in the {side} header "), &name(n), ""),
+        Where::Cookie(n) => around(&format!("Seen in the {side} cookie "), &name(n), ""),
+        Where::Body => (format!("Seen in the {side} body"), None),
+        Where::Missing(n) => around(&format!("The {side} has no "), &name(n), " header"),
+        Where::Field(n) => around(&format!("Seen in the {side} body field "), &name(n), ""),
+        Where::Tech { version, .. } => {
+            // A technology: its name, version, category and what showed
+            // it; only the version came from the traffic.
+            let prefix = format!("Seen in the {side}: ");
+            let shown = name(&f.detail().unwrap_or_default());
+            let part = version
+                .as_deref()
+                .and_then(|v| version_range(&shown, f.rule, v))
+                .map(|r| r.start + prefix.len()..r.end + prefix.len());
+            (format!("{prefix}{shown}"), part)
+        }
     };
     if f.kind == FindingKind::Secret {
-        format!("{text} (rule {})", name(f.rule))
+        (format!("{text} (rule {})", name(f.rule)), part)
     } else {
-        text
+        (text, part)
     }
 }
 
@@ -199,10 +243,14 @@ pub fn explain(list: &[Finding]) -> (Vec<Explained>, usize) {
     let shown = sorted
         .iter()
         .take(MAX_EXPLAINED)
-        .map(|f| Explained {
-            title: format!("{} · {}", f.kind.title(), f.severity().label()),
-            why: why(f.kind),
-            seen: seen(f),
+        .map(|f| {
+            let (seen, from_traffic) = seen(f);
+            Explained {
+                title: format!("{} · {}", f.kind.title(), f.severity().label()),
+                why: why(f.kind),
+                seen,
+                from_traffic,
+            }
         })
         .collect();
     (shown, list.len().saturating_sub(MAX_EXPLAINED))
@@ -237,27 +285,27 @@ pub fn append_explained(
     }
 }
 
-/// A flow's findings as one text for the highlight words: each explained
-/// finding's title and what was seen (as the Overview shows them), then
-/// each technology's detail.
+/// A flow's findings as one text for the highlight words: only what came
+/// from the traffic, as the Overview marks it (each explained finding's
+/// name, each technology's version), never the app's own wording (titles,
+/// severities, the why, "Seen in the …", rule ids, technology names and
+/// categories). Empty when no finding has any.
 pub fn flow_text(findings: &[Finding], technologies: &[Finding]) -> String {
     let (shown, _) = explain(findings);
-    let mut lines: Vec<String> = Vec::new();
-    for e in shown {
-        lines.push(e.title);
-        lines.push(e.seen);
-    }
+    let mut lines: Vec<String> = shown
+        .iter()
+        .filter_map(|e| e.traffic_text().map(str::to_owned))
+        .collect();
     for t in technologies {
-        if let Some(detail) = t.detail() {
-            lines.push(sanitize_line(&truncate(&detail, NAME_CHARS * 4), false));
-        }
+        let (text, part) = seen(t);
+        lines.extend(part.and_then(|r| text.get(r)).map(str::to_owned));
     }
     lines.join("\n")
 }
 
 /// The explanations drawn in `ui` (the inspector): each title strong, why
-/// and what was seen wrapped under it; titles and what was seen with their
-/// highlight words marked.
+/// and what was seen wrapped under it; only what came from the traffic
+/// (in what was seen) has its highlight words marked.
 pub fn show_explained(
     ui: &mut Ui,
     shown: &[Explained],
@@ -267,15 +315,10 @@ pub fn show_explained(
     let p = crate::theme::palette_of(ui);
     for e in shown {
         ui.add_space(4.0);
-        let found = marks.of(hl, &e.title);
-        if found.is_empty() {
-            ui.label(RichText::new(&e.title).strong());
-        } else {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            ui.label(marked_job(&e.title, &found, hl, &font, p.text));
-        }
+        ui.label(RichText::new(&e.title).strong());
         ui.add(Label::new(e.why).wrap());
-        let found = marks.of(hl, &e.seen);
+        let parts: &[Range<usize>] = e.from_traffic.as_slice();
+        let found = marks.of_parts(hl, &e.seen, parts);
         let seen: egui::WidgetText = if found.is_empty() {
             RichText::new(&e.seen).color(p.muted).into()
         } else {

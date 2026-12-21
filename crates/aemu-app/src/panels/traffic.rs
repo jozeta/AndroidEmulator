@@ -19,7 +19,7 @@ use super::inspector::{
 };
 use super::intercept::InterceptView;
 use super::listnav::ListNav;
-use super::marks::{MarkCache, marked_text};
+use super::marks::{MarkCache, marked_text, shifted};
 use super::repeater::RepeaterView;
 use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
@@ -4620,10 +4620,18 @@ impl TrafficView {
                             return;
                         }
                         // The URL's parts carry the highlight words,
-                        // matched once per row version (visible rows only).
+                        // matched once per row version (visible rows only);
+                        // the path's own marks (✎ ↻ ⇄) are the app's, never.
                         if (col == HOST_COL || col == PATH_COL) && !hl.is_empty() {
-                            let marks = cell_marks.get_or(hl, (s.id, s.seq, col), &text);
+                            let skip = if col == PATH_COL {
+                                path_marks(s).len()
+                            } else {
+                                0
+                            };
+                            let part = text.get(skip..).unwrap_or_default();
+                            let marks = cell_marks.get_or(hl, (s.id, s.seq, col), part);
                             if !marks.is_empty() {
+                                let marks = shifted(&marks, skip);
                                 let job = marked_text(ui, &text, &marks, hl, false);
                                 ui.add(Label::new(job).truncate());
                                 return;

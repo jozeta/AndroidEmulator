@@ -65,6 +65,15 @@ All notable changes to AndroidEmulator are listed here, newest first.
   `.terminal`, `.command`, `desktop.ini` and the rest of the folder download's list) is saved with
   `.txt` added, as files inside a downloaded folder already were. A name you type in the save
   dialog is kept as typed.
+- Fixed: Highlights marked and listed the app's own wording, such as the Findings heading "Secret or
+  personal data" for the word "secret". Now only text from the phone or its traffic is marked or
+  listed: in Findings the parameter, header, cookie and field names and a technology's version
+  (never the kind titles, advice, severities, the "Seen in the …" wording, rule ids or technology
+  names); in App analysis the APK's names and values (never the notes, labels, Yes and No, classes,
+  levels or details); in the Frida tab the run's package, methods, error and hosts (never the
+  labels); in a trace call's detail the API, arguments and return value (never the labels); in the
+  Flows path cell the path (never the ✎ ↻ ⇄ marks); and in the Raw view never "(no response)", the
+  binary body line or the cut mark.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 

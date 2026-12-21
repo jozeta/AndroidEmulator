@@ -205,10 +205,23 @@ pub fn tech_by_app(rows: &[TechRow], by_category: bool) -> Vec<TechApp> {
 }
 
 /// A row's technology in words: its name and the version when seen.
+#[cfg(test)]
 pub fn tech_label(r: &TechRow) -> String {
+    tech_label_parts(r).0
+}
+
+/// [`tech_label`] with the range of the version in it: the only part that
+/// came from the traffic (the name is from our own table).
+pub fn tech_label_parts(r: &TechRow) -> (String, Option<std::ops::Range<usize>>) {
     match &r.version {
-        Some(v) => sanitize_line(&format!("{} {v}", r.name), false),
-        None => r.name.to_owned(),
+        Some(v) => {
+            let name = sanitize_line(r.name, false);
+            let version = sanitize_line(v, false);
+            let start = name.len() + 1;
+            let part = (!version.is_empty()).then(|| start..start + version.len());
+            (format!("{name} {version}"), part)
+        }
+        None => (r.name.to_owned(), None),
     }
 }
 
@@ -342,7 +355,8 @@ pub struct FindingsView {
     tech: Vec<TechRow>,
     /// The Technologies table is sorted by category (else by host).
     tech_by_category: bool,
-    /// The highlight words the titles and details are marked with.
+    /// The highlight words that mark what came from the traffic (the
+    /// technologies' versions); the app's own titles and advice never are.
     pub highlighter: Arc<Highlighter>,
     marks: TextMarks,
 }
@@ -359,14 +373,16 @@ impl Default for FindingsView {
     }
 }
 
-/// `text` in `color`, its highlight words marked.
+/// `text` in `color`, the highlight words marked inside `parts` only (the
+/// ranges that came from the traffic).
 fn marked(
     ui: &Ui,
     (hl, marks): (&Highlighter, &mut TextMarks),
     text: &str,
+    parts: &[std::ops::Range<usize>],
     color: egui::Color32,
 ) -> egui::WidgetText {
-    let found = marks.of(hl, text);
+    let found = marks.of_parts(hl, text, parts);
     if found.is_empty() {
         return RichText::new(text).color(color).into();
     }
@@ -463,9 +479,13 @@ impl FindingsView {
                 for g in groups {
                     let severity = severity_text(g.lo, g.hi);
                     let font = egui::TextStyle::Body.resolve(ui.style());
-                    // The kind's title, its highlight words marked.
-                    let found = marks.of(hl, g.kind.title());
-                    let mut title = marked_job(g.kind.title(), &found, hl, &font, p.text);
+                    // The kind's title: the app's words, never marked.
+                    let mut title = egui::text::LayoutJob::default();
+                    title.append(
+                        g.kind.title(),
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), p.text),
+                    );
                     title.append(" · ", 0.0, egui::TextFormat::simple(font.clone(), p.muted));
                     title.append(
                         &severity,
@@ -481,7 +501,7 @@ impl FindingsView {
                         .id_salt(("finding-kind", id, g.kind.id()))
                         .default_open(true)
                         .show(ui, |ui| {
-                            let advice = marked(ui, (hl, &mut *marks), g.kind.advice(), p.muted);
+                            let advice = RichText::new(g.kind.advice()).color(p.muted);
                             ui.add(Label::new(advice).wrap());
                             for a in &g.apps {
                                 ui.horizontal(|ui| {
@@ -565,7 +585,10 @@ fn technologies_ui(
                                 )));
                             }
                             let text = ui.visuals().text_color();
-                            let label = marked(ui, (hl, &mut *marks), &tech_label(r), text);
+                            // Only the version came from the traffic.
+                            let (shown, version) = tech_label_parts(r);
+                            let parts = version.as_slice();
+                            let label = marked(ui, (hl, &mut *marks), &shown, parts, text);
                             ui.label(label).on_hover_text(r.evidence);
                             muted(ui, r.category.label().to_owned());
                             ui.end_row();
@@ -1114,5 +1137,220 @@ mod tests {
             ok && line.ends_with("Saved 1 of 3 flows (filtered)"),
             "{line}"
         );
+    }
+
+    // ---- Highlights: only text from the phone or its traffic ------------
+
+    use crate::panels::app_report::tests::{highlighter, marked_in};
+    use crate::panels::finding_explain::{FindingsMatcher, explain, show_explained};
+
+    /// Each piece drawn on a highlight background, with the whole text it
+    /// is part of.
+    fn marked_with_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, String)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, String)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let job = &t.galley.job;
+                    for sec in &job.sections {
+                        if sec.format.background != egui::Color32::TRANSPARENT {
+                            let piece = job
+                                .text
+                                .get(sec.byte_range.start.0..sec.byte_range.end.0)
+                                .unwrap_or("");
+                            out.push((job.text.clone(), piece.to_owned()));
+                        }
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        for s in shapes {
+            walk(&s.shape, &mut out);
+        }
+        out
+    }
+
+    /// The Findings view of device `d` drawn with `hl`: the texts drawn and
+    /// the pieces marked.
+    fn draw_view(
+        snap: &FindingsSnapshot,
+        rows: &[FlowSummary],
+        hl: &Arc<Highlighter>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut v = FindingsView {
+            highlighter: Arc::clone(hl),
+            ..FindingsView::default()
+        };
+        let (groups, with) = v.groups(snap, rows, 1, Some("d"), (0, &|_| true));
+        let ctx = egui::Context::default();
+        let (mut texts, mut marked) = (vec![], vec![]);
+        for _ in 0..2 {
+            let input = table::testing::input((1000.0, 1400.0), vec![]);
+            let mut every = false;
+            let mut o = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", &groups, with, 0, &mut every);
+            });
+            o.textures_delta.clear();
+            texts = o
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            marked = marked_in(&o.shapes);
+        }
+        (texts, marked)
+    }
+
+    /// What the Findings of device `d` list for `hl`'s first word.
+    fn listed(
+        snap: &FindingsSnapshot,
+        store: &FlowStore,
+        hl: &Highlighter,
+    ) -> Vec<aemu_core::MatchEntry> {
+        let mut m = FindingsMatcher::default();
+        let snap = Arc::new(snap.clone());
+        let mut list = None;
+        for _ in 0..100 {
+            list = m.step(Some(Arc::clone(&snap)), Some((store, snap.epoch)), "d", hl);
+            if list.is_some() {
+                break;
+            }
+        }
+        let list = list.expect("the pass ends");
+        let key = *hl.keys().first().expect("a word");
+        list.bucket(key, aemu_core::HighlightSource::Findings)
+            .map(|b| b.entries.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The explanations of `findings` drawn as the Overview draws them.
+    fn draw_explained(findings: &[Finding], hl: &Highlighter) -> Vec<(String, String)> {
+        let (shown, more) = explain(findings);
+        let mut marks = crate::panels::marks::TextMarks::default();
+        let ctx = egui::Context::default();
+        let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show_explained(ui, &shown, more, (hl, &mut marks));
+        });
+        o.textures_delta.clear();
+        marked_with_text(&o.shapes)
+    }
+
+    #[test]
+    fn findings_heading_is_never_highlighted() {
+        let f = fixture();
+        let hl = highlighter(&["secret"]);
+        let (texts, marked) = draw_view(&f.snap, &f.rows, &hl);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Secret or personal data")),
+            "{texts:?}"
+        );
+        assert!(marked.is_empty(), "{marked:?}");
+        // The secret is in a body: nothing from the traffic names the word.
+        let entries = listed(&f.snap, &f.store, &hl);
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+
+    #[test]
+    fn findings_marks_only_the_header_name() {
+        let mut f = fixture();
+        let id = f.rows.iter().find(|r| r.host == "a1.test").expect("a1").id;
+        let header = finding(
+            FindingKind::Secret,
+            "aws-access-key",
+            Where::Header("X-Secret-Token".into()),
+        );
+        f.snap.by_flow = HashMap::from([(id, vec![header.clone()])]);
+        let hl = highlighter(&["secret"]);
+        // The Findings view names no header: nothing marked there.
+        let (_, marked) = draw_view(&f.snap, &f.rows, &hl);
+        assert!(marked.is_empty(), "{marked:?}");
+        // The explanation marks the name only, never the title.
+        let marked = draw_explained(std::slice::from_ref(&header), &hl);
+        assert_eq!(
+            marked,
+            [(
+                "Seen in the response header X-Secret-Token (rule aws-access-key)".to_owned(),
+                "Secret".to_owned()
+            )],
+        );
+        // Listed once, for the name alone.
+        let entries = listed(&f.snap, &f.store, &hl);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let e = entries.first().expect("one");
+        assert_eq!(e.hits, 1, "only the name");
+        assert_eq!(e.snippet.shown(true).text, "X-Secret-Token");
+        assert_eq!(
+            e.target,
+            aemu_core::JumpTarget::Finding { epoch: 1, flow: id }
+        );
+    }
+
+    #[test]
+    fn explained_title_and_why_are_never_marked() {
+        let body = finding(FindingKind::Secret, "aws-access-key", Where::Body);
+        let cookie = finding(
+            FindingKind::CookieNoSecure,
+            "cookie-no-secure",
+            Where::Cookie("sid".into()),
+        );
+        // Words from the titles, the severities, the why, the fixed wording
+        // and the rule ids: none of them is the phone's.
+        let hl = highlighter(&[
+            "secret",
+            "personal",
+            "high",
+            "credential",
+            "seen",
+            "aws",
+            "cookie",
+            "low",
+            "response",
+            "rule",
+        ]);
+        let marked = draw_explained(&[body, cookie], &hl);
+        assert!(marked.is_empty(), "{marked:?}");
+        // The cookie's own name still is, and only it.
+        let named = finding(
+            FindingKind::CookieNoSecure,
+            "cookie-no-secure",
+            Where::Cookie("secret_cookie".into()),
+        );
+        let marked = draw_explained(&[named], &hl);
+        let pieces: Vec<&str> = marked.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(pieces, ["secret", "cookie"], "{marked:?}");
+    }
+
+    #[test]
+    fn technology_marks_only_its_version() {
+        let mut f = fixture();
+        let id = f.rows.iter().find(|r| r.host == "a1.test").expect("a1").id;
+        let nginx = tech("nginx", TechCategory::WebServer, Some("1.25.3"));
+        // The fixture's other findings (in a body or the URL) keep the view
+        // drawn and name no word from the traffic.
+        f.snap.tech = HashMap::from([(id, vec![nginx.clone()])]);
+        let hl = highlighter(&["nginx", "web", "server", "1.25"]);
+        let (texts, marked) = draw_view(&f.snap, &f.rows, &hl);
+        assert!(texts.iter().any(|t| t == "nginx 1.25.3"), "{texts:?}");
+        assert_eq!(marked, ["1.25"]);
+        let marked = draw_explained(std::slice::from_ref(&nginx), &hl);
+        let pieces: Vec<&str> = marked.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(pieces, ["1.25"], "{marked:?}");
+        // Only the version's word is listed.
+        for (word, n) in [("nginx", 0), ("server", 0), ("1.25", 1)] {
+            let one = highlighter(&[word]);
+            assert_eq!(listed(&f.snap, &f.store, &one).len(), n, "{word}");
+        }
+        // No version: nothing at all.
+        f.snap.tech = HashMap::from([(id, vec![tech("nginx", TechCategory::WebServer, None)])]);
+        let (_, marked) = draw_view(&f.snap, &f.rows, &hl);
+        assert!(marked.is_empty(), "{marked:?}");
+        assert!(listed(&f.snap, &f.store, &highlighter(&["nginx"])).is_empty());
     }
 }

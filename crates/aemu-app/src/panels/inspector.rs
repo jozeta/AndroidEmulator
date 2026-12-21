@@ -701,6 +701,10 @@ const GROW_THROTTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// the body page.
 type RawKey = (Option<FlowId>, u64, Side, Option<(BodyForm, usize)>);
 
+/// The Raw view as built: what from, its lines and colours, and the numbers
+/// of the lines that are the app's own words.
+type RawBuilt = (RawKey, Lines, Vec<Vec<Span>>, Vec<usize>);
+
 /// The view a line of highlight marks belongs to, with what its text was
 /// made from (a body's form and the bytes read), so a key names its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -721,12 +725,14 @@ struct LineMarks<'a> {
     hl: &'a aemu_core::Highlighter,
     cache: &'a mut MarkCache<LineKey>,
     base: (Option<FlowId>, u64, Side, Pane),
+    /// Lines that are the app's own words (a placeholder): never marked.
+    ours: &'a [usize],
 }
 
 impl LineMarks<'_> {
     /// The marks of line `i`, whose text is `text`.
     fn of(&mut self, i: usize, text: &str) -> Arc<[Mark]> {
-        if self.hl.is_empty() {
+        if self.hl.is_empty() || self.ours.contains(&i) {
             return Arc::from([]);
         }
         self.cache.get_or(self.hl, (self.base, i), text)
@@ -771,8 +777,9 @@ pub struct Inspector {
     preview: Preview,
     /// The side and form the preview was made for.
     preview_for: Option<(Side, BodyForm)>,
-    /// The Raw view's lines and colours, and what they were built from.
-    raw: Option<(RawKey, Lines, Vec<Vec<Span>>)>,
+    /// The Raw view's lines and colours, and what they were built from;
+    /// last, the lines that are the app's own words.
+    raw: Option<RawBuilt>,
     /// A decode was asked for and not answered.
     decoding: Option<Side>,
     /// What the last decode said, if it failed.
@@ -1049,6 +1056,7 @@ impl Inspector {
             hl: &self.highlighter,
             cache: &mut self.line_marks,
             base: (self.flow, self.seq, side, pane),
+            ours: &[],
         }
     }
 
@@ -1639,6 +1647,7 @@ impl Inspector {
                             b.side,
                             Pane::Body(b.form, b.bytes.len()),
                         ),
+                        ours: &[],
                     };
                     text_lines_marked(
                         ui,
@@ -1778,14 +1787,15 @@ impl Inspector {
             self.body.as_ref().map(|b| (b.form, b.bytes.len())),
         );
         if self.raw.as_ref().is_none_or(|(k, ..)| *k != key) {
-            let (lines, colors) = self.build_raw(d);
-            self.raw = Some((key, lines, colors));
+            let (lines, colors, ours) = self.build_raw(d);
+            self.raw = Some((key, lines, colors, ours));
         }
-        if let Some((_, lines, colors)) = &self.raw {
+        if let Some((_, lines, colors, ours)) = &self.raw {
             let words = LineMarks {
                 hl: &self.highlighter,
                 cache: &mut self.line_marks,
                 base: (key.0, key.1, key.2, Pane::Raw(key.3)),
+                ours,
             };
             text_lines_marked(
                 ui,
@@ -1800,8 +1810,10 @@ impl Inspector {
         }
     }
 
-    /// The Raw view of the side shown, built once per [`RawKey`].
-    fn build_raw(&mut self, d: &FlowDetail) -> (Lines, Vec<Vec<Span>>) {
+    /// The Raw view of the side shown, built once per [`RawKey`], with the
+    /// numbers of the lines that are the app's own words ("(no response)",
+    /// the binary body's size, the cut mark), never marked.
+    fn build_raw(&mut self, d: &FlowDetail) -> (Lines, Vec<Vec<Span>>, Vec<usize>) {
         #[cfg(test)]
         {
             self.work.raw_builds += 1;
@@ -1821,6 +1833,10 @@ impl Inspector {
                 &d.res_headers,
             ),
         };
+        let mut ours = Vec::new();
+        if self.side == Side::Response && s.status.is_none() {
+            ours.push(0);
+        }
         let mut text = first;
         for h in headers {
             text.push('\n');
@@ -1828,23 +1844,39 @@ impl Inspector {
             text.push_str(": ");
             text.push_str(&String::from_utf8_lossy(&h.value));
         }
+        // (text, language, whether the whole body is our placeholder,
+        // whether its last line is our cut mark)
         let body = self.body.as_ref().map(|b| {
             let head = &b.bytes[..b.bytes.len().min(RAW_BODY)];
             match &b.view {
                 BodyView::Binary { .. } | BodyView::Image | BodyView::Encoded { .. } => (
                     format!("[{} of binary body]", format_bytes(b.pager.total)),
                     None,
+                    true,
+                    false,
                 ),
                 view => {
                     let mut body = String::from_utf8_lossy(head).into_owned();
-                    if (b.bytes.len() as u64) < b.pager.total || b.bytes.len() > RAW_BODY {
+                    let cut = (b.bytes.len() as u64) < b.pager.total || b.bytes.len() > RAW_BODY;
+                    if cut {
                         body.push_str("\n[…]");
                     }
-                    (body, lang_of(view))
+                    (body, lang_of(view), false, cut)
                 }
             }
         });
-        raw_lines(&text, body.as_ref().map(|(t, l)| (t.as_str(), *l)))
+        let (lines, colors) = raw_lines(&text, body.as_ref().map(|(t, l, ..)| (t.as_str(), *l)));
+        if let Some((_, _, placeholder, cut)) = body {
+            // The body starts after the head's lines and the empty line.
+            let start = plain_body(&text).split('\n').count() + 1;
+            if placeholder {
+                ours.push(start);
+            }
+            if cut {
+                ours.push(lines.len().saturating_sub(1));
+            }
+        }
+        (lines, colors, ours)
     }
 }
 
@@ -5611,6 +5643,77 @@ mod tests {
                     .map(|(p, ..)| (text.clone(), p.clone()))
             })
             .collect()
+    }
+
+    #[test]
+    fn path_cell_marks_the_path_never_its_glyphs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time"),
+                device: "d".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "a.test".into(),
+                path: "/x".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Repeater,
+            },
+            vec![],
+        );
+        s.respond(id, 200, vec![]);
+        s.finish(id, FlowState::Complete);
+        let mut v = view(&s, 1);
+        v.set_highlighter(&crate::panels::app_report::tests::highlighter(&["↻", "x"]));
+        let marked: Vec<String> = yellow(&sections(&mut v))
+            .into_iter()
+            .filter(|(t, _)| t == "↻ /x")
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(marked, ["x"]);
+    }
+
+    #[test]
+    fn raw_view_never_marks_its_own_placeholders() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let hl = crate::panels::app_report::tests::highlighter(&["response", "binary", "body"]);
+        // No response: the Raw view's first line is ours.
+        let none = begin(&s, "a.test", vec![]);
+        s.finish(none, FlowState::Error("reset".into()));
+        // A binary body: the Raw view says so in its own words.
+        let bin = begin(&s, "b.test", vec![]);
+        s.respond(
+            bin,
+            200,
+            vec![h("Content-Type", "application/octet-stream")],
+        );
+        let mut sink = s.body_sink(bin, Side::Response);
+        sink.write(&[0, 1, 2, 3, 0xff, 0xfe]);
+        sink.close();
+        s.finish(bin, FlowState::Complete);
+        let mut v = view(&s, 1);
+        v.set_highlighter(&hl);
+        for row in 0..2 {
+            let shown = v.visible("d");
+            v.click_row(&shown, row, Modifiers::NONE);
+            v.inspector.pick_side(Side::Response);
+            v.inspector.tab = InspectTab::Body;
+            sections(&mut v);
+            v.inspector.tab = InspectTab::Raw;
+            let drawn = sections(&mut v);
+            assert!(
+                drawn
+                    .iter()
+                    .any(|(t, _)| t == "HTTP/1.1 (no response)" || t.ends_with("of binary body]")),
+                "{drawn:?}"
+            );
+            let marked = yellow(&drawn);
+            assert!(marked.is_empty(), "{marked:?}");
+        }
     }
 
     #[test]

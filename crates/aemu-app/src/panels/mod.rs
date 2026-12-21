@@ -4584,12 +4584,14 @@ mod tests {
             other
         }
 
+        /// A finding in a query parameter whose name (from the traffic)
+        /// holds the word "cleartext"; only that name is marked or listed.
         fn cleartext() -> Finding {
             Finding {
-                kind: FindingKind::Cleartext,
+                kind: FindingKind::TokenInUrl,
                 side: aemu_core::Side::Request,
-                at: Where::Url,
-                rule: "cleartext",
+                at: Where::Query("cleartext_token".into()),
+                rule: "token-in-url",
             }
         }
 
@@ -4650,7 +4652,7 @@ mod tests {
             texts(&mut t, "d");
             assert_eq!(listed_targets(&t, HighlightSource::Findings).len(), 1);
             assert_eq!(t.highlights_count("d"), 1);
-            // The Overview's finding title is marked.
+            // The Overview marks the parameter's name, never the title.
             let (shown, more) = finding_explain::explain(&[cleartext()]);
             let hl = Arc::clone(&t.highlighter);
             let mut marks = marks::TextMarks::default();
@@ -4660,7 +4662,7 @@ mod tests {
             });
             o.textures_delta.clear();
             let marked = app_report::tests::marked_in(&o.shapes);
-            assert_eq!(marked, ["Cleartext"], "{marked:?}");
+            assert_eq!(marked, ["cleartext"], "{marked:?}");
         }
 
         /// Lists the Findings until the pass that one call starts ends.
@@ -4841,6 +4843,64 @@ mod tests {
         }
 
         #[test]
+        fn frida_run_marks_and_lists_only_device_text() {
+            // The labels are the app's words.
+            let ours = ["hooked", "not found", "latest", "script error", "hosts"];
+            let mut t = Tools::default();
+            t.set_highlights(&state(ours.iter().map(|w| word(w)).collect(), 1));
+            let mut r = run_view(5, "com.example.app");
+            r.hooked = vec!["okhttp3.CertificatePinner.check".into()];
+            r.missing = vec!["TrustKit".into()];
+            t.frida.on_view(frida_view(vec![r]));
+            t.frida
+                .on_run(RunId(5), RunUpdate::ScriptError("boom refused".into()));
+            t.frida.on_run(
+                RunId(5),
+                RunUpdate::Hit {
+                    what: "okhttp".into(),
+                    host: Some("pinned.example".into()),
+                },
+            );
+            let listed = |t: &Tools, w: &str| -> usize {
+                t.own_matches()
+                    .iter()
+                    .filter_map(|l| l.bucket(word(w).key(), HighlightSource::Frida))
+                    .map(|b| b.entries.len())
+                    .sum()
+            };
+            for w in ours {
+                assert_eq!(listed(&t, w), 0, "{w}");
+            }
+            let to = JumpTarget::FridaRun { run: RunId(5) };
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            let draw = |t: &mut Tools| {
+                let ctx = egui::Context::default();
+                let mut marked = vec![];
+                for _ in 0..2 {
+                    let input = crate::panels::table::testing::input((440.0, 1400.0), vec![]);
+                    let mut o = ctx.run_ui(input, |ui| {
+                        t.ui(ui, "d", DeviceKind::Research, 1.0, &mut vec![]);
+                    });
+                    o.textures_delta.clear();
+                    marked = app_report::tests::marked_in(&o.shapes);
+                }
+                marked
+            };
+            let marked = draw(&mut t);
+            assert!(marked.is_empty(), "{marked:?}");
+            // What the run reported from the device (the methods hooked and
+            // missing, the error, the host): marked and listed.
+            let device = ["pinner", "trustkit", "boom", "pinned"];
+            t.set_highlights(&state(device.iter().map(|w| word(w)).collect(), 2));
+            for w in device {
+                assert_eq!(listed(&t, w), 1, "{w}");
+            }
+            let mut marked = draw(&mut t);
+            marked.sort();
+            assert_eq!(marked, ["Pinner", "TrustKit", "boom", "pinned"]);
+        }
+
+        #[test]
         fn frida_run_matches_stay_gone_after_a_stop_and_the_oldest_go() {
             let mut t = Tools::default();
             t.set_highlights(&state(vec![word("cleartext")], 1));
@@ -4889,6 +4949,14 @@ mod tests {
             assert_eq!(runs, cap);
         }
 
+        /// The test report with "cleartext" in its manifest's text (the
+        /// APK's own words; the grid's labels are the app's and never listed).
+        fn cleartext_report() -> aemu_core::AppReport {
+            let mut r = app_report::tests::report();
+            r.manifest_text = "<application android:usesCleartextTraffic=\"true\"/>".into();
+            r
+        }
+
         #[test]
         fn app_report_lists_keep_the_recently_viewed_apps() {
             let mut t = Tools::default();
@@ -4902,7 +4970,7 @@ mod tests {
                 t.apply(ToolUpdate::AppReport {
                     id,
                     package: Some(package.into()),
-                    report: Arc::new(app_report::tests::report()),
+                    report: Arc::new(cleartext_report()),
                 });
                 t.relist_report();
             };
@@ -5052,10 +5120,11 @@ mod tests {
             t.apply(ToolUpdate::AppReport {
                 id,
                 package: Some("com.example.app".into()),
-                report: Arc::new(app_report::tests::report()),
+                report: Arc::new(cleartext_report()),
             });
             texts(&mut t, "d");
-            // "Cleartext HTTP (manifest)" is in the Manifest section.
+            // The manifest's `usesCleartextTraffic` is in the Manifest
+            // section (its "Cleartext HTTP (manifest)" label is the app's).
             let manifest = JumpTarget::AppReport {
                 package: "com.example.app".into(),
                 section: aemu_core::ReportSection::Manifest,
@@ -5071,7 +5140,7 @@ mod tests {
                     .any(|s| s == highlights::APP_ANALYSIS_WHEN)
             );
             // A new report of the same app replaces its entries.
-            let mut r = app_report::tests::report();
+            let mut r = cleartext_report();
             r.permissions[0].name = "com.example.CLEARTEXT_OK".into();
             let id = ask(&mut t);
             t.apply(ToolUpdate::AppReport {

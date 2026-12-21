@@ -364,27 +364,59 @@ fn args_line(e: &TraceEvent, max: usize) -> String {
     plain(&e.args.join(", "), max)
 }
 
-/// The call as plain text, one field per line (for the detail box).
+/// The call as plain text, one field per line (the detail box's text, as
+/// [`detail_marks`] gives it).
+#[cfg(test)]
 pub fn detail_text(e: &TraceEvent) -> String {
-    let mut out = vec![
-        format!("Time: {}", clock(e.at_ms)),
-        format!("Preset: {}", e.preset.label()),
-        format!("API: {}", plain(&e.api, DETAIL_CHARS)),
-    ];
+    detail_parts(e).0
+}
+
+/// [`detail_text`] with the ranges of what the device recorded (the API,
+/// each argument, the return value); the labels, the time, the preset, the
+/// thread and "none" are the app's.
+fn detail_parts(e: &TraceEvent) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut parts = Vec::new();
+    let mut line = |text: &mut String, label: &str, value: &str, device: bool| {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(label);
+        if device && !value.is_empty() {
+            parts.push(text.len()..text.len() + value.len());
+        }
+        text.push_str(value);
+    };
+    line(&mut text, "Time: ", &clock(e.at_ms), false);
+    line(&mut text, "Preset: ", e.preset.label(), false);
+    line(&mut text, "API: ", &plain(&e.api, DETAIL_CHARS), true);
     if let Some(t) = e.thread {
-        out.push(format!("Thread: {t}"));
+        line(&mut text, "Thread: ", &t.to_string(), false);
     }
     if e.args.is_empty() {
-        out.push("Arguments: none".to_owned());
+        line(&mut text, "Arguments: none", "", false);
     }
     for (i, a) in e.args.iter().enumerate() {
-        out.push(format!("Argument {}: {}", i + 1, plain(a, DETAIL_CHARS)));
+        let label = format!("Argument {}: ", i + 1);
+        line(&mut text, &label, &plain(a, DETAIL_CHARS), true);
     }
     match &e.ret {
-        Some(r) => out.push(format!("Return: {}", plain(r, DETAIL_CHARS))),
-        None => out.push("Return: none".to_owned()),
+        Some(r) => line(&mut text, "Return: ", &plain(r, DETAIL_CHARS), true),
+        None => line(&mut text, "Return: none", "", false),
     }
-    out.join("\n")
+    (text, parts)
+}
+
+/// The detail text of `e` and its highlight marks: only what the device
+/// recorded is marked, never the labels around it.
+pub fn detail_marks(
+    e: &TraceEvent,
+    hl: &Highlighter,
+    marks: &mut TextMarks,
+) -> (String, Vec<aemu_core::Mark>) {
+    let (text, parts) = detail_parts(e);
+    let found = marks.of_parts(hl, &text, &parts);
+    (text, found)
 }
 
 const COLUMNS: [Col<'static>; 5] = [
@@ -609,12 +641,11 @@ impl TraceView {
         self.table(ui, id, (rest - detail - framing).max(TABLE_MIN));
         if let Some(e) = selected {
             ui.add_space(4.0);
-            let text = detail_text(&e);
             let hl = self
                 .hl
                 .clone()
                 .unwrap_or_else(|| Arc::new(Highlighter::empty()));
-            let marks = self.marks.of(&hl, &text);
+            let (text, marks) = detail_marks(&e, &hl, &mut self.marks);
             crate::dialogs::text_box_marked(ui, &text, "frida-trace-detail", detail, (&hl, &marks));
         }
     }
@@ -1508,5 +1539,31 @@ mod tests {
             .take_while(|_| m.step(&src, "d", &hl, &mut list).0 < 5)
             .count();
         assert_eq!(tries, MAX_EMPTY_READS - 1);
+    }
+
+    #[test]
+    fn detail_marks_the_call_never_its_labels() {
+        let hl = words(
+            &[
+                "time", "preset", "network", "thread", "argument", "return", "none", "api",
+                "needle", "a.b",
+            ],
+            1,
+        );
+        let mut marks = TextMarks::default();
+        let pieces = |e: &TraceEvent, marks: &mut TextMarks| -> Vec<String> {
+            let (text, found) = detail_marks(e, &hl, marks);
+            assert_eq!(text, detail_text(e));
+            let mut pieces: Vec<String> = found
+                .iter()
+                .filter_map(|m| text.get(m.range.clone()).map(str::to_owned))
+                .collect();
+            pieces.sort();
+            pieces
+        };
+        let e = call("a.B.m0", &["a needle"], None);
+        assert_eq!(pieces(&e, &mut marks), ["a.B", "needle"]);
+        let e = call("a.B.m0", &[], Some("needle returned"));
+        assert_eq!(pieces(&e, &mut marks), ["a.B", "needle", "return"]);
     }
 }

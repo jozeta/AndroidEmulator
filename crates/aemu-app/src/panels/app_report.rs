@@ -544,33 +544,50 @@ fn package_rows(r: &AppReport) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The report's text per section for the highlight words: every line the
-/// section shows, cleaned as it is shown, one text per section (at most
-/// the matcher's 1 MiB).
+/// The manifest grid's rows whose value is the APK's own text (a name, a
+/// version, an SDK level, a path); the others are the app's words (Yes and
+/// No, its verdicts and counts).
+const APK_MANIFEST_ROWS: [&str; 7] = [
+    "Package",
+    "Version",
+    "Min SDK",
+    "Target SDK",
+    "Compile SDK",
+    "Shared user ID",
+    "Network security config",
+];
+/// The package grid's rows whose value is the APK's own text.
+const APK_PACKAGE_ROWS: [&str; 1] = ["Native ABIs"];
+
+/// Whether a grid row's `value` is the APK's own text (`rows` names the
+/// rows that hold such values; a dash or "none" is the app's).
+fn from_apk(rows: &[&str], label: &str, value: &str) -> bool {
+    rows.contains(&label) && value != DASH && value != "none"
+}
+
+/// The report's text per section for the highlight words: only what came
+/// from the APK, cleaned as it is shown (the APK's values in the grids, the
+/// manifest's lines, the permission, component and file names), never the
+/// app's labels, notes, classes, levels or details; one text per section
+/// (at most the matcher's 1 MiB).
 pub fn section_texts(r: &AppReport) -> [(ReportSection, String); REPORT_SECTIONS] {
     let mut manifest: Vec<String> = manifest_rows(r)
         .into_iter()
-        .map(|(label, value)| format!("{label}: {value}"))
+        .filter(|(label, value)| from_apk(&APK_MANIFEST_ROWS, label, value))
+        .map(|(_, value)| value)
         .collect();
-    manifest.extend(ordered_notes(r).into_iter().map(note_text));
     manifest.extend(manifest_lines(&r.manifest_text).0);
-    let permissions = r
-        .permissions
+    let permissions = r.permissions.iter().map(|p| clean(&p.name, NAME_LIMIT));
+    let exported = r
+        .exported
         .iter()
-        .map(|p| format!("{} · {}", clean(&p.name, NAME_LIMIT), permission_detail(p)));
-    let exported = r.exported.iter().map(|c| {
-        let mut line = clean(&c.component.name, NAME_LIMIT);
-        for m in component_marks(c) {
-            line.push_str(&format!(" · {m}"));
-        }
-        format!("{line} · {}", component_detail(c))
-    });
+        .map(|c| clean(&c.component.name, NAME_LIMIT));
     let p = &r.package;
     let mut package: Vec<String> = package_rows(r)
         .into_iter()
-        .map(|(label, value)| format!("{label}: {value}"))
+        .filter(|(label, value)| from_apk(&APK_PACKAGE_ROWS, label, value))
+        .map(|(_, value)| value)
         .collect();
-    package.extend(p.oddities.iter().map(|o| clean(o, NOTE_LIMIT)));
     package.extend(p.largest.iter().map(|e| clean(&e.name, NAME_LIMIT)));
     [
         (ReportSection::Manifest, joined(manifest)),
@@ -725,7 +742,11 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         .show(ui, |ui| {
             for (label, value) in manifest_rows(r) {
                 muted(ui, label);
-                let value = marked(ui, (&view.hl, &mut view.marks), &value, None);
+                let value = if from_apk(&APK_MANIFEST_ROWS, label, &value) {
+                    marked(ui, (&view.hl, &mut view.marks), &value, None)
+                } else {
+                    RichText::new(value).into()
+                };
                 ui.add(Label::new(value).wrap());
                 ui.end_row();
             }
@@ -748,7 +769,8 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
                         NoteLevel::Warn => p.warn_text,
                         NoteLevel::Info => p.muted,
                     };
-                    let text = marked(ui, (&view.hl, &mut view.marks), &note_text(n), Some(color));
+                    // Notes are the app's words: never marked.
+                    let text = RichText::new(note_text(n)).color(color);
                     ui.add(Label::new(text).wrap());
                 }
             });
@@ -980,7 +1002,11 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         .show(ui, |ui| {
             for (label, value) in package_rows(r) {
                 muted(ui, label);
-                let value = marked(ui, (&view.hl, &mut view.marks), &value, None);
+                let value = if from_apk(&APK_PACKAGE_ROWS, label, &value) {
+                    marked(ui, (&view.hl, &mut view.marks), &value, None)
+                } else {
+                    RichText::new(value).into()
+                };
                 ui.add(Label::new(value).wrap());
                 ui.end_row();
             }
@@ -993,13 +1019,9 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
         );
     }
     for o in &p.oddities {
+        // An oddity is the app's note about the APK: never marked.
         let muted_color = palette_of(ui).muted;
-        let text = marked(
-            ui,
-            (&view.hl, &mut view.marks),
-            &clean(o, NOTE_LIMIT),
-            Some(muted_color),
-        );
+        let text = RichText::new(clean(o, NOTE_LIMIT)).color(muted_color);
         ui.add(Label::new(text).wrap());
     }
     for (n, s) in r.splits.iter().enumerate() {
@@ -1130,8 +1152,9 @@ fn info_row(
         );
     }
     let width = (rect.width() - 2.0 * ROW_PAD).max(20.0);
-    // The name and the detail carry the highlight words (matched once per
-    // text); the marks in words never do.
+    // The name (the APK's) carries the highlight words (matched once per
+    // text); the marks in words and the detail line (the app's words: a
+    // class, a level, how it is exported, sizes) never do.
     let mut cut_marked =
         |text: String, font: TextStyle, color: egui::Color32, w: f32, mark: bool| {
             let found = if mark {
@@ -1179,7 +1202,7 @@ fn info_row(
             TextStyle::Small,
             p.muted,
             right - x,
-            true,
+            false,
         );
         paint.galley(egui::pos2(x, y), g, p.muted);
     }
@@ -1776,7 +1799,8 @@ pub(crate) mod tests {
             "{texts:?}"
         );
         assert!(marked.iter().any(|m| m == "RECORD_AUDIO"), "{marked:?}");
-        assert!(marked.iter().any(|m| m == "Debuggable"), "{marked:?}");
+        // The note "Debuggable" is the app's own wording: never marked.
+        assert!(!marked.iter().any(|m| m == "Debuggable"), "{marked:?}");
         assert!(view.pending_section.is_none(), "the jump is taken once");
         // Each section's text is what it shows, one text per section.
         let texts = section_texts(&report());
@@ -1792,6 +1816,63 @@ pub(crate) mod tests {
         );
         assert!(texts[1].1.contains("android.permission.RECORD_AUDIO"));
         assert!(texts[2].1.contains("com.example.app.Main"));
+    }
+
+    #[test]
+    fn report_marks_and_lists_only_apk_text() {
+        let mut r = report();
+        r.package.oddities = vec!["An entry name with odd characters".into()];
+        let draw = |words: &[&str]| -> Vec<String> {
+            let mut view = ReportView::for_app("d", "com.example.app");
+            view.set_highlighter(&highlighter(words));
+            let ctx = egui::Context::default();
+            let mut marked = vec![];
+            let tall = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(700.0, 4000.0),
+                )),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let mut o = ctx.run_ui(tall.clone(), |ui| {
+                    manifest_section(ui, &mut view, &r);
+                    permissions_section(ui, &mut view, &r);
+                    components_section(ui, &mut view, &r);
+                    package_section(ui, &mut view, &r);
+                });
+                o.textures_delta.clear();
+                marked = marked_in(&o.shapes);
+            }
+            marked
+        };
+        // The app's words: labels, notes, classes and levels, the kind and
+        // how a component is exported, Yes and No, sizes, oddity notes.
+        let ours = [
+            "debuggable",
+            "warning",
+            "dangerous",
+            "level",
+            "normal",
+            "activity",
+            "implicit",
+            "permission none",
+            "yes",
+            "compressed",
+            "odd characters",
+        ];
+        let marked = draw(&ours);
+        assert!(marked.is_empty(), "{marked:?}");
+        for (section, text) in section_texts(&r) {
+            let text = text.to_lowercase();
+            for w in ours {
+                assert!(!text.contains(w), "{section:?} lists {w}: {text}");
+            }
+        }
+        // The APK's own text still is: names, the version, the ABI.
+        let mut marked = draw(&["camera", "main", "1.2", "arm64", "classes"]);
+        marked.sort();
+        assert_eq!(marked, ["1.2", "CAMERA", "Main", "arm64", "classes"]);
     }
 
     #[test]

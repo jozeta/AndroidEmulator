@@ -12,6 +12,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, TextStyle, Ui, WidgetText};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Entries a [`MarkCache`] keeps; the oldest are dropped past this.
@@ -240,6 +241,32 @@ impl TextMarks {
         let marks = self.of(hl, text);
         marked_text(ui, text, &marks, hl, mono)
     }
+
+    /// The marks of `text` inside `parts` only (byte ranges of `text`, in
+    /// order and apart): each part is matched on its own, so the text
+    /// around it (the app's own wording) is never marked, and a match
+    /// never runs from a part into it.
+    pub fn of_parts(&mut self, hl: &Highlighter, text: &str, parts: &[Range<usize>]) -> Vec<Mark> {
+        let mut out = Vec::new();
+        for r in parts {
+            if let Some(part) = text.get(r.clone()) {
+                out.extend(shifted(&self.of(hl, part), r.start));
+            }
+        }
+        out
+    }
+}
+
+/// `marks` of a part of a text, as marks of the whole text where the part
+/// starts at byte `by`.
+pub fn shifted(marks: &[Mark], by: usize) -> Vec<Mark> {
+    marks
+        .iter()
+        .map(|m| Mark {
+            range: m.range.start.saturating_add(by)..m.range.end.saturating_add(by),
+            word: m.word,
+        })
+        .collect()
 }
 
 #[cfg(test)]

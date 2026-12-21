@@ -290,17 +290,51 @@ fn state_text(s: &FridaRunState) -> String {
     }
 }
 
-/// A device list (hooked or missing) as one plain line.
-fn list_text(items: &[String]) -> String {
-    let mut shown: Vec<String> = items
-        .iter()
-        .take(LIST_SHOWN)
-        .map(|s| plain(s, NAME_CHARS))
-        .collect();
-    if items.len() > LIST_SHOWN {
-        shown.push(format!("… {} more", items.len() - LIST_SHOWN));
+/// One line of a run's row or details: its text, and the ranges of it that
+/// came from the device (the only ones the highlight words mark or list;
+/// the labels and "… N more" are the app's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunLine {
+    text: String,
+    device: Vec<std::ops::Range<usize>>,
+}
+
+impl RunLine {
+    /// `label`, then `items` (plain already) joined by ", ", and
+    /// "… N more" when `total` is more than were given.
+    fn new(label: &str, items: &[String], total: usize) -> RunLine {
+        let mut text = label.to_owned();
+        let mut device = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            if !item.is_empty() {
+                device.push(text.len()..text.len() + item.len());
+            }
+            text.push_str(item);
+        }
+        if total > items.len() {
+            text.push_str(&format!(", … {} more", total - items.len()));
+        }
+        RunLine { text, device }
     }
-    shown.join(", ")
+
+    /// A device list (hooked or missing) after `label`: at most
+    /// `LIST_SHOWN` items, made plain.
+    fn list(label: &str, items: &[String]) -> RunLine {
+        let shown: Vec<String> = items
+            .iter()
+            .take(LIST_SHOWN)
+            .map(|s| plain(s, NAME_CHARS))
+            .collect();
+        RunLine::new(label, &shown, items.len())
+    }
+
+    /// The device's text of the line, one part per line.
+    fn device_text(&self) -> impl Iterator<Item = &str> {
+        self.device.iter().filter_map(|r| self.text.get(r.clone()))
+    }
 }
 
 /// The server's health as one line.
@@ -407,22 +441,35 @@ impl FridaTab {
 
     /// The texts of a run's row and details, as the tab shows them: the
     /// package, the hooked and missing lists, the latest script error and
-    /// the hosts whose pinning was bypassed.
-    fn run_lines(&self, r: &RunView) -> Vec<String> {
-        let mut lines = vec![plain(&r.package, NAME_CHARS)];
+    /// the hosts whose pinning was bypassed (each with the device's part).
+    fn run_lines(&self, r: &RunView) -> Vec<RunLine> {
+        let package = plain(&r.package, NAME_CHARS);
+        let mut lines = vec![RunLine::new("", std::slice::from_ref(&package), 1)];
         if !r.hooked.is_empty() {
-            lines.push(format!("Hooked: {}", list_text(&r.hooked)));
+            lines.push(RunLine::list("Hooked: ", &r.hooked));
         }
         if !r.missing.is_empty() {
-            lines.push(format!("Not found: {}", list_text(&r.missing)));
+            lines.push(RunLine::list("Not found: ", &r.missing));
         }
         if let Some(e) = self.last_error.get(&r.run.0) {
-            lines.push(format!("Latest script error: {e}"));
+            lines.push(RunLine::new(
+                "Latest script error: ",
+                std::slice::from_ref(e),
+                1,
+            ));
         }
         if let Some(hosts) = self.hit_hosts.get(&r.run.0).filter(|h| !h.is_empty()) {
-            lines.push(format!("Hosts: {}", hosts.join(", ")));
+            lines.push(RunLine::new("Hosts: ", hosts, hosts.len()));
         }
         lines
+    }
+
+    /// What a run's matches are listed from: only the device's parts of its
+    /// lines, one per line.
+    fn run_text(&self, r: &RunView) -> String {
+        let lines = self.run_lines(r);
+        let parts: Vec<&str> = lines.iter().flat_map(RunLine::device_text).collect();
+        parts.join("\n")
     }
 
     /// Lists the runs whose texts changed (each run's matches replace its
@@ -443,7 +490,7 @@ impl FridaTab {
             self.matches.touch(&r.run.0);
         }
         for r in &runs {
-            let text = self.run_lines(r).join("\n");
+            let text = self.run_text(r);
             if self
                 .listed_texts
                 .get(&r.run.0)
@@ -1001,7 +1048,7 @@ impl FridaTab {
                 FridaRunState::Ended(_) => p.muted,
             };
             widgets::status_dot(ui, dot);
-            let package = lines.first().map_or("", String::as_str);
+            let package = lines.first().map_or("", |l| l.text.as_str());
             let marks = self.marks.of(&hl, package);
             let label = if marks.is_empty() {
                 RichText::new(package).strong().into()
@@ -1064,11 +1111,12 @@ impl FridaTab {
             }
         });
         if open && has_details {
-            // Hooked, not found, the latest error and the hosts, each with
-            // its highlight words marked.
+            // Hooked, not found, the latest error and the hosts, the
+            // device's part of each with its highlight words marked.
             ui.indent(("frida-run", r.run.0), |ui| {
                 for line in lines.iter().skip(1) {
-                    let text = self.marks.text(ui, &hl, line, false);
+                    let marks = self.marks.of_parts(&hl, &line.text, &line.device);
+                    let text = super::marks::marked_text(ui, &line.text, &marks, &hl, false);
                     ui.add(Label::new(text).wrap());
                 }
             });
