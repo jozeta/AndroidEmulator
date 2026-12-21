@@ -45,6 +45,14 @@ pub const MAX_FIELD_TEXT: usize = 4096;
 pub const MAX_PROVIDER_PATH: usize = 512;
 /// The longest component class name taken from a form.
 pub const MAX_COMPONENT_NAME: usize = 1024;
+/// The longest device command line, counted as it can grow on its way: the
+/// quoted line's bytes plus one for every `"` and `\` (Windows escapes them
+/// again on adb's command line). Windows' 32 767-character command line is
+/// the binding limit (Linux takes 128 KiB in one argument), so this leaves
+/// room for adb's path and its `-P <port> -s <serial> shell` framing.
+pub const MAX_LAUNCH_LINE: usize = 30_000;
+/// Why a command over [`MAX_LAUNCH_LINE`] is refused.
+pub const COMMAND_TOO_LONG: &str = "is too long; shorten the fields";
 
 /// Shown with every launch on a Research device.
 pub const NOTE_SHELL_USER: &str = "Runs as the shell user (uid 2000) through su, never as root. If su can't switch, nothing runs.";
@@ -63,6 +71,8 @@ const SHELL_USER_TOKEN: &str = "aemu-launch-shell-user";
 /// its stderr on stdout, so the token is always the first line it writes.
 const SHELL_GUARD: &str =
     "[ \"$(id -u)\" = 2000 ] || exit 125; echo aemu-launch-shell-user; exec \"$@\" 2>&1";
+/// The guard's exit code when the uid isn't the shell user's.
+const GUARD_REFUSED: i32 = 125;
 /// `$0` of the guard script.
 const GUARD_NAME: &str = "aemu-launch";
 /// How long to wait for the exit code after the output has ended.
@@ -287,6 +297,11 @@ pub fn launch_argv(
         }
         LaunchAction::OpenLink => open_link_args(spec, &mut argv)?,
         LaunchAction::QueryProvider => query_args(spec, target, &mut argv)?,
+    }
+    let line = preview_line(&argv);
+    let grown = line.len() + line.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
+    if grown > MAX_LAUNCH_LINE {
+        return Err(refuse("Command", COMMAND_TOO_LONG));
     }
     Ok(argv)
 }
@@ -649,18 +664,37 @@ pub(crate) async fn run_launch(
         stream.kill().await;
     }
     if !switched {
-        // Nothing ran: su failed or the guard saw another uid. (If su didn't
-        // answer in time, the guard never printed, so the command didn't
-        // start either.)
-        let mut details = out.text;
-        details.truncate(floor_char_boundary(&details, REFUSAL_DETAILS));
-        return Err(uerr(
-            "The command wasn't run",
+        // The guard never printed, so the command never started. Only su's
+        // own failure (its message, or the guard's exit 125 for another uid)
+        // is blamed on su; adb's errors and a time limit say what they are.
+        let exit = if timed_out {
+            None
+        } else {
+            tokio::time::timeout(EXIT_WAIT, stream.exit_code())
+                .await
+                .ok()
+                .flatten()
+        };
+        let su_said = out
+            .text
+            .lines()
+            .any(|l| l.starts_with("su:") || l.contains(" su: "));
+        let why = if timed_out {
+            format!(
+                "The device didn't start the command in time ({} s). Nothing was run.",
+                timeout.as_secs()
+            )
+        } else if exit == Some(GUARD_REFUSED) || su_said {
             format!(
                 "su couldn't switch to the shell user ({SHELL_UID}) on this device. Nothing was run, and nothing here is ever run as root."
-            ),
-            details,
-        ));
+            )
+        } else {
+            "The command didn't start as the shell user (see the details). Nothing was run."
+                .to_owned()
+        };
+        let mut details = out.text;
+        details.truncate(floor_char_boundary(&details, REFUSAL_DETAILS));
+        return Err(uerr("The command wasn't run", why, details));
     }
     let exit = if timed_out {
         out.note(NOTE_TIMED_OUT);
@@ -1422,12 +1456,12 @@ mod tests {
             true,
         )
         .unwrap();
-        for body in [
-            "echo 'su: uid 2000 not allowed to su' >&2; exit 1",
+        for (body, blames_su) in [
+            ("echo 'su: uid 2000 not allowed to su' >&2; exit 1", true),
             // The guard saw another uid: it exits without the token.
-            "exit 125",
+            ("exit 125", true),
             // The token not as its own line doesn't count.
-            "echo 'x aemu-launch-shell-user'; exit 0",
+            ("echo 'x aemu-launch-shell-user'; exit 0", false),
         ] {
             let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), body);
             let adb = Adb::new(bin, 5137, vec![]);
@@ -1435,7 +1469,97 @@ mod tests {
                 .await
                 .expect_err(body);
             assert!(err.next_step.contains("Nothing was run"), "{err:?}");
+            assert_eq!(
+                err.next_step.contains("su couldn't switch"),
+                blames_su,
+                "{body}: {err:?}"
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adb_error_is_not_blamed_on_su() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = launch_argv(
+            &spec(LaunchAction::StartActivity, "com.example.app.Main"),
+            &report(),
+            true,
+        )
+        .unwrap();
+        let (bin, _) =
+            aemu_testkit::scripts::fake_adb(dir.path(), "echo 'error: device offline' >&2; exit 1");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let err = run_launch(&adb, "emulator-5554", &a, true, LAUNCH_TIMEOUT)
+            .await
+            .expect_err("refused");
+        assert!(!err.next_step.contains("su "), "{err:?}");
+        assert!(err.next_step.contains("Nothing was run"), "{err:?}");
+        assert!(err.details.contains("device offline"), "{err:?}");
+        // A time limit before the command started says so.
+        let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), "exec sleep 600");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let err = run_launch(&adb, "emulator-5554", &a, true, Duration::from_millis(800))
+            .await
+            .expect_err("refused");
+        assert!(!err.next_step.contains("su "), "{err:?}");
+        assert!(err.next_step.contains("in time"), "{err:?}");
+        // adb that can't start at all is its own error too.
+        let gone = Adb::new(dir.path().join("no-such-adb"), 5137, vec![]);
+        let err = run_launch(&gone, "emulator-5554", &a, true, LAUNCH_TIMEOUT)
+            .await
+            .expect_err("refused");
+        assert!(!err.next_step.contains("su "), "{err:?}");
+    }
+
+    #[test]
+    fn overlong_command_is_refused_before_running() {
+        let long = |n: usize, c: char| {
+            let mut s = spec(LaunchAction::SendBroadcast, "com.example.app.Rx");
+            s.extras = (0..n)
+                .map(|i| {
+                    extra(
+                        &format!("k{i}"),
+                        ExtraType::String,
+                        &c.to_string().repeat(4000),
+                    )
+                })
+                .collect();
+            s
+        };
+        // 7 plain 4000-byte values fit; 8 don't.
+        assert!(launch_argv(&long(7, 'a'), &report(), true).is_ok());
+        let over = launch_argv(&long(8, 'a'), &report(), false);
+        assert_eq!(
+            over,
+            Err(LaunchError::Field {
+                field: "Command",
+                why: COMMAND_TOO_LONG
+            })
+        );
+        // Quotes count as what the line becomes: `'` is 4 bytes on the
+        // device line, `"` is escaped again on Windows.
+        assert!(launch_argv(&long(1, '\''), &report(), false).is_ok());
+        assert_eq!(
+            field(launch_argv(&long(2, '\''), &report(), false)),
+            "Command"
+        );
+        assert_eq!(
+            field(launch_argv(&long(4, '"'), &report(), false)),
+            "Command"
+        );
+        // Within the cap whatever the fields, at the largest each allows.
+        let mut s = spec(LaunchAction::SendBroadcast, "com.example.app.Rx");
+        s.extras = (0..MAX_EXTRAS)
+            .map(|i| {
+                extra(
+                    &format!("k{i}"),
+                    ExtraType::String,
+                    &"'".repeat(MAX_FIELD_TEXT),
+                )
+            })
+            .collect();
+        assert_eq!(field(launch_argv(&s, &report(), true)), "Command");
     }
 
     #[cfg(unix)]

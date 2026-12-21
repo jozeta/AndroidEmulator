@@ -203,10 +203,10 @@ pub use intruder::{
 };
 pub use intruder::{COUNT_CHANGED, FILE_CHANGED};
 pub use launcher::{
-    Extra, ExtraType, LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec, LaunchText,
-    MAX_CATEGORIES, MAX_COMPONENT_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT, MAX_INTENT_NAME,
-    MAX_LAUNCH_OUTPUT, MAX_PROVIDER_PATH, NOTE_SENT_AS_TYPED, NOTE_SHELL_USER, NOTE_TIMED_OUT,
-    ProviderQuery, launch_argv, preview_line,
+    COMMAND_TOO_LONG, Extra, ExtraType, LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec,
+    LaunchText, MAX_CATEGORIES, MAX_COMPONENT_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT,
+    MAX_INTENT_NAME, MAX_LAUNCH_LINE, MAX_LAUNCH_OUTPUT, MAX_PROVIDER_PATH, NOTE_SENT_AS_TYPED,
+    NOTE_SHELL_USER, NOTE_TIMED_OUT, ProviderQuery, launch_argv, preview_line,
 };
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
