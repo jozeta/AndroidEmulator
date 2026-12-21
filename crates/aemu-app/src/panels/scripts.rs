@@ -2,9 +2,9 @@
 //! scripts, a plain monospace editor with an explicit Save, and Run.
 //!
 //! - **Run saves first, then asks.** Run sends the editor's text to the
-//!   store (Save, or Create for a new script) and waits for the store's
-//!   list to show the script with the SHA-256 of exactly that text. Only
-//!   then the consent dialog opens: it names the script and the app, says
+//!   store (Save, or Create for a new script) with this pane's own request
+//!   number and waits for the store's answer to that number with the
+//!   SHA-256 of exactly that text. Only then the consent dialog opens: it names the script and the app, says
 //!   that it runs as root, and shows that hash. "Run as root" sends
 //!   `FridaCommand::RunScript` with the hash, which the core checks against
 //!   the saved file; Cancel sends nothing. Every run asks again: nothing
@@ -25,6 +25,7 @@ use aemu_core::{
 };
 use egui::{Id, Label, Modal, RichText, ScrollArea, TextEdit, Ui};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SAVE_LABEL: &str = "Save";
 pub const RUN_LABEL: &str = "Run";
@@ -102,12 +103,20 @@ pub struct Consent {
     pub also: Vec<BypassPart>,
 }
 
-/// A save on its way to the store: the SHA-256 of the text sent, and the
-/// app to run it in once it is saved (Run).
+/// A save on its way to the store: its request number, the SHA-256 of the
+/// text sent, and the app to run it in once it is saved (Run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Saving {
+    request: u64,
     sha256: String,
     run_in: Option<String>,
+}
+
+/// A new request number for the script store, unique in this run across
+/// every window (each window hears every answer and takes only its own).
+fn next_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What opens once the user agreed to drop the editor's changes.
@@ -161,8 +170,10 @@ pub struct ScriptsPane {
     /// window's settings).
     restore: Option<String>,
     saving: Option<Saving>,
-    /// The name the store gave the new script this pane saved.
-    created: Option<String>,
+    /// The request number of an "Open a script file…", until its answer.
+    importing: Option<u64>,
+    /// Why the last save or import was refused (our words), until the next.
+    failed: Option<String>,
     /// The discard question, while open.
     discard: Option<Next>,
     /// The delete question (the script's name), while open.
@@ -183,7 +194,8 @@ impl Default for ScriptsPane {
             loading: None,
             restore: None,
             saving: None,
-            created: None,
+            importing: None,
+            failed: None,
             discard: None,
             delete: None,
             outbox: Vec::new(),
@@ -202,8 +214,19 @@ pub fn consent_text(script: &str, package: &str) -> String {
     )
 }
 
+/// A store refusal as one line: our title and next step, made plain.
+fn refusal_text(e: &aemu_core::UserError) -> String {
+    plain(&format!("{}: {}", e.title, e.next_step), 400)
+}
+
+/// `text` as a small warning line.
+fn warn(ui: &mut Ui, text: &str) {
+    let p = crate::theme::palette_of(ui);
+    ui.add(Label::new(RichText::new(text).color(p.warn_text).small()).wrap());
+}
+
 /// The note a native hook gets when its library's ABI isn't the device's
-/// (or the device's isn't known yet); `None` when they agree or the hook
+/// (or asks to check it, when the device's isn't known); `None` when they agree or the hook
 /// isn't native.
 pub fn abi_note(abi: Option<&str>, device_abi: Option<&str>) -> Option<String> {
     let abi = abi.filter(|a| !a.trim().is_empty())?;
@@ -215,7 +238,8 @@ pub fn abi_note(abi: Option<&str>, device_abi: Option<&str>) -> Option<String> {
              library, so this hook won't find the symbol unless you change it."
         )),
         None => Some(format!(
-            "This hook is for a {shown} library; the device's ABI isn't known yet."
+            "This hook is for a {shown} library. Check that the device runs {shown}: the app \
+             loads the library for the device's ABI."
         )),
     }
 }
@@ -270,7 +294,7 @@ impl ScriptsPane {
 
     fn apply(&mut self, next: Next) {
         self.saving = None;
-        self.created = None;
+        self.failed = None;
         self.consent = None;
         match next {
             Next::Load(name) => {
@@ -314,19 +338,12 @@ impl ScriptsPane {
                     });
                 }
             }
-            Event::ScriptCreated(name)
-                if self.saving.is_some()
-                    && self.open.as_ref().is_some_and(|o| o.name.is_none()) =>
-            {
-                self.created = Some(name.clone());
-            }
+            Event::ScriptDone { request, result } => self.on_done(*request, result),
             _ => {}
         }
     }
 
-    /// The new list: a restored choice opens; a save on its way is done
-    /// once the list shows the script with the hash of the text sent, and
-    /// a Run then asks for consent.
+    /// The new list: a restored choice opens.
     fn after_list(&mut self) {
         // A restored name gone from the store opens nothing.
         if let Some(name) = self.restore.take()
@@ -337,33 +354,47 @@ impl ScriptsPane {
             self.outbox.push(ScriptCommand::Load(name.clone()));
             self.loading = Some(name);
         }
-        let Some(saving) = self.saving.clone() else {
+    }
+
+    /// The store's answer to request `request`, if it is this pane's: a
+    /// save is done (a Run then asks for consent, but only for the hash of
+    /// the text sent), an import opens the new script, and a refusal ends
+    /// the wait and says why.
+    fn on_done(&mut self, request: u64, result: &Result<ScriptInfo, aemu_core::UserError>) {
+        if self.importing == Some(request) {
+            self.importing = None;
+            match result {
+                Ok(info) => {
+                    self.failed = None;
+                    self.go(Next::Load(info.name.clone()));
+                }
+                Err(e) => self.failed = Some(refusal_text(e)),
+            }
+            return;
+        }
+        let Some(saving) = self.saving.take_if(|s| s.request == request) else {
             return;
         };
+        let saved = match result {
+            Ok(info) => info,
+            Err(e) => {
+                self.failed = Some(refusal_text(e));
+                return;
+            }
+        };
+        self.failed = None;
         let Some(open) = &mut self.open else {
-            self.saving = None;
-            return;
-        };
-        let name = match (&open.name, &self.created) {
-            (Some(n), _) | (None, Some(n)) => n.clone(),
-            (None, None) => return,
-        };
-        let Some(saved) = self.list.iter().find(|s| s.name == name) else {
             return;
         };
         if saved.sha256 != saving.sha256 {
-            // An earlier list, or another window's save: keep waiting.
             return;
         }
-        open.name = Some(name.clone());
-        if sha256_hex(open.text.as_bytes()) == saving.sha256 {
-            open.dirty = false;
-        }
-        self.saving = None;
-        self.created = None;
+        open.name = Some(saved.name.clone());
+        // Edited while the save was on its way: still unsaved.
+        open.dirty = sha256_hex(open.text.as_bytes()) != saving.sha256;
         if let Some(package) = saving.run_in {
             self.consent = Some(Consent {
-                script: name,
+                script: saved.name.clone(),
                 package,
                 sha256: saved.sha256.clone(),
                 spawn: self.spawn,
@@ -374,6 +405,10 @@ impl ScriptsPane {
 
     /// Why the editor's script can't be saved, if it can't.
     fn save_availability(&self) -> Result<(), &'static str> {
+        if self.saving.is_some() {
+            // One save at a time: a second would make a second new script.
+            return Err(SAVING);
+        }
         match &self.open {
             None => Err(NO_SCRIPT),
             Some(o) if o.text.len() > MAX_SCRIPT_BYTES => Err(TOO_LARGE),
@@ -391,6 +426,9 @@ impl ScriptsPane {
     /// Sends the editor's text to the store; with `run_in`, the consent
     /// for that app follows once it is saved.
     fn save(&mut self, run_in: Option<String>, out: &mut Vec<Command>) {
+        if self.saving.is_some() {
+            return;
+        }
         let Some(open) = &self.open else {
             return;
         };
@@ -405,9 +443,14 @@ impl ScriptsPane {
                 text: open.text.clone(),
             },
         };
-        out.push(Command::Scripts(cmd));
-        self.created = None;
-        self.saving = Some(Saving { sha256, run_in });
+        let request = next_request();
+        out.push(Command::ScriptsRequest { request, cmd });
+        self.failed = None;
+        self.saving = Some(Saving {
+            request,
+            sha256,
+            run_in,
+        });
     }
 
     /// The section: the list and its actions, the editor, Save and Run.
@@ -444,8 +487,7 @@ impl ScriptsPane {
             }
         });
         if let Some(note) = abi_note(open.abi.as_deref(), cx.device_abi) {
-            let p = crate::theme::palette_of(ui);
-            ui.add(Label::new(RichText::new(note).color(p.warn_text).small()).wrap());
+            warn(ui, &note);
         }
         muted(ui, HELP_LINE);
         let mut edited = false;
@@ -510,7 +552,9 @@ impl ScriptsPane {
                 self.go(Next::New);
             }
             if ui.button(IMPORT_LABEL).clicked() {
-                *pick = Some(Pick::OpenScriptFile);
+                let request = next_request();
+                self.importing = Some(request);
+                *pick = Some(Pick::OpenScriptFile { request });
             }
             let named: Result<(), &'static str> = if current.is_some() {
                 Ok(())
@@ -532,6 +576,11 @@ impl ScriptsPane {
         if let Some(name) = chosen {
             self.go(Next::Load(name));
         }
+        if self.open.is_none()
+            && let Some(why) = &self.failed
+        {
+            warn(ui, why);
+        }
     }
 
     /// Save and Run with their reasons, Spawn or Attach, and the collapsed
@@ -550,10 +599,10 @@ impl ScriptsPane {
             }
             ui.radio_value(&mut self.spawn, true, SPAWN_LABEL);
             ui.radio_value(&mut self.spawn, false, ATTACH_LABEL);
-            if self.saving.is_some() {
-                muted(ui, SAVING);
-            }
         });
+        if let Some(why) = &self.failed {
+            warn(ui, why);
+        }
         // Each reason once, as text.
         let mut reasons: Vec<&str> = Vec::new();
         for why in [save.err(), run.err()].into_iter().flatten() {
@@ -837,10 +886,29 @@ mod tests {
     fn scripts(out: &[Command]) -> Vec<&ScriptCommand> {
         out.iter()
             .filter_map(|c| match c {
-                Command::Scripts(s) => Some(s),
+                Command::Scripts(s) | Command::ScriptsRequest { cmd: s, .. } => Some(s),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The request id of the store command in `out`.
+    fn request(out: &[Command]) -> u64 {
+        out.iter()
+            .find_map(|c| match c {
+                Command::ScriptsRequest { request, .. } => Some(*request),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a store request in {out:?}"))
+    }
+
+    /// The store's answer to the request in `out`: saved as `name` with
+    /// `text`.
+    fn complete(b: &mut Bench, out: &[Command], name: &str, text: &str) {
+        b.pane.on_event(&Event::ScriptDone {
+            request: request(out),
+            result: Ok(info(name, text)),
+        });
     }
 
     fn runs(out: &[Command]) -> Vec<&FridaCommand> {
@@ -876,13 +944,17 @@ mod tests {
         );
         assert!(runs(&out).is_empty());
         assert!(b.pane.consent.is_none(), "no consent before the save");
-        // An older list (another hash) doesn't open it either.
-        b.pane
-            .on_event(&Event::Scripts(vec![info("probe", "something else")]));
-        assert!(b.pane.consent.is_none());
-        // The saved list does: it names the app and root.
+        // Another window's answer (another request) doesn't open it, nor
+        // does a list.
+        b.pane.on_event(&Event::ScriptDone {
+            request: request(&out) + 1000,
+            result: Ok(info("probe", "console.log(1);")),
+        });
         b.pane
             .on_event(&Event::Scripts(vec![info("probe", "console.log(1);")]));
+        assert!(b.pane.consent.is_none());
+        // Its own answer does: it names the app and root.
+        complete(&mut b, &out, "probe", "console.log(1);");
         let shown = b.drawn();
         let question = consent_text("probe", "com.example.app");
         assert!(question.contains("“probe”") && question.contains("com.example.app"));
@@ -900,9 +972,7 @@ mod tests {
                 if hint == "hook-x" && text == "send('hi');"),
             "{out:?}"
         );
-        b.pane.on_event(&Event::ScriptCreated("hook-x".into()));
-        b.pane
-            .on_event(&Event::Scripts(vec![info("hook-x", "send('hi');")]));
+        complete(&mut b, &out, "hook-x", "send('hi');");
         let c = b.pane.consent.clone().expect("consent");
         assert_eq!(c.script, "hook-x");
         assert_eq!(c.package, "com.example.app");
@@ -917,9 +987,8 @@ mod tests {
     fn cancel_consent_sends_nothing() {
         let mut b = Bench::new();
         with_probe(&mut b, "x();");
-        b.click(RUN_LABEL);
-        b.pane
-            .on_event(&Event::Scripts(vec![info("probe", "x();")]));
+        let out = b.click(RUN_LABEL);
+        complete(&mut b, &out, "probe", "x();");
         let out = b.click(CANCEL_LABEL);
         assert!(out.is_empty(), "{out:?}");
         assert!(b.pane.consent.is_none());
@@ -928,8 +997,7 @@ mod tests {
         let out = b.click(RUN_LABEL);
         assert_eq!(scripts(&out).len(), 1);
         assert!(b.pane.consent.is_none());
-        b.pane
-            .on_event(&Event::Scripts(vec![info("probe", "x();")]));
+        complete(&mut b, &out, "probe", "x();");
         assert!(b.pane.consent.is_some());
     }
 
@@ -939,9 +1007,8 @@ mod tests {
         with_probe(&mut b, "x();");
         b.pane.spawn = false;
         b.pane.also = vec![BypassPart::Root];
-        b.click(RUN_LABEL);
-        b.pane
-            .on_event(&Event::Scripts(vec![info("probe", "x();")]));
+        let out = b.click(RUN_LABEL);
+        complete(&mut b, &out, "probe", "x();");
         // The hash is shown in the dialog.
         let sha = sha256_hex(b"x();");
         assert!(b.drawn().contains(&sha));
@@ -954,14 +1021,14 @@ mod tests {
         );
         assert!(b.pane.consent.is_none(), "a consent is used once");
         // An edit while the save is on its way: no consent for that Run.
-        b.click(RUN_LABEL);
+        let out = b.click(RUN_LABEL);
         b.pane.open.as_mut().unwrap().text.push_str(" y();");
         if let Some(s) = &mut b.pane.saving {
             s.run_in = None;
         }
-        b.pane
-            .on_event(&Event::Scripts(vec![info("probe", "x();")]));
+        complete(&mut b, &out, "probe", "x();");
         assert!(b.pane.consent.is_none());
+        assert!(b.pane.is_dirty(), "the edit isn't saved");
     }
 
     #[test]
@@ -1019,7 +1086,7 @@ mod tests {
         assert!(
             abi_note(Some("x86_64"), None)
                 .unwrap()
-                .contains("isn't known")
+                .contains("Check that the device runs x86_64")
         );
         let mut b = Bench::new();
         b.pane.open_template(
@@ -1094,5 +1161,78 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(b.pane.selected_name(), None);
+    }
+
+    #[test]
+    fn open_a_script_file_opens_the_imported_script() {
+        let mut b = Bench::new();
+        b.click(IMPORT_LABEL);
+        let pick = b.pick.take().expect("a picker");
+        let Pick::OpenScriptFile { request: id } = pick else {
+            panic!("{pick:?}");
+        };
+        let cmds = crate::pickers::commands_for("d", &pick, vec!["/tmp/a.js".into()]);
+        assert!(
+            matches!(cmds.as_slice(), [Command::ScriptsRequest { request, cmd: ScriptCommand::Import(_) }]
+                if *request == id),
+            "{cmds:?}"
+        );
+        // Its answer opens the new script.
+        b.pane.on_event(&Event::ScriptDone {
+            request: id,
+            result: Ok(info("a", "x();")),
+        });
+        let out = b.pass(vec![]).0;
+        assert!(
+            matches!(scripts(&out).as_slice(), [ScriptCommand::Load(n)] if n == "a"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn failed_save_clears_saving_and_shows_why() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        let out = b.click(RUN_LABEL);
+        assert!(b.drawn().iter().any(|t| t == SAVING));
+        b.pane.on_event(&Event::ScriptDone {
+            request: request(&out),
+            result: Err(aemu_core::UserError {
+                title: "Couldn't save the script".into(),
+                next_step: "There are 200 scripts already. Delete one first.".into(),
+                details: String::new(),
+            }),
+        });
+        assert!(b.pane.saving.is_none());
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| t == SAVING), "{shown:?}");
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with("Couldn't save the script")),
+            "{shown:?}"
+        );
+        // A late answer to that request opens no consent.
+        complete(&mut b, &out, "probe", "x();");
+        assert!(b.pane.consent.is_none());
+    }
+
+    #[test]
+    fn save_and_run_wait_while_a_save_is_pending() {
+        let mut b = Bench::new();
+        b.pane
+            .open_template("hook-x".into(), "send('hi');".into(), None);
+        let first = b.click(SAVE_LABEL);
+        assert_eq!(scripts(&first).len(), 1);
+        // A second Save or a Run before the answer sends nothing more.
+        assert!(scripts(&b.click(SAVE_LABEL)).is_empty());
+        assert!(scripts(&b.click(RUN_LABEL)).is_empty());
+        assert!(b.drawn().iter().any(|t| t == SAVING));
+        complete(&mut b, &first, "hook-x", "send('hi');");
+        let out = b.click(RUN_LABEL);
+        assert!(
+            matches!(scripts(&out).as_slice(), [ScriptCommand::Save { name, .. }] if name == "hook-x"),
+            "{out:?}"
+        );
     }
 }

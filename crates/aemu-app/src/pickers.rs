@@ -82,7 +82,9 @@ pub enum Pick {
     DbCellOpen,
     /// A script file for the Frida tab's Scripts ("Open a script file…"):
     /// the core copies it into the script store, never runs it from there.
-    OpenScriptFile,
+    /// `request` is the Scripts pane's number for the store's answer, which
+    /// opens the new script.
+    OpenScriptFile { request: u64 },
     /// Where "Save as text…" writes Frida run `run`'s output (the lines
     /// that pass `filter`). The OS dialog asks before replacing a file; the
     /// core adds `.txt` to a name the host would act on by itself.
@@ -185,7 +187,7 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Set the cell from a file")
             .pick_file()
             .map(|p| vec![p]),
-        Pick::OpenScriptFile => dialog
+        Pick::OpenScriptFile { .. } => dialog
             .set_title("Open a script file")
             .add_filter("JavaScript", &["js"])
             .pick_file()
@@ -402,10 +404,13 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             .collect(),
         // The core copies a plain file in (no links or pipes, UTF-8, at
         // most 256 KiB).
-        Pick::OpenScriptFile => paths
+        Pick::OpenScriptFile { request } => paths
             .into_iter()
             .take(1)
-            .map(|p| Command::Scripts(aemu_core::ScriptCommand::Import(p)))
+            .map(|p| Command::ScriptsRequest {
+                request: *request,
+                cmd: aemu_core::ScriptCommand::Import(p),
+            })
             .collect(),
         Pick::SaveFridaOutput { run, filter } => paths
             .into_iter()

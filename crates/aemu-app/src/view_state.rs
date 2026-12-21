@@ -767,7 +767,7 @@ impl ViewState {
                 update,
             } => self.workbench_events.push((id, request, update)),
             // For the Frida tabs' Scripts (each takes its own).
-            Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptCreated(_) => {
+            Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptDone { .. } => {
                 self.window_events.push(WindowEvent::Scripts(event));
             }
             // The Settings backups row.

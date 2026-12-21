@@ -60,7 +60,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
   unsaved script (a native hook for another ABI than the device's says so).
 - **Script output.** A script run's row has **Output**: its last 2 000 lines (time on a 24-hour
   clock, kind, text) in the trace view's place, with a filter, **Copy all** and **Save as text…**
-  (`.txt` added to a name the computer would run by itself). Output is plain text, never saved with
+  (an owner-only file that replaces a link instead of writing through it; `.txt` added to a name the
+  computer would run by itself). Output is plain text, never saved with
   the window, a session or a workspace.
 - **SQLite editor.** A SQLite file opens as a database in the viewer: tables, views, indexes and
   triggers with their row counts, Rows with a filter row under the headers, Structure, Info with a

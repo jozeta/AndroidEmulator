@@ -987,6 +987,10 @@ pub struct OutputView {
     lines: VecDeque<OutputLine>,
     /// The run's kept lines were read once since it was opened.
     pulled: bool,
+    /// The time of the last line that read gave, until a batch brings a
+    /// later one: a batch still queued when the lines were read holds
+    /// lines the read had already, and those are dropped.
+    pulled_through: Option<i64>,
     /// The filter as typed (a plain substring, any case).
     pub filter: String,
     hl: Option<Arc<Highlighter>>,
@@ -1009,6 +1013,7 @@ impl OutputView {
         if self.run != Some(run) {
             self.lines.clear();
             self.pulled = false;
+            self.pulled_through = None;
         }
         self.run = Some(run);
         self.title = title;
@@ -1019,6 +1024,7 @@ impl OutputView {
         self.run = None;
         self.lines.clear();
         self.pulled = false;
+        self.pulled_through = None;
     }
 
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
@@ -1032,11 +1038,29 @@ impl OutputView {
             return;
         }
         for line in batch {
+            if let Some(through) = self.pulled_through {
+                if line.at_ms < through || (line.at_ms == through && self.has_last(line)) {
+                    continue;
+                }
+                if line.at_ms > through {
+                    self.pulled_through = None;
+                }
+            }
             if self.lines.len() >= MAX_OUTPUT_LINES {
                 self.lines.pop_front();
             }
             self.lines.push_back(line.clone());
         }
+    }
+
+    /// Whether `line` is among the kept lines of its millisecond at the end
+    /// (the read's last lines).
+    fn has_last(&self, line: &OutputLine) -> bool {
+        self.lines
+            .iter()
+            .rev()
+            .take_while(|l| l.at_ms == line.at_ms)
+            .any(|l| l == line)
     }
 
     /// The lines that pass the filter, as "Copy all" copies them.
@@ -1064,6 +1088,7 @@ impl OutputView {
                 .unwrap_or_default();
             let skip = got.len().saturating_sub(MAX_OUTPUT_LINES);
             self.lines = got.into_iter().skip(skip).collect();
+            self.pulled_through = self.lines.back().map(|l| l.at_ms);
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&self.title).strong());
@@ -1114,7 +1139,7 @@ impl OutputView {
             .clone()
             .unwrap_or_else(|| Arc::new(Highlighter::empty()));
         let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-        ScrollArea::vertical()
+        ScrollArea::both()
             .id_salt(("frida-output", device))
             .auto_shrink([false, false])
             .stick_to_bottom(true)

@@ -1016,9 +1016,36 @@ pub(crate) async fn export_endpoints(
 /// Writes a new owner-only temporary file next to `dest` with `write`,
 /// then renames it over `dest` (a link there is replaced, never followed).
 /// Blocking. The error text names the file, never its content.
-fn write_replacing(
+pub(crate) fn write_replacing(
     dest: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
+    write_private(dest, write, |tmp, dest| {
+        // Windows can't rename onto a file that is open elsewhere; the
+        // error then says so.
+        std::fs::rename(tmp, dest)
+    })
+}
+
+/// As [`write_replacing`], but the finished temporary file is hard-linked
+/// into place: it never replaces anything at `dest`, a link included.
+pub(crate) fn write_new(
+    dest: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
+    write_private(dest, write, |tmp, dest| {
+        let linked = std::fs::hard_link(tmp, dest);
+        let _ = std::fs::remove_file(tmp);
+        linked
+    })
+}
+
+/// An owner-only temporary file beside `dest`, written by `write`, synced,
+/// then put in place by `place` (the temporary file is removed on error).
+fn write_private(
+    dest: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    place: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let name = dest
         .file_name()
@@ -1035,9 +1062,7 @@ fn write_replacing(
         let file = out.into_inner().map_err(|e| e.error().to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        // Windows can't rename onto a file that is open elsewhere; the
-        // error then says so.
-        std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
+        place(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
     });
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);

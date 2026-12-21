@@ -91,23 +91,30 @@ pub fn output_text(lines: &[OutputLine], filter: &str) -> String {
 /// by itself, to the same name with `.txt` added (never over an existing
 /// file, as the OS dialog didn't ask about that name). The path written.
 pub(crate) fn write_output(text: &str, dest: &Path) -> Result<PathBuf, String> {
+    write_output_with(dest, |out| {
+        out.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    })
+}
+
+/// [`write_output`] with the bytes from `write`: an owner-only temporary
+/// file beside the destination, renamed over a plain name (a link there is
+/// replaced, never followed; a failed write leaves the old file as it
+/// was), or hard-linked to a renamed one (never over anything).
+fn write_output_with(
+    dest: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "The file name isn't usable.".to_owned())?;
     let safe = crate::tools::untar::defuse_auto_run(name.to_owned());
-    let renamed = safe != name;
     let path = dest.with_file_name(&safe);
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true);
-    if renamed {
-        open.create_new(true);
+    if safe == name {
+        crate::proxy::write_replacing(&path, write)?;
     } else {
-        open.create(true).truncate(true);
+        crate::proxy::write_new(&path, write)?;
     }
-    let mut file = open.open(&path).map_err(|e| e.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -167,5 +174,67 @@ mod tests {
         assert!(!cmd.exists());
         assert!(write_output("y\n", &cmd).is_err(), "never replaces");
         assert_eq!(std::fs::read_to_string(&written).unwrap(), "x\n");
+    }
+
+    /// Files in `dir` (temporary files left behind show up here).
+    fn names(dir: &Path) -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_output_replaces_a_link_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("out.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(write_output("new\n", &link).unwrap(), link);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file(), "the link was replaced");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new\n");
+        // A renamed (auto-run) name never goes through a link either.
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "keep too").unwrap();
+        std::os::unix::fs::symlink(&other, dir.path().join("run.command.txt")).unwrap();
+        assert!(write_output("x\n", &dir.path().join("run.command")).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep too");
+        assert_eq!(
+            names(dir.path()),
+            ["other.txt", "out.txt", "run.command.txt", "target.txt"],
+            "no temporary file is left"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_output_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["out.txt", "run.bat"] {
+            let path = write_output("x\n", &dir.path().join(name)).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_write_leaves_the_old_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.txt");
+        std::fs::write(&dest, "old").unwrap();
+        let failed = write_output_with(&dest, |out| {
+            out.write_all(b"partial").map_err(|e| e.to_string())?;
+            Err("disk full".to_owned())
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old");
+        assert_eq!(names(dir.path()), ["out.txt"]);
     }
 }

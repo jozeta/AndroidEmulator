@@ -595,7 +595,7 @@ scripts on this computer (at most 200, each at most 256 KiB; owner-only files in
 folder, never in a session or workspace export).
 
 1. Click **New script** for an empty script with an example, **Open a script file…** to copy a `.js`
-   file in (a plain UTF-8 file; it is copied, never run from where it is), or use **Hook this** in the
+   file in and open it (a plain UTF-8 file; it is copied, never run from where it is), or use **Hook this** in the
    workbench: a method, a native symbol or a disassembly opens here as a new, unsaved script filled
    in for it. A native hook for a library of another ABI than the device's says so in a note above
    the editor ("This hook is for a x86_64 library; the device runs arm64-v8a…").
@@ -616,8 +616,8 @@ folder, never in a session or workspace export).
    output lines, and has **Output**: the run's last 2,000 lines take the trace view's place, each with
    its time (24-hour clock), kind (`log`, `send` or `error`) and text. Type in the filter to keep the
    lines that contain it; **Copy all** copies those lines and **Save as text…** writes them to a file
-   you choose (a name the computer would run by itself, such as `.command` or `.bat`, gets `.txt`
-   added); **Back to traces** returns to the trace view. Output is plain text from the app, never
+   you choose, readable only by you (a link at that name is replaced, never written through; a name
+   the computer would run by itself, such as `.command` or `.bat`, gets `.txt` added); **Back to traces** returns to the trace view. Output is plain text from the app, never
    saved with the window, a session or a workspace, and never logged. An error before the script is
    ready ends the run with "The script failed: …".
 

@@ -90,8 +90,9 @@ impl PartialEq<str> for ScriptSource {
 
 /// What the UI asks of the script store. Answered with `Event::Scripts`
 /// (the list, after every change and for `List`), `Event::ScriptText` (for
-/// `Load`) and `Event::ScriptCreated` (the name `Create` or `Import` chose,
-/// before the list); a refusal is an `Event::Error`.
+/// `Load`); a refusal is an `Event::Error`. Sent as
+/// `Command::ScriptsRequest`, the outcome (the name `Create` or `Import`
+/// chose included) is that request's `Event::ScriptDone`, before the list.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ScriptCommand {
     List,
@@ -550,9 +551,10 @@ fn refused(title: &str, e: &ScriptStoreError) -> UserError {
     uerr(title, e.to_string(), "")
 }
 
-/// Runs a script store command on a blocking worker; a refusal is an
-/// `Event::Error`.
-pub(crate) fn handle(core: &SharedCore, cmd: ScriptCommand) {
+/// Runs a script store command on a blocking worker. Without a `request`
+/// a refusal is an `Event::Error`; with one, the outcome (a new script's
+/// name included) is its `Event::ScriptDone`.
+pub(crate) fn handle(core: &SharedCore, request: Option<u64>, cmd: ScriptCommand) {
     let c = core.clone();
     tokio::spawn(async move {
         let worker = c.clone();
@@ -560,18 +562,30 @@ pub(crate) fn handle(core: &SharedCore, cmd: ScriptCommand) {
             let store = ScriptStore::new(worker.paths.scripts.clone());
             run(&worker, &store, cmd)
         })
-        .await;
-        match done {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => c.error(e),
-            Err(_) => c.error(uerr("Couldn't change the scripts", "Try again.", "")),
+        .await
+        .unwrap_or_else(|_| Err(uerr("Couldn't change the scripts", "Try again.", "")));
+        match (request, done) {
+            (Some(request), Ok(Some(info))) => c.emit(Event::ScriptDone {
+                request,
+                result: Ok(info),
+            }),
+            (Some(request), Err(e)) => c.emit(Event::ScriptDone {
+                request,
+                result: Err(e),
+            }),
+            (_, Ok(_)) => {}
+            (None, Err(e)) => c.error(e),
         }
     });
 }
 
-fn run(core: &SharedCore, store: &ScriptStore, cmd: ScriptCommand) -> Result<(), UserError> {
-    match cmd {
-        ScriptCommand::List => {}
+/// Runs `cmd`; the saved, created or imported script's facts, if any.
+fn run(
+    core: &SharedCore,
+    store: &ScriptStore,
+    cmd: ScriptCommand,
+) -> Result<Option<ScriptInfo>, UserError> {
+    let changed = match cmd {
         ScriptCommand::Load(name) => {
             let (text, facts) = store
                 .load(&name)
@@ -581,35 +595,36 @@ fn run(core: &SharedCore, store: &ScriptStore, cmd: ScriptCommand) -> Result<(),
                 text: ScriptSource(text),
                 sha256: facts.sha256,
             });
-            return Ok(());
+            return Ok(None);
         }
-        ScriptCommand::Save { name, text } => {
+        ScriptCommand::List => None,
+        ScriptCommand::Save { name, text } => Some(
             store
                 .save(&name, &text)
-                .map_err(|e| refused("Couldn't save the script", &e))?;
-        }
-        ScriptCommand::Create { hint, text } => {
-            let made = store
+                .map_err(|e| refused("Couldn't save the script", &e))?,
+        ),
+        ScriptCommand::Create { hint, text } => Some(
+            store
                 .create(&hint, &text)
-                .map_err(|e| refused("Couldn't create the script", &e))?;
-            core.emit(Event::ScriptCreated(made.name));
-        }
+                .map_err(|e| refused("Couldn't create the script", &e))?,
+        ),
         ScriptCommand::Rename { from, to } => {
             store
                 .rename(&from, &to)
                 .map_err(|e| refused("Couldn't rename the script", &e))?;
+            None
         }
         ScriptCommand::Delete(name) => {
             store
                 .delete(&name)
                 .map_err(|e| refused("Couldn't delete the script", &e))?;
+            None
         }
-        ScriptCommand::Import(path) => {
-            let made = store
+        ScriptCommand::Import(path) => Some(
+            store
                 .import(&path)
-                .map_err(|e| refused("Couldn't open the script file", &e))?;
-            core.emit(Event::ScriptCreated(made.name));
-        }
+                .map_err(|e| refused("Couldn't open the script file", &e))?,
+        ),
         ScriptCommand::Reveal(name) => {
             let path = store
                 .path_of(&name)
@@ -621,14 +636,14 @@ fn run(core: &SharedCore, store: &ScriptStore, cmd: ScriptCommand) -> Result<(),
                     "",
                 ));
             }
-            return Ok(());
+            return Ok(None);
         }
-    }
+    };
     let list = store
         .list()
         .map_err(|e| refused("Couldn't list the scripts", &e))?;
     core.emit(Event::Scripts(list));
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(test)]

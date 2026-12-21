@@ -708,9 +708,14 @@ pub enum Event {
         text: ScriptSource,
         sha256: String,
     },
-    /// The name `ScriptCommand::Create` or `Import` gave the new script
-    /// (`Event::Scripts` follows).
-    ScriptCreated(String),
+    /// The outcome of `Command::ScriptsRequest` number `request`: the saved,
+    /// created or imported script's facts, the name the store chose
+    /// included (`Event::Scripts` follows), or why the store refused (never
+    /// the text).
+    ScriptDone {
+        request: u64,
+        result: Result<ScriptInfo, UserError>,
+    },
     /// Every workspace (at start and after every change).
     Workspaces(Vec<WorkspaceSummary>),
     /// Workspace `id`'s notes as saved (after `WorkspaceCommand::SetNotes`);

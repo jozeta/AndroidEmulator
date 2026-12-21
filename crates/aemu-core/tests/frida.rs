@@ -246,6 +246,51 @@ exit 0"#
         std::fs::read_to_string(&h.adb_log).unwrap_or_default()
     }
 
+    /// A store command with a request id is answered with that id: the
+    /// saved script's facts, or why it was refused (our words, never the
+    /// text), so the window that asked can tell its own answer apart.
+    #[test]
+    fn script_requests_are_answered_with_their_id() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::ScriptsRequest {
+            request: 7,
+            cmd: ScriptCommand::Create {
+                hint: "probe".into(),
+                text: "x();".into(),
+            },
+        });
+        let done = h.wait_for("the create's answer", |e| {
+            matches!(e, Event::ScriptDone { request: 7, .. })
+        });
+        let Event::ScriptDone {
+            result: Ok(info), ..
+        } = done
+        else {
+            panic!("{done:?}");
+        };
+        assert_eq!(info.name, "probe");
+        assert_eq!(info.sha256, sha256_hex(b"x();"));
+        h.send(Command::ScriptsRequest {
+            request: 8,
+            cmd: ScriptCommand::Save {
+                name: "../bad".into(),
+                text: "SECRET-MARKER".into(),
+            },
+        });
+        let done = h.wait_for("the refusal", |e| {
+            matches!(e, Event::ScriptDone { request: 8, .. })
+        });
+        let Event::ScriptDone {
+            result: Err(why), ..
+        } = done
+        else {
+            panic!("{done:?}");
+        };
+        assert!(why.title.starts_with("Couldn't save"), "{why:?}");
+        assert!(!format!("{why:?}").contains("SECRET-MARKER"));
+    }
+
     #[test]
     fn play_store_device_is_refused_with_reason() {
         let mut h = Harness::new();

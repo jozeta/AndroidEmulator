@@ -2601,6 +2601,45 @@ mod tests {
     }
 
     #[test]
+    fn output_batch_already_pulled_is_not_shown_twice() {
+        let at = |ms: i64, text: &str| OutputLine {
+            at_ms: ms,
+            kind: aemu_core::OutputKind::Console,
+            text: text.into(),
+        };
+        let mut b = Bench::research();
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![script_run(1, 3)],
+        ));
+        let source = FakeOutput::default();
+        source
+            .lines
+            .lock()
+            .unwrap()
+            .extend([at(1, "a"), at(2, "b"), at(2, "c")]);
+        b.output = Some(source);
+        b.click(OUTPUT_LABEL);
+        b.drawn();
+        // A batch the pull already held (still queued for the window),
+        // then one with a new line at the same millisecond and a later one.
+        b.tab
+            .on_run(RunId(1), RunUpdate::Output(vec![at(2, "b"), at(2, "c")]));
+        b.tab
+            .on_run(RunId(1), RunUpdate::Output(vec![at(2, "d"), at(3, "e")]));
+        let copied = b.tab.output.copy_text();
+        let texts: Vec<&str> = copied
+            .lines()
+            .map(|l| l.rsplit("  ").next().unwrap())
+            .collect();
+        assert_eq!(texts, ["a", "b", "c", "d", "e"], "{copied}");
+        // Later batches are kept whole, repeats included.
+        b.tab.on_run(RunId(1), RunUpdate::Output(vec![at(3, "e")]));
+        assert_eq!(b.tab.output.copy_text().lines().count(), 6);
+    }
+
+    #[test]
     fn save_output_uses_picker() {
         let mut b = Bench::research();
         b.tab.on_view(view(
