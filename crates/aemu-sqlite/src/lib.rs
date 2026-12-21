@@ -17,6 +17,7 @@
 mod authz;
 mod csv;
 mod edit;
+mod pages;
 mod replay;
 mod rows;
 mod schema;

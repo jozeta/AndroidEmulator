@@ -6,22 +6,30 @@
 //! change did what it did the first time. Anything else leaves the working
 //! copy as it was.
 
+use std::cell::RefCell;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 
-use crate::edit::{RaisedLimits, run_to_end};
+use crate::edit::{RaisedLimits, run_to_end, same_file};
+use crate::pages::account_pages;
 use crate::rows::open_private;
-use crate::schema::{MAX_PROBLEMS, android_name};
+use crate::schema::{MAX_PROBLEMS, missing_collation};
 use crate::worker::FreeSpace;
 use crate::{
     BROWSE_ONLY, CANCELLED, CELL_FILE_CAP, Change, ChangeSource, ChangeValue, CheckResult,
-    Database, EditPaths, Fail, MAINT_TIMEOUT, MAX_SQL_LEN, OpenMode, SqlError, SqlValue, TableKind,
-    authz, error_parts, plain_message, plain_name, raw_tables, run_pragma, text_of,
+    Database, EditPaths, FINE_PROGRESS_STEPS, Fail, MAINT_TIMEOUT, MAX_SQL_LEN, OpenMode, SqlError,
+    SqlValue, TableKind, authz, disable_load_extension, error_parts, plain_message, plain_name,
+    raw_tables, run_pragma, text_of,
 };
 
 /// Changes an edit copy keeps at most (Undo replays them all).
@@ -58,12 +66,16 @@ impl fmt::Debug for RebuildOutcome {
 }
 
 /// A row `PRAGMA foreign_key_check` reports: its table, rowid (none for a
-/// `WITHOUT ROWID` table) and the parent table it names. Names plain.
+/// `WITHOUT ROWID` table) and the parent table it names; or, with
+/// `warning` set, a table (empty: the whole database) whose foreign keys
+/// couldn't be checked, with the reason. Names and reasons plain. Neither
+/// blocks a save (spec call 2).
 #[derive(Clone, PartialEq, Eq)]
 pub struct FkViolation {
     pub table: String,
     pub rowid: Option<i64>,
     pub parent: String,
+    pub warning: Option<String>,
 }
 
 impl fmt::Debug for FkViolation {
@@ -72,6 +84,7 @@ impl fmt::Debug for FkViolation {
             .field("table_len", &self.table.len())
             .field("rowid", &self.rowid.is_some())
             .field("parent_len", &self.parent.len())
+            .field("warning_len", &self.warning.as_ref().map(String::len))
             .finish()
     }
 }
@@ -103,12 +116,13 @@ impl Database {
     /// - `PRAGMA wal_checkpoint(TRUNCATE)` folds a `-wal` into the main
     ///   file ("The copy is busy; try again." when it can't);
     /// - `PRAGMA journal_mode=DELETE`, which must answer `delete`;
-    /// - `PRAGMA integrity_check`; when that can't run because a collation
-    ///   or function only Android has is missing, each table is checked on
-    ///   its own and `PRAGMA quick_check` is tried, and the tables the host
-    ///   can't check are listed in `unchecked` (decision 7);
-    /// - `PRAGMA foreign_key_check`, at most [`MAX_FK_SHOWN`] rows, which
-    ///   never fails the preparation.
+    /// - `PRAGMA integrity_check`; when a missing collation stops it, the
+    ///   whole check runs on a read-only connection with byte-order stubs
+    ///   for the missing collations (every structural problem counts), and
+    ///   the tables whose index contents the host can't judge are listed
+    ///   in `unchecked` (decision 7; see `check_integrity`);
+    /// - `PRAGMA foreign_key_check`, at most [`MAX_FK_SHOWN`] rows; a check
+    ///   that can't run is a warning in the same list, never a failure.
     ///
     /// Afterwards no `-wal` or `-journal` may be left beside the file, so
     /// the main file alone is the whole database. Edit mode only.
@@ -116,12 +130,23 @@ impl Database {
         if self.mode != OpenMode::Edit {
             return Err(SqlError::Denied(BROWSE_ONLY.into()));
         }
+        // The stub check connection, opened only when a check needs it,
+        // after the journal is folded (it reads the main file alone).
+        let mut check: Option<CheckConn> = None;
         let (integrity, fk, fk_more) = self.run_for(MAINT_TIMEOUT, false, |conn| {
             fold_journal(conn)?;
-            let integrity = check_integrity(conn)?;
-            let (fk, fk_more) = foreign_key_violations(conn)?;
+            let mut integrity = self.check_integrity(conn, &mut check)?;
+            // Independent of the pragma's own page checks, which SQLite
+            // skips for some schemas (see `pages`).
+            let expired = || self.guard.past_deadline();
+            let pages = account_pages(conn, &self.path, MAX_PROBLEMS, &expired)?;
+            if add_problems(&mut integrity.problems, pages) {
+                integrity.ok = false;
+            }
+            let (fk, fk_more) = self.foreign_key_violations(conn, &mut check)?;
             Ok((integrity, fk, fk_more))
         })?;
+        drop(check);
         for suffix in ["-wal", "-journal"] {
             if std::fs::symlink_metadata(beside(&self.path, suffix)).is_ok() {
                 return Err(SqlError::Other(JOURNAL_LEFT.into()));
@@ -182,25 +207,37 @@ impl Database {
                 let _limits =
                     (change.source == ChangeSource::Grid).then(|| RaisedLimits::grid(&self.conn));
                 self.run_for(left, true, |conn| {
-                    let mut stmt = conn.prepare(&change.sql)?;
-                    let rows = match change.source {
-                        ChangeSource::Grid => {
-                            stmt.execute(rusqlite::params_from_iter(params.iter()))? as u64
-                        }
-                        ChangeSource::Sql => {
-                            if stmt.readonly() {
-                                return Err(Fail::Own(SqlError::Other(NO_LONGER_WRITES.into())));
+                    let run = || -> Result<(u64, i64), Fail> {
+                        let mut stmt = conn.prepare(&change.sql)?;
+                        let rows = match change.source {
+                            ChangeSource::Grid => {
+                                stmt.execute(rusqlite::params_from_iter(params.iter()))? as u64
                             }
-                            run_to_end(conn, &mut stmt)?
-                        }
+                            ChangeSource::Sql => {
+                                if stmt.readonly() {
+                                    return Err(Fail::Own(SqlError::Other(
+                                        NO_LONGER_WRITES.into(),
+                                    )));
+                                }
+                                run_to_end(conn, &mut stmt)?
+                            }
+                        };
+                        Ok((rows, conn.last_insert_rowid()))
                     };
-                    Ok((rows, conn.last_insert_rowid()))
+                    // A full disk is Undo's lack of room, never a reason to
+                    // offer discarding the changes.
+                    run().map_err(|e| match e {
+                        Fail::Sqlite(e) if e.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+                            Fail::Own(SqlError::Other(NO_ROOM_TO_UNDO.into()))
+                        }
+                        other => other,
+                    })
                 })
             };
             let n = at + 1;
             match ran {
                 Err(SqlError::Timeout) => return Err(SqlError::Timeout),
-                Err(SqlError::Other(m)) if m == CANCELLED => {
+                Err(SqlError::Other(m)) if m == CANCELLED || m == NO_ROOM_TO_UNDO => {
                     return Err(SqlError::Other(m));
                 }
                 Err(e) => return Ok(stopped(at, e.to_string())),
@@ -234,8 +271,6 @@ const BUSY: &str = "The copy is busy; try again.";
 const NO_LONGER_WRITES: &str = "This statement no longer changes anything.";
 /// Why a stored value couldn't be replayed.
 const VALUE_MISSING: &str = "A changed value kept on this computer is missing or was changed.";
-/// Why Undo refused a list longer than [`MAX_CHANGES`].
-const TOO_MANY_CHANGES: &str = "Undo keeps at most 1 000 changes.";
 /// The folder beside `work/` the scratch copy is built in.
 const UNDO_DIR: &str = "undo";
 /// Bytes a stored value's name may have (they are decimal numbers).
@@ -292,32 +327,30 @@ fn fold_journal(conn: &Connection) -> Result<(), Fail> {
 enum Checked {
     /// Its rows, plain: `["ok"]` when nothing is wrong.
     Rows(Vec<String>),
-    /// It needs a collation, function or module the host doesn't have.
-    NeedsAndroid,
+    /// It needs a collation the host doesn't have (only that: a missing
+    /// function or module is a failure, never a reason for a weaker check).
+    NeedsCollation,
     /// It failed: the reason as a problem line.
     Failed(String),
 }
 
+fn interrupted(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted)
+}
+
 /// Runs a check pragma; only a time limit or a cancel is an error.
 fn run_check(conn: &Connection, sql: &str) -> Result<Checked, Fail> {
-    let read = || -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            if out.len() < MAX_PROBLEMS {
-                out.push(plain_message(&text_of(row.get_ref(0)?)));
-            }
-        }
-        Ok(out)
-    };
-    match read() {
-        Ok(rows) => Ok(Checked::Rows(rows)),
-        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => Err(e.into()),
+    match check_rows(conn, sql) {
+        Ok(rows) => Ok(Checked::Rows(
+            rows.iter()
+                .map(|r| plain_message(&String::from_utf8_lossy(r)))
+                .collect(),
+        )),
+        Err(e) if interrupted(&e) => Err(e.into()),
         Err(e) => {
             let message = error_parts(&e).1;
-            if android_name(&message).is_some() || message.starts_with("no such module") {
-                Ok(Checked::NeedsAndroid)
+            if missing_collation(&message).is_some() {
+                Ok(Checked::NeedsCollation)
             } else {
                 Ok(Checked::Failed(plain_message(&message)))
             }
@@ -325,74 +358,379 @@ fn run_check(conn: &Connection, sql: &str) -> Result<Checked, Fail> {
     }
 }
 
+/// A check's rows, raw (at most [`STUB_CHECK_ROWS`], each cut to
+/// [`MAX_CHECK_ROW`] bytes).
+fn check_rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if out.len() >= STUB_CHECK_ROWS {
+            break;
+        }
+        let bytes = match row.get_ref(0)? {
+            ValueRef::Text(b) | ValueRef::Blob(b) => b,
+            _ => &[][..],
+        };
+        out.push(bytes[..bytes.len().min(MAX_CHECK_ROW)].to_vec());
+    }
+    Ok(out)
+}
+
 /// Adds a check's problems (rows other than a lone `ok`) to `problems`,
-/// at most [`MAX_PROBLEMS`] in all; whether it found any.
+/// at most [`MAX_PROBLEMS`] in all and each once; whether it found any.
 fn add_problems(problems: &mut Vec<String>, rows: Vec<String>) -> bool {
-    if rows == ["ok"] {
+    if rows.is_empty() || rows == ["ok"] {
         return false;
     }
-    let room = MAX_PROBLEMS.saturating_sub(problems.len());
-    problems.extend(rows.into_iter().take(room));
+    for row in rows {
+        if problems.len() < MAX_PROBLEMS && !problems.contains(&row) {
+            problems.push(row);
+        }
+    }
     true
 }
 
-/// `PRAGMA integrity_check`, or per table and `quick_check` when the whole
-/// check needs something only Android has (decision 7).
-fn check_integrity(conn: &Connection) -> Result<CheckResult, Fail> {
-    let mut problems = Vec::new();
-    match run_check(
-        conn,
-        &format!("PRAGMA main.integrity_check({MAX_PROBLEMS})"),
-    )? {
-        Checked::Rows(rows) => {
-            let bad = add_problems(&mut problems, rows);
-            return Ok(CheckResult {
-                ok: !bad,
-                problems,
-                unchecked: Vec::new(),
-            });
-        }
-        Checked::Failed(reason) => {
-            return Ok(CheckResult {
-                ok: false,
-                problems: vec![reason],
-                unchecked: Vec::new(),
-            });
-        }
-        Checked::NeedsAndroid => {}
+/// Rows the whole check on the stub connection may give: structural lines
+/// come first, then index content.
+const STUB_CHECK_ROWS: usize = 1_000;
+/// Bytes of a check row kept (longer rows are never dropped as index
+/// lines, only cut).
+const MAX_CHECK_ROW: usize = 4_096;
+/// Collations the stub connection stubs at most (more stay missing, and
+/// the check fails with them).
+const MAX_STUBS: usize = 64;
+/// Why a check that skipped tables isn't ok.
+const TABLES_LEFT_OUT: &str = "Some tables couldn't be listed (too many, or names that aren't text), so they weren't checked.";
+
+/// A read-only connection to the folded main file, never the edit
+/// connection, for the checks a missing collation stops: each missing
+/// collation is stubbed with a byte-order compare, which can't write and
+/// so can't put a device index out of order (spec call 1 is about
+/// writes). The stubbed names are kept for [`stubbed_indexes`].
+struct CheckConn {
+    // Dropped before `stubbed`, whose address SQLite holds.
+    conn: Connection,
+    stubbed: Box<RefCell<Vec<String>>>,
+}
+
+/// SQLite asks for a collation it doesn't have: stub it with a byte order
+/// and record its name.
+unsafe extern "C" fn stub_collation(
+    arg: *mut c_void,
+    db: *mut ffi::sqlite3,
+    _encoding: c_int,
+    name: *const c_char,
+) {
+    if arg.is_null() || name.is_null() {
+        return;
     }
-    let mut ok = true;
-    let mut unchecked = Vec::new();
-    for (name, kind) in raw_tables(conn)? {
-        if kind != TableKind::Table {
-            continue;
+    // SAFETY: `arg` is the `RefCell` a live `CheckConn` owns (it outlives
+    // its connection); `name` is a NUL-terminated string SQLite owns for
+    // the call; `db` is the connection asking.
+    unsafe {
+        let stubbed = &*(arg as *const RefCell<Vec<String>>);
+        let Ok(mut stubbed) = stubbed.try_borrow_mut() else {
+            return;
+        };
+        if stubbed.len() >= MAX_STUBS {
+            return;
         }
-        let sql = format!("PRAGMA main.integrity_check({})", sql_string(&name));
-        match run_check(conn, &sql)? {
-            Checked::Rows(rows) => ok &= !add_problems(&mut problems, rows),
-            Checked::NeedsAndroid => unchecked.push(plain_name(&name)),
-            Checked::Failed(reason) => {
-                ok = false;
-                add_problems(&mut problems, vec![reason]);
+        let rc = ffi::sqlite3_create_collation_v2(
+            db,
+            name,
+            ffi::SQLITE_UTF8,
+            std::ptr::null_mut(),
+            Some(byte_order),
+            None,
+        );
+        if rc == ffi::SQLITE_OK {
+            stubbed.push(CStr::from_ptr(name).to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// The stub's order: a byte compare, a deterministic total order.
+unsafe extern "C" fn byte_order(
+    _arg: *mut c_void,
+    left_len: c_int,
+    left: *const c_void,
+    right_len: c_int,
+    right: *const c_void,
+) -> c_int {
+    // SAFETY: SQLite passes each side's pointer and length for the call.
+    let side = |p: *const c_void, n: c_int| -> &[u8] {
+        match usize::try_from(n) {
+            Ok(n) if n > 0 && !p.is_null() => unsafe { std::slice::from_raw_parts(p.cast(), n) },
+            _ => &[],
+        }
+    };
+    match side(left, left_len).cmp(side(right, right_len)) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+impl Database {
+    /// Opens the stub check connection (see [`CheckConn`]) on the main
+    /// file: read-only, query-only, defensive, `trusted_schema` off, no
+    /// extensions, and stopped by this database's time limit or cancel.
+    fn check_conn(&self) -> Result<CheckConn, Fail> {
+        let mut conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        for (config, on) in [
+            (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+            (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false),
+        ] {
+            conn.set_db_config(config, on)?;
+        }
+        disable_load_extension(&conn).map_err(Fail::Own)?;
+        for pragma in [
+            "PRAGMA query_only=ON",
+            "PRAGMA trusted_schema=OFF",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA mmap_size=0",
+        ] {
+            run_pragma(&conn, pragma)?;
+        }
+        let stubbed = Box::new(RefCell::new(Vec::new()));
+        // SAFETY: the connection is open; the pointer is to the boxed
+        // `RefCell` the returned `CheckConn` keeps until after the
+        // connection closes.
+        let rc = unsafe {
+            ffi::sqlite3_collation_needed(
+                conn.handle(),
+                &*stubbed as *const RefCell<Vec<String>> as *mut c_void,
+                Some(stub_collation),
+            )
+        };
+        if rc != ffi::SQLITE_OK {
+            return Err(Fail::Own(SqlError::Other(
+                "The copy couldn't be checked.".into(),
+            )));
+        }
+        let guard = Arc::clone(&self.guard);
+        let stop = Arc::clone(&self.search_stop);
+        conn.progress_handler(
+            FINE_PROGRESS_STEPS,
+            Some(move || guard.past_deadline() || stop.load(Ordering::SeqCst)),
+        )?;
+        Ok(CheckConn { conn, stubbed })
+    }
+}
+
+/// The stub connection, opened the first time it's needed.
+fn checker<'a>(db: &Database, slot: &'a mut Option<CheckConn>) -> Result<&'a CheckConn, Fail> {
+    if slot.is_none() {
+        *slot = Some(db.check_conn()?);
+    }
+    slot.as_ref()
+        .ok_or_else(|| Fail::Own(SqlError::Other("The copy couldn't be checked.".into())))
+}
+
+/// Exact names of the indexes with a key column in a stubbed collation.
+fn stubbed_indexes(check: &CheckConn) -> rusqlite::Result<Vec<Vec<u8>>> {
+    let stubbed = check.stubbed.borrow().clone();
+    if stubbed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = check.conn.prepare(
+        "SELECT DISTINCT m.name, x.coll FROM main.sqlite_master AS m,
+           pragma_index_xinfo(m.name, 'main') AS x
+         WHERE m.type = 'index' AND x.key = 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let ValueRef::Text(name) = row.get_ref(0)? else {
+            continue;
+        };
+        let ValueRef::Text(coll) = row.get_ref(1)? else {
+            continue;
+        };
+        let coll = String::from_utf8_lossy(coll);
+        if stubbed.iter().any(|s| s.eq_ignore_ascii_case(&coll)) && !out.iter().any(|n| n == name) {
+            out.push(name.to_vec());
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `line` is one of the index-content lines `integrity_check`
+/// gives for `index` (whose order a stub can't judge): `wrong # of entries
+/// in index N`, `non-unique entry in index N` or `row <rowid> missing from
+/// index N`, matched exactly.
+fn is_index_content_line(line: &[u8], index: &[u8]) -> bool {
+    let ends = |prefix: &[u8]| line.len() == prefix.len() + index.len() && line.ends_with(index);
+    for prefix in [
+        &b"wrong # of entries in index "[..],
+        &b"non-unique entry in index "[..],
+    ] {
+        if ends(prefix) && line.starts_with(prefix) {
+            return true;
+        }
+    }
+    let tail = [&b" missing from index "[..], index].concat();
+    let Some(middle) = line
+        .strip_prefix(b"row ")
+        .and_then(|rest| rest.strip_suffix(tail.as_slice()))
+    else {
+        return false;
+    };
+    let digits = middle.strip_prefix(b"-").unwrap_or(middle);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+impl Database {
+    /// `PRAGMA integrity_check` (decision 7, fix round 1). When the whole
+    /// check needs a missing collation, it runs again on the stub
+    /// connection: every structural line counts, and only the
+    /// index-content lines of the stubbed indexes are dropped. Each table
+    /// is then checked on the edit connection, and a table whose own check
+    /// needs a missing collation is listed in `unchecked`. Any other reason
+    /// the whole check can't run, or tables left out of the list, is not
+    /// ok.
+    fn check_integrity(
+        &self,
+        conn: &Connection,
+        slot: &mut Option<CheckConn>,
+    ) -> Result<CheckResult, Fail> {
+        let not_ok = |reason: String| CheckResult {
+            ok: false,
+            problems: vec![reason],
+            unchecked: Vec::new(),
+        };
+        let mut problems = Vec::new();
+        match run_check(
+            conn,
+            &format!("PRAGMA main.integrity_check({MAX_PROBLEMS})"),
+        )? {
+            Checked::Rows(rows) => {
+                let bad = add_problems(&mut problems, rows);
+                return Ok(CheckResult {
+                    ok: !bad,
+                    problems,
+                    unchecked: Vec::new(),
+                });
+            }
+            Checked::Failed(reason) => return Ok(not_ok(reason)),
+            Checked::NeedsCollation => {}
+        }
+        let check = checker(self, slot)?;
+        let mut ok = match check_rows(
+            &check.conn,
+            &format!("PRAGMA main.integrity_check({STUB_CHECK_ROWS})"),
+        ) {
+            Ok(rows) => {
+                let stubbed = stubbed_indexes(check)?;
+                let kept: Vec<String> = rows
+                    .iter()
+                    .filter(|line| !stubbed.iter().any(|i| is_index_content_line(line, i)))
+                    .map(|line| plain_message(&String::from_utf8_lossy(line)))
+                    .collect();
+                !add_problems(&mut problems, kept)
+            }
+            Err(e) if interrupted(&e) => return Err(e.into()),
+            // Not ok, with the reason; the tables are still checked below.
+            Err(e) => {
+                add_problems(&mut problems, vec![plain_message(&error_parts(&e).1)]);
+                false
+            }
+        };
+        let mut unchecked = Vec::new();
+        let tables = raw_tables(conn)?;
+        for (name, kind) in &tables {
+            if *kind != TableKind::Table {
+                continue;
+            }
+            let sql = format!("PRAGMA main.integrity_check({})", sql_string(name));
+            match run_check(conn, &sql)? {
+                Checked::Rows(rows) => ok &= !add_problems(&mut problems, rows),
+                Checked::NeedsCollation => unchecked.push(plain_name(name)),
+                Checked::Failed(reason) => {
+                    ok = false;
+                    add_problems(&mut problems, vec![reason]);
+                }
             }
         }
-    }
-    // The whole-file checks (free pages, pages used twice). They compile
-    // the same index checks, so a missing collation usually stops them
-    // too; then they are left out.
-    match run_check(conn, &format!("PRAGMA main.quick_check({MAX_PROBLEMS})"))? {
-        Checked::Rows(rows) => ok &= !add_problems(&mut problems, rows),
-        Checked::NeedsAndroid => {}
-        Checked::Failed(reason) => {
+        let all: i64 = conn.query_row(
+            "SELECT count(*) FROM main.sqlite_master WHERE type IN ('table', 'view')",
+            [],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(all).unwrap_or(usize::MAX) > tables.len() {
             ok = false;
-            add_problems(&mut problems, vec![reason]);
+            add_problems(&mut problems, vec![TABLES_LEFT_OUT.into()]);
         }
+        Ok(CheckResult {
+            ok,
+            problems,
+            unchecked,
+        })
     }
-    Ok(CheckResult {
-        ok,
-        problems,
-        unchecked,
-    })
+
+    /// `PRAGMA foreign_key_check` (spec call 2: never blocks a save). When
+    /// the whole check fails on a missing collation it runs on the stub
+    /// connection; when it still fails, each table is checked on its own
+    /// (on the stub connection when one was needed), and a table whose
+    /// check fails becomes a warning with its reason. Only a time limit or
+    /// a cancel is an error.
+    fn foreign_key_violations(
+        &self,
+        conn: &Connection,
+        slot: &mut Option<CheckConn>,
+    ) -> Result<(Vec<FkViolation>, bool), Fail> {
+        let whole = "PRAGMA main.foreign_key_check";
+        let error = match fk_rows(conn, whole) {
+            Ok(found) => return Ok(found),
+            Err(e) if interrupted(&e) => return Err(e.into()),
+            Err(e) => e,
+        };
+        let stub = missing_collation(&error_parts(&error).1).is_some();
+        let target = if stub {
+            let check = checker(self, slot)?;
+            match fk_rows(&check.conn, whole) {
+                Ok(found) => return Ok(found),
+                Err(e) if interrupted(&e) => return Err(e.into()),
+                Err(_) => &check.conn,
+            }
+        } else {
+            conn
+        };
+        let mut out = Vec::new();
+        for (name, kind) in raw_tables(conn)? {
+            if kind != TableKind::Table {
+                continue;
+            }
+            let sql = format!("PRAGMA main.foreign_key_check({})", sql_string(&name));
+            let found = match fk_rows(target, &sql) {
+                Ok((found, _)) => found,
+                Err(e) if interrupted(&e) => return Err(e.into()),
+                Err(e) => vec![FkViolation {
+                    table: plain_name(&name),
+                    rowid: None,
+                    parent: String::new(),
+                    warning: Some(plain_message(&format!(
+                        "Foreign keys not checked: {}",
+                        error_parts(&e).1
+                    ))),
+                }],
+            };
+            for violation in found {
+                if out.len() == MAX_FK_SHOWN {
+                    return Ok((out, true));
+                }
+                out.push(violation);
+            }
+        }
+        Ok((out, false))
+    }
 }
 
 /// `text` as a SQL string literal.
@@ -400,10 +738,10 @@ fn sql_string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The rows of `PRAGMA foreign_key_check`: at most [`MAX_FK_SHOWN`], and
-/// whether there were more.
-fn foreign_key_violations(conn: &Connection) -> Result<(Vec<FkViolation>, bool), Fail> {
-    let mut stmt = conn.prepare("PRAGMA main.foreign_key_check")?;
+/// The rows of a foreign key check: at most [`MAX_FK_SHOWN`], and whether
+/// there were more.
+fn fk_rows(conn: &Connection, sql: &str) -> rusqlite::Result<(Vec<FkViolation>, bool)> {
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -417,6 +755,7 @@ fn foreign_key_violations(conn: &Connection) -> Result<(Vec<FkViolation>, bool),
                 _ => None,
             },
             parent: plain_name(&text_of(row.get_ref(2)?)),
+            warning: None,
         });
     }
     Ok((out, false))
@@ -463,6 +802,11 @@ fn read_stored(values: &Path, name: &str, len: u64, blob: bool) -> Result<SqlVal
         return Err(missing());
     }
     let file = std::fs::File::open(&path).map_err(|_| missing())?;
+    // The handle must be the regular file just checked (not a link put
+    // there since).
+    if !same_file(&path, &file) || file.metadata().map_or(true, |m| m.len() != len) {
+        return Err(missing());
+    }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(len + 1)
         .read_to_end(&mut bytes)
@@ -507,7 +851,9 @@ pub(crate) fn rebuild(
         return Err(SqlError::Denied(BROWSE_ONLY.into()));
     }
     if changes.len() > MAX_CHANGES {
-        return Err(SqlError::Other(TOO_MANY_CHANGES.into()));
+        return Err(SqlError::Other(format!(
+            "Undo keeps at most {MAX_CHANGES} changes."
+        )));
     }
     let (undo, scratch) = scratch_paths(&paths.work)?;
     // A folder left by a rebuild that never finished.
@@ -560,7 +906,10 @@ fn replay_in_scratch(
         .parent()
         .ok_or_else(|| SqlError::Other("The edit copy's folder can't be found.".into()))?;
     let edit = undo.parent().unwrap_or(undo);
-    let need = journal_set_size(&paths.baseline)?.saturating_add(UNDO_MIN_FREE);
+    // The replayed copy grows to about the working copy's size.
+    let need = journal_set_size(&paths.baseline)?
+        .max(journal_set_size(&paths.work).unwrap_or(0))
+        .saturating_add(UNDO_MIN_FREE);
     match free_space(edit) {
         Ok(free) if free >= need => {}
         _ => return Err(SqlError::Other(NO_ROOM_TO_UNDO.into())),
@@ -605,8 +954,15 @@ fn copy_journal_set(main: &Path, dest: &Path) -> Result<(), SqlError> {
         }
         let mut source = std::fs::File::open(&from).map_err(|_| failed())?;
         let mut target = open_private(&beside(dest, suffix)).map_err(|_| failed())?;
-        std::io::copy(&mut source, &mut target).map_err(|_| failed())?;
-        target.sync_all().map_err(|_| failed())?;
+        let full = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                SqlError::Other(NO_ROOM_TO_UNDO.into())
+            } else {
+                failed()
+            }
+        };
+        std::io::copy(&mut source, &mut target).map_err(full)?;
+        target.sync_all().map_err(full)?;
     }
     Ok(())
 }
@@ -650,11 +1006,15 @@ fn swap_in(
         }
         Err(e) => *db = Err(e),
     }
+    // The switch comes back on whatever the move did, so the reopened
+    // copy matches what the view shows.
+    let switched = match db.as_ref() {
+        Ok(reopened) if fk_on => reopened.set_foreign_keys(true),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.clone()),
+    };
     moved?;
-    let reopened = db.as_ref().map_err(Clone::clone)?;
-    if fk_on {
-        reopened.set_foreign_keys(true)?;
-    }
+    switched?;
     Ok(RebuildOutcome::Done)
 }
 
@@ -1091,7 +1451,8 @@ mod tests {
             FkViolation {
                 table: "child".into(),
                 rowid: Some(2),
-                parent: "parent".into()
+                parent: "parent".into(),
+                warning: None,
             }
         );
         assert_eq!(prep.fk[1].rowid, Some(3));
@@ -1230,6 +1591,403 @@ mod tests {
         assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
     }
 
+    /// Table `l` (2 rows) with a LOCALIZED index on page 2's table, table
+    /// `plain`, and a free list from a dropped table, as `probe2.py` built
+    /// it; then one free-list leaf slot is pointed at `l`'s root page (2),
+    /// so the next host insert would reuse that page.
+    fn freelist_into_localized(path: &Path, extra: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA page_size=4096;
+             CREATE TABLE l(name TEXT);
+             INSERT INTO l VALUES ('keep-me-1'), ('keep-me-2');
+             CREATE INDEX l_name ON l(name COLLATE NOCASE);
+             CREATE TABLE plain(a);
+             CREATE TABLE junk(a);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 400)
+             INSERT INTO junk SELECT randomblob(100) FROM c;
+             DROP TABLE junk;
+             {extra}
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
+               WHERE tbl_name = 'l';
+             PRAGMA writable_schema=OFF;"
+        ))
+        .unwrap();
+        let root: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'l'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(root, 2);
+        drop(conn);
+        let mut bytes = std::fs::read(path).unwrap();
+        let trunk = u32::from_be_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        assert!(trunk > 0, "the fixture has a free list");
+        let slot = (trunk - 1) * 4096 + 8;
+        bytes[slot..slot + 4].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn freelist_pointing_into_localized_table_fails_integrity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        freelist_into_localized(&path, "");
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok, "{:?}", prep.integrity.problems);
+        assert!(
+            prep.integrity
+                .problems
+                .iter()
+                .any(|p| p.contains("2nd reference to page 2")),
+            "{:?}",
+            prep.integrity.problems
+        );
+        assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
+    }
+
+    #[test]
+    fn unknown_module_does_not_weaken_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        // A virtual table whose module the host lacks, beside the damage.
+        freelist_into_localized(
+            &path,
+            "PRAGMA writable_schema=ON;
+             INSERT INTO sqlite_master VALUES
+               ('table', 'v', 'v', 0, 'CREATE VIRTUAL TABLE v USING nosuchmod()');
+             PRAGMA writable_schema=OFF;",
+        );
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok, "{:?}", prep.integrity.problems);
+        assert!(
+            prep.integrity
+                .problems
+                .iter()
+                .any(|p| p.contains("2nd reference to page 2"))
+        );
+        assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
+    }
+
+    #[test]
+    fn a_stubbed_collation_hides_only_its_own_index_lines() {
+        // No damage: the stub's order disagrees with the stored LOCALIZED
+        // index, and only that index's content lines are dropped.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE l(name TEXT);
+             INSERT INTO l VALUES ('B'), ('a'), ('C');
+             CREATE INDEX l_name ON l(name COLLATE NOCASE);
+             CREATE TABLE plain(a);
+             INSERT INTO plain VALUES (1);
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
+               WHERE tbl_name = 'l';
+             PRAGMA writable_schema=OFF;",
+        )
+        .unwrap();
+        drop(conn);
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(prep.integrity.ok, "{:?}", prep.integrity.problems);
+        assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
+    }
+
+    #[test]
+    fn cut_table_list_is_not_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut sql = String::from(
+            "CREATE TABLE l(name TEXT);
+             CREATE INDEX l_name ON l(name COLLATE NOCASE);",
+        );
+        for i in 0..crate::MAX_TABLES {
+            sql.push_str(&format!("CREATE TABLE t{i}(a);"));
+        }
+        sql.push_str(
+            "PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
+               WHERE tbl_name = 'l';
+             PRAGMA writable_schema=OFF;",
+        );
+        conn.execute_batch(&sql).unwrap();
+        drop(conn);
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok);
+        assert!(!prep.integrity.problems.is_empty());
+    }
+
+    fn fk_fixture(sql: &str) -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys=OFF; {sql}"))
+            .unwrap();
+        drop(conn);
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn fk_mismatch_is_a_warning() {
+        // `parent.x` isn't unique: the whole check fails with "foreign key
+        // mismatch"; `c3`'s orphan is still listed.
+        let (_dir, db) = fk_fixture(
+            "CREATE TABLE parent(id INTEGER, x TEXT);
+             CREATE TABLE child(p REFERENCES parent(x));
+             INSERT INTO child VALUES ('a');
+             CREATE TABLE c3(n REFERENCES nowhere(id));
+             INSERT INTO c3 VALUES (1);",
+        );
+        let prep = db.prepare_save().unwrap();
+        let warning = prep
+            .fk
+            .iter()
+            .find(|v| v.table == "child")
+            .expect("child's check is a warning");
+        let text = warning.warning.as_deref().unwrap();
+        assert!(text.contains("foreign key mismatch"), "{text}");
+        assert!(text.chars().all(|c| !c.is_control()));
+        assert!(
+            prep.fk
+                .iter()
+                .any(|v| v.table == "c3" && v.rowid == Some(1) && v.warning.is_none())
+        );
+        assert!(!prep.fk_more);
+    }
+
+    #[test]
+    fn fk_on_localized_parent_is_checked_or_warned() {
+        let (_dir, db) = fk_fixture(
+            "CREATE TABLE p2(name TEXT UNIQUE COLLATE NOCASE);
+             INSERT INTO p2 VALUES ('a');
+             CREATE TABLE c2(n TEXT REFERENCES p2(name));
+             INSERT INTO c2 VALUES ('a'), ('zz');
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
+               WHERE tbl_name = 'p2';
+             PRAGMA writable_schema=OFF;",
+        );
+        let prep = db.prepare_save().unwrap();
+        let c2: Vec<&FkViolation> = prep.fk.iter().filter(|v| v.table == "c2").collect();
+        assert!(!c2.is_empty(), "{:?}", prep.fk);
+        // Checked with the stub: the orphan row, and nothing else.
+        assert_eq!(
+            c2,
+            vec![&FkViolation {
+                table: "c2".into(),
+                rowid: Some(2),
+                parent: "p2".into(),
+                warning: None,
+            }]
+        );
+    }
+
+    /// `base/app.db` in WAL mode whose last 10 of 15 rows are only in its
+    /// `-wal`, copied to `work/` as the core copies it.
+    fn wal_copy() -> Copy {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let writer = rusqlite::Connection::open(&source).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t(a);
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5)
+                 INSERT INTO t(rowid, a) SELECT x, x FROM c;
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 WITH RECURSIVE c(x) AS (SELECT 6 UNION ALL SELECT x + 1 FROM c WHERE x < 15)
+                 INSERT INTO t(rowid, a) SELECT x, x FROM c;",
+            )
+            .unwrap();
+        let mut paths = Vec::new();
+        for sub in ["base", "work", "values"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            paths.push(dir.path().join(sub).join("app.db"));
+        }
+        for main in &paths[..2] {
+            std::fs::copy(&source, main).unwrap();
+            std::fs::copy(dir.path().join("source.db-wal"), beside(main, "-wal")).unwrap();
+        }
+        drop(writer);
+        Copy {
+            paths: EditPaths {
+                work: paths[1].clone(),
+                baseline: paths[0].clone(),
+                values: dir.path().join("values"),
+            },
+            dir,
+        }
+    }
+
+    #[test]
+    fn undo_from_a_wal_baseline_keeps_its_wal_rows() {
+        let copy = wal_copy();
+        let worker = DbWorker::spawn_edit(copy.paths.clone(), plenty);
+        assert_eq!(ints(&worker, 1, "SELECT count(*) FROM t"), vec![15]);
+        let c1 = apply(&worker, 2, set("t", 12, "a", SqlValue::Int(120)));
+        apply(&worker, 3, set("t", 13, "a", SqlValue::Int(130)));
+        assert_eq!(
+            rebuild_with(&worker, 4, vec![c1]),
+            DbReply::Rebuilt(Ok(RebuildOutcome::Done))
+        );
+        assert_eq!(ints(&worker, 5, "SELECT count(*) FROM t"), vec![15]);
+        assert_eq!(
+            ints(
+                &worker,
+                6,
+                "SELECT a FROM t WHERE rowid IN (12, 13) ORDER BY rowid"
+            ),
+            vec![120, 13]
+        );
+        // The baseline is untouched: still with its `-wal`.
+        assert!(beside(&copy.paths.baseline, "-wal").exists());
+        assert!(!copy.undo_dir().exists());
+    }
+
+    #[test]
+    fn undo_from_a_baseline_with_a_hot_journal_rolls_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("h.db");
+        let writer = rusqlite::Connection::open(&source).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TABLE t(a, b);
+                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 2000)
+                 INSERT INTO t(rowid, a, b) SELECT i, i, printf('%.200c', 'x') FROM c;
+                 PRAGMA cache_size=1;
+                 BEGIN;
+                 UPDATE t SET a = -a, b = printf('%.300c', 'y');
+                 DELETE FROM t WHERE a < -1000;",
+            )
+            .unwrap();
+        let journal = dir.path().join("h.db-journal");
+        assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+        let mut paths = Vec::new();
+        for sub in ["base", "work", "values"] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            paths.push(dir.path().join(sub).join("app.db"));
+        }
+        for main in &paths[..2] {
+            std::fs::copy(&source, main).unwrap();
+            std::fs::copy(&journal, beside(main, "-journal")).unwrap();
+        }
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        let paths = EditPaths {
+            work: paths[1].clone(),
+            baseline: paths[0].clone(),
+            values: dir.path().join("values"),
+        };
+        let worker = DbWorker::spawn_edit(paths.clone(), plenty);
+        let c1 = apply(&worker, 1, set("t", 1, "a", SqlValue::Int(100)));
+        apply(&worker, 2, set("t", 2, "a", SqlValue::Int(200)));
+        assert_eq!(
+            rebuild_with(&worker, 3, vec![c1]),
+            DbReply::Rebuilt(Ok(RebuildOutcome::Done))
+        );
+        assert_eq!(ints(&worker, 4, "SELECT count(*) FROM t"), vec![2000]);
+        assert_eq!(
+            ints(
+                &worker,
+                5,
+                "SELECT a FROM t WHERE rowid <= 3 ORDER BY rowid"
+            ),
+            vec![100, 2, 3]
+        );
+        assert_eq!(
+            rows(&worker, 6, "SELECT total(a) FROM t WHERE rowid > 1"),
+            vec![vec![Cell::Real((2000 * 2001 / 2 - 1) as f64)]]
+        );
+        // The baseline keeps its journal; the working copy has none.
+        assert!(beside(&paths.baseline, "-journal").exists());
+        assert!(!beside(&paths.work, "-journal").exists());
+        assert!(!dir.path().join("undo").exists());
+    }
+
+    #[test]
+    fn a_view_made_last_does_not_hide_freelist_damage() {
+        // No Android collation: the plain whole check runs, but SQLite
+        // makes it partial when a view is first in its schema hash.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size=4096;
+             CREATE TABLE l(name TEXT);
+             INSERT INTO l VALUES ('keep-me-1'), ('keep-me-2');
+             CREATE TABLE plain(a);
+             CREATE TABLE junk(a);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 400)
+             INSERT INTO junk SELECT randomblob(100) FROM c;
+             DROP TABLE junk;
+             CREATE VIEW vw AS SELECT * FROM l;",
+        )
+        .unwrap();
+        drop(conn);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let trunk = u32::from_be_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let slot = (trunk - 1) * 4096 + 8;
+        bytes[slot..slot + 4].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        // SQLite's own whole check misses it.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let whole: String = raw
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(whole, "ok");
+        drop(raw);
+
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok);
+        assert!(
+            prep.integrity
+                .problems
+                .iter()
+                .any(|p| p == "2nd reference to page 2"),
+            "{:?}",
+            prep.integrity.problems
+        );
+    }
+
+    #[test]
+    fn page_accounting_passes_healthy_files() {
+        for vacuum in ["NONE", "FULL", "INCREMENTAL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.db");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA page_size=1024; PRAGMA auto_vacuum={vacuum};
+                 CREATE TABLE big(a, b);
+                 WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300)
+                 INSERT INTO big SELECT x, randomblob(3000) FROM c;
+                 CREATE INDEX big_a ON big(a);
+                 CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+                 INSERT INTO w SELECT printf('k%05d', a), b FROM big WHERE a < 100;
+                 CREATE VIRTUAL TABLE ft USING fts5(x);
+                 INSERT INTO ft SELECT printf('word%d other', a) FROM big;
+                 CREATE VIEW vw AS SELECT a FROM big;
+                 DELETE FROM big WHERE a % 3 = 0;
+                 CREATE VIRTUAL TABLE voc USING fts5vocab(ft, 'row');"
+            ))
+            .unwrap();
+            drop(conn);
+            let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+            let prep = db.prepare_save().unwrap();
+            assert!(prep.integrity.ok, "{vacuum}: {:?}", prep.integrity.problems);
+        }
+    }
+
     #[test]
     fn long_requests_have_long_deadlines() {
         let want = 2 * MAINT_TIMEOUT + Duration::from_secs(2);
@@ -1253,6 +2011,7 @@ mod tests {
             table: "secret-t".into(),
             rowid: Some(4),
             parent: "secret-p".into(),
+            warning: Some("secret-w".into()),
         };
         assert!(!format!("{v:?}").contains("secret"));
         let req = DbRequest::Rebuild {

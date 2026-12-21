@@ -875,7 +875,8 @@ fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
             DbReply::Search(db.search(&spec, &db.search_stop, secret))
         }
         DbRequest::Locate { table, key, .. } => DbReply::Located(db.locate(&table, &key)),
-        // `serve` rebuilds itself: it replaces the database.
+        // Never reached: `serve` answers Rebuild itself, since it replaces
+        // the database a handler only borrows.
         DbRequest::Rebuild { .. } => {
             DbReply::Rebuilt(Err(SqlError::Other("Undo isn't available here.".into())))
         }

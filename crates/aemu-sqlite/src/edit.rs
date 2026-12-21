@@ -765,7 +765,7 @@ fn resolved(dest: &Path) -> Result<PathBuf, SqlError> {
 
 /// Whether `path` is (still) the regular file `file` is open on: the same
 /// device and inode on Unix; elsewhere, a regular file and not a link.
-fn same_file(path: &Path, file: &std::fs::File) -> bool {
+pub(crate) fn same_file(path: &Path, file: &std::fs::File) -> bool {
     let Ok(at_path) = std::fs::symlink_metadata(path) else {
         return false;
     };
