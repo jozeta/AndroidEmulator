@@ -12,13 +12,12 @@ use super::dbowner::{
     DbEditCopy, DbHashes, NO_OWNER, app_uid, check_owner, db_edit_block, db_owner, file_sha256,
     resolve_owned, running_or_error, stop_owner,
 };
-use super::files::{
-    bad_path, create_private_dir, fresh_marker, make_private, new_private_dir, strip_marker,
-};
+use super::files::{bad_path, fresh_marker, make_private, new_private_dir, strip_marker};
 use super::{Target, ToolUpdate, target};
 use crate::media::safe_file_name;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_adb::{AdbError, TransferLimits, validate_remote_path};
+use aemu_platform::{create_owner_only_file, ensure_owner_only_dir};
 use aemu_sdk::UserError;
 use aemu_sqlite::EditPaths;
 use std::path::{Path, PathBuf};
@@ -298,7 +297,7 @@ pub(super) async fn fetch(
     };
     // Owner-only from its first moment, as every private host file is (on
     // Windows the protected one-entry DACL, which a folder doesn't pass on).
-    let file = aemu_platform::create_owner_only_file(dest)
+    let file = create_owner_only_file(dest)
         .map_err(|e| Fetch::Failed(copy_error(name, &AdbError::from(e))))?;
     let written = t
         .adb
@@ -371,13 +370,7 @@ pub(crate) async fn copy_database(
             e.to_string(),
         )
     };
-    match create_private_dir(root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(save_failed(e)),
-    }
-    let dir =
-        new_private_dir(root, &format!("{DIR_PREFIX}{}", fresh_marker())).map_err(save_failed)?;
+    let dir = new_copy_dir(root).map_err(save_failed)?;
     // From here on, any way out but success removes the folder.
     let copy = DbCopy {
         file: dir.join(&name),
@@ -604,13 +597,7 @@ pub(crate) async fn copy_for_edit(
             e.to_string(),
         )
     };
-    match create_private_dir(root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(save_failed(e)),
-    }
-    let dir =
-        new_private_dir(root, &format!("{DIR_PREFIX}{}", fresh_marker())).map_err(save_failed)?;
+    let dir = new_copy_dir(root).map_err(save_failed)?;
     let paths = EditPaths {
         work: dir.join(WORK_DIR).join(&name),
         baseline: dir.join(BASE_DIR).join(&name),
@@ -621,7 +608,7 @@ pub(crate) async fn copy_for_edit(
         file: paths.work.clone(),
         dir: dir.clone(),
     };
-    create_private_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
+    ensure_owner_only_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
     let size = match fetch(
         t,
         &access,
@@ -784,15 +771,40 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A fresh copy folder `<root>/db-<16 hex>` (`-2`, ... if taken), made new
+/// and owner-only, in `root` made owner-only too (0700 on Unix; on Windows
+/// the protected one-entry DACL, which no folder passes on, so each is set).
+fn new_copy_dir(root: &Path) -> std::io::Result<PathBuf> {
+    ensure_owner_only_dir(root)?;
+    let dir = new_private_dir(root, &format!("{DIR_PREFIX}{}", fresh_marker()))?;
+    if let Err(e) = ensure_owner_only_dir(&dir) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
+    Ok(dir)
+}
+
+/// Copies `from` into a new owner-only file `to` (`create_owner_only_file`,
+/// never over an existing name or through a link), synced.
+fn copy_owner_only(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let mut dest = create_owner_only_file(to)?;
+    std::io::copy(&mut src, &mut dest)?;
+    dest.sync_all()
+}
+
 /// Copies the working files to `base/`, makes `values/`, makes the whole
 /// folder owner-only and hashes the baseline. Blocking.
 fn make_baseline(dir: &Path, paths: &EditPaths, suffixes: &[&str]) -> std::io::Result<DbHashes> {
-    create_private_dir(&dir.join(BASE_DIR))?;
-    std::fs::copy(&paths.work, &paths.baseline)?;
+    ensure_owner_only_dir(&dir.join(BASE_DIR))?;
+    copy_owner_only(&paths.work, &paths.baseline)?;
     for suffix in suffixes {
-        std::fs::copy(beside(&paths.work, suffix), beside(&paths.baseline, suffix))?;
+        copy_owner_only(
+            &beside(&paths.work, suffix),
+            &beside(&paths.baseline, suffix),
+        )?;
     }
-    create_private_dir(&paths.values)?;
+    ensure_owner_only_dir(&paths.values)?;
     make_private(dir)?;
     let hash = |suffix: &str| -> std::io::Result<Option<String>> {
         if suffixes.contains(&suffix) {
@@ -1825,6 +1837,47 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn edit_copy_folders_and_baseline_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, _) = target_with(
+            tmp.path(),
+            &edit_rules(&[
+                e_ok("a.db-journal", "printf j"),
+                e_ok("a.db-wal", "printf w"),
+                e_ok("a.db", "printf main"),
+            ]),
+        );
+        let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
+        let dir = top(&copy);
+        // The checks the platform makes (on Windows the protected DACL),
+        // through the open folder or file.
+        let owner_only =
+            |p: &Path| aemu_platform::is_owner_only(&std::fs::File::open(p).unwrap()).unwrap();
+        for d in [
+            root.clone(),
+            dir.clone(),
+            dir.join("work"),
+            dir.join("base"),
+            edit.paths.values.clone(),
+        ] {
+            assert!(owner_only(&d), "{}", d.display());
+        }
+        for side in ["work", "base"] {
+            for f in ["a.db", "a.db-wal", "a.db-journal"] {
+                let p = dir.join(side).join(f);
+                assert!(owner_only(&p), "{}", p.display());
+            }
+        }
+        // The baseline holds the working files' bytes.
+        assert_eq!(std::fs::read(&edit.paths.baseline).unwrap(), b"main");
+        assert_eq!(
+            std::fs::read(beside(&edit.paths.baseline, "-wal")).unwrap(),
+            b"w"
+        );
+    }
+
     #[test]
     fn undo_min_free_equals_min_free_disk() {
         assert_eq!(aemu_sqlite::UNDO_MIN_FREE, aemu_platform::MIN_FREE_DISK);
