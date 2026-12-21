@@ -89,6 +89,31 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// leaves alone (a draft is filled from the device without [`LOCK`]).
 static DRAFTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// The records being written back to a device now (by name, once per
+/// [`BackupHold`]), which a prune never removes: a restore reads its parts
+/// from disk after it took a backup of its own, and that backup's prune
+/// must not take them away.
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps one record from being pruned while it lives (see
+/// [`BackupStore::hold`]).
+pub(crate) struct BackupHold(String);
+
+impl fmt::Debug for BackupHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BackupHold(len {})", self.0.len())
+    }
+}
+
+impl Drop for BackupHold {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = held.iter().position(|s| *s == self.0) {
+            held.swap_remove(i);
+        }
+    }
+}
+
 /// One file of a database: the main file or the `-wal` or `-journal` beside
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +467,15 @@ impl BackupStore {
         })
     }
 
+    /// Keeps record `id` (of any device) from being pruned until the hold
+    /// is dropped; a record already gone stays gone.
+    pub(crate) fn hold(&self, id: &BackupId) -> BackupHold {
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id.0.clone());
+        BackupHold(id.0.clone())
+    }
+
     /// Database backup `id`'s parts, main first, each with its file and
     /// SHA-256: every part is checked to be an owner-only plain file (never a link) of
     /// the size and SHA-256 its sidecar names, hashed in 1 MiB reads. A text
@@ -551,6 +585,7 @@ impl BackupStore {
                 }
             }
         }
+        let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let mut files = backups.len();
         let mut bytes: u64 = backups.iter().map(|(_, size)| *size).sum();
         let mut removed = 0u32;
@@ -558,7 +593,7 @@ impl BackupStore {
             if files <= self.max_files && bytes <= self.max_bytes {
                 break;
             }
-            if protected.contains(&stem.as_str()) {
+            if protected.contains(&stem.as_str()) || held.contains(stem) {
                 continue;
             }
             if std::fs::remove_file(dir.join(format!("{stem}{BAK}"))).is_ok() {

@@ -837,16 +837,34 @@ async fn stage_and_write(
     }
 }
 
+/// Why Restore (and Compare) of the text path refuse a database backup.
+pub const DATABASE_BACKUP_ELSEWHERE: &str =
+    "This is a database backup: restore it from the Database view.";
+
+/// Why a backup can't be read here.
+enum BackupError {
+    /// Not a backup of that path on that device (any more).
+    Gone,
+    /// A database record: the Database view restores it.
+    Database,
+    Unreadable(std::io::Error),
+}
+
 /// Why a backup couldn't be read: gone (not a backup of that path on that
-/// device) or unreadable.
-fn backup_error(e: Option<std::io::Error>) -> UserError {
+/// device), a database record, or unreadable.
+fn backup_error(e: BackupError) -> UserError {
     match e {
-        None => uerr(
+        BackupError::Gone => uerr(
             "That backup isn't there any more",
             "Choose another backup of this file.",
             "",
         ),
-        Some(e) => uerr(
+        BackupError::Database => uerr(
+            "That backup can't be used here",
+            DATABASE_BACKUP_ELSEWHERE,
+            "",
+        ),
+        BackupError::Unreadable(e) => uerr(
             "That backup couldn't be read",
             "It may be damaged. Choose another backup of this file.",
             e.kind().to_string(),
@@ -854,7 +872,8 @@ fn backup_error(e: Option<std::io::Error>) -> UserError {
     }
 }
 
-/// Backup `id`'s bytes, only when it is a backup of `path` on `device`.
+/// Backup `id`'s bytes, only when it is a text backup of `path` on
+/// `device` (a database record is refused before anything is read).
 async fn backup_bytes(
     store: &BackupStore,
     device: &str,
@@ -868,13 +887,19 @@ async fn backup_bytes(
         id.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        if !s.list(&d, &p).iter().any(|b| b.id == wanted) {
-            return Err(None);
+        match s.list(&d, &p).iter().find(|b| b.id == wanted) {
+            None => return Err(BackupError::Gone),
+            Some(b) if b.is_database() => return Err(BackupError::Database),
+            Some(_) => {}
         }
-        s.read(&d, &wanted).map_err(Some)
+        s.read(&d, &wanted).map_err(BackupError::Unreadable)
     })
     .await
-    .unwrap_or_else(|_| Err(Some(std::io::Error::other("the read stopped"))))
+    .unwrap_or_else(|_| {
+        Err(BackupError::Unreadable(std::io::Error::other(
+            "the read stopped",
+        )))
+    })
     .map_err(backup_error)
 }
 
@@ -1692,6 +1717,48 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         };
         assert!(!touched);
         assert_eq!(kinds(&log).len(), before);
+    }
+
+    /// Restore and Compare of a database record (the text path) are refused
+    /// with a plain reason, before anything reaches the device.
+    #[tokio::test]
+    async fn text_restore_of_a_database_record_is_refused() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::new(dir.path().join("backups"));
+        let draft = store.begin_database(DEVICE, FILE).unwrap();
+        aemu_platform::create_owner_only_file(draft.part_file(crate::DbPart::Main))
+            .unwrap()
+            .write_all(OLD)
+            .unwrap();
+        let (rec, _) = draft.commit(&[crate::DbPart::Main], &[]).unwrap();
+        let rules = rules(dir.path(), &Fake::default(), OLD);
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let u = restore_on(&t, &store, DEVICE, FILE, &rec.id, 9, &[]).await;
+        match &u {
+            ToolUpdate::SaveFailed {
+                request,
+                error,
+                touched,
+                ..
+            } => {
+                assert_eq!(*request, 9);
+                assert!(!touched);
+                assert_eq!(error.next_step, DATABASE_BACKUP_ELSEWHERE);
+            }
+            other => panic!("expected SaveFailed, got {other:?}"),
+        }
+        assert!(kinds(&log).is_empty(), "nothing reached the device");
+        assert_eq!(
+            DATABASE_BACKUP_ELSEWHERE,
+            "This is a database backup: restore it from the Database view."
+        );
+        // Compare's read says the same.
+        let e = backup_bytes(&store, DEVICE, FILE, &rec.id)
+            .await
+            .unwrap_err();
+        assert_eq!(e.next_step, DATABASE_BACKUP_ELSEWHERE);
+        assert_eq!(store.list(DEVICE, FILE).len(), 1, "no backup was taken");
     }
 
     #[tokio::test]

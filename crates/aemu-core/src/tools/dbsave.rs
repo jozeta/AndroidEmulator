@@ -1,6 +1,7 @@
 //! Saving an edited database back to the device (spec call 10), and
 //! writing a database backup's parts back ([`write_parts`], for the
-//! automatic restore here and Restore).
+//! automatic restore here and Restore, [`restore_database_on`], which
+//! follows the same order with the backup's parts in place of the copy).
 //!
 //! The order never changes:
 //! 1. the request is checked: a plain path, `local` the working file
@@ -61,7 +62,7 @@ use super::save::{
     WRITE_SCRIPT, WriteSlot, is_sha256, plain_path, staging_dir, step, step_error,
 };
 use super::{Target, ToolUpdate, fresh_marker, target};
-use crate::filebackup::{BackupInfo, BackupStore, DbPart};
+use crate::filebackup::{BackupId, BackupInfo, BackupStore, DbPart};
 use crate::state::{SharedCore, uerr};
 use aemu_platform::{MIN_FREE_DISK, ensure_owner_only_dir};
 use aemu_sdk::UserError;
@@ -406,11 +407,13 @@ impl DbSaveOutcome {
     }
 }
 
-/// The answers of one database save.
+/// The answers of one database save or restore.
 struct Answer<'a> {
     path: &'a str,
     request: u64,
     name: String,
+    /// "save" or "restore", for the titles.
+    verb: &'static str,
 }
 
 impl Answer<'_> {
@@ -423,10 +426,15 @@ impl Answer<'_> {
         }
     }
 
+    /// The title of a failure: "Couldn't save <name>".
+    fn title(&self) -> String {
+        format!("Couldn't {} {}", self.verb, self.name)
+    }
+
     /// Nothing written: `next_step` says why.
     fn refused(&self, next_step: &str, details: impl Into<String>) -> ToolUpdate {
         self.failed(
-            uerr(format!("Couldn't save {}", self.name), next_step, details),
+            uerr(self.title(), next_step, details),
             DbSaveOutcome::Untouched,
         )
     }
@@ -439,6 +447,33 @@ pub(crate) enum PartsCheck {
     Verified,
     /// They were written, but the device's answer couldn't be read.
     Unchecked(String),
+}
+
+/// What a failed [`write_parts`] left on the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartsLeft {
+    /// Nothing was written: refused before the first write, or the main
+    /// file's write answered a code that changed nothing.
+    Untouched,
+    /// Something was (or may have been) written.
+    Touched,
+    /// A write's answer never came: it may still be running on the device.
+    NoAnswer,
+}
+
+/// Why [`write_parts`] failed, and what it left.
+#[derive(Debug)]
+pub(crate) struct PartsError {
+    pub error: UserError,
+    pub left: PartsLeft,
+}
+
+/// Whether `parts` make one database: exactly one main file, no part twice.
+fn makes_one_database(parts: &[(DbPart, PathBuf, String)]) -> bool {
+    DbPart::ALL.into_iter().all(|p| {
+        let n = parts.iter().filter(|(q, _, _)| *q == p).count();
+        if p == DbPart::Main { n == 1 } else { n <= 1 }
+    })
 }
 
 /// The edit copy that `req` names: the working file of an edit copy of
@@ -705,8 +740,9 @@ async fn wait_until_stable(t: &Target, access: &DataAccess, path: &str, times: &
 /// `-journal`), each recorded `-wal` or `-journal` made again with
 /// [`DB_CREATE_SCRIPT`], and then every part's SHA-256 checked, with the
 /// parts not recorded absent. `uid` is the app's (from `check_owner`).
-/// `Err` when something wasn't written; `Ok(Unchecked)` when everything was
-/// written but the check couldn't be read.
+/// `Err` when something wasn't written, saying what it left
+/// ([`PartsLeft`]); `Ok(Unchecked)` when everything was written but the
+/// check couldn't be read.
 pub(crate) async fn write_parts(
     t: &Target,
     access: &DataAccess,
@@ -714,21 +750,23 @@ pub(crate) async fn write_parts(
     uid: u64,
     path: &str,
     parts: &[(DbPart, PathBuf, String)],
-) -> Result<PartsCheck, UserError> {
+) -> Result<PartsCheck, PartsError> {
     let name = name_for_text(path);
-    let fail =
-        |next: &str, details: String| uerr(format!("Couldn't write {name} back"), next, details);
-    let mains = parts.iter().filter(|(p, _, _)| *p == DbPart::Main).count();
-    let unique = DbPart::ALL
-        .into_iter()
-        .all(|p| parts.iter().filter(|(q, _, _)| *q == p).count() <= 1);
-    if mains != 1 || !unique || !plain_path(path) {
+    let fail = |next: &str, details: String, left: PartsLeft| PartsError {
+        error: uerr(format!("Couldn't write {name} back"), next, details),
+        left,
+    };
+    if !makes_one_database(parts) || !plain_path(path) {
         return Err(fail(
             "The backup's parts don't make one database.",
             String::new(),
+            PartsLeft::Untouched,
         ));
     }
-    stop_owner(t, owner).await?;
+    stop_owner(t, owner).await.map_err(|error| PartsError {
+        error,
+        left: PartsLeft::Untouched,
+    })?;
     sweep_cache(t, access).await;
     let mut staged: Vec<(DbPart, Staged)> = Vec::new();
     // Main first: its write removes the companions made after it.
@@ -744,11 +782,16 @@ pub(crate) async fn write_parts(
                 return Err(fail(
                     "The backup changed on this computer while it was sent.",
                     String::new(),
+                    PartsLeft::Untouched,
                 ));
             }
             Err(details) => {
                 remove_staged(staged.into_iter().map(|(_, s)| s).collect()).await;
-                return Err(fail("The backup couldn't be sent to the device.", details));
+                return Err(fail(
+                    "The backup couldn't be sent to the device.",
+                    details,
+                    PartsLeft::Untouched,
+                ));
             }
         }
     }
@@ -758,7 +801,8 @@ pub(crate) async fn write_parts(
         uid: uid.to_string(),
         path,
     };
-    // The main file first: its write removes the companions.
+    // The main file first: its write removes the companions. A code that
+    // changed nothing on it leaves the device as it was.
     let mut written = Ok(());
     for (part, s) in staged.iter() {
         let (file, inner) = match part {
@@ -766,13 +810,30 @@ pub(crate) async fn write_parts(
             other => (format!("{}{}", dest.path, other.suffix()), DB_CREATE_SCRIPT),
         };
         let code = run_write(t, &dest, &file, s.path(), inner).await;
-        if code.as_deref() != Some("0") {
-            written = Err(fail(
-                "The backup couldn't be written on the device.",
-                code.map(|c| format!("code {c}")).unwrap_or_default(),
-            ));
-            break;
+        match code.as_deref() {
+            Some("0") => continue,
+            None => {
+                written = Err(fail(
+                    "The device didn't answer the write.",
+                    String::new(),
+                    PartsLeft::NoAnswer,
+                ));
+            }
+            Some(c) => {
+                let nothing = (*part == DbPart::Main)
+                    .then(|| untouched_reason(c))
+                    .flatten();
+                written = Err(match nothing {
+                    Some(reason) => fail(reason, format!("code {c}"), PartsLeft::Untouched),
+                    None => fail(
+                        "The backup couldn't be written on the device.",
+                        format!("code {c}"),
+                        PartsLeft::Touched,
+                    ),
+                });
+            }
         }
+        break;
     }
     remove_staged(staged.into_iter().map(|(_, s)| s).collect()).await;
     written?;
@@ -782,6 +843,7 @@ pub(crate) async fn write_parts(
         Ok(_) => Err(fail(
             "What is on the device now doesn't match the backup.",
             String::new(),
+            PartsLeft::Touched,
         )),
         Err(details) => Ok(PartsCheck::Unchecked(details)),
     }
@@ -805,6 +867,7 @@ pub(crate) async fn save_database_on(
         path: &req.path,
         request: req.request,
         name: name_for_text(&req.path),
+        verb: "save",
     };
     if !plain_path(&req.path) {
         return a.failed(bad_path(), DbSaveOutcome::Untouched);
@@ -864,22 +927,8 @@ pub(crate) async fn save_database_on(
             );
         }
     };
-    let odd = state.not_regular();
-    if !odd.is_empty() {
-        let names: Vec<String> = odd
-            .iter()
-            .map(|p| match p {
-                DbPart::Main => "main file".to_owned(),
-                other => format!("{} file", other.suffix()),
-            })
-            .collect();
-        return a.refused(
-            &format!(
-                "Its {} isn't a regular file any more, so nothing was written.",
-                names.join(" and ")
-            ),
-            "",
-        );
+    if let Some(reason) = not_regular_reason(&state) {
+        return a.refused(&reason, "");
     }
     if state.main == PartState::Absent {
         return a.refused(
@@ -966,22 +1015,7 @@ pub(crate) async fn save_database_on(
     let sha = staged.sha256().to_owned();
 
     // The app must still be stopped (a broadcast or a job may wake it).
-    let app = owner.package.clone();
-    let mut running = running_or_error(t, &owner).await;
-    if matches!(running, Ok(true)) {
-        running = match t
-            .adb
-            .force_stop_user(&t.serial, &owner.package, owner.user)
-            .await
-        {
-            Ok(()) => running_or_error(t, &owner).await,
-            Err(e) => Err(uerr(
-                format!("Couldn't stop {app}"),
-                "Nothing was written. Try again.",
-                e.to_string(),
-            )),
-        };
-    }
+    let running = running_after_restop(t, &owner).await;
     // The last point where a closed copy stops the save: past it the write
     // runs and is answered for.
     if running.is_ok() && cancelled() {
@@ -992,14 +1026,7 @@ pub(crate) async fn save_database_on(
         Ok(false) => {}
         Ok(true) => {
             staged.remove().await;
-            return a.failed(
-                uerr(
-                    format!("{app} started again; nothing was written"),
-                    "Close it on the device and save again.",
-                    "",
-                ),
-                DbSaveOutcome::Untouched,
-            );
+            return a.failed(started_again(&owner), DbSaveOutcome::Untouched);
         }
         Err(e) => {
             staged.remove().await;
@@ -1022,11 +1049,7 @@ pub(crate) async fn save_database_on(
         staged.remove().await;
         if !stable {
             return a.failed(
-                uerr(
-                    format!("Couldn't save {}", a.name),
-                    UNSETTLED,
-                    "The device didn't answer the write.",
-                ),
+                uerr(a.title(), UNSETTLED, "The device didn't answer the write."),
                 DbSaveOutcome::WriteUncertain { restored: None },
             );
         }
@@ -1042,7 +1065,7 @@ pub(crate) async fn save_database_on(
         };
         return a.failed(
             uerr(
-                format!("Couldn't save {}", a.name),
+                a.title(),
                 outcome.text().unwrap_or_default(),
                 "The device didn't answer the write.",
             ),
@@ -1099,12 +1122,440 @@ pub(crate) async fn save_database_on(
     // The write failed or can't be told: the backup goes back.
     let outcome = restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await;
     a.failed(
-        uerr(
-            format!("Couldn't save {}", a.name),
-            outcome.text().unwrap_or_default(),
-            cause,
-        ),
+        uerr(a.title(), outcome.text().unwrap_or_default(), cause),
         outcome,
+    )
+}
+
+/// Why Restore in the Database view refuses a text backup.
+pub const TEXT_BACKUP_ELSEWHERE: &str =
+    "This is a text backup, not a database backup, so it can't be restored here.";
+/// A failed restore, the database as it was before written back and
+/// checked ([`DbSaveOutcome::Restored`] `{ verified: true }`).
+pub const RESTORE_UNDONE_CHECKED: &str =
+    "The restore failed, so the database as it was before was written back and checked.";
+/// [`DbSaveOutcome::Restored`] `{ verified: false }` after a restore.
+pub const RESTORE_UNDONE_UNCHECKED: &str = "The restore failed. The database as it was before was written back but couldn't be checked; open the database again to see what it holds.";
+/// [`DbSaveOutcome::RestoreFailed`] after a restore.
+pub const RESTORE_NOT_UNDONE: &str = "The restore failed and the database as it was before couldn't be written back. It is kept on this computer as the newest backup: use Restore… to try again.";
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: Some(true) }` after a
+/// restore.
+pub const RESTORE_MAYBE_CHECKED: &str = "The restore may have been written; the database as it was before was written back and checked.";
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: Some(false) }` after a
+/// restore.
+pub const RESTORE_MAYBE_UNCHECKED: &str = "The restore may have been written; the database as it was before was written back but couldn't be checked.";
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: None }` after a restore.
+pub const RESTORE_UNSETTLED: &str = "The restore may have been written, and the database was still changing on the device, so the database as it was before wasn't written back. It is kept on this computer as the newest backup: use Restore… once the app is stopped.";
+
+impl DbSaveOutcome {
+    /// What the dialog says about a failed restore (`None` when nothing
+    /// was written). What goes back here is the record the restore took of
+    /// the database as it was before.
+    pub fn restore_text(&self) -> Option<&'static str> {
+        match self {
+            DbSaveOutcome::Untouched => None,
+            DbSaveOutcome::Restored { verified: true } => Some(RESTORE_UNDONE_CHECKED),
+            DbSaveOutcome::Restored { verified: false } => Some(RESTORE_UNDONE_UNCHECKED),
+            DbSaveOutcome::RestoreFailed => Some(RESTORE_NOT_UNDONE),
+            DbSaveOutcome::WriteUncertain {
+                restored: Some(true),
+            } => Some(RESTORE_MAYBE_CHECKED),
+            DbSaveOutcome::WriteUncertain {
+                restored: Some(false),
+            } => Some(RESTORE_MAYBE_UNCHECKED),
+            DbSaveOutcome::WriteUncertain { restored: None } => Some(RESTORE_UNSETTLED),
+        }
+    }
+}
+
+/// A request to write a database backup back (see
+/// `ToolCommand::RestoreDatabase`).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DbRestoreRequest {
+    /// The device database the record was taken of.
+    pub path: String,
+    /// The record (a database backup of `path` on this device).
+    pub id: BackupId,
+    /// The files open in a viewer: their newest backup is never pruned
+    /// (`path` always counts as open).
+    pub pinned: Vec<String>,
+    /// The caller's number for this restore; the answer echoes it.
+    pub request: u64,
+}
+
+impl fmt::Debug for DbRestoreRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbRestoreRequest")
+            .field("path_len", &self.path.len())
+            .field("id", &self.id)
+            .field("pinned", &self.pinned.len())
+            .field("request", &self.request)
+            .finish()
+    }
+}
+
+/// Why a record can't be restored here.
+enum RecordError {
+    /// Not a backup of that path on that device (any more).
+    Gone,
+    /// A text backup.
+    Text,
+    /// Unreadable, or its parts don't match its sidecar or make no
+    /// database.
+    Damaged(std::io::Error),
+}
+
+/// Record `id`'s parts, main first, each checked against its sidecar
+/// (`read_database`): only a database record of `path` on `device` whose
+/// parts make one database. Blocking.
+fn read_record(
+    store: &BackupStore,
+    device: &str,
+    path: &str,
+    id: &BackupId,
+) -> Result<Vec<(DbPart, PathBuf, String)>, RecordError> {
+    match store.list(device, path).iter().find(|b| b.id == *id) {
+        None => return Err(RecordError::Gone),
+        Some(b) if !b.is_database() => return Err(RecordError::Text),
+        Some(_) => {}
+    }
+    let parts = store
+        .read_database(device, id)
+        .map_err(RecordError::Damaged)?;
+    if !makes_one_database(&parts) {
+        return Err(RecordError::Damaged(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "The backup's parts don't make one database",
+        )));
+    }
+    Ok(parts)
+}
+
+/// Why a state with a part that isn't a regular file can't be written over.
+fn not_regular_reason(state: &DeviceDbState) -> Option<String> {
+    let odd = state.not_regular();
+    if odd.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = odd
+        .iter()
+        .map(|p| match p {
+            DbPart::Main => "main file".to_owned(),
+            other => format!("{} file", other.suffix()),
+        })
+        .collect();
+    Some(format!(
+        "Its {} isn't a regular file any more, so nothing was written.",
+        names.join(" and ")
+    ))
+}
+
+/// The device's state after `parts` were written: each part's SHA-256,
+/// the others absent.
+fn hashes_of(parts: &[(DbPart, PathBuf, String)]) -> DbHashes {
+    let sha = |want: DbPart| {
+        parts
+            .iter()
+            .find(|(p, _, _)| *p == want)
+            .map(|(_, _, sha)| sha.clone())
+    };
+    DbHashes {
+        main: sha(DbPart::Main).unwrap_or_default(),
+        wal: sha(DbPart::Wal),
+        journal: sha(DbPart::Journal),
+    }
+}
+
+/// Refused: a save (or another restore) of this database runs.
+fn save_running(path: &str, request: u64) -> ToolUpdate {
+    ToolUpdate::DatabaseSaveFailed {
+        path: path.to_owned(),
+        request,
+        error: uerr("A save of this file is still running", SAVE_RUNNING, ""),
+        outcome: DbSaveOutcome::Untouched,
+    }
+}
+
+/// Writes database backup `req.id` back over `req.path` on `t`, in the
+/// save's order:
+/// 1. the record is read and checked on this computer (`read_database`:
+///    only a database record of this path on this device, every part the
+///    size and SHA-256 its sidecar names, the parts one database); nothing
+///    reaches the device before that; the record is held so that no prune
+///    removes it while it is written;
+/// 2. the owner is read again, stopped, and the path proven on the device
+///    (`resolve_owned`); one write per resolved file;
+/// 3. the device's main file, `-wal` and `-journal` are hashed (a part that
+///    isn't a regular file refuses) and backed up as one more record, which
+///    must hash to what was seen: never a write without a backup;
+/// 4. the app must still be stopped (else it is stopped once more; still
+///    running: "<app> started again; nothing was written");
+/// 5. [`write_parts`] stages and checks every part, writes the main file
+///    with [`DB_INPLACE_SCRIPT`] (which removes `-wal`, `-shm` and
+///    `-journal`), makes each recorded `-wal` and `-journal` again with
+///    [`DB_CREATE_SCRIPT`], and checks every file.
+///
+/// A restore whose write changed something and then failed, or couldn't be
+/// checked, writes the record of step 3 back through [`write_parts`] and
+/// says whether that was checked ([`DbSaveOutcome::restore_text`]); a write
+/// whose answer never came is waited out as `times` says first. While a
+/// save of an edit copy of `req.path` in `copies` holds its lock, the
+/// restore is refused ([`SAVE_RUNNING`]). Answers `DatabaseSaved` (no edit
+/// copy's `base/` changes: `baseline_kept` is false) or
+/// `DatabaseSaveFailed`.
+pub(crate) async fn restore_database_on(
+    t: &Target,
+    store: &BackupStore,
+    device: &str,
+    req: DbRestoreRequest,
+    copies: &[CopyRef],
+    times: &SaveTimes,
+) -> ToolUpdate {
+    let a = Answer {
+        path: &req.path,
+        request: req.request,
+        name: name_for_text(&req.path),
+        verb: "restore",
+    };
+    if !plain_path(&req.path) {
+        return a.failed(bad_path(), DbSaveOutcome::Untouched);
+    }
+    let saving = copies
+        .iter()
+        .any(|c| c.edit.as_ref().is_some_and(|e| e.remote == req.path) && c.save.is_held());
+    if saving {
+        return save_running(&req.path, req.request);
+    }
+
+    // The record, checked on this computer before anything else, and held
+    // (the backup below may prune).
+    let _held = store.hold(&req.id);
+    let parts = {
+        let (s, d, p, id) = (
+            store.clone(),
+            device.to_owned(),
+            req.path.clone(),
+            req.id.clone(),
+        );
+        tokio::task::spawn_blocking(move || read_record(&s, &d, &p, &id))
+            .await
+            .unwrap_or_else(|_| {
+                Err(RecordError::Damaged(std::io::Error::other(
+                    "the read stopped",
+                )))
+            })
+    };
+    let parts = match parts {
+        Ok(parts) => parts,
+        Err(RecordError::Gone) => {
+            return a.refused(
+                "That backup isn't there any more. Choose another backup of this database.",
+                "",
+            );
+        }
+        Err(RecordError::Text) => return a.refused(TEXT_BACKUP_ELSEWHERE, ""),
+        Err(RecordError::Damaged(e)) => {
+            return a.refused(
+                "That backup couldn't be read or doesn't match its record, so nothing was written. Choose another backup of this database.",
+                e.kind().to_string(),
+            );
+        }
+    };
+    let Some(owner) = db_owner(&req.path) else {
+        return a.refused(super::dbowner::NO_OWNER, "");
+    };
+    if let Some(reason) = db_edit_block(t.root, &req.path) {
+        return a.refused(reason, "");
+    }
+
+    // The owner, read again and stopped; the path proven on the device.
+    let app_id = match check_owner(t, &owner).await {
+        Ok(id) => id,
+        Err(e) => return a.failed(e, DbSaveOutcome::Untouched),
+    };
+    if let Err(e) = stop_owner(t, &owner).await {
+        return a.failed(e, DbSaveOutcome::Untouched);
+    }
+    let resolved = match resolve_owned(t, &req.path, &owner, app_id).await {
+        Ok(r) => r,
+        Err(e) => return a.failed(e, DbSaveOutcome::Untouched),
+    };
+    let uid = app_uid(owner.user, app_id);
+    let access = DataAccess::for_path(t, &resolved);
+    let Some(_resolved_slot) = resolved_slot(device, &resolved) else {
+        return save_running(&req.path, req.request);
+    };
+
+    // What is there now, backed up first.
+    let state = match db_hashes(t, &access, &resolved).await {
+        Ok(s) => s,
+        Err(details) => {
+            return a.refused(
+                "The database's files couldn't be checked on the device. Try again in a moment.",
+                details,
+            );
+        }
+    };
+    if let Some(reason) = not_regular_reason(&state) {
+        return a.refused(&reason, "");
+    }
+    if state.main == PartState::Absent {
+        return a.refused(
+            "The database isn't on the device any more, so nothing was written.",
+            "",
+        );
+    }
+    let mut pinned = req.pinned.clone();
+    if !pinned.contains(&req.path) {
+        pinned.push(req.path.clone());
+    }
+    let source = DbSource {
+        resolved: &resolved,
+        uid,
+    };
+    let (backup, note) = match backup_database(
+        t,
+        &access,
+        store,
+        device,
+        &req.path,
+        &source,
+        &state.present(),
+        &pinned,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => return a.failed(e, DbSaveOutcome::Untouched),
+    };
+    if !backup_matches(&backup, &state) {
+        return a.refused(
+            "The database changed on the device while it was backed up, so nothing was written. Try again.",
+            "",
+        );
+    }
+
+    // The app must still be stopped.
+    match running_after_restop(t, &owner).await {
+        Ok(false) => {}
+        Ok(true) => return a.failed(started_again(&owner), DbSaveOutcome::Untouched),
+        Err(e) => return a.failed(e, DbSaveOutcome::Untouched),
+    }
+
+    // The write and its check.
+    let (cause, left) = match write_parts(t, &access, &owner, uid, &resolved, &parts).await {
+        Ok(PartsCheck::Verified) => {
+            return ToolUpdate::DatabaseSaved {
+                path: req.path.clone(),
+                request: req.request,
+                baseline: hashes_of(&parts),
+                backup,
+                pruned: note.removed,
+                baseline_kept: false,
+            };
+        }
+        Ok(PartsCheck::Unchecked(details)) => (
+            format!("The database couldn't be checked after the write: {details}"),
+            PartsLeft::Touched,
+        ),
+        Err(PartsError {
+            error,
+            left: PartsLeft::Untouched,
+        }) => {
+            return a.failed(
+                uerr(a.title(), error.next_step, error.details),
+                DbSaveOutcome::Untouched,
+            );
+        }
+        Err(PartsError { error, left }) => (
+            [error.next_step, error.details]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            left,
+        ),
+    };
+
+    // The write failed or can't be told: what was there goes back.
+    let outcome = if left == PartsLeft::NoAnswer {
+        if wait_until_stable(t, &access, &resolved, times).await {
+            match restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await {
+                DbSaveOutcome::Restored { verified } => DbSaveOutcome::WriteUncertain {
+                    restored: Some(verified),
+                },
+                other => other,
+            }
+        } else {
+            DbSaveOutcome::WriteUncertain { restored: None }
+        }
+    } else {
+        restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await
+    };
+    a.failed(
+        uerr(a.title(), outcome.restore_text().unwrap_or_default(), cause),
+        outcome,
+    )
+}
+
+/// `RestoreDatabase` on device `id`.
+pub(crate) async fn restore_database(
+    core: &SharedCore,
+    id: &str,
+    req: DbRestoreRequest,
+) -> ToolUpdate {
+    let Some(_slot) = WriteSlot::take(id, &req.path) else {
+        return save_running(&req.path, req.request);
+    };
+    let t = match target(core, id).await {
+        Ok(t) => t,
+        Err(error) => {
+            return ToolUpdate::DatabaseSaveFailed {
+                path: req.path,
+                request: req.request,
+                error,
+                outcome: DbSaveOutcome::Untouched,
+            };
+        }
+    };
+    core.edit_sweeps.ensure_swept(&t, id).await;
+    let copies: Vec<CopyRef> = core
+        .live()
+        .get(id)
+        .map(|l| l.db_copies.iter().map(|c| c.describe()).collect())
+        .unwrap_or_default();
+    let store = BackupStore::new(core.paths.backups.clone());
+    restore_database_on(&t, &store, id, req, &copies, &SAVE_TIMES).await
+}
+
+/// Whether the app runs again (a broadcast or a job may wake it), right
+/// before a write: if it does, it is stopped once more and checked again.
+async fn running_after_restop(t: &Target, owner: &DbOwner) -> Result<bool, UserError> {
+    let running = running_or_error(t, owner).await?;
+    if !running {
+        return Ok(false);
+    }
+    match t
+        .adb
+        .force_stop_user(&t.serial, &owner.package, owner.user)
+        .await
+    {
+        Ok(()) => running_or_error(t, owner).await,
+        Err(e) => Err(uerr(
+            format!("Couldn't stop {}", owner.package),
+            "Nothing was written. Try again.",
+            e.to_string(),
+        )),
+    }
+}
+
+/// The app runs again after it was stopped twice: "<app> started again;
+/// nothing was written".
+fn started_again(owner: &DbOwner) -> UserError {
+    uerr(
+        format!("{} started again; nothing was written", owner.package),
+        "Close it on the device and try again.",
+        "",
     )
 }
 
@@ -1120,6 +1571,8 @@ async fn restore_backup(
     device: &str,
     backup: &BackupInfo,
 ) -> DbSaveOutcome {
+    // Held: another save's backup may prune while this one is written.
+    let _held = store.hold(&backup.id);
     let parts = {
         let (s, d, id) = (store.clone(), device.to_owned(), backup.id.clone());
         tokio::task::spawn_blocking(move || s.read_database(&d, &id))

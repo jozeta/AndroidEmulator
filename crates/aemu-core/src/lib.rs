@@ -256,9 +256,11 @@ pub use tools::{
     keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
 };
 pub use tools::{
-    CHECK_AGAIN, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome, DbSaveRequest, EDIT_NEEDS_ROOT,
-    MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED, NO_OWNER, OwnerFacts, RESTORE_FAILED,
-    RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, UNSETTLED, db_edit_block, db_owner,
+    CHECK_AGAIN, DATABASE_BACKUP_ELSEWHERE, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome,
+    DbSaveRequest, EDIT_NEEDS_ROOT, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED, NO_OWNER,
+    OwnerFacts, RESTORE_FAILED, RESTORE_MAYBE_CHECKED, RESTORE_MAYBE_UNCHECKED, RESTORE_NOT_UNDONE,
+    RESTORE_UNDONE_CHECKED, RESTORE_UNDONE_UNCHECKED, RESTORE_UNSETTLED, RESTORED_CHECKED,
+    RESTORED_UNCHECKED, SAVE_RUNNING, TEXT_BACKUP_ELSEWHERE, UNSETTLED, db_edit_block, db_owner,
     saved_text,
 };
 pub use traces::{

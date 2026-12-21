@@ -30,7 +30,9 @@ pub use dbowner::{
 };
 pub use dbsave::{
     CHECK_AGAIN, DbSaveOutcome, DbSaveRequest, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED,
-    RESTORE_FAILED, RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, UNSETTLED, saved_text,
+    RESTORE_FAILED, RESTORE_MAYBE_CHECKED, RESTORE_MAYBE_UNCHECKED, RESTORE_NOT_UNDONE,
+    RESTORE_UNDONE_CHECKED, RESTORE_UNDONE_UNCHECKED, RESTORE_UNSETTLED, RESTORED_CHECKED,
+    RESTORED_UNCHECKED, SAVE_RUNNING, TEXT_BACKUP_ELSEWHERE, UNSETTLED, saved_text,
 };
 mod fileread;
 mod props;
@@ -51,7 +53,9 @@ pub use flow::Credit;
 mod logcat;
 mod processes;
 mod save;
-pub use save::{CHANGED_ON_DEVICE, STAGING_PREFIX, SaveRequest, save_needs_root};
+pub use save::{
+    CHANGED_ON_DEVICE, DATABASE_BACKUP_ELSEWHERE, STAGING_PREFIX, SaveRequest, save_needs_root,
+};
 pub(crate) use save::{Sweeps as EditSweeps, on_device_up as save_on_device_up};
 mod search;
 mod searchcmd;
@@ -670,8 +674,28 @@ pub enum ToolCommand {
         pinned: Vec<String>,
         request: u64,
     },
+    /// Writes database backup `id` of `path` back to the device, in the
+    /// save's order (stop the app, prove the owner, back up what is there
+    /// now as one more record, stage and check every part, write the main
+    /// file and write or remove `-wal` and `-journal` to match the record,
+    /// remove `-shm`, check every file; a failed write puts back what was
+    /// there). Answers like `SaveDatabase`: `DatabaseSaved` (`baseline` the
+    /// restored parts' hashes, `backup` the record of what was there,
+    /// `baseline_kept` false) or `DatabaseSaveFailed` (with `request`). A
+    /// text backup is refused, and so is a restore while a save of that
+    /// database runs. One save or restore of a file at a time
+    /// (`keys::save`).
+    RestoreDatabase {
+        path: String,
+        id: crate::BackupId,
+        /// The files open in a viewer: their newest backup is never pruned
+        /// (`path` always counts as open).
+        pinned: Vec<String>,
+        request: u64,
+    },
     /// The bytes of backup `id` of `path` (for Compare); answers
-    /// `BackupContent`, or `BackupReadFailed`.
+    /// `BackupContent`, or `BackupReadFailed` (a database record too:
+    /// "This is a database backup: restore it from the Database view.").
     ReadBackup {
         path: String,
         id: crate::BackupId,
@@ -720,7 +744,9 @@ impl ToolCommand {
             ToolCommand::ClearLogcat => CLEAR_LOG_KEY.to_string(),
             ToolCommand::SaveFile(req) => keys::save(&req.path),
             ToolCommand::SaveDatabase(req) => keys::save(&req.path),
-            ToolCommand::RestoreBackup { path, .. } => keys::save(path),
+            ToolCommand::RestoreBackup { path, .. } | ToolCommand::RestoreDatabase { path, .. } => {
+                keys::save(path)
+            }
             _ => return None,
         })
     }
@@ -2042,6 +2068,20 @@ async fn run(
         } => Ok(vec![
             save::restore(core, id, path, backup, &pinned, request).await,
         ]),
+        ToolCommand::RestoreDatabase {
+            path,
+            id: backup,
+            pinned,
+            request,
+        } => {
+            let req = dbsave::DbRestoreRequest {
+                path,
+                id: backup,
+                pinned,
+                request,
+            };
+            Ok(vec![dbsave::restore_database(core, id, req).await])
+        }
         ToolCommand::ListBackups { path } => Ok(vec![save::list_backups(core, id, path).await]),
         ToolCommand::ReadBackup { path, id: backup } => {
             one(save::read_backup(core, id, path, backup).await)

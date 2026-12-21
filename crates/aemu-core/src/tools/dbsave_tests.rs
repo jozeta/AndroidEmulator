@@ -49,7 +49,7 @@ fn rules(d: &Path) -> Vec<AdbRule> {
         AdbRule::ok("*\"no 79\"*", "").then(&format!(
             r#"{m}; {s}; k=${{s#*aemu-edit-}}; k=${{k%/f}}; {c}
 case $c in
-0) cp '{d}/staged/'"$k" '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
+0) cp '{d}/staged/'"$k" '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-shm' '{dev}/a.db-journal';;
 0bad) printf garbage > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal'; c=0;;
 72) printf cut > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
 81) rm -f '{dev}/a.db-wal';;
@@ -1185,4 +1185,394 @@ async fn a_save_of_the_same_resolved_file_waits() {
     assert_eq!(*outcome, DbSaveOutcome::Untouched);
     assert!(e.title.contains("still running"), "{e:?}");
     assert!(!s.kinds().contains(&"backup"));
+}
+
+// ---- Restore (T8) ----
+
+const JOURNAL: &[u8] = b"hot journal pages";
+
+impl Setup {
+    /// A database backup record of `path` on this device with `parts`.
+    fn record_of(&self, path: &str, parts: &[(DbPart, &[u8])]) -> crate::filebackup::BackupInfo {
+        use std::io::Write;
+        let draft = self.store.begin_database(&self.dev_id, path).unwrap();
+        for (part, bytes) in parts {
+            aemu_platform::create_owner_only_file(draft.part_file(*part))
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+        let present: Vec<DbPart> = parts.iter().map(|(p, _)| *p).collect();
+        draft.commit(&present, &[]).unwrap().0
+    }
+
+    /// A database backup record of `REMOTE` with `parts`.
+    fn record(&self, parts: &[(DbPart, &[u8])]) -> crate::filebackup::BackupInfo {
+        self.record_of(REMOTE, parts)
+    }
+
+    async fn restore(&self, id: &BackupId) -> ToolUpdate {
+        let copies = [self.copy.clone()];
+        let req = DbRestoreRequest {
+            path: REMOTE.to_owned(),
+            id: id.clone(),
+            pinned: vec![],
+            request: 7,
+        };
+        restore_database_on(&self.t, &self.store, &self.dev_id, req, &copies, &FAST).await
+    }
+
+    /// This device's backups folder.
+    fn backup_dir(&self) -> PathBuf {
+        self.d.join("backups/files").join(&self.dev_id)
+    }
+}
+
+/// What a restore that wrote answered: the new baseline and the record of
+/// what was there before.
+fn restored(u: &ToolUpdate) -> (&DbHashes, &crate::filebackup::BackupInfo) {
+    match u {
+        ToolUpdate::DatabaseSaved {
+            path,
+            request,
+            baseline,
+            backup,
+            baseline_kept,
+            ..
+        } => {
+            assert_eq!(path, REMOTE);
+            assert_eq!(*request, 7);
+            assert!(
+                !*baseline_kept,
+                "no edit copy's base/ holds the restored state"
+            );
+            (baseline, backup)
+        }
+        other => panic!("expected DatabaseSaved, got {other:?}"),
+    }
+}
+
+/// The bytes of each part of record `id`.
+fn record_bytes(s: &Setup, id: &BackupId) -> Vec<(DbPart, Vec<u8>)> {
+    s.store
+        .read_database(&s.dev_id, id)
+        .unwrap()
+        .iter()
+        .map(|(p, f, _)| (*p, std::fs::read(f).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn restore_backs_up_current_then_writes_every_part() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+    let u = s.restore(&rec.id).await;
+    let (baseline, backup) = restored(&u);
+    assert_eq!(baseline, &base(OLD, Some(WAL)));
+    // What the device held is kept first, as one more record.
+    assert_ne!(backup.id, rec.id);
+    assert_eq!(record_bytes(&s, &backup.id), [(DbPart::Main, NEW.to_vec())]);
+    assert_eq!(s.store.list(&s.dev_id, REMOTE).len(), 2);
+    assert_eq!(
+        s.kinds(),
+        [
+            "owner", "stop", "running", "resolve", "hashes", "backup", "running", "stop",
+            "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "write", "create", "rm",
+            "rm", "hashes"
+        ]
+    );
+    // The main file through the in-place script, the -wal made again.
+    let log = std::fs::read_to_string(&s.log).unwrap();
+    let calls: Vec<&str> = log.split("-P\n5137\n").collect();
+    let write = calls.iter().find(|c| c.contains("no 79")).unwrap();
+    assert!(
+        write.contains("'/data/data/com.x/databases/a.db'"),
+        "{write}"
+    );
+    assert!(write.contains("'com.x' '10123'"), "{write}");
+    let create = calls.iter().find(|c| c.contains("no 80")).unwrap();
+    assert!(
+        create.contains("'/data/data/com.x/databases/a.db-wal'"),
+        "{create}"
+    );
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert_eq!(s.device("a.db-wal").unwrap(), WAL);
+    assert!(s.device("a.db-journal").is_none());
+}
+
+#[tokio::test]
+async fn restore_writes_the_recorded_journal() {
+    // A record with a -journal makes it again.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Journal, JOURNAL)]);
+    let u = s.restore(&rec.id).await;
+    let (baseline, _) = restored(&u);
+    assert_eq!(
+        baseline.journal.as_deref(),
+        Some(sha256_hex(JOURNAL).as_str())
+    );
+    assert_eq!(baseline.wal, None);
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert_eq!(s.device("a.db-journal").unwrap(), JOURNAL);
+    // One without removes the device's.
+    let s = Setup::new(NEW, None);
+    std::fs::write(s.d.join("dev/a.db-journal"), b"stale").unwrap();
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    let u = s.restore(&rec.id).await;
+    let (baseline, backup) = restored(&u);
+    assert_eq!(baseline, &base(OLD, None));
+    assert!(s.device("a.db-journal").is_none());
+    // The stale -journal is in the record of what was there.
+    assert_eq!(
+        record_bytes(&s, &backup.id),
+        [
+            (DbPart::Main, NEW.to_vec()),
+            (DbPart::Journal, b"stale".to_vec())
+        ]
+    );
+    assert!(!s.kinds().contains(&"create"));
+}
+
+#[tokio::test]
+async fn restore_removes_the_shm() {
+    let s = Setup::new(NEW, None);
+    std::fs::write(s.d.join("dev/a.db-shm"), b"shared memory").unwrap();
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+    let u = s.restore(&rec.id).await;
+    restored(&u);
+    assert!(s.device("a.db-shm").is_none());
+    assert_eq!(s.device("a.db-wal").unwrap(), WAL);
+    // The removal is the in-place script's; no step makes a -shm.
+    let log = std::fs::read_to_string(&s.log).unwrap();
+    assert!(!log.contains("a.db-shm'"), "no step names the -shm");
+    // That script removes it on the device (a host run).
+    let (_tmp, dir, file, staged) = db_tree();
+    let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    assert_eq!(out, "0 MK");
+    assert!(!dir.join("a.db-shm").exists());
+}
+
+/// Another record id of the same form that names no backup.
+fn gone_id(id: &BackupId) -> BackupId {
+    let mut text = id.as_str().to_owned();
+    text.replace_range(0..1, if text.starts_with('1') { "2" } else { "1" });
+    BackupId::new(&text).unwrap()
+}
+
+#[tokio::test]
+async fn restore_of_a_tampered_backup_writes_nothing() {
+    use std::io::Write;
+    // A part whose bytes changed on this computer.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+    let wal = s.backup_dir().join(format!("{}.wal", rec.id.as_str()));
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    let u = s.restore(&rec.id).await;
+    let (_, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert!(s.kinds().is_empty(), "no device step: {:?}", s.kinds());
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert_eq!(s.store.list(&s.dev_id, REMOTE).len(), 1, "no backup taken");
+
+    // A hand-edited sidecar naming the main file twice (each part's bytes
+    // still match it) doesn't make one database.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    let car = s.backup_dir().join(format!("{}.json", rec.id.as_str()));
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&car).unwrap()).unwrap();
+    let main = v["parts"][0].clone();
+    v["parts"] = serde_json::json!([main.clone(), main]);
+    std::fs::write(&car, serde_json::to_vec(&v).unwrap()).unwrap();
+    let u = s.restore(&rec.id).await;
+    let (_, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert!(s.kinds().is_empty(), "{:?}", s.kinds());
+
+    // A record of another path, and one that isn't there.
+    let s = Setup::new(NEW, None);
+    let other = s.record_of("/data/data/com.x/databases/b.db", &[(DbPart::Main, OLD)]);
+    for id in [other.id.clone(), gone_id(&other.id)] {
+        let u = s.restore(&id).await;
+        let (_, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    }
+    assert!(s.kinds().is_empty(), "{:?}", s.kinds());
+}
+
+#[tokio::test]
+async fn database_restore_of_a_text_record_is_refused() {
+    let s = Setup::new(NEW, None);
+    let (text, _) = s.store.put(&s.dev_id, REMOTE, OLD, &[]).unwrap();
+    let u = s.restore(&text.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, TEXT_BACKUP_ELSEWHERE);
+    assert_eq!(
+        TEXT_BACKUP_ELSEWHERE,
+        "This is a text backup, not a database backup, so it can't be restored here."
+    );
+    assert!(s.kinds().is_empty(), "{:?}", s.kinds());
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+}
+
+#[tokio::test]
+async fn restore_refuses_while_the_app_keeps_running() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    s.set("running", "stopped\nrunning\nrunning\n");
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(e.title, "com.x started again; nothing was written");
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    let k = s.kinds();
+    assert!(!k.contains(&"push") && !k.contains(&"write"), "{k:?}");
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+}
+
+/// A restore while a save of that database holds its lock waits.
+#[tokio::test]
+async fn a_restore_waits_for_a_save() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    let hold = s.copy.save.try_hold().unwrap();
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, SAVE_RUNNING);
+    assert_eq!(SAVE_RUNNING, "Wait for the save to finish.");
+    assert!(s.kinds().is_empty());
+    // So does one while a save of the resolved file runs.
+    drop(hold);
+    let _other = resolved_slot(&s.dev_id, REMOTE).unwrap();
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, SAVE_RUNNING);
+    assert!(!s.kinds().contains(&"backup"));
+}
+
+/// A restore whose write fails writes back what it replaced (the record
+/// it just took) and says whether that was checked.
+#[tokio::test]
+async fn a_failed_restore_writes_the_state_before_back() {
+    let s = Setup::new(NEW, Some(b"new frames"));
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    s.set("codes", "72\n");
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(e.next_step, RESTORE_UNDONE_CHECKED);
+    assert_eq!(
+        RESTORE_UNDONE_CHECKED,
+        "The restore failed, so the database as it was before was written back and checked."
+    );
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert_eq!(s.device("a.db-wal").unwrap(), b"new frames");
+    // Its texts, by outcome.
+    assert_eq!(
+        DbSaveOutcome::Restored { verified: false }.restore_text(),
+        Some(RESTORE_UNDONE_UNCHECKED)
+    );
+    assert_eq!(
+        DbSaveOutcome::RestoreFailed.restore_text(),
+        Some(RESTORE_NOT_UNDONE)
+    );
+    assert_eq!(
+        RESTORE_NOT_UNDONE,
+        "The restore failed and the database as it was before couldn't be written back. It is kept on this computer as the newest backup: use Restore… to try again."
+    );
+    assert_eq!(DbSaveOutcome::Untouched.restore_text(), None);
+}
+
+/// A write code that wrote nothing leaves the device as it was, with no
+/// write-back.
+#[tokio::test]
+async fn a_restore_write_that_wrote_nothing_is_untouched() {
+    for code in ["70", "75", "77", "78", "79"] {
+        let s = Setup::new(NEW, None);
+        let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+        s.set("codes", &format!("{code}\n"));
+        let u = s.restore(&rec.id).await;
+        let (_, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched, "{code}");
+        let k = s.kinds();
+        assert_eq!(
+            k.iter().filter(|k| **k == "write").count(),
+            1,
+            "{code}: {k:?}"
+        );
+        assert!(!k.contains(&"create"), "{code}: {k:?}");
+        assert_eq!(s.device("a.db").unwrap(), NEW, "{code}");
+    }
+}
+
+/// A restore write whose answer never came is waited out before what was
+/// there goes back.
+#[tokio::test]
+async fn a_restore_write_that_never_answered_is_waited_out() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD), (DbPart::Wal, WAL)]);
+    s.set("codes", "hang\n");
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(
+        *outcome,
+        DbSaveOutcome::WriteUncertain {
+            restored: Some(true)
+        }
+    );
+    assert_eq!(e.next_step, RESTORE_MAYBE_CHECKED);
+    assert_eq!(e.title, "Couldn't restore a.db");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert!(s.device("a.db-wal").is_none());
+    let k = s.kinds();
+    let w = k.iter().position(|k| *k == "write").unwrap();
+    let waited = k[w..]
+        .iter()
+        .take_while(|k| **k != "stop")
+        .filter(|k| **k == "hashes")
+        .count();
+    assert!(waited >= 3, "waited for two equal hashes: {k:?}");
+}
+
+/// The record being restored is never pruned by the backup taken first.
+#[tokio::test]
+async fn the_restored_record_is_never_pruned() {
+    let mut s = Setup::new(NEW, None);
+    s.store = BackupStore::with_limits(s.d.join("backups"), 1, 1 << 30);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    let u = s.restore(&rec.id).await;
+    restored(&u);
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert!(
+        s.store
+            .list(&s.dev_id, REMOTE)
+            .iter()
+            .any(|b| b.id == rec.id),
+        "the restored record is kept"
+    );
+}
+
+#[test]
+fn debug_of_restore_request_shows_lengths() {
+    let s = Setup::new(NEW, None);
+    let rec = s.record_of(
+        "/data/data/com.secret/databases/a.db",
+        &[(DbPart::Main, OLD)],
+    );
+    let req = DbRestoreRequest {
+        path: "/data/data/com.secret/databases/a.db".into(),
+        id: rec.id,
+        pinned: vec!["/data/data/com.secret/x".into()],
+        request: 3,
+    };
+    let text = format!("{req:?}");
+    assert!(!text.contains("secret"), "{text}");
+    assert!(text.contains("path_len"), "{text}");
 }
