@@ -20,6 +20,7 @@ use egui::{
     CollapsingHeader, Id, Label, Response, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
     vec2,
 };
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -314,27 +315,38 @@ pub fn component_marks(c: &ExportedComponent) -> Vec<&'static str> {
 
 /// The muted second line of a component row.
 pub fn component_detail(c: &ExportedComponent) -> String {
+    component_detail_parts(c).0
+}
+
+/// [`component_detail`] with the ranges of the APK's permission names in
+/// it (the only part the highlight words mark or list; "none", the kind
+/// and how it is exported are the app's).
+pub fn component_detail_parts(c: &ExportedComponent) -> (String, Vec<Range<usize>>) {
     let k = &c.component;
     let how = match k.exported {
         Exported::Explicit(_) => "explicit",
         Exported::Implicit(_) => "implicit",
     };
-    let permission = if k.kind == ComponentKind::Provider {
-        let side = |p: &Option<String>| p.as_deref().map_or("none".to_owned(), |s| clean(s, 80));
-        format!(
-            "read {}, write {}",
-            side(&k.read_permission),
-            side(&k.write_permission)
-        )
-    } else {
-        format!(
-            "permission {}",
-            k.permission
-                .as_deref()
-                .map_or("none".to_owned(), |s| clean(s, 80))
-        )
+    let mut text = format!("{} · exported ({how}) · ", kind_label(k.kind));
+    let mut names = Vec::new();
+    let mut permission = |text: &mut String, label: &str, p: &Option<String>| {
+        text.push_str(label);
+        match p.as_deref().map(|s| clean(s, 80)) {
+            Some(name) if !name.is_empty() => {
+                names.push(text.len()..text.len() + name.len());
+                text.push_str(&name);
+            }
+            Some(_) => {}
+            None => text.push_str("none"),
+        }
     };
-    format!("{} · exported ({how}) · {permission}", kind_label(k.kind))
+    if k.kind == ComponentKind::Provider {
+        permission(&mut text, "read ", &k.read_permission);
+        permission(&mut text, ", write ", &k.write_permission);
+    } else {
+        permission(&mut text, "permission ", &k.permission);
+    }
+    (text, names)
 }
 
 fn contains_ci(hay: &str, needle_lower: &str) -> bool {
@@ -567,7 +579,8 @@ fn from_apk(rows: &[&str], label: &str, value: &str) -> bool {
 
 /// The report's text per section for the highlight words: only what came
 /// from the APK, cleaned as it is shown (the APK's values in the grids, the
-/// manifest's lines, the permission, component and file names), never the
+/// manifest's lines, the permission, component and file names, a
+/// component's permission names), never the
 /// app's labels, notes, classes, levels or details; one text per section
 /// (at most the matcher's 1 MiB).
 pub fn section_texts(r: &AppReport) -> [(ReportSection, String); REPORT_SECTIONS] {
@@ -578,10 +591,16 @@ pub fn section_texts(r: &AppReport) -> [(ReportSection, String); REPORT_SECTIONS
         .collect();
     manifest.extend(manifest_lines(&r.manifest_text).0);
     let permissions = r.permissions.iter().map(|p| clean(&p.name, NAME_LIMIT));
-    let exported = r
-        .exported
-        .iter()
-        .map(|c| clean(&c.component.name, NAME_LIMIT));
+    let exported = r.exported.iter().flat_map(|c| {
+        // The component's name, then the APK's permission names in its
+        // detail line.
+        let (detail, names) = component_detail_parts(c);
+        let names: Vec<String> = names
+            .into_iter()
+            .filter_map(|n| detail.get(n).map(str::to_owned))
+            .collect();
+        std::iter::once(clean(&c.component.name, NAME_LIMIT)).chain(names)
+    });
     let p = &r.package;
     let mut package: Vec<String> = package_rows(r)
         .into_iter()
@@ -959,7 +978,7 @@ fn permissions_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             Id::unique(("perm", &view.source, i)),
             &p.name,
             &[],
-            &permission_detail(p),
+            (&permission_detail(p), &[]),
             (&view.hl, &mut view.marks),
         );
         note_copy(&mut view.copy_note, copied);
@@ -981,12 +1000,13 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     }
     list(ui, "report-components", rows.len(), |ui, i| {
         let Some(c) = rows.get(i) else { return };
+        let (detail, names) = component_detail_parts(c);
         let (_, copied) = info_row(
             ui,
             Id::unique(("comp", &view.source, i)),
             &c.component.name,
             &component_marks(c),
-            &component_detail(c),
+            (&detail, &names),
             (&view.hl, &mut view.marks),
         );
         note_copy(&mut view.copy_note, copied);
@@ -1056,7 +1076,7 @@ fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
                     Id::unique(("entry", &view.source, i)),
                     &e.name,
                     &[],
-                    &detail,
+                    (&detail, &[]),
                     (&view.hl, &mut view.marks),
                 );
                 note_copy(&mut view.copy_note, copied);
@@ -1106,7 +1126,7 @@ fn info_row(
     id: Id,
     name: &str,
     marks: &[&str],
-    detail: &str,
+    (detail, detail_names): (&str, &[Range<usize>]),
     (hl, words): (&Highlighter, &mut TextMarks),
 ) -> (Response, Option<bool>) {
     let p = palette_of(ui);
@@ -1153,15 +1173,13 @@ fn info_row(
     }
     let width = (rect.width() - 2.0 * ROW_PAD).max(20.0);
     // The name (the APK's) carries the highlight words (matched once per
-    // text); the marks in words and the detail line (the app's words: a
-    // class, a level, how it is exported, sizes) never do.
+    // text), and so do the APK's names in the detail line (`detail_names`:
+    // a component's permissions); the marks in words and the rest of the
+    // detail (the app's words: a class, a level, how it is exported, sizes)
+    // never do.
     let mut cut_marked =
-        |text: String, font: TextStyle, color: egui::Color32, w: f32, mark: bool| {
-            let found = if mark {
-                words.of(hl, &text)
-            } else {
-                std::sync::Arc::from([])
-            };
+        |text: String, font: TextStyle, color: egui::Color32, w: f32, parts: &[Range<usize>]| {
+            let found = words.of_parts(hl, &text, parts);
             let mut job = LayoutJob::default();
             append_marked(
                 &mut job,
@@ -1174,7 +1192,14 @@ fn info_row(
             job.wrap = TextWrapping::truncate_at_width(w);
             paint.layout_job(job)
         };
-    let name_galley = cut_marked(shown, TextStyle::Body, p.text, width, true);
+    let whole = 0..shown.len();
+    let name_galley = cut_marked(
+        shown,
+        TextStyle::Body,
+        p.text,
+        width,
+        std::slice::from_ref(&whole),
+    );
     let line1_h = name_galley.size().y;
     paint.galley(
         egui::pos2(rect.left() + ROW_PAD, rect.top() + ROW_PAD),
@@ -1190,7 +1215,7 @@ fn info_row(
             TextStyle::Small,
             p.warn_text,
             (right - x).max(1.0),
-            false,
+            &[],
         );
         let w = g.size().x;
         paint.galley(egui::pos2(x, y), g, p.warn_text);
@@ -1202,7 +1227,7 @@ fn info_row(
             TextStyle::Small,
             p.muted,
             right - x,
-            false,
+            detail_names,
         );
         paint.galley(egui::pos2(x, y), g, p.muted);
     }
@@ -1873,6 +1898,48 @@ pub(crate) mod tests {
         let mut marked = draw(&["camera", "main", "1.2", "arm64", "classes"]);
         marked.sort();
         assert_eq!(marked, ["1.2", "CAMERA", "Main", "arm64", "classes"]);
+    }
+
+    #[test]
+    fn component_permission_names_are_highlighted() {
+        // The permission names in a component's detail are the APK's; the
+        // words around them ("Activity · exported (implicit) · permission")
+        // are the app's.
+        let mut r = report();
+        let mut gated = component("com.example.app.Main", false, true);
+        gated.component.permission = Some("com.x.GATE".into());
+        let mut provider = component("com.example.app.Files", false, true);
+        provider.component.kind = ComponentKind::Provider;
+        provider.component.read_permission = Some("com.x.READP".into());
+        provider.component.write_permission = None;
+        r.exported = vec![gated, provider];
+        let words = [
+            "gate", "readp", "exported", "implicit", "provider", "none", "write",
+        ];
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.set_highlighter(&highlighter(&words));
+        let ctx = egui::Context::default();
+        let mut marked = vec![];
+        for _ in 0..3 {
+            let mut o = ctx.run_ui(screen(), |ui| {
+                components_section(ui, &mut view, &r);
+            });
+            o.textures_delta.clear();
+            marked = marked_in(&o.shapes);
+        }
+        marked.sort();
+        assert_eq!(marked, ["GATE", "READP"]);
+        // Listed under Exported too, without the app's words.
+        let (_, exported) = section_texts(&r)
+            .into_iter()
+            .find(|(s, _)| *s == ReportSection::Exported)
+            .expect("exported");
+        assert!(exported.contains("com.x.GATE"), "{exported}");
+        assert!(exported.contains("com.x.READP"), "{exported}");
+        let lower = exported.to_lowercase();
+        for w in ["exported", "implicit", "provider", "none", "read "] {
+            assert!(!lower.contains(w), "{w}: {exported}");
+        }
     }
 
     #[test]

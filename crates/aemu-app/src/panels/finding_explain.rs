@@ -12,7 +12,8 @@ use super::marks::{TextKey, TextMarks, marked_job, text_key};
 use crate::widgets::truncate;
 use aemu_core::{
     Finding, FindingKind, FindingsSnapshot, FlowId, FlowStore, HighlightSource, Highlighter,
-    JumpTarget, MAX_KEPT, MAX_WORDS, MatchEntry, MatchList, Side, Where, WordKey, sanitize_line,
+    JumpTarget, MAX_KEPT, MAX_WORDS, MatchEntry, MatchList, REDACTED, Side, Where, WordKey,
+    sanitize_line,
 };
 use egui::{Label, RichText, Ui};
 use std::collections::{BTreeMap, HashSet};
@@ -172,12 +173,25 @@ impl Explained {
     }
 }
 
-/// `prefix`, `name` and `suffix` as one text, with the range of `name` in
-/// it (`None` for an empty name).
+/// A name as shown: cut to [`NAME_CHARS`] and made plain.
+fn shown_name(n: &str) -> String {
+    sanitize_line(&truncate(n, NAME_CHARS), false)
+}
+
+/// `prefix`, the traffic name `name` (as shown) and `suffix` as one text,
+/// with the range of what came from the traffic: none for an empty name or
+/// core's `[redacted]` stand-in, and never the `…` the cut adds.
 fn around(prefix: &str, name: &str, suffix: &str) -> (String, Option<Range<usize>>) {
+    let shown = shown_name(name);
+    let cut = name.chars().nth(NAME_CHARS).is_some();
+    let len = if cut {
+        shown.len().saturating_sub('…'.len_utf8())
+    } else {
+        shown.len()
+    };
     let start = prefix.len();
-    let part = (!name.is_empty()).then(|| start..start + name.len());
-    (format!("{prefix}{name}{suffix}"), part)
+    let part = (len > 0 && name != REDACTED).then(|| start..start + len);
+    (format!("{prefix}{shown}{suffix}"), part)
 }
 
 /// The range of a technology's version in `shown`, its detail as drawn
@@ -207,15 +221,16 @@ pub fn seen(f: &Finding) -> (String, Option<Range<usize>>) {
         Side::Request => "request",
         Side::Response => "response",
     };
-    let name = |n: &str| sanitize_line(&truncate(n, NAME_CHARS), false);
+    let name = shown_name;
     let (text, part) = match &f.at {
         Where::Url => ("Seen in the URL".to_owned(), None),
-        Where::Query(n) => around("Seen in the query parameter ", &name(n), ""),
-        Where::Header(n) => around(&format!("Seen in the {side} header "), &name(n), ""),
-        Where::Cookie(n) => around(&format!("Seen in the {side} cookie "), &name(n), ""),
+        Where::Query(n) => around("Seen in the query parameter ", n, ""),
+        Where::Header(n) => around(&format!("Seen in the {side} header "), n, ""),
+        Where::Cookie(n) => around(&format!("Seen in the {side} cookie "), n, ""),
         Where::Body => (format!("Seen in the {side} body"), None),
-        Where::Missing(n) => around(&format!("The {side} has no "), &name(n), " header"),
-        Where::Field(n) => around(&format!("Seen in the {side} body field "), &name(n), ""),
+        // A missing header's name is our own fixed name: never the phone's.
+        Where::Missing(n) => (format!("The {side} has no {} header", name(n)), None),
+        Where::Field(n) => around(&format!("Seen in the {side} body field "), n, ""),
         Where::Tech { version, .. } => {
             // A technology: its name, version, category and what showed
             // it; only the version came from the traffic.

@@ -4888,16 +4888,65 @@ mod tests {
             };
             let marked = draw(&mut t);
             assert!(marked.is_empty(), "{marked:?}");
-            // What the run reported from the device (the methods hooked and
-            // missing, the error, the host): marked and listed.
-            let device = ["pinner", "trustkit", "boom", "pinned"];
+            // What the phone sent (the error, the host): marked and listed.
+            let device = ["boom", "pinned"];
             t.set_highlights(&state(device.iter().map(|w| word(w)).collect(), 2));
             for w in device {
                 assert_eq!(listed(&t, w), 1, "{w}");
             }
             let mut marked = draw(&mut t);
             marked.sort();
-            assert_eq!(marked, ["Pinner", "TrustKit", "boom", "pinned"]);
+            assert_eq!(marked, ["boom", "pinned"]);
+        }
+
+        #[test]
+        fn frida_hook_list_is_never_highlighted() {
+            // The methods hooked and not found are from our script's fixed
+            // hook list: never marked or listed.
+            let hooks = ["pinner", "trustkit", "okhttp3"];
+            let mut t = Tools::default();
+            t.set_highlights(&state(hooks.iter().map(|w| word(w)).collect(), 1));
+            let mut r = run_view(5, "com.example.app");
+            r.hooked = vec!["okhttp3.CertificatePinner.check".into()];
+            r.missing = vec!["TrustKit".into()];
+            t.frida.on_view(frida_view(vec![r]));
+            for w in hooks {
+                let n: usize = t
+                    .own_matches()
+                    .iter()
+                    .filter_map(|l| l.bucket(word(w).key(), HighlightSource::Frida))
+                    .map(|b| b.entries.len())
+                    .sum();
+                assert_eq!(n, 0, "{w}");
+            }
+            let to = JumpTarget::FridaRun { run: RunId(5) };
+            assert_eq!(t.jump(&to, "d", &mut vec![]), Ok(()));
+            let ctx = egui::Context::default();
+            let mut marked = vec![];
+            let mut texts = vec![];
+            for _ in 0..2 {
+                let input = crate::panels::table::testing::input((440.0, 1400.0), vec![]);
+                let mut o = ctx.run_ui(input, |ui| {
+                    t.ui(ui, "d", DeviceKind::Research, 1.0, &mut vec![]);
+                });
+                o.textures_delta.clear();
+                marked = app_report::tests::marked_in(&o.shapes);
+                texts = o
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Hooked: okhttp3.CertificatePinner.check"),
+                "{texts:?}"
+            );
+            assert!(marked.is_empty(), "{marked:?}");
         }
 
         #[test]
@@ -5174,10 +5223,13 @@ mod tests {
                 &["cleartext\u{200f}\x07"],
                 Some("x\ny"),
             );
+            // One line per argument and return value; each line plain.
             let text = traces::call_text(&e);
+            assert_eq!(text.split('\n').count(), 2, "{text:?}");
             assert!(
                 !text
-                    .chars()
+                    .split('\n')
+                    .flat_map(str::chars)
                     .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200f}'),
                 "{text:?}"
             );

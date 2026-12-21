@@ -93,6 +93,8 @@ pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 /// Frida's device side as the UI sees it (from `aemu-frida`).
 pub use aemu_frida::{InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent};
 pub use aemu_platform::{AccelStatus, AppPaths};
+/// What stands in for a secret-looking name or value (the app's word).
+pub use aemu_proxy::REDACTED;
 /// The URL as the HAR "Export without credentials" writes it (for reports).
 pub use aemu_proxy::redacted_url;
 pub use aemu_proxy::{

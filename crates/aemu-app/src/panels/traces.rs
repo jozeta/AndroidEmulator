@@ -130,17 +130,28 @@ const MAX_LISTED: usize = 8;
 /// as checked (a busy store gives nothing for a moment).
 const MAX_EMPTY_READS: usize = 8;
 
-/// A call as the highlight words see it, as `trace_query` reads it: the
-/// API, the arguments and the return value, each made plain and cut as the
-/// selected call's text shows it.
+/// The return value our trace script writes when the call threw: its own
+/// word, never the phone's.
+const THREW: &str = "threw";
+
+/// Whether a call's return value is the phone's (not our script's `threw`).
+fn ret_is_phones(r: &str) -> bool {
+    r != THREW
+}
+
+/// A call as the highlight words list it: only what the phone sent, the
+/// arguments and the return value, one per line, each made plain and cut
+/// as the selected call's text shows it (never the API name, which comes
+/// from our preset's hook list, nor our `threw`).
 pub fn call_text(e: &TraceEvent) -> String {
-    let args: Vec<String> = e.args.iter().map(|a| plain(a, DETAIL_CHARS)).collect();
-    let mut text = format!("{}({})", plain(&e.api, DETAIL_CHARS), args.join(", "));
-    if let Some(r) = &e.ret {
-        text.push_str(" → ");
-        text.push_str(&plain(r, DETAIL_CHARS));
-    }
-    text
+    let mut lines: Vec<String> = e.args.iter().map(|a| plain(a, DETAIL_CHARS)).collect();
+    lines.extend(
+        e.ret
+            .as_deref()
+            .filter(|r| ret_is_phones(r))
+            .map(|r| plain(r, DETAIL_CHARS)),
+    );
+    lines.join("\n")
 }
 
 /// Calls of a trace listed by earlier word lists: those below `end` (and
@@ -371,9 +382,10 @@ pub fn detail_text(e: &TraceEvent) -> String {
     detail_parts(e).0
 }
 
-/// [`detail_text`] with the ranges of what the device recorded (the API,
-/// each argument, the return value); the labels, the time, the preset, the
-/// thread and "none" are the app's.
+/// [`detail_text`] with the ranges of what the phone sent (the thread, each
+/// argument, the return value); the labels, the time, the preset, "none",
+/// the API name (from our preset's hook list) and our script's `threw` are
+/// the app's.
 fn detail_parts(e: &TraceEvent) -> (String, Vec<std::ops::Range<usize>>) {
     let mut text = String::new();
     let mut parts = Vec::new();
@@ -389,9 +401,9 @@ fn detail_parts(e: &TraceEvent) -> (String, Vec<std::ops::Range<usize>>) {
     };
     line(&mut text, "Time: ", &clock(e.at_ms), false);
     line(&mut text, "Preset: ", e.preset.label(), false);
-    line(&mut text, "API: ", &plain(&e.api, DETAIL_CHARS), true);
+    line(&mut text, "API: ", &plain(&e.api, DETAIL_CHARS), false);
     if let Some(t) = e.thread {
-        line(&mut text, "Thread: ", &t.to_string(), false);
+        line(&mut text, "Thread: ", &t.to_string(), true);
     }
     if e.args.is_empty() {
         line(&mut text, "Arguments: none", "", false);
@@ -401,7 +413,12 @@ fn detail_parts(e: &TraceEvent) -> (String, Vec<std::ops::Range<usize>>) {
         line(&mut text, &label, &plain(a, DETAIL_CHARS), true);
     }
     match &e.ret {
-        Some(r) => line(&mut text, "Return: ", &plain(r, DETAIL_CHARS), true),
+        Some(r) => line(
+            &mut text,
+            "Return: ",
+            &plain(r, DETAIL_CHARS),
+            ret_is_phones(r),
+        ),
         None => line(&mut text, "Return: none", "", false),
     }
     (text, parts)
@@ -762,9 +779,11 @@ impl TraceView {
                                 .map(|r| plain(r, CELL_CHARS))
                                 .unwrap_or_default(),
                         };
-                        // The API, arguments and return value carry the
-                        // highlight words (matched once per text).
-                        if col >= 2 {
+                        // The arguments and return value carry the
+                        // highlight words (matched once per text); the API
+                        // name (our hook list) and our `threw` never do.
+                        let phones = col == 3 || (col == 4 && ret_is_phones(&text));
+                        if phones {
                             ui.add(Label::new(marks.text(ui, &hl, &text, true)).truncate());
                         } else {
                             ui.add(Label::new(mono(text)).truncate());
@@ -1477,8 +1496,9 @@ mod tests {
     fn trace_matcher_resumes_in_chunks() {
         let calls = (0..5_000)
             .map(|i| {
-                let api = if i % 1000 == 0 { "a.Needle.x" } else { "a.B.c" };
-                call(api, &[&format!("arg{i}")], Some("ok"))
+                // The word is in an argument: the API name is ours.
+                let word = if i % 1000 == 0 { "a needle" } else { "x" };
+                call("a.B.c", &[&format!("arg{i}"), word], Some("ok"))
             })
             .collect();
         let src = FakeTraces::with_device("t1", calls);
@@ -1518,7 +1538,7 @@ mod tests {
 
     #[test]
     fn trace_matcher_retries_an_empty_read() {
-        let calls: Vec<TraceEvent> = (0..10).map(|_| call("a.Needle.x", &[], None)).collect();
+        let calls: Vec<TraceEvent> = (0..10).map(|_| call("a.B.x", &["needle"], None)).collect();
         let src = FakeTraces::with_device("t1", calls.clone());
         let hl = words(&["needle"], 1);
         let mut m = TraceMatcher::default();
@@ -1562,8 +1582,38 @@ mod tests {
             pieces
         };
         let e = call("a.B.m0", &["a needle"], None);
-        assert_eq!(pieces(&e, &mut marks), ["a.B", "needle"]);
+        assert_eq!(pieces(&e, &mut marks), ["needle"]);
         let e = call("a.B.m0", &[], Some("needle returned"));
-        assert_eq!(pieces(&e, &mut marks), ["a.B", "needle", "return"]);
+        assert_eq!(pieces(&e, &mut marks), ["needle", "return"]);
+    }
+
+    #[test]
+    fn trace_api_name_is_never_highlighted_but_its_arguments_are() {
+        // The API name comes from our preset's hook list; `threw` is our
+        // script's word. The arguments, return value and thread are the
+        // phone's.
+        let hl = words(&["a.b", "m0", "needle", "threw", "42", "7"], 1);
+        let mut marks = TextMarks::default();
+        let pieces = |e: &TraceEvent, marks: &mut TextMarks| -> Vec<String> {
+            let (text, found) = detail_marks(e, &hl, marks);
+            let mut pieces: Vec<String> = found
+                .iter()
+                .filter_map(|m| text.get(m.range.clone()).map(str::to_owned))
+                .collect();
+            pieces.sort();
+            pieces
+        };
+        let e = call("a.B.m0", &["a needle"], Some("42"));
+        assert_eq!(pieces(&e, &mut marks), ["42", "7", "needle"]);
+        let threw = call("a.B.m0", &["x"], Some("threw"));
+        assert_eq!(pieces(&threw, &mut marks), ["7"]);
+        // The list: only the arguments and the return value, never the API
+        // name or `threw`.
+        let src = FakeTraces::with_device("t1", vec![e, threw]);
+        let mut list = MatchList::default();
+        let mut m = TraceMatcher::default();
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (2, 2));
+        let counts: Vec<usize> = (0..5).map(|w| listed(&list, &hl, w).len()).collect();
+        assert_eq!(counts, [0, 0, 1, 0, 1], "a.b, m0, needle, threw, 42");
     }
 }

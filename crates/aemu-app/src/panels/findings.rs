@@ -1328,6 +1328,41 @@ mod tests {
     }
 
     #[test]
+    fn missing_header_name_is_never_highlighted() {
+        // A missing header's name is our own fixed name, never the phone's.
+        let mut f = fixture();
+        let id = f.rows.iter().find(|r| r.host == "a1.test").expect("a1").id;
+        let missing = finding(
+            FindingKind::MissingHsts,
+            "missing-hsts",
+            Where::Missing("Strict-Transport-Security".into()),
+        );
+        f.snap.by_flow = HashMap::from([(id, vec![missing.clone()])]);
+        let hl = highlighter(&["security"]);
+        let marked = draw_explained(std::slice::from_ref(&missing), &hl);
+        assert!(marked.is_empty(), "{marked:?}");
+        let entries = listed(&f.snap, &f.store, &hl);
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+
+    #[test]
+    fn redacted_and_cut_names_mark_only_the_phone_text() {
+        // `[redacted]` stands in for a secret-looking name: our word.
+        let redacted = finding(
+            FindingKind::Secret,
+            "aws-access-key",
+            Where::Header("[redacted]".into()),
+        );
+        let hl = highlighter(&["redacted"]);
+        assert!(draw_explained(&[redacted], &hl).is_empty());
+        // A cut name: the `…` added by the cut is ours.
+        let long = format!("{}x", "a".repeat(80));
+        let cut = finding(FindingKind::Secret, "aws-access-key", Where::Header(long));
+        let hl = highlighter(&["…"]);
+        assert!(draw_explained(&[cut], &hl).is_empty());
+    }
+
+    #[test]
     fn technology_marks_only_its_version() {
         let mut f = fixture();
         let id = f.rows.iter().find(|r| r.host == "a1.test").expect("a1").id;

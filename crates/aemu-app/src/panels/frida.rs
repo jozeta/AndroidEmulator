@@ -320,15 +320,20 @@ impl RunLine {
         RunLine { text, device }
     }
 
-    /// A device list (hooked or missing) after `label`: at most
-    /// `LIST_SHOWN` items, made plain.
-    fn list(label: &str, items: &[String]) -> RunLine {
+    /// A list of our hook names (hooked or not found) after `label`: at
+    /// most `LIST_SHOWN` items, made plain. The names come from our
+    /// script's fixed hook list (the phone only decides which attach), so
+    /// none of the line is the phone's: never marked or listed.
+    fn hooks(label: &str, items: &[String]) -> RunLine {
         let shown: Vec<String> = items
             .iter()
             .take(LIST_SHOWN)
             .map(|s| plain(s, NAME_CHARS))
             .collect();
-        RunLine::new(label, &shown, items.len())
+        RunLine {
+            device: Vec::new(),
+            ..RunLine::new(label, &shown, items.len())
+        }
     }
 
     /// The device's text of the line, one part per line.
@@ -446,10 +451,10 @@ impl FridaTab {
         let package = plain(&r.package, NAME_CHARS);
         let mut lines = vec![RunLine::new("", std::slice::from_ref(&package), 1)];
         if !r.hooked.is_empty() {
-            lines.push(RunLine::list("Hooked: ", &r.hooked));
+            lines.push(RunLine::hooks("Hooked: ", &r.hooked));
         }
         if !r.missing.is_empty() {
-            lines.push(RunLine::list("Not found: ", &r.missing));
+            lines.push(RunLine::hooks("Not found: ", &r.missing));
         }
         if let Some(e) = self.last_error.get(&r.run.0) {
             lines.push(RunLine::new(
