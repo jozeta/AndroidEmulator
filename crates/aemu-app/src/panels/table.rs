@@ -97,6 +97,9 @@ pub struct TableOut {
     /// A row was clicked (with the modifiers held), or double-clicked.
     pub clicked: Option<(usize, Modifiers)>,
     pub double_clicked: Option<usize>,
+    /// The column (an index into the columns) of the cell that was
+    /// clicked or double-clicked, with `clicked`.
+    pub clicked_col: Option<usize>,
     /// A row was clicked with the secondary button (its menu opens).
     pub secondary_clicked: Option<usize>,
     /// The row under the pointer.
@@ -128,6 +131,7 @@ impl Default for TableOut {
             header_clicked: None,
             clicked: None,
             double_clicked: None,
+            clicked_col: None,
             secondary_clicked: None,
             hovered_row: None,
             hovered: false,
@@ -468,6 +472,7 @@ fn show_all<T: Into<egui::WidgetText>>(
             body.rows(inner, spec.rows, |mut row| {
                 let i = row.index();
                 row.set_selected(nav.is_selected(i));
+                let mut pointer_col = None;
                 for (col, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
                     #[cfg(test)]
                     let cell_rect = std::cell::Cell::new(Rect::NOTHING);
@@ -491,6 +496,9 @@ fn show_all<T: Into<egui::WidgetText>>(
                     });
                     #[cfg(test)]
                     out.used.push((i, col, cell_rect.get(), _used));
+                    if cell_response.contains_pointer() {
+                        pointer_col = Some(col);
+                    }
                     if cell_response.hovered()
                         && let Some(tip) = hover(i, col)
                     {
@@ -517,6 +525,7 @@ fn show_all<T: Into<egui::WidgetText>>(
                 }
                 if response.clicked() || response.double_clicked() {
                     out.clicked = Some((i, response.ctx.input(|input| input.modifiers)));
+                    out.clicked_col = pointer_col;
                 }
             });
         });

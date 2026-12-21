@@ -972,12 +972,36 @@ impl Viewer {
     /// The Database view on show.
     #[cfg(test)]
     pub fn database_mut(&mut self) -> Option<&mut DbPane> {
+        self.database_mut_for_any()
+    }
+
+    /// The Database view on show, whatever its file.
+    pub fn database_mut_for_any(&mut self) -> Option<&mut DbPane> {
         match &mut self.state {
             State::Database(db) => match &mut db.phase {
                 DbPhase::Open(open) => Some(&mut open.pane),
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// The Database view on show of the device file `path`.
+    pub fn database_mut_for(&mut self, path: &str) -> Option<&mut DbPane> {
+        if path != self.path {
+            return None;
+        }
+        self.database_mut_for_any()
+    }
+
+    /// The edit copy arrived: the Database view of its file swaps to it if
+    /// it asked. Returns the copy to close (the view's earlier one, or this
+    /// one when not taken).
+    pub fn database_edit_copy(&mut self, edit: Box<aemu_core::DbEditCopy>) -> std::path::PathBuf {
+        let remote = edit.remote.clone();
+        match self.database_mut_for(&remote) {
+            Some(db) => db.edit_copy(edit),
+            None => edit.paths.work.clone(),
         }
     }
 

@@ -1164,6 +1164,45 @@ impl FilesView {
         }
     }
 
+    /// The edit copy arrived: the Database view that asked for it swaps to
+    /// it, and the copy it had (or this one, when nobody asked) is closed
+    /// at the next pass.
+    pub fn database_edit_copy(&mut self, edit: Box<aemu_core::DbEditCopy>) {
+        let close = match self.viewer.as_mut() {
+            Some(v) => v.database_edit_copy(edit),
+            None => edit.paths.work.clone(),
+        };
+        self.db_forget.push(close);
+    }
+
+    /// The edit copy `request` of `path` failed: whether a Database view
+    /// took the failure (it says why itself).
+    pub fn database_edit_failed(
+        &mut self,
+        path: &str,
+        request: u64,
+        error: &aemu_core::UserError,
+    ) -> bool {
+        self.viewer
+            .as_mut()
+            .and_then(|v| v.database_mut_for(path))
+            .is_some_and(|db| db.edit_failed(request, error))
+    }
+
+    /// An edit copy's action ended (a cancelled one never answered).
+    pub fn database_edit_ended(&mut self, key: &str) {
+        if let Some(db) = self.viewer.as_mut().and_then(|v| v.database_mut_for_any()) {
+            db.edit_ended(key);
+        }
+    }
+
+    /// A file was chosen (or not) in a Database view's cell picker.
+    pub fn db_cell_file(&mut self, path: Option<std::path::PathBuf>) {
+        if let Some(db) = self.viewer.as_mut().and_then(|v| v.database_mut_for_any()) {
+            db.file_chosen(path);
+        }
+    }
+
     /// The database part of a pass: copies nobody wants, and those of
     /// Database views that went, are closed; the viewer hears whether its
     /// copy still runs.

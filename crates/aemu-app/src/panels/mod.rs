@@ -1140,11 +1140,19 @@ impl Tools {
             ToolUpdate::DatabaseCopy { remote, local } => {
                 self.files.database_copied(&remote, local);
             }
-            // The Database view asks for edit copies (not sent yet); the
-            // core deletes an unopened one when the device or window closes.
-            ToolUpdate::DatabaseEditCopy(_) => {}
-            ToolUpdate::DatabaseEditFailed { error, .. } => {
-                self.set_notice(Message::error(error));
+            // The Database view that asked swaps to it; any other copy is
+            // closed again.
+            ToolUpdate::DatabaseEditCopy(edit) => self.files.database_edit_copy(edit),
+            ToolUpdate::DatabaseEditFailed {
+                path,
+                request,
+                error,
+            } => {
+                // The view says why itself; a failure nobody waits for is
+                // still said.
+                if !self.files.database_edit_failed(&path, request, &error) {
+                    self.set_notice(Message::error(error));
+                }
             }
             // The Save dialog (T12) sends database saves; until then none
             // is asked, and a failure is still said.
@@ -1164,6 +1172,9 @@ impl Tools {
             ToolUpdate::ActionEnded(key) => {
                 if key.starts_with(aemu_core::BACKUP_KEY_PREFIX) {
                     self.apps.backup_asked = None;
+                }
+                if aemu_core::keys::is_db_edit(&key) {
+                    self.files.database_edit_ended(&key);
                 }
                 self.busy.end(&key);
             }

@@ -299,6 +299,9 @@ pub(super) struct GridOut {
     pub header_clicked: Option<usize>,
     /// A filter in the row under the titles changed.
     pub filter_changed: bool,
+    /// The data cell (row, data column) clicked, and double-clicked.
+    pub cell_clicked: Option<(usize, usize)>,
+    pub cell_double_clicked: Option<(usize, usize)>,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "tests find where the grid drew")
@@ -400,9 +403,21 @@ impl Grid<'_> {
             .header_clicked
             .and_then(|c| c.checked_sub(shift))
             .filter(|c| *c < n);
+        if let Some((row, mods)) = table.clicked {
+            nav.click(row, mods);
+        }
+        // A cell of a data column (the row-number column picks no cell).
+        let col = table
+            .clicked_col
+            .and_then(|c| c.checked_sub(shift))
+            .filter(|c| *c < n);
+        let cell_clicked = table.clicked.zip(col).map(|((row, _), c)| (row, c));
+        let cell_double_clicked = table.double_clicked.zip(col);
         GridOut {
             header_clicked,
             filter_changed,
+            cell_clicked,
+            cell_double_clicked,
             table,
         }
     }

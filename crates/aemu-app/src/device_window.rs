@@ -1274,6 +1274,9 @@ impl DeviceWindow {
                         .repeater
                         .payload_file_chosen(tab, path);
                 }
+                if let Some(path) = pickers::db_cell_file(&pick, &paths) {
+                    lock(&state).tools.files.db_cell_file(path);
+                }
                 if let Some(path) = pickers::analyze_apk(&pick, &paths) {
                     lock(&state)
                         .tools

@@ -747,8 +747,13 @@ fn sql_runs_read_only_and_its_result_shows() {
     let text = drawn(&mut db);
     assert!(text.contains(READ_ONLY_NOTE), "{text}");
     assert_eq!(READ_ONLY_NOTE, "Read-only: runs on a copy.");
-    // Writes are refused, and the error is plain.
+    // A write asks to edit first (T11); one the first word doesn't show
+    // is refused by the read-only copy, and the error is plain.
     db.sql_text = "DELETE FROM notes".into();
+    db.run_sql();
+    assert_eq!(*db.edit_state(), super::editgate::EditState::Asking);
+    db.answer_edit(false);
+    db.sql_text = "WITH x AS (SELECT 1) DELETE FROM notes WHERE id IN (SELECT * FROM x)".into();
     db.run_sql();
     db.settle();
     assert!(db.error.is_some());
@@ -1198,4 +1203,570 @@ fn the_pager_says_why_it_is_off() {
     let text = drawn(&mut db);
     assert!(text.contains("On the first page"), "{text}");
     assert!(text.contains("On the last page"), "{text}");
+}
+
+// ---- Edit mode, cell detail and the cell editor (T11) ----
+
+use super::cell::{
+    CellInput, CopyAs, InputKind, NOT_HEX, NOT_UTF8, NOT_WHOLE, READING_WHOLE, copy_value,
+    delete_question, too_large_text,
+};
+use super::editgate::{EditState, edit_question};
+use aemu_core::sqlite::{EditPaths, EditValue, Editable, FullValue, GridEdit, RowKey, SqlValue};
+use aemu_core::{DbEditCopy, DbHashes, NO_OWNER};
+
+const APP_DB: &str = "/data/data/com.x/databases/a.db";
+
+/// The sample as the copy of the device file `remote`, settled.
+fn opened_at(remote: &str, root: bool) -> (tempfile::TempDir, DbPane) {
+    let (dir, path) = sample();
+    let mut db = DbPane::open(remote.into(), path, SAMPLE.len() as u64, root);
+    db.settle();
+    (dir, db)
+}
+
+/// An edit copy of the sample for `request`, as the core answers it.
+fn edit_copy_of(request: u64, remote: &str) -> (tempfile::TempDir, DbEditCopy) {
+    let dir = tempfile::tempdir().unwrap();
+    for part in ["work", "base", "values"] {
+        std::fs::create_dir(dir.path().join(part)).unwrap();
+    }
+    let work = dir.path().join("work").join("a.db");
+    let baseline = dir.path().join("base").join("a.db");
+    std::fs::write(&work, SAMPLE).unwrap();
+    std::fs::write(&baseline, SAMPLE).unwrap();
+    let copy = DbEditCopy {
+        request,
+        remote: remote.into(),
+        resolved: remote.into(),
+        owner: aemu_core::db_owner(remote).unwrap(),
+        paths: EditPaths {
+            work,
+            baseline,
+            values: dir.path().join("values"),
+        },
+        baseline: DbHashes {
+            main: String::new(),
+            wal: None,
+            journal: None,
+        },
+        note: None,
+    };
+    (dir, copy)
+}
+
+/// The sample of `APP_DB` in edit mode (asked, answered Yes, the copy
+/// arrived), settled; and the browse copy the swap gave back to close.
+fn editing() -> (Vec<tempfile::TempDir>, DbPane, PathBuf) {
+    let (browse, mut db) = opened_at(APP_DB, true);
+    db.edit_cell(0, 1);
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!("copying: {:?}", db.edit_state());
+    };
+    let (work, copy) = edit_copy_of(request, APP_DB);
+    let closed = db.edit_copy(Box::new(copy));
+    db.settle();
+    (vec![browse, work], db, closed)
+}
+
+/// A few passes (the first lays out); the commands of all, the text of
+/// the last.
+fn settled_pass(ctx: &Context, db: &mut DbPane) -> (String, Vec<Command>) {
+    let mut all = vec![];
+    let mut text = String::new();
+    for _ in 0..3 {
+        let (t, out) = pass(ctx, db, vec![]);
+        text = t;
+        all.extend(out);
+    }
+    (text, all)
+}
+
+fn last_edit(db: &DbPane) -> Option<GridEdit> {
+    last_sent(db, |r| match r {
+        DbRequest::Apply { edit, .. } => Some(edit.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn first_edit_asks_to_stop_and_copy() {
+    let ctx = Context::default();
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    db.edit_cell(0, 1);
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    let (text, out) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(&edit_question("com.x")), "{text}");
+    assert_eq!(
+        edit_question("com.x"),
+        "Editing needs a copy taken while com.x is stopped. Stop com.x and copy again?"
+    );
+    assert!(tools(&out).is_empty(), "nothing sent while asking");
+    // No: nothing is sent, and the view keeps browsing.
+    db.answer_edit(false);
+    assert_eq!(*db.edit_state(), EditState::Browse { block: None });
+    let (_, out) = settled_pass(&ctx, &mut db);
+    assert!(tools(&out).is_empty());
+    // Yes: the edit copy is asked for.
+    db.edit_cell(0, 1);
+    db.answer_edit(true);
+    assert!(matches!(db.edit_state(), EditState::Copying { .. }));
+    let (text, out) = pass(&ctx, &mut db, vec![]);
+    assert!(
+        matches!(&tools(&out)[..], [ToolCommand::EditDatabase { path, .. }] if path == APP_DB),
+        "{out:?}"
+    );
+    assert!(
+        text.contains("Copying the database with com.x stopped…"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_question_s_button_asks_for_the_copy() {
+    let ctx = Context::default();
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    db.start_edit();
+    settled_pass(&ctx, &mut db);
+    click_text(&ctx, &mut db, "Stop and copy");
+    assert!(matches!(db.edit_state(), EditState::Copying { .. }));
+}
+
+#[test]
+fn every_edit_in_browse_asks() {
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    db.add_row();
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    db.answer_edit(false);
+    db.ask_delete();
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    db.answer_edit(false);
+    db.sql_text = "DELETE FROM notes".into();
+    db.run_sql();
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    assert!(
+        last_sent(&db, |r| matches!(r, DbRequest::Query { .. }).then_some(())).is_none(),
+        "a write isn't sent to the read-only copy"
+    );
+    db.answer_edit(false);
+    db.start_edit();
+    assert_eq!(*db.edit_state(), EditState::Asking);
+}
+
+#[test]
+fn browse_only_paths_say_why() {
+    let (_dir, mut db) = opened_at("/sdcard/a.db", true);
+    assert_eq!(
+        *db.edit_state(),
+        EditState::Browse {
+            block: Some(NO_OWNER)
+        }
+    );
+    let text = drawn(&mut db);
+    assert!(text.contains("Edit…"), "{text}");
+    assert!(text.contains(NO_OWNER), "{text}");
+    // A double-click doesn't ask.
+    db.edit_cell(0, 1);
+    assert_eq!(
+        *db.edit_state(),
+        EditState::Browse {
+            block: Some(NO_OWNER)
+        }
+    );
+}
+
+#[test]
+fn a_failed_or_cancelled_copy_stays_in_browse() {
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    db.start_edit();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!()
+    };
+    let error = aemu_core::UserError {
+        title: "a.db can't be edited".into(),
+        next_step: "com.x is persistent.".into(),
+        details: String::new(),
+    };
+    assert!(!db.edit_failed(request + 1, &error), "another request's");
+    assert!(db.edit_failed(request, &error));
+    assert_eq!(*db.edit_state(), EditState::Browse { block: None });
+    let text = drawn(&mut db);
+    assert!(text.contains("com.x is persistent."), "{text}");
+    // Cancelled: the action ends without an answer.
+    db.start_edit();
+    db.answer_edit(true);
+    db.edit_ended(&aemu_core::keys::db_edit(
+        "/data/data/com.x/databases/other.db",
+    ));
+    assert!(matches!(db.edit_state(), EditState::Copying { .. }));
+    db.edit_ended(&aemu_core::keys::db_edit(APP_DB));
+    assert_eq!(*db.edit_state(), EditState::Browse { block: None });
+}
+
+#[test]
+fn edit_copy_swaps_the_worker_to_edit_mode() {
+    let (dirs, db, closed) = editing();
+    assert_eq!(
+        closed,
+        dirs[0].path().join("sample.db"),
+        "the browse copy goes"
+    );
+    assert!(matches!(db.edit_state(), EditState::Editing(_)));
+    let notes = &db.schema()[index_of(&db, "notes")];
+    assert_eq!(notes.edit, Editable::Rowid { alias: "rowid" });
+    assert_eq!(db.local(), dirs[1].path().join("work").join("a.db"));
+    // The table on show is open again.
+    assert_eq!(db.shown().map(|r| r.rows.len()), Some(PAGE_ROWS as usize));
+}
+
+#[test]
+fn a_stale_edit_copy_is_closed_not_taken() {
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    let (work, copy) = edit_copy_of(42, APP_DB);
+    let closed = db.edit_copy(Box::new(copy));
+    assert_eq!(closed, work.path().join("work").join("a.db"));
+    assert_eq!(*db.edit_state(), EditState::Browse { block: None });
+}
+
+#[test]
+fn editing_waits_for_the_full_value() {
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 2);
+    assert!(
+        last_sent(&db, |r| matches!(r, DbRequest::Cell { .. }).then_some(())).is_some(),
+        "the whole value is read"
+    );
+    assert_eq!(db.editor_ready(), Err(READING_WHOLE.to_owned()));
+    // The answer is held back: the reason shows.
+    db.hold_cell_answer();
+    let text = drawn(&mut db);
+    assert!(text.contains(READING_WHOLE), "{text}");
+    db.fake_cell_value(FullValue::Text(b"body 1".to_vec()));
+    assert_eq!(db.editor_ready(), Ok(()));
+    let text = drawn(&mut db);
+    assert!(!text.contains(READING_WHOLE), "{text}");
+    assert!(text.contains("Apply"), "{text}");
+}
+
+#[test]
+fn applying_a_cell_sends_set_by_key_and_reads_again() {
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 1);
+    db.settle();
+    db.editor_input(CellInput::Text("changed".into()));
+    db.apply_editor();
+    assert_eq!(
+        last_edit(&db),
+        Some(GridEdit::Set {
+            table: "notes".into(),
+            key: RowKey::Rowid(1),
+            column: "title".into(),
+            value: EditValue::Value(SqlValue::Text("changed".into())),
+        })
+    );
+    db.settle();
+    assert_eq!(db.change_count(), 1);
+    assert_eq!(column(&db, "title")[0], "changed");
+}
+
+#[test]
+fn a_large_cell_offers_only_file_and_null() {
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 2);
+    db.fake_cell_value(FullValue::TooLarge {
+        len: 5_000_000,
+        text: false,
+    });
+    let on: Vec<InputKind> = db
+        .editor_kinds()
+        .iter()
+        .filter(|(_, ok)| ok.is_ok())
+        .map(|(k, _)| *k)
+        .collect();
+    assert_eq!(on, [InputKind::Null, InputKind::File]);
+    let text = drawn(&mut db);
+    assert_eq!(
+        too_large_text(5_000_000, false),
+        "BLOB (5 000 000 bytes): too large to show here. Save cell to file… writes it whole."
+    );
+    assert!(text.contains(&too_large_text(5_000_000, false)), "{text}");
+    assert!(text.contains("From file… (up to 64 MiB)"), "{text}");
+}
+
+#[test]
+fn invalid_utf8_text_cannot_be_edited_as_text() {
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 2);
+    db.fake_cell_value(FullValue::Text(vec![b'a', 0xff]));
+    let kinds = db.editor_kinds();
+    let text_kind = kinds.iter().find(|(k, _)| *k == InputKind::Text).unwrap();
+    assert_eq!(text_kind.1, Err(NOT_UTF8));
+    assert_ne!(db.editor_kind(), Some(InputKind::Text));
+    let text = drawn(&mut db);
+    assert!(text.contains(NOT_UTF8), "{text}");
+}
+
+#[test]
+fn cell_input_parsing() {
+    let v = |i: CellInput| i.to_edit_value();
+    assert_eq!(
+        v(CellInput::Integer("12".into())),
+        Ok(EditValue::Value(SqlValue::Int(12)))
+    );
+    assert_eq!(v(CellInput::Integer("1.5".into())), Err(NOT_WHOLE.into()));
+    assert_eq!(
+        v(CellInput::Real("1e3".into())),
+        Ok(EditValue::Value(SqlValue::Real(1000.0)))
+    );
+    assert_eq!(
+        v(CellInput::Hex("0aff".into())),
+        Ok(EditValue::Value(SqlValue::Blob(vec![10, 255])))
+    );
+    assert_eq!(
+        v(CellInput::Hex("68 69".into())),
+        Ok(EditValue::Value(SqlValue::Blob(b"hi".to_vec())))
+    );
+    assert_eq!(v(CellInput::Hex("0g".into())), Err(NOT_HEX.into()));
+    assert_eq!(v(CellInput::Hex("abc".into())), Err(NOT_HEX.into()));
+    assert_eq!(NOT_HEX, "Not hex: use pairs of 0\u{2013}9 and a\u{2013}f");
+    assert_eq!(
+        v(CellInput::Text("x".into())),
+        Ok(EditValue::Value(SqlValue::Text("x".into())))
+    );
+    assert_eq!(v(CellInput::Null), Ok(EditValue::Value(SqlValue::Null)));
+    assert_eq!(
+        v(CellInput::File("/tmp/f".into())),
+        Ok(EditValue::FromFile("/tmp/f".into()))
+    );
+}
+
+#[test]
+fn json_is_pretty_with_a_raw_switch() {
+    let (_dir, mut db) = opened();
+    db.select_cell(0, 2);
+    db.fake_cell_value(FullValue::Text(br#"{"a":[1,2]}"#.to_vec()));
+    let pretty = aemu_core::pretty_json(r#"{"a":[1,2]}"#).unwrap();
+    assert_eq!(
+        db.cell().unwrap().shown_text().as_deref(),
+        Some(pretty.as_str())
+    );
+    let text = drawn(&mut db);
+    assert!(text.contains("Raw"), "{text}");
+    db.cell_mut().unwrap().set_raw(true);
+    assert_eq!(
+        db.cell().unwrap().shown_text().as_deref(),
+        Some(r#"{"a":[1,2]}"#)
+    );
+}
+
+#[test]
+fn blob_shows_in_the_hex_view_read_only() {
+    let (_dir, mut db) = opened();
+    db.select_cell(0, 2);
+    db.fake_cell_value(FullValue::Blob(b"hi\x00".to_vec()));
+    let text = drawn(&mut db);
+    assert_eq!(db.cell().unwrap().hex_editable(), Some(false));
+    assert!(text.contains("68 69 00"), "{text}");
+}
+
+#[test]
+fn control_characters_in_a_cell_draw_visibly() {
+    let (_dir, mut db) = opened();
+    db.select_cell(0, 2);
+    db.fake_cell_value(FullValue::Text("a\u{202e}b\u{1b}c".as_bytes().to_vec()));
+    let text = drawn(&mut db);
+    assert!(
+        !text.contains('\u{202e}') && !text.contains('\u{1b}'),
+        "{text}"
+    );
+}
+
+#[test]
+fn copy_forms_text_hex_base64() {
+    let hi = FullValue::Text(b"hi".to_vec());
+    assert_eq!(copy_value(&hi, CopyAs::Text), Ok("hi".into()));
+    assert_eq!(copy_value(&hi, CopyAs::Hex), Ok("68 69".into()));
+    assert_eq!(copy_value(&hi, CopyAs::Base64), Ok("aGk=".into()));
+    let blob = FullValue::Blob(vec![0, 255, 1, 2]);
+    assert_eq!(copy_value(&blob, CopyAs::Base64), Ok("AP8BAg==".into()));
+    assert_eq!(copy_value(&FullValue::Int(7), CopyAs::Text), Ok("7".into()));
+    let large = FullValue::TooLarge { len: 9, text: true };
+    assert!(copy_value(&large, CopyAs::Text).is_err());
+}
+
+#[test]
+fn delete_rows_names_the_count_and_table() {
+    assert_eq!(delete_question(2, "notes"), "Delete 2 rows from notes?");
+    assert_eq!(delete_question(1, "notes"), "Delete 1 row from notes?");
+    let (_dirs, mut db, _) = editing();
+    db.nav.select_rows(0..2);
+    db.ask_delete();
+    let text = drawn(&mut db);
+    assert!(text.contains("Delete 2 rows from notes?"), "{text}");
+    db.answer_delete(true);
+    assert_eq!(
+        last_edit(&db),
+        Some(GridEdit::Delete {
+            table: "notes".into(),
+            keys: vec![RowKey::Rowid(1), RowKey::Rowid(2)],
+        })
+    );
+    db.settle();
+    assert_eq!(db.change_count(), 1);
+}
+
+#[test]
+fn add_row_leaves_blank_fields_to_their_default() {
+    let (_dirs, mut db, _) = editing();
+    db.add_row();
+    db.set_add_field(1, "new title");
+    db.answer_add(true);
+    assert_eq!(
+        last_edit(&db),
+        Some(GridEdit::Insert {
+            table: "notes".into(),
+            values: vec![(
+                "title".into(),
+                EditValue::Value(SqlValue::Text("new title".into()))
+            )],
+        })
+    );
+}
+
+#[test]
+fn the_sql_box_writes_through_execute_in_edit_mode() {
+    let (_dirs, mut db, _) = editing();
+    db.sql_text = "UPDATE notes SET score = 0 WHERE id = 1".into();
+    db.run_sql();
+    assert!(
+        last_sent(&db, |r| matches!(r, DbRequest::Execute { .. })
+            .then_some(()))
+        .is_some()
+    );
+    db.settle();
+    assert_eq!(db.change_count(), 1);
+}
+
+#[test]
+fn an_abandoned_change_leaves_the_copy_unknown_and_offers_discard() {
+    let (_dirs, mut db, _) = editing();
+    db.apply(DbResponse {
+        ticket: 999,
+        reply: DbReply::Changed(Err(SqlError::Other(
+            aemu_core::sqlite::ABANDONED_MESSAGE.into(),
+        ))),
+    });
+    let reason = db.edit_allowed().unwrap_err();
+    assert!(reason.contains("Discard changes"), "{reason}");
+    let text = drawn(&mut db);
+    assert!(text.contains("Discard changes"), "{text}");
+    db.edit_cell(0, 1);
+    db.settle();
+    assert!(db.editor_ready().is_err());
+}
+
+#[test]
+fn changes_past_the_cap_are_refused_with_the_reason() {
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(aemu_core::sqlite::MAX_CHANGES);
+    assert_eq!(
+        db.edit_allowed(),
+        Err("Save or discard your changes before making more.".to_owned())
+    );
+    db.edit_cell(0, 1);
+    db.settle();
+    db.apply_editor();
+    assert!(
+        last_sent(&db, |r| matches!(r, DbRequest::Apply { .. }).then_some(())).is_none(),
+        "nothing past the cap is sent"
+    );
+}
+
+#[test]
+fn schema_object_debug_shows_lengths_only() {
+    let (_dir, db) = opened();
+    let shown = format!("{:?}", db.schema());
+    assert!(
+        !shown.contains("notes") && !shown.contains("tags"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_files_tab_routes_the_edit_copy_and_closes_the_one_replaced() {
+    let (_dir, local) = sample();
+    let mut t = crate::panels::Tools::default();
+    let mut out = vec![];
+    t.files.open_found("d", APP_DB, &mut out);
+    t.files
+        .viewer_content(parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    t.files.viewer.as_mut().unwrap().settle();
+    let ctx = Context::default();
+    let mut pick = None;
+    let mut draw = |t: &mut crate::panels::Tools| {
+        let mut out = vec![];
+        let busy = t.busy.clone();
+        let mut output = ctx.run_ui(input((900.0, 600.0), vec![]), |ui| {
+            t.files
+                .ui(ui, "d", DeviceKind::Research, &busy, &mut pick, &mut out);
+        });
+        output.textures_delta.clear();
+        out
+    };
+    draw(&mut t);
+    t.apply(ToolUpdate::DatabaseCopy {
+        remote: APP_DB.into(),
+        local: local.clone(),
+    });
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.start_edit();
+    db.answer_edit(true);
+    let out = draw(&mut t);
+    let request = tools(&out)
+        .iter()
+        .find_map(|c| match c {
+            ToolCommand::EditDatabase { path, request } if path == APP_DB => Some(*request),
+            _ => None,
+        })
+        .expect("EditDatabase sent");
+    // A failure of another request is said as a notice; the view waits on.
+    let error = aemu_core::UserError {
+        title: "x".into(),
+        next_step: String::new(),
+        details: String::new(),
+    };
+    t.apply(ToolUpdate::DatabaseEditFailed {
+        path: APP_DB.into(),
+        request: request + 100,
+        error,
+    });
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert!(matches!(db.edit_state(), EditState::Copying { .. }));
+    // The copy arrives: the view swaps, and the browse copy is closed.
+    let (_work, copy) = edit_copy_of(request, APP_DB);
+    t.apply(ToolUpdate::DatabaseEditCopy(Box::new(copy)));
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert!(db.edit_state().is_editing());
+    db.settle();
+    let out = draw(&mut t);
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::CloseDatabase(p) if *p == local)),
+        "{out:?}"
+    );
+    // One nobody asked for is closed again.
+    let (stale, copy) = edit_copy_of(999, APP_DB);
+    t.apply(ToolUpdate::DatabaseEditCopy(Box::new(copy)));
+    let out = draw(&mut t);
+    let work = stale.path().join("work").join("a.db");
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::CloseDatabase(p) if *p == work)),
+        "{out:?}"
+    );
 }

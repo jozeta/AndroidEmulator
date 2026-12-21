@@ -90,7 +90,8 @@ pub enum Editable {
 }
 
 /// One table, view, index or trigger. Names are plain text, except `raw`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` shows lengths only (the names are the file's).
+#[derive(Clone, PartialEq, Eq)]
 pub struct SchemaObject {
     pub name: String,
     /// The exact name, untrusted and never shown: what rows, cell and edit
@@ -106,6 +107,27 @@ pub struct SchemaObject {
     /// Rows, when counted (tables only).
     pub count: Option<u64>,
     pub edit: Editable,
+}
+
+impl fmt::Debug for SchemaObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The key columns and a reason can carry names too: only their
+        // shape is shown.
+        let edit = match &self.edit {
+            Editable::Rowid { .. } => "Rowid".to_owned(),
+            Editable::PrimaryKey { columns } => format!("PrimaryKey({} columns)", columns.len()),
+            Editable::ReadOnly(reason) => format!("ReadOnly(len {})", reason.len()),
+        };
+        f.debug_struct("SchemaObject")
+            .field("name_len", &self.name.len())
+            .field("raw_len", &self.raw.len())
+            .field("kind", &self.kind)
+            .field("table_len", &self.table.len())
+            .field("table_raw_len", &self.table_raw.len())
+            .field("count", &self.count)
+            .field("edit", &edit)
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

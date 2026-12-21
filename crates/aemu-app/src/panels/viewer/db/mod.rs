@@ -12,6 +12,8 @@
 //! file is untrusted: already made plain and capped by `aemu-sqlite`, and
 //! drawn as plain text; nothing is only on hover. `Debug` shows lengths.
 
+mod cell;
+mod editgate;
 mod info;
 mod rows;
 mod sidebar;
@@ -20,17 +22,22 @@ mod structure;
 #[cfg(test)]
 mod tests;
 
+pub use editgate::EditState;
 pub use rows::{PAGE_ROWS, page_line};
 
+use self::cell::{AddForm, CellDetail, CellEditor, DeleteAsk, FileFor};
 use self::rows::{Grid, RowsState, TOO_BIG, csv_save_command};
 use super::small;
 use crate::panels::listnav::ListNav;
 use crate::pickers::Pick;
 use aemu_core::sqlite::{
-    CheckResult, DbInfo, DbReply, DbRequest, DbResponse, DbWorker, ObjectKind, QueryResult,
-    RowsQuery, SchemaObject, TableStructure,
+    Change, CheckResult, DbInfo, DbReply, DbRequest, DbResponse, DbWorker, ObjectKind, QueryResult,
+    RowsQuery, SchemaObject, SqlOutcome, TableStructure, copy_state_unknown, leading_keyword,
 };
-use aemu_core::{Command, DbOwner, MAX_SAVED_TEXT_BYTES, ToolCommand, db_owner, sanitize_line};
+use aemu_core::{
+    Command, DbEditCopy, DbOwner, MAX_SAVED_TEXT_BYTES, ToolCommand, db_edit_block, db_owner,
+    sanitize_line,
+};
 use egui::{Button, Label, Rect, RichText, Sense, Ui, UiBuilder, pos2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -107,6 +114,26 @@ fn counts_rows(kind: ObjectKind) -> bool {
     matches!(kind, ObjectKind::Table | ObjectKind::WithoutRowid)
 }
 
+/// Whether a statement starts as a write (browsing, it asks to edit
+/// instead of being refused by the read-only copy). A write that starts
+/// otherwise (`WITH … INSERT`) is refused by the copy with its reason.
+fn writes(sql: &str) -> bool {
+    leading_keyword(sql).is_some_and(|k| {
+        matches!(
+            k.as_str(),
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "REPLACE"
+                | "CREATE"
+                | "DROP"
+                | "ALTER"
+                | "REINDEX"
+                | "ANALYZE"
+        )
+    })
+}
+
 /// An error line: plain text in the error colour, wrapped.
 pub(super) fn error_line(ui: &mut Ui, e: &str) {
     let color = crate::theme::palette_of(ui).bad_text;
@@ -120,11 +147,35 @@ pub struct DbPane {
     local: PathBuf,
     /// The device file's size (it decides the row counts).
     size: u64,
-    /// The device is rooted (Research): the edit mode (T11) saves as root.
-    #[expect(dead_code, reason = "the edit mode (SQLite editor Task 11) reads it")]
-    root: bool,
-    /// The app whose data folder holds it (T11 stops it for a save).
+    /// The app whose data folder holds it (stopped for the edit copy and a
+    /// save).
     owner: Option<DbOwner>,
+    /// Browsing, asking, copying or editing (`editgate`).
+    edit: EditState,
+    /// The edit copy on show while Discard's question or copy runs.
+    previous: Option<Box<DbEditCopy>>,
+    /// Why the last edit copy or edit didn't happen (plain text).
+    edit_error: Option<String>,
+    /// The changes made to the edit copy, in order.
+    changes: Vec<Change>,
+    /// Why the edit copy's state is unknown (only Discard goes on).
+    copy_unknown: Option<String>,
+    /// The `Apply` or `Execute` awaited.
+    change_wait: Option<u64>,
+    /// The selected cell and the editor open on it.
+    cell: Option<CellDetail>,
+    editor: Option<CellEditor>,
+    add_form: Option<AddForm>,
+    delete_ask: Option<DeleteAsk>,
+    /// The picker asked for, and what its file is for.
+    file_for: Option<FileFor>,
+    cell_file_wait: Option<u64>,
+    /// After a reload, the table to select again (exact name).
+    reselect: Option<String>,
+    /// What an Execute that changed the copy said.
+    sql_note: Option<String>,
+    /// Commands to send at the end of the pass.
+    outbox: Vec<ToolCommand>,
     worker: DbWorker,
     ticket: u64,
     schema: Option<Vec<SchemaObject>>,
@@ -178,6 +229,9 @@ impl std::fmt::Debug for DbPane {
             .field("objects", &self.schema.as_ref().map(Vec::len))
             .field("tab", &self.tab)
             .field("rows", &self.rows)
+            .field("edit", &self.edit)
+            .field("changes", &self.changes.len())
+            .field("cell", &self.cell)
             .finish_non_exhaustive()
     }
 }
@@ -189,12 +243,27 @@ impl DbPane {
     pub fn open(remote: String, local: PathBuf, size: u64, root: bool) -> DbPane {
         let worker = DbWorker::spawn(local.clone());
         let owner = db_owner(&remote);
+        let block = db_edit_block(root, &remote);
         let mut db = DbPane {
             remote,
             local,
             size,
-            root,
             owner,
+            edit: EditState::Browse { block },
+            previous: None,
+            edit_error: None,
+            changes: Vec::new(),
+            copy_unknown: None,
+            change_wait: None,
+            cell: None,
+            editor: None,
+            add_form: None,
+            delete_ask: None,
+            file_for: None,
+            cell_file_wait: None,
+            reselect: None,
+            sql_note: None,
+            outbox: Vec::new(),
             worker,
             ticket: 0,
             schema: None,
@@ -241,15 +310,6 @@ impl DbPane {
     /// The private copy (what `CloseDatabase` names).
     pub fn local(&self) -> &Path {
         &self.local
-    }
-
-    /// The app whose data folder holds the database, if any.
-    #[expect(
-        dead_code,
-        reason = "the edit mode (SQLite editor Task 11) names the app it stops"
-    )]
-    pub fn owner(&self) -> Option<&DbOwner> {
-        self.owner.as_ref()
     }
 
     /// Why the copy couldn't be opened, when it couldn't.
@@ -301,20 +361,32 @@ impl DbPane {
             || self.check_wait.is_some()
             || self.sql_wait.is_some()
             || self.snapshot_wait.is_some()
+            || self.change_wait.is_some()
+            || self.cell_file_wait.is_some()
+            || self.cell.as_ref().is_some_and(|c| c.ticket.is_some())
     }
 
     /// Folds in one answer; an answer to anything but the latest request of
     /// its kind is out of date and dropped.
     pub fn apply(&mut self, response: DbResponse) {
         let ticket = response.ticket;
+        // An edit given up on may still have run: whatever its ticket, the
+        // copy's state is unknown from now on (carry 3).
+        if self.edit.is_editing() && copy_state_unknown(&response.reply) {
+            self.copy_unknown = Some(editgate::COPY_UNKNOWN.into());
+        }
         match response.reply {
             DbReply::Schema(answer) if self.schema_wait == Some(ticket) => {
                 self.schema_wait = None;
+                let want = self.reselect.take();
                 match answer {
                     Ok(list) => {
                         let first = list.iter().position(|o| has_rows(o.kind));
+                        let again = want.and_then(|raw| list.iter().position(|o| o.raw == raw));
                         self.schema = Some(list);
-                        if let Some(i) = first {
+                        if let Some(i) = again {
+                            self.select_keeping_tab(i);
+                        } else if let Some(i) = first {
                             self.select(i);
                         }
                     }
@@ -327,7 +399,8 @@ impl DbPane {
             DbReply::RowsPage(answer) if self.rows.wait == Some(ticket) => {
                 self.rows.wait = None;
                 self.scroll_top = true;
-                self.nav.selected = None;
+                // The rows chosen were of the page before.
+                self.nav.restore(Default::default(), None, None);
                 match answer {
                     Ok(page) => {
                         self.rows.show(page);
@@ -404,7 +477,136 @@ impl DbPane {
                     }
                 }
             }
+            DbReply::Written(answer) if self.cell_file_wait == Some(ticket) => {
+                self.cell_saved(answer.map_err(|e| e.to_string()));
+            }
+            DbReply::Cell(answer) => self.cell_arrived(ticket, answer.map_err(|e| e.to_string())),
+            DbReply::Changed(answer) if self.change_wait == Some(ticket) => {
+                self.change_wait = None;
+                match answer {
+                    Ok(change) => {
+                        self.changes.push(change);
+                        self.editor = None;
+                        self.after_change(false);
+                    }
+                    Err(e) => match self.editor.as_mut() {
+                        Some(ed) => ed.error = Some(e.to_string()),
+                        None => self.edit_error = Some(e.to_string()),
+                    },
+                }
+            }
+            DbReply::Executed(answer) if self.sql_wait == Some(ticket) => {
+                self.sql_wait = None;
+                if self.change_wait == Some(ticket) {
+                    self.change_wait = None;
+                }
+                self.scroll_top = true;
+                self.nav.selected = None;
+                match answer {
+                    Ok(SqlOutcome::Rows(result)) => {
+                        self.sql_csv = Some(aemu_core::sqlite::csv_len(&result));
+                        self.sql_result = Some(result);
+                        self.error = None;
+                    }
+                    Ok(SqlOutcome::Changed(change)) => {
+                        let n = change.rows;
+                        self.changes.push(change);
+                        self.sql_result = None;
+                        self.sql_csv = None;
+                        self.error = None;
+                        self.sql_note = Some(if n == 1 {
+                            "1 row changed in the copy.".into()
+                        } else {
+                            format!("{} rows changed in the copy.", group_digits(n))
+                        });
+                        // DDL can add, drop or rename tables: all of it is
+                        // read again.
+                        self.after_change(true);
+                    }
+                    Err(e) => {
+                        self.sql_result = None;
+                        self.sql_csv = None;
+                        self.error = Some(e.to_string());
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// After a change to the edit copy: the page (and the cell on show)
+    /// is read again and the table counted again; after SQL, the schema
+    /// too.
+    fn after_change(&mut self, schema: bool) {
+        if schema {
+            self.reselect = self.rows.table.clone();
+            self.request_schema();
+            return;
+        }
+        if let Some(raw) = self.rows.table.clone() {
+            self.counts.remove(&raw);
+            if let Some(o) = self
+                .schema
+                .as_mut()
+                .and_then(|s| s.iter_mut().find(|o| o.raw == raw))
+            {
+                o.count = None;
+            }
+            self.count_raw(raw);
+        }
+        self.load_rows();
+        if self.cell.is_some() {
+            self.read_cell();
+        }
+    }
+
+    /// Asks for the schema (counted for a small file).
+    fn request_schema(&mut self) {
+        let ticket = self.next_ticket();
+        self.send(DbRequest::Schema {
+            ticket,
+            count_rows: self.size <= AUTO_COUNT_MAX,
+        });
+        self.schema_wait = Some(ticket);
+    }
+
+    /// The worker changed (the edit copy arrived): every answer awaited is
+    /// gone with the old worker, and everything shown is read again, the
+    /// same table selected.
+    fn reload_all(&mut self) {
+        self.reselect = self.rows.table.clone().or_else(|| self.target_raw());
+        self.schema_wait = None;
+        self.count_wait.clear();
+        self.counts.clear();
+        self.rows.wait = None;
+        self.rows_error = None;
+        self.structure = None;
+        self.structure_wait = None;
+        self.create_view = None;
+        self.info = None;
+        self.info_wait = None;
+        self.check = None;
+        self.check_wait = None;
+        self.sql_wait = None;
+        self.sql_note = None;
+        self.snapshot_wait = None;
+        self.change_wait = None;
+        self.cell = None;
+        self.editor = None;
+        self.add_form = None;
+        self.delete_ask = None;
+        self.file_for = None;
+        self.cell_file_wait = None;
+        self.request_schema();
+    }
+
+    /// Selects item `i` again after a reload, keeping the SQL or Info tab
+    /// on show.
+    fn select_keeping_tab(&mut self, i: usize) {
+        let tab = self.tab;
+        self.select(i);
+        if matches!(tab, DbTab::Sql | DbTab::Info) {
+            self.set_tab(tab);
         }
     }
 
@@ -446,6 +648,8 @@ impl DbPane {
             self.worker.cancel();
         }
         self.selected = Some(i);
+        self.cell = None;
+        self.editor = None;
         if !rows {
             self.tab = DbTab::Structure;
         } else if matches!(self.tab, DbTab::Sql | DbTab::Info) {
@@ -678,18 +882,35 @@ impl DbPane {
         ))
     }
 
-    /// Runs the SQL text: one read-only statement (the worker refuses the
-    /// rest; writes are the edit mode's, through Execute).
+    /// Runs the SQL text, one statement. Browsing, it only reads (`Query`;
+    /// a statement that starts as a write asks to edit first). Editing, it
+    /// goes through `Execute`, which records a change.
     pub fn run_sql(&mut self) {
         let sql = self.sql_text.trim().to_owned();
         if sql.is_empty() {
+            return;
+        }
+        self.sql_note = None;
+        let editing = self.edit.is_editing();
+        if !editing && writes(&sql) && self.edit == (EditState::Browse { block: None }) {
+            self.request_edit();
+            return;
+        }
+        if editing && let Err(e) = self.edit_allowed() {
+            self.error = Some(e);
+            self.tab = DbTab::Sql;
             return;
         }
         if self.query_running() {
             self.worker.cancel();
         }
         let ticket = self.next_ticket();
-        self.send(DbRequest::Query { ticket, sql });
+        if editing {
+            self.send(DbRequest::Execute { ticket, sql });
+            self.change_wait = Some(ticket);
+        } else {
+            self.send(DbRequest::Query { ticket, sql });
+        }
         self.sql_wait = Some(ticket);
         self.sql_result = None;
         self.sql_csv = None;
@@ -795,6 +1016,12 @@ impl DbPane {
             DbTab::Sql => sql::show(self, &mut right_ui, id, out),
         }
         ui.allocate_rect(full, Sense::hover());
+        self.question_ui(ui.ctx(), id);
+        self.edit_dialogs(ui.ctx(), id);
+        out.extend(self.outbox.drain(..).map(|cmd| Command::Tool {
+            id: id.to_string(),
+            cmd,
+        }));
     }
 
     /// The tabs, Export database… and what the export says.
@@ -823,6 +1050,7 @@ impl DbPane {
         if let Some(note) = &self.export_note {
             small(ui, &sanitize_line(note, false));
         }
+        self.edit_bar(ui);
     }
 
     /// The Rows tab: the grid with its filter row under the titles, why the
@@ -840,17 +1068,23 @@ impl DbPane {
             return;
         }
         // Room under the grid: the error line with its buttons, the pager
-        // and its reasons, and Export CSV with its note.
+        // and its reasons, Add row and Delete rows with theirs, and Export
+        // CSV with its note. The selected cell takes half of what is left.
         let line = ui.spacing().interact_size.y;
-        let bar = line * 5.0 + 24.0;
+        let bar = line * 7.0 + 32.0;
         let full = ui.available_rect_before_wrap();
-        let grid_rect = Rect::from_min_max(
-            full.min,
-            pos2(full.max.x, (full.max.y - bar).max(full.min.y + 60.0)),
-        );
-        let bar_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.max.y + 4.0), full.max);
+        let above = (full.max.y - bar).max(full.min.y + 60.0);
+        let grid_bottom = if self.cell.is_some() {
+            (full.min.y + (above - full.min.y) * 0.45).max(full.min.y + 60.0)
+        } else {
+            above
+        };
+        let grid_rect = Rect::from_min_max(full.min, pos2(full.max.x, grid_bottom));
+        let detail_rect =
+            Rect::from_min_max(pos2(full.min.x, grid_bottom + 4.0), pos2(full.max.x, above));
+        let bar_rect = Rect::from_min_max(pos2(full.min.x, above + 4.0), full.max);
         let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(grid_rect));
-        let (clicked, filtered) = {
+        let (clicked, filtered, cell_click, cell_double) = {
             let Some(data) = self.rows.data.as_ref() else {
                 return;
             };
@@ -865,7 +1099,12 @@ impl DbPane {
                 filters: Some(&mut self.rows.filters),
             };
             let shown = grid.show(&mut grid_ui, &mut self.nav);
-            let out = (shown.header_clicked, shown.filter_changed);
+            let out = (
+                shown.header_clicked,
+                shown.filter_changed,
+                shown.cell_clicked,
+                shown.cell_double_clicked,
+            );
             #[cfg(test)]
             {
                 self.last_table = Some(shown.table);
@@ -878,6 +1117,18 @@ impl DbPane {
         }
         if let Some(col) = clicked {
             self.click_column(col);
+        }
+        if let Some((row, col)) = cell_double {
+            self.edit_cell(row, col);
+        } else if let Some((row, col)) = cell_click {
+            self.select_cell(row, col);
+        }
+        if self.cell.is_some() {
+            let mut detail_ui = ui.new_child(UiBuilder::new().max_rect(detail_rect));
+            egui::ScrollArea::vertical()
+                .id_salt(("db-cell", id))
+                .auto_shrink([false, false])
+                .show(&mut detail_ui, |ui| cell::detail_ui(self, ui, id));
         }
         let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(bar_rect));
         self.rows_error_ui(&mut bar_ui);
@@ -904,6 +1155,7 @@ impl DbPane {
         if let Some(why) = self.pager_note() {
             small(&mut bar_ui, why);
         }
+        self.edit_buttons_ui(&mut bar_ui);
         self.export_csv(&mut bar_ui, id, out);
         ui.allocate_rect(full, Sense::hover());
     }

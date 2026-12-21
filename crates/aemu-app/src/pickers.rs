@@ -75,6 +75,11 @@ pub enum Pick {
     /// Where Export database… publishes the snapshot `local` (in its copy
     /// folder) of the device database named `name`.
     ExportDatabase { local: PathBuf, name: String },
+    /// Where "Save cell to file…" writes the selected cell (the Database
+    /// view's worker writes it; never over an existing file).
+    DbCellSave { name: String },
+    /// The file the cell editor's "From file…" reads (up to 64 MiB).
+    DbCellOpen,
 }
 
 impl Pick {
@@ -160,6 +165,15 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Export database")
             .set_file_name(safe_name(name, "database.db"))
             .save_file()
+            .map(|p| vec![p]),
+        Pick::DbCellSave { name } => dialog
+            .set_title("Save cell to file")
+            .set_file_name(safe_name(name, "cell.bin"))
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::DbCellOpen => dialog
+            .set_title("Set the cell from a file")
+            .pick_file()
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
@@ -342,6 +356,8 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
         Pick::AnalyzeApk => vec![],
         // The chosen path goes to the tab (`payload_file`), not to a command.
         Pick::PayloadFile { .. } => vec![],
+        // The chosen path goes to the Database view (`db_cell_file`).
+        Pick::DbCellSave { .. } | Pick::DbCellOpen => vec![],
         // The core checks the file (a plain session file within its caps).
         Pick::WorkspaceTrafficFile { id } => paths
             .into_iter()
@@ -405,6 +421,15 @@ fn safe_name(name: &str, fallback: &str) -> String {
 pub fn payload_file(pick: &Pick, paths: &[PathBuf]) -> Option<(u64, Option<PathBuf>)> {
     match pick {
         Pick::PayloadFile { tab } => Some((*tab, paths.first().cloned())),
+        _ => None,
+    }
+}
+
+/// The file chosen in a Database view's cell picker (none: cancelled), or
+/// `None` for another picker.
+pub fn db_cell_file(pick: &Pick, paths: &[PathBuf]) -> Option<Option<PathBuf>> {
+    match pick {
+        Pick::DbCellSave { .. } | Pick::DbCellOpen => Some(paths.first().cloned()),
         _ => None,
     }
 }

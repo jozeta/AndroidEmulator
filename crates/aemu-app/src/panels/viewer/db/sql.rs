@@ -9,6 +9,9 @@ use aemu_core::Command;
 use aemu_core::sqlite::{MAX_QUERY_ROWS, MAX_SQL_LEN};
 use egui::{Button, Key, Rect, Sense, TextEdit, Ui, UiBuilder, pos2};
 
+/// Said in the SQL tab while editing.
+pub const EDIT_NOTE: &str = "Runs on the edit copy, one statement at a time. A statement that writes is a change: it shows in the change count and is written to the device only when you save.";
+
 /// "3 rows", or the cap that stopped it.
 fn rows_line(shown: usize, truncated: bool) -> String {
     match (shown, truncated) {
@@ -40,12 +43,18 @@ pub(super) fn show(db: &mut DbPane, ui: &mut Ui, id: &str, out: &mut Vec<Command
             || (enter && can_run && !running);
         stop = ui.add_enabled(running, Button::new("Stop")).clicked();
     });
+    let editing = db.edit.is_editing();
     if running {
-        small(ui, "A query is running.");
+        small(ui, "A statement is running.");
+    } else if db.sql_text.trim().is_empty() && editing {
+        small(ui, "Type a statement to run it.");
     } else if db.sql_text.trim().is_empty() {
         small(ui, "Type a SELECT statement to run it.");
     }
-    small(ui, READ_ONLY_NOTE);
+    small(ui, if editing { EDIT_NOTE } else { READ_ONLY_NOTE });
+    if let Some(note) = &db.sql_note {
+        muted(ui, note);
+    }
     if run {
         db.run_sql();
     }
