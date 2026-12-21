@@ -213,13 +213,15 @@ fn registry_dirs() -> Result<Vec<PathBuf>, String> {
 /// The package's license files, by name: `(name, text)`, sorted.
 fn license_files(dir: &Path) -> Result<Vec<(String, String)>, String> {
     // AUTHORS: r-efi keeps its license grants and copyright holders there.
-    const PREFIXES: [&str; 7] = [
+    // THIRD: uds_windows' THIRDPARTYNOTICES, security-framework's THIRD_PARTY.
+    const PREFIXES: [&str; 8] = [
         "AUTHORS",
         "LICENSE",
         "LICENCE",
         "COPYING",
         "COPYRIGHT",
         "NOTICE",
+        "THIRD",
         "UNLICENSE",
     ];
     let mut found = Vec::new();
@@ -311,6 +313,51 @@ fn standard_choice(expr: &str, crate_dir: &Path) -> Result<(Vec<String>, Vec<Str
         }
     }
     Ok((chosen, left_out))
+}
+
+/// A `key = "value"` line of the package's `Cargo.toml`.
+fn cargo_field(crate_dir: &Path, key: &str) -> Option<String> {
+    let toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let prefix = format!("{key} = \"");
+    toml.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .and_then(|v| v.split('"').next())
+        .map(str::to_string)
+}
+
+/// For a choice that includes a GPL-family license: which options we use.
+/// `None` when there is no such choice.
+fn copyleft_choice(expr: &str) -> Option<String> {
+    if expr.contains(" AND ") {
+        return None;
+    }
+    let expr = expr.replace('/', " OR ");
+    let ids: Vec<&str> = expr.split(" OR ").map(str::trim).collect();
+    let (gpl, other): (Vec<&str>, Vec<&str>) = ids.iter().partition(|id| id.contains("GPL"));
+    if gpl.is_empty() || other.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Used under its {} option; the {} alternative is not used.",
+        other.join(" or "),
+        gpl.join(" and ")
+    ))
+}
+
+/// Where an MPL-licensed crate's source is.
+fn mpl_source(c: &Listed, crate_dir: &Path) -> Option<String> {
+    if !c.license.contains("MPL") {
+        return None;
+    }
+    let mut n = format!(
+        "{} source code is available at https://crates.io/crates/{}/{}",
+        c.license, c.name, c.version
+    );
+    if let Some(repo) = cargo_field(crate_dir, "repository") {
+        n.push_str(&format!(" and {repo}"));
+    }
+    n.push('.');
+    Some(n)
 }
 
 /// The package's authors from its `Cargo.toml`, without e-mail addresses.
@@ -424,8 +471,13 @@ pub(super) fn generate() -> Result<String, String> {
         ids.sort_unstable();
         ids.dedup();
         index.push_str(&format!("  {user}  {}  {}\n", c.license, refs(&ids)));
-        if let Some(n) = note {
-            index.push_str(&wrap(&n, "      "));
+        let extra = [copyleft_choice(&c.license), mpl_source(c, &dir)];
+        let notes: Vec<String> = note
+            .into_iter()
+            .chain(extra.into_iter().flatten())
+            .collect();
+        if !notes.is_empty() {
+            index.push_str(&wrap(&notes.join(" "), "      "));
         }
     }
 
@@ -740,4 +792,21 @@ fn wrap_keeps_lines_within_the_width() {
             .lines()
             .all(|l| l.len() <= WIDTH && l.starts_with("  "))
     );
+}
+
+#[test]
+fn copyleft_choice_names_the_options_we_use() {
+    assert_eq!(
+        copyleft_choice("Apache-2.0 OR GPL-2.0-only").as_deref(),
+        Some("Used under its Apache-2.0 option; the GPL-2.0-only alternative is not used.")
+    );
+    assert_eq!(
+        copyleft_choice("MIT OR Apache-2.0 OR LGPL-2.1-or-later").as_deref(),
+        Some(
+            "Used under its MIT or Apache-2.0 option; the LGPL-2.1-or-later alternative is not \
+             used."
+        )
+    );
+    assert_eq!(copyleft_choice("MIT OR Apache-2.0"), None);
+    assert_eq!(copyleft_choice("GPL-2.0-only"), None);
 }

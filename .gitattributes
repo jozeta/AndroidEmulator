@@ -2,3 +2,5 @@
 crates/aemu-sdk/src/frida/COPYING -text
 # The vendored Java bridge is hashed in its VERSION file: keep its bytes on every checkout.
 crates/aemu-frida/js/vendor/** linguist-vendored -text
+# The notices are embedded with include_str! and checked for drift byte for byte.
+THIRD_PARTY_NOTICES.txt eol=lf
