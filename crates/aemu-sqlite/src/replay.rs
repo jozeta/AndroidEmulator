@@ -91,13 +91,15 @@ impl fmt::Debug for FkViolation {
 
 /// A copy made ready to save: its integrity, foreign key violations (at
 /// most [`MAX_FK_SHOWN`], `fk_more` when there were more) and the main
-/// file's size, which is all there is to write.
+/// file's size and SHA-256 (lower-case hex) as checked, which is all there
+/// is to write: the save refuses any other bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SavePrep {
     pub integrity: CheckResult,
     pub fk: Vec<FkViolation>,
     pub fk_more: bool,
     pub size: u64,
+    pub sha256: String,
 }
 
 impl fmt::Debug for SavePrep {
@@ -107,8 +109,33 @@ impl fmt::Debug for SavePrep {
             .field("fk", &self.fk.len())
             .field("fk_more", &self.fk_more)
             .field("size", &self.size)
+            .field("sha256", &self.sha256)
             .finish()
     }
+}
+
+/// The SHA-256 (lower-case hex) and length of a file, read once.
+fn sha256_file(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(buf.get(..n).unwrap_or_default());
+        size = size.saturating_add(n as u64);
+    }
+    let hex = ctx
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, size))
 }
 
 impl Database {
@@ -152,14 +179,15 @@ impl Database {
                 return Err(SqlError::Other(JOURNAL_LEFT.into()));
             }
         }
-        let size = std::fs::metadata(&self.path)
-            .map_err(|_| SqlError::Other("The copy can't be read.".into()))?
-            .len();
+        // The bytes just checked: the save writes only these.
+        let (sha256, size) = sha256_file(&self.path)
+            .map_err(|_| SqlError::Other("The copy can't be read.".into()))?;
         Ok(SavePrep {
             integrity,
             fk,
             fk_more,
             size,
+            sha256,
         })
     }
 
@@ -1392,6 +1420,11 @@ mod tests {
         assert!(!work_dir.join("app.db-journal").exists());
         assert_eq!(db.info().unwrap().journal_mode, "delete");
         assert_eq!(prep.size, std::fs::metadata(&work).unwrap().len());
+        // The SHA-256 of the very bytes checked, for the save to prove.
+        let bytes = std::fs::read(&work).unwrap();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        let want: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(prep.sha256, want);
         drop(db);
 
         std::fs::copy(&work, alone.join("after.db")).unwrap();

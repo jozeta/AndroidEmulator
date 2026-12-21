@@ -215,7 +215,7 @@ impl WriteSlot {
         let key = (device.to_owned(), path.to_owned());
         set.get_or_insert_with(HashSet::new)
             .insert(key.clone())
-            .then_some(WriteSlot(key))
+            .then(|| WriteSlot(key))
     }
 }
 
@@ -1082,6 +1082,17 @@ mod tests {
     use aemu_avd::DeviceKind;
     use aemu_testkit::scripts::{AdbRule, scripted_adb};
     use std::path::{Path, PathBuf};
+
+    /// A second take of a held slot is refused without freeing the first
+    /// (and without locking the table twice).
+    #[test]
+    fn a_held_write_slot_refuses_a_second_and_stays_held() {
+        let first = WriteSlot::take("slot-test", "/a").unwrap();
+        assert!(WriteSlot::take("slot-test", "/a").is_none());
+        assert!(WriteSlot::take("slot-test", "/a").is_none(), "still held");
+        drop(first);
+        assert!(WriteSlot::take("slot-test", "/a").is_some());
+    }
 
     const DEVICE: &str = "Phone";
     const FILE: &str = "/data/data/com.x/shared_prefs/a.xml";

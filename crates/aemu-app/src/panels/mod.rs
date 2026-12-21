@@ -1153,6 +1153,9 @@ impl Tools {
             ToolUpdate::DatabaseSaveFailed { error, .. } => {
                 self.set_notice(Message::error(error));
             }
+            ToolUpdate::DatabaseCloseRefused { error, .. } => {
+                self.set_notice(Message::error(error));
+            }
             ToolUpdate::Saved { what, path } => {
                 // Only the notice of this file gets its Show button.
                 if self.set_notice(Message::info(saved_text(&what, &path))) {

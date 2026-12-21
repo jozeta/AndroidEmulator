@@ -257,8 +257,9 @@ pub use tools::{
 };
 pub use tools::{
     CHECK_AGAIN, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome, DbSaveRequest, EDIT_NEEDS_ROOT,
-    NO_OWNER, OwnerFacts, RESTORE_FAILED, RESTORED_CHECKED, RESTORED_UNCHECKED, db_edit_block,
-    db_owner, saved_text,
+    MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED, NO_OWNER, OwnerFacts, RESTORE_FAILED,
+    RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, UNSETTLED, db_edit_block, db_owner,
+    saved_text,
 };
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,

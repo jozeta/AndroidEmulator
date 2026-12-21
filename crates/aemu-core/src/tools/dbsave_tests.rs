@@ -11,7 +11,6 @@ use aemu_avd::DeviceKind;
 use aemu_testkit::scripts::{AdbRule, scripted_adb};
 use std::path::{Path, PathBuf};
 
-const DEVICE: &str = "Phone";
 const REMOTE: &str = "/data/data/com.x/databases/a.db";
 const OLD: &[u8] = b"SQLite format 3\0old";
 const NEW: &[u8] = b"SQLite format 3\0new contents";
@@ -36,7 +35,10 @@ fn pop(v: &str, file: &str, dflt: &str) -> String {
 /// - `running`: the running check's answers in order (then `stopped`);
 /// - `codes`: the write's codes in order (then `0`); `0` writes the staged
 ///   file and removes the companions, `0bad` writes something else, `72`
-///   cuts the file;
+///   cuts the file, `81` removes the `-wal` and writes nothing, `hang`
+///   prints no answer while a writer goes on in the background for a
+///   while (`forever`: for longer than the tests wait);
+/// - `fake-main-sha`: what the hashes say for the main file;
 /// - `bad-stage`: the numbers of the staging hash checks that answer a
 ///   wrong hash;
 /// - `staged/<hex>`: what each push sent.
@@ -50,6 +52,11 @@ case $c in
 0) cp '{d}/staged/'"$k" '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
 0bad) printf garbage > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal'; c=0;;
 72) printf cut > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
+81) rm -f '{dev}/a.db-wal';;
+hang|forever) [ $c = hang ] && n=12 || n=60
+( i=0; while [ $i -lt $n ]; do i=$((i + 1)); printf "part$i" > '{dev}/a.db'; sleep 0.05; done
+  cp '{d}/staged/'"$k" '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal' ) </dev/null >/dev/null 2>&1 &
+exit 0;;
 esac
 printf '%s %s' "$c" "$m""#,
             m = arg("m", 2),
@@ -68,6 +75,7 @@ cp '{d}/staged/'"$k" '{dev}/'"${{p##*/}}"; printf '0 %s' "$m""#,
 for f in a.db a.db-wal a.db-journal; do
 case $f in a.db) s=main;; a.db-wal) s=wal;; *) s=journal;; esac
 if [ -e '{dev}/'"$f.link" ]; then r=link
+elif [ $f = a.db ] && [ -f '{d}/fake-main-sha' ]; then r=$(cat '{d}/fake-main-sha')
 elif [ -f '{dev}/'"$f" ]; then r=$(shasum -a 256 '{dev}/'"$f" | cut -d' ' -f1)
 else r=absent; fi
 printf '%s %s\n' "$s" "$r"
@@ -159,6 +167,8 @@ struct Setup {
     log: PathBuf,
     store: BackupStore,
     copy: CopyRef,
+    /// The device's name, its own per test (saves take global slots).
+    dev_id: String,
 }
 
 impl Setup {
@@ -199,9 +209,12 @@ impl Setup {
                     user: 0,
                 },
             }),
+            save: Default::default(),
         };
         let store = BackupStore::new(d.join("backups"));
+        let dev_id = format!("Phone-{}", d.file_name().unwrap().to_string_lossy());
         Setup {
+            dev_id,
             _tmp: tmp,
             d,
             t,
@@ -228,6 +241,7 @@ impl Setup {
             path: REMOTE.to_owned(),
             local: self.copy.file.clone(),
             baseline,
+            checked_sha: sha256_hex(NEW),
             overwrite_changed: false,
             pinned: vec![],
             request: 7,
@@ -235,10 +249,29 @@ impl Setup {
     }
 
     async fn save(&self, req: DbSaveRequest) -> ToolUpdate {
+        self.save_timed(req, &FAST).await
+    }
+
+    async fn save_timed(&self, req: DbSaveRequest, times: &SaveTimes) -> ToolUpdate {
         let copies = [self.copy.clone()];
-        save_database_on(&self.t, &self.store, DEVICE, req, &copies, plenty).await
+        save_database_on(
+            &self.t,
+            &self.store,
+            &self.dev_id,
+            req,
+            &copies,
+            plenty,
+            times,
+        )
+        .await
     }
 }
+
+/// Short waits for a stable file after a write that didn't answer.
+const FAST: SaveTimes = SaveTimes {
+    stable_gap: std::time::Duration::from_millis(200),
+    stable_limit: std::time::Duration::from_secs(3),
+};
 
 fn plenty(_: &Path) -> std::io::Result<u64> {
     Ok(u64::MAX)
@@ -275,10 +308,12 @@ fn saved(u: &ToolUpdate) -> (&DbHashes, &crate::filebackup::BackupInfo) {
             request,
             baseline,
             backup,
+            baseline_kept,
             ..
         } => {
             assert_eq!(path, REMOTE);
             assert_eq!(*request, 7);
+            assert!(*baseline_kept, "the copy's base/ is the new baseline");
             (baseline, backup)
         }
         other => panic!("expected DatabaseSaved, got {other:?}"),
@@ -300,7 +335,7 @@ async fn save_order_is_stop_compare_backup_stage_check_write_verify() {
     );
     assert_eq!(s.device("a.db").unwrap(), NEW);
     // The backup is what the device held, and it is bound to the compare.
-    let parts = s.store.read_database(DEVICE, &backup.id).unwrap();
+    let parts = s.store.read_database(&s.dev_id, &backup.id).unwrap();
     assert_eq!(parts.len(), 1);
     assert_eq!(std::fs::read(&parts[0].1).unwrap(), OLD);
     // The write names the resolved path, the package and the app's uid.
@@ -365,7 +400,7 @@ async fn a_changed_wal_is_a_conflict_naming_it() {
     }
     let k = s.kinds();
     assert!(!k.contains(&"backup") && !k.contains(&"write"), "{k:?}");
-    assert!(s.store.list(DEVICE, REMOTE).is_empty());
+    assert!(s.store.list(&s.dev_id, REMOTE).is_empty());
     // A `-journal` that appeared is a change too.
     let s = Setup::new(OLD, None);
     std::fs::write(s.d.join("dev/a.db-journal"), b"j").unwrap();
@@ -382,7 +417,7 @@ async fn overwrite_anyway_skips_the_compare_and_backs_up() {
     req.overwrite_changed = true;
     let u = s.save(req).await;
     let (_, backup) = saved(&u);
-    let parts = s.store.read_database(DEVICE, &backup.id).unwrap();
+    let parts = s.store.read_database(&s.dev_id, &backup.id).unwrap();
     let parts: Vec<(DbPart, Vec<u8>)> = parts
         .iter()
         .map(|(p, f, _)| (*p, std::fs::read(f).unwrap()))
@@ -410,7 +445,7 @@ async fn a_wal_that_became_a_link_refuses_even_with_overwrite() {
     assert!(e.next_step.contains("-wal"), "{e:?}");
     let k = s.kinds();
     assert!(!k.contains(&"backup") && !k.contains(&"write"), "{k:?}");
-    assert!(s.store.list(DEVICE, REMOTE).is_empty());
+    assert!(s.store.list(&s.dev_id, REMOTE).is_empty());
 }
 
 #[tokio::test]
@@ -456,7 +491,7 @@ async fn a_failed_auto_restore_says_so() {
         "The save failed and the backup couldn't be written back. It is kept on this computer: use Restore… to try again."
     );
     // The backup is still there to restore by hand.
-    assert_eq!(s.store.list(DEVICE, REMOTE).len(), 1);
+    assert_eq!(s.store.list(&s.dev_id, REMOTE).len(), 1);
     assert_eq!(
         RESTORED_UNCHECKED,
         "The save failed. The backup was written back but couldn't be checked; open the database again to see what it holds."
@@ -530,6 +565,7 @@ async fn a_local_path_outside_the_edit_copies_is_refused() {
         dir: browse_dir.clone(),
         file: browse_dir.join("a.db"),
         edit: None,
+        save: Default::default(),
     };
     let copies = [s.copy.clone(), browse];
     for local in [
@@ -539,14 +575,14 @@ async fn a_local_path_outside_the_edit_copies_is_refused() {
     ] {
         let mut req = s.request(base(OLD, None));
         req.local = local.clone();
-        let u = save_database_on(&s.t, &s.store, DEVICE, req, &copies, plenty).await;
+        let u = save_database_on(&s.t, &s.store, &s.dev_id, req, &copies, plenty, &FAST).await;
         let (_, outcome) = failed(&u);
         assert_eq!(*outcome, DbSaveOutcome::Untouched, "{local:?}");
     }
     // The edit copy of another device file isn't this one's.
     let mut req = s.request(base(OLD, None));
     req.path = "/data/data/com.x/databases/b.db".into();
-    let u = save_database_on(&s.t, &s.store, DEVICE, req, &copies, plenty).await;
+    let u = save_database_on(&s.t, &s.store, &s.dev_id, req, &copies, plenty, &FAST).await;
     assert!(matches!(
         u,
         ToolUpdate::DatabaseSaveFailed {
@@ -604,6 +640,7 @@ fn debug_of_save_request_shows_lengths() {
         path: "/data/data/com.secret/databases/a.db".into(),
         local: PathBuf::from("/Users/someone/secret/work/a.db"),
         baseline: base(OLD, None),
+        checked_sha: sha256_hex(NEW),
         overwrite_changed: false,
         pinned: vec!["/data/data/com.secret/x".into()],
         request: 3,
@@ -963,4 +1000,189 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
+}
+
+// ---- Fix round 1 ----
+
+/// C-1: a companion that can't be removed is found before anything is
+/// removed (79, everything left as it was).
+#[test]
+fn removable_wal_beside_unremovable_shm_restores_or_keeps_wal() {
+    let (_tmp, dir, file, staged) = db_tree();
+    std::fs::write(dir.join("a.db-wal"), WAL).unwrap();
+    let shm = dir.join("a.db-shm");
+    std::fs::remove_file(&shm).unwrap();
+    std::fs::create_dir(&shm).unwrap();
+    std::fs::write(shm.join("inside"), b"x").unwrap();
+    let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    assert_eq!(out, "79 MK");
+    assert_eq!(
+        std::fs::read(dir.join("a.db-wal")).unwrap(),
+        WAL,
+        "the -wal is kept"
+    );
+    assert_eq!(std::fs::read(dir.join("a.db-journal")).unwrap(), b"x");
+    assert_eq!(std::fs::read(&file).unwrap(), OLD);
+}
+
+#[test]
+fn code_79_removes_nothing() {
+    for odd in ["-wal", "-shm", "-journal"] {
+        let (_tmp, dir, file, staged) = db_tree();
+        let p = dir.join(format!("a.db{odd}"));
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+        assert_eq!(out, "79 MK", "{odd}");
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(dir.join(format!("a.db{s}")).exists(), "{odd}: {s} removed");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), OLD);
+    }
+    // A link in a companion's place is removable (the link itself goes).
+    let (_tmp, dir, file, staged) = db_tree();
+    let wal = dir.join("a.db-wal");
+    std::fs::remove_file(&wal).unwrap();
+    std::os::unix::fs::symlink(dir.join("nowhere"), &wal).unwrap();
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]),
+        "0 MK"
+    );
+    assert!(std::fs::symlink_metadata(&wal).is_err());
+}
+
+/// A removal that fails after the pre-check (here: the folder can't be
+/// written) is 81, and nothing is written.
+#[test]
+fn a_leftover_after_removal_is_81() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, dir, file, staged) = db_tree();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out, "81 MK");
+    assert_eq!(std::fs::read(&file).unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn code_81_takes_the_restore_path() {
+    let s = Setup::new(OLD, Some(WAL));
+    s.set("codes", "81\n");
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(e.next_step, RESTORED_CHECKED);
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert_eq!(s.device("a.db-wal").unwrap(), WAL, "the -wal is back");
+}
+
+/// I-1: a write whose answer never came may still be running: the restore
+/// waits until two hashes `stable_gap` apart agree.
+#[tokio::test]
+async fn timed_out_write_waits_for_a_stable_file_before_restoring() {
+    let s = Setup::new(OLD, Some(WAL));
+    s.set("codes", "hang\n");
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(
+        *outcome,
+        DbSaveOutcome::WriteUncertain {
+            restored: Some(true)
+        }
+    );
+    assert_eq!(
+        e.next_step,
+        "The save may have been written; the backup was restored and verified."
+    );
+    // The background writer was over before the restore wrote: the device
+    // holds the backup, not the writer's last bytes.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert_eq!(s.device("a.db-wal").unwrap(), WAL);
+    let k = s.kinds();
+    let w = k.iter().position(|k| *k == "write").unwrap();
+    let waited = k[w..]
+        .iter()
+        .take_while(|k| **k != "stop")
+        .filter(|k| **k == "hashes")
+        .count();
+    assert!(waited >= 3, "waited for two equal hashes: {k:?}");
+    assert_eq!(
+        DbSaveOutcome::WriteUncertain {
+            restored: Some(false)
+        }
+        .text(),
+        Some("The save may have been written; the backup was restored but couldn't be verified.")
+    );
+}
+
+#[tokio::test]
+async fn a_write_that_never_settles_restores_nothing() {
+    let s = Setup::new(OLD, None);
+    s.set("codes", "forever\n");
+    let times = SaveTimes {
+        stable_gap: std::time::Duration::from_millis(200),
+        stable_limit: std::time::Duration::from_secs(1),
+    };
+    let u = s.save_timed(s.request(base(OLD, None)), &times).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::WriteUncertain { restored: None });
+    assert_eq!(e.next_step, UNSETTLED);
+    let k = s.kinds();
+    assert_eq!(k.iter().filter(|k| **k == "stop").count(), 1, "{k:?}");
+    assert_eq!(
+        k.iter().filter(|k| **k == "write").count(),
+        1,
+        "no restore: {k:?}"
+    );
+    assert_eq!(
+        s.store.list(&s.dev_id, REMOTE).len(),
+        1,
+        "the backup is kept"
+    );
+}
+
+/// I-2: only the bytes the save preparation checked are written.
+#[tokio::test]
+async fn snapshot_differs_from_checked_bytes_is_refused() {
+    let s = Setup::new(OLD, None);
+    let mut req = s.request(base(OLD, None));
+    req.checked_sha = sha256_hex(b"what was checked");
+    let u = s.save(req).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, CHECK_AGAIN);
+    let k = s.kinds();
+    assert!(!k.contains(&"backup") && !k.contains(&"push"), "{k:?}");
+    assert!(!s.copy.dir.join("next").exists(), "the snapshot goes");
+}
+
+/// A save whose copy was closed or whose device stopped (its lock
+/// cancelled) writes nothing; a second save of the same copy waits.
+#[tokio::test]
+async fn a_cancelled_or_held_save_writes_nothing() {
+    let s = Setup::new(OLD, None);
+    s.copy.save.cancel();
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (_, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert!(!s.kinds().contains(&"write"));
+    let s = Setup::new(OLD, None);
+    let _hold = s.copy.save.try_hold().unwrap();
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (e, _) = failed(&u);
+    assert!(e.title.contains("still running"), "{e:?}");
+    assert!(s.kinds().is_empty());
+}
+
+/// M-3: two spellings of one file share a slot on the resolved path.
+#[tokio::test]
+async fn a_save_of_the_same_resolved_file_waits() {
+    let s = Setup::new(OLD, None);
+    let _other = resolved_slot(&s.dev_id, REMOTE).unwrap();
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert!(e.title.contains("still running"), "{e:?}");
+    assert!(!s.kinds().contains(&"backup"));
 }

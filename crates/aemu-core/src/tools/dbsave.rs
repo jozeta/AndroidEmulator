@@ -5,10 +5,12 @@
 //! The order never changes:
 //! 1. the request is checked: a plain path, `local` the working file
 //!    (`work/<name>`) of one of this device's edit copies taken of that
-//!    path, with no `-wal` or `-journal` beside it ([`CHECK_AGAIN`]);
+//!    path, with no `-wal` or `-journal` beside it ([`CHECK_AGAIN`]); the
+//!    copy's save lock is taken (a Close is refused until the save ends;
+//!    a copy that goes anyway cancels the save before its write);
 //! 2. the owner is read again (`dumpsys`, its uid) and stopped, and the
 //!    path proven on the device again (`resolve_owned`): the copy's resolved
-//!    path is never trusted alone;
+//!    path is never trusted alone; one save per resolved path too;
 //! 3. the device's main file, `-wal` and `-journal` are hashed
 //!    ([`DB_HASHES_SCRIPT`]) and compared with the copy's baseline (a
 //!    conflict unless the user chose Overwrite anyway; a part that isn't a
@@ -16,22 +18,29 @@
 //! 4. the present parts are backed up as one record, which must hash to
 //!    what was compared (never a save without a backup; one that doesn't
 //!    fit refuses);
-//! 5. a snapshot of the working file is staged on the device and checked by
-//!    SHA-256 (the snapshot becomes the new baseline on success, so the
-//!    baseline is exactly what was written);
+//! 5. a snapshot of the working file, which must hash to the bytes the
+//!    save preparation checked (`checked_sha`, else [`CHECK_AGAIN`]), is
+//!    staged on the device and checked by SHA-256 (the snapshot becomes the
+//!    new baseline on success, so the baseline is exactly what was
+//!    written);
 //! 6. the app must still be stopped (else it is stopped once more; still
 //!    running: "<app> started again; nothing was written");
 //! 7. one device run ([`DB_INPLACE_SCRIPT`] inside `WRITE_SCRIPT` or
 //!    `ROOT_WRITE_SCRIPT`) pins the folder, refuses a link, checks the
 //!    owner and the writer, checks that the app is not running (78),
-//!    removes `-wal`, `-shm` and `-journal` (79 when one stays, nothing
-//!    written) and writes `cat > ./<name>`;
+//!    checks that `-wal`, `-shm` and `-journal` can be removed (79, nothing
+//!    removed), removes them (81 when one stays: some may be gone) and
+//!    writes `cat > ./<name>`;
 //! 8. the hashes are read again: the main file must be the staged one, with
 //!    no `-wal` or `-journal`.
 //!
-//! Codes 70, 71 and 73–79 wrote nothing. Code 72, an answer that can't be
-//! read or a failed check after the write restores the backup through
-//! [`write_parts`], and the answer says whether that was verified.
+//! Codes 70, 71 and 73–79 changed nothing. Codes 72 and 81 and a failed
+//! check after the write restore the backup through [`write_parts`], and
+//! the answer says whether that was verified. A write whose answer never
+//! came may still be running on the device: the main file is hashed every
+//! `stable_gap` until two hashes agree (at most `stable_limit`), and only
+//! then is the backup written back ([`DbSaveOutcome::WriteUncertain`]); a
+//! file that never settles is left alone and the backup kept for Restore.
 //!
 //! Every device command is one quoted line through `device_argv`, each path
 //! and the package its own argument; only markers, codes and hashes are
@@ -44,7 +53,7 @@ use super::dbowner::{
     DbHashes, DbOwner, app_uid, check_owner, db_edit_block, db_owner, resolve_owned,
     running_or_error, stop_owner,
 };
-use super::dbstage::{DbSource, Staged, backup_database, stage_file};
+use super::dbstage::{DbSource, Staged, backup_database, sha256_file, stage_file};
 use super::fileread::BadFacts;
 use super::files::{bad_path, name_for_text};
 use super::save::{
@@ -69,9 +78,11 @@ use std::time::Duration;
 /// uid (`stat -c %u`), or written by anyone but root or the app (whose
 /// processes it then sees) 77; the app running (`pidof`, or a process
 /// named the package or `<package>:…`, compared literally; a process list
-/// that can't be read counts as running) 78, nothing removed; `-wal`,
-/// `-shm` and `-journal` removed, and 79 when one is still there, nothing
-/// written; then `cat > ./<name>` in place (owner, mode and label stay): 0,
+/// that can't be read counts as running) 78, nothing removed; a `-wal`,
+/// `-shm` or `-journal` there that is neither a link nor a regular file
+/// (so `rm -f` can't be trusted to remove it) 79, nothing removed; then
+/// all three removed, and 81 when one is still there ("companions partly
+/// removed": some may be gone, nothing written); then `cat > ./<name>` in place (owner, mode and label stay): 0,
 /// or 72 when it failed (the file may be cut). Prints `<code> <marker>`.
 /// The checks and the write are one run; the window between `stat` and
 /// `cat` is open only to root and the stopped owner (who may change the
@@ -99,9 +110,12 @@ set -f
 n=$(ps -A -o NAME= </dev/null 2>/dev/null) && [ -n "$n" ] || no 78
 [ -z "$(pidof -- "$3" </dev/null 2>/dev/null)" ] || no 78
 for p in $n; do case $p in "$3"|"$3":*) no 78;; esac; done
+for s in -wal -shm -journal; do
+[ -L "$f$s" ] || [ -f "$f$s" ] || [ ! -e "$f$s" ] || no 79
+done
 rm -f -- "$f-wal" "$f-shm" "$f-journal" </dev/null 2>/dev/null
 for s in -wal -shm -journal; do
-if [ -e "$f$s" ] || [ -L "$f$s" ]; then no 79; fi
+if [ -e "$f$s" ] || [ -L "$f$s" ]; then no 81; fi
 done
 if cat > "$f"; then no 0; fi
 no 72"#;
@@ -179,6 +193,34 @@ pub const RESTORED_CHECKED: &str = "The save failed, so the backup was written b
 pub const RESTORED_UNCHECKED: &str = "The save failed. The backup was written back but couldn't be checked; open the database again to see what it holds.";
 /// [`DbSaveOutcome::RestoreFailed`].
 pub const RESTORE_FAILED: &str = "The save failed and the backup couldn't be written back. It is kept on this computer: use Restore… to try again.";
+
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: Some(true) }`.
+pub const MAYBE_WRITTEN_CHECKED: &str =
+    "The save may have been written; the backup was restored and verified.";
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: Some(false) }`.
+pub const MAYBE_WRITTEN_UNCHECKED: &str =
+    "The save may have been written; the backup was restored but couldn't be verified.";
+/// [`DbSaveOutcome::WriteUncertain`] `{ restored: None }`.
+pub const UNSETTLED: &str = "The save may have been written, and the database was still changing on the device, so the backup wasn't written back. It is kept on this computer: use Restore… once the app is stopped.";
+/// Said when a Close (or Discard) comes during a save.
+pub const SAVE_RUNNING: &str = "Wait for the save to finish.";
+/// Said when the edit copy was closed (or its device stopped) before the
+/// write.
+const SAVE_CANCELLED: &str = "The database was closed before it was written; nothing was written.";
+
+/// How long a save waits for a file whose write didn't answer: two hashes
+/// `stable_gap` apart must agree, within `stable_limit`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SaveTimes {
+    pub stable_gap: Duration,
+    pub stable_limit: Duration,
+}
+
+/// [`SaveTimes`] on a device.
+pub(crate) const SAVE_TIMES: SaveTimes = SaveTimes {
+    stable_gap: Duration::from_secs(5),
+    stable_limit: Duration::from_secs(60),
+};
 
 /// What the Save dialog says after `DatabaseSaved`.
 pub fn saved_text(app: &str) -> String {
@@ -303,6 +345,9 @@ pub struct DbSaveRequest {
     pub local: PathBuf,
     /// The device's state the copy was taken from (or last saved).
     pub baseline: DbHashes,
+    /// The SHA-256 of the working file as the save preparation checked
+    /// it (`SavePrep::sha256`): no other bytes are written.
+    pub checked_sha: String,
     /// Write even when the device's files changed (Overwrite anyway).
     pub overwrite_changed: bool,
     /// The files open in a viewer: their newest backup is never pruned.
@@ -317,6 +362,7 @@ impl fmt::Debug for DbSaveRequest {
             .field("path_len", &self.path.len())
             .field("local_len", &self.local.as_os_str().len())
             .field("baseline", &self.baseline)
+            .field("checked_sha_len", &self.checked_sha.len())
             .field("overwrite_changed", &self.overwrite_changed)
             .field("pinned", &self.pinned.len())
             .field("request", &self.request)
@@ -334,6 +380,11 @@ pub enum DbSaveOutcome {
     Restored { verified: bool },
     /// The write failed and so did writing the backup back.
     RestoreFailed,
+    /// The write's answer never came, so it may have been written (or may
+    /// still be writing). `Some(verified)`: once the file stopped changing
+    /// the backup was written back; `None`: the file kept changing and
+    /// nothing was written back (the backup is kept for Restore).
+    WriteUncertain { restored: Option<bool> },
 }
 
 impl DbSaveOutcome {
@@ -344,6 +395,13 @@ impl DbSaveOutcome {
             DbSaveOutcome::Restored { verified: true } => Some(RESTORED_CHECKED),
             DbSaveOutcome::Restored { verified: false } => Some(RESTORED_UNCHECKED),
             DbSaveOutcome::RestoreFailed => Some(RESTORE_FAILED),
+            DbSaveOutcome::WriteUncertain {
+                restored: Some(true),
+            } => Some(MAYBE_WRITTEN_CHECKED),
+            DbSaveOutcome::WriteUncertain {
+                restored: Some(false),
+            } => Some(MAYBE_WRITTEN_UNCHECKED),
+            DbSaveOutcome::WriteUncertain { restored: None } => Some(UNSETTLED),
         }
     }
 }
@@ -399,17 +457,47 @@ struct Snapshot {
     file: PathBuf,
 }
 
+/// Why no snapshot was taken.
+enum SnapError {
+    /// Not the bytes the preparation checked, or a `-wal` or `-journal`
+    /// beside the working file: [`CHECK_AGAIN`].
+    NotChecked,
+    Other(String),
+}
+
+impl From<String> for SnapError {
+    fn from(s: String) -> SnapError {
+        SnapError::Other(s)
+    }
+}
+
+impl From<&str> for SnapError {
+    fn from(s: &str) -> SnapError {
+        SnapError::Other(s.to_owned())
+    }
+}
+
+/// Whether a `-wal` or `-journal` (of any kind) is beside `file`.
+fn companion_beside(file: &Path) -> bool {
+    ["-wal", "-journal"]
+        .iter()
+        .any(|s| std::fs::symlink_metadata(beside(file, s)).is_ok())
+}
+
 impl Snapshot {
     /// Copies `work` to `<copy dir>/next/<name>` (owner-only) when the disk
-    /// has room for it and [`MIN_FREE_DISK`] more. Blocking.
-    fn take(copy: &CopyRef, free: FreeSpace) -> Result<Snapshot, String> {
+    /// has room for it and [`MIN_FREE_DISK`] more, and proves it is what
+    /// the preparation checked: the copy must hash to `checked_sha`, and
+    /// no `-wal` or `-journal` may be beside the working file after it.
+    /// Blocking.
+    fn take(copy: &CopyRef, free: FreeSpace, checked_sha: &str) -> Result<Snapshot, SnapError> {
         let name = copy.file.file_name().ok_or("No file name")?;
         let size = std::fs::metadata(&copy.file)
             .map_err(|e| e.kind().to_string())?
             .len();
         let room = free(&copy.dir).map_err(|e| e.kind().to_string())?;
         if room < size.saturating_add(MIN_FREE_DISK) {
-            return Err("Not enough disk space for a copy to write.".to_owned());
+            return Err("Not enough disk space for a copy to write.".into());
         }
         let dir = copy.dir.join("next");
         // A leftover of an earlier save that ended without its cleanup.
@@ -420,6 +508,10 @@ impl Snapshot {
         };
         ensure_owner_only_dir(&snap.dir).map_err(|e| e.kind().to_string())?;
         copy_owner_only(&copy.file, &snap.file).map_err(|e| e.kind().to_string())?;
+        let sha = sha256_file(&snap.file).map_err(|e| e.kind().to_string())?;
+        if !is_sha256(checked_sha) || sha != checked_sha || companion_beside(&copy.file) {
+            return Err(SnapError::NotChecked);
+        }
         Ok(snap)
     }
 
@@ -491,7 +583,8 @@ struct Dest<'a> {
 /// Runs `inner` ([`DB_INPLACE_SCRIPT`] or [`DB_CREATE_SCRIPT`]) on `file`
 /// with `staged` on its stdin, through `WRITE_SCRIPT` (or, as root,
 /// `ROOT_WRITE_SCRIPT`). The code printed, or `None` when the answer
-/// couldn't be read (the write may or may not have run).
+/// couldn't be read or never came (the write may not have run, may have
+/// run, or may still be running on the device).
 async fn run_write(
     t: &Target,
     dest: &Dest<'_>,
@@ -580,10 +673,29 @@ fn untouched_reason(code: &str) -> Option<&'static str> {
             "The app was running when the database was to be written, so nothing was written. Close it and save again."
         }
         "79" => {
-            "The database's -wal, -shm or -journal file couldn't be removed, so nothing was written."
+            "The database's -wal, -shm or -journal isn't a regular file, so it can't be removed; nothing was changed."
         }
         _ => return None,
     })
+}
+
+/// After a write whose answer never came: waits until two hashes of the
+/// database's files, `times.stable_gap` apart, agree (the write is over),
+/// for at most `times.stable_limit`. `false` when they never did.
+async fn wait_until_stable(t: &Target, access: &DataAccess, path: &str, times: &SaveTimes) -> bool {
+    let start = tokio::time::Instant::now();
+    let mut last: Option<DeviceDbState> = None;
+    loop {
+        tokio::time::sleep(times.stable_gap).await;
+        let now = db_hashes(t, access, path).await.ok();
+        if now.is_some() && now == last {
+            return true;
+        }
+        if start.elapsed() >= times.stable_limit {
+            return false;
+        }
+        last = now;
+    }
 }
 
 /// Writes `parts` (a database backup's, main first; each with its file
@@ -677,7 +789,8 @@ pub(crate) async fn write_parts(
 
 /// Writes `req.local` (an edit copy in `copies`) over `req.path` on `t`, in
 /// the order of the module's documentation; the backup goes to `store`
-/// under `device`, the snapshot's room is checked with `free`. Answers
+/// under `device`, the snapshot's room is checked with `free`, and a write
+/// that didn't answer is waited out as `times` says. Answers
 /// `DatabaseSaved`, `DatabaseConflict` or `DatabaseSaveFailed`.
 pub(crate) async fn save_database_on(
     t: &Target,
@@ -686,6 +799,7 @@ pub(crate) async fn save_database_on(
     req: DbSaveRequest,
     copies: &[CopyRef],
     free: FreeSpace,
+    times: &SaveTimes,
 ) -> ToolUpdate {
     let a = Answer {
         path: &req.path,
@@ -701,11 +815,14 @@ pub(crate) async fn save_database_on(
             "",
         );
     };
+    // Held to the end: a Close waits; a copy that goes anyway (the window
+    // closed, the device stopped) cancels the save before its write.
+    let Some(_hold) = copy.save.try_hold() else {
+        return busy(&req.path, req.request);
+    };
+    let cancelled = || copy.save.is_cancelled();
     let plain_file = std::fs::symlink_metadata(&req.local).is_ok_and(|m| m.file_type().is_file());
-    let companion = ["-wal", "-journal"]
-        .iter()
-        .any(|s| std::fs::symlink_metadata(beside(&req.local, s)).is_ok());
-    if !plain_file || companion {
+    if !plain_file || companion_beside(&req.local) {
         return a.refused(CHECK_AGAIN, "");
     }
     let owner = match (db_owner(&req.path), &copy.edit) {
@@ -731,6 +848,10 @@ pub(crate) async fn save_database_on(
     };
     let uid = app_uid(owner.user, app_id);
     let access = DataAccess::for_path(t, &resolved);
+    // One save per file, however its path was spelled.
+    let Some(_resolved_slot) = resolved_slot(device, &resolved) else {
+        return busy(&req.path, req.request);
+    };
 
     // Compared with the baseline (a part that isn't a regular file refuses
     // even with Overwrite anyway).
@@ -779,15 +900,19 @@ pub(crate) async fn save_database_on(
 
     // The snapshot to write, taken before the backup so that a disk too
     // full for it reads nothing from the device.
+    if cancelled() {
+        return a.refused(SAVE_CANCELLED, "");
+    }
     let snap = {
-        let (copy, free) = (copy.clone(), free);
-        tokio::task::spawn_blocking(move || Snapshot::take(&copy, free))
+        let (copy, free, checked) = (copy.clone(), free, req.checked_sha.clone());
+        tokio::task::spawn_blocking(move || Snapshot::take(&copy, free, &checked))
             .await
-            .unwrap_or_else(|_| Err("The copy to write couldn't be made.".to_owned()))
+            .unwrap_or_else(|_| Err("The copy to write couldn't be made.".into()))
     };
     let snap = match snap {
         Ok(s) => s,
-        Err(details) => {
+        Err(SnapError::NotChecked) => return a.refused(CHECK_AGAIN, ""),
+        Err(SnapError::Other(details)) => {
             return a.refused(
                 "The copy to write couldn't be made on this computer. Check the free space.",
                 details,
@@ -824,6 +949,9 @@ pub(crate) async fn save_database_on(
     }
 
     // Staged and checked.
+    if cancelled() {
+        return a.refused(SAVE_CANCELLED, "");
+    }
     sweep_cache(t, &access).await;
     let (dir, _) = staging_dir(&access);
     let staged = match stage_file(t, &access, &snap.file, &dir, "f").await {
@@ -854,6 +982,12 @@ pub(crate) async fn save_database_on(
             )),
         };
     }
+    // The last point where a closed copy stops the save: past it the write
+    // runs and is answered for.
+    if running.is_ok() && cancelled() {
+        staged.remove().await;
+        return a.refused(SAVE_CANCELLED, "");
+    }
     match running {
         Ok(false) => {}
         Ok(true) => {
@@ -881,6 +1015,40 @@ pub(crate) async fn save_database_on(
         path: &resolved,
     };
     let code = run_write(t, &dest, &resolved, staged.path(), DB_INPLACE_SCRIPT).await;
+    if code.is_none() {
+        // No answer: the write may still be running, with the staged file
+        // open. Nothing more is written until the file stops changing.
+        let stable = wait_until_stable(t, &access, &resolved, times).await;
+        staged.remove().await;
+        if !stable {
+            return a.failed(
+                uerr(
+                    format!("Couldn't save {}", a.name),
+                    UNSETTLED,
+                    "The device didn't answer the write.",
+                ),
+                DbSaveOutcome::WriteUncertain { restored: None },
+            );
+        }
+        let outcome = match restore_backup(
+            t, &access, &owner, uid, &resolved, store, device, &backup,
+        )
+        .await
+        {
+            DbSaveOutcome::Restored { verified } => DbSaveOutcome::WriteUncertain {
+                restored: Some(verified),
+            },
+            other => other,
+        };
+        return a.failed(
+            uerr(
+                format!("Couldn't save {}", a.name),
+                outcome.text().unwrap_or_default(),
+                "The device didn't answer the write.",
+            ),
+            outcome,
+        );
+    }
     staged.remove().await;
     let cause = match code.as_deref() {
         Some("0") => match db_hashes(t, &access, &resolved).await {
@@ -896,6 +1064,10 @@ pub(crate) async fn save_database_on(
                 "Writing the database stopped part-way (the device may be out of space)."
                     .to_owned(),
             ),
+            None if c == "81" => Some(
+                "The database's -wal, -shm or -journal couldn't all be removed (some may be gone), so it wasn't written."
+                    .to_owned(),
+            ),
             None => Some("The device's answer to the write couldn't be read.".to_owned()),
         },
         None => Some("The device's answer to the write couldn't be read.".to_owned()),
@@ -907,7 +1079,7 @@ pub(crate) async fn save_database_on(
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))
             .and_then(|r| r);
-        if let Err(e) = installed {
+        if let Err(e) = &installed {
             tracing::warn!(error = %e.kind(), "a saved database's new baseline wasn't kept");
         }
         return ToolUpdate::DatabaseSaved {
@@ -920,24 +1092,12 @@ pub(crate) async fn save_database_on(
             },
             backup,
             pruned: note.removed,
+            baseline_kept: installed.is_ok(),
         };
     };
 
     // The write failed or can't be told: the backup goes back.
-    let parts = {
-        let (s, d, id) = (store.clone(), device.to_owned(), backup.id.clone());
-        tokio::task::spawn_blocking(move || s.read_database(&d, &id))
-            .await
-            .unwrap_or_else(|_| Err(std::io::Error::other("the read stopped")))
-    };
-    let outcome = match parts {
-        Ok(parts) => match write_parts(t, &access, &owner, uid, &resolved, &parts).await {
-            Ok(PartsCheck::Verified) => DbSaveOutcome::Restored { verified: true },
-            Ok(PartsCheck::Unchecked(_)) => DbSaveOutcome::Restored { verified: false },
-            Err(_) => DbSaveOutcome::RestoreFailed,
-        },
-        Err(_) => DbSaveOutcome::RestoreFailed,
-    };
+    let outcome = restore_backup(t, &access, &owner, uid, &resolved, store, device, &backup).await;
     a.failed(
         uerr(
             format!("Couldn't save {}", a.name),
@@ -946,6 +1106,40 @@ pub(crate) async fn save_database_on(
         ),
         outcome,
     )
+}
+
+/// Writes `backup` back over `resolved` (the automatic restore).
+#[allow(clippy::too_many_arguments)]
+async fn restore_backup(
+    t: &Target,
+    access: &DataAccess,
+    owner: &DbOwner,
+    uid: u64,
+    resolved: &str,
+    store: &BackupStore,
+    device: &str,
+    backup: &BackupInfo,
+) -> DbSaveOutcome {
+    let parts = {
+        let (s, d, id) = (store.clone(), device.to_owned(), backup.id.clone());
+        tokio::task::spawn_blocking(move || s.read_database(&d, &id))
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("the read stopped")))
+    };
+    match parts {
+        Ok(parts) => match write_parts(t, access, owner, uid, resolved, &parts).await {
+            Ok(PartsCheck::Verified) => DbSaveOutcome::Restored { verified: true },
+            Ok(PartsCheck::Unchecked(_)) => DbSaveOutcome::Restored { verified: false },
+            Err(_) => DbSaveOutcome::RestoreFailed,
+        },
+        Err(_) => DbSaveOutcome::RestoreFailed,
+    }
+}
+
+/// The slot of the resolved file (a prefix keeps it apart from the
+/// as-typed slots): two spellings of one file never save at once.
+pub(crate) fn resolved_slot(device: &str, resolved: &str) -> Option<WriteSlot> {
+    WriteSlot::take(device, &format!("resolved:{resolved}"))
 }
 
 /// Refused while another save or restore of the same file runs.
@@ -985,7 +1179,16 @@ pub(crate) async fn save_database(core: &SharedCore, id: &str, req: DbSaveReques
         .map(|l| l.db_copies.iter().map(|c| c.describe()).collect())
         .unwrap_or_default();
     let store = BackupStore::new(core.paths.backups.clone());
-    save_database_on(&t, &store, id, req, &copies, aemu_platform::free_space).await
+    save_database_on(
+        &t,
+        &store,
+        id,
+        req,
+        &copies,
+        aemu_platform::free_space,
+        &SAVE_TIMES,
+    )
+    .await
 }
 
 #[cfg(all(test, unix))]

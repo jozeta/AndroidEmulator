@@ -69,6 +69,61 @@ pub(crate) struct DbCopy {
     /// For an edit copy, the device file it was taken of and its owner;
     /// `None` for a browse copy.
     edit: Option<EditOrigin>,
+    /// Held by a save of this copy; cancelled when the copy goes.
+    save: SaveLock,
+}
+
+/// A save's hold on an edit copy. While it is held, `CloseDatabase` (and
+/// so Discard) is refused; when the copy goes anyway (the window closes,
+/// the device stops) it is cancelled first, and a save that hasn't written
+/// yet stops there with nothing written.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SaveLock(std::sync::Arc<SaveLockState>);
+
+#[derive(Debug, Default)]
+struct SaveLockState {
+    held: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+/// One save's hold; let go on drop.
+#[derive(Debug)]
+pub(crate) struct SaveHold(SaveLock);
+
+impl SaveLock {
+    /// The hold, unless another save has it.
+    pub(crate) fn try_hold(&self) -> Option<SaveHold> {
+        use std::sync::atomic::Ordering;
+        self.0
+            .held
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| SaveHold(self.clone()))
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The copy is going: a save still before its write stops.
+    pub(crate) fn cancel(&self) {
+        self.0
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for SaveHold {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .held
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What an edit copy was taken of: the device path as opened and the app
@@ -98,6 +153,8 @@ pub(crate) struct CopyRef {
     /// The file SQLite opens: `<dir>/work/<name>` for an edit copy.
     pub file: PathBuf,
     pub edit: Option<EditOrigin>,
+    /// The copy's save lock (shared with the copy).
+    pub save: SaveLock,
 }
 
 impl CopyRef {
@@ -127,12 +184,20 @@ impl DbCopy {
             dir: self.dir.clone(),
             file: self.file.clone(),
             edit: self.edit.clone(),
+            save: self.save.clone(),
         }
+    }
+
+    /// Whether a save holds this copy (it can't be closed now).
+    pub(crate) fn saving(&self) -> bool {
+        self.save.is_held()
     }
 }
 
 impl Drop for DbCopy {
     fn drop(&mut self) {
+        // A save still before its write stops; one past it finishes.
+        self.save.cancel();
         match std::fs::remove_dir_all(&self.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             #[cfg(windows)]
@@ -432,6 +497,7 @@ pub(crate) async fn copy_database(
         file: dir.join(&name),
         dir,
         edit: None,
+        save: SaveLock::default(),
     };
     let fetched = fetch(
         t,
@@ -668,6 +734,7 @@ pub(crate) async fn copy_for_edit(
             remote: requested.to_owned(),
             owner: owner.clone(),
         }),
+        save: SaveLock::default(),
     };
     ensure_owner_only_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
     let size = match fetch(
@@ -1218,6 +1285,7 @@ mod tests {
             file: dir.join("a.db"),
             dir: dir.clone(),
             edit: None,
+            save: SaveLock::default(),
         });
         let copies = live.disconnect();
         assert!(live.db_copies.is_empty());

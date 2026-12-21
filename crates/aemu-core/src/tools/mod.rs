@@ -29,8 +29,8 @@ pub use dbowner::{
     DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
 };
 pub use dbsave::{
-    CHECK_AGAIN, DbSaveOutcome, DbSaveRequest, RESTORE_FAILED, RESTORED_CHECKED,
-    RESTORED_UNCHECKED, saved_text,
+    CHECK_AGAIN, DbSaveOutcome, DbSaveRequest, MAYBE_WRITTEN_CHECKED, MAYBE_WRITTEN_UNCHECKED,
+    RESTORE_FAILED, RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, UNSETTLED, saved_text,
 };
 mod fileread;
 mod props;
@@ -624,7 +624,9 @@ pub enum ToolCommand {
         request: u64,
     },
     /// The database copied to this path was closed: its copy is deleted.
-    /// Only a copy the core made for this device is ever touched.
+    /// Only a copy the core made for this device is ever touched. While a
+    /// save of that copy runs it is kept and `DatabaseCloseRefused`
+    /// answers ("Wait for the save to finish").
     CloseDatabase(PathBuf),
     CloseAll,
     /// Like `StartLogcat`, but only the lines from this log time on
@@ -1102,13 +1104,22 @@ pub enum ToolUpdate {
     /// `baseline` is the device's state now (the main file's SHA-256, no
     /// `-wal` or `-journal`), `backup` the record of what was there
     /// before, and `pruned` the older backups that made room for it. The
-    /// app was not restarted (`saved_text`).
+    /// app was not restarted (`saved_text`). `baseline_kept` is false when
+    /// the edit copy's `base/` couldn't be made the new baseline: the copy
+    /// should be closed and opened again (a Discard would bring back the
+    /// state before this save).
     DatabaseSaved {
         path: String,
         request: u64,
         baseline: DbHashes,
         backup: crate::BackupInfo,
         pruned: u32,
+        baseline_kept: bool,
+    },
+    /// `CloseDatabase(local)` was refused: a save of that copy is running.
+    DatabaseCloseRefused {
+        local: PathBuf,
+        error: UserError,
     },
     /// `SaveDatabase` `request` wasn't written: these files of the
     /// database changed on the device since the edit copy was taken
@@ -1483,8 +1494,26 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             return;
         }
         ToolCommand::CloseDatabase(local) => {
-            let copy = core.live().get_mut(&id).and_then(|l| l.take_db_copy(local));
-            drop(copy);
+            // A copy being saved stays until the save ends.
+            let copy = {
+                let mut live = core.live();
+                match live.get_mut(&id) {
+                    Some(l) if l.db_copy_saving(local) => Err(()),
+                    Some(l) => Ok(l.take_db_copy(local)),
+                    None => Ok(None),
+                }
+            };
+            match copy {
+                Ok(copy) => drop(copy),
+                Err(()) => emit(
+                    core,
+                    &id,
+                    ToolUpdate::DatabaseCloseRefused {
+                        local: local.clone(),
+                        error: uerr("The database is being saved", dbsave::SAVE_RUNNING, ""),
+                    },
+                ),
+            }
             return;
         }
         ToolCommand::CancelTransfer => {

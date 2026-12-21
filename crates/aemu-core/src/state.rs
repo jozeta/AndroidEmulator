@@ -242,6 +242,13 @@ impl Live {
 
     /// Takes the database copy whose file is `local` out of the list (the
     /// caller drops it, which deletes it); `None` for any other path.
+    /// Whether a save holds the copy at `local` (it can't be closed now).
+    pub(crate) fn db_copy_saving(&self, local: &std::path::Path) -> bool {
+        self.db_copies
+            .iter()
+            .any(|c| c.file() == local && c.saving())
+    }
+
     pub(crate) fn take_db_copy(&mut self, local: &std::path::Path) -> Option<crate::tools::DbCopy> {
         let i = self.db_copies.iter().position(|c| c.file() == local)?;
         Some(self.db_copies.remove(i))

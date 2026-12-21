@@ -5556,3 +5556,78 @@ fn protected_destination_refused() {
     assert!(!log_text(&h).contains("'copy'"));
     h.quit(true);
 }
+
+/// A Close (or a Discard, which closes first) while the copy is being saved
+/// is refused, and the copy stays until the save ends.
+#[test]
+fn close_during_save_is_refused() {
+    let mut h = Harness::new();
+    // The save's hash check answers after 2 s, and without its marker.
+    let mut rules = vec![AdbRule::ok("*\"for s in main wal journal\"*", "").then("sleep 2")];
+    rules.extend(edit_db_rules());
+    h.with_adb(&rules);
+    let id = h.running(DeviceKind::Research);
+    let remote = "/data/data/com.x/databases/a.db";
+    tool(
+        &h,
+        &id,
+        ToolCommand::EditDatabase {
+            path: remote.into(),
+            request: 1,
+        },
+    );
+    let update = h.wait_tool(&id, any_update);
+    let ToolUpdate::DatabaseEditCopy(edit) = update else {
+        panic!("expected an edit copy, got {update:?}");
+    };
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveDatabase(DbSaveRequest {
+            path: remote.into(),
+            local: edit.paths.work.clone(),
+            baseline: DbHashes {
+                main: "0".repeat(64),
+                wal: None,
+                journal: None,
+            },
+            checked_sha: "0".repeat(64),
+            overwrite_changed: false,
+            pinned: vec![],
+            request: 2,
+        }),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    tool(&h, &id, ToolCommand::CloseDatabase(edit.paths.work.clone()));
+    let update = h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::DatabaseCloseRefused { .. } | ToolUpdate::DatabaseSaveFailed { .. }
+        )
+    });
+    let ToolUpdate::DatabaseCloseRefused { local, error } = update else {
+        panic!("expected the close refused, got {update:?}");
+    };
+    assert_eq!(local, edit.paths.work);
+    assert_eq!(error.next_step, "Wait for the save to finish.");
+    assert_eq!(copy_folders(&h).len(), 1, "the copy stays");
+    let update = h.wait_tool(&id, |u| matches!(u, ToolUpdate::DatabaseSaveFailed { .. }));
+    let ToolUpdate::DatabaseSaveFailed { outcome, .. } = update else {
+        unreachable!()
+    };
+    assert_eq!(outcome, DbSaveOutcome::Untouched);
+    // Once the save ended, Close deletes the copy.
+    tool(&h, &id, ToolCommand::CloseDatabase(edit.paths.work.clone()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "x".into(),
+            ext: "txt".into(),
+            text: String::new(),
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Saved { .. }));
+    assert_eq!(copy_folders(&h), Vec::<PathBuf>::new());
+    h.quit(true);
+}
