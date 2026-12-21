@@ -1,8 +1,9 @@
 //! Upload (`ToolCommand::Push`) never replaces anything on the device: each
 //! item gets a free name (`name`, `name (2).ext`, … up to `name (99).ext`),
-//! checked and taken on the device just before it is pushed, and a cancel
-//! removes only what this upload created. The fake adb runs the device
-//! scripts and `rm` against a host folder that stands in for the device's.
+//! claimed on the device first, is pushed into a staging folder and moved
+//! into its claim in one checked step, and a cancel removes only what this
+//! upload created. The fake adb runs the device scripts for real against a
+//! host folder that stands in for the device's `/data/local/tmp`.
 #![cfg(unix)]
 
 mod common;
@@ -30,24 +31,47 @@ fn log_text(h: &Harness) -> String {
     argv(&h.adb_log).join(" ")
 }
 
-/// The fake adb: the free-name script and `rm` run for real on the host
-/// (the device's words, after adb's own), `push` runs `push_then`.
+/// The device folder the uploads go to.
+const REMOTE: &str = "/data/local/tmp/up";
+
+/// The host folder that plays the device's `/data/local/tmp`.
+fn device_tmp(h: &Harness) -> PathBuf {
+    let d = h.tmp.path().join("devtmp");
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+/// A shell line that rewrites `/data/local/tmp` to the host folder in each
+/// of the device's words (after adb's own), then runs them, or (with `then`)
+/// runs `then` on them.
+fn mapped(h: &Harness, then: &str) -> String {
+    let host = device_tmp(h);
+    format!(
+        r#"shift $_k; n=$#; for a; do b=$(printf '%sx' "$a" | sed "s#/data/local/tmp#{}#g"); set -- "$@" "${{b%x}}"; done; shift $n; {then}"#,
+        host.display()
+    )
+}
+
+/// The fake adb: the claim, the staging folder, the move into place and
+/// the undo run for real on the host, `push` runs `push_then` (its words
+/// mapped too).
 fn adb(h: &Harness, push_then: &str) {
-    let run = r#"shift $_k; "$@""#;
+    let run = mapped(h, r#""$@""#);
     let all = vec![
         AdbRule::ok("*\" root\"", "restarting adbd as root\n"),
         AdbRule::ok("*\"'id' '-u'\"*", "0\n"),
-        AdbRule::ok("*aemu_upload*", "").then(run),
-        AdbRule::ok("*\"'rm' '-f' '--'\"*", "").then(run),
-        AdbRule::ok("*\" push \"*", "").then(push_then),
+        // First: a push's words name the staging folder too.
+        AdbRule::ok("*\" push \"*", "").then(&mapped(h, push_then)),
+        AdbRule::ok("*aemu_upload*", "").then(&run),
+        AdbRule::ok("*aemu-upload-*", "").then(&run),
     ];
     scripted_adb_real_exec_out(&h.bin(), &all);
 }
 
-/// The host folder that plays the device folder, with `existing` files in
-/// it (each holding "old").
+/// The host folder that plays the device folder [`REMOTE`], with
+/// `existing` files in it (each holding "old").
 fn device_dir(h: &Harness, existing: &[String]) -> PathBuf {
-    let d = h.tmp.path().join("device");
+    let d = device_tmp(h).join("up");
     std::fs::create_dir_all(&d).unwrap();
     for n in existing {
         std::fs::write(d.join(n), "old").unwrap();
@@ -81,7 +105,7 @@ fn upload_never_overwrites_picks_numbered_name() {
     adb(&h, PUSH_WRITES);
     let id = h.running(DeviceKind::Research);
     let dir = device_dir(&h, &["hello.txt".into(), "hello (2).txt".into()]);
-    let remote = dir.to_str().unwrap().to_owned();
+    let remote = REMOTE.to_owned();
     let local = local_file(&h, "hello.txt");
     tool(
         &h,
@@ -108,14 +132,32 @@ fn upload_never_overwrites_picks_numbered_name() {
         std::fs::read_to_string(dir.join("hello (3).txt")).unwrap(),
         "pushed"
     );
-    // Pushed to the free name itself, never into the folder.
+    // Pushed into a staging folder, never into the folder itself; the
+    // staging folder and the temporary copy are gone.
     let lines = argv(&h.adb_log);
-    let want = [
-        "push".to_string(),
-        local.display().to_string(),
-        format!("{remote}/hello (3).txt"),
-    ];
-    assert!(lines.windows(3).any(|w| w == want), "{lines:?}");
+    assert!(
+        lines.windows(3).any(|w| w[0] == "push"
+            && w[1] == local.display().to_string()
+            && w[2].starts_with("/data/local/tmp/aemu-upload-")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|w| w.starts_with(&format!("{remote}/hello")))
+    );
+    assert_eq!(names(&dir), ["hello (2).txt", "hello (3).txt", "hello.txt"]);
+    for _ in 0..100 {
+        if names(&device_tmp(&h)) == ["up"] {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(
+        names(&device_tmp(&h)),
+        ["up"],
+        "the staging folder is removed"
+    );
     h.quit(true);
 }
 
@@ -125,7 +167,7 @@ fn upload_cancel_removes_only_created_file() {
     adb(&h, "sleep 30");
     let id = h.running(DeviceKind::Research);
     let dir = device_dir(&h, &["big.bin".into()]);
-    let remote = dir.to_str().unwrap().to_owned();
+    let remote = REMOTE.to_owned();
     tool(
         &h,
         &id,
@@ -166,7 +208,7 @@ fn upload_99_taken_refuses_item() {
     let mut taken = vec!["notes.txt".to_string()];
     taken.extend((2..=99).map(|i| format!("notes ({i}).txt")));
     let dir = device_dir(&h, &taken);
-    let remote = dir.to_str().unwrap().to_owned();
+    let remote = REMOTE.to_owned();
     tool(
         &h,
         &id,

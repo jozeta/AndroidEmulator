@@ -1199,10 +1199,11 @@ fn a_cancelled_push_shows_no_more_progress_while_it_cleans_up() {
     let mut h = Harness::new();
     h.with_adb(&[
         // Upload's free-name script: the name is free.
-        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        AdbRule::ok("*aemu_upload*", "")
+            .then(r#"for a; do p=$m; m=$a; done; printf '%s:1:7' "$p""#),
         AdbRule::ok("*\" push \"*", "").then("sleep 5"),
         // Removing the partial file takes a while.
-        AdbRule::ok("*\"'rm' '-f'\"*", "").then("sleep 2"),
+        AdbRule::ok("*rmdir*", "").then("sleep 2"),
     ]);
     let id = h.running(DeviceKind::Research);
     let local = h.tmp.path().join("big.bin");
@@ -1238,7 +1239,8 @@ fn push_copies_files_into_the_folder_and_relists() {
     let mut h = Harness::new();
     h.with_adb(&[
         // Upload's free-name script: the name is free.
-        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        AdbRule::ok("*aemu_upload*", "")
+            .then(r#"for a; do p=$m; m=$a; done; printf '%s:1:7' "$p""#),
         // On a Research device the file goes to a new staging folder, is
         // handed to the shell user, who fills the claimed name: each step
         // prints its marker, the last argument.
@@ -1278,13 +1280,18 @@ fn push_copies_files_into_the_folder_and_relists() {
             && w[2].ends_with("/f")),
         "{lines:?}"
     );
+    // The move into place, after the push, as the shell user.
     let text = lines.join(" ");
-    let fill = text
-        .split(" -P ")
-        .find(|call| call.contains("cat < "))
-        .unwrap_or_else(|| panic!("{text}"));
-    assert!(fill.contains("'su' '2000'"), "{fill}");
-    assert!(fill.contains("'/sdcard/hello.txt'"), "{fill}");
+    let place = text.find("aemu-place:").unwrap_or_else(|| panic!("{text}"));
+    let pushed = text.find(" push ").expect("pushed");
+    let su = text[..place]
+        .rfind("'su' '2000'")
+        .expect("as the shell user");
+    assert!(pushed < su, "{text}");
+    assert!(
+        text[place..].contains("'/sdcard' 'hello.txt' '/data/local/tmp/aemu-upload-"),
+        "{text}"
+    );
 
     // A missing local path is refused before anything is pushed.
     let before = argv(&h.adb_log).len();

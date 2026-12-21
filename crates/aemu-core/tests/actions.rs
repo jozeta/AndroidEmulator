@@ -251,11 +251,14 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
     let mut h = Harness::new();
     h.with_adb(&[
         // Upload's free-name script: the name is free.
-        AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        AdbRule::ok("*aemu_upload*", "")
+            .then(r#"for a; do p=$m; m=$a; done; printf '%s:1:7' "$p""#),
         // On a Research device the item goes to a new staging folder
         // first (the shell user copies it into shared storage after).
         AdbRule::ok("*mkdir*aemu-upload-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\" push \"*", "").then("sleep 30"),
+        // The undo of what the upload made prints its marker.
+        AdbRule::ok("*rmdir*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
     ]);
     let id = h.running(DeviceKind::Research);
     let local = h.tmp.path().join("big.bin");
@@ -285,8 +288,10 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
         matches!(&u, ToolUpdate::Done(m) if m.contains("Removed the partly uploaded /sdcard/big.bin")),
         "{u:?}"
     );
+    // The claim is removed in the checked folder, only while it is still
+    // the claim (its id).
     assert!(
-        log_text(&h).contains("'rm' '-f' '--' '/sdcard/big.bin'"),
+        log_text(&h).contains("'/sdcard' 'big.bin' '7'"),
         "{}",
         log_text(&h)
     );

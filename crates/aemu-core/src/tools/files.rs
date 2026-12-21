@@ -1333,16 +1333,6 @@ pub(crate) async fn download(
     Ok(out)
 }
 
-/// Fills an upload's claimed empty file `$2` from the staged copy `$1`, as
-/// the shell user: `$2` must still be an empty regular file and no link
-/// (this upload's own claim), else nothing is written. Prints the marker
-/// `$3` only when the copy worked.
-const UPLOAD_FILL_SCRIPT: &str = r#"[ ! -L "$2" ] && [ -f "$2" ] && [ ! -s "$2" ] && [ -r "$1" ] && cat < "$1" > "$2" && printf %s "$3""#;
-/// Copies the staged folder `$1` into the new folder `$2`, as the shell
-/// user: `mkdir` claims `$2` (it fails on an existing name, so nothing is
-/// ever merged into or replaced), then `cp -R` copies `$1`'s contents, dot
-/// files too. Prints the marker `$3` only when both worked.
-const UPLOAD_TREE_SCRIPT: &str = r#"mkdir -- "$2" && cp -R -- "$1/." "$2/" && printf %s "$3""#;
 /// Hands the staging folder `$1` (root's, in `/data/local/tmp`) to the
 /// shell user so it can read the pushed copy: `chown -hR` (a link is
 /// changed itself, never what it points to), then touches the folder.
@@ -1354,24 +1344,168 @@ const UPLOAD_HANDOVER_SCRIPT: &str =
 /// up to `name (99).ext`; past that the item is refused.
 pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
 
-/// The device script that picks the first free name for an upload into the
-/// folder `$1` (`""` for `/`): `$2` is the name, `$3` and `$4` the parts
+/// The device script that claims the first free name for an upload into
+/// the folder `$1` (`""` for `/`): `$2` is the name, `$3` and `$4` the parts
 /// around the number (see [`upload_parts`]), `$5` `f` for a file or `d` for a
-/// folder, `$6` the marker, `$7` the most names to try. A name is taken when
-/// `[ -e ]` or `[ -L ]` says so. A file's free name is also claimed at once
-/// as an empty file made under `set -C` (`O_EXCL`), so nothing that appears
-/// between the check and the push is ever replaced, and the file is known to
-/// be this upload's own. A folder's name is only checked (`adb push` into an
-/// existing folder would nest it). Run as root, it first resolves the folder
-/// (`cd -P`) and claims nothing when that is in shared storage (a link
-/// there from app data or `/data/local/tmp`; see
-/// `aemu_adb::root_shared_fn`), answering `<marker>:shared`. The answer is
-/// in-band, `<marker>:<n>` for the `n`th name, `<marker>:full` or
-/// `<marker>:shared`: the script always exits 0.
+/// folder, `$6` the marker, `$7` the most names to try. It enters the folder
+/// with `cd -P` and works only on `./<name>` there: the folder must be in a
+/// user area (else `<marker>:outside`) and, run as root, not in shared
+/// storage (`<marker>:shared`; see `aemu_adb::root_shared_fn`). A name is
+/// taken when `[ -e ]` or `[ -L ]` says so; the free one is claimed at once,
+/// a file as an empty file made under `set -C` (`O_EXCL`), a folder by
+/// `mkdir`, so nothing that appears meanwhile is ever replaced, and the
+/// claim's inode number (`ls -di`) is answered as its id, which the move
+/// into place checks ([`UPLOAD_PLACE_SCRIPT`]). The answer is in-band,
+/// `<marker>:<n>:<id>` for the `n`th name, `<marker>:full`, `:gone` (the
+/// folder can't be entered), `:outside` or `:shared`: the script always exits
+/// 0.
 const UPLOAD_NAME_SCRIPT: &str = concat!(
     aemu_adb::root_shared_fn!(),
-    r#"aemu_upload() { r=$(cd -P -- "${1:-/}" 2>/dev/null && pwd -P) || r=; if aemu_rs "$r/$2"; then printf '%s:shared' "$6"; return; fi; i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; f="$1/$n"; if [ ! -e "$f" ] && [ ! -L "$f" ]; then if [ "$5" = d ] || (set -C; : > "$f") 2>/dev/null; then printf '%s:%s' "$6" "$i"; return; fi; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#
+    r#"aemu_upload() { cd -P -- "${1:-/}" 2>/dev/null || { printf '%s:gone' "$6"; return; }; r=$(pwd -P) || { printf '%s:gone' "$6"; return; }; case "$r/$2" in "#,
+    aemu_adb::user_areas!(),
+    r#") ;; *) printf '%s:outside' "$6"; return;; esac; if aemu_rs "$r/$2"; then printf '%s:shared' "$6"; return; fi; i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; if [ ! -e "./$n" ] && [ ! -L "./$n" ]; then if [ "$5" = d ]; then mkdir -- "./$n" 2>/dev/null; else (set -C; : > "./$n") 2>/dev/null; fi && { printf '%s:%s:' "$6" "$i"; ls -di -- "./$n" | { read -r a b; printf %s "$a"; }; return; }; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#
 );
+
+/// Moves an upload's staged copy `$3` into its claimed name `$2` in the
+/// folder `$1`, in ONE run as the upload's user (fix round 2: the claim and
+/// the write used to reach the folder by name in separate steps, so a folder
+/// swapped for a link in between redirected root's `adb push`). `$4` is `f`
+/// or `d`, `$5` the claim's id, `$6` the marker. It enters the folder with
+/// `cd -P`, checks the resolved path again (a user area, and root never in
+/// shared storage), and acts only on `./<name>` when that is still the
+/// claim (no link, the same inode, an empty file or a folder):
+/// - a file is written to a new `./.aemu-upload-<marker>` under `set -C`,
+///   then the empty claim is removed and the copy hard-linked to the name
+///   (`ln` never follows a link and never replaces anything; where hard
+///   links don't work, `mv -n` after a check, and `rename` never writes
+///   through a link either), so Upload still never overwrites;
+/// - a folder is entered (`cd -P`, the real path checked) and the staged
+///   items copied in (`cp -R`, dot files too).
+///
+/// The marker comes only when it worked; a refusal prints
+/// `aemu-place:<code>` ([`PlaceFailure`]).
+const UPLOAD_PLACE_SCRIPT: &str = concat!(
+    aemu_adb::root_shared_fn!(),
+    r#"no() { printf 'aemu-place:%s' "$1"; exit 1; }
+umask 022
+case "$2" in ""|*/*|.|..) no 64;; esac
+cd -P -- "${1:-/}" 2>/dev/null || no 66
+d=$(pwd -P) || no 66
+case "$d/$2" in
+  "#,
+    aemu_adb::user_areas!(),
+    r#") ;;
+  *) no 67;;
+esac
+aemu_rs "$d/$2" && no 73
+[ ! -L "./$2" ] || no 69
+i=$(ls -di -- "./$2" 2>/dev/null | { read -r a b; printf %s "$a"; })
+[ -n "$i" ] && [ "$i" = "$5" ] || no 69
+if [ "$4" = d ]; then
+  [ -d "./$2" ] || no 69
+  cd -P -- "./$2" 2>/dev/null || no 69
+  [ "$(pwd -P)" = "${d%/}/$2" ] || no 69
+  cp -R -- "$3/." . || no 72
+else
+  [ -f "./$2" ] && [ ! -s "./$2" ] || no 69
+  t=".aemu-upload-$6"
+  (set -C; cat < "$3" > "./$t") 2>/dev/null || { rm -f -- "./$t"; no 72; }
+  rm -f -- "./$2" || { rm -f -- "./$t"; no 72; }
+  if ! ln -- "./$t" "./$2" 2>/dev/null; then
+    if [ -e "./$2" ] || [ -L "./$2" ]; then rm -f -- "./$t"; no 68; fi
+    mv -n -- "./$t" "./$2" || { rm -f -- "./$t"; no 72; }
+    [ -e "./$t" ] && { rm -f -- "./$t"; no 68; }
+  fi
+  rm -f -- "./$t"
+fi
+printf %s "$6""#
+);
+
+/// Removes what a failed or cancelled upload made in the folder `$1`: the
+/// temporary copy `./.aemu-upload-$4` (when `$4` is given) and the claim
+/// `./$2` when it is still the claim (no link, inode `$3`): an empty folder
+/// by `rmdir`, a file by `rm -f`. Run as the upload's user, in the folder
+/// entered with `cd -P`; a completed upload (a new inode) is never removed.
+/// Prints the marker `$5`.
+const UPLOAD_UNDO_SCRIPT: &str = r#"case "$2" in ""|*/*|.|..) exit 64;; esac
+cd -P -- "${1:-/}" 2>/dev/null || exit 66
+[ -n "$4" ] && rm -f -- "./.aemu-upload-$4"
+if [ ! -L "./$2" ] && [ "$(ls -di -- "./$2" 2>/dev/null | { read -r a b; printf %s "$a"; })" = "$3" ]; then
+  if [ -d "./$2" ]; then rmdir -- "./$2" 2>/dev/null; elif [ -f "./$2" ]; then rm -f -- "./$2"; fi
+fi
+printf %s "$5""#;
+
+/// Why the move into place refused (its `aemu-place:<code>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceFailure {
+    /// 64, 66: the name or folder can't be used.
+    Folder,
+    /// 67: the folder now leads out of the user areas.
+    Outside,
+    /// 73: root would write in shared storage.
+    Shared,
+    /// 69: the folder or the claim changed meanwhile.
+    Changed,
+    /// 68: the name was taken meanwhile.
+    Taken,
+    /// 72: the copy failed.
+    Copy,
+}
+
+impl PlaceFailure {
+    fn text(self) -> &'static str {
+        match self {
+            PlaceFailure::Folder => "Check that the folder exists and can be written to.",
+            PlaceFailure::Outside => UPLOAD_OUTSIDE,
+            PlaceFailure::Shared => SHARED_AS_ROOT,
+            PlaceFailure::Changed => {
+                "The folder or the new item changed on the device while it was uploading, so nothing was written. Try again."
+            }
+            PlaceFailure::Taken => {
+                "Something with that name appeared while uploading, and Upload never replaces anything. Try again."
+            }
+            PlaceFailure::Copy => "The copy into place failed. Check the free space on the device.",
+        }
+    }
+}
+
+/// The refusal in the move into place's output, if there is one.
+fn read_place_failure(out: &str) -> Option<PlaceFailure> {
+    let (_, code) = out.rsplit_once("aemu-place:")?;
+    Some(match code.trim() {
+        "64" | "66" => PlaceFailure::Folder,
+        "67" => PlaceFailure::Outside,
+        "73" => PlaceFailure::Shared,
+        "69" => PlaceFailure::Changed,
+        "68" => PlaceFailure::Taken,
+        "72" => PlaceFailure::Copy,
+        _ => return None,
+    })
+}
+
+/// The arguments of [`UPLOAD_PLACE_SCRIPT`].
+fn upload_place_args<'a>(
+    dir: &'a str,
+    name: &'a str,
+    staged: &'a str,
+    folder: bool,
+    id: &'a str,
+    marker: &'a str,
+) -> Vec<&'a str> {
+    let kind = if folder { "d" } else { "f" };
+    vec![
+        "sh",
+        "-c",
+        UPLOAD_PLACE_SCRIPT,
+        "sh",
+        dir,
+        name,
+        staged,
+        kind,
+        id,
+        marker,
+    ]
+}
 
 /// The script of [`upload_name_args`] (for tests that run it).
 #[cfg(test)]
@@ -1380,12 +1514,17 @@ fn upload_name_script() -> &'static str {
 }
 
 /// What the name script answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UploadChoice {
-    /// The `n`th name is free (and, for a file, claimed).
-    Name(u32),
+    /// The `n`th name was free and is claimed; the claim's id (its inode
+    /// number, digits only).
+    Name(u32, String),
     /// Every name up to [`UPLOAD_MAX_NAMES`] is taken.
     Full,
+    /// The folder can't be entered.
+    Gone,
+    /// The folder leads out of the user areas: nothing claimed.
+    Outside,
     /// Root would have written into shared storage: nothing claimed.
     Shared,
 }
@@ -1424,9 +1563,9 @@ fn upload_name_args<'a>(
     ]
 }
 
-/// Which of an upload's names the script picked: `Ok(Some(n))`, or
-/// `Ok(None)` when every name was taken. Anything else (no marker, a number
-/// out of range) is `Err`: the device didn't run the script.
+/// Which of an upload's names the script picked, or why none. Anything else
+/// (no marker, a number out of range, an id that isn't a number) is `Err`:
+/// the device didn't run the script.
 fn read_upload_choice(out: &str, marker: &str) -> Result<UploadChoice, ()> {
     let tail = out
         .rsplit_once(&format!("{marker}:"))
@@ -1434,25 +1573,37 @@ fn read_upload_choice(out: &str, marker: &str) -> Result<UploadChoice, ()> {
         .ok_or(())?;
     match tail {
         "full" => return Ok(UploadChoice::Full),
+        "gone" => return Ok(UploadChoice::Gone),
+        "outside" => return Ok(UploadChoice::Outside),
         "shared" => return Ok(UploadChoice::Shared),
         _ => {}
     }
-    match tail.parse::<u32>() {
-        Ok(n) if (1..=UPLOAD_MAX_NAMES).contains(&n) => Ok(UploadChoice::Name(n)),
+    let (n, id) = tail.split_once(':').ok_or(())?;
+    let digits = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+    match n.parse::<u32>() {
+        Ok(n) if (1..=UPLOAD_MAX_NAMES).contains(&n) && digits(id) => {
+            Ok(UploadChoice::Name(n, id.to_owned()))
+        }
         _ => Err(()),
     }
 }
 
+/// An upload's claimed name and the claim's id (see [`UPLOAD_NAME_SCRIPT`]).
+struct Claim {
+    name: String,
+    id: String,
+}
+
 /// The first free name for `name` in `dir` on the device (see
-/// [`UPLOAD_NAME_SCRIPT`]), asked as `user` (see [`upload_user`]); for a
-/// file, that name is already claimed for this upload as an empty file.
+/// [`UPLOAD_NAME_SCRIPT`]), claimed for this upload (an empty file or a new
+/// folder) as `user` (see [`upload_user`]).
 async fn upload_name(
     t: &Target,
     user: &DataAccess,
     dir: &str,
     name: &str,
     folder: bool,
-) -> Result<String, UserError> {
+) -> Result<Claim, UserError> {
     let marker = fresh_marker();
     let most = UPLOAD_MAX_NAMES.to_string();
     let argv = user.wrap(&upload_name_args(dir, name, folder, &marker, &most));
@@ -1470,10 +1621,17 @@ async fn upload_name(
         .await
         .map_err(|e| failed(e.to_string()))?;
     match read_upload_choice(&out, &marker) {
-        Ok(UploadChoice::Name(n)) => Ok(candidate_spaced(name, n)),
+        Ok(UploadChoice::Name(n, id)) => Ok(Claim {
+            name: candidate_spaced(name, n),
+            id,
+        }),
         Ok(UploadChoice::Shared) => {
             Err(uerr(format!("Couldn't upload {name}"), SHARED_AS_ROOT, ""))
         }
+        Ok(UploadChoice::Outside) => {
+            Err(uerr(format!("Couldn't upload {name}"), UPLOAD_OUTSIDE, ""))
+        }
+        Ok(UploadChoice::Gone) => Err(failed(String::new())),
         Ok(UploadChoice::Full) => Err(uerr(
             format!("Couldn't upload {name}"),
             format!(
@@ -1541,58 +1699,50 @@ async fn push_on(
     let mut uploaded = Vec::with_capacity(local.len());
     for (p, name) in local.iter().zip(names) {
         let folder = p.is_dir();
-        if let Some(why) = DataAccess::change_refusal(t, &format!("{dir}/{name}")) {
-            return Err(uerr(format!("Couldn't upload {name}"), why, ""));
+        let target = format!("{dir}/{name}");
+        let refused = |why: &str| uerr(format!("Couldn't upload {name}"), why, "");
+        if let Some(why) = DataAccess::change_refusal(t, &target) {
+            return Err(refused(why));
         }
-        let mode = upload_user(t, &format!("{dir}/{name}"));
+        if aemu_adb::protected_path(&target) {
+            return Err(refused(UPLOAD_OUTSIDE));
+        }
+        let mode = upload_user(t, &target);
         let user = mode.access();
         // Not raced with a cancel: the claim must be known before anything
         // is removed.
-        let chosen = upload_name(t, &user, dir, name, folder).await?;
-        let remote = format!("{dir}/{chosen}");
+        let claim = upload_name(t, &user, dir, name, folder).await?;
+        let remote = format!("{dir}/{}", claim.name);
         let fail = |details: String, next: &str| {
             uerr(format!("Couldn't upload {name}"), next.to_owned(), details)
         };
         if cancel.is_cancelled() {
-            return Ok(vec![cancelled_upload(t, &user, &remote, folder).await]);
+            return Ok(vec![
+                cancelled_upload(t, &user, dir, &claim, folder, "").await,
+            ]);
         }
         if validate_remote_path(&remote).is_err() {
-            if !folder {
-                let _ = remove_created(t, &user, &remote).await;
-            }
+            let _ = undo_upload(t, &user, dir, &claim, "").await;
             return Err(fail(String::new(), "That path is too long for the device."));
         }
-        let copying = async {
-            if mode == UploadUser::ShellUser {
-                push_as_shell_user(t, p, &remote, folder).await
-            } else {
-                t.adb.push(&t.serial, p, &remote).await
-            }
-        };
+        let place = fresh_marker();
+        let copying = upload_through_staging(t, mode, p, dir, &claim, folder, &place);
         let done = tokio::select! {
             r = copying => r,
-            // The adb child dies with the dropped future (a staging folder's
-            // guard removes it); what it had written is removed when it is
-            // this upload's own.
+            // The adb child dies with the dropped future (the staging
+            // folder's guard removes it); what this upload made in the
+            // folder is removed while it is still this upload's own.
             () = cancel.cancelled() => {
-                return Ok(vec![cancelled_upload(t, &user, &remote, folder).await]);
+                return Ok(vec![
+                    cancelled_upload(t, &user, dir, &claim, folder, &place).await,
+                ]);
             }
         };
         if let Err(e) = done {
-            if !folder {
-                let _ = remove_created(t, &user, &remote).await;
-            }
-            return Err(match e {
-                AdbError::DeviceRefused { reason } => {
-                    fail(reason, "The device refused. See Details.")
-                }
-                e => fail(
-                    e.to_string(),
-                    "Check that the folder exists and can be written to.",
-                ),
-            });
+            let _ = undo_upload(t, &user, dir, &claim, &place).await;
+            return Err(fail(e.details, &e.next));
         }
-        uploaded.push(chosen);
+        uploaded.push(claim.name);
     }
     let mut out = vec![ToolUpdate::Done(uploaded_notice(&uploaded, remote_dir))];
     out.push(match list_files(t, remote_dir).await {
@@ -1623,12 +1773,37 @@ fn uploaded_notice(names: &[String], remote_dir: &str) -> String {
     format!("Uploaded {} items to {remote_dir}: {list}", names.len())
 }
 
-/// Removes `remote`, a file this upload made (`rm -f -- <path>`), as
-/// `user`.
-async fn remove_created(t: &Target, user: &DataAccess, remote: &str) -> Result<String, AdbError> {
-    let argv = user.wrap(&["rm", "-f", "--", remote]);
-    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    t.adb.shell(&t.serial, &args).await
+/// The next step of an upload into a folder outside the user areas.
+const UPLOAD_OUTSIDE: &str =
+    "That folder is outside app and user storage. Use the Shell tab for system files.";
+
+/// Removes what this upload made in `dir` ([`UPLOAD_UNDO_SCRIPT`]: the
+/// temporary copy of the move `place` and the claim, while it is still the
+/// claim), as `user`.
+async fn undo_upload(
+    t: &Target,
+    user: &DataAccess,
+    dir: &str,
+    claim: &Claim,
+    place: &str,
+) -> Result<(), String> {
+    use super::save::{SMALL_OUTPUT_CAP, SMALL_TIMEOUT, Step};
+    let marker = fresh_marker();
+    let words = [
+        "sh",
+        "-c",
+        UPLOAD_UNDO_SCRIPT,
+        "sh",
+        dir,
+        claim.name.as_str(),
+        claim.id.as_str(),
+        place,
+        marker.as_str(),
+    ];
+    match super::save::step(t, user, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(_) => Ok(()),
+        other => Err(super::save::step_error(other)),
+    }
 }
 
 /// Who an upload runs as on the device.
@@ -1704,92 +1879,137 @@ fn local_size(p: &Path) -> u64 {
     total
 }
 
-/// Uploads `local` to `remote` (its claimed free name) as the shell user
-/// from a root adbd. `adb push` can't drop privileges, so: a new owner-only
-/// staging folder `aemu-upload-<16 hex>` is made in `/data/local/tmp` (as
-/// root; apps can't reach it), the item is pushed into it, the folder is
-/// handed to the shell user ([`UPLOAD_HANDOVER_SCRIPT`], links never
-/// followed), and the shell user copies it into place
-/// ([`UPLOAD_FILL_SCRIPT`] fills the file's own empty claim,
-/// [`UPLOAD_TREE_SCRIPT`] makes the folder new), so Upload still never
-/// replaces anything and root never writes in shared storage. A failed
-/// drop prints no marker: refused. The staging folder is removed on every
+/// Why an upload's copy failed: its next step and details.
+struct UploadFailed {
+    next: String,
+    details: String,
+}
+
+/// Uploads `local` into its claim in `dir` (fix round 2: `adb push` never
+/// names the destination). A new owner-only staging folder
+/// `aemu-upload-<16 hex>` is made in `/data/local/tmp` by adbd itself (root
+/// on a Research device; no app can reach it), the item is pushed into it,
+/// for the shell user the folder is handed over ([`UPLOAD_HANDOVER_SCRIPT`],
+/// links never followed), and ONE run as the upload's user moves it into
+/// place ([`UPLOAD_PLACE_SCRIPT`]: the folder entered and checked again, the
+/// claim proven by its id, nothing ever replaced). A failed drop to the shell
+/// user prints no marker: refused. The staging folder is removed on every
 /// way out (its guard, when this is dropped).
-async fn push_as_shell_user(
+async fn upload_through_staging(
     t: &Target,
+    mode: UploadUser,
     local: &Path,
-    remote: &str,
+    dir: &str,
+    claim: &Claim,
     folder: bool,
-) -> Result<(), AdbError> {
+    place: &str,
+) -> Result<(), UploadFailed> {
     use super::save::{MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, Staging, Step};
-    let refused = |what: &str, s: Step| AdbError::DeviceRefused {
-        reason: format!("{what}: {}", super::save::step_error(s)),
+    let refused = |what: &str, s: Step| UploadFailed {
+        next: "The device refused. See Details.".to_owned(),
+        details: format!("{what}: {}", super::save::step_error(s)),
     };
-    let root = DataAccess::Root;
-    let dir = format!(
+    // adbd itself: no prefix (`Root` stands for that here).
+    let adbd = DataAccess::Root;
+    let staging_dir = format!(
         "{}/{UPLOAD_STAGING_PREFIX}{}",
         super::save::TMP_STAGING_ROOT,
         fresh_marker()
     );
     // Armed before the folder is made: a lost answer still removes it.
-    let staging = Staging::new(t, &root, &dir);
+    let staging = Staging::new(t, &adbd, &staging_dir);
     let marker = fresh_marker();
-    let words = ["sh", "-c", MKDIR_SCRIPT, "sh", &dir, &marker];
-    match super::save::step(t, &root, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+    let words = ["sh", "-c", MKDIR_SCRIPT, "sh", &staging_dir, &marker];
+    match super::save::step(t, &adbd, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
         Step::Done(_) => {}
         other => return Err(refused("the staging folder couldn't be made", other)),
     }
-    let staged = format!("{dir}/{}", if folder { "d" } else { "f" });
-    t.adb.push(&t.serial, local, &staged).await?;
-    let marker = fresh_marker();
-    let words = ["sh", "-c", UPLOAD_HANDOVER_SCRIPT, "sh", &dir, &marker];
-    match super::save::step(t, &root, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
-        Step::Done(_) => {}
-        other => {
-            return Err(refused(
-                "the copy couldn't be handed to the shell user",
-                other,
-            ));
+    let staged = format!("{staging_dir}/{}", if folder { "d" } else { "f" });
+    if let Err(e) = t.adb.push(&t.serial, local, &staged).await {
+        return Err(match e {
+            AdbError::DeviceRefused { reason } => UploadFailed {
+                next: "The device refused. See Details.".to_owned(),
+                details: reason,
+            },
+            e => UploadFailed {
+                next: "Check the free space on the device.".to_owned(),
+                details: e.to_string(),
+            },
+        });
+    }
+    if mode == UploadUser::ShellUser {
+        let marker = fresh_marker();
+        let words = [
+            "sh",
+            "-c",
+            UPLOAD_HANDOVER_SCRIPT,
+            "sh",
+            &staging_dir,
+            &marker,
+        ];
+        match super::save::step(t, &adbd, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+            Step::Done(_) => {}
+            other => {
+                return Err(refused(
+                    "the copy couldn't be handed to the shell user",
+                    other,
+                ));
+            }
         }
     }
-    let marker = fresh_marker();
-    let script = if folder {
-        UPLOAD_TREE_SCRIPT
-    } else {
-        UPLOAD_FILL_SCRIPT
-    };
-    let words = ["sh", "-c", script, "sh", &staged, remote, &marker];
-    let user = DataAccess::ShellUser;
-    let copied = super::save::step(
+    let args = upload_place_args(dir, &claim.name, &staged, folder, &claim.id, place);
+    let placed = super::save::step(
         t,
-        &user,
-        &words,
-        &marker,
+        &mode.access(),
+        &args,
+        place,
         SMALL_OUTPUT_CAP,
         upload_copy_limit(local_size(local)),
     )
     .await;
     staging.remove().await;
-    match copied {
+    match placed {
         Step::Done(_) => Ok(()),
-        other => Err(refused(
-            "the copy into place as the shell user failed (the device couldn't switch to the shell user, or the name was taken meanwhile)",
-            other,
-        )),
+        Step::Refused(out) => {
+            let text = String::from_utf8_lossy(&out).into_owned();
+            Err(match read_place_failure(&text) {
+                Some(f) => UploadFailed {
+                    next: f.text().to_owned(),
+                    details: String::new(),
+                },
+                None => UploadFailed {
+                    next: if mode == UploadUser::ShellUser {
+                        "The device couldn't switch to the shell user, so nothing was written."
+                    } else {
+                        "The device refused. See Details."
+                    }
+                    .to_owned(),
+                    details: super::save::step_error(Step::Refused(out)),
+                },
+            })
+        }
+        other => Err(refused("the move into place failed", other)),
     }
 }
 
-/// After a cancel of the upload to `remote`: a file there is this upload's
-/// own (its name was free and claimed for it), so it is removed (as
-/// `user`); a folder is left, with a note.
-async fn cancelled_upload(t: &Target, user: &DataAccess, remote: &str, folder: bool) -> ToolUpdate {
-    if folder {
-        return ToolUpdate::Done(format!(
+/// After a cancel of the upload of `claim` in `dir`: what this upload made
+/// there (the move `place`'s temporary copy, and the claim while it is still
+/// the claim) is removed as `user` ([`undo_upload`]); a folder that already
+/// holds items is left, with a note.
+async fn cancelled_upload(
+    t: &Target,
+    user: &DataAccess,
+    dir: &str,
+    claim: &Claim,
+    folder: bool,
+    place: &str,
+) -> ToolUpdate {
+    let remote = format!("{dir}/{}", claim.name);
+    match undo_upload(t, user, dir, claim, place).await {
+        Ok(()) if folder => ToolUpdate::Done(format!(
             "Cancelled. A partly uploaded folder may remain at {remote}"
-        ));
-    }
-    match remove_created(t, user, remote).await {
-        Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly uploaded {remote}")),
+        )),
+        Ok(()) => ToolUpdate::Done(format!("Cancelled. Removed the partly uploaded {remote}")),
         Err(e) => ToolUpdate::Done(format!(
             "Cancelled. Couldn't remove the partly uploaded {remote}: {e}"
         )),
@@ -1810,39 +2030,60 @@ mod tests {
             .unwrap()
     }
 
+    /// `script` with `root` (a real folder here) counted as one more user
+    /// area, so its checks can run on this computer.
+    pub(crate) fn in_area(script: &str, root: &std::path::Path) -> String {
+        const AREA: &str = "/data/local/tmp/?*|";
+        assert_eq!(script.matches(AREA).count(), 1, "one area list");
+        script.replace(AREA, &format!("{}/?*|{AREA}", root.display()))
+    }
+
     /// Every device script is given a placeholder `sh` as `$0` and its
     /// values from `$1` on, so no value is ever taken for the shell's name.
     /// The upload script numbers names as `candidate_spaced` does, claims a
-    /// file's name, only checks a folder's, never touches a taken name, and
-    /// says `full` after the most names.
+    /// file's name (an empty file) and a folder's (a new folder), answers
+    /// the claim's id, never touches a taken name, and says `full` after the
+    /// most names.
     #[test]
     fn upload_name_script_matches_candidate_spaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().to_str().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("in");
+        std::fs::create_dir(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let script = in_area(upload_name_script(), &root);
+        let run = |args: Vec<&str>| {
+            let mut args = args;
+            args[2] = &script;
+            String::from_utf8(run_local(&args, &root).stdout).unwrap()
+        };
+        let named = |c: Result<UploadChoice, ()>| match c {
+            Ok(UploadChoice::Name(n, id)) => {
+                assert!(
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+                    "{id}"
+                );
+                Some(n)
+            }
+            _ => None,
+        };
         for name in ["a.txt", "archive.tar.gz", ".bashrc", "plain", "x."] {
-            std::fs::write(dir.path().join(name), "old").unwrap();
-            let args = upload_name_args(d, name, false, "MK", "99");
-            let out = run_local(&args, dir.path());
-            let out = String::from_utf8(out.stdout).unwrap();
+            std::fs::write(dir.join(name), "old").unwrap();
+            let out = run(upload_name_args(d, name, false, "MK", "99"));
             assert_eq!(
-                read_upload_choice(&out, "MK"),
-                Ok(UploadChoice::Name(2)),
+                named(read_upload_choice(&out, "MK")),
+                Some(2),
                 "{name}: {out}"
             );
-            let made = dir.path().join(candidate_spaced(name, 2));
+            let made = dir.join(candidate_spaced(name, 2));
             assert_eq!(std::fs::read(&made).unwrap(), b"", "{name}: claimed");
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"old");
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"old");
         }
-        std::fs::create_dir(dir.path().join("f.d")).unwrap();
-        let args = upload_name_args(d, "f.d", true, "MK", "99");
-        let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
-        assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Name(2)));
-        assert!(
-            !dir.path().join("f (2).d").exists(),
-            "a folder is only checked"
-        );
-        let args = upload_name_args(d, "a.txt", false, "MK", "2");
-        let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
+        std::fs::create_dir(dir.join("f.d")).unwrap();
+        let out = run(upload_name_args(d, "f.d", true, "MK", "99"));
+        assert_eq!(named(read_upload_choice(&out, "MK")), Some(2));
+        assert!(dir.join("f (2).d").is_dir(), "a folder is claimed new");
+        let out = run(upload_name_args(d, "a.txt", false, "MK", "2"));
         assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Full));
         assert_eq!(read_upload_choice("oops", "MK"), Err(()));
         assert_eq!(read_upload_choice("MK:100", "MK"), Err(()));
@@ -2256,8 +2497,8 @@ mod tests {
             std::fs::create_dir_all(root.join("shared/0")).unwrap();
             std::fs::create_dir_all(root.join("app")).unwrap();
             std::os::unix::fs::symlink(root.join("shared/0"), root.join("app/sd")).unwrap();
-            let script = upload_name_script()
-                .replace(r#"[ "$(id -u)" = 0 ]"#, "true")
+            let script = in_area(upload_name_script(), &root)
+                .replace("u=$(id -u)", "u=0")
                 .replace(
                     "/storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*",
                     &format!("{}/shared/*", root.display()),
@@ -2277,7 +2518,10 @@ mod tests {
             let mut args: Vec<&str> = args;
             args[2] = &script;
             let out = String::from_utf8(run_local(&args, &root).stdout).unwrap();
-            assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Name(1)));
+            assert!(matches!(
+                read_upload_choice(&out, "MK"),
+                Ok(UploadChoice::Name(1, _))
+            ));
         }
 
         /// Fix round 1, m-3: the shell user's copy into place has a limit
@@ -2307,7 +2551,7 @@ mod tests {
         fn upload_rules() -> Vec<AdbRule> {
             vec![
                 AdbRule::ok("*aemu_upload*", "")
-                    .then(r#"eval "m=\${$(($# - 1))}"; printf '%s:1' "$m""#),
+                    .then(r#"eval "m=\${$(($# - 1))}"; printf '%s:1:4242' "$m""#),
                 AdbRule::ok("*\"'ls'\"*", ""),
                 AdbRule::ok("*\"'sh' '-c'\"*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
             ]
@@ -2350,10 +2594,17 @@ mod tests {
             let handover = c.iter().position(|x| x.contains("chown")).expect("chown");
             assert!(push < handover && !c[handover].contains("'su'"));
             assert!(c[handover].contains("-hR"), "links never followed");
-            let fill = c.iter().position(|x| x.contains("cat")).expect("fill");
+            let fill = c
+                .iter()
+                .position(|x| x.contains(".aemu-upload-"))
+                .expect("the move into place");
             assert!(handover < fill);
             assert!(c[fill].contains(SU), "the copy: {}", c[fill]);
-            assert!(c[fill].contains("'/sdcard/Download/a.txt'"), "{}", c[fill]);
+            assert!(
+                c[fill].contains("'/sdcard/Download' 'a.txt'"),
+                "{}",
+                c[fill]
+            );
             let rm = c.iter().rposition(|x| x.contains("rm -rf")).expect("rm");
             assert!(fill < rm && c[rm].contains("aemu-upload-"), "{c:?}");
             // Every call into shared storage went through su.
@@ -2379,11 +2630,189 @@ mod tests {
             assert!(c[0].contains(SU));
         }
 
+        // ---- Fix round 2, item 1: Upload never writes past the checked folder ----
+
+        /// The claim of `name` in `dir` here: its answer.
+        fn claim_here(root: &Path, dir: &Path, name: &str, folder: bool) -> UploadChoice {
+            let script = in_area(upload_name_script(), root);
+            let mut args = upload_name_args(s(dir), name, folder, "MK", "99");
+            args[2] = &script;
+            let out = String::from_utf8(run_local(&args, root).stdout).unwrap();
+            read_upload_choice(&out, "MK").unwrap_or_else(|()| panic!("{out}"))
+        }
+
+        /// The move into place of `staged` as `name` in `dir` here, for the
+        /// claim `id`: its output.
+        fn place_here(
+            root: &Path,
+            dir: &Path,
+            name: &str,
+            staged: &Path,
+            folder: bool,
+            id: &str,
+        ) -> String {
+            let script = in_area(UPLOAD_PLACE_SCRIPT, root);
+            let args = upload_place_args(s(dir), name, s(staged), folder, id, "MK");
+            let mut args: Vec<&str> = args;
+            args[2] = &script;
+            String::from_utf8(run_local(&args, root).stdout).unwrap()
+        }
+
+        /// An app folder `app/files`, a system stand-in `sys/` holding
+        /// `a.txt` ("secret-old"), and a staged copy `stage/f` ("upload").
+        fn race_layout() -> (tempfile::TempDir, PathBuf) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("app/files")).unwrap();
+            std::fs::create_dir_all(root.join("sys")).unwrap();
+            std::fs::write(root.join("sys/a.txt"), "secret-old").unwrap();
+            std::fs::create_dir_all(root.join("stage")).unwrap();
+            std::fs::write(root.join("stage/f"), "upload").unwrap();
+            (tmp, root)
+        }
+
+        /// The app swaps its folder for a link to `sys/` (keeping the old
+        /// folder aside).
+        fn swap_for_link(root: &Path) {
+            std::fs::rename(root.join("app/files"), root.join("app/files.old")).unwrap();
+            std::os::unix::fs::symlink(root.join("sys"), root.join("app/files")).unwrap();
+        }
+
+        /// The scan's finding, as a test: the folder is swapped for a link
+        /// between the claim and the write. Nothing is written or replaced
+        /// past the folder that was checked; without a swap the file lands
+        /// in place, under its claimed name.
+        #[test]
+        fn a_swap_between_the_claim_and_the_write_writes_nothing_elsewhere() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let staged = root.join("stage/f");
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "a.txt", false) else {
+                panic!("claimed")
+            };
+            swap_for_link(&root);
+            let out = place_here(&root, &files, "a.txt", &staged, false, &id);
+            assert!(!out.ends_with("MK"), "refused: {out}");
+            assert_eq!(
+                read_place_failure(&out),
+                Some(PlaceFailure::Changed),
+                "{out}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("sys/a.txt")).unwrap(),
+                "secret-old"
+            );
+            let listed: Vec<_> = std::fs::read_dir(root.join("sys")).unwrap().collect();
+            assert_eq!(listed.len(), 1, "nothing new in sys");
+            // The same with no file of that name there: nothing is made.
+            std::fs::remove_file(root.join("sys/a.txt")).unwrap();
+            let out = place_here(&root, &files, "a.txt", &staged, false, &id);
+            assert!(!out.ends_with("MK"), "{out}");
+            assert_eq!(std::fs::read_dir(root.join("sys")).unwrap().count(), 0);
+            // No swap: the claim is filled.
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let staged = root.join("stage/f");
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "a.txt", false) else {
+                panic!("claimed")
+            };
+            let out = place_here(&root, &files, "a.txt", &staged, false, &id);
+            assert!(out.ends_with("MK"), "{out}");
+            assert_eq!(
+                std::fs::read_to_string(files.join("a.txt")).unwrap(),
+                "upload"
+            );
+            let left: Vec<_> = std::fs::read_dir(&files)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+        }
+
+        /// The claimed file swapped for a link (the app owns the folder) is
+        /// never written through, and a file put in its place is never
+        /// replaced: Upload never overwrites.
+        #[test]
+        fn a_claim_swapped_for_a_link_or_a_file_is_never_written() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let staged = root.join("stage/f");
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "a.txt", false) else {
+                panic!("claimed")
+            };
+            std::fs::remove_file(files.join("a.txt")).unwrap();
+            std::os::unix::fs::symlink(root.join("sys/a.txt"), files.join("a.txt")).unwrap();
+            let out = place_here(&root, &files, "a.txt", &staged, false, &id);
+            assert!(!out.ends_with("MK"), "{out}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("sys/a.txt")).unwrap(),
+                "secret-old"
+            );
+            std::fs::remove_file(files.join("a.txt")).unwrap();
+            std::fs::write(files.join("a.txt"), "theirs").unwrap();
+            let out = place_here(&root, &files, "a.txt", &staged, false, &id);
+            assert!(!out.ends_with("MK"), "{out}");
+            assert_eq!(
+                std::fs::read_to_string(files.join("a.txt")).unwrap(),
+                "theirs"
+            );
+        }
+
+        /// A folder: claimed new, swapped for a link before the copy: nothing
+        /// is copied into `sys/`; without a swap every item (dot files too)
+        /// lands in the claimed folder.
+        #[test]
+        fn a_folder_upload_copies_only_into_its_own_claimed_folder() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let tree = root.join("stage/d");
+            std::fs::create_dir_all(tree.join("sub")).unwrap();
+            std::fs::write(tree.join(".hidden"), b"h").unwrap();
+            std::fs::write(tree.join("sub/f"), b"f").unwrap();
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "d", true) else {
+                panic!("claimed")
+            };
+            assert!(files.join("d").is_dir(), "a folder's name is claimed too");
+            swap_for_link(&root);
+            std::fs::create_dir(root.join("sys/d")).unwrap();
+            let out = place_here(&root, &files, "d", &tree, true, &id);
+            assert!(!out.ends_with("MK"), "{out}");
+            assert_eq!(std::fs::read_dir(root.join("sys/d")).unwrap().count(), 0);
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let tree = root.join("stage/d");
+            std::fs::create_dir_all(tree.join("sub")).unwrap();
+            std::fs::write(tree.join(".hidden"), b"h").unwrap();
+            std::fs::write(tree.join("sub/f"), b"f").unwrap();
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "d", true) else {
+                panic!("claimed")
+            };
+            let out = place_here(&root, &files, "d", &tree, true, &id);
+            assert!(out.ends_with("MK"), "{out}");
+            assert_eq!(std::fs::read(files.join("d/.hidden")).unwrap(), b"h");
+            assert_eq!(std::fs::read(files.join("d/sub/f")).unwrap(), b"f");
+        }
+
+        /// Outside the user areas nothing is claimed.
+        #[test]
+        fn the_claim_refuses_a_folder_outside_the_user_areas() {
+            let (_tmp, root) = race_layout();
+            let outside = tempfile::tempdir().unwrap();
+            let out = claim_here(&root, outside.path(), "a.txt", false);
+            assert_eq!(out, UploadChoice::Outside);
+            assert!(!outside.path().join("a.txt").exists());
+        }
+
+        /// Every upload goes through a staging folder in `/data/local/tmp`
+        /// that no app can reach, then one checked move into place as the
+        /// upload's user; root's `adb push` never names the destination.
         #[tokio::test]
-        async fn other_uploads_are_pushed_as_before() {
-            for (kind, dir) in [
-                (DeviceKind::PlayStore, "/sdcard/Download"),
-                (DeviceKind::Research, "/data/local/tmp"),
+        async fn every_upload_is_pushed_into_a_staging_folder_first() {
+            for (kind, dir, su) in [
+                (DeviceKind::PlayStore, "/sdcard/Download", false),
+                (DeviceKind::Research, "/data/data/com.x/files", false),
+                (DeviceKind::Research, "/data/local/tmp", false),
+                (DeviceKind::Research, "/sdcard/Download", true),
             ] {
                 let tmp = tempfile::tempdir().unwrap();
                 let local = local_file(tmp.path());
@@ -2391,80 +2820,36 @@ mod tests {
                 let names = vec!["a.txt".to_owned()];
                 push_on(&t, &[local], &names, dir).await.expect("uploaded");
                 let c = calls(&log);
-                assert!(!c.iter().any(|x| x.contains("'su'")), "{c:?}");
+                let push = c.iter().position(|x| x.contains(" push ")).expect("push");
                 assert!(
-                    c.iter()
-                        .any(|x| x.contains(" push ") && x.ends_with(&format!("{dir}/a.txt"))),
-                    "{c:?}"
+                    c[push].contains("/data/local/tmp/aemu-upload-")
+                        && !c[push].contains(&format!("{dir}/a.txt")),
+                    "{kind:?} {dir}: {}",
+                    c[push]
                 );
+                let place = c
+                    .iter()
+                    .position(|x| x.contains("aemu-upload-$6") || x.contains(".aemu-upload-"))
+                    .expect("the move into place");
+                assert!(push < place, "{c:?}");
+                assert!(c[place].contains(&format!("'{dir}'")), "{}", c[place]);
+                assert!(c[place].contains("'4242'"), "the claim's id: {}", c[place]);
+                assert_eq!(c[place].contains("'su'"), su, "{}", c[place]);
             }
         }
 
-        /// The shell user's copy into place, run here: a file fills only
-        /// its own empty claim (never a file with bytes, never a link); a
-        /// folder is made new (never merged into an existing one) and gets
-        /// every item, dot files too.
-        #[test]
-        fn the_copy_into_place_never_overwrites() {
+        /// Upload outside the user areas is refused before anything runs.
+        #[tokio::test]
+        async fn an_upload_outside_the_user_areas_is_refused() {
             let tmp = tempfile::tempdir().unwrap();
-            let d = tmp.path();
-            let fill = |dest: &str| {
-                let staged = d.join("staged");
-                let dest = d.join(dest);
-                run_local(
-                    &[
-                        "sh",
-                        "-c",
-                        UPLOAD_FILL_SCRIPT,
-                        "sh",
-                        s(&staged),
-                        s(&dest),
-                        "MK",
-                    ],
-                    d,
-                )
-                .stdout
-            };
-            std::fs::write(d.join("staged"), b"new").unwrap();
-            std::fs::write(d.join("claim"), b"").unwrap();
-            assert_eq!(fill("claim"), b"MK");
-            assert_eq!(std::fs::read(d.join("claim")).unwrap(), b"new");
-            std::fs::write(d.join("taken"), b"old").unwrap();
-            assert!(fill("taken").is_empty());
-            assert_eq!(std::fs::read(d.join("taken")).unwrap(), b"old");
-            std::os::unix::fs::symlink(d.join("elsewhere"), d.join("link")).unwrap();
-            assert!(fill("link").is_empty());
-            assert!(!d.join("elsewhere").exists());
-            // A folder.
-            let src = d.join("tree");
-            std::fs::create_dir_all(src.join("sub")).unwrap();
-            std::fs::write(src.join(".hidden"), b"h").unwrap();
-            std::fs::write(src.join("sub").join("f"), b"f").unwrap();
-            let tree = |dest: &str| {
-                let dest = d.join(dest);
-                run_local(
-                    &[
-                        "sh",
-                        "-c",
-                        UPLOAD_TREE_SCRIPT,
-                        "sh",
-                        s(&src),
-                        s(&dest),
-                        "MK",
-                    ],
-                    d,
-                )
-                .stdout
-            };
-            assert_eq!(tree("dest"), b"MK");
-            assert_eq!(std::fs::read(d.join("dest").join(".hidden")).unwrap(), b"h");
-            assert_eq!(
-                std::fs::read(d.join("dest").join("sub").join("f")).unwrap(),
-                b"f"
-            );
-            std::fs::create_dir(d.join("there")).unwrap();
-            assert!(tree("there").is_empty());
-            assert!(!d.join("there").join("sub").exists(), "nothing merged");
+            let local = local_file(tmp.path());
+            let (t, log) = target_with(tmp.path(), &upload_rules(), DeviceKind::Research);
+            let names = vec!["a.txt".to_owned()];
+            let e = push_on(&t, &[local], &names, "/system/etc")
+                .await
+                .expect_err("refused");
+            assert!(e.title.contains("Couldn't upload"), "{e:?}");
+            assert!(calls(&log).is_empty());
         }
 
         fn s(p: &Path) -> &str {
