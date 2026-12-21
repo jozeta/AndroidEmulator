@@ -13,8 +13,9 @@
 //     string on one line, and the event carries the run's nonce.
 //   - Output (logs and sends) has RATE_PER_SECOND in one fixed one-second
 //     window.
-//   - Errors all pass until `ready` and the first ERRORS_AFTER_READY after
-//     it, so a failure is never hidden; then ERROR_RATE_PER_SECOND.
+//   - Errors all pass while Script.evaluate runs and the first
+//     ERRORS_AFTER_READY after it returned or threw, so a failure is never
+//     hidden; then ERROR_RATE_PER_SECOND.
 //   - What a window refuses is counted and reported as one `dropped` event
 //     a second.
 //   Our own events don't pass the gate: common.js posts through Frida's
@@ -40,7 +41,9 @@ const TEXT_MAX = 4096;
 const STDIO = '{"type":"send","payload":["frida:std';
 
 let dropped = 0;
-let readySent = false;
+// Set once Script.evaluate has returned or thrown: from then on errors
+// are capped, whether or not `ready` was sent.
+let evaluated = false;
 let freeErrors = ERRORS_AFTER_READY;
 
 // A fixed one-second window of `rate` messages: the returned function says
@@ -68,7 +71,7 @@ const allowOutput = rateWindow(RATE_PER_SECOND);
 const allowErrorRate = rateWindow(ERROR_RATE_PER_SECOND);
 
 function allowError () {
-  if (!readySent) {
+  if (!evaluated) {
     return true;
   }
   if (freeErrors > 0) {
@@ -151,14 +154,18 @@ setInterval(() => {
 // Runs the script `source` under the module name `path`.
 export function run (path, source) {
   globalThis.Java = Java;
+  let ok = false;
   try {
     Script.evaluate(path, source);
+    ok = true;
   } catch (e) {
     setTimeout(() => {
       throw e;
     }, 0);
-    return;
+  } finally {
+    evaluated = true;
   }
-  sendReport({ kind: 'ready' });
-  readySent = true;
+  if (ok) {
+    sendReport({ kind: 'ready' });
+  }
 }

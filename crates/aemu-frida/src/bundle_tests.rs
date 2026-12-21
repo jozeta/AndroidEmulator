@@ -1381,7 +1381,7 @@ fn runner_sets_java_global_and_sends_ready_after_evaluate() {
     let handler = body.get(catch..ready).unwrap_or_default();
     assert!(handler.contains("setTimeout(() => {"), "{handler}");
     assert!(handler.contains("throw e;"), "{handler}");
-    assert!(handler.contains("return;"), "{handler}");
+    assert!(body.contains("if (ok) {"), "{body}");
     // runner.js is the only file allowed Script.evaluate.
     for (name, src) in own_scripts() {
         if name != "custom/runner.js" {
@@ -1519,7 +1519,7 @@ fn error_flood_cannot_drop_ready_or_hooks() {
     assert!(runner.contains("const ERROR_RATE_PER_SECOND = 50;"));
     assert!(runner.contains("const allowErrorRate = rateWindow(ERROR_RATE_PER_SECOND);"));
     let allow = js_fn_body(&runner, "function allowError () {");
-    let not_ready = allow.find("if (!readySent) {").unwrap_or(usize::MAX);
+    let not_ready = allow.find("if (!evaluated) {").unwrap_or(usize::MAX);
     let free = allow.find("if (freeErrors > 0) {").unwrap_or(usize::MAX);
     let rate = allow.find("return allowErrorRate();").unwrap_or(usize::MAX);
     assert!(not_ready < free && free < rate, "{allow}");
@@ -1533,14 +1533,42 @@ fn error_flood_cannot_drop_ready_or_hooks() {
             .contains("allowError()"),
         "{gate}"
     );
-    // The flag is set only once `ready` has gone out.
-    let run = js_fn_body(&runner, "export function run (path, source) {");
-    let ready = run
-        .find("sendReport({ kind: 'ready' });")
-        .unwrap_or(usize::MAX);
-    let flag = run.find("readySent = true;").unwrap_or_default();
-    assert!(ready < flag, "{run}");
     // Both windows count what they refuse into the one `dropped` report.
     let window = js_fn_body(&runner, "function rateWindow (rate) {");
     assert!(window.contains("dropped++;"), "{window}");
+}
+
+#[test]
+fn throw_during_evaluate_still_caps_later_errors() {
+    // The free-error window closes once Script.evaluate has returned or
+    // thrown (a `finally`), not when `ready` goes out: a script that throws
+    // at load sends no `ready`, and its later errors (a hook that throws on
+    // every call) still get only the 20 free ones and then 50 a second.
+    let runner = strip_comments(&script("custom/runner.js"));
+    assert!(!runner.contains("readySent"), "the old flag is gone");
+    assert!(runner.contains("let evaluated = false;"));
+    let allow = js_fn_body(&runner, "function allowError () {");
+    assert!(
+        allow.trim_start().starts_with("if (!evaluated) {"),
+        "{allow}"
+    );
+    let run = js_fn_body(&runner, "export function run (path, source) {");
+    let find = |needle: &str| run.find(needle).unwrap_or(usize::MAX);
+    let evaluate = find("Script.evaluate(path, source);");
+    let ok = find("ok = true;");
+    let catch = find("} catch (e) {");
+    let finally = find("} finally {");
+    let flag = find("evaluated = true;");
+    let guard = find("if (ok) {");
+    let ready = find("sendReport({ kind: 'ready' });");
+    assert!(
+        evaluate < ok
+            && ok < catch
+            && catch < finally
+            && finally < flag
+            && flag < guard
+            && guard < ready,
+        "{run}"
+    );
+    assert_eq!(run.matches("evaluated = true;").count(), 1, "{run}");
 }
