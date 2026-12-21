@@ -8,12 +8,19 @@
 //! `CloseAll`, when the device stops, and by a sweep at the next start.
 
 use super::access::DataAccess;
-use super::files::{bad_path, create_private_dir, fresh_marker, new_private_dir, strip_marker};
+use super::dbowner::{
+    DbEditCopy, DbHashes, NO_OWNER, check_owner, db_edit_block, db_owner, file_sha256,
+    running_or_error, stop_owner,
+};
+use super::files::{
+    bad_path, create_private_dir, fresh_marker, make_private, new_private_dir, strip_marker,
+};
 use super::{Target, ToolUpdate, target};
 use crate::media::safe_file_name;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_adb::{AdbError, TransferLimits, validate_remote_path};
 use aemu_sdk::UserError;
+use aemu_sqlite::EditPaths;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -179,7 +186,10 @@ fn fetch_args<'a>(
     let mut call = vec!["sh", "-c"];
     match part {
         Part::Main => call.extend([DB_MAIN_SCRIPT, "sh", remote, ok, not_regular]),
-        Part::Wal => call.extend([DB_WAL_SCRIPT, "sh", remote, ok, not_regular, missing]),
+        // The `-journal` is read like the `-wal`.
+        Part::Wal | Part::Journal => {
+            call.extend([DB_WAL_SCRIPT, "sh", remote, ok, not_regular, missing])
+        }
     }
     call
 }
@@ -200,6 +210,7 @@ enum Fetch {
 enum Part {
     Main,
     Wal,
+    Journal,
 }
 
 /// Runs the part's script (see [`DB_MAIN_SCRIPT`], [`DB_WAL_SCRIPT`]) on `remote` as
@@ -242,7 +253,7 @@ async fn fetch(
     };
     let other = if answer(&not_regular) {
         Some(Fetch::NotRegular)
-    } else if part == Part::Wal && answer(&missing) {
+    } else if part != Part::Main && answer(&missing) {
         Some(Fetch::Missing)
     } else {
         None
@@ -323,9 +334,7 @@ pub(crate) async fn copy_database(
         Err(Fetch::Failed(e)) => return Err(e),
     };
     // Beside the copy under the same name, where SQLite looks for it.
-    let mut wal_name = copy.file.as_os_str().to_owned();
-    wal_name.push("-wal");
-    let wal_path = PathBuf::from(wal_name);
+    let wal_path = beside(&copy.file, "-wal");
     let room = cap.saturating_sub(size);
     let remote_wal = format!("{remote}-wal");
     let wal = fetch(
@@ -387,8 +396,286 @@ pub(crate) async fn pull_database(
     Ok(out)
 }
 
+/// Free bytes on the disk holding a path.
+pub(crate) type FreeSpace = aemu_sqlite::FreeSpace;
+
+/// Whether an edit worker's answer leaves the edit copy in a state nobody
+/// knows: an `Apply`, `Execute` or Undo's `Rebuild` that the worker gave up
+/// waiting for (its statement may still have run to the end), that was
+/// answered after the worker stopped, or an Undo whose swap into place
+/// failed part-way or couldn't reopen the copy. The view then offers only
+/// Discard (close the copy and take a new one). A time limit, a cancel or a
+/// refused statement rolls back and leaves the copy as it was: `false`.
+pub fn copy_state_unknown(reply: &aemu_sqlite::DbReply) -> bool {
+    use aemu_sqlite::{
+        ABANDONED_MESSAGE, DbReply, REOPEN_FAILED, STOPPED_MESSAGE, SWAP_FAILED, SqlError,
+        WORKER_STOPPED,
+    };
+    let error = match reply {
+        DbReply::Changed(Err(e)) | DbReply::Rebuilt(Err(e)) => e,
+        DbReply::Executed(Err(e)) => e,
+        _ => return false,
+    };
+    matches!(
+        error,
+        SqlError::Other(m) if [
+            ABANDONED_MESSAGE,
+            STOPPED_MESSAGE,
+            WORKER_STOPPED,
+            SWAP_FAILED,
+            REOPEN_FAILED,
+        ]
+        .contains(&m.as_str())
+    )
+}
+
+/// Said with an edit copy that took a `-journal`.
+pub(crate) const JOURNAL_COPIED: &str = "A -journal file was beside the database and was copied with it; any unfinished change in it is rolled back when the copy opens.";
+
+/// `EditDatabase`: the edit copy, kept with the device as `PullDatabase`
+/// keeps its copy, or why there is none (with the request either way).
+pub(crate) async fn edit_database(
+    core: &SharedCore,
+    id: &str,
+    remote: &str,
+    request: u64,
+) -> ToolUpdate {
+    match edit_copy_on(core, id, remote, request).await {
+        Ok(copy) => ToolUpdate::DatabaseEditCopy(Box::new(copy)),
+        Err(error) => ToolUpdate::DatabaseEditFailed {
+            path: remote.to_owned(),
+            request,
+            error,
+        },
+    }
+}
+
+async fn edit_copy_on(
+    core: &SharedCore,
+    id: &str,
+    remote: &str,
+    request: u64,
+) -> Result<DbEditCopy, UserError> {
+    validate_remote_path(remote).map_err(|_| bad_path())?;
+    let t = target(core, id).await?;
+    let root = copies_dir(&core.paths.root);
+    let (copy, edit) = copy_for_edit(
+        &t,
+        remote,
+        request,
+        &root,
+        DB_COPY_CAP,
+        DB_IDLE,
+        aemu_platform::free_space,
+    )
+    .await?;
+    // A device that stopped meanwhile keeps no copy: it is deleted here,
+    // after the lock is let go.
+    let left = {
+        let mut live = core.live();
+        match live.get_mut(id) {
+            Some(l) => {
+                l.db_copies.push(copy);
+                None
+            }
+            None => Some(copy),
+        }
+    };
+    if left.is_some() {
+        drop(left);
+        return Err(not_running(id));
+    }
+    Ok(edit)
+}
+
+/// Makes the edit copy of `remote` in a new private folder in `root`
+/// (decision 8): `work/<name>` with its `-wal` and `-journal` as the device
+/// has them, taken while the owner is stopped, then `base/` (the same files,
+/// the baseline for Undo and Save) and `values/`. At most `cap` bytes in all
+/// on the device side; the disk must have room for both copies and
+/// `MIN_FREE_DISK` more (`free` tells). Any way out but success removes the
+/// folder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn copy_for_edit(
+    t: &Target,
+    remote: &str,
+    request: u64,
+    root: &Path,
+    cap: u64,
+    idle: Duration,
+    free: FreeSpace,
+) -> Result<(DbCopy, DbEditCopy), UserError> {
+    let name = file_name_of(remote);
+    if let Some(reason) = db_edit_block(t.root, remote) {
+        return Err(uerr(format!("{name} can't be edited"), reason, ""));
+    }
+    let Some(owner) = db_owner(remote) else {
+        return Err(uerr(format!("{name} can't be edited"), NO_OWNER, ""));
+    };
+    check_owner(t, &owner).await?;
+    stop_owner(t, &owner).await?;
+    let access = DataAccess::for_path(t, remote);
+    let save_failed = |e: std::io::Error| {
+        uerr(
+            "Couldn't make a private copy of the database",
+            "Check that the app's data folder is writable.",
+            e.to_string(),
+        )
+    };
+    match create_private_dir(root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(save_failed(e)),
+    }
+    let dir =
+        new_private_dir(root, &format!("{DIR_PREFIX}{}", fresh_marker())).map_err(save_failed)?;
+    let paths = EditPaths {
+        work: dir.join(WORK_DIR).join(&name),
+        baseline: dir.join(BASE_DIR).join(&name),
+        values: dir.join(VALUES_DIR),
+    };
+    // From here on, any way out but success removes the whole folder.
+    let copy = DbCopy {
+        file: paths.work.clone(),
+        dir: dir.clone(),
+    };
+    create_private_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
+    let size = match fetch(t, &access, Part::Main, remote, &copy.file, cap, idle, &name).await {
+        Ok(n) => n,
+        Err(Fetch::TooBig) => return Err(too_big(cap)),
+        Err(Fetch::NotRegular | Fetch::Missing) => {
+            return Err(uerr(
+                format!("{name} can't be opened as a database"),
+                "Only a regular file can be opened as a database.",
+                "",
+            ));
+        }
+        Err(Fetch::Failed(e)) => return Err(e),
+    };
+    let mut total = size;
+    let mut present = Vec::new();
+    for (part, suffix) in [(Part::Wal, "-wal"), (Part::Journal, "-journal")] {
+        let local = beside(&copy.file, suffix);
+        let room = cap.saturating_sub(total);
+        let side = format!("{remote}{suffix}");
+        match fetch(t, &access, part, &side, &local, room, idle, &name).await {
+            Ok(n) => {
+                total = total.saturating_add(n);
+                present.push(suffix);
+            }
+            Err(Fetch::Missing) => {}
+            Err(Fetch::TooBig) => return Err(too_big(cap)),
+            // Without it the copy isn't the app's database, and a save
+            // would remove it on the device: no edit copy.
+            Err(Fetch::NotRegular) => {
+                return Err(uerr(
+                    format!("Couldn't copy {name}'s {suffix} file"),
+                    format!(
+                        "Its {suffix} file isn't a regular file, so the database can only be browsed."
+                    ),
+                    "",
+                ));
+            }
+            Err(Fetch::Failed(e)) => {
+                return Err(uerr(
+                    format!("Couldn't copy {name}'s {suffix} file"),
+                    "Without it the copy would miss changes. Try again.",
+                    e.details,
+                ));
+            }
+        }
+    }
+    // The app may have been woken while it was copied (a broadcast, a job).
+    if running_or_error(t, &owner).await? {
+        return Err(uerr(
+            format!(
+                "{} started again while it was copied. Try again.",
+                owner.package
+            ),
+            "",
+            "",
+        ));
+    }
+    let room = free(root).map_err(|e| {
+        uerr(
+            "The free disk space couldn't be read",
+            "Nothing was kept. Check the disk and try again.",
+            e.to_string(),
+        )
+    })?;
+    if room < total.saturating_add(aemu_platform::MIN_FREE_DISK) {
+        return Err(uerr(
+            format!("Not enough room to edit {name}"),
+            format!(
+                "Editing keeps a second copy ({}) and needs 1 GiB to spare. Free some disk space and try again.",
+                size_text(total)
+            ),
+            "",
+        ));
+    }
+    let baseline = {
+        let (dir, paths) = (dir.clone(), paths.clone());
+        let suffixes: Vec<&'static str> = present.clone();
+        tokio::task::spawn_blocking(move || make_baseline(&dir, &paths, &suffixes))
+            .await
+            .map_err(|e| save_failed(std::io::Error::other(e.to_string())))?
+            .map_err(save_failed)?
+    };
+    let note = present
+        .contains(&"-journal")
+        .then(|| JOURNAL_COPIED.to_owned());
+    let edit = DbEditCopy {
+        request,
+        remote: remote.to_owned(),
+        owner,
+        paths,
+        baseline,
+        note,
+    };
+    Ok((copy, edit))
+}
+
+/// The edit copy's folders: the working files, the pristine baseline and
+/// the stored change values.
+const WORK_DIR: &str = "work";
+const BASE_DIR: &str = "base";
+const VALUES_DIR: &str = "values";
+
+/// `path` with `suffix` added to its file name (`a.db` → `a.db-wal`), where
+/// SQLite looks for it.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Copies the working files to `base/`, makes `values/`, makes the whole
+/// folder owner-only and hashes the baseline. Blocking.
+fn make_baseline(dir: &Path, paths: &EditPaths, suffixes: &[&str]) -> std::io::Result<DbHashes> {
+    create_private_dir(&dir.join(BASE_DIR))?;
+    std::fs::copy(&paths.work, &paths.baseline)?;
+    for suffix in suffixes {
+        std::fs::copy(beside(&paths.work, suffix), beside(&paths.baseline, suffix))?;
+    }
+    create_private_dir(&paths.values)?;
+    make_private(dir)?;
+    let hash = |suffix: &str| -> std::io::Result<Option<String>> {
+        if suffixes.contains(&suffix) {
+            file_sha256(&beside(&paths.baseline, suffix)).map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    Ok(DbHashes {
+        main: file_sha256(&paths.baseline)?,
+        wal: hash("-wal")?,
+        journal: hash("-journal")?,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::dbowner::DbOwner;
     use super::*;
     use aemu_adb::Adb;
     use aemu_avd::DeviceKind;
@@ -685,5 +972,468 @@ mod tests {
             assert_eq!(calls, 1, "{kind:?}");
             assert!(start.elapsed() < Duration::from_secs(5), "{kind:?} slept");
         }
+    }
+    // ---- The edit copy ----
+
+    const REMOTE: &str = "/data/data/com.x/databases/a.db";
+
+    /// `dumpsys package com.x` for an ordinary app.
+    const PLAIN_APP: &str =
+        "Packages:\n  Package [com.x] (abc):\n    userId=10123\n    pkgFlags=[ HAS_CODE ]\n";
+
+    fn dumpsys(out: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'dumpsys' 'package' 'com.x'\"*", out)
+    }
+
+    fn force_stop() -> AdbRule {
+        AdbRule::ok("*\"'am' 'force-stop'\"*", "")
+    }
+
+    /// The running check, answering by `shell`.
+    fn running_rule(shell: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'set -f;\"*", "").then(shell)
+    }
+
+    fn says(state: &str) -> String {
+        format!("printf '{state}\\n'; {}", print_arg(0))
+    }
+
+    /// The `-journal`'s script (the `-wal`'s form, its own path).
+    fn journal_rule(shell: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -L\"*\"a.db-journal'\"*", "").then(shell)
+    }
+
+    fn journal_ok(body: &str) -> AdbRule {
+        journal_rule(&format!("{body}; {}", print_arg(2)))
+    }
+
+    fn no_journal() -> AdbRule {
+        journal_rule(&print_arg(0))
+    }
+
+    /// An ordinary app that stays stopped, with these file rules (the
+    /// `-journal`'s before the `-wal`'s, whose glob also matches it).
+    fn edit_rules(files: &[AdbRule]) -> Vec<AdbRule> {
+        let mut rules = vec![
+            dumpsys(PLAIN_APP),
+            force_stop(),
+            running_rule(&says("stopped")),
+        ];
+        rules.extend_from_slice(files);
+        rules
+    }
+
+    fn plenty(_: &Path) -> std::io::Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    fn no_room(_: &Path) -> std::io::Result<u64> {
+        Ok(aemu_platform::MIN_FREE_DISK)
+    }
+
+    async fn edit(
+        t: &Target,
+        root: &Path,
+        free: FreeSpace,
+    ) -> Result<(DbCopy, DbEditCopy), UserError> {
+        copy_for_edit(t, REMOTE, 9, root, DB_COPY_CAP, IDLE, free).await
+    }
+
+    /// The logged words with their device quotes taken off.
+    fn words_of(log: &Path) -> Vec<String> {
+        argv(log)
+            .iter()
+            .map(|w| w.trim_matches('\'').to_owned())
+            .collect()
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        crate::sha256_hex(bytes)
+    }
+
+    /// The copy's own folder (`db-<hex>`).
+    fn top(copy: &DbCopy) -> PathBuf {
+        copy.file()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[tokio::test]
+    async fn edit_copy_stops_the_app_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(
+            tmp.path(),
+            &edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]),
+        );
+        let (_copy, edit) = edit(&t, &root, plenty).await.expect("copied");
+        assert_eq!(edit.request, 9);
+        assert_eq!(edit.remote, REMOTE);
+        assert_eq!(
+            edit.owner,
+            DbOwner {
+                package: "com.x".into(),
+                user: 0
+            }
+        );
+        let words = words_of(&log);
+        let stop = words
+            .iter()
+            .position(|w| w == "force-stop")
+            .expect("force-stop sent");
+        assert_eq!(
+            words[stop - 1..stop + 4],
+            ["am", "force-stop", "--user", "0", "com.x"]
+        );
+        let first_read = words
+            .iter()
+            .position(|w| w.starts_with("if [ -f"))
+            .expect("the database read");
+        assert!(stop < first_read, "{words:?}");
+        let dump = words
+            .iter()
+            .position(|w| w == "dumpsys")
+            .expect("facts read");
+        assert!(dump < stop, "the facts come first: {words:?}");
+        // Checked again after the copy: two running checks in all.
+        assert_eq!(
+            words.iter().filter(|w| w.starts_with("set -f;")).count(),
+            2,
+            "{words:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_copy_takes_the_wal_and_hashes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(
+            tmp.path(),
+            &edit_rules(&[
+                no_journal(),
+                wal_ok("printf walbytes"),
+                main_ok("printf main"),
+            ]),
+        );
+        let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
+        let dir = top(&copy);
+        assert_eq!(edit.paths.work, dir.join("work").join("a.db"));
+        assert_eq!(edit.paths.baseline, dir.join("base").join("a.db"));
+        assert_eq!(edit.paths.values, dir.join("values"));
+        assert_eq!(copy.file(), edit.paths.work);
+        for side in ["work", "base"] {
+            let d = dir.join(side);
+            assert_eq!(std::fs::read(d.join("a.db")).unwrap(), b"main", "{side}");
+            assert_eq!(
+                std::fs::read(d.join("a.db-wal")).unwrap(),
+                b"walbytes",
+                "{side}"
+            );
+            assert!(!d.join("a.db-journal").exists(), "{side}");
+        }
+        assert!(edit.paths.values.is_dir());
+        assert_eq!(
+            edit.baseline,
+            DbHashes {
+                main: sha(b"main"),
+                wal: Some(sha(b"walbytes")),
+                journal: None,
+            }
+        );
+        assert_eq!(edit.note, None);
+        let text = argv(&log).join(" ");
+        assert!(text.contains("a.db-wal"), "{text}");
+        assert!(text.contains("a.db-journal"), "{text}");
+        assert!(!text.contains("-shm"), "{text}");
+        drop(copy);
+        assert!(!dir.exists(), "dropping the copy removes the whole folder");
+    }
+
+    #[tokio::test]
+    async fn edit_copy_takes_the_journal_and_hashes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(
+            tmp.path(),
+            &edit_rules(&[
+                journal_ok("printf jbytes"),
+                no_wal(),
+                main_ok("printf main"),
+            ]),
+        );
+        let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
+        let dir = top(&copy);
+        for side in ["work", "base"] {
+            let d = dir.join(side);
+            assert_eq!(std::fs::read(d.join("a.db")).unwrap(), b"main", "{side}");
+            assert_eq!(
+                std::fs::read(d.join("a.db-journal")).unwrap(),
+                b"jbytes",
+                "{side}"
+            );
+            assert!(!d.join("a.db-wal").exists(), "{side}");
+        }
+        assert_eq!(
+            edit.baseline,
+            DbHashes {
+                main: sha(b"main"),
+                wal: None,
+                journal: Some(sha(b"jbytes")),
+            }
+        );
+        assert_eq!(edit.note.as_deref(), Some(JOURNAL_COPIED));
+        assert!(!argv(&log).join(" ").contains("-shm"));
+    }
+
+    #[tokio::test]
+    async fn a_wal_or_journal_that_cannot_be_copied_refuses_the_edit() {
+        for files in [
+            vec![
+                no_journal(),
+                wal_rule(&print_arg(1)),
+                main_ok("printf main"),
+            ],
+            vec![
+                no_journal(),
+                wal_rule("printf 'cat: denied'"),
+                main_ok("printf main"),
+            ],
+            vec![
+                journal_rule(&print_arg(1)),
+                no_wal(),
+                main_ok("printf main"),
+            ],
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tmp");
+            let (t, _) = target_with(tmp.path(), &edit_rules(&files));
+            let e = edit(&t, &root, plenty).await.expect_err("no partial copy");
+            assert!(e.title.contains("a.db"), "{e:?}");
+            assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_starts_during_the_copy_discards_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let flag = tmp.path().join("checked");
+        // Stopped at the first check, running at every later one.
+        let check = format!(
+            "if [ -e '{f}' ]; then printf 'running\\n'; else touch '{f}'; printf 'stopped\\n'; fi; {}",
+            print_arg(0),
+            f = flag.display()
+        );
+        let (t, _) = target_with(
+            tmp.path(),
+            &[
+                dumpsys(PLAIN_APP),
+                force_stop(),
+                running_rule(&check),
+                no_journal(),
+                no_wal(),
+                main_ok("printf main"),
+            ],
+        );
+        let e = edit(&t, &root, plenty).await.expect_err("discarded");
+        assert_eq!(
+            e.title,
+            "com.x started again while it was copied. Try again."
+        );
+        assert_eq!(
+            copy_dirs(&root),
+            Vec::<String>::new(),
+            "no db-* folder left"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_app_that_keeps_running_is_stopped_twice_then_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(
+            tmp.path(),
+            &[
+                dumpsys(PLAIN_APP),
+                force_stop(),
+                running_rule(&says("running")),
+                main_ok("printf main"),
+            ],
+        );
+        let e = edit(&t, &root, plenty).await.expect_err("refused");
+        assert_eq!(e.title, "com.x keeps running");
+        assert_eq!(e.next_step, "Close it on the device and try again.");
+        let words = words_of(&log);
+        assert_eq!(
+            words.iter().filter(|w| *w == "force-stop").count(),
+            2,
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|w| w.starts_with("if [ -f")),
+            "nothing is read"
+        );
+        assert_eq!(copy_dirs(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn persistent_or_shared_apps_are_refused() {
+        for (dump, says) in [
+            (
+                "  Package [com.x] (1):\n    userId=10001\n    pkgFlags=[ SYSTEM PERSISTENT ]\n",
+                "persistent",
+            ),
+            (
+                "  Package [com.x] (1):\n    userId=1000\n    sharedUser=SharedUserSetting{a android.uid.system/1000}\n",
+                "shares",
+            ),
+            ("Unable to find package: com.x\n", "isn't installed"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tmp");
+            let mut rules = edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]);
+            rules[0] = dumpsys(dump);
+            let (t, log) = target_with(tmp.path(), &rules);
+            let e = edit(&t, &root, plenty).await.expect_err("refused");
+            let text = format!("{} {}", e.title, e.next_step);
+            assert!(text.contains(says), "{says}: {e:?}");
+            let words = words_of(&log);
+            assert!(!words.iter().any(|w| w == "force-stop"), "{words:?}");
+            assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+            assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_package_dump_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let mut rules = edit_rules(&[]);
+        rules[0] = dumpsys(PLAIN_APP).then(&format!(
+            "head -c {} /dev/zero | tr '\\0' ' '",
+            super::super::dbowner::MAX_OWNER_DUMP
+        ));
+        let (t, log) = target_with(tmp.path(), &rules);
+        let e = edit(&t, &root, plenty).await.expect_err("refused");
+        assert!(e.title.contains("com.x"), "{e:?}");
+        assert!(!words_of(&log).iter().any(|w| w == "force-stop"));
+    }
+
+    #[tokio::test]
+    async fn paths_outside_an_app_folder_are_refused_before_adb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (mut t, log) = target_with(tmp.path(), &[]);
+        let e = copy_for_edit(&t, "/sdcard/a.db", 1, &root, DB_COPY_CAP, IDLE, plenty)
+            .await
+            .expect_err("refused");
+        assert_eq!(e.next_step, super::super::dbowner::NO_OWNER);
+        t.root = false;
+        let path = "/data/user_de/0/com.x/databases/a.db";
+        let e = copy_for_edit(&t, path, 1, &root, DB_COPY_CAP, IDLE, plenty)
+            .await
+            .expect_err("refused");
+        assert_eq!(e.next_step, super::super::dbowner::EDIT_NEEDS_ROOT);
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_little_space_for_the_baseline_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, _) = target_with(
+            tmp.path(),
+            &edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]),
+        );
+        let e = edit(&t, &root, no_room).await.expect_err("no room");
+        assert!(e.next_step.contains("disk space"), "{e:?}");
+        assert_eq!(
+            copy_dirs(&root),
+            Vec::<String>::new(),
+            "no base/ left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_copy_folders_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, _) = target_with(
+            tmp.path(),
+            &edit_rules(&[
+                journal_ok("printf j"),
+                wal_ok("printf w"),
+                main_ok("printf main"),
+            ]),
+        );
+        let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
+        let dir = top(&copy);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("db-")
+        );
+        for d in [
+            dir.clone(),
+            dir.join("work"),
+            dir.join("base"),
+            edit.paths.values.clone(),
+        ] {
+            assert_eq!(mode(&d), 0o700, "{}", d.display());
+        }
+        for side in ["work", "base"] {
+            for f in ["a.db", "a.db-wal", "a.db-journal"] {
+                let p = dir.join(side).join(f);
+                assert_eq!(mode(&p), 0o600, "{}", p.display());
+            }
+        }
+    }
+    #[test]
+    fn undo_min_free_equals_min_free_disk() {
+        assert_eq!(aemu_sqlite::UNDO_MIN_FREE, aemu_platform::MIN_FREE_DISK);
+    }
+
+    #[test]
+    fn copy_state_is_unknown_only_after_a_given_up_edit_or_a_failed_swap() {
+        use aemu_sqlite::{
+            ABANDONED_MESSAGE, DbReply, REOPEN_FAILED, STOPPED_MESSAGE, SWAP_FAILED, SqlError,
+            WORKER_STOPPED,
+        };
+        fn other<T>(m: &str) -> Result<T, SqlError> {
+            Err(SqlError::Other(m.into()))
+        }
+        for m in [ABANDONED_MESSAGE, STOPPED_MESSAGE, WORKER_STOPPED] {
+            assert!(copy_state_unknown(&DbReply::Changed(other(m))), "{m}");
+            assert!(copy_state_unknown(&DbReply::Executed(other(m))), "{m}");
+            assert!(copy_state_unknown(&DbReply::Rebuilt(other(m))), "{m}");
+            // A read that was given up changed nothing.
+            assert!(!copy_state_unknown(&DbReply::RowsPage(other(m))), "{m}");
+            assert!(!copy_state_unknown(&DbReply::Rows(other(m))), "{m}");
+        }
+        for m in [SWAP_FAILED, REOPEN_FAILED] {
+            assert!(copy_state_unknown(&DbReply::Rebuilt(other(m))), "{m}");
+            assert!(copy_state_unknown(&DbReply::Changed(other(m))), "{m}");
+        }
+        // Rolled back: the copy is as it was.
+        for e in [
+            SqlError::Timeout,
+            SqlError::Other("The query was cancelled.".into()),
+            SqlError::Denied("no".into()),
+            SqlError::Syntax("near x".into()),
+        ] {
+            assert!(!copy_state_unknown(&DbReply::Changed(Err(e.clone()))));
+            assert!(!copy_state_unknown(&DbReply::Executed(Err(e.clone()))));
+            assert!(!copy_state_unknown(&DbReply::Rebuilt(Err(e))));
+        }
+        assert!(!copy_state_unknown(&DbReply::Rebuilt(Ok(
+            aemu_sqlite::RebuildOutcome::Done
+        ))));
     }
 }

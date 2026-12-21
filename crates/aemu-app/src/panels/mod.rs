@@ -1141,6 +1141,12 @@ impl Tools {
             ToolUpdate::DatabaseCopy { remote, local } => {
                 self.files.database_copied(&remote, local);
             }
+            // The Database view asks for edit copies (not sent yet); the
+            // core deletes an unopened one when the device or window closes.
+            ToolUpdate::DatabaseEditCopy(_) => {}
+            ToolUpdate::DatabaseEditFailed { error, .. } => {
+                self.set_notice(Message::error(error));
+            }
             ToolUpdate::Saved { what, path } => {
                 // Only the notice of this file gets its Show button.
                 if self.set_notice(Message::info(saved_text(&what, &path))) {

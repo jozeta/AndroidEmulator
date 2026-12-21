@@ -1041,11 +1041,15 @@ fn swap_in(
     Ok(RebuildOutcome::Done)
 }
 
-/// Why requests fail after the copy couldn't be opened again.
-const REOPEN_FAILED: &str = "The copy couldn't be opened again. Close it and open it again.";
+/// Why requests fail after the copy couldn't be opened again (the copy's
+/// state is then unknown to its caller).
+pub const REOPEN_FAILED: &str = "The copy couldn't be opened again. Close it and open it again.";
+/// Undo's answer when the swap into place failed part-way: the copy's
+/// state is unknown to its caller.
+pub const SWAP_FAILED: &str = "The undone copy couldn't be put in place.";
 
 fn move_into_place(scratch: &Path, work: &Path) -> Result<(), SqlError> {
-    let failed = || SqlError::Other("The undone copy couldn't be put in place.".into());
+    let failed = || SqlError::Other(SWAP_FAILED.into());
     for suffix in ["-wal", "-shm", "-journal"] {
         match std::fs::remove_file(beside(work, suffix)) {
             Ok(()) => {}

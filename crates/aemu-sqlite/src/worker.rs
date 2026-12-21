@@ -375,7 +375,10 @@ pub const MAX_ABANDONED: usize = 2;
 /// The answer for the request that didn't stop in time (and the ones queued
 /// behind it).
 pub const ABANDONED_MESSAGE: &str = "The query didn't stop in time. It keeps running in the background until its current step finishes or you quit the app.";
-const STOPPED_MESSAGE: &str = "This database stopped responding. Close it and open it again.";
+/// The answer for every request sent after the worker was given up.
+pub const STOPPED_MESSAGE: &str = "This database stopped responding. Close it and open it again.";
+/// The answer for requests left when the worker's thread ended (a panic).
+pub const WORKER_STOPPED: &str = "The database worker has stopped.";
 const TOO_MANY_MESSAGE: &str = "Wait a moment or restart the app.";
 /// Stack of the worker thread: SQLite's parser and deep schemas recurse.
 const STACK_SIZE: usize = 8 << 20;
@@ -612,10 +615,7 @@ impl DbWorker {
                     Ok(()) => return,
                     Err(mpsc::SendError(req)) => {
                         lock(&self.pending).retain(|(t, _)| *t != req.ticket());
-                        (
-                            req,
-                            SqlError::Other("The database worker has stopped.".into()),
-                        )
+                        (req, SqlError::Other(WORKER_STOPPED.into()))
                     }
                 }
             }
@@ -644,7 +644,7 @@ impl DbWorker {
         // A thread that has ended (a panic, say) is not stuck: answer what it
         // left unanswered, and never count it as given up.
         if finished {
-            let stopped = SqlError::Other("The database worker has stopped.".into());
+            let stopped = SqlError::Other(WORKER_STOPPED.into());
             for (ticket, kind) in lock(&self.pending).drain(..) {
                 out.push(error_answer(ticket, kind, stopped.clone()));
             }

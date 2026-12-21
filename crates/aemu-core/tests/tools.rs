@@ -4289,6 +4289,85 @@ fn pull_database_makes_a_private_copy_inside_the_data_dir() {
     h.quit(true);
 }
 
+/// The rules of an app that stays stopped, for `EditDatabase`.
+fn edit_db_rules() -> Vec<AdbRule> {
+    vec![
+        AdbRule::ok(
+            "*exec-out*\"'dumpsys' 'package' 'com.x'\"*",
+            "  Package [com.x] (a):\n    userId=10100\n",
+        ),
+        AdbRule::ok("*\"'am' 'force-stop'\"*", ""),
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'set -f;\"*", "")
+            .then(&format!("printf 'stopped\\n'; {PRINT_MARKER}")),
+        db_no_wal(),
+        db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK),
+    ]
+}
+
+#[test]
+fn edit_database_answers_with_its_request_and_close_removes_the_whole_copy() {
+    let mut h = Harness::new();
+    h.with_adb(&edit_db_rules());
+    let id = h.running(DeviceKind::Research);
+    let remote = "/data/data/com.x/databases/a.db";
+    tool(
+        &h,
+        &id,
+        ToolCommand::EditDatabase {
+            path: remote.into(),
+            request: 41,
+        },
+    );
+    let update = h.wait_tool(&id, any_update);
+    let ToolUpdate::DatabaseEditCopy(edit) = update else {
+        panic!("expected an edit copy, got {update:?}");
+    };
+    assert_eq!(edit.request, 41);
+    assert_eq!(edit.remote, remote);
+    assert_eq!(edit.owner.package, "com.x");
+    let dir = edit.paths.work.parent().unwrap().parent().unwrap();
+    assert_eq!(dir.parent().unwrap(), h.paths.root.join("tmp"));
+    assert_eq!(
+        std::fs::read(&edit.paths.baseline).unwrap(),
+        SQLITE_HEAD.as_bytes()
+    );
+    assert_eq!(copy_folders(&h).len(), 1);
+    // Refused paths answer with their request too.
+    tool(
+        &h,
+        &id,
+        ToolCommand::EditDatabase {
+            path: "/sdcard/a.db".into(),
+            request: 42,
+        },
+    );
+    let update = h.wait_tool(&id, any_update);
+    let ToolUpdate::DatabaseEditFailed {
+        path,
+        request,
+        error,
+    } = update
+    else {
+        panic!("expected a refusal, got {update:?}");
+    };
+    assert_eq!((path.as_str(), request), ("/sdcard/a.db", 42));
+    assert_eq!(error.next_step, NO_OWNER);
+    tool(&h, &id, ToolCommand::CloseDatabase(edit.paths.work.clone()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "x".into(),
+            ext: "txt".into(),
+            text: String::new(),
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Saved { .. }));
+    assert!(!dir.exists(), "work, base and values all go");
+    assert_eq!(copy_folders(&h), Vec::<PathBuf>::new());
+    h.quit(true);
+}
+
 #[test]
 fn pull_database_uses_run_as_inside_app_data_on_play_store() {
     let mut h = Harness::new();

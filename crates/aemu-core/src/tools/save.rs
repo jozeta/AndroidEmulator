@@ -302,7 +302,7 @@ fn staging_dir(access: &DataAccess) -> (String, Option<String>) {
 }
 
 /// How one device step ended.
-enum Step {
+pub(crate) enum Step {
     /// The marker came: what came before it.
     Done(Vec<u8>),
     /// The command ran but failed: its output (an error text).
@@ -313,7 +313,7 @@ enum Step {
 
 /// Runs `words` (a script and its arguments; the marker last) as `access`
 /// through `exec-out`.
-async fn step(
+pub(crate) async fn step(
     t: &Target,
     access: &DataAccess,
     words: &[&str],
@@ -333,7 +333,7 @@ async fn step(
 }
 
 /// A step's failure as a short plain text.
-fn step_error(s: Step) -> String {
+pub(crate) fn step_error(s: Step) -> String {
     match s {
         Step::Done(_) => String::new(),
         Step::Refused(out) => error_line(&out),

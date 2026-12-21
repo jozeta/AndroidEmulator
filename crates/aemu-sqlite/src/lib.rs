@@ -31,8 +31,8 @@ pub use edit::{
     MAX_DELETE_ROWS, SqlOutcome,
 };
 pub use replay::{
-    CANT_UNDO, FkViolation, MAX_CHANGES, MAX_FK_SHOWN, NO_ROOM_TO_UNDO, RebuildOutcome, SavePrep,
-    UNDO_MIN_FREE,
+    CANT_UNDO, FkViolation, MAX_CHANGES, MAX_FK_SHOWN, NO_ROOM_TO_UNDO, REOPEN_FAILED,
+    RebuildOutcome, SWAP_FAILED, SavePrep, UNDO_MIN_FREE,
 };
 pub use rows::{
     ColumnFilter, FilterOp, FullValue, ROW_GONE, RowKey, RowsPage, RowsQuery, SqlValue,
@@ -47,7 +47,10 @@ pub use search::{
     DbHit, EXCERPT_CHARS, MAX_DB_HITS, MAX_SEARCH_TEXT, SEARCH_CELL_SCAN, SEARCH_TOTAL_LIMIT,
     SECRET_MARGIN, SearchOutcome, SearchSpec, SecretCheck,
 };
-pub use worker::{DbReply, DbRequest, DbResponse, DbWorker, EditPaths};
+pub use worker::{
+    ABANDONED_MESSAGE, ANSWER_DEADLINE, DbReply, DbRequest, DbResponse, DbWorker, EditPaths,
+    FreeSpace, MAX_ABANDONED, STOPPED_MESSAGE, WORKER_STOPPED,
+};
 
 use std::fmt::Write as _;
 use std::io::Read as _;

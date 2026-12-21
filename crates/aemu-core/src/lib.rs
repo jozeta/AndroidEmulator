@@ -254,6 +254,9 @@ pub use tools::{
     SEARCH_STOPPED, SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime,
     keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
 };
+pub use tools::{
+    DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
+};
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,
     TraceMeta, TraceStore, left_out_note, trace_query,
@@ -293,14 +296,29 @@ pub use workspace::{
     proxy_step_for,
 };
 
-/// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
-/// copy made by `ToolCommand::PullDatabase` with a [`sqlite::DbWorker`] and
-/// talks to it by requests and polled answers, so it never waits for SQLite.
+/// The SQLite browser's and editor's types (from `aemu-sqlite`): the UI
+/// opens a copy made by `ToolCommand::PullDatabase` with a
+/// [`sqlite::DbWorker`] (or the edit copy of `ToolCommand::EditDatabase` with
+/// [`sqlite::DbWorker::spawn_edit`]) and talks to it by requests and polled
+/// answers, so it never waits for SQLite.
 pub mod sqlite {
+    pub use crate::tools::copy_state_unknown;
     pub use aemu_sqlite::{
-        BLOB_PREVIEW, Cell, ColumnInfo, DbReply, DbRequest, DbResponse, DbWorker, MAX_PAGE_ROWS,
-        MAX_QUERY_ROWS, MAX_SQL_LEN, QueryResult, SqlError, TableInfo, TableKind, csv_len,
-        csv_text, to_csv,
+        ABANDONED_MESSAGE, ANSWER_DEADLINE, BLOB_PREVIEW, BROWSE_ONLY, CANT_UNDO, CELL_EDIT_CAP,
+        CELL_FILE_CAP, Cell, Change, ChangeSource, ChangeValue, CheckResult, ColumnDetail,
+        ColumnFilter, ColumnInfo, Database, DbHit, DbInfo, DbReply, DbRequest, DbResponse,
+        DbWorker, EDIT_SQL_LENGTH, EDIT_VDBE_OP, EXCERPT_CHARS, EditPaths, EditValue, Editable,
+        FILE_TOO_LARGE, FilterOp, FkViolation, ForeignKey, FreeSpace, FullValue, GridEdit,
+        INLINE_VALUE_MAX, IndexDetail, MAINT_TIMEOUT, MAX_ABANDONED, MAX_CHANGES, MAX_CREATE_SQL,
+        MAX_DB_HITS, MAX_DELETE_ROWS, MAX_FK_SHOWN, MAX_PAGE_ROWS, MAX_QUERY_ROWS,
+        MAX_RESULT_BYTES, MAX_SEARCH_TEXT, MAX_SQL_LEN, MAX_TABLES, MAX_TEXT, NO_ROOM_TO_UNDO,
+        ObjectKind, OpenMode, QUERY_TIMEOUT, QueryResult, READ_ONLY_NO_KEY, READ_ONLY_VIEW,
+        READ_ONLY_VIRTUAL, REOPEN_FAILED, ROW_GONE, RebuildOutcome, RowKey, RowsPage, RowsQuery,
+        SCHEMA_TOO_LONG, SEARCH_CELL_SCAN, SEARCH_TOTAL_LIMIT, SECRET_MARGIN, STOPPED_MESSAGE,
+        SUPER_JOURNAL, SWAP_FAILED, SavePrep, SchemaObject, SearchOutcome, SearchSpec, SecretCheck,
+        SqlError, SqlOutcome, SqlValue, TableInfo, TableKind, TableStructure, UNDO_MIN_FREE,
+        USE_RUN, WORKER_STOPPED, android_only, android_only_query, csv_len, csv_text, filter_value,
+        leading_keyword, like_pattern, to_csv,
     };
 }
 

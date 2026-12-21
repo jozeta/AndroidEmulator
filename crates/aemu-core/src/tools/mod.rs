@@ -20,8 +20,12 @@ pub use clipboard::{
     UNAVAILABLE as CLIPBOARD_UNAVAILABLE,
 };
 mod dbcopy;
-pub use dbcopy::DB_COPY_CAP;
+mod dbowner;
+pub use dbcopy::{DB_COPY_CAP, copy_state_unknown};
 pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
+pub use dbowner::{
+    DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
+};
 mod fileread;
 mod props;
 pub use access::{AccessKind, access_kind};
@@ -247,6 +251,15 @@ pub mod keys {
     pub fn is_db_copy(key: &str) -> bool {
         key.starts_with(DB_COPY_KEY)
     }
+    /// The edit copy of the database at `path` (`EditDatabase`).
+    pub fn db_edit(path: &str) -> String {
+        format!("{DB_EDIT_KEY}{path}")
+    }
+    /// Whether `key` is an edit copy's.
+    pub fn is_db_edit(key: &str) -> bool {
+        key.starts_with(DB_EDIT_KEY)
+    }
+    const DB_EDIT_KEY: &str = "edit-db:";
     /// Search in files `request` (`SearchFiles`): one key per request, so
     /// stopping one search (the viewer's, the panel's) leaves the others.
     pub fn search_files_for(request: u64) -> String {
@@ -271,6 +284,7 @@ pub mod keys {
     pub fn is_transfer(key: &str) -> bool {
         key.starts_with("pull:")
             || is_db_copy(key)
+            || is_db_edit(key)
             || key.starts_with("export-")
             || key == super::PUSH_KEY
     }
@@ -594,6 +608,15 @@ pub enum ToolCommand {
     /// folder of the app, at most [`DB_COPY_CAP`] bytes; answers
     /// `DatabaseCopy`. It runs like a transfer: `CancelTransfer` stops it.
     PullDatabase(String),
+    /// Makes the edit copy of the database at `path`, with its app stopped
+    /// (main file, `-wal`, `-journal` and a baseline copy); answers
+    /// `DatabaseEditCopy` or `DatabaseEditFailed` with `request`. It runs
+    /// like a transfer (`keys::db_edit`): `CancelTransfer` stops it.
+    /// `CloseDatabase(work)` deletes the copy.
+    EditDatabase {
+        path: String,
+        request: u64,
+    },
     /// The database copied to this path was closed: its copy is deleted.
     /// Only a copy the core made for this device is ever touched.
     CloseDatabase(PathBuf),
@@ -678,6 +701,7 @@ impl ToolCommand {
             ToolCommand::SaveLog(_) => SAVE_LOG_KEY.to_string(),
             ToolCommand::SaveText { .. } => "save-text".to_string(),
             ToolCommand::PullDatabase(path) => keys::db_copy(path),
+            ToolCommand::EditDatabase { path, .. } => keys::db_edit(path),
             ToolCommand::ClearLogcat => CLEAR_LOG_KEY.to_string(),
             ToolCommand::SaveFile(req) => keys::save(&req.path),
             ToolCommand::RestoreBackup { path, .. } => keys::save(path),
@@ -715,6 +739,7 @@ impl ToolCommand {
                 | ToolCommand::SearchFiles { .. }
                 | ToolCommand::FileStrings { .. }
                 | ToolCommand::PullDatabase(_)
+                | ToolCommand::EditDatabase { .. }
                 | ToolCommand::BackupApp(_)
         )
     }
@@ -965,6 +990,15 @@ pub enum ToolUpdate {
     DatabaseCopy {
         remote: String,
         local: PathBuf,
+    },
+    /// The answer of `EditDatabase`: the edit copy, taken with its app
+    /// stopped. `CloseDatabase(paths.work)` deletes it.
+    DatabaseEditCopy(Box<DbEditCopy>),
+    /// `EditDatabase` for `path` and `request` failed; nothing is kept.
+    DatabaseEditFailed {
+        path: String,
+        request: u64,
+        error: UserError,
     },
     /// The action with this key (see `ToolCommand::action_key`) is over,
     /// whatever its other updates said.
@@ -1385,6 +1419,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                             .iter()
                             .filter(|(_, t)| {
                                 keys::is_db_copy(&t.key)
+                                    || keys::is_db_edit(&t.key)
                                     || backup::is_backup_key(&t.key)
                                     || keys::is_search(&t.key)
                             })
@@ -1583,6 +1618,18 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 // Answered like any refusal (a search's request ends too),
                 // and the action ends.
                 for u in not_live_updates(&id, analysis, ends_request, key) {
+                    // An edit copy's refusal carries its request.
+                    let u = match (&cmd, u) {
+                        (
+                            ToolCommand::EditDatabase { path, request },
+                            ToolUpdate::Failed(error),
+                        ) => ToolUpdate::DatabaseEditFailed {
+                            path: path.clone(),
+                            request: *request,
+                            error,
+                        },
+                        (_, u) => u,
+                    };
                     emit(&core, &id, u);
                 }
                 return;
@@ -1719,6 +1766,14 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     updates.retain(|u| match u {
                         ToolUpdate::DatabaseCopy { local, .. } => {
                             let copy = core.live().get_mut(&id).and_then(|l| l.take_db_copy(local));
+                            drop(copy);
+                            false
+                        }
+                        ToolUpdate::DatabaseEditCopy(edit) => {
+                            let copy = core
+                                .live()
+                                .get_mut(&id)
+                                .and_then(|l| l.take_db_copy(&edit.paths.work));
                             drop(copy);
                             false
                         }
@@ -1903,6 +1958,9 @@ async fn run(
             one(files::save_text(core, id, &stem, &ext, text).await)
         }
         ToolCommand::PullDatabase(remote) => dbcopy::pull_database(core, id, &remote).await,
+        ToolCommand::EditDatabase { path, request } => {
+            Ok(vec![dbcopy::edit_database(core, id, &path, request).await])
+        }
         ToolCommand::SaveFile(req) => Ok(vec![save::save_file(core, id, req).await]),
         ToolCommand::RestoreBackup {
             path,

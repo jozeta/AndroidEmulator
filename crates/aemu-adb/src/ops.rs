@@ -885,6 +885,21 @@ impl Adb {
         Ok(())
     }
 
+    /// `am force-stop --user <user> <pkg>`: stops the app for that user only.
+    pub async fn force_stop_user(
+        &self,
+        serial: &str,
+        pkg: &str,
+        user: u32,
+    ) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        let user = user.to_string();
+        self.shell(serial, &["am", "force-stop", "--user", &user, pkg])
+            .await?;
+        Ok(())
+    }
+
     /// The APK paths of a package (`pm path`).
     pub async fn apk_paths(&self, serial: &str, pkg: &str) -> Result<Vec<String>, AdbError> {
         validate_serial(serial)?;
@@ -2383,6 +2398,28 @@ mod tests {
             Err(AdbError::InvalidPackage)
         ));
         assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn force_stop_user_names_the_user_and_checks_the_package() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        adb.force_stop_user(S, "com.x", 10).await.expect("stopped");
+        let words = argv(&log);
+        let at = words.iter().position(|w| w == "shell").expect("shell sent");
+        // One quoted device line, each value its own word.
+        assert_eq!(
+            words[at + 1..at + 6],
+            ["'am'", "'force-stop'", "'--user'", "'10'", "'com.x'"],
+            "{words:?}"
+        );
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let before = argv(&log).len();
+        assert!(matches!(
+            adb.force_stop_user(S, "com.x; reboot", 0).await,
+            Err(AdbError::InvalidPackage)
+        ));
+        assert_eq!(argv(&log).len(), before, "nothing is sent");
     }
 
     const ALIVE: &str = "*\"'kill' '-0' '42'\"*";
