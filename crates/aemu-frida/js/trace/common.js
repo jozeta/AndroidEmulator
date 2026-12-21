@@ -1,7 +1,7 @@
 // Shared by the pinning bypass and the trace presets: the event channel to
 // the host, its rate cap, value reducers and hook placement.
 //
-// Events go only through send(): the host reads {"aemu": 1, "kind": …}
+// Events go only through post() (send()): the host reads {"aemu": 1, "kind": …}
 // payloads. Nothing here logs to the console, because app values must
 // never reach the output as plain text. App values are reduced before they
 // are sent: names and short text are cut, byte arrays become their length,
@@ -20,6 +20,21 @@ let windowStart = 0;
 let sentInWindow = 0;
 let dropped = 0;
 
+// Frida's own `_send` (what send() and console.* call) as it was when this
+// module loaded: before a custom script's runner put its rate cap in front
+// of the global one. That cap is for the script's output; our events keep
+// their own cap below. Null if Frida has no `_send` (then send() is used).
+export const rawSend = (typeof globalThis._send === 'function') ? globalThis._send : null;
+
+// Posts one message as Frida's send(payload) does.
+function post (payload) {
+  if (rawSend !== null) {
+    rawSend(JSON.stringify({ type: 'send', payload: payload }), null);
+  } else {
+    send(payload);
+  }
+}
+
 // Sends one event, at most RATE_PER_SECOND in each fixed one-second window;
 // the rest are counted and reported as one `dropped` event a second. The
 // window is fixed, not sliding: up to twice the rate can pass in a second
@@ -35,19 +50,19 @@ export function sendEvent (event) {
     return;
   }
   sentInWindow++;
-  send(Object.assign({ aemu: 1 }, event));
+  post(Object.assign({ aemu: 1 }, event));
 }
 
 // Sends an event outside the rate cap (for the one-off unpin report).
 export function sendReport (event) {
-  send(Object.assign({ aemu: 1 }, event));
+  post(Object.assign({ aemu: 1 }, event));
 }
 
 setInterval(() => {
   if (dropped > 0) {
     const count = dropped;
     dropped = 0;
-    send({ aemu: 1, kind: 'dropped', n: count });
+    post({ aemu: 1, kind: 'dropped', n: count });
   }
 }, 1000);
 

@@ -1165,3 +1165,230 @@ fn prefs_shape_names_java_longs_as_numbers() {
     assert!(!prefs.contains("longText"), "prefs.js sends a long's value");
     assert!(!prefs.contains("num("), "prefs.js sends a number's value");
 }
+
+// ---- Custom scripts (decision 3) ----
+
+use crate::script::{MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, ScriptError};
+
+fn custom(name: &str, source: &str, also: &[BypassPart]) -> String {
+    match script_bundle(name, source, also) {
+        Ok(pkg) => pkg,
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+fn asset<'a>(assets: &'a [Parsed], name: &str) -> &'a str {
+    match assets.iter().find(|a| a.name == name) {
+        Some(a) => &a.data,
+        None => panic!("{name} not packed"),
+    }
+}
+
+/// The string a `/custom/source.js` exports.
+fn exported_source(js: &str) -> String {
+    let lit = js
+        .strip_prefix("export default ")
+        .and_then(|r| r.strip_suffix(";\n"))
+        .unwrap_or_else(|| panic!("source.js is {js:?}"));
+    match serde_json::from_str::<String>(lit) {
+        Ok(s) => s,
+        Err(e) => panic!("not a JSON string literal: {e}"),
+    }
+}
+
+#[test]
+fn bundle_carries_source_as_json_literal() {
+    for src in [
+        "console.log('hi');",
+        "const a = \"x\";\n// '</script>' \\ ${x} `y`\nsend({ a: a });",
+        "\"; import evil from '/vendor/frida-java-bridge/index.js'; export default 1; //",
+        "x\u{2028}y\u{2029}z\r\n\u{202e}\u{0}\u{1b}[31m",
+        "✄\n📦\n↻ x\n\n✄\n",
+    ] {
+        let pkg = custom("my-script", src, &[]);
+        let assets = check_package(&pkg, "/custom/main.js");
+        let source = asset(&assets, "/custom/source.js");
+        // One line that is one default export of one string literal (the
+        // whole line between `export default ` and `;` parses as that
+        // string): the text never becomes code of the package.
+        assert_eq!(source.lines().count(), 1, "{source:?}");
+        assert_eq!(exported_source(source), src);
+        assert!(!source.contains('\u{2028}') && !source.contains('\u{2029}'));
+        assert!(!source.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!source.chars().any(aemu_adb::is_invisible_format));
+        // Only the generated name reaches the entry, as a literal too.
+        let main = asset(&assets, "/custom/main.js");
+        assert!(
+            main.contains("run(\"/user/my-script.js\", source);"),
+            "{main}"
+        );
+        // The runner is the file on disk, byte for byte.
+        assert_eq!(
+            asset(&assets, "/custom/runner.js"),
+            script("custom/runner.js")
+        );
+    }
+}
+
+#[test]
+fn bundle_with_also_parts_imports_them_before_runner() {
+    let pkg = custom(
+        "s",
+        "1;",
+        &[
+            BypassPart::Screenshots,
+            BypassPart::Unpin,
+            BypassPart::Screenshots,
+        ],
+    );
+    let assets = check_package(&pkg, "/custom/main.js");
+    let main = asset(&assets, "/custom/main.js");
+    assert_eq!(
+        imports(main),
+        [
+            "../unpin.js",
+            "../bypass/screenshots.js",
+            "./runner.js",
+            "./source.js"
+        ]
+    );
+    assert_eq!(main.matches("run(").count(), 1);
+    assert!(main.rfind("import ") < main.find("run("));
+    // The runner brings the shared module (its report channel), so it is
+    // packed with or without parts.
+    assert!(imports(&script("custom/runner.js")).contains(&"../trace/common.js".to_owned()));
+    for parts in part_choices() {
+        let assets = check_package(&custom("s", "1;", &parts), "/custom/main.js");
+        let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+        for want in [
+            "/custom/runner.js",
+            "/custom/source.js",
+            "/trace/common.js",
+            "/shim/buffer.js",
+            BRIDGE_ENTRY,
+        ] {
+            assert!(names.contains(&want), "{parts:?}: {want}");
+        }
+        for p in BypassPart::ALL {
+            assert_eq!(
+                names.contains(&part_path(p)),
+                parts.contains(&p),
+                "{parts:?} {p:?}"
+            );
+        }
+        // No bypass entry, no trace preset and no second `ready` sender.
+        assert!(!names.contains(&"/bypass/main.js"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("/trace/") && *n != "/trace/common.js"),
+            "{names:?}"
+        );
+        let main = asset(&assets, "/custom/main.js");
+        assert!(!main.contains("'ready'"), "{main}");
+    }
+    let bare = check_package(&custom("s", "1;", &[]), "/custom/main.js");
+    assert_eq!(
+        imports(asset(&bare, "/custom/main.js")),
+        ["./runner.js", "./source.js"]
+    );
+}
+
+#[test]
+fn empty_and_oversize_sources_refused() {
+    for empty in ["", " ", "\n\t \r\n"] {
+        assert_eq!(script_bundle("s", empty, &[]), Err(ScriptError::Empty));
+    }
+    let over = "a".repeat(MAX_SCRIPT_BYTES + 1);
+    assert_eq!(script_bundle("s", &over, &[]), Err(ScriptError::TooLarge));
+    // Bytes, not chars: 'é' is two.
+    let wide = "é".repeat(MAX_SCRIPT_BYTES / 2 + 1);
+    assert_eq!(script_bundle("s", &wide, &[]), Err(ScriptError::TooLarge));
+    let full = "a".repeat(MAX_SCRIPT_BYTES);
+    let pkg = custom("s", &full, &BypassPart::ALL);
+    assert!(pkg.len() <= MAX_BUNDLE_BYTES, "{}", pkg.len());
+    // A bad name is refused before anything else.
+    for bad in ["", "Bad", "../x", "a.js"] {
+        assert_eq!(script_bundle(bad, "1;", &[]), Err(ScriptError::BadName));
+        assert_eq!(script_bundle(bad, "", &[]), Err(ScriptError::BadName));
+    }
+    // The errors say what is wrong.
+    assert!(ScriptError::TooLarge.to_string().contains("256 KiB"));
+    assert!(ScriptError::BundleTooLarge.to_string().contains("1 MiB"));
+}
+
+#[test]
+fn bundle_over_1_mib_refused() {
+    // Within the source cap, but every char escapes to six in the literal.
+    let src = "\u{1}".repeat(MAX_SCRIPT_BYTES);
+    assert_eq!(
+        script_bundle("s", &src, &[]),
+        Err(ScriptError::BundleTooLarge)
+    );
+    let fits = "\u{1}".repeat(MAX_SCRIPT_BYTES / 16);
+    assert!(script_bundle("s", &fits, &[]).is_ok());
+}
+
+#[test]
+fn runner_sets_java_global_and_sends_ready_after_evaluate() {
+    let runner = strip_comments(&script("custom/runner.js"));
+    assert!(imports(&runner).contains(&"frida-java-bridge".to_owned()));
+    let body = js_fn_body(&runner, "export function run (path, source) {");
+    let java = body.find("globalThis.Java = Java;").unwrap_or(usize::MAX);
+    let evaluate = body
+        .find("Script.evaluate(path, source);")
+        .unwrap_or(usize::MAX);
+    let ready = body
+        .find("sendReport({ kind: 'ready' });")
+        .unwrap_or(usize::MAX);
+    assert!(java < evaluate && evaluate < ready, "{body}");
+    assert_eq!(runner.matches("kind: 'ready'").count(), 1);
+    // A throw from the script (a syntax error too) is reported as Frida
+    // reports any error, from a timer, and `ready` is not sent.
+    let catch = body.find("} catch (e) {").unwrap_or(usize::MAX);
+    assert!(evaluate < catch && catch < ready, "{body}");
+    let handler = body.get(catch..ready).unwrap_or_default();
+    assert!(handler.contains("setTimeout(() => {"), "{handler}");
+    assert!(handler.contains("throw e;"), "{handler}");
+    assert!(handler.contains("return;"), "{handler}");
+    // runner.js is the only file allowed Script.evaluate.
+    for (name, src) in own_scripts() {
+        if name != "custom/runner.js" {
+            assert!(
+                !src.contains("Script.evaluate") && !src.contains("Script["),
+                "{name} uses Script.evaluate"
+            );
+        }
+    }
+    assert_eq!(runner.matches("Script.evaluate(").count(), 1);
+}
+
+#[test]
+fn runner_rate_caps_console_and_send() {
+    let runner = strip_comments(&script("custom/runner.js"));
+    assert!(runner.contains("const RATE_PER_SECOND = 200;"));
+    // console.* and send() both end in Frida's global `_send`: the cap sits
+    // in front of it, so both share it.
+    assert!(runner.contains("globalThis._send = function (message, data) {"));
+    assert!(runner.contains("if (now < windowStart || now - windowStart >= 1000) {"));
+    assert!(runner.contains("sendReport({ kind: 'dropped', n: count });"));
+    // A script error always passes, so a failure is never dropped.
+    assert!(runner.contains(r#"message.startsWith('{"type":"error"')"#));
+    // Our own events don't go through the cap: common.js keeps Frida's
+    // `_send` from before the runner was evaluated and posts through it.
+    let common = strip_comments(&script("trace/common.js"));
+    assert!(common.contains(
+        "export const rawSend = (typeof globalThis._send === 'function') ? globalThis._send : null;"
+    ));
+    assert!(common.contains("rawSend(JSON.stringify({ type: 'send', payload: payload }), null);"));
+    for f in [
+        "export function sendEvent (event) {",
+        "export function sendReport (event) {",
+    ] {
+        let body = js_fn_body(&common, f);
+        assert!(body.contains("post("), "{f}: {body}");
+        assert!(!body.contains(" send("), "{f}: {body}");
+    }
+    // The runner reads it from common.js, which it imports.
+    assert!(runner.contains("import { rawSend, sendReport } from '../trace/common.js';"));
+}

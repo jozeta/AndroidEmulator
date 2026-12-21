@@ -2,7 +2,10 @@
 //! `frida-server` (`aemu-fs`) and run `frida-inject` (`aemu-fi`), the
 //! argument lists for them, and parsers for what comes back (the health
 //! report, `/proc/net/tcp`, `frida-inject`'s output lines and saved trace
-//! lines). UI-free and I/O-free: the core sends the arguments over adb and
+//! lines). M6 adds custom scripts: [`script_bundle`] packs the user's
+//! source (as a JSON string literal) with our runner, [`parse_script_line`]
+//! reads a script run's output, and the hook templates fill their inputs in
+//! as literals only. UI-free and I/O-free: the core sends the arguments over adb and
 //! hands the output to the parsers here.
 //!
 //! Everything from the device is hostile: every parser is bounded (line and
@@ -18,11 +21,13 @@
 mod bundle;
 mod device;
 mod output;
+mod script;
 mod text;
 mod trace;
 
 pub use bundle::{
-    BRIDGE_VERSION, BypassPart, JsAsset, bypass_bundle, pack, trace_bundle, unpin_bundle,
+    BRIDGE_VERSION, BypassPart, JsAsset, bypass_bundle, pack, script_bundle, trace_bundle,
+    unpin_bundle,
 };
 pub use device::{
     DEVICE_ROOT, INJECT_RUN_SH, INSTALL_CHECK_SH, InjectTarget, InstalledFile, PlanError,
@@ -35,7 +40,12 @@ pub use device::{
     server_stop_args, start_failure, version_dir,
 };
 pub use output::{
-    ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, ScriptEvent, parse_inject_line,
+    ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, OUTPUT_MAX_BYTES, OutputKind,
+    ScriptEvent, ScriptLine, parse_inject_line, parse_script_line,
+};
+pub use script::{
+    EMPTY_TEMPLATE, MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT,
+    MAX_TEMPLATE_PARAMS, ScriptError, java_hook_template, native_hook_template, valid_script_name,
 };
 pub use trace::{
     API_MAX_CHARS, ARG_MAX_CHARS, MAX_ARGS, Preset, TraceEvent, parse_trace_line, trace_line,

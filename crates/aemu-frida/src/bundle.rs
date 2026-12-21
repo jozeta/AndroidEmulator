@@ -12,6 +12,9 @@
 //! the entry point. A trailing `"\n✄\n"` would start a second program, so
 //! there is none.
 
+use crate::script::{
+    MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, ScriptError, js_string, valid_script_name,
+};
 use crate::trace::Preset;
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +224,61 @@ pub fn bypass_bundle(parts: &[BypassPart]) -> String {
     let mut assets = vec![("/bypass/main.js", main.as_str())];
     assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
     pack_sources(&assets, &ALIASES)
+}
+
+const RUNNER: JsAsset = js!("custom/runner.js");
+
+/// A custom script run (M6 decision 3): the user's `source`, named `name`
+/// ([`valid_script_name`]), with the bypass parts `also` (each once, in
+/// [`BypassPart::ALL`] order).
+///
+/// The entry `/custom/main.js` is generated: it imports the chosen parts
+/// (which place their hooks and report as in a bypass run), then
+/// `/custom/runner.js` and `/custom/source.js`, and calls
+/// `run("/user/<name>.js", source)`. `/custom/source.js` is
+/// `export default <JSON string literal>;`: the source is never spliced in
+/// as code, and only the runner hands it to `Script.evaluate`, which runs
+/// it as a strict global script. The name is checked first, then the
+/// source (not blank, at most [`MAX_SCRIPT_BYTES`]), then the package (at
+/// most [`MAX_BUNDLE_BYTES`]).
+pub fn script_bundle(name: &str, source: &str, also: &[BypassPart]) -> Result<String, ScriptError> {
+    if !valid_script_name(name) {
+        return Err(ScriptError::BadName);
+    }
+    if source.trim().is_empty() {
+        return Err(ScriptError::Empty);
+    }
+    if source.len() > MAX_SCRIPT_BYTES {
+        return Err(ScriptError::TooLarge);
+    }
+    let chosen: Vec<BypassPart> = BypassPart::ALL
+        .into_iter()
+        .filter(|p| also.contains(p))
+        .collect();
+    let mut main = String::new();
+    for p in &chosen {
+        main.push_str(&format!("import '..{}';\n", p.asset().path));
+    }
+    main.push_str("import { run } from './runner.js';\n");
+    main.push_str("import source from './source.js';\n");
+    main.push_str(&format!(
+        "run({}, source);\n",
+        js_string(&format!("/user/{name}.js"))
+    ));
+    let literal = format!("export default {};\n", js_string(source));
+    let mut first = vec![COMMON];
+    first.extend(chosen.iter().map(|p| p.asset()));
+    let mut assets = vec![
+        ("/custom/main.js", main.as_str()),
+        (RUNNER.path, RUNNER.source),
+        ("/custom/source.js", literal.as_str()),
+    ];
+    assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
+    let pkg = pack_sources(&assets, &ALIASES);
+    if pkg.len() > MAX_BUNDLE_BYTES {
+        return Err(ScriptError::BundleTooLarge);
+    }
+    Ok(pkg)
 }
 
 /// A trace run hooking `presets` (each once, in [`Preset::ALL`] order). The

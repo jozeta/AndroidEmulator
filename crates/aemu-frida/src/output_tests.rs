@@ -412,6 +412,307 @@ fn random_lines_never_panic() {
         let _ = crate::parse_listening_ports(&line);
         let _ = crate::parse_stop(&line);
         let _ = crate::parse_install_check(&line);
+        match parse_script_line(&line) {
+            ScriptLine::Output { text, .. } => {
+                assert!(text.len() <= OUTPUT_MAX_BYTES, "{}", text.len());
+                assert!(is_plain(&text), "{text:?}");
+            }
+            ScriptLine::Hit { what, host } => {
+                assert!(is_plain(&what) && host.is_none_or(|h| is_plain(&h)));
+            }
+            ScriptLine::Hooks {
+                hooked, missing, ..
+            } => assert!(hooked.iter().chain(&missing).all(|n| is_plain(n))),
+            ScriptLine::Ready | ScriptLine::Dropped(_) => {}
+        }
+    }
+    // Mutations and truncations of real script lines.
+    let real = [
+        send(r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["a"],"missing":["b"]}"#),
+        send(r#"{"aemu":1,"kind":"hit","what":"File.exists","host":"h"}"#),
+        send(r#"{"a":[1,{"b":"cé😀"}],"n":1.5e3}"#),
+        r#"{"type":"error","description":"Error: x","stack":"Error: x\n    at f (/user/s.js:1:2)","fileName":"/user/s.js","lineNumber":1}"#.to_owned(),
+    ];
+    for line in &real {
+        for cut in 0..=line.len() {
+            if let Some(head) = line.get(..cut) {
+                let _ = parse_script_line(head);
+            }
+        }
+        for _ in 0..2_000 {
+            let mut bytes = line.clone().into_bytes();
+            let at = rng.below(bytes.len().max(1));
+            if let Some(b) = bytes.get_mut(at) {
+                *b = u8::try_from(rng.next() % 128).unwrap_or(b'x');
+            }
+            let mutated = String::from_utf8_lossy(&bytes);
+            if let ScriptLine::Output { text, .. } = parse_script_line(&mutated) {
+                assert!(text.len() <= OUTPUT_MAX_BYTES && is_plain(&text));
+            }
+        }
+    }
+}
+
+// ---- Custom script output (decision 5) ----
+
+fn output(kind: OutputKind, text: &str) -> ScriptLine {
+    ScriptLine::Output {
+        kind,
+        text: text.to_owned(),
+    }
+}
+
+#[test]
+fn console_line_is_output() {
+    assert_eq!(
+        parse_script_line("hello world\r\n"),
+        output(OutputKind::Console, "hello world")
+    );
+    assert_eq!(parse_script_line(""), output(OutputKind::Console, ""));
+    // Text that only starts like JSON, JSON that isn't an object, and an
+    // object of another type are console text as they are.
+    for line in [
+        "{not json",
+        "[1,2]",
+        r#"{"type":"log","payload":"x"}"#,
+        "{}",
+    ] {
+        assert_eq!(parse_script_line(line), output(OutputKind::Console, line));
+    }
+    // Control and direction characters are made plain.
+    match parse_script_line("a\u{1b}[31mb\u{202e}c") {
+        ScriptLine::Output {
+            kind: OutputKind::Console,
+            text,
+        } => assert!(is_plain(&text) && text.contains('a') && text.contains('c')),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn send_object_payload_is_compact_json_output() {
+    assert_eq!(
+        parse_script_line(&send(r#"{ "a" : 1, "b" : [1, 2, {"c": null}] }"#)),
+        output(OutputKind::Send, r#"{"a":1,"b":[1,2,{"c":null}]}"#)
+    );
+    assert_eq!(
+        parse_script_line(&send("42")),
+        output(OutputKind::Send, "42")
+    );
+    assert_eq!(
+        parse_script_line(&send("[true, null]")),
+        output(OutputKind::Send, "[true,null]")
+    );
+    // A send without a payload is `null`.
+    assert_eq!(
+        parse_script_line(r#"{"type":"send"}"#),
+        output(OutputKind::Send, "null")
+    );
+    // Strings inside stay escaped JSON, so nothing in them is raw.
+    match parse_script_line(&send(r#"{"k":"a\u001bb\u202ec"}"#)) {
+        ScriptLine::Output {
+            kind: OutputKind::Send,
+            text,
+        } => assert!(is_plain(&text), "{text:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn send_string_payload_is_text() {
+    assert_eq!(
+        parse_script_line(&send(r#""hello there""#)),
+        output(OutputKind::Send, "hello there")
+    );
+    match parse_script_line(&send(r#""a\nb\u001b[31m\u202ec""#)) {
+        ScriptLine::Output {
+            kind: OutputKind::Send,
+            text,
+        } => assert!(
+            is_plain(&text) && text.starts_with('a') && text.ends_with('c'),
+            "{text:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // A lone surrogate doesn't turn the line into console text.
+    assert!(matches!(
+        parse_script_line(&send(r#""x\ud800y""#)),
+        ScriptLine::Output { kind: OutputKind::Send, text } if text.contains('x') && text.contains('y')
+    ));
+}
+
+#[test]
+fn forged_trace_in_script_run_is_output() {
+    // A script run has no trace: a trace event is the script's own text.
+    let trace =
+        r#"{"aemu":1,"kind":"trace","p":"crypto","api":"Cipher.init","args":[],"ret":null,"ts":1}"#;
+    match parse_script_line(&send(trace)) {
+        ScriptLine::Output {
+            kind: OutputKind::Send,
+            text,
+        } => {
+            assert!(text.contains("\"kind\":\"trace\""), "{text}");
+            assert!(text.contains("Cipher.init"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unknown kinds, other versions and malformed events are output too.
+    for payload in [
+        r#"{"aemu":1,"kind":"nope"}"#,
+        r#"{"aemu":2,"kind":"ready"}"#,
+        r#"{"aemu":"1","kind":"ready"}"#,
+        r#"{"aemu":1,"kind":"dropped","n":-1}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"other","hooked":[],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hit"}"#,
+    ] {
+        assert!(
+            matches!(
+                parse_script_line(&send(payload)),
+                ScriptLine::Output {
+                    kind: OutputKind::Send,
+                    ..
+                }
+            ),
+            "{payload}"
+        );
+    }
+}
+
+#[test]
+fn ready_and_dropped_are_events() {
+    assert_eq!(
+        parse_script_line(&send(r#"{"aemu":1,"kind":"ready"}"#)),
+        ScriptLine::Ready
+    );
+    assert_eq!(
+        parse_script_line(&send(r#"{"aemu":1,"kind":"dropped","n":17}"#)),
+        ScriptLine::Dropped(17)
+    );
+    assert_eq!(
+        parse_script_line(&send(
+            r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["a"],"missing":["b","c"]}"#
+        )),
+        ScriptLine::Hooks {
+            part: BypassPart::Root,
+            hooked: vec!["a".into()],
+            missing: vec!["b".into(), "c".into()],
+        }
+    );
+    assert_eq!(
+        parse_script_line(&send(
+            r#"{"aemu":1,"kind":"hit","what":"okhttp3.CertificatePinner.check","host":"example.com"}"#
+        )),
+        ScriptLine::Hit {
+            what: "okhttp3.CertificatePinner.check".into(),
+            host: Some("example.com".into()),
+        }
+    );
+    assert_eq!(
+        parse_script_line(&send(r#"{"aemu":1,"kind":"hit","what":"File.exists"}"#)),
+        ScriptLine::Hit {
+            what: "File.exists".into(),
+            host: None,
+        }
+    );
+}
+
+#[test]
+fn error_has_description_and_first_stack_line() {
+    let line = r#"{"type":"error","description":"ReferenceError: 'x' is not defined","stack":"ReferenceError: 'x' is not defined\n    at <eval> (/user/s.js:3:5)\n    at run (/custom/runner.js:40:3)","fileName":"/user/s.js","lineNumber":3,"columnNumber":5}"#;
+    assert_eq!(
+        parse_script_line(line),
+        output(
+            OutputKind::Error,
+            "ReferenceError: 'x' is not defined at <eval> (/user/s.js:3:5)"
+        )
+    );
+    // A stack without the description line first.
+    let line =
+        r#"{"type":"error","description":"Error: boom","stack":"    at f (/user/s.js:1:1)"}"#;
+    assert_eq!(
+        parse_script_line(line),
+        output(OutputKind::Error, "Error: boom at f (/user/s.js:1:1)")
+    );
+    // No stack: the file and line.
+    let line = r#"{"type":"error","description":"SyntaxError: unexpected token","fileName":"/user/s.js","lineNumber":7}"#;
+    assert_eq!(
+        parse_script_line(line),
+        output(
+            OutputKind::Error,
+            "SyntaxError: unexpected token at /user/s.js:7"
+        )
+    );
+    // Nothing at all.
+    assert_eq!(
+        parse_script_line(r#"{"type":"error"}"#),
+        output(OutputKind::Error, "The script failed")
+    );
+    // Control characters in a stack line are made plain.
+    let line = r#"{"type":"error","description":"E\u001b[2J","stack":"E\n    at \u202ef (x)"}"#;
+    match parse_script_line(line) {
+        ScriptLine::Output {
+            kind: OutputKind::Error,
+            text,
+        } => assert!(is_plain(&text), "{text:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn long_line_is_cut() {
+    assert_eq!(OUTPUT_MAX_BYTES, 4 * 1024);
+    // Under MAX_LINE, so each is parsed and its text cut; the first is
+    // over it and only text.
+    let long = "é".repeat(10_000);
+    for line in [
+        "é".repeat(100_000),
+        long.clone(),
+        send(&format!("\"{long}\"")),
+        send(&format!("[\"{long}\"]")),
+        format!(r#"{{"type":"error","description":"{long}","stack":"x\n at {long}"}}"#),
+        format!(r#"{{"type":"error","description":"e","stack":"e\n at {long}"}}"#),
+    ] {
+        match parse_script_line(&line) {
+            ScriptLine::Output { text, .. } => {
+                assert!(text.len() <= OUTPUT_MAX_BYTES, "{}", text.len());
+                assert!(text.len() >= OUTPUT_MAX_BYTES - 4, "{}", text.len());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A hit's names are cut like a bypass run's.
+    let line = send(&format!(
+        r#"{{"aemu":1,"kind":"hit","what":"{long}","host":"{long}"}}"#
+    ));
+    match parse_script_line(&line) {
+        ScriptLine::Hit { what, host } => {
+            assert!(what.chars().count() <= 200);
+            assert!(host.is_some_and(|h| h.chars().count() <= 253));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn script_line_debug_shows_lengths_only() {
+    let secret = "token=abcdef123456";
+    for line in [
+        output(OutputKind::Console, secret),
+        output(OutputKind::Send, secret),
+        output(OutputKind::Error, secret),
+        ScriptLine::Hit {
+            what: secret.into(),
+            host: Some(secret.into()),
+        },
+        ScriptLine::Hooks {
+            part: BypassPart::Unpin,
+            hooked: vec![secret.into()],
+            missing: vec![],
+        },
+    ] {
+        let d = format!("{line:?}");
+        assert!(!d.contains("abcdef"), "{d}");
+        assert!(d.contains(&secret.len().to_string()), "{d}");
     }
 }
 

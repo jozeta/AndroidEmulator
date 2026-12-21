@@ -70,20 +70,7 @@ pub enum ScriptEvent {
 pub fn parse_inject_line(line: &str) -> InjectLine {
     let line = line.trim_end_matches(['\r', '\n']);
     let log = || InjectLine::Log(plain_bytes(line, LOG_MAX_BYTES));
-    if line.len() > MAX_LINE || !line.starts_with('{') {
-        return log();
-    }
-    // serde_json refuses nesting deeper than 128, so hostile input can't
-    // exhaust the stack.
-    let parsed = serde_json::from_str::<Value>(line).or_else(|e| {
-        // A lone surrogate escape (an app string the script didn't repair)
-        // makes serde_json refuse the whole line: read it with U+FFFD.
-        match repair_lone_surrogates(line) {
-            Some(fixed) => serde_json::from_str::<Value>(&fixed),
-            None => Err(e),
-        }
-    });
-    let Ok(Value::Object(msg)) = parsed else {
+    let Some(msg) = json_object(line) else {
         return log();
     };
     match msg.get("type").and_then(Value::as_str) {
@@ -101,6 +88,184 @@ pub fn parse_inject_line(line: &str) -> InjectLine {
         }
         _ => log(),
     }
+}
+
+/// Longest line of a custom script's output kept, in bytes.
+pub const OUTPUT_MAX_BYTES: usize = 4 * 1024;
+
+/// Where a line of a custom script's output came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    /// `console.*` (and any line `frida-inject` prints as text).
+    Console,
+    /// `send(payload)`: a string payload as it is, anything else as
+    /// compact JSON.
+    Send,
+    /// A script error: its description and first stack line.
+    Error,
+}
+
+/// One line of `frida-inject`'s output in a custom script run (M6
+/// decision 5). Only `ready`, `dropped`, the bypass parts' reports and
+/// `hit` are events; anything else, a forged trace event included, is the
+/// script's output text. Every text is plain and at most
+/// [`OUTPUT_MAX_BYTES`]. `Debug` shows lengths only: a script's output can
+/// hold anything the app holds.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ScriptLine {
+    Output {
+        kind: OutputKind,
+        text: String,
+    },
+    Ready,
+    Dropped(u64),
+    Hooks {
+        part: BypassPart,
+        hooked: Vec<String>,
+        missing: Vec<String>,
+    },
+    Hit {
+        what: String,
+        host: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for ScriptLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lens = |v: &[String]| v.iter().map(String::len).collect::<Vec<_>>();
+        match self {
+            ScriptLine::Output { kind, text } => f
+                .debug_struct("Output")
+                .field("kind", kind)
+                .field("text_len", &text.len())
+                .finish(),
+            ScriptLine::Ready => f.write_str("Ready"),
+            ScriptLine::Dropped(n) => f.debug_tuple("Dropped").field(n).finish(),
+            ScriptLine::Hooks {
+                part,
+                hooked,
+                missing,
+            } => f
+                .debug_struct("Hooks")
+                .field("part", part)
+                .field("hooked_lens", &lens(hooked))
+                .field("missing_lens", &lens(missing))
+                .finish(),
+            ScriptLine::Hit { what, host } => f
+                .debug_struct("Hit")
+                .field("what_len", &what.len())
+                .field("host_len", &host.as_ref().map(String::len))
+                .finish(),
+        }
+    }
+}
+
+/// Reads one output line of a custom script run (a trailing `\r` or `\n`
+/// is ignored). Never panics.
+pub fn parse_script_line(line: &str) -> ScriptLine {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let console = || ScriptLine::Output {
+        kind: OutputKind::Console,
+        text: plain_bytes(line, OUTPUT_MAX_BYTES),
+    };
+    let Some(msg) = json_object(line) else {
+        return console();
+    };
+    match msg.get("type").and_then(Value::as_str) {
+        Some("send") => {
+            let payload = msg.get("payload").unwrap_or(&Value::Null);
+            match event(payload) {
+                Some(ScriptEvent::Ready) => ScriptLine::Ready,
+                Some(ScriptEvent::Dropped(n)) => ScriptLine::Dropped(n),
+                Some(ScriptEvent::HooksReady {
+                    part,
+                    hooked,
+                    missing,
+                }) => ScriptLine::Hooks {
+                    part,
+                    hooked,
+                    missing,
+                },
+                Some(ScriptEvent::Hit { what, host }) => ScriptLine::Hit { what, host },
+                // A script run has no trace: it is the script's text.
+                Some(ScriptEvent::Trace(_)) | None => ScriptLine::Output {
+                    kind: OutputKind::Send,
+                    text: payload_text(payload),
+                },
+            }
+        }
+        Some("error") => ScriptLine::Output {
+            kind: OutputKind::Error,
+            text: error_text(&msg),
+        },
+        _ => console(),
+    }
+}
+
+/// `line` as a JSON object, if it is one within [`MAX_LINE`] (a lone
+/// surrogate escape read as U+FFFD).
+fn json_object(line: &str) -> Option<Map<String, Value>> {
+    if line.len() > MAX_LINE || !line.starts_with('{') {
+        return None;
+    }
+    // serde_json refuses nesting deeper than 128, so hostile input can't
+    // exhaust the stack. A lone surrogate escape (an app string a script
+    // didn't repair) makes serde_json refuse the whole line: it is read
+    // again with U+FFFD.
+    let parsed =
+        serde_json::from_str::<Value>(line).or_else(|e| match repair_lone_surrogates(line) {
+            Some(fixed) => serde_json::from_str::<Value>(&fixed),
+            None => Err(e),
+        });
+    match parsed {
+        Ok(Value::Object(msg)) => Some(msg),
+        _ => None,
+    }
+}
+
+/// A send payload as text: a string as it is, anything else as compact
+/// JSON (strings inside stay escaped), plain and cut.
+fn payload_text(payload: &Value) -> String {
+    match payload {
+        Value::String(s) => plain_bytes(s, OUTPUT_MAX_BYTES),
+        other => plain_bytes(&other.to_string(), OUTPUT_MAX_BYTES),
+    }
+}
+
+/// A Frida error message as one line: the description, then the first
+/// stack frame (`at …`), else the file and line.
+fn error_text(msg: &Map<String, Value>) -> String {
+    let description = msg
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+        .unwrap_or(ERROR_WITHOUT_TEXT);
+    let frame = msg
+        .get("stack")
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("at "))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            let file = msg.get("fileName")?.as_str()?;
+            match msg.get("lineNumber").and_then(Value::as_u64) {
+                Some(n) => Some(format!("at {file}:{n}")),
+                None => Some(format!("at {file}")),
+            }
+        });
+    // Each part is cut first so nothing large is copied.
+    let description = crate::text::cut_bytes(description, OUTPUT_MAX_BYTES);
+    let text = match frame {
+        Some(f) => format!(
+            "{description} {}",
+            crate::text::cut_bytes(&f, OUTPUT_MAX_BYTES)
+        ),
+        None => description.to_owned(),
+    };
+    plain_bytes(&text, OUTPUT_MAX_BYTES)
 }
 
 /// The 4 hex digits of a `\uXXXX` escape starting at byte `at` of `s`.
