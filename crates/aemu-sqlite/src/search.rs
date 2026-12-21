@@ -24,7 +24,7 @@ use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
 
 use crate::edit::RaisedLimits;
-use crate::rows::{MAX_EXACT_NAME, key_cost, key_where, keyed_table, read_key};
+use crate::rows::{MAX_EXACT_NAME, key_cost, key_order, key_where, keyed_table, read_key};
 use crate::schema::{KeyCols, is_virtual_sql, key_columns};
 use crate::{
     Database, Fail, MAX_RESULT_BYTES, MAX_TABLES, ROW_GONE, RowKey, SqlError, like_pattern, lock,
@@ -39,12 +39,30 @@ pub const SEARCH_TOTAL_LIMIT: Duration = Duration::from_secs(60);
 pub const EXCERPT_CHARS: usize = 120;
 /// Characters of the search text.
 pub const MAX_SEARCH_TEXT: usize = 1_000;
+/// Bytes of each cell a search reads (its start); a longer cell is searched
+/// in its first part only, so one match call stays short. Measured
+/// (release): `LIKE` with a 1 000-character needle that almost matches takes
+/// about 63 ms on 64 KiB (180 ms on 256 KiB, 9.7 s on 16 MB).
+pub const SEARCH_CELL_SCAN: usize = 64 << 10;
+/// Bytes on each side of a match the secret check also sees (within the
+/// scanned part), so a secret cut by the excerpt's edge is still found.
+pub const SECRET_CONTEXT: usize = 4 << 10;
+
+/// The caller's secret rule (aemu-core's `has_secret`): whether text holds
+/// something that looks like a secret.
+pub type SecretCheck = fn(&str) -> bool;
 
 /// Columns one statement searches: each adds a term to the `OR` chain,
 /// which the read mode's expression depth limit (100) bounds.
 const COLUMN_CHUNK: usize = 32;
-/// `size_limit` and `dfa_size_limit` of every compiled regex.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// `size_limit` and `dfa_size_limit` of every compiled regex. Measured
+/// (release, random `x`/`y` text of [`SEARCH_CELL_SCAN`] bytes): the slowest
+/// `is_match` this allows, `[xy]{439}[^xy]`, takes about 104 ms per cell,
+/// and the slowest `find` (`(x|y){239}z`, whose lazy DFA gives up) about
+/// 177 ms; `x[xy]{1000}z` is refused. At 1 MiB those shapes took 0.7 s per
+/// 256 KiB, and 44 s per 16 MiB cell. Unicode classes such as `\w` and `\d`
+/// need more; `(?-u)` makes them ASCII-only and small.
+const REGEX_SIZE_LIMIT: usize = 32 << 10;
 /// Bytes of a `regexp` pattern: the longest search text in UTF-8 and the
 /// `(?i)` in front of it.
 const MAX_PATTERN_BYTES: usize = 4 * MAX_SEARCH_TEXT + 4;
@@ -82,11 +100,18 @@ impl fmt::Debug for SearchSpec {
 /// One match. `Debug` shows lengths only.
 #[derive(Clone, PartialEq)]
 pub struct DbHit {
+    /// The table's exact name (untrusted): name the table by it, never show
+    /// it; [`DbHit::table_shown`] is the form to show.
     pub table: String,
+    /// The row's key: select the row by it after a jump.
     pub key: RowKey,
+    /// The column's exact name (untrusted): name the column by it, never
+    /// show it; [`DbHit::column_shown`] is the form to show.
     pub column: String,
     pub excerpt: String,
     pub at: Range<usize>,
+    /// The secret check found a secret around the match.
+    pub secret: bool,
 }
 
 impl DbHit {
@@ -144,20 +169,45 @@ enum Mode {
 }
 
 impl Mode {
-    /// The condition that `col` (a quoted name) holds a match for `?1`.
+    /// The condition that the scanned part of `col` (a quoted name) holds a
+    /// match for `?1`.
     fn condition(self, col: &str) -> String {
+        let part = scanned(col);
         let matches = match self {
-            Mode::Like => format!("{col} LIKE ?1 ESCAPE '\\'"),
-            Mode::Exact => format!("instr({col}, ?1) > 0"),
-            Mode::Regex => format!("{col} REGEXP ?1"),
+            Mode::Like => format!("{part} LIKE ?1 ESCAPE '\\'"),
+            Mode::Exact => format!("instr({part}, ?1) > 0"),
+            Mode::Regex => format!("{part} REGEXP ?1"),
         };
         format!("(typeof({col}) = 'text' AND {matches})")
     }
 }
 
+/// The part of `col` (a quoted name) a search reads: its first
+/// [`SEARCH_CELL_SCAN`] bytes as stored, as text.
+fn scanned(col: &str) -> String {
+    format!("CAST(substr(CAST({col} AS BLOB), 1, {SEARCH_CELL_SCAN}) AS TEXT)")
+}
+
+/// The condition that `col` is text longer than the scanned part (its
+/// length is read without loading it).
+fn longer_than_scanned(col: &str) -> String {
+    format!("(typeof({col}) = 'text' AND octet_length({col}) > {SEARCH_CELL_SCAN})")
+}
+
+/// The note for a table whose long cells were searched in part.
+fn long_cells_note() -> String {
+    format!(
+        "Long cells were searched in their first {} KiB",
+        SEARCH_CELL_SCAN >> 10
+    )
+}
+
 /// Finds the match in a value the SQL found, for its excerpt.
 enum Finder {
     Exact(String),
+    /// The needle with ASCII letters lowercased: SQLite's LIKE folds ASCII
+    /// letters only, and so does this (lowercasing keeps every byte offset).
+    AsciiFolded(String),
     Pattern(Regex),
 }
 
@@ -165,6 +215,10 @@ impl Finder {
     fn find(&self, text: &str) -> Option<Range<usize>> {
         match self {
             Finder::Exact(needle) => text.find(needle.as_str()).map(|i| i..i + needle.len()),
+            Finder::AsciiFolded(needle) => text
+                .to_ascii_lowercase()
+                .find(needle.as_str())
+                .map(|i| i..i + needle.len()),
             Finder::Pattern(re) => re.find(text).map(|m| m.range()),
         }
     }
@@ -206,25 +260,10 @@ impl Plan {
                 finder: Finder::Exact(text.clone()),
             });
         }
-        // SQLite's LIKE folds ASCII letters only; so does this pattern.
-        let mut folded = String::with_capacity(text.len() * 4);
-        for c in text.chars() {
-            if c.is_ascii_alphabetic() {
-                folded.push('[');
-                folded.push(c.to_ascii_lowercase());
-                folded.push(c.to_ascii_uppercase());
-                folded.push(']');
-            } else {
-                folded.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
-            }
-        }
-        let re = sized(&folded)
-            .build()
-            .map_err(|e| SqlError::Other(regex_message(&e)))?;
         Ok(Plan {
             mode: Mode::Like,
             param: like_pattern(text),
-            finder: Finder::Pattern(re),
+            finder: Finder::AsciiFolded(text.to_ascii_lowercase()),
         })
     }
 }
@@ -248,7 +287,9 @@ fn compile_regex(pattern: &str) -> Result<Regex, String> {
 /// A regex error as one plain line.
 fn regex_message(e: &regex::Error) -> String {
     match e {
-        regex::Error::CompiledTooBig(_) => "The regular expression is too complex.".into(),
+        regex::Error::CompiledTooBig(_) => "The regular expression is too complex: use a \
+            smaller count, a narrower class, or (?-u) for ASCII-only classes such as \\w."
+            .into(),
         regex::Error::Syntax(text) => {
             let detail = text
                 .lines()
@@ -304,12 +345,40 @@ pub(crate) fn register_regexp(conn: &Connection) -> rusqlite::Result<()> {
 
 /// How one table's scan ended.
 enum Scan {
-    /// Every row read; `keyless` when a matching row had no usable key.
+    /// Every row read; `keyless` when a matching row had no usable key,
+    /// `long` when a text cell was longer than the scanned part.
     Done {
         keyless: bool,
+        long: bool,
     },
     Capped,
     Stopped,
+}
+
+/// What one table's scan works with.
+struct ScanCtx<'a> {
+    plan: &'a Plan,
+    stop: &'a AtomicBool,
+    secret: SecretCheck,
+    /// When the statement's time limit ends, for the work done in Rust.
+    deadline: Instant,
+}
+
+/// Checks the time limit every `FINE_PROGRESS_STEPS` opcodes while it
+/// lives (each match call is one opcode), then goes back to the usual.
+struct FinerProgress<'a>(&'a Database);
+
+impl<'a> FinerProgress<'a> {
+    fn start(db: &'a Database) -> Self {
+        db.set_fine_progress(true);
+        FinerProgress(db)
+    }
+}
+
+impl Drop for FinerProgress<'_> {
+    fn drop(&mut self) {
+        self.0.set_fine_progress(false);
+    }
 }
 
 impl Database {
@@ -317,20 +386,38 @@ impl Database {
     /// `spec`. Only an empty or too-long text or an invalid regex is an
     /// error; `stop`, the total time limit and the hit cap end the search
     /// with `Ok` and the hits so far. A table that fails or takes longer than
-    /// the query limit is listed in `skipped` and the search goes on.
-    pub fn search(&self, spec: &SearchSpec, stop: &AtomicBool) -> Result<SearchOutcome, SqlError> {
+    /// the query limit is listed in `skipped` and the search goes on. Each
+    /// cell is searched in its first [`SEARCH_CELL_SCAN`] bytes, and
+    /// `secret` is asked about the match and [`SECRET_CONTEXT`] bytes on
+    /// each side of it.
+    pub fn search(
+        &self,
+        spec: &SearchSpec,
+        stop: &AtomicBool,
+        secret: SecretCheck,
+    ) -> Result<SearchOutcome, SqlError> {
         let plan = Plan::new(spec)?;
+        let mut out = self.search_tables(&plan, stop, secret);
+        // A stop that landed between statements, after the last row read.
+        if stop.load(Ordering::SeqCst) {
+            out.stopped = true;
+        }
+        Ok(out)
+    }
+
+    fn search_tables(&self, plan: &Plan, stop: &AtomicBool, secret: SecretCheck) -> SearchOutcome {
+        let _finer = FinerProgress::start(self);
         let started = Instant::now();
         let mut out = SearchOutcome::default();
         let Some((limit, total)) = self.search_step(started) else {
             out.timed_out = true;
-            return Ok(out);
+            return out;
         };
         let tables = match self.run_for(limit, false, |conn| Ok(searched_tables(conn)?)) {
             Ok(tables) => tables,
             Err(e) => {
                 note_failure(&mut out, "", e, total, stop);
-                return Ok(out);
+                return out;
             }
         };
         let mut bytes = 0usize;
@@ -364,16 +451,23 @@ impl Database {
                 out.timed_out = true;
                 break;
             };
+            let ctx = ScanCtx {
+                plan,
+                stop,
+                secret,
+                deadline: Instant::now() + limit,
+            };
             let scanned = self.run_for(limit, true, |conn| {
-                scan_table(
-                    conn, &raw, &key, &columns, &plan, stop, &mut out, &mut bytes,
-                )
+                scan_table(conn, &raw, &key, &columns, &ctx, &mut out, &mut bytes)
             });
             match scanned {
-                Ok(Scan::Done { keyless }) => {
+                Ok(Scan::Done { keyless, long }) => {
                     out.tables_searched += 1;
                     if keyless {
                         out.skipped.push((plain_name(&raw), SOME_KEYLESS.into()));
+                    }
+                    if long {
+                        out.skipped.push((plain_name(&raw), long_cells_note()));
                     }
                 }
                 Ok(Scan::Capped) => {
@@ -391,7 +485,7 @@ impl Database {
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     /// The offset of the row `key` in `table` (an exact name) in key order,
@@ -401,14 +495,8 @@ impl Database {
         let (exists, before, params) = self.run(false, |conn| {
             let (raw, cols) = keyed_table(conn, table)?;
             let (condition, params) = key_where(&cols, key, 1)?;
-            let names = cols.sql_names();
-            let before = match names.as_slice() {
-                [one] => format!("{one} < ?1"),
-                _ => {
-                    let marks: Vec<String> = (1..=names.len()).map(|i| format!("?{i}")).collect();
-                    format!("({}) < ({})", names.join(", "), marks.join(", "))
-                }
-            };
+            // The order `rows` lists an unsorted table in.
+            let before = key_order(&cols).before;
             let t = quote_ident(&raw);
             Ok((
                 format!("SELECT EXISTS (SELECT 1 FROM main.{t} WHERE {condition})"),
@@ -431,7 +519,8 @@ impl Database {
     /// what is left of the total when that is less) and whether the total
     /// is the one that binds; `None` once the total is used up.
     fn search_step(&self, started: Instant) -> Option<(Duration, bool)> {
-        let left = SEARCH_TOTAL_LIMIT
+        let left = self
+            .search_total
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())?;
         Some((left.min(self.timeout), left <= self.timeout))
@@ -465,11 +554,12 @@ fn note_failure(
 }
 
 /// The main database's tables by name (at most [`MAX_TABLES`]) and whether
-/// each is virtual. A name that isn't valid UTF-8 can't be named back, so
-/// it is left out, as `raw_tables` does.
+/// each is virtual (no b-tree of its own: `rootpage` 0, whatever its SQL
+/// starts with). A name that isn't valid UTF-8 can't be named back, so it
+/// is left out, as `raw_tables` does.
 fn searched_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
     let mut stmt = conn.prepare(
-        "SELECT name, substr(sql, 1, 200) FROM main.sqlite_master
+        "SELECT name, substr(sql, 1, 200), rootpage = 0 FROM main.sqlite_master
          WHERE type = 'table' AND typeof(name) = 'text' ORDER BY name LIMIT ?1",
     )?;
     let mut rows = stmt.query([MAX_TABLES as i64])?;
@@ -481,10 +571,12 @@ fn searched_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
         let Ok(name) = std::str::from_utf8(name) else {
             continue;
         };
-        let is_virtual = match row.get_ref(1)? {
-            ValueRef::Text(sql) => is_virtual_sql(&String::from_utf8_lossy(sql)),
-            _ => false,
-        };
+        let no_root = row.get::<_, Option<bool>>(2)?.unwrap_or(false);
+        let is_virtual = no_root
+            || match row.get_ref(1)? {
+                ValueRef::Text(sql) => is_virtual_sql(&String::from_utf8_lossy(sql)),
+                _ => false,
+            };
         out.push((name.to_string(), is_virtual));
     }
     Ok(out)
@@ -514,17 +606,18 @@ fn table_shape(conn: &Connection, raw: &str) -> Result<Option<(KeyCols, Vec<Stri
 /// Searches one table, [`COLUMN_CHUNK`] columns per statement, adding its
 /// hits to `out`; `bytes` counts what the hits hold toward
 /// [`MAX_RESULT_BYTES`].
-#[allow(clippy::too_many_arguments)]
+/// Each cell is matched on its scanned part only (in SQL and for the
+/// excerpt), so one match call stays short whatever the cell holds.
 fn scan_table(
     conn: &Connection,
     raw: &str,
     key: &KeyCols,
     columns: &[String],
-    plan: &Plan,
-    stop: &AtomicBool,
+    ctx: &ScanCtx<'_>,
     out: &mut SearchOutcome,
     bytes: &mut usize,
 ) -> Result<Scan, Fail> {
+    let plan = ctx.plan;
     // The longest search text's escaped LIKE pattern is over the read
     // mode's 1 000 bytes.
     let _raised = (plan.mode == Mode::Like).then(|| {
@@ -537,43 +630,65 @@ fn scan_table(
     let width = key.width();
     let table = quote_ident(raw);
     let mut keyless = false;
+    let mut long = false;
     for chunk in columns.chunks(COLUMN_CHUNK) {
+        // A stop that lands between two statements reaches no row.
+        if ctx.stop.load(Ordering::SeqCst) {
+            return Ok(Scan::Stopped);
+        }
         let quoted: Vec<String> = chunk.iter().map(|c| quote_ident(c)).collect();
         let conditions: Vec<String> = quoted.iter().map(|c| plan.mode.condition(c)).collect();
+        let longs: Vec<String> = quoted.iter().map(|c| longer_than_scanned(c)).collect();
         let picks: Vec<String> = quoted
             .iter()
             .zip(&conditions)
-            .map(|(c, condition)| format!("CASE WHEN {condition} THEN {c} END"))
+            .map(|(c, condition)| format!("CASE WHEN {condition} THEN {} END", scanned(c)))
             .collect();
+        // No WHERE: each cell's condition runs once, in its pick, and Rust
+        // skips the rows where no pick holds text.
         let sql = format!(
-            "SELECT {keys}, {} FROM main.{table} WHERE {}",
-            picks.join(", "),
-            conditions.join(" OR ")
+            "SELECT {keys}, ({}), {} FROM main.{table}",
+            longs.join(" OR "),
+            picks.join(", ")
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([&plan.param])?;
         while let Some(row) = rows.next()? {
-            if stop.load(Ordering::Relaxed) {
+            if ctx.stop.load(Ordering::Relaxed) {
                 return Ok(Scan::Stopped);
+            }
+            long |= row.get::<_, Option<bool>>(width)?.unwrap_or(false);
+            let first = width + 1;
+            let mut matched = false;
+            for i in 0..chunk.len() {
+                matched |= matches!(row.get_ref(first + i)?, ValueRef::Text(_));
+            }
+            if !matched {
+                continue;
             }
             let Some(row_key) = read_key(row, 0, key)? else {
                 keyless = true;
                 continue;
             };
             for (i, column) in chunk.iter().enumerate() {
-                let ValueRef::Text(value) = row.get_ref(width + i)? else {
+                let ValueRef::Text(value) = row.get_ref(first + i)? else {
                     continue;
                 };
                 if out.hits.len() >= MAX_DB_HITS || *bytes > MAX_RESULT_BYTES {
                     return Ok(Scan::Capped);
                 }
-                let (excerpt, at) = excerpt(value, &plan.finder);
+                // The excerpt's find runs in Rust, outside SQLite's limit.
+                if Instant::now() >= ctx.deadline {
+                    return Err(Fail::Own(SqlError::Timeout));
+                }
+                let (excerpt, at, secret) = excerpt(value, &plan.finder, ctx.secret);
                 let hit = DbHit {
                     table: raw.to_string(),
                     key: row_key.clone(),
                     column: column.clone(),
                     excerpt,
                     at,
+                    secret,
                 };
                 *bytes += std::mem::size_of::<DbHit>()
                     + hit.table.len()
@@ -584,15 +699,26 @@ fn scan_table(
             }
         }
     }
-    Ok(Scan::Done { keyless })
+    Ok(Scan::Done { keyless, long })
 }
 
 /// At most [`EXCERPT_CHARS`] characters of `value` around the first match
-/// `finder` sees (the start when it sees none), made plain on one line, and
-/// the match's character range in it.
-fn excerpt(value: &[u8], finder: &Finder) -> (String, Range<usize>) {
+/// `finder` sees (the start when it sees none), made plain on one line, the
+/// match's character range in it, and whether `secret` sees a secret in the
+/// match with [`SECRET_CONTEXT`] bytes on each side (so a secret the
+/// excerpt's edge cuts still counts).
+fn excerpt(value: &[u8], finder: &Finder, secret: SecretCheck) -> (String, Range<usize>, bool) {
     let text = String::from_utf8_lossy(value);
     let found = finder.find(&text).unwrap_or(0..0);
+    let mut lo = found.start.saturating_sub(SECRET_CONTEXT);
+    while !text.is_char_boundary(lo) {
+        lo -= 1;
+    }
+    let mut hi = found.end.saturating_add(SECRET_CONTEXT).min(text.len());
+    while !text.is_char_boundary(hi) {
+        hi += 1;
+    }
+    let is_secret = secret(text.get(lo..hi).unwrap_or(""));
     let (start, end) = window(&text, &found);
     let mut out = String::new();
     let mut shown = 0usize;
@@ -612,7 +738,7 @@ fn excerpt(value: &[u8], finder: &Finder) -> (String, Range<usize>) {
     }
     let at_start = at_start.unwrap_or(shown);
     let at_end = at_end.unwrap_or(shown).max(at_start);
-    (out, at_start..at_end)
+    (out, at_start..at_end, is_secret)
 }
 
 /// The byte range of the excerpt around `found`: the match (cut to
@@ -667,6 +793,10 @@ mod tests {
         path
     }
 
+    fn no_secret(_: &str) -> bool {
+        false
+    }
+
     fn spec(text: &str) -> SearchSpec {
         SearchSpec {
             text: text.into(),
@@ -676,7 +806,7 @@ mod tests {
     }
 
     fn run(db: &Database, spec: &SearchSpec) -> SearchOutcome {
-        db.search(spec, &AtomicBool::new(false)).unwrap()
+        db.search(spec, &AtomicBool::new(false), no_secret).unwrap()
     }
 
     /// The hit's excerpt characters `at` covers.
@@ -817,19 +947,30 @@ mod tests {
         let db = Database::open(&path).unwrap();
         let mut s = spec("(unclosed");
         s.regex = true;
-        let err = db.search(&s, &AtomicBool::new(false)).unwrap_err();
+        let err = db
+            .search(&s, &AtomicBool::new(false), no_secret)
+            .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("regular expression"), "{message}");
         assert!(!message.contains('\n'), "{message}");
         // A pattern too big to compile is refused too.
         s.text = "\\w{200}\\w{200}\\w{200}".into();
-        assert!(db.search(&s, &AtomicBool::new(false)).is_err());
+        assert!(db.search(&s, &AtomicBool::new(false), no_secret).is_err());
         // Empty and too-long texts are errors.
-        assert!(db.search(&spec(""), &AtomicBool::new(false)).is_err());
+        assert!(
+            db.search(&spec(""), &AtomicBool::new(false), no_secret)
+                .is_err()
+        );
         let long = "x".repeat(MAX_SEARCH_TEXT + 1);
-        assert!(db.search(&spec(&long), &AtomicBool::new(false)).is_err());
+        assert!(
+            db.search(&spec(&long), &AtomicBool::new(false), no_secret)
+                .is_err()
+        );
         let longest = "é".repeat(MAX_SEARCH_TEXT);
-        assert!(db.search(&spec(&longest), &AtomicBool::new(false)).is_ok());
+        assert!(
+            db.search(&spec(&longest), &AtomicBool::new(false), no_secret)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -913,6 +1054,7 @@ mod tests {
             column: "secret_column".into(),
             excerpt: "secret excerpt".into(),
             at: 0..6,
+            secret: true,
         };
         let shown = format!("{hit:?} {:?}", spec("secret text"));
         assert!(!shown.contains("secret"), "{shown}");
@@ -927,7 +1069,9 @@ mod tests {
             "CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('hit');",
         );
         let db = Database::open(&path).unwrap();
-        let out = db.search(&spec("hit"), &AtomicBool::new(true)).unwrap();
+        let out = db
+            .search(&spec("hit"), &AtomicBool::new(true), no_secret)
+            .unwrap();
         assert!(out.stopped);
         assert!(out.hits.is_empty());
     }
@@ -975,5 +1119,218 @@ mod tests {
             crate::SqlValue::Int(1),
         ]);
         assert_eq!(db.locate("k", &key).unwrap(), 2);
+    }
+
+    /// `locate`'s offset, paged the way the view pages it, lands on `key`.
+    fn assert_jump(db: &Database, table: &str, key: &RowKey) {
+        let offset = db.locate(table, key).unwrap();
+        let page = db
+            .rows(&crate::RowsQuery {
+                table: table.into(),
+                order: None,
+                filters: Vec::new(),
+                offset: offset / 2 * 2,
+                limit: 2,
+            })
+            .unwrap();
+        let i = usize::try_from(offset % 2).unwrap();
+        assert_eq!(page.keys[i].as_ref(), Some(key), "offset {offset}");
+    }
+
+    #[test]
+    fn jump_lands_on_hit_with_desc_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE k(a TEXT PRIMARY KEY DESC, b TEXT) WITHOUT ROWID;
+             INSERT INTO k VALUES ('a', 'x1'), ('b', 'x2'), ('c', 'hit'), ('d', 'x3');
+             CREATE TABLE n(a TEXT COLLATE NOCASE PRIMARY KEY, b TEXT) WITHOUT ROWID;
+             INSERT INTO n VALUES ('B', 'x'), ('a', 'x'), ('C', 'hit'), ('d', 'x');",
+        );
+        let db = Database::open(&path).unwrap();
+        let out = run(&db, &spec("hit"));
+        assert_eq!(out.hits.len(), 2, "{:?}", out.hits);
+        for hit in &out.hits {
+            assert_jump(&db, &hit.table, &hit.key);
+        }
+        for (table, keys) in [("k", ["a", "b", "c", "d"]), ("n", ["B", "a", "C", "d"])] {
+            for k in keys {
+                let key = RowKey::Pk(vec![crate::SqlValue::Text(k.into())]);
+                assert_jump(&db, table, &key);
+            }
+        }
+    }
+
+    #[test]
+    fn jump_lands_on_hit_with_planted_stat1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(_id INTEGER PRIMARY KEY, name TEXT);
+             CREATE INDEX i ON t(name);
+             INSERT INTO t VALUES (1, 'zeta hit'), (2, 'alpha'), (3, 'beta'), (4, 'mid');
+             ANALYZE;
+             DELETE FROM sqlite_stat1;
+             INSERT INTO sqlite_stat1 VALUES ('t', 'i', '4 1 sz=2');",
+        );
+        let db = Database::open(&path).unwrap();
+        let out = run(&db, &spec("hit"));
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].key, RowKey::Rowid(1));
+        for id in 1..=4 {
+            assert_jump(&db, "t", &RowKey::Rowid(id));
+        }
+    }
+
+    /// Random `x`/`y` text: the haystack that makes a counted class slow.
+    fn xy_text(n: usize) -> String {
+        let mut state: u64 = 1;
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                if state >> 63 == 1 { 'x' } else { 'y' }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn worst_case_cell_call_is_quick() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE r(c TEXT); CREATE TABLE l(c TEXT);",
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // Cells four times the scan cap: only the first part is searched.
+        conn.execute("INSERT INTO r VALUES (?1)", [xy_text(4 * SEARCH_CELL_SCAN)])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO l VALUES (?1)",
+            ["a".repeat(4 * SEARCH_CELL_SCAN)],
+        )
+        .unwrap();
+        drop(conn);
+        let db = Database::open(&path).unwrap();
+        // Release runs take about 100 ms (LIKE about 65); tests build this crate with less
+        // optimisation (SQLite and regex are optimised either way).
+        let bound = if cfg!(debug_assertions) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
+        };
+        let mut regex = spec("[xy]{430}[^xy]");
+        regex.regex = true;
+        regex.case = true;
+        let like = spec(&format!("{}b", "a".repeat(MAX_SEARCH_TEXT - 1)));
+        let note = format!(
+            "Long cells were searched in their first {} KiB",
+            SEARCH_CELL_SCAN >> 10
+        );
+        for s in [regex, like] {
+            let start = Instant::now();
+            let out = run(&db, &s);
+            let took = start.elapsed();
+            eprintln!("worst case search took {took:?}");
+            assert!(took < bound, "{took:?}");
+            assert!(out.hits.is_empty());
+            assert!(
+                out.skipped.iter().any(|(_, why)| *why == note),
+                "{:?}",
+                out.skipped
+            );
+        }
+        // A counted class past the size limit is refused, in one plain line.
+        let mut big = spec("x[xy]{1000}z");
+        big.regex = true;
+        let err = db
+            .search(&big, &AtomicBool::new(false), no_secret)
+            .unwrap_err();
+        assert!(!err.to_string().contains('\n'), "{err}");
+    }
+
+    #[test]
+    fn common_patterns_still_compile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('x');",
+        );
+        let db = Database::open(&path).unwrap();
+        for p in [
+            "password\\s*=\\s*\\S+",
+            "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
+            "eyJ[A-Za-z0-9_-]{10,}",
+            "(?-u)\\d{3}-\\d{4}",
+            "https?://[^\\s\"']+",
+            "(?-u)\\w{50}",
+        ] {
+            let mut s = spec(p);
+            s.regex = true;
+            let got = db.search(&s, &AtomicBool::new(false), no_secret);
+            assert!(got.is_ok(), "{p}: {got:?}");
+        }
+        // Unicode classes are too big under the limit; the message says how
+        // to make them ASCII-only.
+        let mut unicode = spec("\\w+@\\w+");
+        unicode.regex = true;
+        let err = db
+            .search(&unicode, &AtomicBool::new(false), no_secret)
+            .unwrap_err();
+        assert!(err.to_string().contains("(?-u)"), "{err}");
+    }
+
+    #[test]
+    fn secret_crossing_excerpt_edge_is_flagged() {
+        fn fake(text: &str) -> bool {
+            text.contains("ghp_FAKETOKEN0123456789")
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a TEXT);");
+        // The match is at 5 000 and the excerpt starts at 4 943, so a token
+        // starting 10 characters before that is cut by the excerpt's edge.
+        let token = "ghp_FAKETOKEN0123456789"; // secret-scan:allow
+        let mut value: Vec<char> = vec!['x'; 10_000];
+        for (i, c) in token.chars().enumerate() {
+            value[4_933 + i] = c;
+        }
+        for (i, c) in "needle".chars().enumerate() {
+            value[5_000 + i] = c;
+        }
+        let flagged: String = value.into_iter().collect();
+        let plain = format!("{}needle", "x".repeat(200));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("INSERT INTO t VALUES (?1), (?2)", [&flagged, &plain])
+            .unwrap();
+        drop(conn);
+        let db = Database::open(&path).unwrap();
+        let out = db
+            .search(&spec("needle"), &AtomicBool::new(false), fake)
+            .unwrap();
+        assert_eq!(out.hits.len(), 2);
+        assert!(!out.hits[0].excerpt.contains(token));
+        assert!(out.hits[0].excerpt.contains("0123456789"));
+        assert!(out.hits[0].secret);
+        assert!(!out.hits[1].secret);
+    }
+
+    static LATE_STOP: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn a_stop_after_the_last_row_still_says_stopped() {
+        fn stop_now(_: &str) -> bool {
+            LATE_STOP.store(true, Ordering::SeqCst);
+            false
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('hit');",
+        );
+        let db = Database::open(&path).unwrap();
+        let out = db.search(&spec("hit"), &LATE_STOP, stop_now).unwrap();
+        assert_eq!(out.hits.len(), 1);
+        assert!(out.stopped);
     }
 }

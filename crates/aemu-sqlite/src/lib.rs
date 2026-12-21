@@ -38,8 +38,8 @@ pub use schema::{
     TableStructure, android_only, android_only_query,
 };
 pub use search::{
-    DbHit, EXCERPT_CHARS, MAX_DB_HITS, MAX_SEARCH_TEXT, SEARCH_TOTAL_LIMIT, SearchOutcome,
-    SearchSpec,
+    DbHit, EXCERPT_CHARS, MAX_DB_HITS, MAX_SEARCH_TEXT, SEARCH_CELL_SCAN, SEARCH_TOTAL_LIMIT,
+    SECRET_CONTEXT, SearchOutcome, SearchSpec, SecretCheck,
 };
 pub use worker::{DbReply, DbRequest, DbResponse, DbWorker, EditPaths};
 
@@ -126,6 +126,12 @@ const MAX_NAME: usize = 256;
 const MAX_MESSAGE: usize = 200;
 /// Virtual machine steps between two checks of the time limit.
 const PROGRESS_STEPS: i32 = 1_000;
+/// Opcodes between progress calls. Each call counts; the time limit is
+/// checked on every [`PROGRESS_STEPS`]th opcode or so, and on every call
+/// while a search runs (each match call there is one opcode, so this bounds
+/// how many run past the limit).
+pub(crate) const FINE_PROGRESS_STEPS: i32 = 16;
+const COARSE_EVERY: u32 = (PROGRESS_STEPS / FINE_PROGRESS_STEPS) as u32;
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Functions refused even in plain `SELECT`s: loading code, the FTS3
@@ -216,6 +222,10 @@ struct Guard {
     timed_out: AtomicBool,
     /// Why the edit authorizer refused the running call, for its message.
     refusal: Mutex<Option<&'static str>>,
+    /// Check the time limit on every progress call (a search runs).
+    fine: AtomicBool,
+    /// Progress calls so far, for the coarse check.
+    ticks: std::sync::atomic::AtomicU32,
 }
 
 impl Guard {
@@ -284,6 +294,8 @@ pub struct Database {
     path: PathBuf,
     /// Set by [`DbWorker::cancel`] to end a running search.
     pub(crate) search_stop: Arc<AtomicBool>,
+    /// A search's total time limit ([`SEARCH_TOTAL_LIMIT`]; tests shorten it).
+    pub(crate) search_total: Duration,
 }
 
 impl Database {
@@ -374,6 +386,8 @@ impl Database {
             deadline: AtomicU64::new(0),
             timed_out: AtomicBool::new(false),
             refusal: Mutex::new(None),
+            fine: AtomicBool::new(false),
+            ticks: std::sync::atomic::AtomicU32::new(0),
         });
         let g = Arc::clone(&guard);
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -391,8 +405,22 @@ impl Database {
         }))
         .map_err(open_err)?;
         let g = Arc::clone(&guard);
-        conn.progress_handler(PROGRESS_STEPS, Some(move || g.past_deadline()))
-            .map_err(open_err)?;
+        conn.progress_handler(
+            FINE_PROGRESS_STEPS,
+            Some(move || {
+                let coarse = !g.fine.load(Ordering::Relaxed);
+                if coarse
+                    && !g
+                        .ticks
+                        .fetch_add(1, Ordering::Relaxed)
+                        .is_multiple_of(COARSE_EVERY)
+                {
+                    return false;
+                }
+                g.past_deadline()
+            }),
+        )
+        .map_err(open_err)?;
         let db = Database {
             conn,
             guard,
@@ -400,6 +428,7 @@ impl Database {
             mode,
             path: path.to_path_buf(),
             search_stop: Arc::new(AtomicBool::new(false)),
+            search_total: SEARCH_TOTAL_LIMIT,
         };
         let opened = db.run(false, |conn| {
             let mode_pragmas: &[&str] = if edit {
@@ -608,6 +637,12 @@ impl Database {
             }
             collect(&mut stmt, [], MAX_QUERY_ROWS)
         })
+    }
+
+    /// Checks the time limit every [`FINE_PROGRESS_STEPS`] opcodes while
+    /// `on` (a search), else about every [`PROGRESS_STEPS`].
+    pub(crate) fn set_fine_progress(&self, on: bool) {
+        self.guard.fine.store(on, Ordering::Relaxed);
     }
 
     /// Stops the running statement from another thread.

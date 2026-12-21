@@ -418,6 +418,32 @@ pub(crate) fn key_where(
     }
 }
 
+/// A table's key order: the `ORDER BY` terms an unsorted page lists rows
+/// in (and a sorted one breaks ties by), and the condition, on parameters
+/// `?1..`, that holds for exactly the rows before a key in that order. Both
+/// compare by the key columns' own collations, so [`Database::locate`]'s
+/// count and the page agree whatever the planner picks (a DESC key, a
+/// covering index steered by planted statistics).
+pub(crate) struct KeyOrder {
+    pub(crate) order_by: String,
+    pub(crate) before: String,
+}
+
+pub(crate) fn key_order(cols: &KeyCols) -> KeyOrder {
+    let names = cols.sql_names();
+    let before = match names.as_slice() {
+        [one] => format!("{one} < ?1"),
+        _ => {
+            let marks: Vec<String> = (1..=names.len()).map(|i| format!("?{i}")).collect();
+            format!("({}) < ({})", names.join(", "), marks.join(", "))
+        }
+    };
+    KeyOrder {
+        order_by: names.join(", "),
+        before,
+    }
+}
+
 /// The page's SQL, its parameters and the key columns it selects.
 fn rows_sql(
     conn: &Connection,
@@ -465,14 +491,19 @@ fn rows_sql(
         sql.push_str(" WHERE ");
         sql.push_str(&conditions.join(" AND "));
     }
+    let order_by = key.as_ref().map(|k| key_order(k).order_by);
     if let Some((column, desc)) = &q.order {
         let column = quote_ident(&find_column(conn, &raw, column)?);
         let dir = if *desc { "DESC" } else { "ASC" };
         sql.push_str(&format!(" ORDER BY {column} {dir}"));
-        for name in &key_names {
+        if let Some(order_by) = &order_by {
             sql.push_str(", ");
-            sql.push_str(name);
+            sql.push_str(order_by);
         }
+    } else if let Some(order_by) = &order_by {
+        // Unsorted pages follow the key, never the planner's scan order.
+        sql.push_str(" ORDER BY ");
+        sql.push_str(order_by);
     }
     let limit = i64::from(q.limit.min(MAX_PAGE_ROWS));
     let offset = i64::try_from(q.offset).unwrap_or(i64::MAX);

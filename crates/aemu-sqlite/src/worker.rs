@@ -12,7 +12,7 @@ use rusqlite::InterruptHandle;
 use crate::{
     Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT, QUERY_TIMEOUT,
     QueryResult, RowKey, RowsPage, RowsQuery, SEARCH_TOTAL_LIMIT, SchemaObject, SearchOutcome,
-    SearchSpec, SqlError, SqlOutcome, TableInfo, TableStructure,
+    SearchSpec, SecretCheck, SqlError, SqlOutcome, TableInfo, TableStructure,
 };
 
 /// The files of an edit copy: the working database, the pristine baseline
@@ -40,6 +40,9 @@ pub type FreeSpace = fn(&Path) -> std::io::Result<u64>;
 
 /// A request to the worker. `Debug` shows lengths only, never SQL, names,
 /// keys, values or paths.
+// A search's secret rule is a function pointer: requests compare it by
+// address, which only tests do.
+#[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Clone, PartialEq)]
 pub enum DbRequest {
     Tables {
@@ -115,6 +118,8 @@ pub enum DbRequest {
     Search {
         ticket: u64,
         spec: SearchSpec,
+        /// The caller's secret rule, run around each match.
+        secret: SecretCheck,
     },
     /// The offset of the row `key` in `table` (exact name), for a jump.
     Locate {
@@ -210,7 +215,7 @@ impl fmt::Debug for DbRequest {
                 "Snapshot {{ ticket: {ticket}, dest_len: {} }}",
                 len(dest)
             ),
-            DbRequest::Search { ticket, spec } => f
+            DbRequest::Search { ticket, spec, .. } => f
                 .debug_struct("Search")
                 .field("ticket", ticket)
                 .field("spec", spec)
@@ -364,6 +369,8 @@ struct WorkerOptions {
     handler: Handler,
     /// The edit copy's files, for an edit worker.
     edit: Option<EditContext>,
+    /// The search's total time limit ([`SEARCH_TOTAL_LIMIT`]).
+    search_total: Duration,
 }
 
 /// What an edit worker keeps beside its database: the copy's files and how
@@ -383,6 +390,7 @@ impl WorkerOptions {
             open: None,
             handler: handle,
             edit: None,
+            search_total: SEARCH_TOTAL_LIMIT,
         }
     }
 }
@@ -523,6 +531,13 @@ impl DbWorker {
                 .unwrap_or_else(|| Box::new(move || Database::open_with_timeout(&path, timeout)));
             let handler = options.handler;
             let edit = options.edit;
+            let search_total = options.search_total;
+            let open: OpenFn = Box::new(move || {
+                open().map(|mut db| {
+                    db.search_total = search_total;
+                    db
+                })
+            });
             let base = options.answer_deadline;
             let started = std::thread::Builder::new()
                 .name("aemu-sqlite".into())
@@ -750,7 +765,9 @@ fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
         DbRequest::Apply { edit, .. } => DbReply::Changed(db.apply(edit, values)),
         DbRequest::Execute { sql, .. } => DbReply::Executed(db.execute(&sql, values)),
         DbRequest::Snapshot { dest, .. } => DbReply::Written(db.snapshot_to(&dest)),
-        DbRequest::Search { spec, .. } => DbReply::Search(db.search(&spec, &db.search_stop)),
+        DbRequest::Search { spec, secret, .. } => {
+            DbReply::Search(db.search(&spec, &db.search_stop, secret))
+        }
         DbRequest::Locate { table, key, .. } => DbReply::Located(db.locate(&table, &key)),
     };
     DbResponse { ticket, reply }
@@ -1410,6 +1427,10 @@ mod tests {
         );
     }
 
+    fn no_secret(_: &str) -> bool {
+        false
+    }
+
     fn search_for(text: &str) -> SearchSpec {
         SearchSpec {
             text: text.into(),
@@ -1423,6 +1444,7 @@ mod tests {
         let req = DbRequest::Search {
             ticket: 1,
             spec: search_for("x"),
+            secret: no_secret,
         };
         assert_eq!(
             req.answer_deadline(),
@@ -1460,7 +1482,11 @@ mod tests {
         assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
         let mut spec = search_for("y{150}z");
         spec.regex = true;
-        worker.send(DbRequest::Search { ticket: 2, spec });
+        worker.send(DbRequest::Search {
+            ticket: 2,
+            spec,
+            secret: no_secret,
+        });
         let start = Instant::now();
         while lock(&worker.shared.running).is_none() && start.elapsed() < Duration::from_secs(5) {
             std::hint::spin_loop();
@@ -1480,6 +1506,7 @@ mod tests {
         worker.send(DbRequest::Search {
             ticket: 3,
             spec: search_for("y1999"),
+            secret: no_secret,
         });
         let got = wait_for(&worker, 1, Duration::from_secs(10));
         assert!(
@@ -1516,7 +1543,11 @@ mod tests {
         // A call of the regexp function per row: far over 50 ms for `big`.
         let mut spec = search_for("needle");
         spec.regex = true;
-        worker.send(DbRequest::Search { ticket: 4, spec });
+        worker.send(DbRequest::Search {
+            ticket: 4,
+            spec,
+            secret: no_secret,
+        });
         let got = wait_for(&worker, 1, Duration::from_secs(10));
         let [
             DbResponse {
@@ -1535,5 +1566,67 @@ mod tests {
         let tables: Vec<&str> = o.hits.iter().map(|h| h.table.as_str()).collect();
         assert_eq!(tables, vec!["a", "c"]);
         assert_eq!(o.tables_searched, 2);
+    }
+
+    /// Every table holds two cells far over the scan cap that a counted
+    /// class searches slowly: each table outruns the 50 ms limit, and the
+    /// whole search its 400 ms total. It still ends with `Ok`, soon after.
+    #[test]
+    fn search_past_deadline_ends_with_a_final_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let mut state: u64 = 7;
+        let cell: String = (0..(1usize << 20))
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                if state >> 63 == 1 { 'x' } else { 'y' }
+            })
+            .collect();
+        for t in 0..8 {
+            conn.execute_batch(&format!("CREATE TABLE t{t}(a TEXT, b TEXT)"))
+                .unwrap();
+            conn.execute(&format!("INSERT INTO t{t} VALUES (?1, ?1)"), [&cell])
+                .unwrap();
+        }
+        drop(conn);
+        let mut options = WorkerOptions::new(
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            counter(0),
+        );
+        options.search_total = Duration::from_millis(400);
+        let worker = DbWorker::spawn_with_options(path, options);
+        worker.send(DbRequest::Tables { ticket: 1 });
+        assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
+        let mut spec = search_for("[xy]{400}[^xy]");
+        spec.regex = true;
+        spec.case = true;
+        let start = Instant::now();
+        worker.send(DbRequest::Search {
+            ticket: 5,
+            spec,
+            secret: no_secret,
+        });
+        let got = wait_for(&worker, 1, Duration::from_secs(10));
+        let took = start.elapsed();
+        let [
+            DbResponse {
+                ticket: 5,
+                reply: DbReply::Search(Ok(o)),
+            },
+        ] = &got[..]
+        else {
+            panic!("{got:?}");
+        };
+        assert!(o.timed_out || o.stopped, "{o:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(
+            o.skipped.iter().all(|(_, why)| why == "took too long"),
+            "{:?}",
+            o.skipped
+        );
     }
 }
