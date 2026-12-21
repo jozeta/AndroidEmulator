@@ -15,6 +15,7 @@ mod first_run;
 mod library;
 mod logging;
 mod model;
+mod notices;
 mod panels;
 mod pickers;
 mod reopen_dialog;

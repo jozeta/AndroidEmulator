@@ -21,6 +21,12 @@ bypasses are not kept in workspaces. Two new disassembly crates (`iced-x86`, MIT
 0BSD) bring 8 crates in all. The live run on macOS is still to be done, so the README has no
 screenshots of the new views yet.
 
+- **Third-party licenses.** About has a **Third-party licenses…** button that opens the license
+  notices of everything inside the app (593 Rust crates, egui's fonts, SQLite, frida-java-bridge with
+  the full LGPL-2.0, the AOSP permission table and the emulator protos) as selectable text, with
+  Copy all. The same `THIRD_PARTY_NOTICES.txt` ships in the macOS bundle's Resources and beside the
+  Windows app.
+
 - **Launch an app's exported components.** In App analysis, **Exported components** has **Launch**,
   **Open link…** (browsable deep links, prefilled from the filters' example links), **Send broadcast**,
   **Start service** and **Query provider** buttons. One form under the list takes the action,

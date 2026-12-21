@@ -45,17 +45,23 @@ a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research
 on loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
 accessibility needs the app frontmost and CGEvent mouse-move + click.
 
-**Open release blockers:** (1) third-party license notices must ship with any distributed binary:
-build the notices file from the generated crate list `docs/third-party-crates.txt` (593 crates
-from `cargo tree -p aemu-app -e normal --target all`, command in its header; regenerate it, never
-hand-edit it; it includes hudsucker, tokio-tungstenite/tungstenite, moka, rcgen, time, x509-parser,
+**Release blockers:** (1) **Done (2026-12-21):** the third-party license notices are
+`THIRD_PARTY_NOTICES.txt` at the repo root, generated (never hand-edited) by the ignored test
+`regenerate_third_party_notices` (`crates/aemu-app/src/notices/generate.rs`; command under
+Commands) from `docs/third-party-crates.txt` and each crate's package in Cargo's registry (its
+license files verbatim, identical texts grouped; packages without a license file get the standard
+text from `docs/licenses/` and a note naming their authors), plus the egui fonts, SQLite, the
+vendored `frida-java-bridge` with the full LGPL-2.0, the AOSP permission table, the emulator protos
+and notes on Google's SDK and Frida (downloaded at runtime, never bundled). The app embeds it
+(`include_str!`) and shows it from About → **Third-party licenses…**; `cargo packager` puts it in
+the macOS bundle's Resources and beside the Windows exe (`resources` in `aemu-app`'s
+`[package.metadata.packager]`); the test `notices_name_every_listed_crate` fails when the file and
+the list drift apart, and the release workflow's `notices` job fails when either is stale.
+Regenerate both whenever a dependency changes. History of the list (crate list
+`docs/third-party-crates.txt`, 593 crates
+from `cargo tree -p aemu-app -e normal --target all`, command in its header; it includes hudsucker, tokio-tungstenite/tungstenite, moka, rcgen, time, x509-parser,
 p12-keystore and its RustCrypto stack, pcap-parser with nom/circular, md-5, image/zune-jpeg,
-serde_json, base64, aws-lc-rs, rusqlite, lzma-rust2; M3b added one new direct dependency, `tokio-tungstenite` (already in the list through hudsucker; the upgrade uses hyper's own, so `hyper-tungstenite` is not a dependency), and made `regex`, `futures`, `flate2` and `tokio-rustls` direct in `aemu-proxy`, all already listed: the 1.1.0 list was 584 crates; M4 added `lzma-rust2` (Apache-2.0, the only new crate): the 1.2.0 list is 585 crates; M5 added no crate: the 1.3.0 list is still 585; M6 added `iced-x86` (MIT) and `yaxpeax-arm` with `yaxpeax-arch` (0BSD) and `bitvec`, `funty`, `radium`, `tap` and `wyz` (MIT), 8 crates: the 1.4.0 list is 593; `deny.toml` allows 0BSD, which needs no attribution, but the notices list these crates too) plus the egui fonts (OFL-1.1, Ubuntu-font-1.0), bundled
-SQLite (public domain), the vendored `frida-java-bridge` 7.1.0 (LGPL-2.0 WITH WxWindows-exception-3.1;
-its source ships in the repo under `crates/aemu-frida/js/vendor/frida-java-bridge`, upstream has no
-LICENSE file, so the notices must carry the full LGPL-2.0 text and the wxWindows exception) and the
-AOSP permission table (`aemu-apk` `permtable.rs`, generated from AOSP, Apache-2.0), and link it from
-About. (2) Windows is untested. (3) Legal read of SDK license §3.1 before the first public release.
+serde_json, base64, aws-lc-rs, rusqlite, lzma-rust2; M3b added one new direct dependency, `tokio-tungstenite` (already in the list through hudsucker; the upgrade uses hyper's own, so `hyper-tungstenite` is not a dependency), and made `regex`, `futures`, `flate2` and `tokio-rustls` direct in `aemu-proxy`, all already listed: the 1.1.0 list was 584 crates; M4 added `lzma-rust2` (Apache-2.0, the only new crate): the 1.2.0 list is 585 crates; M5 added no crate: the 1.3.0 list is still 585; M6 added `iced-x86` (MIT) and `yaxpeax-arm` with `yaxpeax-arch` (0BSD) and `bitvec`, `funty`, `radium`, `tap` and `wyz` (MIT), 8 crates: the 1.4.0 list is 593; `deny.toml` allows 0BSD, which needs no attribution, but the notices list these crates too). (2) Windows is untested. (3) Legal read of SDK license §3.1 before the first public release.
 (4) Legal read of shipping the vendored LGPL `frida-java-bridge` (unmodified, inside our packed
 scripts) before the first public release. Version 1.4.0 is set locally; no release is published.
 
@@ -318,6 +324,9 @@ cargo test --workspace           # tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo deny check                 # licenses and advisories
+# Third-party notices: after a dependency change, regenerate docs/third-party-crates.txt (command
+# in its header), then (cargo fetch once on a fresh machine):
+cargo test -p aemu-app regenerate_third_party_notices -- --ignored   # writes THIRD_PARTY_NOTICES.txt
 cargo install cargo-packager --locked                              # once
 cd crates/aemu-app && cargo packager --release --formats app,dmg   # macOS bundle -> target/packager
 ```

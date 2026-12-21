@@ -88,6 +88,8 @@ impl Action {
 pub enum Dialog {
     Settings(Box<SettingsDraft>),
     About,
+    /// The third-party license notices, opened from About.
+    Licenses,
     Components,
     Clone {
         id: String,

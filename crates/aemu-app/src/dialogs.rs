@@ -313,16 +313,18 @@ pub fn show(
 ) -> bool {
     let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
         // The identities table needs the room.
-        let width = if matches!(dialog, Dialog::Certificates(_)) {
-            640.0
-        } else {
-            440.0
+        let width = match dialog {
+            Dialog::Certificates(_) => 640.0,
+            // A license line is up to 100 monospace characters.
+            Dialog::Licenses => (ctx.content_rect().width() - 80.0).clamp(400.0, 820.0),
+            _ => 440.0,
         };
         ui.set_width(width);
         match dialog {
             Dialog::Certificates(s) => certs_settings::show(ui, s, certs, actions),
             Dialog::Settings(draft) => settings(ui, draft, restart_required, backups, actions),
-            Dialog::About => about(ui),
+            Dialog::About => about(ui, actions),
+            Dialog::Licenses => licenses(ui, actions),
             Dialog::Components => components_view::show(ui, components, actions),
             Dialog::Clone {
                 id,
@@ -618,7 +620,10 @@ fn channel_name(c: Channel) -> &'static str {
     }
 }
 
-fn about(ui: &mut Ui) -> bool {
+/// About's button that opens the third-party license notices.
+pub const THIRD_PARTY_BUTTON: &str = "Third-party licenses…";
+
+fn about(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
     ui.heading("AndroidEmulator");
     muted(ui, format!("Version {}", aemu_platform::app_version()));
     ui.add_space(8.0);
@@ -630,8 +635,44 @@ fn about(ui: &mut Ui) -> bool {
          Software Development Kit License, which you accept before the download. They are not \
          part of this app. Android is a trademark of Google LLC.",
     );
+    ui.add_space(4.0);
+    ui.label(
+        "AndroidEmulator is open-source software under the MIT License and contains \
+         open-source components under their own licenses.",
+    );
     ui.add_space(8.0);
-    ui.button("Close").clicked()
+    let mut close = false;
+    ui.horizontal(|ui| {
+        if ui.button(THIRD_PARTY_BUTTON).clicked() {
+            actions.push(Action::dialog(Dialog::Licenses));
+        }
+        close = ui.button("Close").clicked();
+    });
+    close
+}
+
+/// The third-party license notices, from About.
+fn licenses(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+    ui.heading("Third-party licenses");
+    muted(
+        ui,
+        "The licenses of the open-source software inside AndroidEmulator. Select text to copy it.",
+    );
+    ui.add_space(6.0);
+    let height = (ui.ctx().content_rect().height() - 260.0).clamp(160.0, 520.0);
+    crate::notices::show(ui, height);
+    ui.add_space(8.0);
+    let mut close = false;
+    ui.horizontal(|ui| {
+        if ui.button("Back").clicked() {
+            actions.push(Action::dialog(Dialog::About));
+        }
+        if ui.button("Copy all").clicked() {
+            ui.ctx().copy_text(crate::notices::NOTICES.to_string());
+        }
+        close = ui.button("Close").clicked();
+    });
+    close
 }
 
 fn clone_dialog(
@@ -1020,5 +1061,86 @@ mod tests {
         // Block QUIC is kept.
         draft.proxy.block_quic = false;
         assert!(!draft.to_settings().proxy.block_quic);
+    }
+
+    /// Clicks the button labelled `label` that `draw` shows; the actions
+    /// and the close flag of the passes.
+    fn click_button(
+        label: &str,
+        mut draw: impl FnMut(&mut Ui, &mut Vec<Action>) -> bool,
+    ) -> (Vec<Action>, bool) {
+        use crate::panels::table::testing::{click_at, input};
+        let ctx = egui::Context::default();
+        let mut pass = |events: Vec<egui::Event>| {
+            let mut actions = vec![];
+            let mut close = false;
+            let mut output = ctx.run_ui(input((800.0, 900.0), events), |ui| {
+                close = draw(ui, &mut actions);
+            });
+            output.textures_delta.clear();
+            let at = output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            (actions, close, at)
+        };
+        pass(vec![]);
+        let (_, _, at) = pass(vec![]);
+        let [down, up] = click_at(at.unwrap_or_else(|| panic!("no {label:?} button")));
+        let (mut actions, mut close, _) = pass(down);
+        let (more, closed, _) = pass(up);
+        actions.extend(more);
+        close |= closed;
+        (actions, close)
+    }
+
+    /// About's "Third-party licenses…" opens the notices in their own
+    /// dialog, and its Back returns to About.
+    #[test]
+    fn about_opens_the_third_party_licenses() {
+        let (actions, _) = click_button(THIRD_PARTY_BUTTON, about);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Dialog(d) if matches!(**d, Dialog::Licenses))),
+            "opens the licenses"
+        );
+        let (actions, _) = click_button("Back", licenses);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::Dialog(d) if matches!(**d, Dialog::About))),
+            "back to About"
+        );
+        let (_, close) = click_button("Close", licenses);
+        assert!(close);
+    }
+
+    /// The licenses dialog shows the embedded notices as text.
+    #[test]
+    fn licenses_dialog_shows_the_notices() {
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                licenses(ui, &mut vec![]);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        let first = crate::notices::NOTICES
+            .lines()
+            .next()
+            .expect("a first line");
+        assert!(texts.iter().any(|t| t == first), "{texts:?}");
     }
 }

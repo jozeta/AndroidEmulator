@@ -35,6 +35,11 @@ license-file = "../../LICENSE"
 formats = ["app", "dmg", "nsis"]
 out-dir = "../../target/packager"
 binaries = [{ path = "aemu-app", main = true }]
+# The third-party license notices (also embedded in the app, About →
+# Third-party licenses…). A plain file path lands by its file name in the
+# package root: Contents/Resources on macOS, beside the .exe with NSIS.
+# Relative to the working folder: run `cargo packager` from crates/aemu-app.
+resources = ["../../THIRD_PARTY_NOTICES.txt"]
 
 [package.metadata.packager.macos]
 minimum-system-version = "13.0"

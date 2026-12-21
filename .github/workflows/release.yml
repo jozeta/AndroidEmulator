@@ -9,7 +9,31 @@ permissions:
   contents: read
 
 jobs:
+  # The third-party license notices ship in every installer: fail before
+  # packaging when the crate list or THIRD_PARTY_NOTICES.txt has drifted.
+  notices:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Crate list matches Cargo.lock
+        run: |
+          cargo tree --locked -p aemu-app -e normal --target all --prefix none --format '{p} | {l}' \
+            | sed 's/ (\*)$//' | grep -v '^aemu-' | LC_ALL=C sort -u > "$RUNNER_TEMP/crates.txt"
+          grep -v '^#' docs/third-party-crates.txt | LC_ALL=C sort > "$RUNNER_TEMP/listed.txt"
+          diff "$RUNNER_TEMP/listed.txt" "$RUNNER_TEMP/crates.txt" \
+            || { echo "::error::docs/third-party-crates.txt is out of date (command in its header)"; exit 1; }
+      - name: Notices match the crate list
+        run: |
+          cargo fetch --locked
+          cargo test --locked -p aemu-app regenerate_third_party_notices -- --ignored
+          git diff --exit-code THIRD_PARTY_NOTICES.txt \
+            || { echo "::error::THIRD_PARTY_NOTICES.txt is out of date; regenerate it"; exit 1; }
+
   package:
+    needs: notices
     strategy:
       fail-fast: false
       matrix:

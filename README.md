@@ -2437,3 +2437,8 @@ rules, Chrome's command line, Frida's files) are listed there too.
 
 MIT. See [LICENSE](LICENSE). The Android Emulator, platform-tools and system images are Google's and
 are downloaded under the Android SDK License Agreement, which you accept in the app.
+
+The licenses of the open-source software inside the app (Rust crates, egui's fonts, SQLite,
+frida-java-bridge, the AOSP permission table and the emulator protos) are in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which also ships in the installers and opens in
+the app from About → **Third-party licenses…**.
