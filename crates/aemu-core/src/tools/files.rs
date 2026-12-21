@@ -563,13 +563,12 @@ fn join(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
+/// The outside-storage refusal's title (also a paste plan's refusal).
+pub(crate) const OUTSIDE_STORAGE: &str = "That item is outside app and user storage";
+
 /// The title and next step shown for a change outside the user areas.
 fn outside_user_storage() -> UserError {
-    uerr(
-        "That item is outside app and user storage",
-        "Use the Shell tab for system files.",
-        "",
-    )
+    uerr(OUTSIDE_STORAGE, "Use the Shell tab for system files.", "")
 }
 
 /// Where `path` really is (see `ToolCommand::ResolveItem`).
@@ -767,15 +766,27 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
     if items.len() > MAX_PASTE_ITEMS {
         return Some(format!("Paste at most {MAX_PASTE_ITEMS} items at a time"));
     }
-    // A path outside the user areas is refused by the paste itself, before
-    // anything runs, with that reason (it says more than a split would).
-    if aemu_adb::protected_path(dest) || items.iter().any(|i| aemu_adb::protected_path(i)) {
-        return None;
-    }
-    let want = DataAccess::for_change(t, dest);
-    let split = items
+    // Fail closed: every path the paste touches is checked here, before
+    // anything runs (never a partial paste of the items before a bad one):
+    // each item and the name it gets in `dest` (the destination folder may
+    // be an area root such as `/data/local/tmp`; what is made in it may not
+    // be one, nor outside the areas).
+    let touched: Vec<String> = items
         .iter()
-        .map(|i| DataAccess::for_change(t, i))
+        .flat_map(|i| {
+            let name = i.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            [i.clone(), join(dest, name)]
+        })
+        .collect();
+    if touched.iter().any(|p| aemu_adb::protected_path(p)) {
+        return Some(OUTSIDE_STORAGE.to_owned());
+    }
+    // One paste runs as one user: the destination's, which every touched
+    // path must need too.
+    let want = DataAccess::for_change(t, dest);
+    let split = touched
+        .iter()
+        .map(|p| DataAccess::for_change(t, p))
         .find(|a| *a != want)?;
     let shell_user = [&want, &split].contains(&&DataAccess::ShellUser);
     Some(
@@ -871,6 +882,9 @@ pub(crate) async fn paste_on(
     replace: Vec<String>,
 ) -> Result<Vec<ToolUpdate>, UserError> {
     if let Some(reason) = paste_precheck(t, &items, &dest) {
+        if reason == OUTSIDE_STORAGE {
+            return Err(outside_user_storage());
+        }
         return Err(uerr("Couldn't paste", reason, ""));
     }
     let prefix = DataAccess::for_change(t, &dest).prefix();
@@ -1960,6 +1974,44 @@ mod tests {
                 .await
                 .expect("pasted");
             assert!(!calls(&log)[0].contains("'su'"));
+        }
+
+        /// A protected path anywhere in a paste (the destination or any
+        /// item) refuses the whole paste before the device is asked, with
+        /// the outside-storage reason: never a partial paste as root of the
+        /// shared-storage items before the protected one is reached.
+        #[tokio::test]
+        async fn a_protected_path_in_a_paste_fails_closed_before_anything_runs() {
+            for (items, dest) in [
+                (vec!["/sdcard/a/x"], "/system/bin"),
+                (vec!["/sdcard/a/x"], "/data/data"),
+                (
+                    vec!["/sdcard/Download/a.txt", "/system/etc/hosts"],
+                    "/data/local/tmp",
+                ),
+                (
+                    vec!["/system/etc/hosts", "/sdcard/Download/a.txt"],
+                    "/sdcard/Music",
+                ),
+            ] {
+                let items: Vec<String> = items.iter().map(|i| (*i).to_owned()).collect();
+                let tmp = tempfile::tempdir().unwrap();
+                let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+                let plan = paste_plan_on(&t, items.clone(), dest.into(), PasteMode::Copy).await;
+                let ToolUpdate::PastePlan {
+                    refusal: Some(reason),
+                    ..
+                } = plan
+                else {
+                    panic!("refused: {plan:?}");
+                };
+                assert_eq!(reason, OUTSIDE_STORAGE, "{items:?} -> {dest}");
+                let e = paste_on(&t, items.clone(), dest.into(), PasteMode::Copy, vec![])
+                    .await
+                    .expect_err("refused");
+                assert_eq!(e.title, OUTSIDE_STORAGE, "{items:?} -> {dest}");
+                assert!(calls(&log).is_empty(), "nothing ran: {items:?} -> {dest}");
+            }
         }
 
         /// The fake device for an upload: the name claim answers its first
