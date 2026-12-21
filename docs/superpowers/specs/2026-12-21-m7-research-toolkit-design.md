@@ -1,9 +1,10 @@
 # M7 research toolkit: design
 
-Date: 2026-12-21. Status: scope and the five decisions under "Owner's decisions" approved by the owner
-in conversation (2026-12-21). Everything marked **Call:** is the designer's call, made under those
-decisions; the owner checks them before the plan is written. Branch `m7-research-toolkit` (from M6,
-1.4.0); M7 ships as **1.5.0**.
+Date: 2026-12-21. Status: scope and the decisions under "Owner's decisions" approved by the owner
+in conversation (2026-12-21); answers given later the same day are marked "Owner decision
+2026-12-21". Everything marked **Call:** is the designer's call, made under those decisions. **The
+owner reviews the Calls when approving this document**; an approved document means the Calls stand.
+Branch `m7-research-toolkit` (from M6, 1.4.0); M7 ships as **1.5.0**.
 
 Sources: `PRODUCT_RESEARCH_AND_FEATURE_ROADMAP.md` (local, gitignored; "the report"), its ranked
 list of 20 features, and the code at `4c92f10`. Section numbers like "report 7.8" point into it.
@@ -34,7 +35,9 @@ patching and labs.
 1. **One milestone for all 20 features** of the report's ranked list (M7, 1.5.0).
 2. **Watched calls (#8) show full argument and return values.** They are kept in memory only and
    are never logged, saved, exported, put in a workspace or sent through the AI connection. This is
-   an explicit exception to "trace scripts send no secret values", for watch runs only.
+   an explicit exception to "trace scripts send no secret values", for watch runs only. **Owner
+   decision 2026-12-21:** "Full values" means no "Show secret text" gating in watch views, and Copy
+   copies the full value.
 3. **Patch and re-sign (#19) is full smali editing:**
    - the user edits one class's smali in the workbench;
    - our own Rust smali assembler builds it, and our own DEX writer rebuilds only that DEX file,
@@ -54,6 +57,9 @@ patching and labs.
    - read tools for devices, apps, logcat, traffic flows, findings, workbench code, xrefs and
      strings, with secrets redacted. Nothing changes, runs or installs;
    - every response capped and treated as plain text.
+
+   **Owner decision 2026-12-21:** logcat is in the tools (D20.6), and `list_apps` may run the
+   read-only `pm list packages` query live.
 5. **Approach: build on existing parts.**
    - No new network endpoints, and preferably no new crates.
    - Device simulation goes through the vendored proto's gRPC; network speed and delay go through
@@ -61,6 +67,11 @@ patching and labs.
    - Runtime features are our own packed Frida scripts with `RunNonce`, the run caps and consent
      per run.
    - Lab mode and the MASVS mapping are workspace data.
+6. **Owner decision 2026-12-21: a per-app transparent redirect (new feature F21).** On Research
+   devices only, firewall rules send one app's TCP to our proxy listener whether or not the app
+   honours the proxy setting. It is switched on per app, with a consent, and removed on every way
+   out. Flows that arrive through it are attributed to the app with certainty. It pairs with
+   Flutter unpinning (F15).
 
 ## 3. Goals
 
@@ -88,13 +99,14 @@ The 20 features, numbered as in the report's ranked list. Section 7 holds the de
 | 18 | Lab mode | Workspace tab |
 | 19 | Patch and re-sign (smali editing) | workbench Code tab |
 | 20 | AI connection (read-only MCP) | Settings, AI connection section |
+| 21 | Per-app transparent redirect to the proxy | app detail (Research), Traffic tab |
 
 ## 4. Non-goals and anti-goals
 
 **Non-goals** (not in M7, possibly later):
-- An AXML writer, so no "make debuggable" or other manifest patching (open question Q2).
-- Transparent per-app redirection for apps that ignore the device proxy, such as Flutter's Dart
-  HTTP client (open question Q3).
+- An AXML writer, so no "make debuggable" or other manifest patching. Call: a follow-up after M7;
+  it needs its own writer and tests, and Research devices don't need `run-as`.
+- Transparent capture of TCP ports other than 80 and 443 (F21 passes them through, D21.4).
 - Editing several classes in one patch, resource editing, or patching native libraries.
 - v1 (JAR) signing and installing patched APKs on Android below 7.0 (API 24).
 - Content filtering of `/proc/cpuinfo` and `/proc/tty/drivers` in the emulator part.
@@ -224,8 +236,15 @@ RejectCallBusy, DisconnectCall, PlaceCallOnHold, TakeCallOffHold), `setPhoneNumb
 `setSensor`, `setPhysicalModel`/`getPhysicalModel` (targets incl. ROTATION, TEMPERATURE, PROXIMITY,
 LIGHT, PRESSURE, HUMIDITY, HINGE_ANGLE0–2, POSTURE) and `setPosture`. `PhoneResponse` values other
 than `OK` map to fixed messages: BadNumber is "The number isn't valid", InvalidAction is "No call in
-that state", RadioOff is "The phone radio is off". The test fake (`aemu-testkit` `fake_grpc.rs`)
-already implements each of these handlers; tests assert on its recorded calls.
+that state", RadioOff is "The phone radio is off".
+
+The test fake (`aemu-testkit` `fake_grpc.rs`) **does not** cover most of these today: `set_gps`,
+`get_gps`, `send_sms`, `send_phone`, `set_phone_number`, `send_fingerprint`, `set_battery`,
+`get_battery` and `set_posture` return `unimplemented`, and `get_physical_model` fakes only
+ROTATION. Building out the fake is part of the work: each of these records its request (as
+`set_physical_model` already does), `send_sms`/`send_phone`/`set_phone_number` answer a
+configurable `PhoneResponse`, and `get_battery`/`get_physical_model` answer configurable values.
+Tests assert on the recorded calls.
 
 **D1.3 Location.**
 - **Fields:** latitude and longitude (decimal degrees, finite, −90..90 and −180..180), altitude in
@@ -576,12 +595,12 @@ arbitrary `toString()` can change app state or deadlock, so it is opt-in.
 **D8.6 Consent.** "Watch N methods in `<package>` as root? Arguments and return values are shown in
 full on screen and kept in memory only." This is shown every run, with no "don't ask again".
 
-**D8.7 Handling (owner decision 2).** Section 8.1 holds the rules. In the UI:
-- values show in full, with Highlights and the secret look;
-- text matching a secret rule is hidden until "Show secret text" (per window, never saved). Call:
-  the same as everywhere else in the app; the owner may waive it (Q5);
-- "Copy call" copies one row as text, the user's own action. It copies what is shown, so a hidden
-  secret is copied hidden;
+**D8.7 Handling (owner decision 2, and owner decision 2026-12-21).** Section 8.1 holds the rules.
+In the UI:
+- values show in full, always. Watch views have **no "Show secret text" gating**: secret-rule
+  matches get the secret look (a colour, so they stand out) but are never hidden;
+- Highlights mark values as elsewhere;
+- "Copy call" copies one row with its full values, the user's own action;
 - there is no Save, Export or Copy all.
 
 ### F9 Process memory search
@@ -814,12 +833,20 @@ after Emulator.
 **D15.3 Patterns.**
 - Our own, derived by the builder from Flutter engine release builds it downloads locally for
   development only. They are never fetched by the app and never committed as binaries.
-- Each entry names the engine versions it was checked on.
+- **Call: coverage is the stable Flutter releases of the last 24 months** before the build (for
+  1.5.0, those released from 2024-12 on), arm64-v8a and x86_64. Reason: it covers the apps people
+  meet now, and older engines change little that a later pattern set can't add.
+- Each entry names the Flutter versions it was checked on, and the part's report shows them.
+- An engine no pattern matches gets the status "Flutter engine not supported (checked on
+  <first>–<last>)", never a guess.
 - Tests use synthetic byte buffers with the patterns planted.
-- Call: honest `missing` beats a broad pattern that patches the wrong function.
+- Call: honest "not supported" beats a broad pattern that patches the wrong function.
 
-**D15.4 Proxy note.** The part's note always says: "Flutter's HTTP client ignores the device proxy,
-so its traffic may not appear in Traffic even with this part on." See Q3.
+**D15.4 Proxy note.** Flutter's HTTP client ignores the device proxy. When the Flutter part is
+ticked and the app has no transparent redirect on, the part's note says: "Flutter ignores the
+proxy setting. Turn on 'Send all web traffic through the proxy' for this app to see its traffic."
+with a button that opens F21's consent. Call: offered, never switched on by the part itself,
+because the redirect has its own consent.
 
 ### F16 Exported activity sweep
 
@@ -919,6 +946,9 @@ workspace notes). It goes through the export preview's secret check.
 4. The output goes to `<data>/patched/<package>-<versionCode>-<stamp>.apk` (owner-only 0600 in a
    0700 folder; stamp `YYYYMMDDTHHMMSS`). "Save a copy…" exports it through the picker. Splits are
    written beside it (D19.7).
+5. **Call: `<data>/patched/` is never cleaned automatically.** The workbench's "Patched APKs" list
+   shows each file and the folder's total size, with Reveal and Delete (a confirm naming the file).
+   Reason: these are the user's results, and a silent cap could remove the one they need.
 
 The original stays in the session, and the session's copy is never changed. Call: one class per
 build. A second patch opens the patched APK in a new workbench session ("Open patched APK"), which
@@ -1034,8 +1064,8 @@ The diff summary lists what was dropped.
 - UI: Settings › "AI connection" section.
 
 **D20.2 Switch and lifetime.**
-- Off at every app start unless "Turn on when the app starts" is ticked (off by default). The
-  switch state itself is not saved.
+- Off at every app start, always. Call: there is no "Turn on when the app starts" option; the owner
+  turns it on by hand in each run, and the switch state is never saved.
 - Turning it on binds `127.0.0.1:<port>`. Call: one port chosen at random from 49152–65535 on first
   use and kept in `settings.toml`, editable, so the assistant's config survives restarts. A port in
   use is an error naming it, never a fallback to another port.
@@ -1085,9 +1115,9 @@ returns JSON-RPC `-32601`.
 | Tool | Arguments | Returns |
 |---|---|---|
 | `list_devices` | none | name, kind, running, API level, ABI |
-| `list_apps` | device | packages, version, debuggable, user/system |
+| `list_apps` | device | packages, version, user/system; runs the read-only `pm list packages -U --show-versioncode` live (owner decision 2026-12-21), at most 2 000 rows |
 | `app_report` | device, package | the cached App analysis report as text (notes, exported components, frameworks, MASVS tags), or "Not analysed yet" (it never starts an analysis) |
-| `logcat` | device, query (our language), max_lines ≤ 500 | lines already in the window's log buffer |
+| `logcat` | device, query (our language), max_lines ≤ 500 | the newest matching lines from the core's log ring (D20.9) |
 | `traffic_flows` | device, filter (flow query), page, page_size ≤ 200 | method, host, path, status, app, time |
 | `traffic_flow` | flow id, include_body (≤ 64 KiB each side) | head and body as text; binary bodies as "binary, N bytes" |
 | `findings` | device | findings with MASVS tags, suppressions applied |
@@ -1098,8 +1128,9 @@ returns JSON-RPC `-32601`.
 | `workbench_xrefs` | session, key | callers or users, at most 2 000 |
 | `workbench_strings` | session, pattern, page | Strings search hits, at most 2 000 |
 
-Call: these read only what the app already holds. None starts a device, a pull, an analysis or a
-run, so a read never has side effects on the device.
+Call: these read only what the app already holds, plus the one live `pm list packages` query the
+owner allowed. None starts a device, a pull, an analysis or a run, so a read never has side effects
+on the device. Workspace notes stay out (Call: they are the user's private write-up).
 
 **D20.7 Output rules.**
 - Every text field goes through `redact_secrets` (with no Show-secret option) and is sanitised
@@ -1113,6 +1144,108 @@ run, so a read never has side effects on the device.
 **D20.8 Activity.** The AI connection section shows the last 200 calls: time (24-hour), tool,
 result size, ok or error. They are in memory only. Logs record only "AI connection on/off" and
 refusals by class (401, 403, 429) without any header values.
+
+**D20.9 Log ring (Call).** The log lines live in the app's window today (`aemu-app`
+`panels/logbuffer.rs`), out of the core's reach. Two designs were weighed: a read path from the
+app's buffer (the core asks the UI thread and waits for an answer, a new cross-thread request
+type), or a ring in the core. **Chosen: a bounded per-device ring in the core**, the smaller design:
+- new `aemu-core` `tools/logring.rs`: `LogRing` per device, the newest 5 000 lines or 4 MiB,
+  whichever is smaller, each line as the `aemu_adb::LogLine` the stream already parses;
+- fed in `tools/logcat.rs` where the stream's lines are batched for the window, so no second
+  `logcat` process runs;
+- dropped with the device's runtime entry (stop, window close, delete, quit); never written;
+- the `logcat` tool filters the ring with `logquery` and answers the newest `max_lines`;
+- with no stream running, the tool answers "No log lines held for this device. Open its Logcat
+  tab." Reason: it keeps "nothing starts on a read".
+
+### F21 Per-app transparent redirect (owner decision 2026-12-21)
+
+**D21.1 What it is.** "Send all web traffic through the proxy" in the app detail view (and on the
+Flutter part's note, D15.4), Research devices only, while the device's proxy is on. Firewall rules
+on the device send the app's outgoing TCP to ports 80 and 443 to our proxy, whether or not the app
+honours the `http_proxy` setting. It is per app, off by default and never on after a device stop
+or app restart (except our own restart, D21.6).
+
+**D21.2 Consent.** Every switch-on asks: "Send `<package>`'s web traffic (TCP ports 80 and 443)
+through the proxy, even though it ignores the proxy setting? This adds firewall rules on
+`<device>` for this app's user id; they are removed when you turn it off, the app stops or the
+device stops." No "don't ask again".
+
+**D21.3 Rules.** The guest can't reach the host's 127.0.0.1; inside the emulator the host's
+loopback is `10.0.2.2` (slirp), which is exactly how the existing proxy is reached
+(`http_proxy` = `10.0.2.2:<port>`, `aemu-adb` `netquic.rs` `HOST_V4`). The redirect therefore
+uses **nat `OUTPUT` DNAT to `10.0.2.2:<port>`**, not `REDIRECT` (which would send the connection to
+the device's own loopback, where nothing listens). As root, in a new script beside the QUIC block
+(`aemu-adb` `netredir.rs`, fixed script text, the uid and ports as checked numeric arguments):
+- an own chain `AEMU_REDIR` in the nat table, hooked into nat `OUTPUT` with `-C` before `-I`
+  (idempotent, never stacked), exactly as `AEMU_QUIC` is;
+- per app uid `U` (from `pm list packages -U`, user 0 only; Call: the emulator's other users are
+  out of scope):
+  - `-m owner --uid-owner U -d 10.0.2.0/24 -j RETURN` (never touch the host alias, the DNS aliases
+    or the gateway, so the proxy's own path and DNS stay direct);
+  - `-m owner --uid-owner U -d 127.0.0.0/8 -j RETURN`;
+  - `-m owner --uid-owner U -p tcp --dport 443 -j DNAT --to-destination 10.0.2.2:<tls port>`;
+  - `-m owner --uid-owner U -p tcp --dport 80 -j DNAT --to-destination 10.0.2.2:<http port>`;
+  - `-m owner --uid-owner U -p tcp -j RETURN` as a **counting rule** for other ports (D21.4).
+- The host isolation chain (`AEMU_HOST`, `allow_only`) gains the two transparent ports, which are
+  ephemeral ports like the listener, so the redirected connections aren't refused by our own rules.
+- The QUIC block is already on while the proxy is on, so UDP 443 falls back to TCP and is caught.
+
+**D21.4 Other TCP ports (Call: pass through, counted).** TCP to ports other than 80 and 443 is not
+redirected and goes out unchanged. The counting rule's packet count (`iptables -t nat -L
+AEMU_REDIR -v -x`, read every 5 s while on) shows as "N connections on other ports not captured".
+Reason: blocking would break apps (push, sockets, databases) in ways that look like bugs in the
+app, and an unknown protocol can't be proxied anyway. The count keeps it honest.
+
+**D21.5 IPv6 (Call: refuse, so the app falls back to IPv4).** In `ip6tables` filter `OUTPUT`, an
+own chain `AEMU_REDIR6` rejects the uid's TCP to ports 80 and 443 with `--reject-with tcp-reset`.
+Apps then use IPv4 (Happy Eyeballs, or a plain retry), which the IPv4 rules catch. Reason: IPv6
+NAT (`ip6tables -t nat`) needs kernel support we haven't verified on the images, and slirp's IPv6
+host alias `fec0::2` would add a second path to test. The live check notes whether any app fails
+instead of falling back.
+
+**D21.6 Ways out.** The rules for an app are removed (rules deleted, chains removed when empty,
+checked with `-C` afterwards as `UNBLOCK_SH` does) on:
+- the switch off;
+- the app stopping: the `logevents` process-death marker for its last process, with a 10 s
+  `pidof` check as a backstop. Our own restarts (a bypass, watch or script spawn) hold the redirect
+  across the restart;
+- the proxy switched off, device stop, window close and quit;
+- device-up: a stale-rule sweep flushes and removes `AEMU_REDIR` and `AEMU_REDIR6`, as the QUIC
+  block's cleanup does.
+
+**D21.7 The proxy side.** `aemu-proxy` gets two **transparent listeners per device** (TLS and
+HTTP), on 127.0.0.1, started with the first redirect on the device and stopped with the last. The
+redirected client speaks to them as if they were the server, so:
+- TLS (port 443): the listener reads the ClientHello (at most 16 KiB, a bounded parser of hostile
+  input, `aemu-proxy` `sni.rs`), takes the SNI host name, then opens an internal connection to the
+  device's normal listener, sends `CONNECT <sni>:443`, and relays the ClientHello and the rest.
+  Everything after that is the existing path: MITM, flows, Intercept, rules, findings. No SNI, or
+  an Encrypted Client Hello it can't read: the connection is closed and a failed flow row says
+  "No server name in the TLS hello; can't redirect".
+- HTTP (port 80): the listener reads the request head (at most 64 KiB), takes `Host`, and forwards
+  through the normal listener as `CONNECT <host>:80`, relaying the head and the rest. The builder
+  checks that hudsucker serves plain HTTP inside a CONNECT tunnel (the existing `tunnel:plain`
+  rows suggest it does); if not, the listener rewrites the request line to absolute form and sends
+  it as a plain proxy request instead.
+- The original destination port is known from which listener received the connection; the
+  original IP is not (slirp hides it), so the host name is resolved by the proxy as for any proxied
+  request. A note in the README says so.
+
+**D21.8 Attribution.** Flows that arrive through a transparent listener carry the uid whose rules
+sent them, so the App column shows the package **without "(inferred)"** (a new `AppSource::Redirect`
+beside today's inferred source). The internal hop from a transparent listener to the normal
+listener is ours: the engine tags it by its local port, never runs the `uidmap` window logic on it,
+and never counts it as an accept from the emulator. A uid shared by several packages
+(`sharedUserId`) names all of them ("shared uid: a, b").
+
+**D21.9 Availability.** The scripts already use `iptables` and `ip6tables` as root on Research
+devices (`netquic.rs`), so both binaries and the filter table are present. **Unverified:** the nat
+table with `DNAT` and the `owner` match (`xt_owner`) on the Android 16 and API 30 Research images.
+Android's base kernel config is believed to require the owner match, but that is from memory. The
+switch-on first runs a probe (`iptables -t nat -L OUTPUT -n` and a `-C` of an owner-match rule on a
+scratch chain) and refuses with the missing piece named ("This device's kernel has no `owner`
+match"). Live check L21.
 
 ## 8. Security model for the risky parts
 
@@ -1179,10 +1312,26 @@ loop.
 ### 8.6 Other new inputs
 
 GPX/KML, `uiautomator` XML, `dumpsys window` text, `pm get-app-links` output, `content` output,
-`mapping.txt`, `.aemulab` packs, Hermes headers, pulled DEX dumps and Frida event payloads are all
+`mapping.txt`, `.aemulab` packs, Hermes headers, pulled DEX dumps, Frida event payloads, TLS
+ClientHellos and HTTP request heads on the transparent listeners, and `iptables -L` counters are all
 untrusted. Each has stated caps, a bounded parser and plain-text display.
 
-## 9. Runs, caps and lifecycle (shared rules for F2, F4–F6, F8, F9, F11, F15)
+### 8.7 Transparent redirect (F21)
+
+- **Rules that outlive their purpose** would send an app's traffic to a closed port, or to a later
+  listener on the same port. Answers: every way out removes them (D21.6), each removal is checked
+  with `-C`, the device-up sweep removes leftovers, and the rules match one uid only.
+- **Script injection:** the uid and ports are numbers we check before they reach a fixed script as
+  arguments; no text from the device or the user is put in the script.
+- **Hostile ClientHello or request head:** bounded parsers (16 KiB, 64 KiB) with seeded mutation
+  tests; a parse failure closes that one connection.
+- **The transparent listeners** bind 127.0.0.1 only, like the existing listener, and accept only
+  what the emulator process owns, through the same `loopback_peer_owned_by` check the normal
+  listener's accepts get; anything else is closed.
+- **Scope:** only ports 80 and 443 of one uid; IPv6 to those ports is refused so nothing slips past
+  on IPv6; other ports pass through and are counted, never silently captured.
+
+## 9. Runs, caps and lifecycle (shared rules for F2, F4–F6, F8, F9, F11, F15, F21)
 
 - `RunKind` gains `DexDump { also }`, `Watch { methods, also }` and `Inspect(Inspect)` with
   `Inspect::{Classes, Memory, Keystore}`.
@@ -1194,21 +1343,24 @@ untrusted. Each has stated caps, a bounded parser and plain-text display.
 - Every new run has a consent dialog with its own wording (D8.6, D9.5, D11, D6: "Record code that
   `<package>` loads at runtime as root? Loaded files are copied to this computer.").
 - Device files (DEX dumps, the UI dump) are cleaned with the run and at device-up.
+- F21's redirect is not a Frida run and doesn't count against `MAX_RUNS_PER_DEVICE`; a run's own
+  spawn of the app keeps the app's redirect (D21.6).
 - `HOST_LINES_PER_SECOND` (500) still applies, with the per-run limits above inside it.
 
 ## 10. Data, settings and formats
 
 | Where | What | Notes |
 |---|---|---|
-| `settings.toml` `[mcp]` | `port`, `start_with_app` (false) | no token |
+| `settings.toml` `[mcp]` | `port` | no token; the switch state is never saved |
 | `<data>/keys/apk-signing.key`, `mcp-token.key` | signing key, MCP token | `FileKeyStore`, owner-only |
 | `<data>/signing/cert.der` | public signing certificate | 0700/0600 |
-| `<data>/patched/` | patched APKs | owner-only; swept never (user's files); "Reveal" in the UI |
+| `<data>/patched/` | patched APKs | owner-only; never cleaned automatically; total size, Reveal and Delete in the UI |
 | `<data>/annotations/a-<sha>.json` | renames, comments, bookmarks | owner-only, atomic |
 | `<workspace>/assessment.json` | suppressions | in exports |
 | `<workspace>/lab.json` | lab pack and progress | in exports |
 | `ui_state` | saved GPS points, last SMS senders, Device group open states | `bounded()` applies |
-| memory only | watch calls, memory hits, keystore results, dump list, sweep sheet, MCP activity | never written |
+| memory only | watch calls, memory hits, keystore results, dump list, sweep sheet, MCP activity, the core's log ring, the per-app redirect state | never written |
+| device kernel only | `AEMU_REDIR`, `AEMU_REDIR6` rules | removed on every way out and at device-up |
 
 The `.aemuworkspace` format stays 1: new files are optional entries, and 1.4.0 skips unknown names
 (M5 import matches entries by exact name). The builder confirms this with a test that imports a
@@ -1217,7 +1369,8 @@ The `.aemuworkspace` format stays 1: new files are optional entries, and 1.4.0 s
 ## 11. Testing strategy
 
 **Fakes:**
-- `aemu-testkit` `fake_grpc.rs`: every new RPC records its request, and tests assert the exact
+- `aemu-testkit` `fake_grpc.rs`: built out first (D1.2), since most of these RPCs return
+  `unimplemented` today. Every new RPC records its request, and tests assert the exact
   messages (GPS fix, SMS, phone operations, fingerprint press and release, battery, physical model,
   posture) and the `PhoneResponse` mapping.
 - `fake_console.rs`: asserts the rendered `network`/`gsm` lines, and that no free text can reach
@@ -1233,6 +1386,12 @@ the house style (no panics, caps hold, errors name the line or offset): GPX/KML,
 `dumpsys window`, `pm get-app-links`, `mapping.txt`, `.aemulab`, the Hermes header, the smali
 lexer/parser/assembler, the DEX IR reader and writer, our zip writer's reader-side checks, the
 signing-block verifier, and the MCP JSON-RPC and HTTP request handling.
+
+**Redirect (F21):** the rule scripts are fixed text checked by tests (arguments numeric only, `-C`
+before `-I`, removal verified); a fake device shell records them per way out (switch off, app
+stop, proxy off, device stop, window close, quit, device-up sweep); the SNI and request-head parsers
+get mutation tests; a local test drives a TLS client into the transparent listener and asserts the
+flow appears with `AppSource::Redirect` and the internal hop is never counted as an accept.
 
 **Round trips and properties:**
 - Smali print → assemble gives identical instructions and tries for every method in the test DEX
@@ -1290,7 +1449,8 @@ lists what to observe.
     true;
   - Timeline markers appear.
 - **L8 Watch:** enumerate, tick two overloads of one method, watch, and see the full arguments and
-  return values. Secret-looking values are hidden until Show secret text. Nothing about the values
+  return values. Secret-looking values are shown in full (marked, never hidden), and Copy copies
+  them in full. Nothing about the values
   appears in `app.log`, `ui/<avd>.json`, a saved session, a workspace export or MCP output (grep
   each for a planted value).
 - **L9 Memory:** a planted `FLAG{…}` in a test app is found by text and by "Text, then regex". The
@@ -1307,7 +1467,8 @@ lists what to observe.
   password field marked. A FLAG_SECURE window is marked. Selecting a node outlines it at every
   rotation.
 - **L15 Flutter:** a Flutter sample app's TLS verify is replaced (`hooked`), or reports
-  `missing` honestly. Note whether its traffic appears at all (Q3).
+  "Flutter engine not supported" honestly, naming the versions it was checked on. With F21 on, the
+  app's HTTPS appears in Traffic.
 - **L16 Sweep:** a 20-activity app gives a contact sheet, and crashes are attributed.
 - **L17 Deep links:** the Allsafe deep link appears, and Try prefills OpenLink. `pm get-app-links`
   shows states on Android 16 and "Needs Android 12" on an API 30 image.
@@ -1322,35 +1483,41 @@ lists what to observe.
   - with an MCP-capable assistant configured by "Copy connection details", `tools/list` works and
     `traffic_flows` and `workbench_method` answer;
   - a wrong token gives 401, and `curl -H 'Origin: http://evil.test'` gives 403;
-  - after an app restart it's off; with "Turn on when the app starts" it's on;
+  - after an app restart it's off, and there is no option to start it with the app;
+  - `logcat` answers from the ring while the Logcat tab streams, and says so when it doesn't;
+    `list_apps` lists the packages live;
   - no request leaves loopback, checked with Little Snitch or `lsof -i`.
+- **L21 Redirect:**
+  - on the Android 16 and API 30 Research images: `iptables -t nat -L` works, an `-m owner
+    --uid-owner` rule can be added, and `DNAT --to-destination 10.0.2.2:<port>` delivers to the
+    listener (or the probe refuses with the missing piece named);
+  - a Flutter sample app (with F15) and an OkHttp app with `Proxy.NO_PROXY` both show their HTTPS
+    in Traffic, attributed without "(inferred)";
+  - an app on a non-web port keeps working and the "not captured" count rises;
+  - an IPv6-capable request falls back to IPv4 (note any app that fails instead);
+  - the rules are gone (`iptables -t nat -S`, `ip6tables -S`) after: switch off, app stop, proxy
+    off, device stop, window close, quit, and after a forced app kill followed by device-up;
+  - a bypass restart of the app keeps the redirect.
 - **Windows:** all of the above stay untested on Windows, as for earlier milestones.
 
-## 13. Open questions (only the owner can answer)
+## 13. Open questions
 
-- **Q1 Order inside M7.** Twenty features in one milestone (decision 1) makes a long branch. Should
-  the plan ship them in internal waves, with one task list and reviews per wave? The suggested waves
-  are: (a) F3, F5, F1, F7, F2, F4, F17; (b) F8, F6, F9, F11, F12, F10, F13, F14; (c) F15, F16, F18,
-  F19, F20. The version would still be 1.5.0 at the end.
-- **Q2 Manifest patching.** Should "Make debuggable" (and other manifest flips) come later through
-  our own AXML writer? It is useful on Play Store devices, where `run-as` needs a debuggable app.
-- **Q3 Flutter traffic.** Without a per-app transparent redirect (iptables DNAT to the proxy plus a
-  transparent mode in our proxy), the Flutter part unpins traffic that never reaches the proxy.
-  Should that redirect be a follow-up milestone?
-- **Q4 MCP scope.** Should the tools include workspace notes, or exclude logcat? Logcat often
-  carries tokens, though `redact_secrets` covers the known shapes.
-- **Q5 Watch secret hiding.** Decision 2 says "full values". The spec still hides secret-rule
-  matches until "Show secret text", as everywhere else (D8.7). Is that hiding wanted for watch
-  runs, or should values show unhidden by default?
-- **Q6 Patched APK retention.** `<data>/patched/` is never swept. Is a cap, such as 50 files or
-  4 GiB with the oldest removed after a note, wanted?
-- **Q7 Legal.** The release blockers gain one: the owner's read on shipping a feature that re-signs
-  third-party APKs, and on MCP exposing device data to third-party assistants (README wording).
+None remain. The owner answered the earlier questions on 2026-12-21: the transparent redirect is in
+M7 (F21), watched values show in full without gating (D8.7), and logcat is in the MCP tools
+(D20.6). The rest became Calls: internal waves (section 14), no automatic cleaning of
+`<data>/patched/` (D19.1), manifest patching as a follow-up (section 4), and the legal reads moved
+to the release blockers (section 14).
 
 ## 14. Left to the builder
 
+- **Call: one branch with internal waves, in this order**, one task list, every task reviewed as it
+  lands, then the final whole-branch review and `/security-review` at the end. Nothing ships on its
+  own (F19 and F20 included); the version is 1.5.0 at the end.
+  - (a) F3, F5, F1, F7, F2, F4, F17;
+  - (b) F8, F6, F9, F11, F12, F10, F13, F14;
+  - (c) F15, F21, F16, F18, F19, F20 (F21 right after F15, which it pairs with).
 - Exact module and type names where this spec gives a shape, following the house names; and the
-  order of tasks within the waves (Q1).
+  order of tasks within each wave.
 - **Verify before building, recording each result in the plan:**
   - the `content` usage (D12.1);
   - `uiautomator dump` on the images (D14.1);
@@ -1362,7 +1529,9 @@ lists what to observe.
   - the MASTG IDs (D10.1);
   - the APK Signature Scheme v2/v3 pages (D19.6);
   - the Pixel profile values (D2.3);
-  - Flutter patterns (D15.3).
+  - Flutter patterns (D15.3);
+  - the nat table, `DNAT` and the `owner` match on the images, and plain HTTP inside a hudsucker
+    CONNECT tunnel (D21.7, D21.9).
 - The `dumpsys window` and `dumpsys package` token matching per API level, with fixtures from API
   30, 34 and 36.
 - UI copy through `design:ux-copy`; layout in the existing panel style; screenshots for the README
@@ -1373,4 +1542,7 @@ lists what to observe.
 - `docs/third-party-crates.txt` and `THIRD_PARTY_NOTICES.txt` are regenerated only if a dependency
   changes. None is planned; `aemu-mcp` is our own crate. Turning on more `hyper` features is not a
   new crate, but the list is still regenerated to confirm.
-- `/security-review` on F2, F4, F6, F9, F12, F14, F15, F19 and F20, and the parsers.
+- `/security-review` on F2, F4, F6, F9, F12, F14, F15, F19, F20 and F21, and the parsers.
+- **Release blockers** in `CLAUDE.md` gain two legal reads before the first public release (Call):
+  shipping a feature that re-signs third-party APKs, and the AI connection exposing device data to
+  third-party assistants (with the README's wording).
