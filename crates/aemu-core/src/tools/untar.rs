@@ -135,7 +135,7 @@ fn host_component(c: &str) -> Option<String> {
 
 /// `name` (already the final host name) with `.txt` added when it is one
 /// the host acts on by itself (see [`AUTO_RUN_EXTENSIONS`], `desktop.ini`).
-fn defuse_auto_run(name: String) -> String {
+pub(crate) fn defuse_auto_run(name: String) -> String {
     if is_auto_run_name(&name) {
         format!("{name}.txt")
     } else {

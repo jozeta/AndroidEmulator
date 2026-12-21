@@ -46,8 +46,22 @@ All notable changes to AndroidEmulator are listed here, newest first.
   summary has **Retry**; going Back to an earlier search no longer shows a later search's results
   ("Search again to see these results").
 - **Changed: an Unpin run's row reads "Bypass: Unpin".** Unpin is now one part of a bypass run,
-  which can also hold the root-detection and screenshot bypasses (their buttons come with the Frida
-  tab's update); a new bypass of an app restarts it with every part it already had.
+  which can also hold the root-detection and screenshot bypasses; a new bypass of an app restarts it
+  with every part it already had.
+- **Bypass root detection and Allow screenshots.** Two buttons beside **Unpin and restart** in the
+  Frida tab restart the app with root hidden from it (RootBeer, su and Magisk files, su commands,
+  build tags and properties) or with the secure flag that blocks screenshots cleared. Off, with the
+  reason as text, on Play Store devices and while a script runs in the app.
+- **Your own Frida scripts.** A **Scripts** section in the Frida tab: a list of saved scripts, a
+  monospace editor (256 KiB) with **Save**, **New script**, **Open a script file…**, **Show file** and
+  **Delete…**, **Start the app** or **Attach to it**, and collapsed **Run options** to add bypasses.
+  **Run** saves, then asks "Run “<script>” in <app> as root?" with the saved text's SHA-256, every
+  time; **Cancel** sends nothing. The workbench's **Hook this** opens its template here as a new,
+  unsaved script (a native hook for another ABI than the device's says so).
+- **Script output.** A script run's row has **Output**: its last 2 000 lines (time on a 24-hour
+  clock, kind, text) in the trace view's place, with a filter, **Copy all** and **Save as text…**
+  (`.txt` added to a name the computer would run by itself). Output is plain text, never saved with
+  the window, a session or a workspace.
 - **SQLite editor.** A SQLite file opens as a database in the viewer: tables, views, indexes and
   triggers with their row counts, Rows with a filter row under the headers, Structure, Info with a
   quick check, and **Search all tables** (plain or regex, Case; secret hits, keys too, stay hidden

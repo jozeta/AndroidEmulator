@@ -16,7 +16,13 @@
 //! [`SecretText`] the app puts on the clipboard only), which is never shown
 //! or logged. Errors and events carry our own text, never script output.
 
+mod output;
 mod runs;
+
+pub use output::{
+    OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
+    output_line_text, output_matches, output_text,
+};
 
 pub(crate) use runs::run_output;
 pub use runs::{
@@ -133,6 +139,16 @@ pub enum FridaCommand {
         spawn: bool,
         also: Vec<aemu_frida::BypassPart>,
     },
+    /// "Save as text…" of run `run`'s Output panel: its kept output lines
+    /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
+    /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
+    /// `Event::Error` ([`OUTPUT_SAVE_FAILED`]).
+    SaveOutput {
+        device: String,
+        run: RunId,
+        filter: OutputFilter,
+        dest: std::path::PathBuf,
+    },
 }
 
 impl FridaCommand {
@@ -144,7 +160,8 @@ impl FridaCommand {
             | FridaCommand::Bypass { device, .. }
             | FridaCommand::RunScript { device, .. }
             | FridaCommand::Trace { device, .. }
-            | FridaCommand::StopRun { device, .. } => device,
+            | FridaCommand::StopRun { device, .. }
+            | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
             | FridaCommand::CheckServer(d)
@@ -349,6 +366,15 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 parts,
             } => runs::bypass(&c, &device, package, parts).await.map(|_| ()),
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
+            FridaCommand::SaveOutput {
+                device,
+                run,
+                filter,
+                dest,
+            } => {
+                save_output(&c, &device, run, filter, dest).await;
+                return;
+            }
             FridaCommand::Trace {
                 device,
                 package,
@@ -383,6 +409,32 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
         }
         emit_view(&c, &device).await;
     });
+}
+
+/// Writes run `run`'s kept output (the lines that pass `filter`) to
+/// `dest` on a blocking worker; says where, or why not.
+async fn save_output(
+    c: &SharedCore,
+    device: &str,
+    run: RunId,
+    filter: OutputFilter,
+    dest: std::path::PathBuf,
+) {
+    let text = output_text(&run_output(c, device, run), &filter.0);
+    let done = tokio::task::spawn_blocking(move || output::write_output(&text, &dest))
+        .await
+        .unwrap_or_else(|_| Err("The save stopped.".to_owned()));
+    match done {
+        Ok(path) => c.emit(Event::Saved {
+            what: SAVED_OUTPUT.into(),
+            path,
+        }),
+        Err(why) => c.emit(Event::Error(uerr(
+            OUTPUT_SAVE_FAILED,
+            "Check that the folder is writable and has enough space.",
+            why,
+        ))),
+    }
 }
 
 /// The device's ABI if Frida can run on it, else the reason.

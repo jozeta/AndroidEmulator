@@ -666,6 +666,7 @@ impl App {
                 .with_panel_width(self.panel_width.clone())
                 .with_frames(std::sync::Arc::new(self.core.frames.clone()))
                 .with_traces(self.core.traces())
+                .with_output(std::sync::Arc::new(self.core.output_probe()))
                 .with_ui_store(self.ui_store.clone())
                 .with_unsaved_probe({
                     let probe = self.core.unsaved_probe();

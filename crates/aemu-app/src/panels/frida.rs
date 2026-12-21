@@ -1,8 +1,10 @@
 //! The Frida tab (Research devices): top to bottom, Frida's status and its
 //! download (behind its license, accepted by the user's click), the
 //! frida-server switch with its health and "Use with my tools", the app
-//! actions (Unpin and restart, Trace…), one row per injection run, and the
-//! trace view ([`super::traces`]).
+//! actions (Unpin and restart, Bypass root detection, Allow screenshots,
+//! Trace…), one row per injection run, the user's own scripts
+//! ([`super::scripts`]), and the trace view ([`super::traces`]), which a
+//! script run's Output panel takes the place of while it is open.
 //!
 //! The tab's state lives here, not in widgets, so it survives the panel
 //! closing and opening. Nothing secret ever reaches it: the server's token
@@ -12,8 +14,10 @@
 
 use super::highlights::{Relisted, clock_now};
 use super::marks::TextMarks;
-use super::traces::{TraceSource, TraceView, plain, preset_names};
+use super::scripts::{RunContext, ScriptsPane};
+use super::traces::{OutputSource, OutputView, TraceSource, TraceView, plain, preset_names};
 use crate::model::Availability;
+use crate::pickers::Pick;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
     BypassPart, Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT,
@@ -34,6 +38,11 @@ pub const MAX_RUN_LISTS: usize = 16;
 pub const SERVER_LABEL: &str = "Run the server";
 pub const TOOLS_LABEL: &str = "Use with my tools…";
 pub const UNPIN_LABEL: &str = "Unpin and restart";
+pub const ROOT_LABEL: &str = "Bypass root detection";
+pub const SCREENSHOTS_LABEL: &str = "Allow screenshots";
+/// A script run's button that shows its Output panel.
+pub const OUTPUT_LABEL: &str = "Output";
+pub use super::traces::SAVE_OUTPUT_LABEL;
 pub const TRACE_LABEL: &str = "Trace…";
 pub const START_TRACE_LABEL: &str = "Start trace";
 /// What "Use with my tools" asks the user to understand before the copy.
@@ -56,38 +65,16 @@ const NO_APP: &str = "Choose an app first";
 pub(crate) const TOO_MANY: &str = "At most 4 Frida runs at a time. Stop one first.";
 const NO_PRESET: &str = "Choose at least one preset";
 const NOT_RUNNING: &str = "Start the server first";
+/// Why the bypasses wait: a script run is never replaced (decision 6).
+pub(crate) const SCRIPT_RUNS: &str = "A script runs in this app. Stop it first.";
+/// Why a script can't run: one Frida run per app.
+const APP_HAS_RUN: &str = "This app already has a Frida run. Stop it first.";
 const DOWNLOADING: &str = "Frida is being downloaded";
 /// What the status says while Frida's download runs.
 const DOWNLOADING_TEXT: &str = "Downloading Frida…";
 /// Frida's packages for one device (its server and its inject tool): an
 /// install ends once each of them has ended (installed, failed or refused).
 const FRIDA_PACKAGES: u64 = 2;
-
-/// Characters of a pending hook template shown as its preview.
-const HOOK_PREVIEW: usize = 200;
-
-/// A hook template from the workbench ("Hook this"), held until the Scripts
-/// editor (M6 T21) opens it as a new unsaved script. Until then the tab
-/// shows it with Copy and Dismiss. Its text is the app's names in a
-/// template: plain, never logged; `Debug` shows lengths only.
-#[derive(Clone, PartialEq, Eq)]
-pub struct PendingHook {
-    pub name_hint: String,
-    pub text: String,
-    pub abi: Option<String>,
-}
-
-impl std::fmt::Debug for PendingHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "PendingHook(name_hint: {} bytes, text: {} bytes, abi: {:?} bytes)",
-            self.name_hint.len(),
-            self.text.len(),
-            self.abi.as_ref().map(String::len)
-        )
-    }
-}
 
 /// The tab's state for one device window.
 #[derive(Debug)]
@@ -142,9 +129,10 @@ pub struct FridaTab {
     /// "How to use Frida" is open (closed at first; never saved).
     help_open: bool,
     pub traces: TraceView,
-    /// The latest hook template from a workbench, for the Scripts editor
-    /// (M6 T21 opens it there and drops this card).
-    pub pending_hook: Option<PendingHook>,
+    /// The user's scripts: the list, the editor and Run.
+    pub scripts: ScriptsPane,
+    /// A script run's Output panel (shown in the trace view's place).
+    pub output: OutputView,
 }
 
 /// The help's steps: a title and its plain text (never Markdown), naming
@@ -154,8 +142,9 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
     vec![
         (
             "What Frida does here",
-            "Frida hooks into apps on Research devices, to switch off an app's certificate \
-             pinning or to record the APIs it calls."
+            "Frida hooks into apps on Research devices: to switch off an app's certificate \
+             pinning, root detection or screenshot block, to record the APIs it calls, or to \
+             run your own scripts."
                 .to_owned(),
         ),
         (
@@ -189,7 +178,18 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
             ),
         ),
         (
-            "3. Trace an app's API calls",
+            "3. Bypass root detection and allow screenshots",
+            format!(
+                "Next to \"{UNPIN_LABEL}\", \"{ROOT_LABEL}\" hides root from the app (RootBeer's \
+                 checks, su and Magisk files, su commands, build tags and properties) and \
+                 \"{SCREENSHOTS_LABEL}\" clears the secure flag that blocks screenshots and screen \
+                 recording. Each restarts the app with every bypass it already has, in one run. \
+                 While a script runs in the app they wait: stop the script first, or tick the \
+                 bypass under the script's Run options."
+            ),
+        ),
+        (
+            "4. Trace an app's API calls",
             format!(
                 "Under Apps, choose the app and click \"{TRACE_LABEL}\". Tick the presets ({}), \
                  then pick \"Start the app\" (force-stops it and traces it from its first call) or \
@@ -204,7 +204,20 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
             ),
         ),
         (
-            "4. The server and your own tools",
+            "5. Run your own scripts",
+            format!(
+                "Under Scripts, click \"{new}\" (or \"Hook this\" in the workbench, or \"{open}\"), \
+                 write the script and click \"{save}\". \"{run}\" saves it, then asks before it \
+                 runs as root in the app chosen under Apps, every time. Its lines show under the \
+                 run's \"{OUTPUT_LABEL}\", with a filter, Copy all and \"{SAVE_OUTPUT_LABEL}\".",
+                new = super::scripts::NEW_LABEL,
+                open = super::scripts::IMPORT_LABEL,
+                save = super::scripts::SAVE_LABEL,
+                run = super::scripts::RUN_LABEL,
+            ),
+        ),
+        (
+            "6. The server and your own tools",
             format!(
                 "Unpin and Trace don't need the server. Turn on \"{SERVER_LABEL}\" only to use \
                  Frida's own tools on this computer with this device: it runs on the device's own \
@@ -214,14 +227,14 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
             ),
         ),
         (
-            "5. Runs",
+            "7. Runs",
             format!(
-                "Each Unpin or Trace is a run with a row under Runs: its state, the hits (pinning \
-                 checks bypassed) or calls, and \"Stop\" to end it. At most {MAX_RUNS_PER_DEVICE} \
-                 runs can be active per device, and a new Unpin of an app replaces its earlier one. \
-                 Click the app's name to see \"Hooked\", the hooks that were placed, and \"Not \
-                 found\", the classes or methods the app doesn't have (usual for libraries it \
-                 doesn't use)."
+                "Each bypass, trace or script is a run with a row under Runs: its state, the hits \
+                 (checks bypassed) or calls, and \"Stop\" to end it. At most {MAX_RUNS_PER_DEVICE} \
+                 runs can be active per device, one per app. A new bypass of an app restarts it \
+                 with the bypasses it already had and the new one. Click the app's name to see \
+                 \"Hooked\", the hooks that were placed, and \"Not found\", the classes or \
+                 methods the app doesn't have (usual for libraries it doesn't use)."
             ),
         ),
         (
@@ -263,7 +276,8 @@ impl Default for FridaTab {
             scroll_to_run: None,
             help_open: false,
             traces: TraceView::default(),
-            pending_hook: None,
+            scripts: ScriptsPane::default(),
+            output: OutputView::default(),
         }
     }
 }
@@ -408,6 +422,11 @@ impl FridaTab {
             .retain(|run| view.runs.iter().any(|r| r.run.0 == *run));
         self.hit_hosts
             .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
+        if let Some(run) = self.output.run
+            && !view.runs.iter().any(|r| r.run == run)
+        {
+            self.output.close();
+        }
         if view.installed.as_deref() == Some(FRIDA_VERSION) && self.progress.is_none() {
             self.install_job = None;
         }
@@ -419,6 +438,9 @@ impl FridaTab {
     pub fn on_run(&mut self, run: RunId, update: RunUpdate) {
         if let RunUpdate::ScriptError(text) = &update {
             self.last_error.insert(run.0, plain(text, ERROR_CHARS));
+        }
+        if let RunUpdate::Output(lines) = &update {
+            self.output.on_output(run, lines);
         }
         if let RunUpdate::Hit {
             host: Some(host), ..
@@ -459,7 +481,7 @@ impl FridaTab {
             }
             RunUpdate::Dropped(total) => r.dropped = r.dropped.max(total),
             RunUpdate::ScriptError(_) => r.errors = r.errors.saturating_add(1),
-            // The run's Output panel (Task 21) pulls the lines themselves.
+            // Counted here; an open Output panel took the lines above.
             RunUpdate::Output(lines) => {
                 r.output_lines = r.output_lines.saturating_add(lines.len() as u64);
             }
@@ -471,6 +493,7 @@ impl FridaTab {
     /// them (a colour or order change lists nothing again).
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
         self.traces.set_highlighter(hl);
+        self.output.set_highlighter(hl);
         if self.hl.as_ref().is_some_and(|old| old.same_words(hl)) {
             self.hl = Some(Arc::clone(hl));
             return;
@@ -623,6 +646,8 @@ impl FridaTab {
         self.last_error.clear();
         self.open_runs.clear();
         self.hit_hosts.clear();
+        self.output.close();
+        self.scripts.consent = None;
         self.relist();
     }
 
@@ -643,6 +668,7 @@ impl FridaTab {
             trace_filter: (!filter.is_empty()).then(|| filter.to_owned()),
             presets: Some(self.presets.iter().map(|p| p.id().to_owned()).collect()),
             spawn: Some(self.spawn),
+            script: self.scripts.selected_name(),
         }
     }
 
@@ -658,6 +684,9 @@ impl FridaTab {
         }
         if let Some(spawn) = s.spawn {
             self.spawn = spawn;
+        }
+        if let Some(name) = s.script.as_deref() {
+            self.scripts.restore(Some(name));
         }
     }
 
@@ -715,44 +744,141 @@ impl FridaTab {
         }
     }
 
-    /// The hook template a workbench sent: its name, the start of its
-    /// text, Copy and Dismiss.
-    pub fn pending_hook_ui(&mut self, ui: &mut Ui) {
-        let Some(hook) = &self.pending_hook else {
-            return;
-        };
-        let mut dismiss = false;
-        ui.group(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Hook template from the workbench: {}",
-                    plain(&hook.name_hint, 64)
-                ))
-                .strong(),
-            );
-            let preview = hook
-                .text
-                .lines()
-                .find(|l| l.starts_with("const "))
-                .unwrap_or_default();
-            ui.add(Label::new(
-                RichText::new(plain(preview, HOOK_PREVIEW)).monospace(),
-            ));
-            ui.horizontal(|ui| {
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(hook.text.clone());
-                }
-                if ui.button("Dismiss").clicked() {
-                    dismiss = true;
-                }
-            });
-            muted(
-                ui,
-                "Copy puts the whole template on the clipboard, to paste into a script.",
-            );
+    /// Whether a script runs in `package` now.
+    fn script_runs_in(&self, package: &str) -> bool {
+        self.view.as_ref().is_some_and(|v| {
+            v.runs.iter().any(|r| {
+                is_active(r) && r.package == package && matches!(r.kind, RunKind::Script { .. })
+            })
+        })
+    }
+
+    /// Whether the bypasses (Unpin, root detection, screenshots) can be
+    /// used, or why not: as Unpin and Trace, and never over a running
+    /// script (decision 6).
+    fn bypass_availability(&self, device: DeviceKind) -> Availability {
+        if device == DeviceKind::PlayStore {
+            return Err(FRIDA_NEEDS_ROOT);
+        }
+        self.run_availability()?;
+        match &self.package {
+            Some(p) if self.script_runs_in(p) => Err(SCRIPT_RUNS),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a script can run now, or why not (the editor adds its own
+    /// reasons).
+    fn script_availability(&self, device: DeviceKind) -> Availability {
+        if device == DeviceKind::PlayStore {
+            return Err(FRIDA_NEEDS_ROOT);
+        }
+        self.run_availability()?;
+        let busy = self.package.as_deref().is_some_and(|p| {
+            self.view
+                .as_ref()
+                .is_some_and(|v| v.runs.iter().any(|r| is_active(r) && r.package == p))
         });
-        if dismiss {
-            self.pending_hook = None;
+        if busy { Err(APP_HAS_RUN) } else { Ok(()) }
+    }
+
+    /// The device's ABI as Android names it, once known.
+    fn device_abi(&self) -> Option<&'static str> {
+        match self.view.as_ref().map(|v| &v.support) {
+            Some(Ok(abi)) => Some(abi_name(*abi)),
+            _ => None,
+        }
+    }
+
+    /// A hook template from the workbench ("Hook this"): a new unsaved
+    /// script in the editor (the device window shows this tab).
+    pub fn open_hook_template(&mut self, name_hint: String, text: String, abi: Option<String>) {
+        self.scripts.open_template(name_hint, text, abi);
+    }
+
+    /// The Scripts section: the list, the editor, Save and Run.
+    fn scripts_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        pick: &mut Option<Pick>,
+        out: &mut Vec<Command>,
+    ) {
+        let package = self.package.clone();
+        let cx = RunContext {
+            device: id,
+            package: package.as_deref(),
+            run: self.script_availability(device),
+            device_abi: self.device_abi(),
+        };
+        self.scripts.ui(ui, &cx, pick, out);
+    }
+
+    /// The bypass buttons (Unpin, root detection, screenshots) in one row,
+    /// with Trace… after them where `trace` says so, and the reasons they
+    /// can't be used as text under the row (each once).
+    fn action_row(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        trace: Option<Availability>,
+        out: &mut Vec<Command>,
+    ) {
+        let bypass = self.bypass_availability(device);
+        ui.horizontal_wrapped(|ui| {
+            if widgets::action_button(ui, UNPIN_LABEL, bypass)
+                && let Some(package) = self.package.clone()
+            {
+                out.push(Command::Frida(FridaCommand::Unpin {
+                    device: id.to_owned(),
+                    package,
+                }));
+            }
+            for (label, part) in [
+                (ROOT_LABEL, BypassPart::Root),
+                (SCREENSHOTS_LABEL, BypassPart::Screenshots),
+            ] {
+                if widgets::action_button(ui, label, bypass)
+                    && let Some(package) = self.package.clone()
+                {
+                    out.push(Command::Frida(FridaCommand::Bypass {
+                        device: id.to_owned(),
+                        package,
+                        parts: vec![part],
+                    }));
+                }
+            }
+            if let Some(available) = trace {
+                let button = ui.add_enabled(
+                    available.is_ok(),
+                    egui::Button::selectable(self.trace_open, TRACE_LABEL),
+                );
+                match available {
+                    Ok(()) => {
+                        if button
+                            .on_hover_text(
+                                "Records the app's calls to the APIs of the presets you choose",
+                            )
+                            .clicked()
+                        {
+                            self.trace_open = !self.trace_open;
+                        }
+                    }
+                    Err(why) => {
+                        button.on_disabled_hover_text(why);
+                    }
+                }
+            }
+        });
+        if let Err(why) = bypass {
+            muted(ui, why);
+        }
+        if let Some(Err(why)) = trace
+            && bypass != Err(why)
+        {
+            muted(ui, why);
         }
     }
 
@@ -765,19 +891,38 @@ impl FridaTab {
         device: DeviceKind,
         apps: &[PackageInfo],
         traces: Option<&dyn TraceSource>,
+        output: Option<&dyn OutputSource>,
         now: f64,
+        pick: &mut Option<Pick>,
         out: &mut Vec<Command>,
     ) {
         let has_loaded = traces.is_some_and(|t| !t.loaded().is_empty());
-        self.pending_hook_ui(ui);
         if device == DeviceKind::PlayStore {
-            // No buttons: Frida needs root.
+            // Frida needs root: the bypasses and Run say so; scripts can
+            // still be written (a workbench's "Hook this" opens here).
             ui.label(RichText::new(FRIDA_NEEDS_ROOT).strong());
-            self.help(ui, id);
+            ScrollArea::vertical()
+                .id_salt(("frida-tab", id))
+                .max_height(if has_loaded {
+                    (ui.available_height() - super::traces::VIEW_MIN).max(UPPER_MIN)
+                } else {
+                    f32::INFINITY
+                })
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    self.help(ui, id);
+                    section(ui, id, "Apps", |ui| {
+                        self.action_row(ui, id, device, None, out)
+                    });
+                    section(ui, id, "Scripts", |ui| {
+                        self.scripts_ui(ui, id, device, pick, out);
+                    });
+                });
             if let (true, Some(t)) = (has_loaded, traces) {
                 ui.add_space(8.0);
                 self.traces.ui(ui, id, t, now);
             }
+            self.dialogs(ui, id, device, out);
             return;
         }
         self.ask_view(id, now, out);
@@ -797,7 +942,8 @@ impl FridaTab {
             None => Ok(None),
         };
         let has_device_traces = traces.is_some_and(|t| !t.traces(id).is_empty());
-        let show_traces = traces.is_some() && (has_loaded || has_device_traces);
+        let show_output = self.output.run.is_some();
+        let show_traces = show_output || (traces.is_some() && (has_loaded || has_device_traces));
         // The trace view keeps the height it needs (its pager and the
         // selected call stay on screen); the sections above scroll in the
         // rest, and each folds away.
@@ -819,20 +965,40 @@ impl FridaTab {
                     Ok(abi) => {
                         section(ui, id, "Frida", |ui| self.status(ui, *abi));
                         section(ui, id, "Server", |ui| self.server(ui, id, out));
-                        section(ui, id, "Apps", |ui| self.apps(ui, id, apps, out));
+                        section(ui, id, "Apps", |ui| self.apps(ui, id, device, apps, out));
                         section(ui, id, "Runs", |ui| self.runs(ui, id, out));
+                        section(ui, id, "Scripts", |ui| {
+                            self.scripts_ui(ui, id, device, pick, out);
+                        });
                     }
                 }
             });
-        if let (true, Some(t)) = (show_traces, traces) {
+        if show_traces {
             ui.separator();
             if self.any_active() {
                 active_line(ui);
             }
-            self.traces.ui(ui, id, t, now);
+            if show_output {
+                self.output.ui(ui, id, output, pick);
+            } else if let Some(t) = traces {
+                self.traces.ui(ui, id, t, now);
+            }
         }
         self.license_dialog(ui, id, now, out);
         self.copy_dialog(ui, id, out);
+        self.dialogs(ui, id, device, out);
+    }
+
+    /// The Scripts section's questions (consent, discard, delete).
+    fn dialogs(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+        let package = self.package.clone();
+        let cx = RunContext {
+            device: id,
+            package: package.as_deref(),
+            run: self.script_availability(device),
+            device_abi: self.device_abi(),
+        };
+        self.scripts.dialogs(ui, &cx, out);
     }
 
     /// "How to use Frida": closed until clicked, kept open or shut while
@@ -981,7 +1147,14 @@ impl FridaTab {
     }
 
     /// The app choice and its actions.
-    fn apps(&mut self, ui: &mut Ui, id: &str, apps: &[PackageInfo], out: &mut Vec<Command>) {
+    fn apps(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        apps: &[PackageInfo],
+        out: &mut Vec<Command>,
+    ) {
         let selected = self
             .package
             .as_deref()
@@ -1004,50 +1177,8 @@ impl FridaTab {
                 }
             });
         let available = self.run_availability();
-        ui.horizontal_wrapped(|ui| {
-            let unpin = ui.add_enabled(available.is_ok(), egui::Button::new(UNPIN_LABEL));
-            match available {
-                Ok(()) => {
-                    if unpin
-                        .on_hover_text(
-                            "Force-stops the app and starts it again with certificate pinning \
-                             switched off",
-                        )
-                        .clicked()
-                        && let Some(package) = self.package.clone()
-                    {
-                        out.push(Command::Frida(FridaCommand::Unpin {
-                            device: id.to_owned(),
-                            package,
-                        }));
-                    }
-                }
-                Err(why) => {
-                    unpin.on_disabled_hover_text(why);
-                }
-            }
-            let trace = ui.add_enabled(
-                available.is_ok(),
-                egui::Button::selectable(self.trace_open, TRACE_LABEL),
-            );
-            match available {
-                Ok(()) => {
-                    if trace
-                        .on_hover_text(
-                            "Records the app's calls to the APIs of the presets you choose",
-                        )
-                        .clicked()
-                    {
-                        self.trace_open = !self.trace_open;
-                    }
-                }
-                Err(why) => {
-                    trace.on_disabled_hover_text(why);
-                }
-            }
-        });
-        if let Err(why) = available {
-            muted(ui, why);
+        self.action_row(ui, id, device, Some(available), out);
+        if available.is_err() {
             return;
         }
         if self.trace_open {
@@ -1120,7 +1251,10 @@ impl FridaTab {
             muted(ui, format!("{active} active"));
         }
         if runs.is_empty() {
-            muted(ui, "No runs yet. Unpin or trace an app to start one.");
+            muted(
+                ui,
+                "No runs yet. Bypass, trace or run a script in an app to start one.",
+            );
             return;
         }
         for r in &runs {
@@ -1189,6 +1323,17 @@ impl FridaTab {
                 }
                 ui.label(RichText::new(text).color(p.warn_text))
                     .on_hover_text("Calls or lines over the rate or size limits were not kept");
+            }
+            if matches!(r.kind, RunKind::Script { .. }) || r.output_lines > 0 {
+                let shown = self.output.run == Some(r.run);
+                if ui.selectable_label(shown, OUTPUT_LABEL).clicked() {
+                    if shown {
+                        self.output.close();
+                    } else {
+                        self.output.open(r.run, output_title(r));
+                    }
+                }
+                muted(ui, count(r.output_lines, "line", "lines"));
             }
             if r.errors > 0 {
                 let label = ui.label(
@@ -1319,6 +1464,22 @@ impl FridaTab {
     }
 }
 
+/// The Output panel's title: the script and the app (plain).
+fn output_title(r: &RunView) -> String {
+    match &r.kind {
+        RunKind::Script { name, .. } => format!(
+            "Output of “{}” in {}",
+            plain(name, NAME_CHARS),
+            plain(&r.package, NAME_CHARS)
+        ),
+        kind => format!(
+            "Output of {} in {}",
+            kind_text(kind),
+            plain(&r.package, NAME_CHARS)
+        ),
+    }
+}
+
 /// The line over the trace view while runs record.
 fn active_line(ui: &mut Ui) {
     let p = crate::theme::palette_of(ui);
@@ -1330,9 +1491,9 @@ fn active_line(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::super::table::testing as input;
-    use super::super::traces::testing::{FakeTraces, call};
+    use super::super::traces::testing::{FakeOutput, FakeTraces, call};
     use super::*;
-    use aemu_core::OffsetDateTime;
+    use aemu_core::{OffsetDateTime, OutputLine};
 
     fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
         output
@@ -1354,6 +1515,8 @@ mod tests {
         device: DeviceKind,
         apps: Vec<PackageInfo>,
         traces: Option<FakeTraces>,
+        output: Option<FakeOutput>,
+        pick: Option<crate::pickers::Pick>,
         now: f64,
         /// The window's size.
         size: (f32, f32),
@@ -1370,6 +1533,8 @@ mod tests {
                     apk_path: "/data/app/base.apk".into(),
                 }],
                 traces: None,
+                output: None,
+                pick: None,
                 now: 1.0,
                 size: (900.0, 1400.0),
             }
@@ -1387,8 +1552,10 @@ mod tests {
             let mut out = vec![];
             let (tab, device, apps, now) = (&mut self.tab, self.device, &self.apps, self.now);
             let traces = self.traces.as_ref().map(|t| t as &dyn TraceSource);
+            let source = self.output.as_ref().map(|o| o as &dyn OutputSource);
+            let pick = &mut self.pick;
             let mut output = self.ctx.run_ui(input::input(self.size, events), |ui| {
-                tab.ui(ui, "d", device, apps, traces, now, &mut out);
+                tab.ui(ui, "d", device, apps, traces, source, now, pick, &mut out);
             });
             output.textures_delta.clear();
             (out, output)
@@ -1551,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn play_store_shows_reason_and_no_buttons() {
+    fn play_store_shows_reason_and_no_frida_actions() {
         let mut b = Bench::new(DeviceKind::PlayStore);
         b.traces = Some(FakeTraces::default());
         let mut all = b.pass(vec![]).0;
@@ -1563,14 +1730,19 @@ mod tests {
             download_label().as_str(),
             SERVER_LABEL,
             TOOLS_LABEL,
-            UNPIN_LABEL,
             TRACE_LABEL,
             "Stop",
         ] {
             assert!(!shown.iter().any(|t| t == label), "{label} in {shown:?}");
         }
-        // Not even the core is asked.
-        assert!(all.is_empty(), "{all:?}");
+        // Frida isn't asked about; only the script list is (scripts can
+        // be written here, not run).
+        assert!(frida(&all).is_empty(), "{all:?}");
+        assert!(
+            all.iter()
+                .all(|c| matches!(c, Command::Scripts(aemu_core::ScriptCommand::List))),
+            "{all:?}"
+        );
         // A Research device's view naming a reason shows it, without buttons.
         let mut b = Bench::new(DeviceKind::Research);
         let mut v = view(None, ServerHealth::Stopped, vec![]);
@@ -2136,11 +2308,11 @@ mod tests {
             "{shown:?}"
         );
         assert!(shows(&shown, &format!("\"{UNPIN_LABEL}\"")));
-        // Still no buttons and nothing asked of the core.
-        for label in [SERVER_LABEL, TOOLS_LABEL, UNPIN_LABEL, TRACE_LABEL] {
+        // Still no server or trace, and nothing asked of Frida.
+        for label in [SERVER_LABEL, TOOLS_LABEL, TRACE_LABEL] {
             assert!(!shown.iter().any(|t| t == label), "{label} in {shown:?}");
         }
-        assert!(all.is_empty(), "{all:?}");
+        assert!(frida(&all).is_empty(), "{all:?}");
     }
 
     #[test]
@@ -2232,27 +2404,252 @@ mod tests {
         assert!(TOO_MANY.contains(&MAX_RUNS_PER_DEVICE.to_string()));
     }
 
+    fn bypasses(out: &[Command]) -> Vec<(&str, &[BypassPart])> {
+        frida(out)
+            .into_iter()
+            .filter_map(|c| match c {
+                FridaCommand::Bypass {
+                    device,
+                    package,
+                    parts,
+                } if device == "d" => Some((package.as_str(), parts.as_slice())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_pending_hook_template_is_shown_with_copy_and_dismiss() {
-        let mut tab = FridaTab {
-            pending_hook: Some(PendingHook {
-                name_hint: "hook-login-check".into(),
-                text: "const CLASS_NAME = \"com.ex.Login\";".into(),
-                abi: None,
-            }),
-            ..FridaTab::default()
-        };
-        let ctx = egui::Context::default();
-        let shown = crate::workspaces::testing::texts(&ctx, |ui| tab.pending_hook_ui(ui));
+    fn bypass_buttons_send_bypass_with_their_part() {
+        let mut b = Bench::research();
+        // No app chosen: they say why and send nothing.
+        assert!(b.drawn().iter().any(|t| t == NO_APP));
+        assert!(bypasses(&b.click(ROOT_LABEL)).is_empty());
+        b.tab.package = Some("com.example.app".into());
+        let out = b.click(ROOT_LABEL);
+        assert_eq!(
+            bypasses(&out),
+            [("com.example.app", &[BypassPart::Root][..])],
+            "{out:?}"
+        );
+        let out = b.click(SCREENSHOTS_LABEL);
+        assert_eq!(
+            bypasses(&out),
+            [("com.example.app", &[BypassPart::Screenshots][..])],
+            "{out:?}"
+        );
+        // They sit with Unpin, which keeps its own command.
+        let out = b.click(UNPIN_LABEL);
+        assert!(matches!(
+            not_check(&out).as_slice(),
+            [FridaCommand::Unpin { .. }]
+        ));
+    }
+
+    #[test]
+    fn bypass_buttons_disabled_on_play_store_with_reason() {
+        let mut b = Bench::new(DeviceKind::PlayStore);
+        b.tab.package = Some("com.example.app".into());
+        let shown = b.drawn();
+        for label in [UNPIN_LABEL, ROOT_LABEL, SCREENSHOTS_LABEL] {
+            assert!(shown.iter().any(|t| t == label), "{label} in {shown:?}");
+            let out = b.click(label);
+            assert!(frida(&out).is_empty(), "{label}: {out:?}");
+        }
+        // The reason is text, under the buttons (not only on hover).
+        let reasons = shown.iter().filter(|t| *t == FRIDA_NEEDS_ROOT).count();
+        assert!(reasons >= 2, "the header and the buttons: {shown:?}");
+    }
+
+    #[test]
+    fn bypass_disabled_while_script_runs_with_reason() {
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(
+                3,
+                RunKind::Script {
+                    name: "probe".into(),
+                    also: vec![],
+                },
+                FridaRunState::Running,
+            )],
+        ));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == SCRIPT_RUNS), "{shown:?}");
+        for label in [UNPIN_LABEL, ROOT_LABEL, SCREENSHOTS_LABEL] {
+            assert!(not_check(&b.click(label)).is_empty(), "{label}");
+        }
+        // Another app is free.
+        b.apps.push(PackageInfo {
+            package: "com.other".into(),
+            apk_path: "/data/app/o.apk".into(),
+        });
+        b.tab.package = Some("com.other".into());
+        assert!(!b.drawn().iter().any(|t| t == SCRIPT_RUNS));
+        assert_eq!(bypasses(&b.click(ROOT_LABEL)).len(), 1);
+    }
+
+    fn script_run(id: u64, lines: u64) -> RunView {
+        let mut r = run(
+            id,
+            RunKind::Script {
+                name: "probe".into(),
+                also: vec![BypassPart::Root],
+            },
+            FridaRunState::Running,
+        );
+        r.output_lines = lines;
+        r
+    }
+
+    fn out_line(text: &str) -> OutputLine {
+        OutputLine {
+            at_ms: 1_797_494_887_123,
+            kind: aemu_core::OutputKind::Console,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn script_run_row_shows_name_and_parts() {
+        let mut b = Bench::research();
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![
+                script_run(1, 2),
+                run(
+                    2,
+                    RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Screenshots]),
+                    FridaRunState::Running,
+                ),
+            ],
+        ));
+        let shown = b.drawn();
         assert!(
-            shown.iter().any(|t| t.contains("hook-login-check")),
+            shown
+                .iter()
+                .any(|t| t == "Script: probe (also: Root detection)"),
             "{shown:?}"
         );
-        assert!(shown.iter().any(|t| t == "Copy"), "{shown:?}");
-        assert!(shown.iter().any(|t| t == "Dismiss"), "{shown:?}");
         assert!(
-            shown.iter().any(|t| t.contains("com.ex.Login")),
-            "the template's start is shown as text: {shown:?}"
+            shown.iter().any(|t| t == "Bypass: Unpin, Screenshots"),
+            "{shown:?}"
         );
+        assert!(shown.iter().any(|t| t == OUTPUT_LABEL), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "2 lines"), "{shown:?}");
+        // A batch counts on the row.
+        b.tab
+            .on_run(RunId(1), RunUpdate::Output(vec![out_line("x")]));
+        assert!(b.drawn().iter().any(|t| t == "3 lines"));
+    }
+
+    #[test]
+    fn output_rows_sanitized_and_filterable() {
+        let mut b = Bench::research();
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![script_run(1, 3)],
+        ));
+        let source = FakeOutput::default();
+        source.lines.lock().unwrap().extend([
+            out_line("Script loaded"),
+            out_line("token=\u{202e}abc\u{1b}[31m"),
+            out_line("login ok"),
+        ]);
+        b.output = Some(source);
+        b.click(OUTPUT_LABEL);
+        let shown = b.drawn();
+        assert!(
+            shown.iter().any(|t| t.ends_with("Script loaded")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.ends_with("token=abc␛[31m")),
+            "{shown:?}"
+        );
+        for t in &shown {
+            assert!(!t.contains('\u{1b}') && !t.contains('\u{202e}'), "{t:?}");
+        }
+        // Pulled once on open, then batches are added.
+        assert_eq!(*b.output.as_ref().unwrap().pulls.lock().unwrap(), 1);
+        b.tab
+            .on_run(RunId(1), RunUpdate::Output(vec![out_line("login failed")]));
+        let shown = b.drawn();
+        assert!(
+            shown.iter().any(|t| t.ends_with("login failed")),
+            "{shown:?}"
+        );
+        assert_eq!(*b.output.as_ref().unwrap().pulls.lock().unwrap(), 1);
+        // The filter keeps the lines whose text holds it, in any case.
+        b.tab.output.filter = "LOGIN".into();
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t.ends_with("login ok")));
+        assert!(shown.iter().any(|t| t.ends_with("login failed")));
+        assert!(
+            !shown.iter().any(|t| t.ends_with("Script loaded")),
+            "{shown:?}"
+        );
+        // Copy all copies the filtered lines as plain text.
+        assert_eq!(b.tab.output.copy_text().lines().count(), 2);
+        // The filter's text isn't saved with the window.
+        let saved = format!("{:?}", b.tab.ui_state());
+        assert!(!saved.contains("LOGIN"), "{saved}");
+    }
+
+    #[test]
+    fn save_output_uses_picker() {
+        let mut b = Bench::research();
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![script_run(1, 0)],
+        ));
+        b.click(OUTPUT_LABEL);
+        b.tab.output.filter = "ok".into();
+        let out = b.click(SAVE_OUTPUT_LABEL);
+        assert!(out.is_empty(), "the picker first: {out:?}");
+        let pick = b.pick.take().expect("a picker");
+        assert_eq!(
+            pick,
+            crate::pickers::Pick::SaveFridaOutput {
+                run: RunId(1),
+                filter: aemu_core::OutputFilter("ok".into()),
+            }
+        );
+        // The path chosen becomes the core's command; cancelled: nothing.
+        assert!(crate::pickers::commands_for("d", &pick, vec![]).is_empty());
+        let cmds = crate::pickers::commands_for("d", &pick, vec!["/tmp/o.txt".into()]);
+        assert!(
+            matches!(cmds.as_slice(), [Command::Frida(FridaCommand::SaveOutput { device, run, filter, dest })]
+                if device == "d" && run.0 == 1 && filter.0 == "ok" && dest.ends_with("o.txt")),
+            "{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn script_text_never_in_ui_state() {
+        let mut tab = FridaTab::default();
+        tab.scripts
+            .open_template("hook-x".into(), "SECRET_BODY".into(), None);
+        assert_eq!(tab.ui_state().script, None, "an unsaved script has no name");
+        tab.scripts.open = Some(super::super::scripts::OpenScript {
+            name: Some("probe".into()),
+            hint: "probe".into(),
+            text: "SECRET_BODY".into(),
+            dirty: false,
+            abi: None,
+        });
+        let saved = tab.ui_state();
+        assert_eq!(saved.script.as_deref(), Some("probe"));
+        assert!(!format!("{saved:?}").contains("SECRET_BODY"));
+        assert!(!format!("{tab:?}").contains("SECRET_BODY"));
+        // Restored, the name is opened once the list shows it.
+        let mut again = FridaTab::default();
+        again.restore_ui(&saved);
+        assert_eq!(again.scripts.selected_name().as_deref(), Some("probe"));
     }
 }

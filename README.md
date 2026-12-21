@@ -535,7 +535,7 @@ runs arm64-v8a"), for a data object, for a disassembly opened at an address (it 
 when the name couldn't be put in the script exactly.
 
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
-"Frida needs root. Use a Research device." and offers no buttons). Open the **Frida** tab and click
+"Frida needs root. Use a Research device.", and its bypass buttons and **Run** are off with that reason; scripts can still be written there). Open the **Frida** tab and click
 **Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box
 you can scroll; **Accept and download** unlocks after a short moment, and **Cancel** closes it without
 downloading anything. Accepting records the license like the Android licenses, then downloads Frida's
@@ -543,7 +543,7 @@ server and inject tool for the device's ABI from Frida's GitHub releases (frida.
 against its pinned size and SHA-256 before it is unpacked, and shows the progress in the tab
 ("Downloading Frida…" until both have ended; the button stays away meanwhile). The status line then
 says "Frida 17.32.1 downloaded". Nothing is put on the device until you use it. The tab's sections
-(Frida, Server, Apps, Runs) fold away with a click on their titles, and the trace view below keeps
+(Frida, Server, Apps, Runs, Scripts) fold away with a click on their titles, and the trace view below keeps
 its pager and the selected call on screen in a short window. **How to use Frida**, at the top of the
 tab (closed until you click it, also on a Play Store device), walks through these steps in the app.
 
@@ -563,9 +563,65 @@ other native TLS). Its row under **Runs** shows the
 state, the number of hits (pinning checks that were bypassed) and, when you open it with the
 triangle or the app's name, which hooks were placed and which weren't found. With the proxy on and
 the CA installed, the app's HTTPS traffic then shows in the Traffic tab. **Stop** ends the run; at most
-four runs (Unpin or Trace) can be active per device, and Unpin replaces an earlier run of the same app. The hooked list, the hits and a trace's calls
+four runs (bypasses, traces or scripts) can be active per device, one per app. A bypass of an app
+that already has one restarts it with both: **Unpin and restart** after **Bypass root detection**
+runs Unpin and root detection together, in one run. The hooked list, the hits and a trace's calls
 show while the run runs (frida-inject writes under a terminal on the device, so nothing waits for a
 buffer to fill), and **Stop** keeps the last lines it wrote while stopping.
+
+**Bypass root detection.** In the **Frida** tab's **Apps** section choose the app, then click
+**Bypass root detection** (next to **Unpin and restart**). The app is force-stopped and started again
+with root hidden from it: every RootBeer check answers "not rooted" (`RootBeerNative.checkForRoot`
+too), `File.exists` says no for su, busybox and Magisk files, `su` and `which su` commands fail,
+package lookups of the usual root apps say "not installed", `Build.TAGS` reads `release-keys`, the
+`ro.debuggable`, `ro.secure`, `ro.build.tags` and `ro.build.type` properties read as on a release
+build, and the C library's `access`, `stat`, `lstat` and `fopen` say "no such file" for those names.
+Two things to know: those C hooks look at every path the app opens, which costs a little time in
+apps that open many files, and any file of the app's own named like `su`, `busybox` or `magisk…`
+looks missing too. The run's details list what was hooked and what the app doesn't have ("Not
+found", usual for a library it doesn't use). Research devices only: on a Play Store device the
+buttons are off and say "Frida needs root. Use a Research device.". While one of your scripts runs in
+the app the bypasses wait and say "A script runs in this app. Stop it first."; to combine them,
+tick the bypass under the script's **Run options** instead.
+
+**Allow screenshots.** Choose the app and click **Allow screenshots**. The app is restarted with the
+secure flag that blocks screenshots and screen recording cleared: `Window.setFlags`, `addFlags` and
+`setAttributes` drop `FLAG_SECURE`, and `SurfaceView.setSecure` is passed `false`. The emulator's
+screenshot and recording buttons and `adb shell screencap` then show the app's screens. The same rules
+as above apply (Research devices only, combined with the app's other bypasses in one run).
+
+**Write and run your own Frida script.** The **Frida** tab's **Scripts** section keeps your own
+scripts on this computer (at most 200, each at most 256 KiB; owner-only files in the app's data
+folder, never in a session or workspace export).
+
+1. Click **New script** for an empty script with an example, **Open a script file…** to copy a `.js`
+   file in (a plain UTF-8 file; it is copied, never run from where it is), or use **Hook this** in the
+   workbench: a method, a native symbol or a disassembly opens here as a new, unsaved script filled
+   in for it. A native hook for a library of another ABI than the device's says so in a note above
+   the editor ("This hook is for a x86_64 library; the device runs arm64-v8a…").
+2. Edit the script in the editor. It runs as a strict global script with `Java` ready to use (wrap
+   Java work in `Java.perform(() => { … })`); `console.log` and `send` lines show in the run's
+   Output, at most 200 a second (the rest are counted as dropped); `Java.registerClass` isn't
+   supported. Click **Save** (a new script is named `script`, or after what **Hook this** hooked, with `-2`, `-3`… added when taken).
+   **Show file** shows the saved file in Finder or Explorer; **Delete…** asks first. Choosing another script, **New script** or
+   a new **Hook this** while the editor has unsaved changes asks before they are dropped.
+3. Choose the app under **Apps**, then **Start the app** (force-stops it and runs the script from its
+   start) or **Attach to it** (the app must be running), and optionally open **Run options** to add
+   **Unpin**, **Root detection** or **Screenshots** to the same run.
+4. Click **Run**. The script is saved first; then a dialog asks "Run “<script>” in <app> as root?",
+   with the SHA-256 of the saved text. **Run as root** starts it; **Cancel** sends nothing. Every run
+   asks again. If the saved file changes after you confirm, the run is refused ("The script changed
+   after you confirmed it").
+5. The run's row under **Runs** says "Script: <name>" (and "also: …" for added bypasses), counts its
+   output lines, and has **Output**: the run's last 2,000 lines take the trace view's place, each with
+   its time (24-hour clock), kind (`log`, `send` or `error`) and text. Type in the filter to keep the
+   lines that contain it; **Copy all** copies those lines and **Save as text…** writes them to a file
+   you choose (a name the computer would run by itself, such as `.command` or `.bat`, gets `.txt`
+   added); **Back to traces** returns to the trace view. Output is plain text from the app, never
+   saved with the window, a session or a workspace, and never logged. An error before the script is
+   ready ends the run with "The script failed: …".
+
+Scripts can be written on a Play Store device too, but **Run** is off there and says why.
 
 **Trace an app's API calls.** Choose the app, click **Trace…**, tick the presets (Crypto, File,
 Network, Intents, Prefs, WebView) and choose **Start the app** (force-stops it and traces it from its

@@ -138,6 +138,9 @@ pub enum WindowEvent {
     /// is its own): a workspace's details, notes cut, unsaved counts, a
     /// Save's outcome, or a new workspace list.
     Workspace(Event),
+    /// For every window's Frida Scripts (each takes what is its own): the
+    /// script list, a script's text, a new script's name.
+    Scripts(Event),
 }
 
 /// What the core said about Frida on one device.
@@ -763,8 +766,10 @@ impl ViewState {
                 request,
                 update,
             } => self.workbench_events.push((id, request, update)),
-            // No Scripts section yet (Task 21): nothing asks.
-            Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptCreated(_) => {}
+            // For the Frida tabs' Scripts (each takes its own).
+            Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptCreated(_) => {
+                self.window_events.push(WindowEvent::Scripts(event));
+            }
             // The Settings backups row.
             Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
             Event::WorkspaceClosed { device } => {

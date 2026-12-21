@@ -48,6 +48,7 @@ pub mod processes;
 pub mod rawedit;
 pub mod repeater;
 pub mod rules;
+pub mod scripts;
 pub mod shell;
 pub mod syntax;
 pub mod table;
@@ -287,6 +288,9 @@ pub struct Tools {
     /// The Frida traces (the core's store), for the Frida tab and the
     /// Traffic tab's Save session.
     pub traces: Option<traces::SharedTraces>,
+    /// Custom script runs' kept output (the core's), for the Frida tab's Output
+    /// panel.
+    pub output: Option<traces::SharedOutput>,
     /// The app the Logcat, Files and Processes tabs are scoped to.
     pub context: Option<AppContext>,
     /// The context changed since the tabs last looked (see
@@ -365,6 +369,7 @@ impl Default for Tools {
             frida: FridaTab::default(),
             workspace: WorkspaceTab::default(),
             traces: None,
+            output: None,
             context: None,
             context_changed: false,
             pick: None,
@@ -1788,8 +1793,21 @@ impl Tools {
                         .traces
                         .as_ref()
                         .map(|t| &*t.0 as &dyn traces::TraceSource);
-                    self.frida
-                        .ui(ui, id, device, &self.apps.apps, traces, now, out);
+                    let output = self
+                        .output
+                        .as_ref()
+                        .map(|o| &*o.0 as &dyn traces::OutputSource);
+                    self.frida.ui(
+                        ui,
+                        id,
+                        device,
+                        &self.apps.apps,
+                        traces,
+                        output,
+                        now,
+                        &mut self.pick,
+                        out,
+                    );
                 }
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),

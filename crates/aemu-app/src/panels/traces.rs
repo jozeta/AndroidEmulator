@@ -11,13 +11,15 @@
 use super::listnav::ListNav;
 use super::marks::TextMarks;
 use super::table::{self, Col, Spec, mono};
+use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    HighlightSource, Highlighter, JumpTarget, MatchList, Preset, TraceEvent, TraceMeta, TraceStore,
-    WordKey, sanitize_line,
+    HighlightSource, Highlighter, JumpTarget, MAX_OUTPUT_LINES, MatchList, OutputFilter,
+    OutputLine, Preset, RunId, TraceEvent, TraceMeta, TraceStore, WordKey, output_clock,
+    output_kind_word, output_matches, output_text, sanitize_line,
 };
-use egui::{ComboBox, Id, Label, RichText, TextEdit, Ui, vec2};
-use std::collections::HashMap;
+use egui::{ComboBox, Id, Label, RichText, ScrollArea, TextEdit, Ui, vec2};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Calls in one page of the table.
@@ -935,6 +937,215 @@ pub fn from_file(file: &str) -> String {
     format!("From {}", plain(file, 120))
 }
 
+/// Where a custom script run's kept output comes from (the core's
+/// [`aemu_core::OutputProbe`]; a fake in tests).
+pub trait OutputSource {
+    /// Run `run`'s kept output on `device`, oldest first.
+    fn run_output(&self, device: &str, run: RunId) -> Vec<OutputLine>;
+}
+
+impl OutputSource for aemu_core::OutputProbe {
+    fn run_output(&self, device: &str, run: RunId) -> Vec<OutputLine> {
+        aemu_core::OutputProbe::run_output(self, device, run)
+    }
+}
+
+/// The output source a window shares with the core (its `Debug` names it
+/// only).
+#[derive(Clone)]
+pub struct SharedOutput(pub Arc<dyn OutputSource + Send + Sync>);
+
+impl std::fmt::Debug for SharedOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedOutput")
+    }
+}
+
+/// The Output panel's labels.
+pub const OUTPUT_COPY_LABEL: &str = "Copy all";
+pub const SAVE_OUTPUT_LABEL: &str = "Save as text…";
+pub const OUTPUT_CLOSE_LABEL: &str = "Back to traces";
+/// No output yet.
+pub const NO_OUTPUT: &str = "No output yet. What the script prints with console.log or send \
+     shows here.";
+/// Most characters of one output line shown (the core keeps at most 4 KiB).
+const OUTPUT_CHARS: usize = 4096;
+
+/// A custom script run's Output panel, in the trace view's place: the run's
+/// kept lines, read from the core once when opened and then added to from
+/// each `RunUpdate::Output` batch (at most [`MAX_OUTPUT_LINES`]), a filter
+/// over their text, Copy all and Save as text…. The lines came from the
+/// app: plain text only, cut, never markup; only their text (never the
+/// time or kind, which are ours) is marked with the highlight words. The
+/// lines and the filter are never saved with the window, and `Debug` shows
+/// counts only.
+#[derive(Default)]
+pub struct OutputView {
+    /// The run shown (`None`: the trace view is shown).
+    pub run: Option<RunId>,
+    title: String,
+    lines: VecDeque<OutputLine>,
+    /// The run's kept lines were read once since it was opened.
+    pulled: bool,
+    /// The filter as typed (a plain substring, any case).
+    pub filter: String,
+    hl: Option<Arc<Highlighter>>,
+    marks: TextMarks,
+}
+
+impl std::fmt::Debug for OutputView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputView")
+            .field("run", &self.run)
+            .field("lines", &self.lines.len())
+            .field("filter_len", &self.filter.len())
+            .finish()
+    }
+}
+
+impl OutputView {
+    /// Shows run `run`'s output under `title` (our words and plain names).
+    pub fn open(&mut self, run: RunId, title: String) {
+        if self.run != Some(run) {
+            self.lines.clear();
+            self.pulled = false;
+        }
+        self.run = Some(run);
+        self.title = title;
+    }
+
+    /// Back to the trace view; the lines are dropped (the core keeps them).
+    pub fn close(&mut self) {
+        self.run = None;
+        self.lines.clear();
+        self.pulled = false;
+    }
+
+    pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
+        self.hl = Some(Arc::clone(hl));
+    }
+
+    /// A batch of run `run`'s output: kept when its panel is open and its
+    /// earlier lines were read.
+    pub fn on_output(&mut self, run: RunId, batch: &[OutputLine]) {
+        if self.run != Some(run) || !self.pulled {
+            return;
+        }
+        for line in batch {
+            if self.lines.len() >= MAX_OUTPUT_LINES {
+                self.lines.pop_front();
+            }
+            self.lines.push_back(line.clone());
+        }
+    }
+
+    /// The lines that pass the filter, as "Copy all" copies them.
+    pub fn copy_text(&self) -> String {
+        let lines: Vec<OutputLine> = self.lines.iter().cloned().collect();
+        output_text(&lines, &self.filter)
+    }
+
+    /// The panel. `device`: the window's device; `source`: where the kept
+    /// lines are read from when it opens.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        device: &str,
+        source: Option<&dyn OutputSource>,
+        pick: &mut Option<Pick>,
+    ) {
+        let Some(run) = self.run else {
+            return;
+        };
+        if !self.pulled {
+            self.pulled = true;
+            let got = source
+                .map(|s| s.run_output(device, run))
+                .unwrap_or_default();
+            let skip = got.len().saturating_sub(MAX_OUTPUT_LINES);
+            self.lines = got.into_iter().skip(skip).collect();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&self.title).strong());
+            muted(ui, format!("{} lines", self.lines.len()));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter the output")
+                    .char_limit(FILTER_CHARS)
+                    .desired_width(ui.available_width().min(260.0)),
+            );
+            if ui.button(OUTPUT_COPY_LABEL).clicked() {
+                ui.ctx().copy_text(self.copy_text());
+            }
+            if ui.button(SAVE_OUTPUT_LABEL).clicked() {
+                *pick = Some(Pick::SaveFridaOutput {
+                    run,
+                    filter: OutputFilter(self.filter.clone()),
+                });
+            }
+            if ui.button(OUTPUT_CLOSE_LABEL).clicked() {
+                self.close();
+            }
+        });
+        muted(
+            ui,
+            "Copy all and Save as text take the lines the filter keeps. Output is never saved \
+             with a session or workspace.",
+        );
+        let shown: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| output_matches(l, &self.filter))
+            .map(|(i, _)| i)
+            .collect();
+        if self.lines.is_empty() {
+            muted(ui, NO_OUTPUT);
+            return;
+        }
+        if shown.is_empty() {
+            muted(ui, "No line holds the filter's text.");
+            return;
+        }
+        let hl = self
+            .hl
+            .clone()
+            .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+        let row = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+        ScrollArea::vertical()
+            .id_salt(("frida-output", device))
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show_rows(ui, row, shown.len(), |ui, range| {
+                for i in range {
+                    let Some(line) = shown.get(i).and_then(|&n| self.lines.get(n)) else {
+                        continue;
+                    };
+                    let (text, part) = output_row(line);
+                    let marks = self.marks.of_parts(&hl, &text, &[part]);
+                    let label = super::marks::marked_text(ui, &text, &marks, &hl, true);
+                    ui.add(Label::new(label).extend());
+                }
+            });
+    }
+}
+
+/// One output row: the time and kind (ours), then the line's text made
+/// plain and cut, with the byte range of the text (the phone's part).
+fn output_row(line: &OutputLine) -> (String, std::ops::Range<usize>) {
+    let mut text = format!(
+        "{}  {:<5}  ",
+        output_clock(line.at_ms),
+        output_kind_word(line.kind)
+    );
+    let start = text.len();
+    text.push_str(&plain(&line.text, OUTPUT_CHARS));
+    let end = text.len();
+    (text, start..end)
+}
+
 #[cfg(test)]
 pub mod testing {
     //! A trace source in memory, for the tab's tests.
@@ -1016,6 +1227,21 @@ pub mod testing {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             ret: ret.map(str::to_owned),
             thread: Some(7),
+        }
+    }
+
+    /// A run output source in memory: every run has `lines`; `pulls`
+    /// counts the reads.
+    #[derive(Default)]
+    pub struct FakeOutput {
+        pub lines: Mutex<Vec<aemu_core::OutputLine>>,
+        pub pulls: Mutex<usize>,
+    }
+
+    impl super::OutputSource for FakeOutput {
+        fn run_output(&self, _device: &str, _run: aemu_core::RunId) -> Vec<aemu_core::OutputLine> {
+            *self.pulls.lock().unwrap() += 1;
+            self.lines.lock().unwrap().clone()
         }
     }
 

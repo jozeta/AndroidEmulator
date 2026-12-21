@@ -80,6 +80,16 @@ pub enum Pick {
     DbCellSave { name: String },
     /// The file the cell editor's "From file…" reads (up to 64 MiB).
     DbCellOpen,
+    /// A script file for the Frida tab's Scripts ("Open a script file…"):
+    /// the core copies it into the script store, never runs it from there.
+    OpenScriptFile,
+    /// Where "Save as text…" writes Frida run `run`'s output (the lines
+    /// that pass `filter`). The OS dialog asks before replacing a file; the
+    /// core adds `.txt` to a name the host would act on by itself.
+    SaveFridaOutput {
+        run: aemu_core::RunId,
+        filter: aemu_core::OutputFilter,
+    },
 }
 
 impl Pick {
@@ -174,6 +184,17 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
         Pick::DbCellOpen => dialog
             .set_title("Set the cell from a file")
             .pick_file()
+            .map(|p| vec![p]),
+        Pick::OpenScriptFile => dialog
+            .set_title("Open a script file")
+            .add_filter("JavaScript", &["js"])
+            .pick_file()
+            .map(|p| vec![p]),
+        Pick::SaveFridaOutput { .. } => dialog
+            .set_title("Save output as text")
+            .add_filter("Text", &["txt"])
+            .set_file_name("frida-output.txt")
+            .save_file()
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
@@ -376,6 +397,25 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 Command::Workspace(WorkspaceCommand::AddTrafficFile {
                     id: id.clone(),
                     src,
+                })
+            })
+            .collect(),
+        // The core copies a plain file in (no links or pipes, UTF-8, at
+        // most 256 KiB).
+        Pick::OpenScriptFile => paths
+            .into_iter()
+            .take(1)
+            .map(|p| Command::Scripts(aemu_core::ScriptCommand::Import(p)))
+            .collect(),
+        Pick::SaveFridaOutput { run, filter } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Frida(aemu_core::FridaCommand::SaveOutput {
+                    device: id.to_string(),
+                    run: *run,
+                    filter: filter.clone(),
+                    dest,
                 })
             })
             .collect(),

@@ -26,7 +26,7 @@ use crate::toolbar::{
 use crate::view_state::{DeviceTraffic, WindowEvent};
 use crate::widgets::{muted, primary_button, state_color, truncate};
 use aemu_core::{
-    Command, DeviceSummary, Frame, KeyPress, RunState, ToolUpdate, map_view_to_device,
+    Command, DeviceSummary, Event, Frame, KeyPress, RunState, ToolUpdate, map_view_to_device,
 };
 use egui::{
     Button, CentralPanel, Color32, Context, Id, Modal, Panel, Pos2, Rect, RectAlign, RichText,
@@ -498,6 +498,12 @@ pub fn hand_off_window_events(
             WindowEvent::Workspace(event) => {
                 for w in windows.values().filter(|w| !w.is_closed()) {
                     w.workspace_event(&event);
+                    repaint.push(w.viewport());
+                }
+            }
+            WindowEvent::Scripts(event) => {
+                for w in windows.values().filter(|w| !w.is_closed()) {
+                    w.scripts_event(&event);
                     repaint.push(w.viewport());
                 }
             }
@@ -984,7 +990,8 @@ impl DeviceWindow {
     }
 
     /// A hook template from a workbench of this device's app: the Frida tab
-    /// opens with it held for the Scripts editor (M6 T21 opens it there).
+    /// opens with it as a new unsaved script in the Scripts editor (a
+    /// native hook keeps its library's ABI for the mismatch note).
     pub fn open_hook_template(&self, action: crate::workbench::WorkbenchAction) {
         let mut st = lock(&self.state);
         match action {
@@ -992,15 +999,24 @@ impl DeviceWindow {
                 name_hint,
                 text,
                 abi,
-            } => {
-                st.tools.frida.pending_hook = Some(crate::panels::frida::PendingHook {
-                    name_hint,
-                    text,
-                    abi,
-                });
-            }
+            } => st.tools.frida.open_hook_template(name_hint, text, abi),
         }
         st.tools.open(crate::panels::PanelKind::Frida);
+    }
+
+    /// The script store's answers (a list, a script's text, a new name):
+    /// the Frida tab's Scripts takes what is its own.
+    pub fn scripts_event(&self, event: &Event) {
+        lock(&self.state).tools.frida.scripts.on_event(event);
+    }
+
+    /// Reads custom script runs' output from `source` (the core's).
+    pub fn with_output(
+        self,
+        source: Arc<dyn crate::panels::traces::OutputSource + Send + Sync>,
+    ) -> Self {
+        lock(&self.state).tools.output = Some(crate::panels::traces::SharedOutput(source));
+        self
     }
 
     /// What the core said about Frida on this device.
@@ -5739,6 +5755,33 @@ mod tests {
         assert!(lock(&windows["a"].state).new_frame.is_some());
     }
 
+    #[test]
+    fn script_store_answers_reach_every_window() {
+        let mut windows = BTreeMap::new();
+        for id in ["a", "b"] {
+            windows.insert(
+                id.to_string(),
+                DeviceWindow::new(device(id, RunState::Running), None),
+            );
+        }
+        let info = aemu_core::ScriptInfo {
+            name: "probe".into(),
+            bytes: 3,
+            modified: aemu_core::OffsetDateTime::UNIX_EPOCH,
+            sha256: aemu_core::sha256_hex(b"x()"),
+        };
+        // The app's view state hands the store's events to the windows.
+        let mut state = crate::view_state::ViewState::new();
+        state.apply(Event::Scripts(vec![info]));
+        let mut events = std::mem::take(&mut state.window_events);
+        assert!(matches!(events.as_slice(), [WindowEvent::Scripts(_)]));
+        let (repaint, _) = hand_off_window_events(&FakeFrames::default(), &mut events, &windows);
+        assert_eq!(repaint.len(), 2);
+        for w in windows.values() {
+            assert_eq!(lock(&w.state).tools.frida.scripts.list.len(), 1);
+        }
+    }
+
     /// Runs one batch of events through a running window and one pass.
     fn waiting_after(events: Vec<WindowEvent>) -> bool {
         let ctx = Context::default();
@@ -8121,7 +8164,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_template_opens_the_frida_tab() {
+    fn hook_template_opens_unsaved_script_in_frida_tab() {
         use crate::workbench::{TEMPLATE_COPIED_NO_WINDOW, TEMPLATE_SENT, WorkbenchAction};
         let mut windows = BTreeMap::new();
         windows.insert(
@@ -8148,10 +8191,36 @@ mod tests {
         assert_eq!(out[1].focus, None);
         let st = lock(&windows["d"].state);
         assert_eq!(st.tools.panel, Some(PanelKind::Frida));
-        let hook = st.tools.frida.pending_hook.as_ref().expect("held for T21");
-        assert_eq!(hook.name_hint, "hook-login-check");
-        assert_eq!(hook.text, "// the template");
-        assert!(!format!("{hook:?}").contains("template"));
+        // A new, unsaved script in the Scripts editor (no stand-in card).
+        let open = st.tools.frida.scripts.open.as_ref().expect("opened");
+        assert_eq!(open.name, None, "not saved yet");
+        assert_eq!(open.hint, "hook-login-check");
+        assert_eq!(open.text, "// the template");
+        assert!(open.dirty);
+        assert!(!format!("{open:?}").contains("template"));
+        drop(st);
+        // A native hook keeps its library's ABI for the note.
+        windows["d"].open_hook_template(WorkbenchAction::HookTemplate {
+            name_hint: "hook-native".into(),
+            text: "// native".into(),
+            abi: Some("x86_64".into()),
+        });
+        let st = lock(&windows["d"].state);
+        let open = st.tools.frida.scripts.open.as_ref().expect("opened");
+        assert_eq!(
+            open.text, "// the template",
+            "unsaved changes are asked about first"
+        );
+        drop(st);
+        lock(&windows["d"].state).tools.frida.scripts.open = None;
+        windows["d"].open_hook_template(WorkbenchAction::HookTemplate {
+            name_hint: "hook-native".into(),
+            text: "// native".into(),
+            abi: Some("x86_64".into()),
+        });
+        let st = lock(&windows["d"].state);
+        let open = st.tools.frida.scripts.open.as_ref().expect("opened");
+        assert_eq!(open.abi.as_deref(), Some("x86_64"));
     }
 
     #[test]
@@ -8205,14 +8274,16 @@ mod tests {
             lock(&windows["dev-1"].state)
                 .tools
                 .frida
-                .pending_hook
+                .scripts
+                .open
                 .is_some()
         );
         assert!(
             lock(&windows["dev-2"].state)
                 .tools
                 .frida
-                .pending_hook
+                .scripts
+                .open
                 .is_none()
         );
     }

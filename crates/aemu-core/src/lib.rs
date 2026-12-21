@@ -180,8 +180,10 @@ pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
     FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
-    MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OutputLine, RUN_COULDNT_START, RunKind,
-    RunState as FridaRunState, RunUpdate, RunView, SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText,
+    MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OUTPUT_SAVE_FAILED, OutputFilter, OutputLine,
+    RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView, SAVED_OUTPUT,
+    SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, output_clock, output_kind_word,
+    output_line_text, output_matches, output_text,
 };
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
@@ -824,6 +826,28 @@ pub enum Event {
 #[derive(Clone)]
 pub struct UnsavedProbe(std::sync::Weak<Core>);
 
+/// Reads a custom script run's kept output for a window's Output panel
+/// (see [`CoreHandle::run_output`]); it keeps the core only weakly.
+#[derive(Clone)]
+pub struct OutputProbe(std::sync::Weak<Core>);
+
+impl OutputProbe {
+    /// Run `run`'s kept output on `device`, oldest first (empty for an
+    /// unknown run, or once the core is gone). Untrusted text: plain only.
+    pub fn run_output(&self, device: &str, run: RunId) -> Vec<OutputLine> {
+        match self.0.upgrade() {
+            Some(core) => frida::run_output(&core, device, run),
+            None => Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OutputProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutputProbe")
+    }
+}
+
 impl UnsavedProbe {
     /// What device `device` has that the workspace open on it doesn't hold
     /// yet, counted now; `None` without a workspace open on it (or once
@@ -1012,6 +1036,11 @@ impl CoreHandle {
     /// hold yet, at the moment it is asked (see [`UnsavedProbe`]).
     pub fn unsaved_probe(&self) -> UnsavedProbe {
         UnsavedProbe(self.core.clone())
+    }
+
+    /// The reader of custom script runs' kept output (see [`OutputProbe`]).
+    pub fn output_probe(&self) -> OutputProbe {
+        OutputProbe(self.core.clone())
     }
 
     /// Whether Remove HSTS is on for device `device` now.

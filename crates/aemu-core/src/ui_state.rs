@@ -274,6 +274,10 @@ pub struct FridaUi {
     /// Trace by starting the app (true) or by attaching to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spawn: Option<bool>,
+    /// The Scripts section's selected script: its name only, never its
+    /// text (dropped unless it is a valid script name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 /// `s` cut to at most `max` bytes on a character boundary.
@@ -373,6 +377,14 @@ impl DeviceUiState {
         cut_opt(&mut self.frida.trace_filter, MAX_TEXT);
         if let Some(p) = &mut self.frida.presets {
             cut_list(p);
+        }
+        if !self
+            .frida
+            .script
+            .as_deref()
+            .is_some_and(crate::valid_store_name)
+        {
+            self.frida.script = None;
         }
         self
     }
@@ -1120,6 +1132,25 @@ mod tests {
         let f = store.load("Long").frida;
         assert_eq!(f.trace_filter.map(|t| t.len()), Some(MAX_TEXT));
         assert_eq!(f.presets.map(|p| p.len()), Some(MAX_LIST));
+    }
+
+    #[test]
+    fn frida_script_name_is_kept_only_when_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = DeviceUiState::default();
+        s.frida.script = Some("hook-login".into());
+        store.save("Pixel_9", &s).unwrap();
+        assert_eq!(
+            store.load("Pixel_9").frida.script.as_deref(),
+            Some("hook-login")
+        );
+        // A hand-edited name that isn't a script's is dropped.
+        for bad in ["../x", "Hook", "--", "a b", ""] {
+            s.frida.script = Some(bad.into());
+            store.save("Pixel_9", &s).unwrap();
+            assert_eq!(store.load("Pixel_9").frida.script, None, "{bad}");
+        }
     }
 
     #[test]
