@@ -214,6 +214,9 @@ pub struct ViewState {
     pub messages: Vec<Message>,
     /// Screen events for the device windows, in the order they arrived.
     pub window_events: Vec<WindowEvent>,
+    /// Workbench answers for the workbench windows, in the order they
+    /// arrived.
+    pub workbench_events: Vec<WorkbenchEvent>,
     /// Each device's proxy, host isolation and certificate trust.
     pub traffic: BTreeMap<String, DeviceTraffic>,
     /// Technical details of the error that made a device fail, by device
@@ -263,6 +266,9 @@ pub struct ViewState {
     pub workspace_saves: Vec<Event>,
 }
 
+/// A workbench answer: the workbench, the request and the update.
+pub type WorkbenchEvent = (aemu_core::WorkbenchId, u64, aemu_core::WorkbenchUpdate);
+
 impl ViewState {
     pub fn new() -> ViewState {
         ViewState {
@@ -282,6 +288,7 @@ impl ViewState {
             frida_installs_ended: 0,
             messages: vec![],
             window_events: vec![],
+            workbench_events: vec![],
             traffic: BTreeMap::new(),
             failure_details: BTreeMap::new(),
             last_error_details: None,
@@ -750,8 +757,12 @@ impl ViewState {
                 self.links.insert(device, WorkspaceLink { id, name });
             }
             Event::WorkspaceNotice(text) => self.push_message(Message::info(text)),
-            // No workbench window yet: nothing asks, so nothing to show.
-            Event::Workbench { .. } => {}
+            // Each answer goes to its workbench window (the app routes it).
+            Event::Workbench {
+                id,
+                request,
+                update,
+            } => self.workbench_events.push((id, request, update)),
             // No Scripts section yet (Task 21): nothing asks.
             Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptCreated(_) => {}
             // The Settings backups row.

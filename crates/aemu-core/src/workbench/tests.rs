@@ -1363,3 +1363,61 @@ async fn base_apk_found_by_manifest_without_split() {
     .await;
     assert_eq!(apks, vec!["two.apk".to_string(), "one.apk".to_string()]);
 }
+
+// ---- decision 16: a refreshed report of another install ----
+
+#[tokio::test]
+async fn report_of_another_install_closes_that_apps_workbenches() {
+    let env = env();
+    let apk = zip_bytes(&[("AndroidManifest.xml", b"m", STORED)]);
+    let (old, _) = opened(&env, &apk, 1).await;
+    let (same, _) = opened(&env, &apk, 2).await;
+    let (other_app, _) = opened(&env, &apk, 3).await;
+    let (unknown, _) = opened(&env, &apk, 4).await;
+    let v1: Install = (1, "2026-12-01 10:00:00".into(), "/data/app/x".into());
+    let v2: Install = (2, "2026-12-20 10:00:00".into(), "/data/app/y".into());
+    set_app_origin(&env.core, old, "dev", "com.example", Some(v1.clone()));
+    set_app_origin(&env.core, same, "dev", "com.example", Some(v2.clone()));
+    set_app_origin(&env.core, other_app, "dev", "com.other", Some(v1.clone()));
+    set_app_origin(&env.core, unknown, "dev", "com.example", None);
+    assert_eq!(session_dirs(&env).len(), 4);
+    // An unknown install closes nothing, nor another device's report.
+    assert!(app_refreshed(&env.core, "dev", "com.example", None).is_empty());
+    assert!(app_refreshed(&env.core, "dev2", "com.example", Some(&v2)).is_empty());
+    let closed = app_refreshed(&env.core, "dev", "com.example", Some(&v2));
+    assert_eq!(closed, vec![old]);
+    let (id, update) = next_for(&env.rx, 0);
+    assert_eq!(id, old);
+    assert_eq!(failed_title(update), WORKBENCH_APP_CHANGED);
+    // Its folder goes; the others stay and still answer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session_dirs(&env).len() != 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(session_dirs(&env).len(), 3);
+    for (id, request, alive) in [
+        (old, 10, false),
+        (same, 11, true),
+        (other_app, 12, true),
+        (unknown, 13, true),
+    ] {
+        run(
+            &env.core,
+            WorkbenchCommand::Tree {
+                id,
+                from: 0,
+                n: 5,
+                request,
+            },
+        )
+        .await;
+        let update = next_for(&env.rx, request).1;
+        assert_eq!(
+            matches!(update, WorkbenchUpdate::Tree(_)),
+            alive,
+            "{update:?}"
+        );
+    }
+    // Closed once: a second refresh says nothing more.
+    assert!(app_refreshed(&env.core, "dev", "com.example", Some(&v2)).is_empty());
+}

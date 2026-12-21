@@ -370,6 +370,13 @@ pub(crate) async fn report_for(
         )
     })?;
     let info = parse_dumpsys_package(&dump.text, package).ok_or_else(not_installed)?;
+    // Workbenches of an earlier install of this app go (decision 16).
+    crate::workbench::app_refreshed(
+        core,
+        device,
+        package,
+        crate::workbench::install_of(&info).as_ref(),
+    );
     let key = cache_key(device, &info);
     if let Some(hit) = key.as_ref().and_then(|k| cache(core).get(k)) {
         return Ok(hit);

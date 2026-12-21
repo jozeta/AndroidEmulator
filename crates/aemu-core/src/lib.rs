@@ -311,8 +311,9 @@ pub use workbench::{
     MAX_RESIDENT_DEX, MAX_RESOURCE_ROWS, MAX_SNIPPET_CHARS, MAX_TREE_ROWS, MAX_WORKBENCHES,
     MAX_XREF_INPUT, MAX_XREF_RESULTS, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
     REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, ResourceRow, SearchKinds, SmaliText, TreeRow,
-    WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId, WorkbenchSource, WorkbenchSummary,
-    WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, entry_key, split_entry_key, xref_target,
+    WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId, WorkbenchSource,
+    WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, entry_key, split_entry_key,
+    xref_target,
 };
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,

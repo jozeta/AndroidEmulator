@@ -75,6 +75,8 @@ pub enum Action {
     ChooseExportFile,
     /// Show workspace `id`'s folder in Finder / Explorer.
     RevealWorkspace(String),
+    /// Ask for an APK file, then open it in a workbench window.
+    OpenWorkbenchFile,
 }
 
 impl Action {
@@ -139,6 +141,8 @@ pub struct App {
     /// Quit waits for the user's choice about the workspaces' unsaved
     /// flows (or for their saves).
     quit_gate: QuitGate,
+    /// The APK workbench windows.
+    workbenches: crate::workbench::WorkbenchWindows,
 }
 
 /// Whether a quit may go on: files with unsaved edits are asked about
@@ -592,6 +596,7 @@ impl App {
             ui_store,
             workspaces_dir,
             quit_gate: QuitGate::default(),
+            workbenches: crate::workbench::WorkbenchWindows::default(),
         };
         app.send(Command::RefreshComponents);
         app.send(Command::Workspace(WorkspaceCommand::List));
@@ -779,6 +784,21 @@ impl App {
                 ctx.request_repaint_of(window.viewport());
             }
         }
+        // The workbench answers, then the windows' commands and a Close for
+        // each window closed.
+        let mut workbench_out = vec![];
+        for (id, request, update) in std::mem::take(&mut self.state.workbench_events) {
+            if let Some(viewport) = self
+                .workbenches
+                .route(id, request, update, &mut workbench_out)
+            {
+                ctx.request_repaint_of(viewport);
+            }
+        }
+        workbench_out.extend(self.workbenches.sync());
+        for command in workbench_out {
+            self.send(command);
+        }
         for message in orphans.iter().filter_map(banner_for) {
             self.state.push_message(message);
         }
@@ -865,6 +885,7 @@ impl App {
         for w in self.windows.values() {
             w.show(ctx, self.core.commands.clone());
         }
+        self.workbenches.show(ctx, &self.core.commands);
         if self.shortcuts_open && shortcuts::show_window(ctx) {
             self.shortcuts_open = false;
         }
@@ -936,6 +957,10 @@ impl App {
         }
         let now = ctx.input(|i| i.time);
         if self.state.quit.request(now) {
+            // The workbench folders go with their windows.
+            for command in self.workbenches.close_all() {
+                self.send(command);
+            }
             self.send(Command::Quit);
         }
         if self.state.quit.is_ready() {
@@ -1054,7 +1079,7 @@ impl App {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        match on_library_close(self.windows.len()) {
+        match on_library_close(self.windows.len() + self.workbenches.len()) {
             // The device windows keep running; Library (⌘L) shows it again.
             CloseAction::Hide => {
                 self.library_hidden = true;
@@ -1067,7 +1092,8 @@ impl App {
 
     /// Shows the library again once its last device window is gone.
     fn reveal_library_if_alone(&mut self, ctx: &egui::Context) {
-        if show_library_again(self.library_hidden, self.windows.len()) {
+        let open = self.windows.len() + self.workbenches.len();
+        if show_library_again(self.library_hidden, open) {
             self.library_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1177,6 +1203,17 @@ impl App {
                 self.send(Command::Workspace(WorkspaceCommand::ExportPreview(id)));
             }
             Action::ChooseExportFile => self.run_workspace_export(),
+            Action::OpenWorkbenchFile => {
+                if let Some(path) = pickers::pick_workbench_apk() {
+                    let command = crate::workbench::open_workbench(
+                        &mut self.workbenches,
+                        aemu_core::WorkbenchSource::File(path),
+                    );
+                    self.send(command);
+                    // The window is declared in the next `ui` pass.
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
             Action::RevealWorkspace(id) => {
                 // Only a real workspace id names a folder (never a path).
                 if let Some(id) = aemu_core::WorkspaceId::parse(&id) {
@@ -1268,6 +1305,13 @@ impl App {
                 .clicked()
             {
                 actions.push(Action::OpenCertificates(None));
+            }
+            if ui
+                .link("Open APK in workbench…")
+                .on_hover_text("Look at an APK file's entries, manifest, resources and strings")
+                .clicked()
+            {
+                actions.push(Action::OpenWorkbenchFile);
             }
             if self.memory_keystore {
                 let p = theme::palette_of(ui);

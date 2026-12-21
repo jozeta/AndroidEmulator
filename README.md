@@ -433,6 +433,35 @@ comes from the APK, which is untrusted: it is shown as plain text, with control 
 characters made visible, cut to a safe length. If two analyses are already running you are told to try
 again in a moment.
 
+**Open an APK in the workbench.** The workbench is a window for reading one APK in depth, read-only.
+Click **Open APK in workbench…** in the library's footer and choose an `.apk` file: the app copies it
+into a private temporary folder (the file itself is never read in place) and opens a window titled
+"Workbench: " and the file name. At most four workbenches can be open; a fifth window says "Close a
+workbench window first". The left side lists the APK's entries with their sizes (a **DEX** badge marks
+DEX files, also ones hidden under another name, and **odd name** marks names with control characters,
+`..` or the like), one link per APK for its raw bytes, and a line of counts (DEX files, classes,
+methods, native libraries, JNI exports, likely secrets). DEX files Android never loads (found only by
+their content, or named past a gap such as `classes3.dex` without `classes2.dex`) are listed under
+"not loaded by Android". When the list is capped it says how many entries aren't listed. Click an
+entry to open it in the **Hex** tab (a large compressed entry is unpacked once, with a note while it
+runs): rows of 16 bytes with Go to, Find (hex bytes with `??`, text or UTF-16) and a selection to
+copy; the bytes are read in 64 KiB pages and a part that can't be read says so with **Retry**.
+**Manifest** shows the decoded `AndroidManifest.xml` as text with **Find** (it says when it was cut).
+**Resources** lists every resource value, 200 to a page with **Previous** and **Next**, with a note
+for an APK whose resources couldn't be read and when the list stopped at 200 000 values. **Strings**
+searches the DEX strings, classes, methods, resource values and native-library strings (tick the
+kinds): **Text** (with **Match case**), **Regex** (at most 1 KiB), or **Find likely secrets**. Hits
+show their kind, the text around the match with the match marked in blue and a likely secret in
+orange (plus the words "Likely secret"), and where it is; at most 2 000 are shown. **Find uses** on a
+string or class lists where the code uses it in the **Xrefs** tab (the first time builds an index,
+which can take a while on a large app); **Open** on a class or method shows its class in the **Code**
+tab. **Back** and **Forward** (⌘[ and ⌘], Ctrl+[ and Ctrl+] on Windows) step through the places you
+opened, at most 100 each way, and the breadcrumb above the tabs shows where you are (APK › entry, or
+package › class › method); click a part to go there. Closing the window removes its copy; so does
+quitting the app, and a workbench of an installed app is closed (with a note) when that app's report
+shows it was updated on the device. Everything comes from the APK and is shown as plain text, cut to
+a safe length.
+
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
 "Frida needs root. Use a Research device." and offers no buttons). Open the **Frida** tab and click
 **Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box

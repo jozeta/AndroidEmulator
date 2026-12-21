@@ -194,6 +194,16 @@ pub fn pick_workspace_import() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Asks for an APK file to open in the workbench (none if cancelled). The
+/// core copies it; it is never read in place. Not unit-tested: it opens a
+/// native dialog.
+pub fn pick_workbench_apk() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Open an APK in the workbench")
+        .add_filter("Android app (APK)", &["apk"])
+        .pick_file()
+}
+
 /// Asks where to export a workspace, suggesting `file_name` (none if
 /// cancelled). Not unit-tested: it opens a native dialog.
 pub fn pick_workspace_export(file_name: &str) -> Option<PathBuf> {

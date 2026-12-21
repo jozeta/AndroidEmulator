@@ -2177,6 +2177,11 @@ impl HexView {
     pub fn cursor(&self) -> u64 {
         self.cursor
     }
+
+    /// The pages a paged view keeps now.
+    pub fn pages_kept(&self) -> usize {
+        self.pages.len()
+    }
 }
 
 #[cfg(test)]

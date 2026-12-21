@@ -4,6 +4,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **APK workbench.** **Open APK in workbench…** in the library's footer opens an APK file in its own
+  read-only window: the entry list (sizes, a DEX badge, odd names marked, a note when the list is
+  capped) with counts and the DEX files Android doesn't load, a paged Hex view of the APK or any
+  entry, the decoded Manifest with Find, the Resources table, and Strings: search strings, classes,
+  methods, resources and native strings as text, regex or "Find likely secrets", with matches and
+  likely secrets marked, **Find uses** and **Open**. Back and Forward (⌘[ and ⌘]) and a breadcrumb
+  follow the places opened. At most four are open at once; closing one, quitting, or an update of the
+  app it came from removes its copy.
 - **Changed: an Unpin run's row reads "Bypass: Unpin".** Unpin is now one part of a bypass run,
   which can also hold the root-detection and screenshot bypasses (their buttons come with the Frida
   tab's update); a new bypass of an app restarts it with every part it already had.

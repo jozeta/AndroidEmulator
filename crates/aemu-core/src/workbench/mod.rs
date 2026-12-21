@@ -58,6 +58,10 @@ pub use search::{
 
 /// The most workbenches open at once.
 pub const MAX_WORKBENCHES: usize = 4;
+/// The title of the `Failed` (request 0) a workbench of an installed app
+/// gets when the app's report is refreshed for another install: its folder
+/// is gone (decision 16).
+pub const WORKBENCH_APP_CHANGED: &str = "The app changed on the device";
 /// The largest entry opened in hex (its stated and its inflated size).
 pub const MAX_HEX_ENTRY: u64 = 1 << 30;
 /// The longest a hex search runs.
@@ -634,9 +638,35 @@ struct Opening {
     root: Option<PathBuf>,
 }
 
+/// What an installed app's workbench was opened from: the device, the
+/// package and its install (`None` when `dumpsys` looked forged or said
+/// nothing).
+struct AppOrigin {
+    device: String,
+    package: String,
+    install: Option<Install>,
+}
+
+/// An install of an app as `dumpsys` names it: version code, last update
+/// and code path (a reinstall of the same version code is another install).
+pub(crate) type Install = (u64, String, String);
+
+/// The install `info` names, or `None` when it can't be trusted.
+pub(crate) fn install_of(info: &aemu_adb::AppInfo) -> Option<Install> {
+    (!info.tampered && !info.last_update.is_empty() && !info.code_path.is_empty()).then(|| {
+        (
+            info.version_code,
+            info.last_update.clone(),
+            info.code_path.clone(),
+        )
+    })
+}
+
 #[derive(Default)]
 struct Inner {
     sessions: HashMap<u64, Arc<Session>>,
+    /// The origin of each installed app's workbench (opening or open).
+    apps: HashMap<u64, AppOrigin>,
     opening: HashMap<u64, Opening>,
     /// Closed while they opened: dropped, unanswered, when the open ends.
     closed_early: HashSet<u64>,
@@ -927,6 +957,9 @@ async fn finish_open(
         let mut g = inner(core);
         g.opening.remove(&id.0);
         let early = g.closed_early.remove(&id.0);
+        if early || g.quitting || result.is_err() {
+            g.apps.remove(&id.0);
+        }
         match result {
             Ok(s) if early => {
                 drop_it = Some(Arc::new(s));
@@ -963,7 +996,7 @@ async fn open(core: &SharedCore, source: WorkbenchSource, request: u64) {
     let result = match source {
         WorkbenchSource::App { device, package } => {
             match crate::tools::target(core, &device).await {
-                Ok(t) => open_app(core, &t, &package, id, request, &stop).await,
+                Ok(t) => open_app(core, &t, &device, &package, id, request, &stop).await,
                 Err(e) => Err(e),
             }
         }
@@ -980,13 +1013,14 @@ pub(crate) async fn open_app_with(core: &SharedCore, t: &Target, package: &str, 
         Ok(r) => r,
         Err((id, e)) => return send(core, id, request, WorkbenchUpdate::Failed(e)),
     };
-    let result = open_app(core, t, package, id, request, &stop).await;
+    let result = open_app(core, t, "test-device", package, id, request, &stop).await;
     finish_open(core, id, request, result).await;
 }
 
 async fn open_app(
     core: &SharedCore,
     t: &Target,
+    device: &str,
     package: &str,
     id: WorkbenchId,
     request: u64,
@@ -999,12 +1033,20 @@ async fn open_app(
         WorkbenchUpdate::Progress("Copying the app's APK files".into()),
     );
     // The version only names the window; without it, the package does.
-    let version = match t.adb.app_dump(&t.serial, package).await {
-        Ok(dump) => aemu_adb::parse_dumpsys_package(&dump.text, package)
-            .map(|i| i.version_name)
-            .filter(|v| !v.is_empty()),
+    // The install is kept, so a report of another install closes this one.
+    let info = match t.adb.app_dump(&t.serial, package).await {
+        Ok(dump) => aemu_adb::parse_dumpsys_package(&dump.text, package),
         Err(_) => None,
     };
+    inner(core).apps.insert(
+        id.0,
+        AppOrigin {
+            device: device.to_owned(),
+            package: package.to_owned(),
+            install: info.as_ref().and_then(install_of),
+        },
+    );
+    let version = info.map(|i| i.version_name).filter(|v| !v.is_empty());
     let title = match version {
         Some(v) => format!("{package} {v}"),
         None => package.to_owned(),
@@ -1278,6 +1320,7 @@ fn start_search(
 /// still opening is cancelled, and dropped (unanswered) when its open ends.
 fn detach(core: &SharedCore, id: WorkbenchId) -> Option<Arc<Session>> {
     let mut g = inner(core);
+    g.apps.remove(&id.0);
     if let Some(o) = g.opening.get(&id.0) {
         o.stop.cancel();
         g.closed_early.insert(id.0);
@@ -1305,6 +1348,82 @@ async fn remove_sessions(sessions: Vec<Arc<Session>>) {
     .await;
 }
 
+/// The report of `package` on `device` was made again and `dumpsys` names
+/// install `now` (decision 16): every open workbench of that app opened
+/// from another install is closed and its folder removed, and its window
+/// is told with a `Failed` titled [`WORKBENCH_APP_CHANGED`] (request 0).
+/// A workbench whose install, or the new one, is unknown is kept (they
+/// can't be told apart), and so is one still opening (its copy is being
+/// made now). Returns the workbenches closed.
+pub(crate) fn app_refreshed(
+    core: &SharedCore,
+    device: &str,
+    package: &str,
+    now: Option<&Install>,
+) -> Vec<WorkbenchId> {
+    let Some(now) = now else {
+        return Vec::new();
+    };
+    let stale: Vec<u64> = {
+        let g = inner(core);
+        g.apps
+            .iter()
+            .filter(|(id, o)| {
+                o.device == device
+                    && o.package == package
+                    && o.install.as_ref().is_some_and(|i| i != now)
+                    && g.sessions.contains_key(id)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let mut gone = Vec::new();
+    let mut closed = Vec::new();
+    for raw in stale {
+        let id = WorkbenchId(raw);
+        if let Some(s) = detach(core, id) {
+            gone.push(s);
+            closed.push(id);
+        }
+    }
+    if !gone.is_empty() {
+        tokio::spawn(remove_sessions(gone));
+    }
+    for id in &closed {
+        send(
+            core,
+            *id,
+            0,
+            WorkbenchUpdate::Failed(uerr(
+                WORKBENCH_APP_CHANGED,
+                "Its copy of the earlier install was removed. Open the app in the workbench again.",
+                "",
+            )),
+        );
+    }
+    closed
+}
+
+/// Records that workbench `id` was opened from `package` on `device` at
+/// `install` (tests make their sessions from files).
+#[cfg(test)]
+pub(crate) fn set_app_origin(
+    core: &SharedCore,
+    id: WorkbenchId,
+    device: &str,
+    package: &str,
+    install: Option<Install>,
+) {
+    inner(core).apps.insert(
+        id.0,
+        AppOrigin {
+            device: device.to_owned(),
+            package: package.to_owned(),
+            install,
+        },
+    );
+}
+
 /// At quit: no new session opens, and every open one is stopped and its
 /// folder removed. Opens still running are cancelled and waited for up to
 /// `QUIT_WAIT`; the folders of any still running after that are removed
@@ -1318,6 +1437,7 @@ pub(crate) async fn quit_with(core: &SharedCore, wait: Duration) {
     let all: Vec<Arc<Session>> = {
         let mut g = inner(core);
         g.quitting = true;
+        g.apps.clear();
         for o in g.opening.values() {
             o.stop.cancel();
         }
