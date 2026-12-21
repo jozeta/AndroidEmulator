@@ -962,6 +962,15 @@ impl DeviceWindow {
         Some((st.device.display_name.clone(), path))
     }
 
+    /// The device's name and the full path of the database the viewer is
+    /// saving or restoring now (the quit waits for it).
+    pub fn db_write_at(&self) -> Option<(String, String)> {
+        let st = lock(&self.state);
+        let v = st.tools.files.viewer.as_ref()?;
+        v.db_writing()
+            .then(|| (st.device.display_name.clone(), v.path().to_owned()))
+    }
+
     /// The library's Stop, Restart or Delete of this device (`cmd`) while
     /// the viewer has unsaved edits: the window asks first (Save, Discard,
     /// Cancel) and sends `cmd` after. Returns whether it was held.

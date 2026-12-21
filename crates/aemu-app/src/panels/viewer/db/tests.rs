@@ -2054,8 +2054,8 @@ fn every_change_is_listed_in_order_with_its_values() {
         lines[0].contains("'hidden"),
         "the value in place: {lines:?}"
     );
-    // `Change::display` already drops the override (`plain`); the list
-    // escapes whatever invisible character would still reach it.
+    // The override is written out, never drawn (see
+    // `changes_list_shows_hidden_characters_escaped`).
     assert!(
         !lines[0].contains('\u{202e}'),
         "no override reaches the list: {lines:?}"
@@ -2439,7 +2439,8 @@ fn saved_says_not_restarted_and_offers_open_the_app() {
         pruned: 0,
         baseline_kept: false,
     });
-    let note = db.take_reopen().expect("opened again");
+    let (note, launch) = db.take_reopen().expect("opened again");
+    assert_eq!(launch.as_deref(), Some("com.x"), "Open the app goes along");
     assert!(note.contains("was not restarted"), "{note}");
 }
 
@@ -2475,7 +2476,10 @@ fn each_failure_outcome_has_its_text() {
             error: error(""),
             outcome,
         }));
-        let Some(SaveStage::Failed { text, outcome: o }) = db.save_stage().cloned() else {
+        let Some(SaveStage::Failed {
+            text, outcome: o, ..
+        }) = db.save_stage().cloned()
+        else {
             panic!("failed: {:?}", db.save_stage());
         };
         assert_eq!(o, outcome);
@@ -2648,6 +2652,7 @@ fn save_debug_shows_lengths_only() {
     let stage = SaveStage::Failed {
         text: "secret_table".into(),
         outcome: DbSaveOutcome::Untouched,
+        details: "secret_column".into(),
     };
     let shown = format!("{stage:?}");
     assert!(!shown.contains("secret"), "{shown}");
@@ -2664,4 +2669,299 @@ fn save_debug_shows_lengths_only() {
     });
     let shown = format!("{log:?}");
     assert!(!shown.contains("secret"), "{shown}");
+}
+
+#[test]
+fn changes_list_shows_hidden_characters_escaped() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 1);
+    db.settle();
+    db.editor_input(CellInput::Text("hidden\u{202e}gnp.exe\u{200b}".into()));
+    db.apply_editor();
+    db.settle();
+    let lines = db.changes.lines();
+    assert!(
+        lines[0].contains(r"'hidden\u{202e}gnp.exe\u{200b}'"),
+        "each hidden character written out where it is: {lines:?}"
+    );
+    assert!(!lines[0].contains('\u{202e}') && !lines[0].contains('\u{200b}'));
+    // The list on show says the same.
+    db.show_changes = true;
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(r"hidden\u{202e}gnp.exe"), "{text}");
+}
+
+/// The Files tab of device "d" with `APP_DB` open on "Pixel 9" in edit
+/// mode and a save of one change sent: the folders kept, the tab and the
+/// save's request.
+fn saving_tools(
+    ctx: &Context,
+) -> (
+    Vec<tempfile::TempDir>,
+    crate::panels::Tools,
+    aemu_core::DbSaveRequest,
+) {
+    let (dir, local) = sample();
+    let mut t = crate::panels::Tools::default();
+    let mut out = vec![];
+    t.files.open_found("d", APP_DB, &mut out);
+    t.files
+        .viewer_content(parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    let v = t.files.viewer.as_mut().unwrap();
+    v.settle();
+    v.set_device("Pixel 9", DeviceKind::Research);
+    t.apply(ToolUpdate::DatabaseCopy {
+        remote: APP_DB.into(),
+        local,
+    });
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.start_edit();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!()
+    };
+    let (work, copy) = edit_copy_of(request, APP_DB);
+    t.apply(ToolUpdate::DatabaseEditCopy(Box::new(copy)));
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.fill_changes_for_test(1);
+    db.ask_save();
+    db.settle();
+    db.confirm_save(false);
+    let (_, out) = settled_pass(ctx, db);
+    let req = save_requests(&out).pop().expect("SaveDatabase sent");
+    (vec![dir, work], t, req)
+}
+
+/// `APP_DB`'s save `request` was written (`kept`: the copy is the new
+/// starting point).
+fn db_saved(request: u64, kept: bool) -> ToolUpdate {
+    ToolUpdate::DatabaseSaved {
+        path: APP_DB.into(),
+        request,
+        baseline: aemu_core::DbHashes {
+            main: "cd".repeat(32),
+            wal: None,
+            journal: None,
+        },
+        backup: db_backup(1_797_589_800, &[DbPart::Main]),
+        pruned: 0,
+        baseline_kept: kept,
+    }
+}
+
+#[test]
+fn back_is_off_during_a_database_save() {
+    use crate::panels::viewer::save::{AfterEdits, EditSave, EditsState};
+    let ctx = Context::default();
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    let v = t.files.viewer.as_mut().unwrap();
+    assert!(v.is_saving(), "the save counts as the viewer's");
+    assert_eq!(v.edit_save(), EditSave::Saving, "the quit waits for it");
+    // Back is off, with the reason as small text.
+    let at = viewer_place(&ctx, v, "Back");
+    let [press, release] = click_at(at.center());
+    viewer_pass(&ctx, v, press);
+    let (vo, text, _) = viewer_pass(&ctx, v, release);
+    assert!(!vo.back, "Back is off");
+    assert!(text.contains(aemu_core::SAVE_RUNNING), "{text}");
+    t.files.close_viewer();
+    assert!(t.files.viewer.is_some(), "a close by keys is refused too");
+    // The window's close waits for the write, and says so.
+    assert!(t.files.ask_edits(AfterEdits::CloseWindow));
+    let p = t.files.edits_prompt.clone().expect("the close waits");
+    assert_eq!(p.state, EditsState::Saving(req.request));
+    let shown = crate::workspaces::testing::texts(&ctx, |ui| {
+        crate::panels::viewer::save::edits_prompt_body(ui, &p);
+    });
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("a.db is being saved on Pixel 9")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|s| s == "Discard"),
+        "nothing to discard while it writes: {shown:?}"
+    );
+    // A device stop keeps the view, so its answer is still taken.
+    t.files.device_stopped();
+    assert!(t.files.viewer.is_some());
+    assert!(t.files.edits_prompt.is_some());
+    // The answer ends the wait: the close goes on.
+    t.apply(db_saved(req.request, true));
+    let mut out = vec![];
+    assert_eq!(
+        t.files.take_edits_done("d", &mut out),
+        Some(AfterEdits::CloseWindow)
+    );
+    // A save that wrote nothing calls the close off; the view says why.
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    assert!(t.files.ask_edits(AfterEdits::CloseWindow));
+    t.apply(ToolUpdate::DatabaseConflict {
+        path: APP_DB.into(),
+        request: req.request,
+        changed: vec![DbPart::Main],
+    });
+    assert!(t.files.edits_prompt.is_none(), "the close is called off");
+    assert!(t.files.viewer.is_some());
+    // Leaving the Files tab doesn't wait: the view stays and takes it.
+    let (_dirs, mut t, _req) = saving_tools(&ctx);
+    assert!(
+        !t.files
+            .ask_edits(AfterEdits::LeaveTab(crate::panels::PanelKind::Logcat))
+    );
+}
+
+#[test]
+fn save_answer_after_the_view_closed_is_shown() {
+    let ctx = Context::default();
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    t.files.viewer = None;
+    t.notice = None;
+    t.apply(ToolUpdate::DatabaseConflict {
+        path: APP_DB.into(),
+        request: req.request,
+        changed: vec![DbPart::Main, DbPart::Wal],
+    });
+    let n = t.notice.as_ref().expect("a conflict is never silent");
+    let said = format!("{} {} {}", n.title, n.next_step, n.details);
+    assert!(said.contains("Nothing was written to a.db"), "{said}");
+    assert!(said.contains(APP_DB), "{said}");
+    assert!(said.contains("the main file and the -wal file"), "{said}");
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    t.files.viewer = None;
+    t.notice = None;
+    t.apply(db_saved(req.request, true));
+    let n = t.notice.as_ref().expect("a save is said too");
+    let said = format!("{} {} {}", n.title, n.next_step, n.details);
+    assert!(said.contains("a.db was written on the device"), "{said}");
+    assert!(said.contains("com.x was not restarted"), "{said}");
+    let time = crate::panels::viewer::save::made_text(
+        aemu_core::OffsetDateTime::from_unix_timestamp(1_797_589_800).unwrap(),
+    );
+    assert!(said.contains(&time), "the backup's local time: {said}");
+}
+
+#[test]
+fn open_the_app_is_offered_after_save_and_restore() {
+    let ctx = Context::default();
+    let launched = |out: &[Command]| {
+        tools(out).iter().any(|c| {
+            matches!(c, ToolCommand::App { package, action: aemu_core::AppAction::Launch }
+                if package == "com.x")
+        })
+    };
+    // A save whose copy couldn't be kept: the view opens again, with the
+    // result and "Open the app".
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    t.apply(db_saved(req.request, false));
+    let v = t.files.viewer.as_mut().unwrap();
+    viewer_pass(&ctx, v, vec![]);
+    assert!(v.database_mut().is_none(), "opened again from the device");
+    let (_, text, _) = viewer_pass(&ctx, v, vec![]);
+    assert!(text.contains("was not restarted"), "{text}");
+    let at = viewer_place(&ctx, v, "Open the app");
+    let [press, release] = click_at(at.center());
+    viewer_pass(&ctx, v, press);
+    let (_, _, out) = viewer_pass(&ctx, v, release);
+    assert!(launched(&out), "{out:?}");
+    let (_, text, _) = viewer_pass(&ctx, v, vec![]);
+    assert!(!text.contains("Open the app"), "offered once: {text}");
+    // A restore: the same.
+    let mut v = viewer_of(APP_DB, parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    v.set_device("Pixel 9", DeviceKind::Research);
+    viewer_pass(&ctx, &mut v, vec![]);
+    let (_dir, local) = sample();
+    assert!(v.database_copied(APP_DB, local));
+    v.database_mut().unwrap().settle();
+    let record = db_backup(1_797_589_800, &[DbPart::Main]);
+    let mut out = vec![];
+    v.restore_now(&record, &mut out);
+    let request = tools(&out)
+        .iter()
+        .find_map(|c| match c {
+            ToolCommand::RestoreDatabase { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("RestoreDatabase sent");
+    assert!(v.database_save_update(&db_saved(request, false)));
+    let (_, text, _) = viewer_pass(&ctx, &mut v, vec![]);
+    assert!(text.contains("was not restarted"), "{text}");
+    let at = viewer_place(&ctx, &mut v, "Open the app");
+    let [press, release] = click_at(at.center());
+    viewer_pass(&ctx, &mut v, press);
+    let (_, _, out) = viewer_pass(&ctx, &mut v, release);
+    assert!(launched(&out), "{out:?}");
+}
+
+#[test]
+fn save_failure_shows_its_details_and_the_open_dialog_holds_the_copy() {
+    let ctx = Context::default();
+    let (_dirs, mut db) = ready_with(2, clean_prep());
+    // While the dialog shows, Undo, Discard and the switch leave the
+    // copy alone (the check is of the copy as it is).
+    assert_eq!(
+        db.undo_ready(),
+        Err(super::savedlg::CLOSE_SAVE_DIALOG.to_owned())
+    );
+    db.set_foreign_keys(true);
+    assert!(!db.foreign_keys(), "the switch waits");
+    db.discard();
+    assert!(db.edit_state().is_editing(), "nothing discarded");
+    // A failure shows the core's cause too, as small plain text.
+    let req = sent_save(&ctx, &mut db);
+    db.save_update(&ToolUpdate::DatabaseSaveFailed {
+        path: APP_DB.into(),
+        request: req.request,
+        error: aemu_core::UserError {
+            title: "Couldn't save a.db".into(),
+            next_step: String::new(),
+            details: "The database couldn't be checked after the write: disk I/O\u{1b}[31m".into(),
+        },
+        outcome: DbSaveOutcome::Untouched,
+    });
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(
+        text.contains("The database couldn't be checked after the write: disk I/O"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
+    // A failed restore lists the backups again (the state from before
+    // is the newest one now).
+    let mut v = viewer_of(APP_DB, parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    v.set_device("Pixel 9", DeviceKind::Research);
+    viewer_pass(&ctx, &mut v, vec![]);
+    let (_dir, local) = sample();
+    assert!(v.database_copied(APP_DB, local));
+    v.database_mut().unwrap().settle();
+    let mut out = vec![];
+    v.open_restore(&mut out);
+    v.restore_now(&db_backup(1_797_589_800, &[DbPart::Main]), &mut out);
+    let request = tools(&out)
+        .iter()
+        .find_map(|c| match c {
+            ToolCommand::RestoreDatabase { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("RestoreDatabase sent");
+    assert!(v.database_save_update(&ToolUpdate::DatabaseSaveFailed {
+        path: APP_DB.into(),
+        request,
+        error: aemu_core::UserError {
+            title: "Couldn't restore a.db".into(),
+            next_step: aemu_core::RESTORE_NOT_UNDONE.into(),
+            details: String::new(),
+        },
+        outcome: DbSaveOutcome::RestoreFailed,
+    }));
+    let (_, _, out) = viewer_pass(&ctx, &mut v, vec![]);
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::ListBackups { path } if path == APP_DB)),
+        "{out:?}"
+    );
 }

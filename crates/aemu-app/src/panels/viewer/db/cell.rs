@@ -828,7 +828,7 @@ impl DbPane {
             return Err(aemu_core::SAVE_RUNNING.into());
         }
         if self.save.stage.is_some() {
-            return Err("Close the Save dialog first.".into());
+            return Err(super::savedlg::CLOSE_SAVE_DIALOG.into());
         }
         Ok(())
     }

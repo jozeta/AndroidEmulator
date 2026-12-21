@@ -1159,10 +1159,25 @@ impl Tools {
             ToolUpdate::DatabaseSaved { .. }
             | ToolUpdate::DatabaseConflict { .. }
             | ToolUpdate::DatabaseSaveFailed { .. } => {
-                if !self.files.database_save_update(&update)
-                    && let ToolUpdate::DatabaseSaveFailed { error, .. } = update
-                {
-                    self.set_notice(Message::error(error));
+                // An answer no view takes (it closed, or closes now) is
+                // said here: never dropped.
+                if !self.files.database_save_update(&update) {
+                    if let ToolUpdate::DatabaseSaveFailed { error, .. } = update {
+                        self.set_notice(Message::error(error));
+                    } else if let Some((error, title, next_step)) =
+                        viewer::db::untaken_answer(&update)
+                    {
+                        let kind = if error {
+                            MessageKind::Error
+                        } else {
+                            MessageKind::Info
+                        };
+                        self.set_notice(Message {
+                            kind,
+                            next_step,
+                            ..Message::info(title)
+                        });
+                    }
                 }
             }
             ToolUpdate::DatabaseCloseRefused { error, .. } => {

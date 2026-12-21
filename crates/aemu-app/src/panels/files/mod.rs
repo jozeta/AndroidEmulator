@@ -858,7 +858,12 @@ impl FilesView {
     }
 
     /// Back in the viewer: it closes, after asking about unsaved edits.
+    /// Never while a database save or restore runs (its Back is off and
+    /// says why): the view must take the answer.
     pub fn close_viewer(&mut self) {
+        if self.viewer.as_ref().is_some_and(|v| v.back_blocked()) {
+            return;
+        }
         if !self.ask_edits(AfterEdits::CloseFile) {
             self.viewer = None;
         }
@@ -1190,11 +1195,40 @@ impl FilesView {
     }
 
     /// An answer to a database save or restore: whether the viewer (its
-    /// restore, or its Database view's save) took it.
+    /// restore, or its Database view's save) took it and stays to show it.
+    /// A close that waited for it goes on when it was written (and the
+    /// answer counts as not taken, so the tab says it), or is called off
+    /// when not (the view says why).
     pub fn database_save_update(&mut self, update: &aemu_core::ToolUpdate) -> bool {
-        self.viewer
+        use aemu_core::ToolUpdate as U;
+        let taken = self
+            .viewer
             .as_mut()
-            .is_some_and(|v| v.database_save_update(update))
+            .is_some_and(|v| v.database_save_update(update));
+        let (request, written) = match update {
+            U::DatabaseSaved { request, .. } => (*request, true),
+            U::DatabaseConflict { request, .. } | U::DatabaseSaveFailed { request, .. } => {
+                (*request, false)
+            }
+            _ => return taken,
+        };
+        let waited = taken
+            && self
+                .edits_prompt
+                .as_ref()
+                .is_some_and(|p| p.writing && p.state == EditsState::Saving(request));
+        if !waited {
+            return taken;
+        }
+        if written {
+            if let Some(p) = self.edits_prompt.as_mut() {
+                p.state = EditsState::Saved;
+            }
+            false
+        } else {
+            self.edits_prompt = None;
+            true
+        }
     }
 
     /// An edit copy's action ended (a cancelled one never answered).
@@ -1232,11 +1266,12 @@ impl FilesView {
     pub fn device_stopped(&mut self) {
         self.rows_hl.device_stopped();
         // A file with unsaved edits stays open with them (Save off until
-        // the device runs again), and so does a question about them.
+        // the device runs again), and so does a question about them; so
+        // does a database save or restore that writes, to take its answer.
         let mut viewer = self
             .viewer
             .take()
-            .filter(|v| v.is_device_down() || v.is_dirty());
+            .filter(|v| v.is_device_down() || v.is_dirty() || v.db_writing());
         if let Some(v) = viewer.as_mut() {
             v.set_device_down(true);
         }

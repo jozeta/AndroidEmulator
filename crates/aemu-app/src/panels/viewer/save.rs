@@ -80,7 +80,7 @@ pub fn parts_text(b: &BackupInfo) -> String {
 }
 
 /// The most characters of a failure's details shown.
-const DETAILS_CHARS: usize = 400;
+pub(super) const DETAILS_CHARS: usize = 400;
 
 /// The numbers of save and restore requests (one counter for the app, so
 /// an answer is never taken for another viewer's request).
@@ -191,6 +191,9 @@ pub(super) struct SaveFlow {
     saved_once: bool,
     /// Said under the toolbar after a save.
     pub(super) note: Option<String>,
+    /// "Open the app" shows with the note and launches this package
+    /// (after a database save or restore that opened the view again).
+    pub(super) launch: Option<String>,
     /// The device's file is to be read again (Reload, or a restore).
     pub(super) reload: bool,
     /// The device stopped while the file had edits: they are kept, and
@@ -319,9 +322,33 @@ impl Viewer {
         self.save.dialog = None;
     }
 
-    /// A save or restore of this file is on its way.
+    /// A save or restore of this file is on its way (a Database view's
+    /// save too, from its preparation on).
     pub fn is_saving(&self) -> bool {
-        self.save.pending.is_some()
+        self.save.pending.is_some() || self.db_pane().is_some_and(|p| p.is_saving())
+    }
+
+    /// The request of the database save or restore writing on the device
+    /// now: the view must stay to take its answer.
+    pub(super) fn db_write_request(&self) -> Option<u64> {
+        if !self.is_database_view() {
+            return None;
+        }
+        match &self.save.pending {
+            Some(p) => Some(p.request),
+            None => self.db_pane().and_then(|p| p.writing_request()),
+        }
+    }
+
+    /// A database save or restore is writing on the device now (the quit,
+    /// a window close and a device stop wait for it).
+    pub fn db_writing(&self) -> bool {
+        self.db_write_request().is_some()
+    }
+
+    /// Back can't close the view now (a database save or restore runs).
+    pub fn back_blocked(&self) -> bool {
+        self.is_database_view() && self.is_saving()
     }
 
     /// A save of the edits is on its way, done, or left them.
@@ -487,6 +514,7 @@ impl Viewer {
             .map(|b| made_text(b.made));
         let app = sanitize_line(&self.db_app(), false);
         self.save.restore = None;
+        self.save.launch = db_owner(&self.path).map(|o| o.package);
         self.save.note = Some(match made {
             Some(t) => {
                 format!("Restored the backup from {t} and checked it. {app} was not restarted.")
@@ -506,6 +534,10 @@ impl Viewer {
         if let Some(w) = self.save.restore.as_mut() {
             w.confirm = None;
             w.error = Some(error);
+            // The state from before may be the newest backup now.
+            self.pending.push(ToolCommand::ListBackups {
+                path: self.path.clone(),
+            });
         } else {
             self.save.note = Some(sanitize_line(
                 &format!("{}. {}", error.title, error.next_step),
@@ -582,7 +614,7 @@ impl Viewer {
     }
 
     /// Writes backup `b` over the file (after its confirm).
-    fn restore_now(&mut self, b: &BackupInfo, out: &mut Vec<Command>) {
+    pub(super) fn restore_now(&mut self, b: &BackupInfo, out: &mut Vec<Command>) {
         if self.save.pending.is_some() || self.restore_blocked().is_some() {
             return;
         }
@@ -591,6 +623,7 @@ impl Viewer {
             return;
         }
         let request = next_request();
+        self.save.launch = None;
         let cmd = if database {
             ToolCommand::RestoreDatabase {
                 path: self.path.clone(),
@@ -1031,6 +1064,9 @@ pub struct EditsPrompt {
     pub blocked: Option<String>,
     /// Save keeps a backup first.
     pub backup_first: bool,
+    /// Not about edits: a database save or restore is writing, and what
+    /// waits goes on once it ends (only Cancel can be clicked).
+    pub writing: bool,
 }
 
 impl EditsPrompt {
@@ -1050,6 +1086,7 @@ impl EditsPrompt {
             state: EditsState::Asking,
             blocked,
             backup_first,
+            writing: false,
         }
     }
 }
@@ -1078,7 +1115,26 @@ impl Viewer {
 
     /// The prompt for this viewer's unsaved edits before `then`, or `None`
     /// when there are none.
+    /// While a database save or restore writes, a close (Back, opening
+    /// another file, the window, Stop or Delete) waits for its answer
+    /// instead; leaving the tab doesn't, since the view stays.
     pub fn edits_prompt(&self, then: AfterEdits) -> Option<EditsPrompt> {
+        if let Some(request) = self.db_write_request() {
+            if matches!(then, AfterEdits::LeaveTab(_)) {
+                return None;
+            }
+            let mut p = EditsPrompt::new(
+                file_name(&self.path),
+                self.path.clone(),
+                self.device_name.clone(),
+                then,
+                None,
+                false,
+            );
+            p.state = EditsState::Saving(request);
+            p.writing = true;
+            return Some(p);
+        }
         self.is_dirty().then(|| {
             let blocked = self.save_blocked().or_else(|| self.bytes_to_save().err());
             EditsPrompt::new(
@@ -1097,6 +1153,9 @@ impl Viewer {
 pub fn edits_prompt_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {
     let mut choice = None;
     ui.set_max_width(420.0);
+    if p.writing {
+        return writing_body(ui, p);
+    }
     let saving = p.state != EditsState::Asking;
     ui.heading(format!(
         "Save your edits to {}?",
@@ -1122,6 +1181,29 @@ pub fn edits_prompt_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {
         if ui.add_enabled(!saving, Button::new("Discard")).clicked() {
             choice = Some(PromptChoice::Discard);
         }
+        if ui.button(CANCEL).clicked() {
+            choice = Some(PromptChoice::Cancel);
+        }
+    });
+    choice
+}
+
+/// The wait for a database save or restore that is writing: only Cancel.
+fn writing_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {
+    ui.heading(format!(
+        "{} is being saved on {}",
+        sanitize_line(&p.name, false),
+        sanitize_line(&p.device, false)
+    ));
+    ui.add(Label::new(sanitize_line(&p.path, false)).wrap());
+    small(
+        ui,
+        "This goes on once the save has ended. Cancel stays here; the save goes on.",
+    );
+    ui.add_space(8.0);
+    let mut choice = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
         if ui.button(CANCEL).clicked() {
             choice = Some(PromptChoice::Cancel);
         }

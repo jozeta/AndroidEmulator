@@ -29,6 +29,7 @@ pub use editgate::EditState;
 pub use rows::{PAGE_ROWS, page_line};
 #[cfg(test)]
 pub use savedlg::SaveStage;
+pub use savedlg::untaken_answer;
 
 use self::cell::{AddForm, CellDetail, CellEditor, DeleteAsk, FileFor};
 use self::rows::{Grid, RowsState, TOO_BIG, csv_save_command};

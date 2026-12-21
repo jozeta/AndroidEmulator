@@ -101,11 +101,13 @@ impl DbPane {
     /// or the copy fails).
     pub fn discard(&mut self) {
         // A change on its way could still land in the copy (I3): wait. A
-        // save writes this copy: wait for it too.
+        // save writes this copy, and the Save dialog's check is of it: wait
+        // for them too.
         if !self.edit.is_editing()
             || self.change_wait.is_some()
+            || self.fk_wait.is_some()
             || self.undo_wait.is_some()
-            || self.save.busy()
+            || self.save.stage.is_some()
         {
             return;
         }

@@ -121,6 +121,9 @@ impl DbPane {
         if self.save.busy() {
             return Err(SAVE_RUNNING.into());
         }
+        if self.save.stage.is_some() {
+            return Err(super::savedlg::CLOSE_SAVE_DIALOG.into());
+        }
         if self.undo_wait.is_some() {
             return Err(UNDO_RUNNING.into());
         }
@@ -190,7 +193,12 @@ impl DbPane {
 
     /// The switch was clicked: its state is sent to the worker.
     pub fn set_foreign_keys(&mut self, on: bool) {
-        if !self.edit.is_editing() || on == self.fk_on || self.fk_wait.is_some() {
+        // The Save dialog's check holds only while the copy stays as it is.
+        if !self.edit.is_editing()
+            || on == self.fk_on
+            || self.fk_wait.is_some()
+            || self.save.stage.is_some()
+        {
             return;
         }
         self.fk_on = on;

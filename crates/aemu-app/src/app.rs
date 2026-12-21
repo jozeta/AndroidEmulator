@@ -153,6 +153,9 @@ struct QuitGate {
     /// The unsaved edits were asked about for this quit (saved or
     /// discarded).
     edits_checked: bool,
+    /// The database saves (or restores) running at quit: the quit waits
+    /// until each has ended, or Cancel.
+    writes: Option<Vec<EditRow>>,
 }
 
 /// A file with unsaved edits in a device window, at quit.
@@ -246,7 +249,65 @@ fn edits_quit_body(ui: &mut Ui, p: &EditsQuit) -> Option<PromptChoice> {
     choice
 }
 
+/// The quit's wait for database saves that are writing (only Cancel: a
+/// write isn't left half done); whether Cancel was clicked.
+fn writes_quit_body(ui: &mut Ui, rows: &[EditRow]) -> bool {
+    ui.set_max_width(440.0);
+    ui.heading("Waiting for a save to finish");
+    for r in rows {
+        ui.add(egui::Label::new(edit_row_line(r)).wrap());
+    }
+    widgets::muted(
+        ui,
+        "The app quits once each has ended. Cancel keeps the app open to see how it went.",
+    );
+    ui.add_space(8.0);
+    let mut cancel = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
+        cancel = ui.button("Cancel").clicked();
+    });
+    cancel
+}
+
 impl QuitGate {
+    /// A quit request, first of all: whether it goes on now. `rows` lists
+    /// the database saves writing now; it runs only when the gate asks.
+    fn allows_writes(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<EditRow>) -> bool {
+        if self.writes.is_some() {
+            return false;
+        }
+        if stopping {
+            return true;
+        }
+        let rows = rows();
+        if rows.is_empty() {
+            return true;
+        }
+        self.writes = Some(rows);
+        false
+    }
+
+    /// The writes the quit waits for, as each window says (`writing`):
+    /// whether the quit goes on now (every one ended).
+    fn feed_writes(&mut self, writing: impl Fn(&str) -> bool) -> bool {
+        let Some(rows) = &mut self.writes else {
+            return false;
+        };
+        rows.retain(|r| writing(&r.device));
+        if rows.is_empty() {
+            self.writes = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel in the wait: no quit (the next one waits again).
+    fn cancel_writes(&mut self) {
+        self.writes = None;
+    }
+
     /// A quit request, before the workspaces: whether it goes on now.
     /// `rows` lists the files with unsaved edits now; it runs only when the
     /// gate asks.
@@ -814,6 +875,27 @@ impl App {
         // (counted now).
         let stopping = self.state.quit.is_stopping() || self.state.quit.is_ready();
         let windows = &self.windows;
+        // A database save that is writing ends first (the app it stopped,
+        // the files it replaces).
+        let writes = || {
+            windows
+                .iter()
+                .filter_map(|(device, w)| {
+                    let (device_name, path) = w.db_write_at()?;
+                    Some(EditRow {
+                        device: device.clone(),
+                        device_name,
+                        path,
+                    })
+                })
+                .collect()
+        };
+        if !self.quit_gate.allows_writes(stopping, writes) {
+            self.library_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
         let edits = || {
             windows
                 .iter()
@@ -890,6 +972,34 @@ impl App {
         let status = |d: &str| windows.get(d).map_or(EditSave::Clean, |w| w.edit_save());
         if self.quit_gate.feed_edits(status) {
             self.request_quit(ctx);
+        }
+    }
+
+    /// The database saves the quit waits for: it goes on once each ended
+    /// (a window that closed has nothing writing any more).
+    fn feed_writes(&mut self, ctx: &egui::Context) {
+        if self.quit_gate.writes.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let windows = &self.windows;
+        let writing = |d: &str| windows.get(d).is_some_and(|w| w.db_write_at().is_some());
+        if self.quit_gate.feed_writes(writing) {
+            self.request_quit(ctx);
+        }
+    }
+
+    /// The quit's wait for database saves that are writing.
+    fn show_writes_quit_prompt(&mut self, ctx: &egui::Context) {
+        let Some(rows) = &self.quit_gate.writes else {
+            return;
+        };
+        let mut cancel = false;
+        let modal = Modal::new(Id::unique("viewer-writes-quit")).show(ctx, |ui| {
+            cancel = writes_quit_body(ui, rows);
+        });
+        if cancel || modal.should_close() {
+            self.quit_gate.cancel_writes();
         }
     }
 
@@ -1410,6 +1520,7 @@ impl eframe::App for App {
     /// frames keep flowing to the device windows.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.feed_writes(ctx);
         self.feed_edits_prompt(ctx);
         self.feed_quit_prompt(ctx);
         self.handle_close_request(ctx);
@@ -1504,6 +1615,7 @@ impl eframe::App for App {
         self.show_import_report(&ctx, &mut actions);
         self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
+        self.show_writes_quit_prompt(&ctx);
         self.show_edits_quit_prompt(&ctx);
         self.show_quit_prompt(&ctx);
         for action in actions {
@@ -1726,6 +1838,49 @@ mod tests {
         assert!(!gate.feed_edits(|_| EditSave::Clean), "no quit by itself");
         // Quit anyway or Cancel.
         assert!(!gate.choose_edits(PromptChoice::Cancel, |_| panic!("no save"), &mut out));
+    }
+
+    #[test]
+    fn quit_waits_for_a_database_save() {
+        let writing = || {
+            vec![EditRow {
+                device: "a".into(),
+                device_name: "Pixel 9".into(),
+                path: "/data/data/com.x/databases/a.db".into(),
+            }]
+        };
+        // No database save running: the quit goes on.
+        let mut gate = QuitGate::default();
+        assert!(gate.allows_writes(false, Vec::new));
+        // One running: the quit waits for it, and says so.
+        assert!(!gate.allows_writes(false, writing));
+        assert!(!gate.allows_writes(false, || panic!("counted once")));
+        let t = crate::workspaces::testing::texts(&egui::Context::default(), |ui| {
+            if let Some(rows) = &gate.writes {
+                writes_quit_body(ui, rows);
+            }
+        });
+        assert!(
+            t.iter()
+                .any(|s| s == "a.db on Pixel 9: /data/data/com.x/databases/a.db"),
+            "{t:?}"
+        );
+        assert!(t.iter().any(|s| s.contains("quits once")), "{t:?}");
+        assert!(
+            !t.iter().any(|s| s.contains("Quit")),
+            "no quit in the middle of a write: {t:?}"
+        );
+        assert!(!gate.feed_writes(|_| true), "still writing");
+        assert!(gate.feed_writes(|_| false), "written: the quit goes on");
+        assert!(gate.writes.is_none());
+        // Cancel: no quit, and the next quit waits again.
+        let mut gate = QuitGate::default();
+        gate.allows_writes(false, writing);
+        gate.cancel_writes();
+        assert!(!gate.feed_writes(|_| false), "nothing waits");
+        assert!(!gate.allows_writes(false, writing));
+        // A quit already stopping isn't held.
+        assert!(QuitGate::default().allows_writes(true, || panic!("not counted")));
     }
 
     #[test]

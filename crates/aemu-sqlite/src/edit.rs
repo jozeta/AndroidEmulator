@@ -22,8 +22,8 @@ use crate::rows::{
 use crate::schema::{KeyCols, editable_of, key_columns};
 use crate::{
     BROWSE_ONLY, CELL_FILE_CAP, Database, Editable, Fail, MAINT_TIMEOUT, MAX_QUERY_ROWS,
-    MAX_SQL_LEN, OpenMode, QueryResult, SqlError, authz, collect, find_table_exact, plain,
-    quote_ident,
+    MAX_SQL_LEN, OpenMode, QueryResult, SqlError, authz, collect, find_table_exact,
+    is_invisible_format, plain_char, quote_ident,
 };
 
 /// Rows one grid delete may name.
@@ -170,13 +170,15 @@ impl Change {
     /// The change as one plain line of at most 2 000 characters, with its
     /// parameters in place: text quoted and cut to 200 characters, blobs as
     /// `BLOB (n bytes)`, NULL as `NULL`. `?n` inside quotes is left alone.
+    /// A direction override or another invisible character is written out
+    /// as `\u{...}`, never dropped, so the line shows all that is written.
     pub fn display(&self) -> String {
         let mut out = String::with_capacity(self.sql.len().min(4 * SHOWN_LINE));
         let mut chars = self.sql.chars().peekable();
         let mut quote: Option<char> = None;
         let mut stopped = false;
         while let Some(c) = chars.next() {
-            // Far past what is shown, even after `plain` drops characters.
+            // Far past what is shown.
             if out.len() > 16 * SHOWN_LINE {
                 stopped = true;
                 break;
@@ -217,7 +219,7 @@ impl Change {
                 None => out.push(c),
             }
         }
-        let line = plain(&out, out.len(), false);
+        let line = escaped_line(&out);
         if line.chars().count() <= SHOWN_LINE {
             return if stopped { line + "…" } else { line };
         }
@@ -225,6 +227,21 @@ impl Change {
         cut.push('…');
         cut
     }
+}
+
+/// `text` as one visible line: an invisible format character (a direction
+/// override, a zero-width space) written out as `\u{...}` where it is, so
+/// the line says what is written, and a control character as its picture.
+fn escaped_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_invisible_format(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else if let Some(c) = plain_char(c, false) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A parameter as [`Change::display`] shows it.
@@ -1314,7 +1331,8 @@ mod tests {
         let shown = c.display();
         assert_eq!(
             shown,
-            "INSERT INTO main.\"x?1\" (\"a\", \"b\", \"c\", \"d\", \"e\") VALUES (BLOB (3 bytes), 'it''s␊me', NULL, 1.0, TEXT (5000000 bytes))"
+            "INSERT INTO main.\"x?1\" (\"a\", \"b\", \"c\", \"d\", \"e\") VALUES (BLOB (3 bytes), 'it''s␊me\\u{202e}', NULL, 1.0, TEXT (5000000 bytes))",
+            "the override written out, never dropped or kept"
         );
         assert!(!shown.contains('\n'));
         let long = change(

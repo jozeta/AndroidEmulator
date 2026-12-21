@@ -1372,8 +1372,9 @@ impl Viewer {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         self.compare_if_asked(out);
+        let back_blocked = self.back_blocked();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Back").clicked() {
+            if ui.add_enabled(!back_blocked, Button::new("Back")).clicked() {
                 // Back leaves Compare first.
                 if self.compare.is_some() {
                     self.compare = None;
@@ -1386,6 +1387,9 @@ impl Viewer {
                     .truncate(),
             );
         });
+        if back_blocked {
+            small(ui, aemu_core::SAVE_RUNNING);
+        }
         if let Some(note) = &self.compare_note {
             small(ui, note);
         }
@@ -1712,6 +1716,19 @@ impl Viewer {
         if let Some(note) = &self.save.note {
             small(ui, note);
         }
+        if let Some(package) = &self.save.launch
+            && ui.button("Open the app").clicked()
+        {
+            // Straight out: a command in `pending` would mark a copy sent.
+            out.push(Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::App {
+                    package: package.clone(),
+                    action: aemu_core::AppAction::Launch,
+                },
+            });
+            self.save.launch = None;
+        }
         let mut hex = false;
         let mut reopen = false;
         let device_name = self.device_name.clone();
@@ -1741,8 +1758,9 @@ impl Viewer {
                 if open.pane.open_error().is_some() {
                     hex = ui.button("Open as hex").clicked();
                 }
-                if let Some(note) = open.pane.take_reopen() {
+                if let Some((note, launch)) = open.pane.take_reopen() {
                     self.save.note = Some(note);
+                    self.save.launch = launch;
                     reopen = true;
                 }
             }

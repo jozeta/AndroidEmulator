@@ -17,7 +17,7 @@
 //! save to finish"). Untrusted names (tables, problems, the path) are drawn
 //! plain. `Debug` shows lengths only.
 
-use super::super::save::{made_text, next_request};
+use super::super::save::{DETAILS_CHARS, made_text, next_request};
 use super::changes::count_text;
 use super::editgate::{CHANGE_RUNNING, COPY_UNKNOWN, EditState};
 use super::{DbPane, error_line, small};
@@ -69,6 +69,8 @@ pub enum SaveStage {
     Failed {
         text: String,
         outcome: DbSaveOutcome,
+        /// The core's cause, plain and cut (empty when it gave none).
+        details: String,
     },
 }
 
@@ -81,10 +83,15 @@ impl std::fmt::Debug for SaveStage {
             SaveStage::Saving => f.write_str("Saving"),
             SaveStage::Conflict(parts) => f.debug_tuple("Conflict").field(parts).finish(),
             SaveStage::Done(t) => write!(f, "Done {{ text_len: {} }}", t.len()),
-            SaveStage::Failed { text, outcome } => write!(
+            SaveStage::Failed {
+                text,
+                outcome,
+                details,
+            } => write!(
                 f,
-                "Failed {{ text_len: {}, outcome: {outcome:?} }}",
-                text.len()
+                "Failed {{ text_len: {}, outcome: {outcome:?}, details_len: {} }}",
+                text.len(),
+                details.len()
             ),
         }
     }
@@ -144,6 +151,10 @@ pub fn integrity_block(prep: &SavePrep) -> Option<String> {
     })
 }
 
+/// Why the copy can't change while the Save dialog shows (its check is of
+/// the copy as it is).
+pub const CLOSE_SAVE_DIALOG: &str = "Close the Save dialog first.";
+
 /// The changed files of a conflict, named.
 fn part_names(parts: &[DbPart]) -> String {
     let names: Vec<&str> = parts
@@ -155,6 +166,44 @@ fn part_names(parts: &[DbPart]) -> String {
         })
         .collect();
     names.join(" and ")
+}
+
+/// What a written database save (or restore) or a conflict says when no
+/// view is there to take it (it closed, or closes as the answer lands):
+/// whether it is an error, its title and its next step (plain). `None` for
+/// any other update.
+pub fn untaken_answer(update: &ToolUpdate) -> Option<(bool, String, String)> {
+    let named = |path: &str| {
+        let path = sanitize_line(&escape_invisible(path, 4096), false);
+        let name = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(&path);
+        (name.to_owned(), path.clone())
+    };
+    match update {
+        ToolUpdate::DatabaseSaved { path, backup, .. } => {
+            let app = aemu_core::db_owner(path).map_or_else(|| "the app".to_owned(), |o| o.package);
+            let (name, shown) = named(path);
+            Some((
+                false,
+                format!("{name} was written on the device"),
+                format!(
+                    "{shown}. {app} was not restarted. What was on the device before is kept as a backup from {}.",
+                    made_text(backup.made)
+                ),
+            ))
+        }
+        ToolUpdate::DatabaseConflict { path, changed, .. } => {
+            let (name, shown) = named(path);
+            Some((
+                true,
+                format!("Nothing was written to {name}"),
+                format!(
+                    "{shown}: since the copy was taken, {} changed on the device. Open the file again to see what it holds now.",
+                    part_names(changed)
+                ),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// A failure as one text: its title and what the core said next (which
@@ -191,6 +240,16 @@ impl DbPane {
     /// A save of this view's edit copy runs (Close and Discard wait).
     pub fn is_saving(&self) -> bool {
         self.save.busy()
+    }
+
+    /// The `SaveDatabase` request writing on the device now (sent, not
+    /// answered yet).
+    pub fn writing_request(&self) -> Option<u64> {
+        if matches!(self.save.stage, Some(SaveStage::Saving)) {
+            self.save.request
+        } else {
+            None
+        }
     }
 
     /// Whether Save… can be clicked, or why not.
@@ -304,9 +363,11 @@ impl DbPane {
                 self.save.stage = Some(SaveStage::Conflict(changed.clone()));
             }
             ToolUpdate::DatabaseSaveFailed { error, outcome, .. } => {
+                let cut: String = error.details.chars().take(DETAILS_CHARS).collect();
                 self.save.stage = Some(SaveStage::Failed {
                     text: failure_text(error, *outcome),
                     outcome: *outcome,
+                    details: sanitize_line(&cut, false),
                 });
             }
             _ => {}
@@ -347,9 +408,11 @@ impl DbPane {
     }
 
     /// The database is to be opened again from the device (a save whose
-    /// new baseline wasn't kept): the note to show with it.
-    pub fn take_reopen(&mut self) -> Option<String> {
-        self.reopen.take()
+    /// new baseline wasn't kept): the note to show with it, and the app
+    /// "Open the app" launches (the viewer offers it with the note).
+    pub fn take_reopen(&mut self) -> Option<(String, Option<String>)> {
+        let note = self.reopen.take()?;
+        Some((note, self.save.launch.take()))
     }
 
     /// "Open the app" after a save.
@@ -442,8 +505,11 @@ impl DbPane {
                     }
                     act
                 }
-                SaveStage::Failed { text, .. } => {
+                SaveStage::Failed { text, details, .. } => {
                     error_line(ui, text);
+                    if !details.is_empty() {
+                        small(ui, details);
+                    }
                     small(ui, CHANGES_KEPT);
                     close_button(ui)
                 }
