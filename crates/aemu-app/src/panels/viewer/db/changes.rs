@@ -23,6 +23,8 @@ use egui::{Id, Modal, ScrollArea, Ui};
 const LINE_CHARS: usize = 2_000;
 /// Said while Undo runs.
 pub const UNDO_RUNNING: &str = "Undo is running.";
+/// Under the edit bar while a hidden Saving dialog's save writes.
+pub const SAVE_HIDDEN: &str = "Saving… (the answer will show here)";
 /// Said when there is nothing to undo.
 pub const NOTHING_TO_UNDO: &str = "No changes to undo.";
 
@@ -225,6 +227,9 @@ impl DbPane {
     pub(super) fn changes_ui(&mut self, ui: &mut Ui) {
         if !matches!(self.edit, EditState::Editing(_)) {
             return;
+        }
+        if self.save_hidden() {
+            small(ui, SAVE_HIDDEN);
         }
         let undo = self.undo_ready();
         let save = self.save_ready();

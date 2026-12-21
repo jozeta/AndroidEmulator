@@ -1201,6 +1201,7 @@ impl FilesView {
     /// when not (the view says why).
     pub fn database_save_update(&mut self, update: &aemu_core::ToolUpdate) -> bool {
         use aemu_core::ToolUpdate as U;
+        let hidden = self.viewer.as_ref().is_some_and(|v| v.db_save_hidden());
         let taken = self
             .viewer
             .as_mut()
@@ -1217,8 +1218,10 @@ impl FilesView {
                 .edits_prompt
                 .as_ref()
                 .is_some_and(|p| p.writing && p.state == EditsState::Saving(request));
+        // A hidden Saving dialog's answer shows in the view and, counted
+        // as not taken, as a notice too.
         if !waited {
-            return taken;
+            return taken && !hidden;
         }
         if written {
             if let Some(p) = self.edits_prompt.as_mut() {
@@ -1227,7 +1230,7 @@ impl FilesView {
             false
         } else {
             self.edits_prompt = None;
-            true
+            !hidden
         }
     }
 

@@ -2965,3 +2965,58 @@ fn save_failure_shows_its_details_and_the_open_dialog_holds_the_copy() {
         "{out:?}"
     );
 }
+
+#[test]
+fn hiding_the_saving_dialog_keeps_the_save_gated() {
+    use crate::panels::viewer::save::{AfterEdits, EditSave, EditsState};
+    let ctx = Context::default();
+    let (_dirs, mut t, req) = saving_tools(&ctx);
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    let (text, _) = settled_pass(&ctx, db);
+    assert!(
+        text.contains("is stopped while the database is written"),
+        "{text}"
+    );
+    // Hide closes the dialog only.
+    click_text_out(&ctx, db, "Hide");
+    let (text, _) = settled_pass(&ctx, db);
+    assert!(
+        !text.contains("is stopped while the database is written"),
+        "the dialog is hidden: {text}"
+    );
+    assert!(
+        text.contains("Saving… (the answer will show here)"),
+        "{text}"
+    );
+    assert!(db.is_saving());
+    assert_eq!(db.writing_request(), Some(req.request));
+    assert!(db.undo_ready().is_err(), "the copy stays as it is");
+    // Every gate still sees the save.
+    let v = t.files.viewer.as_mut().unwrap();
+    assert!(v.back_blocked(), "Back stays off");
+    assert_eq!(v.edit_save(), EditSave::Saving, "the quit waits");
+    assert!(v.db_writing());
+    t.files.close_viewer();
+    assert!(t.files.viewer.is_some());
+    assert!(t.files.ask_edits(AfterEdits::CloseWindow));
+    assert_eq!(
+        t.files.edits_prompt.as_ref().map(|p| p.state.clone()),
+        Some(EditsState::Saving(req.request)),
+        "the close waits"
+    );
+    t.files.edits_prompt = None;
+    // The answer is said as a notice, and the view shows it too.
+    t.notice = None;
+    t.apply(db_saved(req.request, true));
+    let n = t.notice.as_ref().expect("a notice");
+    assert!(
+        n.title.contains("a.db was written on the device"),
+        "{}",
+        n.title
+    );
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert!(matches!(db.save_stage(), Some(SaveStage::Done(_))));
+    let (text, _) = settled_pass(&ctx, db);
+    assert!(text.contains("was not restarted"), "{text}");
+    assert!(!text.contains("the answer will show here"), "{text}");
+}

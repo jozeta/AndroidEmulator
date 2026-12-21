@@ -346,6 +346,12 @@ impl Viewer {
         self.db_write_request().is_some()
     }
 
+    /// The Database view's Saving dialog is hidden while it writes: its
+    /// answer is said as a notice too.
+    pub fn db_save_hidden(&self) -> bool {
+        self.db_pane().is_some_and(|p| p.save_hidden())
+    }
+
     /// Back can't close the view now (a database save or restore runs).
     pub fn back_blocked(&self) -> bool {
         self.is_database_view() && self.is_saving()

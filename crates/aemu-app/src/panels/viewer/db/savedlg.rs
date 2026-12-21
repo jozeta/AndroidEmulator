@@ -109,6 +109,9 @@ pub struct SaveFlow {
     prep: Option<SavePrep>,
     /// "Open the app" launches this package (after a save).
     launch: Option<String>,
+    /// Hide was clicked while it writes: the dialog is off until the
+    /// answer (every gate still sees the save).
+    pub hidden: bool,
 }
 
 impl SaveFlow {
@@ -242,6 +245,11 @@ impl DbPane {
         self.save.busy()
     }
 
+    /// The Saving dialog was hidden and the save still writes.
+    pub fn save_hidden(&self) -> bool {
+        self.save.hidden && self.writing_request().is_some()
+    }
+
     /// The `SaveDatabase` request writing on the device now (sent, not
     /// answered yet).
     pub fn writing_request(&self) -> Option<u64> {
@@ -335,6 +343,7 @@ impl DbPane {
             request,
         }));
         self.save.request = Some(request);
+        self.save.hidden = false;
         self.save.stage = Some(SaveStage::Saving);
     }
 
@@ -351,6 +360,7 @@ impl DbPane {
             return false;
         }
         self.save.request = None;
+        self.save.hidden = false;
         match update {
             ToolUpdate::DatabaseSaved {
                 baseline,
@@ -438,6 +448,9 @@ impl DbPane {
         let Some(stage) = self.save.stage.clone() else {
             return;
         };
+        if self.save.hidden && matches!(stage, SaveStage::Saving) {
+            return;
+        }
         let app = self.app_name();
         let name = plain(&self.file_name());
         let device = plain(&self.device_name);
@@ -486,7 +499,8 @@ impl DbPane {
                         &format!("{app} is stopped while the database is written."),
                     );
                     small(ui, SAVE_RUNNING);
-                    None
+                    small(ui, "Hide closes this window only; the save goes on.");
+                    ui.button("Hide").clicked().then_some(SaveAct::Hide)
                 }
                 SaveStage::Conflict(parts) => conflict_body(ui, &device, &path, parts),
                 SaveStage::Done(text) => {
@@ -523,6 +537,7 @@ impl DbPane {
             Some(SaveAct::Overwrite) => self.confirm_save(true),
             Some(SaveAct::OpenApp) => self.open_the_app(),
             Some(SaveAct::Close) => self.close_save(),
+            Some(SaveAct::Hide) => self.save.hidden = true,
             None => {}
         }
     }
@@ -535,6 +550,7 @@ enum SaveAct {
     Overwrite,
     OpenApp,
     Close,
+    Hide,
 }
 
 fn close_button(ui: &mut Ui) -> Option<SaveAct> {
