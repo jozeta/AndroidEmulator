@@ -2528,9 +2528,26 @@ exit 0"#
             run_script(&mut h, &id, PKG, "probe", &sha, false, &[]);
             let e = device_error(&mut h, &id, "The app isn't running");
             assert_eq!(e.title, "The app isn't running");
+            // A script's own next step: nothing about tracing.
+            assert_eq!(
+                e.next_step,
+                "Open the app first, or start the script with the app instead."
+            );
+            // An ambiguous answer names the script's way too.
+            std::fs::write(dev.join("pid-com.example.two"), "4321 4322\n").unwrap();
+            run_script(&mut h, &id, "com.example.two", "probe", &sha, false, &[]);
+            let e = device_error(&mut h, &id, "more than one process");
+            assert_eq!(e.next_step, "Start the script with the app instead.");
             h.drain(Duration::from_millis(200));
             assert!(lines(&dev, "pushes").is_empty());
             assert!(lines(&dev, "injects").is_empty());
+            // A trace keeps its own wording.
+            trace(&mut h, &id, PKG, &[Preset::Network], false);
+            let e = device_error(&mut h, &id, "The app isn't running");
+            assert_eq!(
+                e.next_step,
+                "Open the app first, or trace it from its start."
+            );
             // Running: attached to its pid, never force-stopped.
             std::fs::write(dev.join(format!("pid-{PKG}")), "4321\n").unwrap();
             let run = script_started(&mut h, &id, PKG, "probe", &sha, false);

@@ -675,7 +675,7 @@ pub(crate) async fn trace(
     let kind = RunKind::Trace(presets);
     let t = crate::tools::target(core, device).await?;
     if !spawn {
-        let pid = app_pid(&t, &package).await?;
+        let pid = app_pid(&t, &package, AttachFor::Trace).await?;
         return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
     }
     check_installed(&t, &package).await?;
@@ -778,7 +778,7 @@ pub(crate) async fn run_script(
     };
     let t = crate::tools::target(core, device).await?;
     if !req.spawn {
-        let pid = app_pid(&t, &package).await?;
+        let pid = app_pid(&t, &package, AttachFor::Script).await?;
         return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
     }
     check_installed(&t, &package).await?;
@@ -796,11 +796,11 @@ pub(crate) async fn run_script(
 /// The pid of `package`'s running process, from `pidof` (exactly one
 /// process of that name; the output is the device's, so it is read
 /// strictly).
-async fn app_pid(t: &Target, package: &str) -> Result<u32, UserError> {
+async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserError> {
     let not_running = || {
         uerr(
             "The app isn't running",
-            "Open the app first, or trace it from its start.",
+            format!("Open the app first, or {}.", run.other_way()),
             "",
         )
     };
@@ -820,7 +820,7 @@ async fn app_pid(t: &Target, package: &str) -> Result<u32, UserError> {
     if words.next().is_some() {
         return Err(uerr(
             "The app runs in more than one process of that name",
-            "Trace it from its start instead.",
+            run.instead(),
             "",
         ));
     }
@@ -828,9 +828,34 @@ async fn app_pid(t: &Target, package: &str) -> Result<u32, UserError> {
         Ok(pid) if pid > 0 && first.bytes().all(|b| b.is_ascii_digit()) => Ok(pid),
         _ => Err(uerr(
             "The app's process couldn't be found",
-            "Try again, or trace it from its start.",
+            format!("Try again, or {}.", run.other_way()),
             "",
         )),
+    }
+}
+
+/// What attaches to a running app, for the next step when it can't.
+#[derive(Clone, Copy)]
+enum AttachFor {
+    Trace,
+    Script,
+}
+
+impl AttachFor {
+    /// The other way, as the end of a sentence.
+    fn other_way(self) -> &'static str {
+        match self {
+            AttachFor::Trace => "trace it from its start",
+            AttachFor::Script => "start the script with the app instead",
+        }
+    }
+
+    /// The other way, as a sentence.
+    fn instead(self) -> &'static str {
+        match self {
+            AttachFor::Trace => "Trace it from its start instead.",
+            AttachFor::Script => "Start the script with the app instead.",
+        }
     }
 }
 
@@ -1312,7 +1337,10 @@ impl Pump {
     /// Handles one line; `Some` when it ends the run.
     fn line(&mut self, core: &SharedCore, device: &str, run: RunId, line: &str) -> Option<Outcome> {
         let line = pty_line(line);
-        if !self.admit(Instant::now()) {
+        // A custom script run admits only its output lines (in
+        // `script_line`, after the parse): our own events and an error
+        // before `ready` always pass the host's cap.
+        if self.nonce.is_none() && !self.admit(Instant::now()) {
             return None;
         }
         if !self.seen_event
@@ -1364,7 +1392,10 @@ impl Pump {
 
     /// One line of a custom script run (decision 5): `ready` and the bypass
     /// parts' reports and hits as in a bypass run, anything else output.
-    /// The first error before `ready` ends the run.
+    /// The first error before `ready` ends the run. Only output counts
+    /// toward the host's cap: our own events (they carry the run's nonce,
+    /// and `common.js` and the runner cap them) and the error that ends the
+    /// run are never dropped.
     fn script_line(
         &mut self,
         core: &SharedCore,
@@ -1393,17 +1424,23 @@ impl Pump {
             ScriptLine::Hit { what, host } => {
                 self.event(core, device, run, ScriptEvent::Hit { what, host });
             }
+            // The error that ends the run: never dropped.
+            ScriptLine::Output {
+                kind: OutputKind::Error,
+                text,
+            } if !self.seen_event => {
+                self.errors = self.errors.saturating_add(1);
+                let why = text.clone();
+                self.output(OutputKind::Error, text);
+                return Some(Outcome::ScriptFailed(why));
+            }
+            ScriptLine::Output { .. } if !self.admit(Instant::now()) => {}
             ScriptLine::Output {
                 kind: OutputKind::Error,
                 text,
             } => {
                 self.errors = self.errors.saturating_add(1);
-                let ends = !self.seen_event;
-                let why = ends.then(|| text.clone());
                 self.output(OutputKind::Error, text);
-                if let Some(why) = why {
-                    return Some(Outcome::ScriptFailed(why));
-                }
             }
             ScriptLine::Output { kind, text } => {
                 // frida-inject's own text (not JSON: the runner sends the
@@ -1859,6 +1896,81 @@ mod tests {
         ensure_private_dir(&paths.tmp).unwrap();
         let (core, events) = crate::test_core(paths);
         (dir, core, events)
+    }
+
+    /// One of our nonce-carrying events of a script run.
+    fn ours(nonce: &RunNonce, body: &str) -> String {
+        format!(
+            r#"{{"type":"send","payload":{{"aemu":1,{body},"nonce":"{}"}}}}"#,
+            nonce.expose()
+        )
+    }
+
+    #[tokio::test]
+    async fn host_cap_never_drops_ready_or_a_first_error() {
+        let (_dir, core) = core();
+        let _rx = add_run(
+            &core,
+            PKG,
+            RunKind::Script {
+                name: "probe".into(),
+                also: vec![BypassPart::Root],
+            },
+        );
+        let run = core.frida.devices().get(DEV).unwrap().runs[0].view.run;
+        let cap = HOST_LINES_PER_SECOND as u64;
+        // A flood of output fills the second before `ready` comes.
+        let nonce = RunNonce::new_random().unwrap();
+        let mut pump = Pump::new(Some(nonce.clone()));
+        for n in 0..cap {
+            assert!(pump.line(&core, DEV, run, &format!("flood {n}")).is_none());
+        }
+        assert!(pump.line(&core, DEV, run, "one too many").is_none());
+        assert_eq!(pump.dropped, 1);
+        // Our own events still pass in the same second, and don't count.
+        assert!(
+            pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"ready""#))
+                .is_none()
+        );
+        assert!(pump.seen_event, "ready was dropped");
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"dropped","n":7"#));
+        assert_eq!(pump.dropped, 8, "the script's own drop count was lost");
+        pump.line(
+            &core,
+            DEV,
+            run,
+            &ours(
+                &nonce,
+                r#""kind":"hooks","part":"root","hooked":["a"],"missing":[]"#,
+            ),
+        );
+        let v = core.frida.devices().get(DEV).unwrap().runs[0].view.clone();
+        assert_eq!(
+            v.ready_parts,
+            [BypassPart::Root],
+            "the hooks report was dropped"
+        );
+        // Output is still capped (and only output counted).
+        pump.line(&core, DEV, run, "still too many");
+        assert_eq!(pump.dropped, 9);
+        assert_eq!(pump.output_lines, cap);
+
+        // An error before `ready` ends the run even when the second is full.
+        let nonce = RunNonce::new_random().unwrap();
+        let mut pump = Pump::new(Some(nonce));
+        for n in 0..cap + 5 {
+            pump.line(&core, DEV, run, &format!("flood {n}"));
+        }
+        let ended = pump.line(
+            &core,
+            DEV,
+            run,
+            r#"{"type":"error","description":"ReferenceError: boom"}"#,
+        );
+        assert!(
+            matches!(&ended, Some(Outcome::ScriptFailed(t)) if t == "ReferenceError: boom"),
+            "the first error was dropped or didn't end the run"
+        );
     }
 
     #[tokio::test]
