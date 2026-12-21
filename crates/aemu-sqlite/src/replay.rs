@@ -704,10 +704,33 @@ impl Database {
             conn
         };
         let mut out = Vec::new();
-        for (name, kind) in raw_tables(conn)? {
-            if kind != TableKind::Table {
-                continue;
-            }
+        let listed: Vec<String> = raw_tables(conn)?
+            .into_iter()
+            .filter(|(_, kind)| *kind == TableKind::Table)
+            .map(|(name, _)| name)
+            .collect();
+        // Tables past the list's cap, or with names that aren't text, are
+        // not checked one by one: say so first, so the cap never hides it.
+        let all: i64 = conn.query_row(
+            "SELECT count(*) FROM main.sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )?;
+        let left_out = u64::try_from(all)
+            .unwrap_or(0)
+            .saturating_sub(listed.len() as u64);
+        if left_out > 0 {
+            let tables = if left_out == 1 { "table" } else { "tables" };
+            out.push(FkViolation {
+                table: String::new(),
+                rowid: None,
+                parent: String::new(),
+                warning: Some(format!(
+                    "Foreign keys not checked for {left_out} {tables} that couldn't be listed."
+                )),
+            });
+        }
+        for name in listed {
             let sql = format!("PRAGMA main.foreign_key_check({})", sql_string(&name));
             let found = match fk_rows(target, &sql) {
                 Ok((found, _)) => found,
@@ -1700,32 +1723,6 @@ mod tests {
         assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
     }
 
-    #[test]
-    fn cut_table_list_is_not_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.db");
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        let mut sql = String::from(
-            "CREATE TABLE l(name TEXT);
-             CREATE INDEX l_name ON l(name COLLATE NOCASE);",
-        );
-        for i in 0..crate::MAX_TABLES {
-            sql.push_str(&format!("CREATE TABLE t{i}(a);"));
-        }
-        sql.push_str(
-            "PRAGMA writable_schema=ON;
-             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
-               WHERE tbl_name = 'l';
-             PRAGMA writable_schema=OFF;",
-        );
-        conn.execute_batch(&sql).unwrap();
-        drop(conn);
-        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
-        let prep = db.prepare_save().unwrap();
-        assert!(!prep.integrity.ok);
-        assert!(!prep.integrity.problems.is_empty());
-    }
-
     fn fk_fixture(sql: &str) -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("app.db");
@@ -1986,6 +1983,110 @@ mod tests {
             let prep = db.prepare_save().unwrap();
             assert!(prep.integrity.ok, "{vacuum}: {:?}", prep.integrity.problems);
         }
+    }
+
+    /// SQL that renames table `zz` to `a<0xff>`, a name that isn't UTF-8
+    /// (so `raw_tables` skips it).
+    const NOT_UTF8_TABLE: &str = "PRAGMA writable_schema=ON;
+         UPDATE sqlite_master SET name = CAST(x'61ff' AS TEXT), tbl_name = CAST(x'61ff' AS TEXT),
+           sql = CAST(x'435245415445205441424c45202261ff22286e29' AS TEXT)
+           WHERE name = 'zz';
+         PRAGMA writable_schema=OFF;";
+
+    #[test]
+    fn cut_table_list_is_not_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE l(name TEXT);
+             CREATE INDEX l_name ON l(name COLLATE NOCASE);
+             CREATE TABLE zz(n);
+             {NOT_UTF8_TABLE}
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = replace(sql, 'NOCASE', 'LOCALIZED')
+               WHERE tbl_name = 'l';
+             PRAGMA writable_schema=OFF;"
+        ))
+        .unwrap();
+        drop(conn);
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok);
+        assert!(
+            prep.integrity.problems.iter().any(|p| p == TABLES_LEFT_OUT),
+            "{:?}",
+            prep.integrity.problems
+        );
+        assert_eq!(prep.integrity.unchecked, vec!["l".to_string()]);
+    }
+
+    #[test]
+    fn fk_fallback_warns_about_tables_it_could_not_list() {
+        let (_dir, db) = fk_fixture(&format!(
+            "CREATE TABLE parent(id INTEGER, x TEXT);
+             CREATE TABLE child(p REFERENCES parent(x));
+             INSERT INTO child VALUES ('a');
+             CREATE TABLE zz(n);
+             {NOT_UTF8_TABLE}"
+        ));
+        let prep = db.prepare_save().unwrap();
+        let left_out = prep
+            .fk
+            .iter()
+            .find(|v| v.table.is_empty())
+            .expect("a warning for the tables left out");
+        assert_eq!(
+            left_out.warning.as_deref(),
+            Some("Foreign keys not checked for 1 table that couldn't be listed.")
+        );
+        assert!(prep.fk.iter().any(|v| v.table == "child"));
+    }
+
+    #[test]
+    fn self_linked_freelist_trunk_is_one_problem_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size=4096;
+             CREATE TABLE keep(a);
+             INSERT INTO keep VALUES (1);
+             CREATE TABLE junk(a);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 800)
+             INSERT INTO junk SELECT randomblob(4000) FROM c;
+             DROP TABLE junk;",
+        )
+        .unwrap();
+        drop(conn);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() > 3 << 20, "a file of a few MiB");
+        let trunk = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
+        let at = (trunk as usize - 1) * 4096;
+        // The first trunk names itself as the next one and lists nothing.
+        bytes[at..at + 4].copy_from_slice(&trunk.to_be_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let start = Instant::now();
+        let prep = db.prepare_save().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(!prep.integrity.ok);
+        assert!(prep.integrity.problems.len() <= crate::schema::MAX_PROBLEMS);
+        drop(db);
+        // The page accounting itself: the loop is one line.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let Ok(lines) = crate::pages::account_pages(&conn, &path, 20, &|| false) else {
+            panic!("the accounting failed");
+        };
+        assert!(lines.len() <= 20);
+        let cycle = format!("Freelist: the trunk chain comes back to page {trunk}.");
+        assert_eq!(
+            lines.iter().filter(|p| **p == cycle).count(),
+            1,
+            "{lines:?}"
+        );
     }
 
     #[test]

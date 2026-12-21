@@ -94,6 +94,7 @@ pub(crate) fn account_pages(
         &mut read,
         &mut ledger,
         &mut problems,
+        max,
         expired,
     );
     if expired() {
@@ -123,48 +124,68 @@ struct Freelist {
 }
 
 /// Walks the free list's trunk chain, marking each trunk and leaf page,
-/// and notes a bad page number, an overlong trunk, a loop or a count that
-/// differs from the header's. At most `page_count` trunks are read.
+/// and notes a bad page number, an overlong trunk, a chain that comes back
+/// to a trunk already walked, more pages than the file has, or a count
+/// that differs from the header's. Each trunk is read at most once and at
+/// most `page_count` entries are looked at in all, so the work is bounded
+/// by the file's size; at most `max` problem lines are kept, the last
+/// counting the rest.
 fn walk_freelist(
     list: Freelist,
     read: &mut dyn FnMut(u64) -> Option<Vec<u8>>,
     ledger: &mut Ledger,
     problems: &mut Vec<String>,
+    max: usize,
     expired: &dyn Fn() -> bool,
 ) {
+    let mut notes = Notes::new(problems, max);
     let max_leaves = (list.usable / 4).saturating_sub(2);
+    let mut walked = vec![false; usize::try_from(list.page_count).unwrap_or(0) + 1];
     let mut trunk = u64::from(list.first_trunk);
     let mut found: u64 = 0;
-    let mut trunks: u64 = 0;
     while trunk != 0 {
-        trunks += 1;
-        if trunks > list.page_count || expired() {
-            problems.push("Freelist: the trunk chain doesn't end.".into());
+        if expired() {
+            notes.finish(Some("Freelist: the check ran out of time.".into()));
             return;
         }
-        if trunk > list.page_count {
-            problems.push(format!("Freelist: invalid page number {trunk}"));
+        let Some(seen) = usize::try_from(trunk).ok().and_then(|t| walked.get_mut(t)) else {
+            notes.finish(Some(format!("Freelist: invalid page number {trunk}")));
+            return;
+        };
+        if *seen {
+            notes.finish(Some(format!(
+                "Freelist: the trunk chain comes back to page {trunk}."
+            )));
             return;
         }
+        *seen = true;
         ledger.mark(trunk);
         found += 1;
         let Some(page) = read(trunk) else {
-            problems.push(format!("Freelist: page {trunk} can't be read"));
+            notes.finish(Some(format!("Freelist: page {trunk} can't be read")));
             return;
         };
         let next = be32(&page, 0).map_or(0, u64::from);
         let leaves = be32(&page, 4).map_or(0, u64::from);
         if leaves > max_leaves {
-            problems.push(format!("Freelist: trunk page {trunk} lists too many pages"));
+            notes.finish(Some(format!(
+                "Freelist: trunk page {trunk} lists too many pages"
+            )));
             return;
         }
         for i in 0..leaves {
+            if found > list.page_count {
+                notes.finish(Some(
+                    "Freelist: it lists more pages than the file has.".into(),
+                ));
+                return;
+            }
             let leaf = usize::try_from(8 + 4 * i)
                 .ok()
                 .and_then(|at| be32(&page, at))
                 .map_or(0, u64::from);
             if leaf == 0 || leaf > list.page_count {
-                problems.push(format!("Freelist: invalid page number {leaf}"));
+                notes.add(format!("Freelist: invalid page number {leaf}"));
             } else {
                 ledger.mark(leaf);
             }
@@ -172,11 +193,49 @@ fn walk_freelist(
         }
         trunk = next;
     }
-    if found != u64::from(list.free_count) {
-        problems.push(format!(
+    let end = (found != u64::from(list.free_count)).then(|| {
+        format!(
             "Freelist: size is {found} but should be {}",
             list.free_count
-        ));
+        )
+    });
+    notes.finish(end);
+}
+
+/// Problem lines kept up to a maximum: routine lines up to `max - 2`,
+/// the rest only counted, then a line with that count and the line that
+/// ended the walk, so the reason it stopped is never dropped.
+struct Notes<'a> {
+    lines: &'a mut Vec<String>,
+    max: usize,
+    more: u64,
+}
+
+impl<'a> Notes<'a> {
+    fn new(lines: &'a mut Vec<String>, max: usize) -> Self {
+        Notes {
+            lines,
+            max,
+            more: 0,
+        }
+    }
+
+    fn add(&mut self, line: String) {
+        if self.lines.len() < self.max.saturating_sub(2) {
+            self.lines.push(line);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    /// Adds the count of dropped lines and the ending line, if any.
+    fn finish(self, end: Option<String>) {
+        if self.more > 0 {
+            self.lines
+                .push(format!("Freelist: {} more problems.", self.more));
+        }
+        self.lines.extend(end);
+        self.lines.truncate(self.max);
     }
 }
 
@@ -301,9 +360,185 @@ mod tests {
             };
             let mut ledger = Ledger::new(page_count);
             let mut problems = Vec::new();
-            walk_freelist(list, &mut read, &mut ledger, &mut problems, &|| false);
+            walk_freelist(list, &mut read, &mut ledger, &mut problems, 20, &|| false);
             let _ = ledger.problems();
             let _ = pointer_map_pages(page_count, usable, page_count / 2);
+        }
+    }
+
+    /// A trunk page: `next`, then `leaves` entries of `entry`.
+    fn trunk_page(usable: u64, next: u32, leaves: u32, entry: u32) -> Vec<u8> {
+        let mut page = vec![0u8; usable as usize];
+        page.get_mut(0..4)
+            .unwrap()
+            .copy_from_slice(&next.to_be_bytes());
+        page.get_mut(4..8)
+            .unwrap()
+            .copy_from_slice(&leaves.to_be_bytes());
+        for i in 0..leaves as usize {
+            if let Some(slot) = page.get_mut(8 + 4 * i..12 + 4 * i) {
+                slot.copy_from_slice(&entry.to_be_bytes());
+            }
+        }
+        page
+    }
+
+    #[test]
+    fn a_self_linked_trunk_full_of_bad_leaves_stays_bounded() {
+        let usable = 4096u64;
+        let max_leaves = (usable / 4 - 2) as u32;
+        let page_count = 2_000;
+        let reads = std::cell::Cell::new(0u32);
+        let mut read = |_page: u64| {
+            reads.set(reads.get() + 1);
+            Some(trunk_page(usable, 7, max_leaves, 0))
+        };
+        let mut ledger = Ledger::new(page_count);
+        let mut problems = Vec::new();
+        let start = std::time::Instant::now();
+        walk_freelist(
+            Freelist {
+                first_trunk: 7,
+                free_count: 1,
+                page_count,
+                usable,
+            },
+            &mut read,
+            &mut ledger,
+            &mut problems,
+            20,
+            &|| false,
+        );
+        assert!(problems.len() <= 20, "{}", problems.len());
+        assert_eq!(reads.get(), 1, "each page is visited once");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p == "Freelist: the trunk chain comes back to page 7."),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn freelist_cycle_of_two_trunks_is_reported() {
+        let usable = 1024u64;
+        let reads = std::cell::Cell::new(0u32);
+        let mut read = |page: u64| {
+            reads.set(reads.get() + 1);
+            Some(trunk_page(usable, if page == 3 { 5 } else { 3 }, 0, 0))
+        };
+        let mut ledger = Ledger::new(10);
+        let mut problems = Vec::new();
+        walk_freelist(
+            Freelist {
+                first_trunk: 3,
+                free_count: 2,
+                page_count: 10,
+                usable,
+            },
+            &mut read,
+            &mut ledger,
+            &mut problems,
+            20,
+            &|| false,
+        );
+        assert_eq!(reads.get(), 2);
+        assert_eq!(
+            problems,
+            vec!["Freelist: the trunk chain comes back to page 3.".to_string()]
+        );
+    }
+
+    #[test]
+    fn problem_lines_stop_at_max_with_a_count() {
+        let usable = 512u64;
+        let max_leaves = (usable / 4 - 2) as u32;
+        // One trunk listing only page numbers past the file.
+        let mut read = |_page: u64| Some(trunk_page(usable, 0, max_leaves, 9_999));
+        let mut ledger = Ledger::new(1_000);
+        let mut problems = Vec::new();
+        walk_freelist(
+            Freelist {
+                first_trunk: 2,
+                free_count: 1 + max_leaves,
+                page_count: 1_000,
+                usable,
+            },
+            &mut read,
+            &mut ledger,
+            &mut problems,
+            5,
+            &|| false,
+        );
+        // Three lines, then the count of the rest (no ending line: the
+        // size matches).
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert_eq!(
+            problems.last().unwrap(),
+            &format!("Freelist: {} more problems.", max_leaves - 3)
+        );
+    }
+
+    /// A page's bytes made up from its number and a seed, so a walk sees
+    /// one fixed (random, linked) structure.
+    fn made_up_page(seed: u64, page: u64, usable: u64, page_count: u64) -> Vec<u8> {
+        let mut rng = Rng(seed ^ page.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let max_leaves = (usable / 4).saturating_sub(2);
+        let next = match rng.next() % 4 {
+            0 => 0,
+            1 => page,
+            2 => page.saturating_sub(rng.next() % 5),
+            _ => rng.next() % (page_count + 3),
+        };
+        let leaves = match rng.next() % 3 {
+            0 => max_leaves,
+            1 => rng.next() % (max_leaves + 3),
+            _ => rng.next() % 4,
+        };
+        let mut out = vec![0u8; usable as usize];
+        let mut put = |at: usize, v: u64| {
+            if let Some(slot) = out.get_mut(at..at + 4) {
+                slot.copy_from_slice(&(v as u32).to_be_bytes());
+            }
+        };
+        put(0, next);
+        put(4, leaves);
+        for i in 0..max_leaves as usize {
+            put(8 + 4 * i, rng.next() % (page_count + 2));
+        }
+        out
+    }
+
+    #[test]
+    fn random_linked_free_lists_stay_bounded() {
+        let mut rng = Rng(0x0dd_ba11_cafe_f00d);
+        for _ in 0..150 {
+            let page_count = rng.next() % 20_000 + 1;
+            let usable = *[64u64, 128, 512].get((rng.next() % 3) as usize).unwrap();
+            let seed = rng.next();
+            let reads = std::cell::Cell::new(0u64);
+            let mut read = |page: u64| {
+                reads.set(reads.get() + 1);
+                Some(made_up_page(seed, page, usable, page_count))
+            };
+            let mut ledger = Ledger::new(page_count);
+            let mut problems = Vec::new();
+            walk_freelist(
+                Freelist {
+                    first_trunk: (rng.next() % (page_count + 2)) as u32,
+                    free_count: (rng.next() % page_count) as u32,
+                    page_count,
+                    usable,
+                },
+                &mut read,
+                &mut ledger,
+                &mut problems,
+                20,
+                &|| false,
+            );
+            assert!(problems.len() <= 20);
+            assert!(reads.get() <= page_count, "{} > {page_count}", reads.get());
         }
     }
 

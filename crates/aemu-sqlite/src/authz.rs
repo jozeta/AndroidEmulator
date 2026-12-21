@@ -644,8 +644,20 @@ mod tests {
     /// A chain of views, each reading the one below twice, compiles to a
     /// program that doubles with every level; preparing can't be stopped by
     /// the time limit, so the program size cap ends it.
+    ///
+    /// Building it fills SQLite's heap up to the process-wide limit (the
+    /// heap limit ends it before the program cap is reached), which would
+    /// make other tests' allocations fail at random, so it runs in a child
+    /// process of its own.
     #[test]
     fn compile_bomb_stops_at_edit_program_cap() {
+        crate::tests::in_own_process(
+            "authz::tests::compile_bomb_stops_at_edit_program_cap",
+            compile_bomb_body,
+        );
+    }
+
+    fn compile_bomb_body() {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path(), "CREATE TABLE t(a); INSERT INTO t VALUES (1);");
         let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();

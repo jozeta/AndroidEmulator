@@ -1109,6 +1109,30 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    /// Set in the child process [`in_own_process`] starts.
+    const OWN_PROCESS: &str = "AEMU_SQLITE_TEST_OWN_PROCESS";
+
+    /// Runs `body` in a child process of this test binary that runs only
+    /// the test `name`, for a test that fills SQLite's process-wide heap
+    /// limit (the other tests share it). In the child, runs `body` itself.
+    pub(crate) fn in_own_process(name: &str, body: fn()) {
+        if std::env::var_os(OWN_PROCESS).is_some() {
+            body();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1", "--nocapture"])
+            .env(OWN_PROCESS, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// Every cell counts at least its own size toward the result cap, so a
     /// result of many empty or NULL cells can't grow without bound.
     #[test]
