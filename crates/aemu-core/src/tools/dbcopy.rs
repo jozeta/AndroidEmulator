@@ -9,7 +9,7 @@
 
 use super::access::DataAccess;
 use super::dbowner::{
-    DbEditCopy, DbHashes, NO_OWNER, check_owner, db_edit_block, db_owner, file_sha256,
+    DbEditCopy, DbHashes, NO_OWNER, app_uid, check_owner, db_edit_block, db_owner, file_sha256,
     resolve_owned, running_or_error, stop_owner,
 };
 use super::files::{
@@ -38,9 +38,19 @@ const DB_IDLE: Duration = Duration::from_secs(30);
 /// The device script that reads the database file, checking and reading in
 /// one go so nothing can change between the two: `$1` is the path, `$2` the
 /// marker printed after a successful `cat`, `$3` the one printed (alone)
-/// when the path isn't a regular file (`$0` is the placeholder `sh`).
-const DB_MAIN_SCRIPT: &str =
-    r#"if [ -f "$1" ]; then cat -- "$1" && printf %s "$2"; else printf %s "$3"; fi"#;
+/// when the path isn't a regular file, a link included (`$0` is the
+/// placeholder `sh`).
+const DB_MAIN_SCRIPT: &str = r#"if [ -f "$1" ] && [ ! -L "$1" ]; then cat -- "$1" && printf %s "$2"; else printf %s "$3"; fi"#;
+
+/// The device script that reads one file of an edit copy (main, `-wal` or
+/// `-journal`), checking it in the same run: it enters the resolved folder
+/// `$1` with `cd -P` and requires `pwd -P` to be `$1` (no folder was
+/// swapped for a link since it was resolved), refuses a link, and requires
+/// the file's owner (`stat -c %u`) to be `$3`, then reads `./$2` relative to
+/// that pinned folder. `$4` ends a successful `cat`; alone, `$5` says it is
+/// a link or not a regular file, `$6` that there is none, `$7` that the
+/// folder or the owner changed (`$0` is the placeholder `sh`).
+const DB_EDIT_SCRIPT: &str = r#"if cd -P -- "$1" 2>/dev/null && [ "$(pwd -P)" = "$1" ]; then :; else printf %s "$7"; exit 0; fi; f=./$2; if [ -L "$f" ]; then printf %s "$5"; elif [ -f "$f" ]; then if [ "$(stat -c %u -- "$f" 2>/dev/null)" = "$3" ]; then cat -- "$f" && printf %s "$4"; else printf %s "$7"; fi; elif [ -e "$f" ]; then printf %s "$5"; else printf %s "$6"; fi"#;
 
 /// The device script that reads the `-wal` (`$1`, its full path): `$2` ends
 /// a successful `cat`, `$3` alone says it isn't a regular file (a link
@@ -177,22 +187,57 @@ fn file_name_of(remote: &str) -> String {
     )
 }
 
+/// What a fetch reads.
+#[derive(Clone, Copy)]
+enum Read<'a> {
+    /// A device path, checked by [`DB_MAIN_SCRIPT`] or [`DB_WAL_SCRIPT`].
+    Path(&'a str),
+    /// The file `file` in the resolved folder `dir`, owned by `uid`, checked
+    /// by [`DB_EDIT_SCRIPT`] in the same run that reads it.
+    Pinned {
+        dir: &'a str,
+        file: &'a str,
+        uid: &'a str,
+    },
+}
+
+/// The answers a fetch's script can give besides the data.
+struct Markers {
+    ok: String,
+    not_regular: String,
+    missing: String,
+    moved: String,
+}
+
 /// The `exec-out` arguments of a part's script (see [`DB_MAIN_SCRIPT`],
-/// [`DB_WAL_SCRIPT`]); the main file's script has no `missing` marker.
-fn fetch_args<'a>(
-    part: Part,
-    remote: &'a str,
-    ok: &'a str,
-    not_regular: &'a str,
-    missing: &'a str,
-) -> Vec<&'a str> {
+/// [`DB_WAL_SCRIPT`], [`DB_EDIT_SCRIPT`]); the main file's path script has
+/// no `missing` marker, and only the edit script a `moved` one.
+fn fetch_args<'a>(part: Part, read: Read<'a>, m: &'a Markers) -> Vec<&'a str> {
     let mut call = vec!["sh", "-c"];
-    match part {
-        Part::Main => call.extend([DB_MAIN_SCRIPT, "sh", remote, ok, not_regular]),
-        // The `-journal` is read like the `-wal`.
-        Part::Wal | Part::Journal => {
-            call.extend([DB_WAL_SCRIPT, "sh", remote, ok, not_regular, missing])
+    match (read, part) {
+        (Read::Path(remote), Part::Main) => {
+            call.extend([DB_MAIN_SCRIPT, "sh", remote, &m.ok, &m.not_regular])
         }
+        // The `-journal` is read like the `-wal`.
+        (Read::Path(remote), Part::Wal | Part::Journal) => call.extend([
+            DB_WAL_SCRIPT,
+            "sh",
+            remote,
+            &m.ok,
+            &m.not_regular,
+            &m.missing,
+        ]),
+        (Read::Pinned { dir, file, uid }, _) => call.extend([
+            DB_EDIT_SCRIPT,
+            "sh",
+            dir,
+            file,
+            uid,
+            &m.ok,
+            &m.not_regular,
+            &m.missing,
+            &m.moved,
+        ]),
     }
     call
 }
@@ -205,6 +250,8 @@ enum Fetch {
     NotRegular,
     /// The device said there is no such file (asked only for the `-wal`).
     Missing,
+    /// The resolved folder now leads elsewhere, or the file's owner changed.
+    Moved,
     Failed(UserError),
 }
 
@@ -227,14 +274,20 @@ async fn fetch(
     t: &Target,
     access: &DataAccess,
     part: Part,
-    remote: &str,
+    read: Read<'_>,
     dest: &Path,
     room: u64,
     idle: Duration,
     name: &str,
 ) -> Result<u64, Fetch> {
-    let (ok, not_regular, missing) = (fresh_marker(), fresh_marker(), fresh_marker());
-    let call = fetch_args(part, remote, &ok, &not_regular, &missing);
+    let m = Markers {
+        ok: fresh_marker(),
+        not_regular: fresh_marker(),
+        missing: fresh_marker(),
+        moved: fresh_marker(),
+    };
+    let ok = m.ok.clone();
+    let call = fetch_args(part, read, &m);
     let argv = access.wrap(&call);
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     let limits = TransferLimits {
@@ -254,10 +307,12 @@ async fn fetch(
     let answer = |marker: &str| {
         written == marker.len() as u64 && std::fs::read(dest).is_ok_and(|b| b == marker.as_bytes())
     };
-    let other = if answer(&not_regular) {
+    let other = if answer(&m.not_regular) {
         Some(Fetch::NotRegular)
-    } else if part != Part::Main && answer(&missing) {
+    } else if answer(&m.missing) {
         Some(Fetch::Missing)
+    } else if answer(&m.moved) {
+        Some(Fetch::Moved)
     } else {
         None
     };
@@ -323,11 +378,21 @@ pub(crate) async fn copy_database(
         file: dir.join(&name),
         dir,
     };
-    let fetched = fetch(t, &access, Part::Main, remote, &copy.file, cap, idle, &name).await;
+    let fetched = fetch(
+        t,
+        &access,
+        Part::Main,
+        Read::Path(remote),
+        &copy.file,
+        cap,
+        idle,
+        &name,
+    )
+    .await;
     let size = match fetched {
         Ok(n) => n,
         Err(Fetch::TooBig) => return Err(too_big(cap)),
-        Err(Fetch::NotRegular | Fetch::Missing) => {
+        Err(Fetch::NotRegular | Fetch::Missing | Fetch::Moved) => {
             return Err(uerr(
                 format!("{name} can't be opened as a database"),
                 "Only a regular file can be opened as a database.",
@@ -344,7 +409,7 @@ pub(crate) async fn copy_database(
         t,
         &access,
         Part::Wal,
-        &remote_wal,
+        Read::Path(&remote_wal),
         &wal_path,
         room,
         idle,
@@ -355,7 +420,7 @@ pub(crate) async fn copy_database(
         Ok(_) | Err(Fetch::Missing) => None,
         // The file and its -wal together are over the limit.
         Err(Fetch::TooBig) => return Err(too_big(cap)),
-        Err(Fetch::NotRegular) => Some(WAL_NOT_REGULAR.to_owned()),
+        Err(Fetch::NotRegular | Fetch::Moved) => Some(WAL_NOT_REGULAR.to_owned()),
         Err(Fetch::Failed(_)) => {
             let _ = std::fs::remove_file(&wal_path);
             Some(WAL_FAILED.to_owned())
@@ -523,6 +588,10 @@ pub(crate) async fn copy_for_edit(
     let resolved = resolve_owned(t, remote, &owner, app_id).await?;
     let remote = resolved.as_str();
     let access = DataAccess::for_path(t, remote);
+    // Each read checks the folder, the link and the owner again in its own
+    // run: what was resolved can't be swapped before it is read.
+    let (device_dir, device_file) = remote.rsplit_once('/').unwrap_or(("", remote));
+    let uid = app_uid(owner.user, app_id).to_string();
     let save_failed = |e: std::io::Error| {
         uerr(
             "Couldn't make a private copy of the database",
@@ -548,7 +617,22 @@ pub(crate) async fn copy_for_edit(
         dir: dir.clone(),
     };
     create_private_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
-    let size = match fetch(t, &access, Part::Main, remote, &copy.file, cap, idle, &name).await {
+    let size = match fetch(
+        t,
+        &access,
+        Part::Main,
+        Read::Pinned {
+            dir: device_dir,
+            file: device_file,
+            uid: &uid,
+        },
+        &copy.file,
+        cap,
+        idle,
+        &name,
+    )
+    .await
+    {
         Ok(n) => n,
         Err(Fetch::TooBig) => return Err(too_big(cap)),
         Err(Fetch::NotRegular | Fetch::Missing) => {
@@ -558,6 +642,7 @@ pub(crate) async fn copy_for_edit(
                 "",
             ));
         }
+        Err(Fetch::Moved) => return Err(moved(&name)),
         Err(Fetch::Failed(e)) => return Err(e),
     };
     let mut total = size;
@@ -565,14 +650,30 @@ pub(crate) async fn copy_for_edit(
     for (part, suffix) in [(Part::Wal, "-wal"), (Part::Journal, "-journal")] {
         let local = beside(&copy.file, suffix);
         let room = cap.saturating_sub(total);
-        let side = format!("{remote}{suffix}");
-        match fetch(t, &access, part, &side, &local, room, idle, &name).await {
+        let side = format!("{device_file}{suffix}");
+        match fetch(
+            t,
+            &access,
+            part,
+            Read::Pinned {
+                dir: device_dir,
+                file: &side,
+                uid: &uid,
+            },
+            &local,
+            room,
+            idle,
+            &name,
+        )
+        .await
+        {
             Ok(n) => {
                 total = total.saturating_add(n);
                 present.push(suffix);
             }
             Err(Fetch::Missing) => {}
             Err(Fetch::TooBig) => return Err(too_big(cap)),
+            Err(Fetch::Moved) => return Err(moved(&name)),
             // Without it the copy isn't the app's database, and a save
             // would remove it on the device: no edit copy.
             Err(Fetch::NotRegular) => {
@@ -652,6 +753,16 @@ pub(crate) async fn copy_for_edit(
         note,
     };
     Ok((copy, edit))
+}
+
+/// Why an edit copy stops when a read finds the folder or the owner changed
+/// since it was resolved.
+fn moved(name: &str) -> UserError {
+    uerr(
+        format!("{name} changed while it was copied"),
+        "It was moved, replaced by a link or given another owner on the device, so nothing was kept. Try again.",
+        "",
+    )
 }
 
 /// The edit copy's folders: the working files, the pristine baseline and
@@ -751,11 +862,107 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap()
         };
-        assert_eq!(run(&fetch_args(Part::Main, db, "OK", "NR", "MS")), "DATAOK");
-        assert_eq!(run(&fetch_args(Part::Wal, &wal, "OK", "NR", "MS")), "MS");
+        let m = markers();
+        let path = |part, p| run(&fetch_args(part, Read::Path(p), &m));
+        assert_eq!(path(Part::Main, db), "DATAOK");
+        assert_eq!(path(Part::Wal, &wal), "MS");
         let folder = dir.path().to_str().unwrap();
-        assert_eq!(run(&fetch_args(Part::Main, folder, "OK", "NR", "MS")), "NR");
-        assert_eq!(run(&fetch_args(Part::Wal, folder, "OK", "NR", "MS")), "NR");
+        assert_eq!(path(Part::Main, folder), "NR");
+        assert_eq!(path(Part::Wal, folder), "NR");
+        // A link at the main file is refused too.
+        let link = dir.path().join("l.db");
+        std::os::unix::fs::symlink(dir.path().join("a.db"), &link).unwrap();
+        assert_eq!(path(Part::Main, link.to_str().unwrap()), "NR");
+    }
+
+    /// Fixed markers for the host runs of the scripts.
+    fn markers() -> Markers {
+        Markers {
+            ok: "OK".into(),
+            not_regular: "NR".into(),
+            missing: "MS".into(),
+            moved: "MV".into(),
+        }
+    }
+
+    /// Runs [`DB_EDIT_SCRIPT`] on this host for `file` in `dir`, owned (as a
+    /// fake `stat` says) by `owner`, expecting uid 4242.
+    fn edit_read(dir: &Path, file: &str, owner: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let stat = bin.path().join("stat");
+        std::fs::write(
+            &stat,
+            format!("#!/bin/sh\n[ \"$1 $2\" = '-c %u' ] && printf '{owner}\\n'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = markers();
+        let read = Read::Pinned {
+            dir: dir.to_str().unwrap(),
+            file,
+            uid: "4242",
+        };
+        let args = fetch_args(Part::Main, read, &m);
+        assert_eq!(args[3], "sh");
+        let out = std::process::Command::new(args[0])
+            .args(&args[1..])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A resolved folder with `a.db` in it, and another app's folder.
+    fn edit_folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let mine = base.join("mine");
+        let other = base.join("other");
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(mine.join("a.db"), b"DATA").unwrap();
+        std::fs::write(other.join("x.db"), b"VICTIM").unwrap();
+        (tmp, mine, other)
+    }
+
+    #[test]
+    fn edit_read_checks_folder_link_and_owner_in_the_same_run() {
+        let (_tmp, mine, _) = edit_folders();
+        assert_eq!(edit_read(&mine, "a.db", "4242"), "DATAOK");
+        assert_eq!(edit_read(&mine, "a.db-wal", "4242"), "MS");
+        std::fs::create_dir(mine.join("d.db")).unwrap();
+        assert_eq!(edit_read(&mine, "d.db", "4242"), "NR");
+    }
+
+    #[test]
+    fn main_read_refuses_link_swapped_after_resolve() {
+        let (_tmp, mine, other) = edit_folders();
+        // After the resolve, the file is replaced by a link to another app's.
+        std::fs::remove_file(mine.join("a.db")).unwrap();
+        std::os::unix::fs::symlink(other.join("x.db"), mine.join("a.db")).unwrap();
+        assert_eq!(edit_read(&mine, "a.db", "4242"), "NR");
+    }
+
+    #[test]
+    fn read_refuses_uid_changed_after_resolve() {
+        let (_tmp, mine, _) = edit_folders();
+        assert_eq!(edit_read(&mine, "a.db", "10999"), "MV");
+        assert_eq!(edit_read(&mine, "a.db", ""), "MV");
+    }
+
+    #[test]
+    fn folder_swapped_after_resolve_is_refused() {
+        let (_tmp, mine, other) = edit_folders();
+        // The resolved folder is now a link into another app's folder.
+        let moved_away = mine.with_file_name("mine-old");
+        std::fs::rename(&mine, &moved_away).unwrap();
+        std::os::unix::fs::symlink(&other, &mine).unwrap();
+        std::fs::write(other.join("a.db"), b"VICTIM").unwrap();
+        assert_eq!(edit_read(&mine, "a.db", "4242"), "MV");
+        // Or gone.
+        std::fs::remove_file(&mine).unwrap();
+        assert_eq!(edit_read(&mine, "a.db", "4242"), "MV");
     }
 
     fn target_with(dir: &Path, rules: &[AdbRule]) -> (Target, PathBuf) {
@@ -1017,17 +1224,39 @@ mod tests {
         format!("printf '{state}\\n'; {}", print_arg(0))
     }
 
-    /// The `-journal`'s script (the `-wal`'s form, its own path).
-    fn journal_rule(shell: &str) -> AdbRule {
-        AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -L\"*\"a.db-journal'\"*", "").then(shell)
+    /// An edit copy's read of `file` (the pinned script; its markers are
+    /// `ok` 3 from the end, `not regular` 2, `missing` 1, `moved` last).
+    fn e_rule(file: &str, shell: &str) -> AdbRule {
+        AdbRule::ok(
+            &format!("*exec-out*\"'sh' '-c' 'if cd -P\"*\"'{file}' \"*"),
+            "",
+        )
+        .then(shell)
     }
 
-    fn journal_ok(body: &str) -> AdbRule {
-        journal_rule(&format!("{body}; {}", print_arg(2)))
+    fn e_ok(file: &str, body: &str) -> AdbRule {
+        e_rule(file, &format!("{body}; {}", print_arg(3)))
     }
 
-    fn no_journal() -> AdbRule {
-        journal_rule(&print_arg(0))
+    fn e_missing(file: &str) -> AdbRule {
+        e_rule(file, &print_arg(1))
+    }
+
+    fn e_not_regular(file: &str) -> AdbRule {
+        e_rule(file, &print_arg(2))
+    }
+
+    fn e_moved(file: &str) -> AdbRule {
+        e_rule(file, &print_arg(0))
+    }
+
+    /// No `-wal` and no `-journal`, and the main file `body` prints.
+    fn e_main_only(body: &str) -> [AdbRule; 3] {
+        [
+            e_missing("a.db-journal"),
+            e_missing("a.db-wal"),
+            e_ok("a.db", body),
+        ]
     }
 
     /// Where the resolve script finds the database: `answer` before its
@@ -1100,10 +1329,7 @@ mod tests {
     async fn edit_copy_stops_the_app_first() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
-        let (t, log) = target_with(
-            tmp.path(),
-            &edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]),
-        );
+        let (t, log) = target_with(tmp.path(), &edit_rules(&e_main_only("printf main")));
         let (_copy, edit) = edit(&t, &root, plenty).await.expect("copied");
         assert_eq!(edit.request, 9);
         assert_eq!(edit.remote, REMOTE);
@@ -1125,7 +1351,7 @@ mod tests {
         );
         let first_read = words
             .iter()
-            .position(|w| w.starts_with("if [ -f"))
+            .position(|w| w.starts_with("if cd -P"))
             .expect("the database read");
         assert!(stop < first_read, "{words:?}");
         let dump = words
@@ -1139,7 +1365,11 @@ mod tests {
             .position(|w| w.starts_with("cd -P"))
             .expect("resolved");
         assert!(stop < resolve && resolve < first_read, "{words:?}");
-        assert_eq!(words[first_read + 2], format!("{RESOLVED_DIR}/a.db"));
+        // The read is pinned to the resolved folder, the file and its uid.
+        assert_eq!(
+            words[first_read + 2..first_read + 5],
+            [RESOLVED_DIR, "a.db", "10123"]
+        );
         assert_eq!(edit.resolved, format!("{RESOLVED_DIR}/a.db"));
         // Checked again after the copy: two running checks in all.
         assert_eq!(
@@ -1156,9 +1386,9 @@ mod tests {
         let (t, log) = target_with(
             tmp.path(),
             &edit_rules(&[
-                no_journal(),
-                wal_ok("printf walbytes"),
-                main_ok("printf main"),
+                e_missing("a.db-journal"),
+                e_ok("a.db-wal", "printf walbytes"),
+                e_ok("a.db", "printf main"),
             ]),
         );
         let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
@@ -1202,9 +1432,9 @@ mod tests {
         let (t, log) = target_with(
             tmp.path(),
             &edit_rules(&[
-                journal_ok("printf jbytes"),
-                no_wal(),
-                main_ok("printf main"),
+                e_ok("a.db-journal", "printf jbytes"),
+                e_missing("a.db-wal"),
+                e_ok("a.db", "printf main"),
             ]),
         );
         let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");
@@ -1235,19 +1465,19 @@ mod tests {
     async fn a_wal_or_journal_that_cannot_be_copied_refuses_the_edit() {
         for files in [
             vec![
-                no_journal(),
-                wal_rule(&print_arg(1)),
-                main_ok("printf main"),
+                e_missing("a.db-journal"),
+                e_not_regular("a.db-wal"),
+                e_ok("a.db", "printf main"),
             ],
             vec![
-                no_journal(),
-                wal_rule("printf 'cat: denied'"),
-                main_ok("printf main"),
+                e_missing("a.db-journal"),
+                e_rule("a.db-wal", "printf 'cat: denied'"),
+                e_ok("a.db", "printf main"),
             ],
             vec![
-                journal_rule(&print_arg(1)),
-                no_wal(),
-                main_ok("printf main"),
+                e_not_regular("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_ok("a.db", "printf main"),
             ],
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1277,9 +1507,9 @@ mod tests {
                 force_stop(),
                 running_rule(&check),
                 resolved_ok(),
-                no_journal(),
-                no_wal(),
-                main_ok("printf main"),
+                e_missing("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_ok("a.db", "printf main"),
             ],
         );
         let e = edit(&t, &root, plenty).await.expect_err("discarded");
@@ -1304,7 +1534,7 @@ mod tests {
                 dumpsys(PLAIN_APP),
                 force_stop(),
                 running_rule(&says("running")),
-                main_ok("printf main"),
+                e_ok("a.db", "printf main"),
             ],
         );
         let e = edit(&t, &root, plenty).await.expect_err("refused");
@@ -1317,7 +1547,7 @@ mod tests {
             "{words:?}"
         );
         assert!(
-            !words.iter().any(|w| w.starts_with("if [ -f")),
+            !words.iter().any(|w| w.starts_with("if cd -P")),
             "nothing is read"
         );
         assert_eq!(copy_dirs(&root), Vec::<String>::new());
@@ -1338,7 +1568,7 @@ mod tests {
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("tmp");
-            let mut rules = edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]);
+            let mut rules = edit_rules(&e_main_only("printf main"));
             rules[0] = dumpsys(dump);
             let (t, log) = target_with(tmp.path(), &rules);
             let e = edit(&t, &root, plenty).await.expect_err("refused");
@@ -1346,7 +1576,10 @@ mod tests {
             assert!(text.contains(says), "{says}: {e:?}");
             let words = words_of(&log);
             assert!(!words.iter().any(|w| w == "force-stop"), "{words:?}");
-            assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+            assert!(
+                !words.iter().any(|w| w.starts_with("if cd -P")),
+                "{words:?}"
+            );
             assert_eq!(copy_dirs(&root), Vec::<String>::new());
         }
     }
@@ -1404,9 +1637,9 @@ mod tests {
                 force_stop(),
                 running_rule(&says("stopped")),
                 resolve_rule(answer),
-                no_journal(),
-                no_wal(),
-                main_ok("printf main"),
+                e_missing("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_ok("a.db", "printf main"),
             ],
         );
         let r = copy_for_edit(&t, remote, 3, &root, DB_COPY_CAP, IDLE, plenty).await;
@@ -1423,7 +1656,10 @@ mod tests {
             e.next_step,
             "This database is reached through a link; open it from /data/user/0/com.victim/databases/a.db."
         );
-        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert!(
+            !words.iter().any(|w| w.starts_with("if cd -P")),
+            "{words:?}"
+        );
         assert_eq!(copy_dirs(&root), Vec::<String>::new());
         // The file itself is a link.
         let (r, words, root, _tmp) =
@@ -1433,7 +1669,10 @@ mod tests {
             e.next_step,
             "This database is reached through a link; open it from /data/user/0/com.victim/databases/x.db."
         );
-        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert!(
+            !words.iter().any(|w| w.starts_with("if cd -P")),
+            "{words:?}"
+        );
         assert_eq!(copy_dirs(&root), Vec::<String>::new());
         // The same app, another user's folder.
         let (r, _, _, _tmp) =
@@ -1442,7 +1681,10 @@ mod tests {
         // No answer: refused, never read.
         let (r, words, _, _tmp) = edit_resolving(REMOTE, "cd: no such folder").await;
         assert!(r.is_err());
-        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert!(
+            !words.iter().any(|w| w.starts_with("if cd -P")),
+            "{words:?}"
+        );
     }
 
     #[tokio::test]
@@ -1451,7 +1693,10 @@ mod tests {
             edit_resolving(REMOTE, &format!("D\\n10999\\n{RESOLVED_DIR}")).await;
         let e = r.expect_err("refused");
         assert_eq!(e.next_step, "This database isn't owned by com.x.");
-        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert!(
+            !words.iter().any(|w| w.starts_with("if cd -P")),
+            "{words:?}"
+        );
         assert_eq!(copy_dirs(&root), Vec::<String>::new());
         // Root's file in the app's folder too.
         let (r, _, _, _tmp) = edit_resolving(REMOTE, &format!("D\\n0\\n{RESOLVED_DIR}")).await;
@@ -1476,13 +1721,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn too_little_space_for_the_baseline_refuses() {
+    async fn a_read_that_finds_the_file_swapped_or_moved_refuses_the_edit() {
+        for files in [
+            // The main file became a link after the resolve.
+            vec![
+                e_missing("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_not_regular("a.db"),
+            ],
+            // The folder or the owner changed.
+            vec![
+                e_missing("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_moved("a.db"),
+            ],
+            vec![
+                e_missing("a.db-journal"),
+                e_moved("a.db-wal"),
+                e_ok("a.db", "printf main"),
+            ],
+            vec![
+                e_moved("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_ok("a.db", "printf main"),
+            ],
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tmp");
+            let (t, _) = target_with(tmp.path(), &edit_rules(&files));
+            let e = edit(&t, &root, plenty).await.expect_err("refused");
+            assert!(e.title.contains("a.db"), "{e:?}");
+            assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        }
+        // The moved answer says so.
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
         let (t, _) = target_with(
             tmp.path(),
-            &edit_rules(&[no_journal(), no_wal(), main_ok("printf main")]),
+            &edit_rules(&[
+                e_missing("a.db-journal"),
+                e_missing("a.db-wal"),
+                e_moved("a.db"),
+            ]),
         );
+        let e = edit(&t, &root, plenty).await.expect_err("refused");
+        assert_eq!(e.title, "a.db changed while it was copied");
+    }
+
+    #[tokio::test]
+    async fn too_little_space_for_the_baseline_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, _) = target_with(tmp.path(), &edit_rules(&e_main_only("printf main")));
         let e = edit(&t, &root, no_room).await.expect_err("no room");
         assert!(e.next_step.contains("disk space"), "{e:?}");
         assert_eq!(
@@ -1500,9 +1790,9 @@ mod tests {
         let (t, _) = target_with(
             tmp.path(),
             &edit_rules(&[
-                journal_ok("printf j"),
-                wal_ok("printf w"),
-                main_ok("printf main"),
+                e_ok("a.db-journal", "printf j"),
+                e_ok("a.db-wal", "printf w"),
+                e_ok("a.db", "printf main"),
             ]),
         );
         let (copy, edit) = edit(&t, &root, plenty).await.expect("copied");

@@ -171,13 +171,12 @@ pub(crate) fn through_link(resolved: &str) -> String {
     )
 }
 
-/// Device text for a message: at most 512 characters, control characters
-/// as `?`.
+/// Device text for a message: at most 512 characters, through the shared
+/// sanitiser (control characters drawn visibly, bidi and other invisible
+/// format characters dropped).
 fn shown(s: &str) -> String {
-    s.chars()
-        .take(512)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    let cut: String = s.chars().take(512).collect();
+    aemu_adb::sanitize_line(&cut, false)
 }
 
 /// Proves on the device that `remote` is `owner`'s file: its folder, with
@@ -487,7 +486,14 @@ pub struct DbEditCopy {
     pub request: u64,
     pub remote: String,
     /// `remote` with every link in its folders resolved: the file that was
-    /// checked and copied (and that a save writes).
+    /// checked and copied.
+    ///
+    /// For the save (T7): never trust this path alone. A write must check
+    /// it again in the same device run that writes, as the edit copy's
+    /// reads do (`DB_EDIT_SCRIPT`): `cd -P` into its folder and require
+    /// `pwd -P` to equal it, refuse a link at the file, require the file's
+    /// `stat -c %u` to be the app's uid, and then write `./<name>` relative
+    /// to that pinned folder.
     pub resolved: String,
     pub owner: DbOwner,
     pub paths: EditPaths,
@@ -806,6 +812,14 @@ Queries:
         assert!(!run_script("com.x", Some(&[]), "").ends_with("MARK"));
         // A list without system_server isn't the whole device's.
         assert!(!run_script("com.x", Some(&["sh", "ps"]), "").ends_with("MARK"));
+    }
+
+    #[test]
+    fn device_paths_in_messages_show_no_bidi_or_control_characters() {
+        let text = through_link("/data/user/0/com.y/\u{202e}bd.a\u{7}\u{1b}[2J");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.contains("com.y/"), "{text:?}");
     }
 
     #[test]

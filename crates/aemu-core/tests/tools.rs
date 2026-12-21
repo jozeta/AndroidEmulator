@@ -4302,8 +4302,12 @@ fn edit_db_rules() -> Vec<AdbRule> {
         AdbRule::ok("*exec-out*\"'sh' '-c' 'cd -P\"*", "").then(&format!(
             "printf 'D\\n10100\\n/data/user/0/com.x/databases'; {PRINT_MARKER}"
         )),
-        db_no_wal(),
-        db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK),
+        // The pinned reads: no -wal or -journal (the `missing` marker, 1
+        // from the end), and the main file (`ok`, 3 from the end).
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'if cd -P\"*\"'a.db-\"*", "")
+            .then(r#"n=$(($# - 1)); eval "a=\${$n}"; eval "printf %s $a""#),
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'if cd -P\"*", SQLITE_HEAD)
+            .then(r#"n=$(($# - 3)); eval "a=\${$n}"; eval "printf %s $a""#),
     ]
 }
 
