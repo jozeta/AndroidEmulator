@@ -142,6 +142,9 @@ name (kept within 64 characters); the full name stays in the list.
   signing block, the binary XML manifest, `resources.arsc` and network security config files.
 - Frida downloads from GitHub's release hosts (1.2.0), and everything `frida-inject` prints: the
   traced app controls the arguments and return values, and can print anything to the console.
+- The APK workbench's input (1.4.0): DEX files, Dalvik instructions, ELF libraries, resource names
+  and everything built from them (smali, the Java-like view, disassembly text), and the output of
+  the user's own Frida scripts and of launched components.
 
 Streamed output (Logcat, shell) is flow-controlled: above 20,000 lines waiting for the window, new lines are dropped and counted.
 Device strings (process names, file names, link targets, log text, error details) are made plain when they arrive: control characters become visible symbols, and invisible direction marks, zero-width characters, soft hyphens, tag characters and the Unicode line and paragraph separators are dropped. Folder listings are requested with `ls -lab`, which escapes line breaks in names.
@@ -668,6 +671,56 @@ Paste) and host files (Download, backups, CSV). Everything the device returns is
   saved; Copy and the CSV export are redacted by default. The CSV export uses the database
   export's formula guard. The editor marks every secret (a total cap of 10 000 with a note).
 
+### App-testing toolkit and APK workbench (1.4.0)
+
+- **DEX, instructions, ELF and resource names are hostile input.** `aemu-apk` parses them itself
+  (`dex/`, `elf.rs`, the `resources.arsc` type and key pools), under the same rules as the manifest:
+  `#![forbid(unsafe_code)]`, `clippy::indexing_slicing` denied, every count and offset checked
+  before anything is allocated, MUTF-8 decoded by hand, and no recursion over input. Caps: 128 MiB
+  per DEX file, 64 DEX files per APK or `041` container, 1 000 000 strings and 65 536 types,
+  protos, fields, methods and class definitions per file, 65 536 instructions shown per method and 64 methods per request; payloads must lie inside their method,
+  aligned, and are bounded by the units left; a bad index prints a comment and decoding goes on.
+  Libraries: 128 MiB each, 256 libraries, 100 000 symbols, names cut at 1 024 bytes, 50 000 strings,
+  little-endian only, and a `PT_DYNAMIC` fallback that walks `DT_GNU_HASH` within the same caps.
+  Cross-references stop at 8 000 000 references and 120 seconds and say "Partial: …". Seeded
+  random-input, mutation and truncation tests feed every parser, and none may panic.
+- **Disassembly crates.** `iced-x86` (MIT) and `yaxpeax-arm` (0BSD) are pure Rust and only decode:
+  one function per request, at most 64 KiB and 16 384 instructions, undecodable bytes printed as
+  `.byte`. Nothing from an APK is run on this computer, and every text built from it (smali,
+  Java-like, disassembly, strings) is shown as plain capped text, never rendered.
+- **Workbench sessions.** Each workbench window owns a private folder `<data>/tmp/apk-<hex>/` (0700,
+  files 0600) with the pulled APKs or a copy of the chosen file (never read in place). An entry
+  opened in hex is inflated once into that folder, at most 1 GiB, with the free disk checked first
+  and again while it is written. The folder is removed when the window closes, when the app it came
+  from is updated, and at quit; one left by a crash is swept at the next start. At most 4 are open,
+  and parsed code kept in memory is capped at 256 MiB per workbench. Entry names are never used as
+  paths (the app names its files `e-<index>.bin`), and nothing from a workbench is logged.
+- **The launcher.** Commands come only from the cached manifest report (an exported component of
+  the right kind; a provider's own authority) plus typed fields checked against their rules (no
+  control or invisible characters, lengths and character sets). Every field reaches the device as
+  one quoted argument of one command line, so the device's shell never parses typed text. The
+  exact command is shown before **Run**. On a Research device it runs as the shell user through
+  `su 2000`, behind a check of the uid; if su can't switch, nothing runs (never as root). Output is
+  capped at 256 KiB and 20 seconds, shown as plain text and never logged. A launched component is
+  the app's own code: what it does with the fields is up to the app.
+- **Your own scripts run as root inside an app.** They are kept only in `<data>/scripts/`
+  (owner-only, `s-<name>.js`, at most 200 of 256 KiB, written atomically and never through a link;
+  import copies a plain local file and never runs it from elsewhere). Nothing is fetched: no URL
+  import, no codeshare, templates compiled in. Every run asks "Run “<name>” in <app> as root?" with
+  the SHA-256 of the saved text; the command carries that hash and the core reads the file again and
+  refuses a mismatch, so an edit after the question never runs. The source is packed by our code as
+  a JSON string literal and run by our runner through `Script.evaluate` (strict mode); hook
+  templates take their inputs as JSON literals only. Output (`console`, `send` and errors) is capped
+  at 200 lines a second and 4 KiB a line, kept in memory (last 2 000 per run), shown as plain text,
+  and never logged or saved in a session or workspace; only events carrying the run's own random
+  marker are read as events. Research devices only; a script run counts toward the 4 runs per
+  device and one per app, and ends with its device, window or the app like every Frida run.
+  **Save as text…** writes an owner-only file that replaces a link instead of writing through it.
+- **The bypass presets** are our own scripts (`aemu-frida/js/bypass/`), packed like Unpin, Research
+  devices only, and run only on a click that restarts the app. They change only what the app sees
+  while the run lasts (root checks answer "not rooted", the secure flag is cleared); a script running
+  in the app makes them wait rather than replacing it silently.
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):
@@ -769,3 +822,6 @@ are wiped on drop.
 - Frida's server on a device: root code injection for whoever has the token and reaches the
   device's loopback; the token stays off screen and out of logs, and the server runs only while the
   user keeps it on.
+- A user's own Frida script runs as root inside the app it targets: only after a question bound to
+  the SHA-256 of the saved text, on Research devices, and never from anywhere but the owner-only
+  store.

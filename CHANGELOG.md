@@ -4,6 +4,23 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
+
+The tools still missing to solve an app-security exercise such as Allsafe with this app alone, and
+a read-only APK analysis workbench in our own code (no Java): your own Frida scripts with a consent
+step and their output in the Frida tab, one-click **Bypass root detection** and **Allow
+screenshots** beside Unpin, a launcher for an app's exported components, and the workbench window
+with the entry list, a paged hex view, the manifest and resources, a DEX browser (exact smali and a
+Java-like reading view), strings and secrets search, cross-references and native libraries with
+ARM64 and x86 disassembly. 1.4.0 also ships the Files tab's file browser, viewer and editor (text,
+hex, Search in files, Upload, Download, Cut, Copy and Paste, Properties, backups), the SQLite editor
+in the viewer's Database view, the `github-token` secret rule, and a Highlights fix: only text from
+the phone or its traffic is marked, never the app's own wording. Session files (`.aemutraffic`) and
+workspace files (`.aemuworkspace`, `scripts.json`) are unchanged; scripts, their output and the new
+bypasses are not kept in workspaces. Two new disassembly crates (`iced-x86`, MIT, and `yaxpeax-arm`,
+0BSD) bring 8 crates in all. The live run on macOS is still to be done, so the README has no
+screenshots of the new views yet.
+
 - **Launch an app's exported components.** In App analysis, **Exported components** has **Launch**,
   **Open link…** (browsable deep links, prefilled from the filters' example links), **Send broadcast**,
   **Start service** and **Query provider** buttons. One form under the list takes the action,

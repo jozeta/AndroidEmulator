@@ -4,17 +4,63 @@ A self-contained desktop app that runs **Google's official Android Emulator** fo
 security researchers, on **macOS (Apple Silicon)** and **Windows (x64)**. It sets itself up (no
 Android Studio, no Java), creates phone and tablet devices with or without Google Play, and adds a
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
-capture, root shell, Frida and API call recording.
+capture, root shell, Frida with your own scripts and API call recording, a file browser and
+editor, and a read-only APK analysis workbench.
 
-**Version:** 1.3.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+**Version:** 1.4.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
 (researcher tools), M3a (traffic and certificates), M3b (traffic power tools), M4 (app analysis
-and Frida) M5 (assessment workspace) and Highlights are implemented; the app-testing toolkit (M6)
-is planned next. Started 2026-12-14.
+and Frida), M5 (assessment workspace), Highlights, the file browser and editor, the SQLite editor
+and M6 (app-testing toolkit and APK workbench) are implemented. Started 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b, M3a, M3b, M4, M5 and Highlights on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b, M3a, M3b, M4, M5, Highlights, the file browser and editor, the SQLite editor and
+> M6 on macOS is still to be done. Windows is untested and there are no installers yet. Design:
+> [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
+
+### 1.4.0 (2026-12-21, milestone M6: app-testing toolkit and APK workbench)
+
+**App testing (Research devices for the Frida parts):**
+
+- **Your own Frida scripts:** a **Scripts** section in the Frida tab with an editor, **Start the
+  app** or **Attach to it**, and a question before every run that names the app and the script's
+  SHA-256, because the script runs as root inside the app. The run's **Output** shows its last 2 000
+  lines. See "Write and run your own Frida script".
+- **Bypass root detection** and **Allow screenshots**, one click each beside **Unpin and restart**.
+  An Unpin run's row now reads "Bypass: Unpin".
+- **Launch exported components** from App analysis: **Launch**, **Open link…**, **Send broadcast**,
+  **Start service** and **Query provider**, with the exact command shown before you run it. See
+  "Launch an exported component".
+
+**APK workbench** (read-only, our own code, no Java): **Open APK in workbench…** in the library's
+footer, or **Open in workbench** in App analysis. One window per APK with the entry list, a paged
+**Hex** view, the **Manifest** and **Resources**, a **Code** browser (exact smali and a Java-like
+reading view), **Strings** search with likely secrets, **Xrefs** (who calls a method, who uses a
+string) and **Native** libraries (symbols, imports, exports, strings, ARM64 and x86 disassembly).
+**Hook this** turns a method or a native function into a script. See "Open an APK in the
+workbench" and the [Allsafe walkthrough](#solve-allsafe-a-walkthrough).
+
+**Files** (from the file viewer work, first released here):
+
+- **A file browser** in the Files tab: places, a path bar, sortable columns, multi-select, **Cut**,
+  **Copy**, **Paste**, **Upload…**, **Download…** and **Properties** (hashes on request).
+- **A viewer and editor:** text with colours, find and replace and undo; a hex view with a data
+  inspector; **Decode selection** and **Compare with…**. **Save** asks first, checks the write by
+  SHA-256 and keeps a backup on your computer. See "Open, edit and save a file".
+- **Search in files:** text, regex or hex bytes across a folder, with secret findings hidden until
+  you ask. See "Search in files".
+- **SQLite editor:** a database opens in the viewer's Database view: browse, search all tables, edit
+  cells, add and delete rows or run SQL on a copy, then **Save…** back with the app stopped, verified,
+  with a backup. See "Open a database".
+- **GitHub tokens** (`ghp_…` and the like) are now marked and redacted like the other secrets.
+
+**Fixed:** Highlights marked the app's own wording (such as a Findings heading that contains your
+word); now only text from the phone or its traffic is marked and listed.
+
+**Unchanged:** traffic sessions and workspace files keep their formats; scripts, their output and the
+new bypasses are not saved in workspaces. Screenshots of the new views come with the owner's live
+run on macOS (see [Screenshots](#screenshots)); known limits are under [Known limits](#known-limits).
 
 ### 1.3.0 (2026-12-18, milestone M5: assessment workspace)
 
@@ -53,42 +99,8 @@ is planned next. Started 2026-12-14.
 - **Changed:** `.aemuworkspace` is new (format 1); 1.2.0 can't open it. Traffic session files are
   unchanged.
 
-Screenshots of the new views follow after the owner's live run on macOS (see
-[Screenshots](#screenshots)). Known limits of this version are listed under
-[Known limits](#known-limits). Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
+Older versions (1.2.0 and before) are listed in [CHANGELOG.md](CHANGELOG.md).
 
-### 1.2.0 (2026-12-17, milestone M4: app analysis and Frida)
-
-- **App analysis:** the Apps tab reads an app's APK. **App analysis** in the detail view shows the
-  manifest, permissions by class (dangerous, signature, normal, custom, another app's), exported
-  components (marked **Unprotected** where nothing guards them) and package facts, and **Analyze an
-  APK file...** does the same for a file on this computer. See "Read an app's manifest and
-  permissions" under How to.
-- **Frida** (Research devices): download the pinned Frida 17.32.1 after accepting its license, run
-  its server with a token (and "Use with my tools" for your own Frida), **Unpin and restart** an app
-  to bypass certificate pinning, and **Trace…** its Crypto, File, Network, Intents, Prefs and WebView
-  calls into a filterable trace view that can be saved with a traffic session. See "Download Frida",
-  "Bypass certificate pinning" and "Trace an app's API calls" under How to.
-- **TLS rejections** in the Traffic tab: the apps that refuse the proxy's certificate, grouped by
-  app with the likely reason (certificate not installed, user certificates not trusted, likely
-  pinning), **Show flows**, and **Unpin and restart this app**, after which the card says whether
-  the app's next connection works. See "From a TLS rejection to unpinning" under How to.
-- **Traffic tab improvements:** a **⚑** Findings column with an explanation on hover and a count
-  badge on the Findings tab; thirteen more passive checks and the **technologies** seen (servers,
-  CDNs, frameworks, SDKs); an **✎** Edited column, with the changed text marked in red in the
-  inspector; each device window remembers its view settings, and CONNECT rows are hidden by
-  default; **Auto scroll** to the newest flow; **Forward all** and switching Intercept off now
-  send your edits; a **Filters and tools** panel; the Flows filter also narrows Findings, Map and
-  Timeline; clearer HTTP/2 and Map views.
-- **Changed:** a traffic session saved with Frida traces is format 3, which 1.1.0 can't open (it
-  says so); sessions without traces stay format 2.
-
-Known limits of this version are listed under [Known limits](#known-limits). Screenshots of the new
-views (App analysis, the Frida tab, a trace, TLS rejections, and 1.1.0's Intercept, Repeater,
-Findings, Map, Compare and Messages) follow after the owner's live run on macOS; none are in this
-README yet.
-
-Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Who it's for
 
@@ -109,6 +121,8 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | **M4 App analysis and Frida** | 1.2.0 (done) | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
 | **M5 Assessment workspace** | 1.3.0 (done) | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
 | **Highlights** | 1.3.0 (done) | One list of words (text or regex, with colours) marked everywhere the app shows text, and a tab that lists the matches with Jump |
+| **Files and SQLite editor** | 1.4.0 (done) | File browser, text and hex viewer and editor with verified saves and backups, Search in files, and editing SQLite databases on a copy |
+| **M6 App-testing toolkit and APK workbench** | 1.4.0 (done) | Your own Frida scripts, root-detection and screenshot bypasses, an exported-component launcher, and a read-only APK workbench: hex, manifest, resources, smali and Java-like code, strings, cross-references, native symbols and disassembly |
 
 ### Two kinds of device
 
@@ -191,6 +205,9 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Workspaces (`workspaces/` in the data folder) | none | Not a setting: one owner-only folder per workspace (`workspace.json`, `scripts.json`, `notes.md`, the public `identity.pem`, `traffic/`, `captures/`). At most 500 workspaces, 32 traffic recordings and 64 captures in one, notes up to 256 KiB, a name up to 80 characters. |
 | Workspace import limits | fixed | Not settings: a `.aemuworkspace` file may hold at most 128 entries, 32 GiB in all and 2 GiB per capture; a workspace's own folder is never read from the file's names. |
 | Reopen wait for a device | 180 seconds | Not a setting: how long **Open…** waits for the device to finish starting before a step is marked as failed. |
+| Your Frida scripts (`scripts/` in the data folder) | none | Not a setting: the Frida tab's **Scripts** keeps each script as an owner-only file `s-<name>.js` (name: lower-case letters, digits and `-`, 1 to 48 characters). At most 200 scripts of 256 KiB of UTF-8 each, written whole or not at all. Never fetched from the internet, never in a session or workspace. |
+| Script runs | fixed | Not settings: a script run counts toward the 4 runs per device and one per app; Research devices only; a question before every run with the SHA-256 of the saved text; the packed script at most 1 MiB; `console` and `send` at most 200 lines a second (the rest counted as dropped); each output line at most 4 KiB; the last 2 000 lines kept per run, never saved or logged. |
+| Exported-component launcher | fixed | Not settings: action and categories of `A-Z a-z 0-9 _ . $`, at most 256 characters, at most 8 categories; data a URI with a scheme, at most 4 KiB; at most 16 extras (key at most 128 characters, value at most 4 KiB); provider path at most 512 characters; projection, selection and sort at most 4 KiB each; each run stops after 20 s and shows at most 256 KiB of output. Research devices run it as the shell user (`su 2000`). |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -199,7 +216,7 @@ another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `
 `keys/` (the identities' private keys, one owner-only file each), `captures/` (pcap files), `tmp/` (traffic bodies too big
 for memory, database copies, removed when no longer needed), `proxy/` (a note of the proxy value the
 app set on each device, so a crash can be cleaned up), `history/` (only with Remember command
-history on), `ui/` (each device window's view settings, one `<device>.json` each), `workspaces/` (one folder per assessment workspace, owner-only) and `settings.toml`. Folders and files the app creates there are owner-only. The app never reads or writes an
+history on), `ui/` (each device window's view settings, one `<device>.json` each), `workspaces/` (one folder per assessment workspace, owner-only), `backups/files/<device>/` (backups of files and databases you saved to a device, owner-only), `scripts/` (your Frida scripts, owner-only) and `settings.toml`. Each open workbench keeps its copy of the APK in `tmp/apk-<hex>/`, removed with its window. Folders and files the app creates there are owner-only. The app never reads or writes an
 existing Android SDK or `~/.android`.
 
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
@@ -251,6 +268,20 @@ all…**; the Files tab's folder, sort and columns are the per-device view setti
 | Properties | Folder item count stops at 1 000 000 |
 | Upload | A free name up to `name (99).ext`, else the item is refused |
 | Download | 2 GiB or 100 000 items for a folder, and at least 1 GiB of your disk left |
+
+**Workbench caps** (fixed in the app; no settings):
+
+| What | Cap |
+|---|---|
+| Windows | At most 4 workbenches open at once ("Close a workbench window first") |
+| Hex | Pages of 64 KiB, at most 16 kept (1 MiB); a compressed entry is unpacked once into the workbench's folder, at most 1 GiB and only with enough free disk; search for hex bytes with `??` (at most 256 bytes) or text (UTF-8 or UTF-16, at most 256 bytes once encoded), at most 10 000 hits and 30 s |
+| DEX files | `classes.dex` to `classes64.dex` in the base and splits, plus entries that start like a DEX file; each at most 128 MiB; versions 035 to 041 (041 containers: at most 64 DEX files inside); 256 MiB of parsed code kept in memory per workbench, least recently used out |
+| Code | 2 000 classes to a page, 64 methods to a request; at most 65 536 instructions shown per method ("… N more instructions") |
+| Strings search | Strings, classes, methods, resources and native strings; a pattern of at most 1 KiB; at most 2 000 hits with 512-character snippets; 30 s |
+| Resource strings | At most 200 000 values, every configuration |
+| Cross-references | Built on first use: at most 8 000 000 references, methods over 262 144 code units skipped, 120 s; past a limit each answer says "Partial: …"; at most 2 000 uses listed |
+| Native libraries | At most 256 libraries of 128 MiB each, 100 000 symbols (names cut at 1 024 bytes), 50 000 strings and 2 MiB of string text per library; tables in pages of 5 000 rows |
+| Disassembly | One function per request, at most 64 KiB and 16 384 instructions; AArch64, x86-64 and x86 only |
 
 **Proxy:** each device on the proxy gets its own listener on `127.0.0.1` at a random port (shown in
 its Traffic tab); the device reaches it as `10.0.2.2:<port>`.
@@ -2134,6 +2165,53 @@ written to a log, and the matches are kept in memory only.
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and
 saves it first; if that isn't possible, the app says so.
 
+### Solve Allsafe (a walkthrough)
+
+[Allsafe](https://github.com/t0thkr1s/allsafe-android) is an intentionally vulnerable Android app
+for practice. This walkthrough solves its challenges with this app alone. Download the APK yourself
+from the project's GitHub releases page (the app never fetches it), then install it with **Apps →
+Install APK** on an arm64 Research device (Android 15 or 16) with Frida downloaded and the proxy on.
+The numbers are those of Allsafe's README; the app's own screens number some challenges differently.
+The steps follow Allsafe's source code; they haven't been run live with this version yet.
+
+1. **Insecure Logging.** Type a secret in the challenge, then filter Logcat with `tag:ALLSAFE`: the
+   line "User entered secret: …" shows it.
+2. **Hardcoded Credentials.** Open the app in the workbench (**App analysis → Workbench → Open in
+   workbench**). In **Strings**, tick Strings and Resources and search `password`: the SOAP body with
+   `superadmin` and `supersecurepassword`, and `@string/dev_env` with a password in its URL. **Find
+   uses** on the SOAP string opens the method in `HardcodedCredentials` at its `const-string`.
+3. **Root Detection.** In the Frida tab choose Allsafe and click **Bypass root detection**, then tap
+   Check in the challenge: "Congrats, root is not detected!". The run's details list
+   `RootBeer.isRooted` and `RootBeerNative.checkForRoot` among the hooks.
+4. **Arbitrary Code Execution** needs an app of your own (a proof of concept), which is out of this
+   app's scope.
+5. **Secure Flag Bypass.** A screenshot of Allsafe is black. Click **Allow screenshots** in the Frida
+   tab: after the restart, screenshots and `adb shell screencap` show the screen.
+6. **Certificate Pinning.** Click **Unpin and restart** (or **Unpin and restart this app** on the
+   TLS rejections card): the card says "Works now" and the requests show in Traffic.
+7. **Insecure Broadcast Receiver.** In **App analysis → Exported components**, click **Send
+   broadcast** on `NoteReceiver`. Action `infosecadventures.allsafe.action.PROCESS_NOTE`, and under
+   **Extras** three String extras: `server`, `note` and `notification_message`. **Run**: the
+   notification appears and Logcat shows the request URL with its `auth_token`.
+8. **Deep Link.** In the workbench's **Resources**, find `@string/key` and copy its value. Then
+   **Open link…** on `DeepLinkTask` with `allsafe://infosecadventures/congrats?key=<value>`: "Good
+   job, you did it!".
+9. **SQL Injection.** Type `' OR 1=1 --` into the challenge's fields.
+10. **Vulnerable WebView.** Type `<script>alert(1)</script>`, or `file:///etc/hosts`, into the
+    challenge. A WebView trace (Frida tab → **Trace…** → WebView) shows the loads.
+11. **Smali Patching** (patching and re-signing are out of scope). Read `SmaliPatch` in the
+    workbench's **Code** tab: both the smali and the Java-like view show the `equals(Firewall.ACTIVE)`
+    test. You can try a script that hooks `java.lang.Enum.equals` instead.
+12. **Native Library.** In the workbench's **Native** tab open `arm64-v8a/libnative_library.so`:
+    its **Strings** show `8>;.98.(9.?` (the password XORed with `K`). **Disassemble** the
+    `Java_…_checkPassword` export, then **Hook this**: in the Frida tab, uncomment
+    `retval.replace(1)`, **Save**, choose **Start the app** and **Run**, and confirm. Any password now
+    gives "That's it! Excellent work!".
+
+The extra **Insecure Providers** challenge (number 17 in the app): **Query provider** on
+`DataProvider` with the path `note` lists the notes; its selection is sent as typed, so it can be
+used for SQL injection too.
+
 ## Troubleshooting
 
 **Graphics glitches in Chrome (magenta squares, scrambled text).** On emulator 37 with Android 17
@@ -2198,8 +2276,9 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Wi-Fi on Play Store devices isn't captured** unless the device is started with **Start with
   capture** (see What a capture holds).
 - **Screenshots** in this README predate 1.0.0; the new tabs and views (including Intercept,
-  Repeater, Findings, Map, Compare and Messages, and 1.2.0's App analysis, Frida tab, trace view
-  and TLS rejections) are shown after the live run.
+  Repeater, Findings, Map, Compare and Messages, 1.2.0's App analysis, Frida tab, trace view and
+  TLS rejections, and 1.4.0's workbench, Scripts, Files viewer and SQLite editor) are shown after
+  the live run.
 - **Package conditions are inferred.** "Pause only when" and Match & Replace rules with
   `package:` rely on the app guess above, which on a Research device can lag behind a connection's first
   request; on a Play Store device the app is always `unknown`.
@@ -2240,6 +2319,22 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   in files. Skipped files are read through (their own 16 GiB allowance) but don't count toward the
   bytes read. **There is no undo for Paste**, and Upload never replaces a file (delete it first if
   you want that).
+- **The workbench's Java-like view isn't Java.** It is a reading aid that never compiles: registers
+  stay variables, and switches, try/catch, `synchronized` and tangled control flow fall back to
+  `// smali:` lines. Smali is the exact view.
+- **The workbench doesn't show annotations** or local-variable debug entries (the smali says
+  `# annotations not shown`).
+- **ARM32 (`armeabi-v7a`) isn't disassembled;** its sections, symbols and strings are still read.
+- **Encrypted or packed code.** A DEX file an app decrypts at run time shows only in hex; packed
+  native libraries without section headers are read through their dynamic table (`PT_DYNAMIC`)
+  only, so fewer names may show.
+- **Script output isn't saved** with the window, a session or a workspace (use **Save as text…**),
+  and scripts aren't kept in workspaces.
+- **Scripts run in strict mode,** and `Java.registerClass` is unsupported.
+- **No patching.** Smali patching, rebuilding and re-signing an APK, and proof-of-concept apps, are
+  out of scope.
+- **Not yet checked live:** the M6 tools (scripts, bypasses, the launcher, the workbench; the
+  Allsafe walkthrough), the file browser and editor, and the SQLite editor.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 - **Highlights.** `ß` doesn't match `ss` (case folding is simple, per character). Logcat is matched
   only while its panel is open, the Shell when its output last changed, and Processes, Files and
@@ -2285,8 +2380,9 @@ Screenshots of the developer and researcher tools (Apps, Logcat, Processes, File
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
 run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map,
 Compare and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS
-rejections). The live run of 1.2.0 and 1.3.0 hasn't happened yet. The 1.3.0 screenshots below, the Highlights
-tab's included, will be taken during it.
+rejections). The live run of 1.2.0, 1.3.0 and 1.4.0 hasn't happened yet. The 1.3.0 and 1.4.0
+screenshots below (the Highlights tab, the workbench, Scripts, the Files viewer and the SQLite
+editor) will be taken during it.
 
 <table>
   <tr>
@@ -2299,6 +2395,26 @@ tab's included, will be taken during it.
   </tr>
   <tr>
     <td align="center"><em>Screenshot pending (owner's live run)</em><br>Highlights tab: words with colours, and their matches by source with Jump</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workbench Code tab: a method as smali and as the Java-like view</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workbench Xrefs: who calls a method, with links to each call</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workbench Native: an ARM64 function's disassembly with Hook this</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workbench Hex: paged bytes with Go to and Find</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>App analysis: the launcher form with the exact command</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Frida tab: Scripts, the consent question and a run's Output</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Frida tab: a bypass run with its hooks</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Files: the file browser with places and the path bar</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Viewer: a text file with colours, and the hex view</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Database view: rows, the Changes list and Save</td>
     <td></td>
   </tr>
 </table>
@@ -2312,7 +2428,9 @@ downloads are checksum-verified (Frida's against a SHA-256 pinned in the app, an
 binary for the device's CPU); APKs, Frida's output and trace lines are parsed as hostile input;
 Frida's server runs only on your click, with a token that is never shown or logged, and every Frida
 process ends with its device, window or the app; everything from devices and traffic is shown as
-plain, size-limited text. Changes the app makes inside a Research device (certificate, iptables
+plain, size-limited text. The workbench parses DEX, ELF and resources as hostile input and runs
+nothing from an APK on this computer; your own scripts run as root inside an app only after you
+confirm each run, bound to the SHA-256 of the text you saw. Changes the app makes inside a Research device (certificate, iptables
 rules, Chrome's command line, Frida's files) are listed there too.
 
 ## License
