@@ -18,7 +18,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
   strings and labels in the code are links (click to open or scroll; right-click for **Find uses**
   and **Copy**). A method's header has **Who calls this**, **Hook this** (a Frida hook of that exact
   overload: handed to the device window's Frida tab, or copied with "Template copied" when the
-  workbench has no device) and **Copy as smali**.
+  workbench has no device; off, with its reason, when an obfuscated or very long name means it
+  couldn't name exactly that method) and **Copy as smali** (the method's smali as printed).
 - **Workbench: cross-references.** The **Xrefs** tab lists each use with its method (a link that
   opens the method at that instruction), offset and kind, and "Partial: …" notes when the index
   stopped at a limit.

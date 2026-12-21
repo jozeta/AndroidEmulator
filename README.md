@@ -474,11 +474,15 @@ the instruction you were reading at the top. References in the code are drawn as
 or method to open it (Back returns), a field to open its class, a string to list its uses, or a label
 (`:cond_0`, `:goto_1`) to scroll to it in the same method; right-click a link for **Find uses** and
 **Copy**. The method's header has **Who calls this**, **Hook this** and **Copy as smali** (also from
-the Java-like view). **Hook this** makes a Frida script that logs each call of that exact overload
+the Java-like view; it copies the whole method's smali as printed here, where control characters in
+names show as symbols and invisible ones are left out, and says so). **Hook this** makes a Frida script that logs each call of that exact overload
 (its parameter types filled in): a workbench opened from an installed app hands it to that device's
 window, whose **Frida** tab opens with the template and a **Copy** button; a workbench opened on a
 file has no device, so the template is copied to the clipboard and the window says "Template
-copied". A static initializer (`<clinit>`) can't be hooked, and the button says so.
+copied". **Hook this** is off, with the reason under it, when the hook couldn't name exactly the
+method shown: a static initializer (`<clinit>`), a name holding characters such as `(`, `)`, `;` or
+`->` that obfuscators use to make the method read as another one ("This method's name can't be
+hooked exactly"), or a name over 1 024 characters ("A name is too long for a hook template").
 
 **Find who calls a method or uses a string.** **Who calls this** on a method, **Find uses** on a
 link's right-click menu, or **Find uses** on a Strings hit opens the **Xrefs** tab with every use

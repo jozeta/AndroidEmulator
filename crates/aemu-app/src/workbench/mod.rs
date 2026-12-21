@@ -581,9 +581,12 @@ impl WorkbenchWindow {
     /// "Hook this" on method `key`: the template goes to the device's
     /// window, or (no device) to the clipboard.
     fn hook(&mut self, key: &str) {
-        let Some(t) = java_method_hook(key) else {
-            self.notice = Some(code::NOT_HOOKABLE.to_owned());
-            return;
+        let t = match java_method_hook(key) {
+            Ok(t) => t,
+            Err(r) => {
+                self.notice = Some(code::refusal_text(r).to_owned());
+                return;
+            }
         };
         if self.device.is_some() {
             self.actions.push(WorkbenchAction::HookTemplate {

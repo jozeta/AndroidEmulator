@@ -564,12 +564,26 @@ pub fn hand_off_events_and_highlights(
 /// What became of one workbench action: the workbench (its open request)
 /// and what it says, the text to copy when the device's window isn't open,
 /// and the device window to bring forward when it took the action.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct HookHandOff {
     pub request: u64,
     pub note: &'static str,
     pub copy: Option<String>,
     pub focus: Option<ViewportId>,
+}
+
+impl std::fmt::Debug for HookHandOff {
+    // Lengths only: the copy holds the app's names.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HookHandOff(request: {}, note: {} bytes, copy: {:?} bytes, focus: {:?})",
+            self.request,
+            self.note.len(),
+            self.copy.as_ref().map(String::len),
+            self.focus
+        )
+    }
 }
 
 /// Hands each workbench action (from `WorkbenchWindows::take_actions`) to
@@ -8112,5 +8126,18 @@ mod tests {
         assert_eq!(hook.name_hint, "hook-login-check");
         assert_eq!(hook.text, "// the template");
         assert!(!format!("{hook:?}").contains("template"));
+    }
+
+    #[test]
+    fn hook_hand_off_debug_shows_lengths_only() {
+        let done = HookHandOff {
+            request: 3,
+            note: "n",
+            copy: Some("const CLASS_NAME = \"com.secret.Thing\";".into()),
+            focus: None,
+        };
+        let shown = format!("{done:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("38"), "the copy's length: {shown}");
     }
 }

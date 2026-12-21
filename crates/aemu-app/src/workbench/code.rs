@@ -21,8 +21,8 @@ use crate::panels::app_report::clean;
 use crate::panels::menu::{MenuLog, menu_item, small_note};
 use crate::theme::palette_of;
 use aemu_core::{
-    ClassRow, CodeView, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST, WorkbenchCommand,
-    WorkbenchId, WorkbenchUpdate, XrefTarget, java_method_hook, xref_target,
+    ClassRow, CodeView, HookRefusal, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
+    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, XrefTarget, java_method_hook, xref_target,
 };
 use egui::{Id, Label, Link, RichText, ScrollArea, Ui};
 use std::fmt;
@@ -40,7 +40,14 @@ pub const LINK_HELP: &str = "Click a link to open it; right-click it for Find us
 pub const LABEL_NO_USES: &str = "A label is a place in this method; it has no uses elsewhere";
 pub const NOT_HOOKABLE: &str = "This method's name can't be made into a hook";
 pub const CLINIT_NOT_HOOKABLE: &str = "A static initializer runs once, before a hook can be placed";
-pub const COPIED_SMALI: &str = "Copied as smali";
+/// Said after Copy as smali. The copy is the smali as printed here: the
+/// core makes control characters visible and leaves direction and other
+/// invisible characters out, so a hostile name isn't byte for byte the
+/// DEX's.
+pub const COPIED_SMALI: &str =
+    "Copied as smali (as printed: control characters shown as symbols, invisible ones left out)";
+pub const HOOK_AMBIGUOUS: &str = "This method's name can't be hooked exactly";
+pub const HOOK_TOO_LONG: &str = "A name is too long for a hook template";
 pub const COPIED: &str = "Copied";
 const CLASS_PAGES: StepReasons = StepReasons {
     back: "Previous",
@@ -106,6 +113,9 @@ struct Shown {
     lines: Vec<String>,
     info: Vec<LineInfo>,
     more: bool,
+    /// A method's smali as the core printed it (within its
+    /// `MAX_SMALI_BYTES`), for Copy as smali; kept only for that view.
+    smali: Option<String>,
 }
 
 /// The Code tab.
@@ -128,6 +138,8 @@ pub struct CodePane {
     hex: Option<HexPane>,
     /// "Copy as smali" of a method shown Java-like waits for this.
     copy_ask: Ask,
+    /// The method whose smali the copy waits for (asked again by Retry).
+    copy_key: Option<String>,
 }
 
 impl Default for CodePane {
@@ -147,6 +159,7 @@ impl Default for CodePane {
             top_row: 0,
             hex: None,
             copy_ask: Ask::default(),
+            copy_key: None,
         }
     }
 }
@@ -221,11 +234,17 @@ fn class_of(descriptor: &str) -> Option<String> {
 /// Why "Hook this" can't make a template of method `key`.
 pub fn hook_problem(key: &str) -> Option<&'static str> {
     if key.contains("-><clinit>(") {
-        Some(CLINIT_NOT_HOOKABLE)
-    } else if java_method_hook(key).is_none() {
-        Some(NOT_HOOKABLE)
-    } else {
-        None
+        return Some(CLINIT_NOT_HOOKABLE);
+    }
+    java_method_hook(key).err().map(refusal_text)
+}
+
+/// Why the core made no template, in the words shown.
+pub fn refusal_text(r: HookRefusal) -> &'static str {
+    match r {
+        HookRefusal::Malformed => NOT_HOOKABLE,
+        HookRefusal::Ambiguous => HOOK_AMBIGUOUS,
+        HookRefusal::TooLong => HOOK_TOO_LONG,
     }
 }
 
@@ -444,8 +463,8 @@ impl CodePane {
         };
         let update = match self.copy_ask.take(request, update) {
             Ok(Some(WorkbenchUpdate::Code(text))) => {
-                let lines: Vec<String> = text.text.lines().map(|l| clean(l, LINE_LIMIT)).collect();
-                return Ok(Some(CodeAction::Copy(lines.join("\n"), COPIED_SMALI)));
+                self.copy_key = None;
+                return Ok(Some(CodeAction::Copy(text.text, COPIED_SMALI)));
             }
             Ok(_) => return Ok(None),
             Err(u) => u,
@@ -458,11 +477,14 @@ impl CodePane {
                     if self.scroll_row.is_none() {
                         self.scroll_row = Some(0);
                     }
+                    let smali = matches!(asked.place, Place::Method(_, CodeView::Smali))
+                        .then_some(text.text);
                     self.shown = Some(Shown {
                         asked,
                         lines,
                         info: text.lines,
                         more: text.more_methods,
+                        smali,
                     });
                 }
                 Ok(None)
@@ -485,6 +507,7 @@ impl CodePane {
                         lines: Vec::new(),
                         info: Vec::new(),
                         more: false,
+                        smali: None,
                     });
                 }
                 Ok(None)
@@ -566,10 +589,19 @@ impl CodePane {
         let Place::Method(key, view) = &s.asked.place else {
             return None;
         };
-        if *view == CodeView::Smali {
-            return Some(CodeAction::Copy(s.lines.join("\n"), COPIED_SMALI));
+        if let (CodeView::Smali, Some(text)) = (view, &s.smali) {
+            return Some(CodeAction::Copy(text.clone(), COPIED_SMALI));
         }
-        let id = self.id?;
+        let key = key.clone();
+        self.ask_copy(key, out);
+        None
+    }
+
+    /// Asks for method `key`'s smali, to copy when it comes.
+    fn ask_copy(&mut self, key: String, out: &mut Vec<WorkbenchCommand>) {
+        let Some(id) = self.id else {
+            return;
+        };
         let request = self.copy_ask.begin();
         out.push(WorkbenchCommand::MethodView {
             id,
@@ -577,7 +609,7 @@ impl CodePane {
             view: CodeView::Smali,
             request,
         });
-        None
+        self.copy_key = Some(key);
     }
 
     /// Retries what failed (each list or the code).
@@ -600,6 +632,9 @@ impl CodePane {
         }
         if self.copy_ask.failed.is_some() {
             self.copy_ask.clear();
+            if let Some(key) = self.copy_key.take() {
+                self.ask_copy(key, out);
+            }
         }
     }
 
@@ -878,6 +913,10 @@ impl CodePane {
         let mut top = 0;
         let link_color = palette_of(ui).accent;
         area.show_rows(ui, row_h, s.lines.len(), |ui, range| {
+            // A row holding a link is laid out horizontally, which takes at
+            // least the interact height: keep it to the text's, so every
+            // row is the height `show_rows` counts with.
+            ui.spacing_mut().interact_size.y = row_h;
             top = range.start;
             for i in range {
                 let Some(line) = s.lines.get(i) else {
@@ -1650,5 +1689,123 @@ pub(super) mod tests {
         assert!(!format!("{p:?}").contains("bad string"));
         assert!(!format!("{:?}", CodeAction::Hook(KEY.into())).contains("Login"));
         assert!(!format!("{:?}", CodeAction::Copy("secret".into(), COPIED)).contains("secret"));
+    }
+
+    // ---- Fix round 1 ----
+
+    #[test]
+    fn hook_this_is_off_with_its_reason_for_inexact_keys() {
+        let ambiguous = "Lc;->a(I)V(J)V";
+        let long = format!("Lcom/ex/{};->m()V", "a".repeat(2_000));
+        assert_eq!(hook_problem(ambiguous), Some(HOOK_AMBIGUOUS));
+        assert_eq!(hook_problem("La;->x(I)V;->m(J)V"), Some(HOOK_AMBIGUOUS));
+        assert_eq!(hook_problem(&long), Some(HOOK_TOO_LONG));
+        // Shown: Hook this is off and says why; asking anyway sends nothing.
+        let mut w = window(WorkbenchSource::App {
+            device: "dev-1".into(),
+            package: "com.ex".into(),
+        });
+        w.go(Place::Method(ambiguous.into(), CodeView::Smali));
+        let request = code_request(&w.out);
+        w.apply(ID, request, WorkbenchUpdate::Code(smali()));
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == HOOK_AMBIGUOUS), "{shown:?}");
+        w.code_action(CodeAction::Hook(ambiguous.into()));
+        assert!(w.actions.is_empty());
+        assert_eq!(w.clipboard, None);
+        assert_eq!(w.notice.as_deref(), Some(HOOK_AMBIGUOUS));
+    }
+
+    #[test]
+    fn failed_copy_as_smali_is_asked_again_on_retry() {
+        let mut w = file_window();
+        w.go(Place::Method(KEY.into(), CodeView::JavaLike));
+        let request = code_request(&w.out);
+        w.apply(ID, request, WorkbenchUpdate::Code(javalike()));
+        let mut out = vec![];
+        assert_eq!(w.code.copy_as_smali(&mut out), None);
+        w.apply(
+            ID,
+            code_request(&out),
+            WorkbenchUpdate::Failed(aemu_core::UserError {
+                title: "Printing took too long".into(),
+                next_step: String::new(),
+                details: String::new(),
+            }),
+        );
+        let mut out = vec![];
+        w.code.retry_failed(ID, &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [WorkbenchCommand::MethodView { method, view: CodeView::Smali, .. }] if method == KEY
+            ),
+            "the copy is asked again: {out:?}"
+        );
+        w.apply(ID, code_request(&out), WorkbenchUpdate::Code(smali()));
+        assert_eq!(w.notice.as_deref(), Some(COPIED_SMALI));
+        assert_eq!(w.clipboard.as_deref(), Some(smali().text.as_str()));
+    }
+
+    #[test]
+    fn copy_as_smali_is_the_printed_smali_whole() {
+        let long = format!("    const-string v0, \"{}\"", "x".repeat(3_000));
+        let mut text = smali();
+        text.text.push_str(&long);
+        text.text.push('\n');
+        text.lines.push(line(Some(0), Some(20), None));
+        let mut p = CodePane::default();
+        let mut out = vec![];
+        p.open(ID, Place::Method(KEY.into(), CodeView::Smali), &mut out);
+        assert!(
+            p.answer(code_request(&out), WorkbenchUpdate::Code(text.clone()))
+                .is_ok()
+        );
+        assert!(p.lines().iter().any(|l| l.ends_with('…')), "display is cut");
+        let Some(CodeAction::Copy(copied, note)) = p.copy_as_smali(&mut vec![]) else {
+            panic!("smali is shown");
+        };
+        assert_eq!(copied, text.text, "the printed smali, not the display");
+        assert_eq!(note, COPIED_SMALI);
+        assert!(COPIED_SMALI.contains("as printed"), "{COPIED_SMALI}");
+    }
+
+    #[test]
+    fn link_rows_are_as_tall_as_plain_rows() {
+        let mut p = CodePane::default();
+        let mut out = vec![];
+        p.open(ID, Place::Method(KEY.into(), CodeView::Smali), &mut out);
+        assert!(
+            p.answer(code_request(&out), WorkbenchUpdate::Code(smali()))
+                .is_ok()
+        );
+        let (_, o) = draw(|ui| {
+            p.ui(ui, ID, Id::unique("hex"), &mut vec![]);
+        });
+        let top_of = |needle: &str| {
+            o.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.visual_bounding_rect().top())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{needle} drawn"))
+        };
+        // Rows 1 (plain), 2, 3, 4 (links) and 5 (plain) are evenly spaced.
+        let rows = [
+            "    .locals 2",
+            "\"api_key\"",
+            "Lcom/ex/Other;",
+            UTIL,
+            "    move-result v0",
+        ];
+        let tops: Vec<f32> = rows.iter().map(|r| top_of(r)).collect();
+        let step = (tops[4] - tops[0]) / 4.0;
+        for (i, top) in tops.iter().enumerate() {
+            let want = tops[0] + step * i as f32;
+            assert!((top - want).abs() < 0.6, "row {i}: {tops:?}");
+        }
     }
 }

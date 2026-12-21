@@ -306,7 +306,7 @@ pub use view::*;
 pub use workbench::{
     Arch, BUILD_LIMIT as WORKBENCH_BUILD_LIMIT, ClassRow, CodeHit, CodeKind, CodeQuery,
     CodeResults, CodeSearch, CodeView, Disasm, DisasmLine, DisasmStart, HEX_SEARCH_LIMIT,
-    HookTemplate, LineInfo, LinkTarget, MAX_CACHED_LIBS, MAX_CODE_HITS, MAX_CODE_ROWS,
+    HookRefusal, HookTemplate, LineInfo, LinkTarget, MAX_CACHED_LIBS, MAX_CODE_HITS, MAX_CODE_ROWS,
     MAX_HEX_ENTRY, MAX_HIT_KEY_BYTES, MAX_INDEXED_CLASSES, MAX_METHODS_PER_REQUEST,
     MAX_NATIVE_ROWS, MAX_PATTERN_BYTES, MAX_RESIDENT_DEX, MAX_RESOURCE_ROWS, MAX_SNIPPET_CHARS,
     MAX_TREE_ROWS, MAX_WORKBENCHES, MAX_XREF_INPUT, MAX_XREF_RESULTS, NativeLibRow, NativeRow,
