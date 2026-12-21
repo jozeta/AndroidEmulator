@@ -33,7 +33,9 @@ mod frida {
     /// refuses it), its stop or `run-unlinks` removes it. `hold-start`
     /// holds a start before the server comes up, and
     /// `hold-health` holds every health check (each writes `*-held` while
-    /// it waits).
+    /// it waits). A run prints `inject-out` with `@NONCE@` replaced by the
+    /// nonce packed in its script (a custom script run's; empty otherwise),
+    /// so the fake can send that run's own events.
     ///
     /// After the fake's prelude a device command's words are in `$@`:
     /// `-P <port> -s <serial> shell sh -c <script> sh <$1> <$2>`, so the
@@ -121,7 +123,8 @@ if [ -f '{d}/run-secure-fail' ]; then echo 'error owner'; elif [ -f '{d}'/"${{10
                 r#"[ "$6" = -t ] && shift 2
 id="${{11}}"; echo "$id ${{12}} ${{13}}" >> '{d}/injects'; echo $$ > '{d}'/inject-pid-"$id"
 [ -f '{d}'/"$id".js ] || {{ echo 'error script'; exit 66; }}
-cat '{d}/inject-out' 2>/dev/null
+n=$(sed -n 's/.*setNonce("\([0-9a-f]\{{32\}}\)").*/\1/p' '{d}'/"$id".js | head -n 1)
+[ -f '{d}/inject-out' ] && sed "s/@NONCE@/$n/g" '{d}/inject-out'
 [ -f '{d}/inject-err' ] && {{ cat '{d}/inject-err' >&2; exit 4; }}
 [ -f '{d}/inject-code' ] && exit "$(cat '{d}/inject-code')"
 [ -f '{d}/inject-exit' ] && exit 0
@@ -2359,6 +2362,516 @@ exit 0"#
                 )
             );
             assert_eq!(h.handle().traces().traces(&id).len(), 1);
+        }
+
+        // Custom script runs (M6 T15).
+
+        /// The runner's `ready`, with the run's nonce (the fake puts it in).
+        const SCRIPT_READY: &str =
+            r#"{"type":"send","payload":{"aemu":1,"kind":"ready","nonce":"@NONCE@"}}"#;
+
+        /// A console line as the runner relays it.
+        fn log_line(text: &str) -> String {
+            format!(
+                r#"{{"type":"send","payload":{{"aemu":1,"kind":"log","level":"info","text":"{text}","nonce":"@NONCE@"}}}}"#
+            )
+        }
+
+        /// Saves `text` as script `name`; its SHA-256 as the store lists it.
+        fn save_script(h: &mut Harness, name: &str, text: &str) -> String {
+            h.send(Command::Scripts(ScriptCommand::Save {
+                name: name.to_owned(),
+                text: text.to_owned(),
+            }));
+            let want = sha256_hex(text.as_bytes());
+            let (n, w) = (name.to_owned(), want.clone());
+            h.wait_for("the saved script", |e| {
+                matches!(e, Event::Scripts(list)
+                    if list.iter().any(|i| i.name == n && i.sha256 == w))
+            });
+            want
+        }
+
+        fn run_script(
+            h: &mut Harness,
+            id: &str,
+            package: &str,
+            name: &str,
+            sha256: &str,
+            spawn: bool,
+            also: &[BypassPart],
+        ) {
+            h.send(Command::Frida(FridaCommand::RunScript {
+                device: id.to_owned(),
+                package: package.to_owned(),
+                script: name.to_owned(),
+                sha256: sha256.to_owned(),
+                spawn,
+                also: also.to_vec(),
+            }));
+        }
+
+        fn script_started(
+            h: &mut Harness,
+            id: &str,
+            package: &str,
+            name: &str,
+            sha256: &str,
+            spawn: bool,
+        ) -> RunId {
+            started_by(h, id, package, |h| {
+                run_script(h, id, package, name, sha256, spawn, &[])
+            })
+        }
+
+        /// Waits until run `run` keeps at least `n` output lines.
+        fn wait_output(h: &Harness, id: &str, run: RunId, n: usize) -> Vec<OutputLine> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let out = h.handle().run_output(id, run);
+                if out.len() >= n {
+                    return out;
+                }
+                assert!(Instant::now() < deadline, "only {} output lines", out.len());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// The nonce packed in a pushed script.
+        fn nonce_of(js: &str) -> String {
+            let start = js.find("setNonce(\"").unwrap() + "setNonce(\"".len();
+            js[start..start + 32].to_owned()
+        }
+
+        /// Output lines of `run` in its `RunUpdate::Output` batches.
+        fn output_batches(h: &Harness, run: RunId) -> Vec<usize> {
+            h.seen
+                .iter()
+                .filter_map(|e| match e {
+                    Event::FridaRun {
+                        update: RunUpdate::Output(lines),
+                        run: r,
+                        ..
+                    } if *r == run => Some(lines.len()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn run_script_pushes_bundle_and_spawns() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                let out = format!("{SCRIPT_READY}\n{}\n", log_line("hello"));
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let text = "console.log('hello');\n";
+            let sha = save_script(&mut h, "probe", text);
+            let run = started_by(&mut h, &id, PKG, |h| {
+                run_script(h, &id, PKG, "probe", &sha, true, &[BypassPart::Root])
+            });
+            // Force-stopped, then spawned.
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -f {PKG}", run.0)]
+            );
+            let adb = adb_text(&h);
+            let stop = adb.find("'am' 'force-stop'").unwrap();
+            let inject = adb
+                .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
+                .unwrap();
+            assert!(stop < inject);
+            // The pushed bundle holds the saved text as a literal, the
+            // runner and the chosen bypass part, and was made root's 0600.
+            let pushed = std::fs::read_to_string(dev.join(format!("{}.js", run.0))).unwrap();
+            let literal = format!("export default {};", serde_json::to_string(text).unwrap());
+            assert!(pushed.contains(&literal));
+            assert!(pushed.contains(r#"run("/user/probe.js", source);"#));
+            assert!(pushed.contains("/bypass/root.js"));
+            assert_eq!(lines(&dev, "run-secures"), [run.0.to_string()]);
+            let v = run_view(&h, &id, run);
+            assert_eq!(
+                v.kind,
+                RunKind::Script {
+                    name: "probe".into(),
+                    also: vec![BypassPart::Root]
+                }
+            );
+            // The run's nonce reached the parser: the fake's `ready` and log
+            // line with it are the run's own (one output line).
+            let out = wait_output(&h, &id, run, 1);
+            assert_eq!(out[0].text, "hello");
+            assert_eq!(out[0].kind, OutputKind::Console);
+            // The nonce stays in the run: never in an event.
+            let nonce = nonce_of(&pushed);
+            assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()), "{nonce}");
+            h.drain(Duration::from_millis(200));
+            for e in &h.seen {
+                assert!(!format!("{e:?} {e:#?}").contains(&nonce), "{e:?}");
+            }
+            // One nonce per run: the next run gets another.
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run,
+            }));
+            assert_eq!(ended_of(&mut h, &id, run), "Stopped");
+            let again = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let pushed = std::fs::read_to_string(dev.join(format!("{}.js", again.0))).unwrap();
+            assert_ne!(nonce_of(&pushed), nonce);
+            assert!(!pushed.contains("/bypass/root.js"));
+        }
+
+        #[test]
+        fn attach_needs_running_app() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "1;");
+            run_script(&mut h, &id, PKG, "probe", &sha, false, &[]);
+            let e = device_error(&mut h, &id, "The app isn't running");
+            assert_eq!(e.title, "The app isn't running");
+            h.drain(Duration::from_millis(200));
+            assert!(lines(&dev, "pushes").is_empty());
+            assert!(lines(&dev, "injects").is_empty());
+            // Running: attached to its pid, never force-stopped.
+            std::fs::write(dev.join(format!("pid-{PKG}")), "4321\n").unwrap();
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, false);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -p 4321", run.0)]
+            );
+            assert!(lines(&dev, "force-stops").is_empty());
+        }
+
+        #[test]
+        fn changed_after_consent_is_refused() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let consented = save_script(&mut h, "probe", "first();");
+            // Saved again after the dialog showed the first text.
+            let second = save_script(&mut h, "probe", "second();");
+            run_script(&mut h, &id, PKG, "probe", &consented, true, &[]);
+            let e = device_error(&mut h, &id, "changed");
+            assert_eq!(e.title, "The script changed after you confirmed it");
+            // Changed on disk behind the app's back.
+            std::fs::write(h.paths.scripts.join("s-probe.js"), "third();").unwrap();
+            run_script(&mut h, &id, PKG, "probe", &second, true, &[]);
+            device_error(&mut h, &id, "changed");
+            // No hash is no match either.
+            run_script(&mut h, &id, PKG, "probe", "", true, &[]);
+            device_error(&mut h, &id, "changed");
+            h.drain(Duration::from_millis(300));
+            // The app was never touched, nothing was pushed.
+            assert!(lines(&dev, "force-stops").is_empty());
+            assert!(lines(&dev, "pushes").is_empty());
+            assert!(lines(&dev, "injects").is_empty());
+            // The text on disk now, confirmed: it runs.
+            let now = sha256_hex(b"third();");
+            script_started(&mut h, &id, PKG, "probe", &now.to_uppercase(), true);
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        #[test]
+        fn missing_script_is_refused() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = sha256_hex(b"1;");
+            run_script(&mut h, &id, PKG, "nope", &sha, true, &[]);
+            let e = device_error(&mut h, &id, "script");
+            assert_eq!(e.title, "That script doesn't exist");
+            run_script(&mut h, &id, PKG, "../nope", &sha, true, &[]);
+            let e = device_error(&mut h, &id, "script");
+            assert_eq!(e.title, "Not a valid script name");
+            // A link under its name is no script either.
+            std::fs::create_dir_all(&h.paths.scripts).unwrap();
+            let outside = h.tmp.path().join("outside.js");
+            std::fs::write(&outside, "1;").unwrap();
+            std::os::unix::fs::symlink(&outside, h.paths.scripts.join("s-linked.js")).unwrap();
+            run_script(&mut h, &id, PKG, "linked", &sha, true, &[]);
+            device_error(&mut h, &id, "script");
+            h.drain(Duration::from_millis(300));
+            assert!(lines(&dev, "force-stops").is_empty());
+            assert!(lines(&dev, "pushes").is_empty());
+        }
+
+        #[test]
+        fn script_run_counts_against_four() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "1;");
+            for n in 0..MAX_RUNS_PER_DEVICE - 1 {
+                run_started(&mut h, &id, &format!("com.example.app{n}"));
+            }
+            let script = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            unpin(&mut h, &id, "com.example.fifth");
+            let e = device_error(&mut h, &id, "Frida runs");
+            assert!(e.details.contains('4'), "{e:?}");
+            run_script(&mut h, &id, "com.example.sixth", "probe", &sha, true, &[]);
+            device_error(&mut h, &id, "Frida runs");
+            h.drain(Duration::from_millis(300));
+            assert_eq!(lines(&dev, "injects").len(), 4);
+            // The script stops: one more may start.
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run: script,
+            }));
+            assert_eq!(ended_of(&mut h, &id, script), "Stopped");
+            run_started(&mut h, &id, "com.example.fifth");
+        }
+
+        #[test]
+        fn second_run_for_app_refused() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "1;");
+            let other = save_script(&mut h, "other", "2;");
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            // A second script, the same one again, or a trace: refused.
+            run_script(&mut h, &id, PKG, "other", &other, true, &[]);
+            let e = device_error(&mut h, &id, "already has a Frida run");
+            assert_eq!(e.title, "This app already has a Frida run");
+            run_script(&mut h, &id, PKG, "probe", &sha, true, &[]);
+            device_error(&mut h, &id, "already has a Frida run");
+            trace(&mut h, &id, PKG, &[Preset::Crypto], true);
+            device_error(&mut h, &id, "already has a Frida run");
+            // A bypass never replaces a script silently.
+            bypass(&mut h, &id, PKG, &[BypassPart::Root]);
+            let e = device_error(&mut h, &id, "A script runs in this app");
+            assert_eq!(
+                e.next_step,
+                "Stop the script first, or add the bypass to it."
+            );
+            unpin(&mut h, &id, PKG);
+            device_error(&mut h, &id, "A script runs in this app");
+            h.drain(Duration::from_millis(300));
+            // The app was touched once, for the script, which goes on.
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(lines(&dev, "injects").len(), 1);
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            assert_eq!(run_view(&h, &id, run).state, FridaRunState::Running);
+        }
+
+        #[test]
+        fn top_level_error_ends_run_as_script_failed() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                let out = format!(
+                    "{}\n{}\n",
+                    log_line("before the throw"),
+                    r#"{"type":"error","description":"ReferenceError: boom is not defined","stack":"ReferenceError: boom is not defined\n    at <eval> (/user/probe.js:2)"}"#
+                );
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            assert_eq!(SCRIPT_FAILED, "The script failed");
+            let sha = save_script(&mut h, "probe", "console.log('x');\nboom();\n");
+            run_script(&mut h, &id, PKG, "probe", &sha, true, &[]);
+            let (run, _) = wait_run(&mut h, &id, "the start", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Starting))
+            });
+            let text = ended_of(&mut h, &id, run);
+            assert_eq!(
+                text,
+                "The script failed: ReferenceError: boom is not defined at <eval> (/user/probe.js:2)"
+            );
+            // aemu-fi was stopped on the device, its child killed, its
+            // script removed.
+            assert_eq!(wait_lines(&dev, "run-stops", 1), [run.0.to_string()]);
+            wait_gone(&dev, &format!("{}.js", run.0));
+            wait_dead(&child_pid(&dev, run));
+            // The output keeps what came before and the error.
+            let out = h.handle().run_output(&id, run);
+            let kinds: Vec<OutputKind> = out.iter().map(|l| l.kind).collect();
+            assert_eq!(kinds, [OutputKind::Console, OutputKind::Error]);
+            assert_eq!(out[0].text, "before the throw");
+            // After `ready` an error is output and the run goes on.
+            std::fs::write(
+                dev.join("inject-out"),
+                format!(
+                    "{SCRIPT_READY}\n{}\n",
+                    r#"{"type":"error","description":"TypeError: hook threw"}"#
+                ),
+            )
+            .unwrap();
+            let later = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let out = wait_output(&h, &id, later, 1);
+            assert_eq!(out[0].kind, OutputKind::Error);
+            assert_eq!(out[0].text, "TypeError: hook threw");
+            h.drain(Duration::from_millis(300));
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            let v = run_view(&h, &id, later);
+            assert_eq!(v.state, FridaRunState::Running);
+            assert_eq!((v.errors, v.output_lines), (1, 1));
+        }
+
+        #[test]
+        fn stop_works_before_ready() {
+            // The script never sends `ready` (an endless loop at the top).
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "for (;;) {}\n");
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let pid = child_pid(&dev, run);
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run,
+            }));
+            assert_eq!(ended_of(&mut h, &id, run), "Stopped");
+            assert_eq!(lines(&dev, "run-stops"), [run.0.to_string()]);
+            wait_gone(&dev, &format!("{}.js", run.0));
+            wait_dead(&pid);
+        }
+
+        #[test]
+        fn host_rate_cap_applies_to_script_output() {
+            const LINES: u64 = 800;
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let mut out = format!("{SCRIPT_READY}\n");
+                for n in 0..LINES {
+                    out.push_str(&log_line(&format!("line {n}")));
+                    out.push('\n');
+                }
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let sha = save_script(&mut h, "probe", "1;");
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            wait_run(
+                &mut h,
+                &id,
+                "a drop count",
+                |u| matches!(u, RunUpdate::Dropped(n) if *n > 0),
+            );
+            h.drain(Duration::from_millis(400));
+            let batches = output_batches(&h, run);
+            let shown: u64 = batches.iter().map(|n| *n as u64).sum();
+            let dropped = h
+                .seen
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Event::FridaRun {
+                        update: RunUpdate::Dropped(n),
+                        run: r,
+                        ..
+                    } if *r == run => Some(*n),
+                    _ => None,
+                })
+                .unwrap();
+            // Every line after `ready` is output or counted as dropped; at
+            // most the cap per second is read (the fake prints them all at
+            // once).
+            assert_eq!(shown + dropped, LINES, "{shown} + {dropped}");
+            assert!(shown <= 2 * u64::from(HOST_LINES_PER_SECOND), "{shown}");
+            assert!(batches.iter().all(|n| *n <= 500), "{batches:?}");
+            assert_eq!(h.handle().run_output(&id, run).len() as u64, shown);
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            let v = run_view(&h, &id, run);
+            assert_eq!((v.output_lines, v.dropped), (shown, dropped));
+        }
+
+        #[test]
+        fn play_store_script_is_refused_with_reason() {
+            let mut h = Harness::new();
+            let dev = h.tmp.path().join("dev");
+            std::fs::create_dir_all(&dev).unwrap();
+            h.with_adb(&device_rules(&dev));
+            plant_frida(&h);
+            let id = h.running(DeviceKind::PlayStore);
+            let sha = save_script(&mut h, "probe", "1;");
+            for spawn in [true, false] {
+                run_script(&mut h, &id, PKG, "probe", &sha, spawn, &[]);
+                let e = device_error(&mut h, &id, "Frida");
+                assert_eq!(e.next_step, FRIDA_NEEDS_ROOT);
+            }
+            h.drain(Duration::from_millis(300));
+            assert!(lines(&dev, "force-stops").is_empty());
+            assert!(lines(&dev, "pushes").is_empty());
+            assert!(lines(&dev, "injects").is_empty());
+        }
+
+        #[test]
+        fn output_never_logged() {
+            let logs = captured_logs();
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let out = format!(
+                    "{SCRIPT_READY}\n{}\n{}\n{}\nOUT-MARKER-4 raw\n",
+                    log_line("OUT-MARKER-1"),
+                    r#"{"type":"send","payload":{"x":"OUT-MARKER-2"}}"#,
+                    r#"{"type":"error","description":"OUT-MARKER-3"}"#,
+                );
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let text = "console.log('TEXT-MARKER-9');\n";
+            let sha = save_script(&mut h, "probe", text);
+            h.send(Command::Scripts(ScriptCommand::Load("probe".into())));
+            match h.wait_for("the text", |e| matches!(e, Event::ScriptText { .. })) {
+                Event::ScriptText {
+                    name,
+                    text: t,
+                    sha256,
+                } => {
+                    assert_eq!(
+                        (name.as_str(), &*t, sha256.as_str()),
+                        ("probe", text, sha.as_str())
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let out = wait_output(&h, &id, run, 4);
+            let texts: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                [
+                    "OUT-MARKER-1",
+                    r#"{"x":"OUT-MARKER-2"}"#,
+                    "OUT-MARKER-3",
+                    "OUT-MARKER-4 raw"
+                ]
+            );
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run,
+            }));
+            ended_of(&mut h, &id, run);
+            h.drain(Duration::from_millis(300));
+            let logs = logs.lock().unwrap().clone();
+            let events: Vec<String> = h.seen.iter().map(|e| format!("{e:?} {e:#?}")).collect();
+            for marker in [
+                "TEXT-MARKER-9",
+                "OUT-MARKER-1",
+                "OUT-MARKER-2",
+                "OUT-MARKER-3",
+                "OUT-MARKER-4",
+            ] {
+                assert!(!logs.contains(marker), "the log holds {marker}");
+                for e in &events {
+                    assert!(!e.contains(marker), "an event's Debug holds {marker}: {e}");
+                }
+            }
+        }
+
+        #[test]
+        fn window_close_and_device_stop_end_script_runs() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "1;");
+            let a = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let b = script_started(&mut h, &id, "com.example.second", "probe", &sha, true);
+            h.send(Command::CloseStream(id.clone()));
+            assert_eq!(ended_of(&mut h, &id, a), "Stopped");
+            assert_eq!(ended_of(&mut h, &id, b), "Stopped");
+            for run in [a, b] {
+                wait_gone(&dev, &format!("{}.js", run.0));
+                if let Some(pid) = lines(&dev, &format!("inject-pid-{}", run.0)).first() {
+                    wait_dead(pid);
+                }
+            }
+            let stops = lines(&dev, "run-stops");
+            assert!(stops.contains(&a.0.to_string()) && stops.contains(&b.0.to_string()));
+
+            // The device stopping ends them too.
+            let (mut h, id, dev) = frida_device(|_| {});
+            let sha = save_script(&mut h, "probe", "1;");
+            let run = script_started(&mut h, &id, PKG, "probe", &sha, true);
+            let pid = child_pid(&dev, run);
+            h.send(Command::StopDevice(id.clone()));
+            assert_eq!(ended_of(&mut h, &id, run), "The device stopped");
+            wait_gone(&dev, &format!("{}.js", run.0));
+            wait_dead(&pid);
         }
     }
 }

@@ -150,6 +150,9 @@ pub enum Command {
     Frida(crate::FridaCommand),
     /// A workspace command (see [`crate::WorkspaceCommand`]).
     Workspace(crate::WorkspaceCommand),
+    /// A command of the user's Frida script store (see
+    /// [`crate::ScriptCommand`]).
+    Scripts(crate::ScriptCommand),
     /// An APK workbench command (see [`crate::WorkbenchCommand`]).
     Workbench(crate::WorkbenchCommand),
     /// A Settings command for the host backups of edited device files;
@@ -364,6 +367,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Intruder(cmd) => crate::intruder::handle(core, cmd),
         Command::Frida(cmd) => crate::frida::handle(core, cmd),
         Command::Workspace(cmd) => crate::workspace::handle(core, cmd),
+        Command::Scripts(cmd) => crate::scripts::handle(core, cmd),
         Command::Workbench(cmd) => crate::workbench::handle(core, cmd),
         Command::FileBackups(cmd) => crate::filebackup::handle(core, cmd),
         // Handled by the command loop.

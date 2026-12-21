@@ -18,9 +18,10 @@
 
 mod runs;
 
+pub(crate) use runs::run_output;
 pub use runs::{
-    COULDNT_START as RUN_COULDNT_START, HOST_LINES_PER_SECOND, MAX_RUNS_PER_DEVICE, RunKind,
-    RunState, RunUpdate, RunView,
+    COULDNT_START as RUN_COULDNT_START, HOST_LINES_PER_SECOND, MAX_OUTPUT_LINES,
+    MAX_RUNS_PER_DEVICE, OutputLine, RunKind, RunState, RunUpdate, RunView, SCRIPT_FAILED,
 };
 
 use crate::state::{SharedCore, uerr};
@@ -117,6 +118,21 @@ pub enum FridaCommand {
         device: String,
         run: RunId,
     },
+    /// Runs the user's saved script `script` in `package` as root, after
+    /// the user's consent to its text (decision 4): `sha256` is the hash
+    /// of the text the consent dialog showed, and the run is refused when
+    /// the saved file no longer has it. With `spawn` the app is
+    /// force-stopped and spawned; otherwise Frida attaches to its running
+    /// process. `also`: bypass parts packed in before the script. Never
+    /// replaces another run of the app (Research devices only).
+    RunScript {
+        device: String,
+        package: String,
+        script: String,
+        sha256: String,
+        spawn: bool,
+        also: Vec<aemu_frida::BypassPart>,
+    },
 }
 
 impl FridaCommand {
@@ -126,6 +142,7 @@ impl FridaCommand {
             | FridaCommand::AcceptAndInstall { device }
             | FridaCommand::Unpin { device, .. }
             | FridaCommand::Bypass { device, .. }
+            | FridaCommand::RunScript { device, .. }
             | FridaCommand::Trace { device, .. }
             | FridaCommand::StopRun { device, .. } => device,
             FridaCommand::StartServer(d)
@@ -340,6 +357,26 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
             } => runs::trace(&c, &device, package, presets, spawn)
                 .await
                 .map(|_| ()),
+            FridaCommand::RunScript {
+                device,
+                package,
+                script,
+                sha256,
+                spawn,
+                also,
+            } => runs::run_script(
+                &c,
+                &device,
+                package,
+                runs::ScriptRequest {
+                    name: script,
+                    sha256,
+                    spawn,
+                    also,
+                },
+            )
+            .await
+            .map(|_| ()),
         };
         if let Err(e) = result {
             c.device_error(&device, e);

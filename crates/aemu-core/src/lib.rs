@@ -41,6 +41,7 @@ mod media;
 mod proxy;
 mod repeater;
 mod rules;
+mod scripts;
 mod secrets;
 mod settings;
 mod state;
@@ -95,6 +96,8 @@ pub use aemu_certs::{
     TrustStore,
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
+/// Where a line of a custom script's output came from (from `aemu-frida`).
+pub use aemu_frida::OutputKind;
 /// Frida's device side as the UI sees it (from `aemu-frida`).
 pub use aemu_frida::{
     BypassPart, InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent,
@@ -177,8 +180,8 @@ pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
     FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
-    MAX_RUNS_PER_DEVICE, RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView,
-    SERVER_ACCESS_COPIED, SecretText,
+    MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OutputLine, RUN_COULDNT_START, RunKind,
+    RunState as FridaRunState, RunUpdate, RunView, SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText,
 };
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
@@ -231,6 +234,10 @@ pub use repeater::{
     WAIT_BETWEEN_SENDS, curl_parts, parse_target,
 };
 pub use rules::{MAX_RULE_TEST_TEXT, MatchReplaceSettings, RuleTestResult, RulesCommand};
+pub use scripts::{
+    MAX_SCRIPT_BYTES, MAX_SCRIPTS, ScriptCommand, ScriptInfo, ScriptSource, ScriptStore,
+    ScriptStoreError, valid_store_name,
+};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, InterceptSettings, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS,
@@ -686,6 +693,19 @@ pub enum Event {
         run: RunId,
         update: RunUpdate,
     },
+    /// The user's saved Frida scripts, by name (after `ScriptCommand::List`
+    /// and every change).
+    Scripts(Vec<ScriptInfo>),
+    /// Script `name`'s text as saved, and its SHA-256 (after
+    /// `ScriptCommand::Load`). `Debug` shows the text's length only.
+    ScriptText {
+        name: String,
+        text: ScriptSource,
+        sha256: String,
+    },
+    /// The name `ScriptCommand::Create` or `Import` gave the new script
+    /// (`Event::Scripts` follows).
+    ScriptCreated(String),
     /// Every workspace (at start and after every change).
     Workspaces(Vec<WorkspaceSummary>),
     /// Workspace `id`'s notes as saved (after `WorkspaceCommand::SetNotes`);
@@ -972,6 +992,17 @@ impl CoreHandle {
     /// `RunUpdate::Trace` events). Their text is untrusted: plain text only.
     pub fn traces(&self) -> Arc<TraceStore> {
         Arc::clone(&self.traces)
+    }
+
+    /// Custom script run `run`'s kept output on device `device`, oldest
+    /// first: at most `MAX_OUTPUT_LINES` (empty for an unknown run, or once
+    /// the core is gone). Pull it after `RunUpdate::Output` events; its
+    /// text is untrusted: plain text only.
+    pub fn run_output(&self, device: &str, run: RunId) -> Vec<OutputLine> {
+        match self.core.upgrade() {
+            Some(core) => frida::run_output(&core, device, run),
+            None => Vec::new(),
+        }
     }
 
     /// Counts what a device has that the workspace open on it doesn't

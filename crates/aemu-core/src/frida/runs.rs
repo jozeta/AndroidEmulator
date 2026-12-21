@@ -18,6 +18,16 @@
 //! stops, restarts or goes away, or the app quits. A stop kills the run's
 //! process on the device (its pid file, asked again once when it names
 //! another process right after a start) and always the local adb child.
+//!
+//! A custom script run (M6 decisions 4–6) packs the user's saved script,
+//! read again and checked against the SHA-256 the consent dialog showed,
+//! with one [`RunNonce`] made for the run; the nonce lives only in the
+//! packed script and the run's [`Pump`], which reads every line with
+//! `parse_script_line` and it. Its output (console lines, sends that are no
+//! event of ours, errors) is kept per run, the last [`MAX_OUTPUT_LINES`],
+//! and sent in batches like trace events; it is never logged and never
+//! saved. Its first error before the runner's `ready` ends the run as
+//! "[`SCRIPT_FAILED`]: …", and `aemu-fi` is stopped then.
 
 use super::{
     SCRIPT_TIMEOUT, STOP_TIMEOUT, emit_view, ensure_on_device, forget_server, installed, script,
@@ -28,11 +38,13 @@ use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
 use aemu_adb::LineStream;
 use aemu_frida::{
-    BypassPart, DEVICE_ROOT, InjectLine, InjectTarget, Preset, RunId, ScriptEvent, StopOutcome,
-    TraceEvent, inject_args, inject_refusal, parse_inject_line, parse_run_file, parse_stop,
-    run_secure_args, run_stop_args, run_unlink_args,
+    BypassPart, DEVICE_ROOT, InjectLine, InjectTarget, OutputKind, Preset, RunId, RunNonce,
+    ScriptEvent, ScriptLine, StopOutcome, TraceEvent, inject_args, inject_refusal,
+    parse_inject_line, parse_run_file, parse_script_line, parse_stop, run_secure_args,
+    run_stop_args, run_unlink_args,
 };
 use aemu_sdk::{FridaTool, UserError};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -75,6 +87,32 @@ const END_DEVICE_STOPPED: &str = "The device stopped";
 pub const COULDNT_START: &str = "Frida couldn't start";
 /// Longest reason after [`COULDNT_START`] in an end text, in bytes.
 const END_REASON_MAX: usize = 1024;
+/// How the end text of a custom script run whose script threw before it
+/// was ready begins ("The script failed: <error>").
+pub const SCRIPT_FAILED: &str = "The script failed";
+/// Output lines kept per custom script run (the oldest go first).
+pub const MAX_OUTPUT_LINES: usize = 2_000;
+
+/// One line of a custom script run's output: plain text of at most 4 KiB.
+/// `Debug` shows its length only (a script's output can hold anything the
+/// app holds); it is never logged and never saved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutputLine {
+    /// When the host read it, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+    pub kind: OutputKind,
+    pub text: String,
+}
+
+impl std::fmt::Debug for OutputLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputLine")
+            .field("at_ms", &self.at_ms)
+            .field("kind", &self.kind)
+            .field("text_len", &self.text.len())
+            .finish()
+    }
+}
 
 /// What a run injects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,8 +157,8 @@ fn chosen_parts(parts: &[BypassPart]) -> Vec<BypassPart> {
 pub enum RunState {
     Starting,
     Running,
-    /// Ended: "Stopped", "The app closed", "Frida couldn't start: <error>"
-    /// or "The device stopped".
+    /// Ended: "Stopped", "The app closed", "Frida couldn't start: <error>",
+    /// "The script failed: <error>" or "The device stopped".
     Ended(String),
 }
 
@@ -146,8 +184,13 @@ pub enum RunUpdate {
     /// The run's dropped events and lines so far (a total, not a step).
     Dropped(u64),
     /// A script error after the first event: plain, capped, at most one a
-    /// second (all are counted in `RunView::errors`).
+    /// second (all are counted in `RunView::errors`). Bypass and trace runs
+    /// only: a custom script's errors are its output.
     ScriptError(String),
+    /// A custom script run's new output lines, at most 500 per update and
+    /// one update per 100 ms (the run keeps the last [`MAX_OUTPUT_LINES`]:
+    /// `CoreHandle::run_output`).
+    Output(Vec<OutputLine>),
 }
 
 /// One injection run, as the UI shows it.
@@ -183,8 +226,12 @@ pub struct RunView {
     /// Lines cut at adb's line limit that looked like script output (also
     /// counted in `dropped`).
     pub too_long: u64,
-    /// Script errors after the script's first event (a hook that threw).
+    /// Script errors after the script's first event (a hook that threw);
+    /// in a custom script run, every error line of its output.
     pub errors: u64,
+    /// A custom script run's output lines so far (the run keeps the last
+    /// [`MAX_OUTPUT_LINES`] of them).
+    pub output_lines: u64,
 }
 
 /// Why a run ends, as its task learns it.
@@ -203,6 +250,8 @@ pub(super) struct RunEntry {
     /// Tells the run's task to end; taken when it is told. Dropped (the
     /// device's entry went away): the device stopped.
     stop: Option<oneshot::Sender<End>>,
+    /// A custom script run's last [`MAX_OUTPUT_LINES`] output lines.
+    output: VecDeque<OutputLine>,
 }
 
 impl RunEntry {
@@ -228,6 +277,8 @@ enum Outcome {
     Exited,
     /// Frida reported an error before the script sent anything.
     Failed(String),
+    /// A custom script threw before its runner sent `ready` (decision 5).
+    ScriptFailed(String),
 }
 
 impl Outcome {
@@ -238,19 +289,28 @@ impl Outcome {
             Outcome::Gone => END_DEVICE_STOPPED.to_owned(),
             Outcome::Exited => END_APP_CLOSED.to_owned(),
             Outcome::Failed(why) => couldnt_start(why),
+            Outcome::ScriptFailed(why) => ended_because(SCRIPT_FAILED, why),
         }
     }
 
     /// The device side is ours to stop before the child is killed (an exit
     /// hook stops it itself, and a device that went away can't be asked).
     fn stops_device(&self) -> bool {
-        matches!(self, Outcome::User | Outcome::Exited | Outcome::Failed(_))
+        matches!(
+            self,
+            Outcome::User | Outcome::Exited | Outcome::Failed(_) | Outcome::ScriptFailed(_)
+        )
     }
 }
 
 fn couldnt_start(why: &str) -> String {
+    ended_because(COULDNT_START, why)
+}
+
+/// "<start>: <first line of why>", plain and cut.
+fn ended_because(start: &str, why: &str) -> String {
     let plain = aemu_adb::sanitize_line(why.lines().next().unwrap_or_default(), false);
-    format!("{COULDNT_START}: {}", cut_bytes(&plain, END_REASON_MAX))
+    format!("{start}: {}", cut_bytes(&plain, END_REASON_MAX))
 }
 
 fn emit_update(core: &SharedCore, device: &str, run: RunId, update: RunUpdate) {
@@ -441,10 +501,35 @@ fn reserve(
             dropped: 0,
             too_long: 0,
             errors: 0,
+            output_lines: 0,
         },
         stop: Some(tx),
+        output: VecDeque::new(),
     });
     Ok((run, rx, d.generation))
+}
+
+/// Run `run`'s kept output on `device`, oldest first (empty for an unknown
+/// run).
+pub(crate) fn run_output(core: &SharedCore, device: &str, run: RunId) -> Vec<OutputLine> {
+    core.frida
+        .devices()
+        .get(device)
+        .and_then(|d| d.runs.iter().find(|r| r.view.run == run))
+        .map(|r| r.output.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Adds `batch` to `entry`'s kept output, the oldest lines going past
+/// [`MAX_OUTPUT_LINES`].
+fn keep_output(entry: &mut RunEntry, batch: &[OutputLine]) {
+    let skip = batch.len().saturating_sub(MAX_OUTPUT_LINES);
+    for line in batch.iter().skip(skip) {
+        if entry.output.len() >= MAX_OUTPUT_LINES {
+            entry.output.pop_front();
+        }
+        entry.output.push_back(line.clone());
+    }
 }
 
 /// The active run of `package` on `device` that unpins (Unpin alone or in
@@ -561,7 +646,7 @@ pub(crate) async fn bypass(
         RunUpdate::State(RunState::Starting),
     );
     emit_view(core, device).await;
-    spawn_reserved(core, device, &t, reserved, package, script).await
+    spawn_reserved(core, device, &t, reserved, package, Packed::ours(script)).await
 }
 
 /// Records API calls of `package` with the trace presets `presets`
@@ -586,10 +671,113 @@ pub(crate) async fn trace(
             "",
         ));
     }
-    let script = aemu_frida::trace_bundle(&presets);
+    let script = Packed::ours(aemu_frida::trace_bundle(&presets));
     let kind = RunKind::Trace(presets);
     let t = crate::tools::target(core, device).await?;
     if !spawn {
+        let pid = app_pid(&t, &package).await?;
+        return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
+    }
+    check_installed(&t, &package).await?;
+    let reserved = reserve(core, device, &package, kind, false)?;
+    emit_update(
+        core,
+        device,
+        reserved.0,
+        RunUpdate::State(RunState::Starting),
+    );
+    emit_view(core, device).await;
+    spawn_reserved(core, device, &t, reserved, package, script).await
+}
+
+/// What a run pushes: the packed script, and for a custom script run the
+/// run's own nonce (made once, kept only here and then in the run's
+/// [`Pump`]).
+pub(crate) struct Packed {
+    js: String,
+    nonce: Option<RunNonce>,
+}
+
+impl Packed {
+    /// One of our own scripts (a bypass or a trace): read with
+    /// `parse_inject_line`.
+    fn ours(js: String) -> Packed {
+        Packed { js, nonce: None }
+    }
+}
+
+/// What the user asked to run (`FridaCommand::RunScript`): the saved
+/// script `name`, the SHA-256 of the text they confirmed, spawn or attach,
+/// and the bypass parts packed in before it.
+pub(crate) struct ScriptRequest {
+    pub(crate) name: String,
+    pub(crate) sha256: String,
+    pub(crate) spawn: bool,
+    pub(crate) also: Vec<BypassPart>,
+}
+
+/// Runs the user's saved script in `package` (decisions 4–6): the saved
+/// file is read again and must have the SHA-256 the user confirmed; it is
+/// packed with a new nonce of its own and `also`'s bypass parts. With
+/// `spawn` the installed app is force-stopped and spawned (reserved first:
+/// a refusal never touches the app); otherwise Frida attaches to its
+/// running process. Never replaces another run of the app, and counts as
+/// one of the device's runs. Research devices only.
+pub(crate) async fn run_script(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+    req: ScriptRequest,
+) -> Result<RunId, UserError> {
+    supported(core, device)?;
+    check_package(&package)?;
+    if !crate::scripts::valid_store_name(&req.name) {
+        return Err(uerr(
+            "Not a valid script name",
+            "Choose the script in the list again.",
+            "",
+        ));
+    }
+    let dir = core.paths.scripts.clone();
+    let name = req.name.clone();
+    let read = tokio::task::spawn_blocking(move || crate::scripts::read_for_run(&dir, &name))
+        .await
+        .map_err(|_| uerr("Couldn't read the script", "Try again.", ""))?;
+    let (source, sha256) = match read {
+        Ok(read) => read,
+        Err(crate::ScriptStoreError::NotFound) => {
+            return Err(uerr(
+                "That script doesn't exist",
+                "Save it first, then run it again.",
+                "",
+            ));
+        }
+        Err(e) => return Err(uerr("Couldn't read the script", e.to_string(), "")),
+    };
+    // The text the user confirmed (decision 4), compared without case.
+    if !sha256.eq_ignore_ascii_case(req.sha256.trim()) {
+        return Err(uerr(
+            "The script changed after you confirmed it",
+            "Review it and run it again.",
+            "",
+        ));
+    }
+    // One nonce per run: a failure refuses the run, never runs without one.
+    let nonce = RunNonce::new_random()
+        .map_err(|_| uerr("Couldn't prepare the script", "Try again.", ""))?;
+    let also = chosen_parts(&req.also);
+    let js = aemu_frida::script_bundle(&req.name, &source, &also, &nonce)
+        .map_err(|e| uerr("Couldn't prepare the script", e.to_string(), ""))?;
+    let script = Packed {
+        js,
+        nonce: Some(nonce),
+    };
+    let kind = RunKind::Script {
+        name: req.name,
+        also,
+    };
+    let t = crate::tools::target(core, device).await?;
+    if !req.spawn {
         let pid = app_pid(&t, &package).await?;
         return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
     }
@@ -659,7 +847,7 @@ async fn spawn_reserved(
     t: &Target,
     reserved: Reserved,
     package: String,
-    script: String,
+    script: Packed,
 ) -> Result<RunId, UserError> {
     let (run, mut stop_rx, generation) = reserved;
     let deadline = Instant::now() + REPLACE_WAIT;
@@ -737,7 +925,7 @@ pub(crate) async fn start_run(
     device: &str,
     package: String,
     target: InjectTarget,
-    script: String,
+    script: Packed,
     kind: RunKind,
 ) -> Result<RunId, UserError> {
     supported(core, device)?;
@@ -755,9 +943,11 @@ async fn start_reserved(
     run: RunId,
     mut stop_rx: oneshot::Receiver<End>,
     target: InjectTarget,
-    script: String,
+    script: Packed,
 ) -> Result<RunId, UserError> {
-    let prepared = prepare(core, device, run, &target, &script, &mut stop_rx).await;
+    let Packed { js, nonce } = script;
+    let prepared = prepare(core, device, run, &target, &js, &mut stop_rx).await;
+    drop(js);
     match prepared {
         Ok(Prepared::Started { t, stream, restart }) => {
             let mut trace = None;
@@ -776,7 +966,10 @@ async fn start_reserved(
             emit_update(core, device, run, RunUpdate::State(RunState::Running));
             emit_view(core, device).await;
             let (c, d) = (core.clone(), device.to_owned());
-            tokio::spawn(async move { run_task(c, d, run, t, stream, stop_rx, restart).await });
+            let pump = Pump::new(nonce);
+            tokio::spawn(
+                async move { run_task(c, d, run, t, stream, stop_rx, restart, pump).await },
+            );
             Ok(run)
         }
         Ok(Prepared::Ended(outcome, t)) => {
@@ -1054,17 +1247,29 @@ struct Pump {
     error_sent: Option<Instant>,
     /// Something of the run's totals changed since the last flush.
     dirty: bool,
-    /// The script has sent an event (it runs).
+    /// The script has sent an event (it runs); in a custom script run, the
+    /// runner's `ready` (the script was evaluated without a throw).
     seen_event: bool,
     /// The last plain line before the script sent anything, made plain and
     /// cut: frida-inject prints why it couldn't start (spawn, attach,
     /// script load) as plain text on stderr and exits.
     last_log: Option<String>,
+    /// A custom script run's nonce: its lines are read with
+    /// `parse_script_line` (`None`: our own scripts, `parse_inject_line`).
+    /// Never shown, logged or put into an event.
+    nonce: Option<RunNonce>,
+    /// Output lines not sent yet (at most [`BATCH_MAX`]).
+    output: Vec<OutputLine>,
+    /// Output lines so far.
+    output_lines: u64,
 }
 
 impl Pump {
-    fn new() -> Pump {
+    fn new(nonce: Option<RunNonce>) -> Pump {
         Pump {
+            nonce,
+            output: Vec::new(),
+            output_lines: 0,
             window_start: None,
             in_window: 0,
             batch: Vec::new(),
@@ -1120,9 +1325,18 @@ impl Pump {
             self.too_long = self.too_long.saturating_add(1);
             self.drop_some(1);
             if !self.seen_event && line.contains(r#""type":"error""#) {
-                return Some(Outcome::Failed(ERROR_TOO_LONG.to_owned()));
+                let why = ERROR_TOO_LONG.to_owned();
+                return Some(if self.nonce.is_some() {
+                    Outcome::ScriptFailed(why)
+                } else {
+                    Outcome::Failed(why)
+                });
             }
             return None;
+        }
+        if let Some(nonce) = &self.nonce {
+            let parsed = parse_script_line(line, nonce);
+            return self.script_line(core, device, run, line, parsed);
         }
         match parse_inject_line(line) {
             InjectLine::Event(event) => {
@@ -1146,6 +1360,75 @@ impl Pump {
                 None
             }
         }
+    }
+
+    /// One line of a custom script run (decision 5): `ready` and the bypass
+    /// parts' reports and hits as in a bypass run, anything else output.
+    /// The first error before `ready` ends the run.
+    fn script_line(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+        raw: &str,
+        parsed: ScriptLine,
+    ) -> Option<Outcome> {
+        match parsed {
+            ScriptLine::Ready => self.seen_event = true,
+            ScriptLine::Dropped(n) => self.drop_some(n),
+            ScriptLine::Hooks {
+                part,
+                hooked,
+                missing,
+            } => self.event(
+                core,
+                device,
+                run,
+                ScriptEvent::HooksReady {
+                    part,
+                    hooked,
+                    missing,
+                },
+            ),
+            ScriptLine::Hit { what, host } => {
+                self.event(core, device, run, ScriptEvent::Hit { what, host });
+            }
+            ScriptLine::Output {
+                kind: OutputKind::Error,
+                text,
+            } => {
+                self.errors = self.errors.saturating_add(1);
+                let ends = !self.seen_event;
+                let why = ends.then(|| text.clone());
+                self.output(OutputKind::Error, text);
+                if let Some(why) = why {
+                    return Some(Outcome::ScriptFailed(why));
+                }
+            }
+            ScriptLine::Output { kind, text } => {
+                // frida-inject's own text (not JSON: the runner sends the
+                // script's console lines as events) says why a run that
+                // never got ready couldn't start.
+                if !self.seen_event && !raw.starts_with('{') && !text.trim().is_empty() {
+                    self.last_log = Some(cut_bytes(&text, aemu_frida::ERROR_MAX_BYTES).to_owned());
+                }
+                self.output(kind, text);
+            }
+        }
+        None
+    }
+
+    /// Adds one output line to the batch (past [`BATCH_MAX`] it is dropped
+    /// and counted).
+    fn output(&mut self, kind: OutputKind, text: String) {
+        if self.output.len() >= BATCH_MAX {
+            self.drop_some(1);
+            return;
+        }
+        let at_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        self.output.push(OutputLine { at_ms, kind, text });
+        self.output_lines = self.output_lines.saturating_add(1);
+        self.dirty = true;
     }
 
     /// How a run whose output ended goes: Frida couldn't start it when the
@@ -1225,6 +1508,16 @@ impl Pump {
     /// Sends the batch and a changed drop count, and keeps the totals in the
     /// run's view.
     fn flush(&mut self, core: &SharedCore, device: &str, run: RunId) {
+        if !self.output.is_empty() {
+            // Kept first, so a pull after the update finds the lines.
+            let batch = std::mem::take(&mut self.output);
+            let total = self.output_lines;
+            with_run(core, device, run, |r| {
+                keep_output(r, &batch);
+                r.view.output_lines = total;
+            });
+            emit_update(core, device, run, RunUpdate::Output(batch));
+        }
         if !self.batch.is_empty() {
             let batch = std::mem::take(&mut self.batch);
             core.traces.push(device, run, &batch);
@@ -1239,12 +1532,14 @@ impl Pump {
             self.dirty = false;
             let (events, hits, dropped) = (self.events, self.hits, self.dropped);
             let (too_long, errors) = (self.too_long, self.errors);
+            let output_lines = self.output_lines;
             with_run(core, device, run, |r| {
                 r.view.events = events;
                 r.view.hits = hits;
                 r.view.dropped = dropped;
                 r.view.too_long = too_long;
                 r.view.errors = errors;
+                r.view.output_lines = output_lines;
             });
         }
     }
@@ -1293,7 +1588,9 @@ async fn drain_tail(
 
 /// Reads one run's output until it ends, then stops what is ours to stop:
 /// the device side (unless an exit hook does that, or the device is gone)
-/// and always the local adb child.
+/// and always the local adb child. `pump` reads the lines (a custom script
+/// run's holds its nonce).
+#[allow(clippy::too_many_arguments)]
 async fn run_task(
     core: SharedCore,
     device: String,
@@ -1302,8 +1599,8 @@ async fn run_task(
     mut stream: LineStream,
     mut stop_rx: oneshot::Receiver<End>,
     mut restart: bool,
+    mut pump: Pump,
 ) {
-    let mut pump = Pump::new();
     let mut tick = tokio::time::interval(BATCH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let outcome = loop {
@@ -1394,6 +1691,7 @@ mod tests {
             dropped: 0,
             too_long: 0,
             errors: 0,
+            output_lines: 0,
         }
     }
 
@@ -1412,6 +1710,7 @@ mod tests {
             .push(RunEntry {
                 view: v,
                 stop: Some(tx),
+                output: VecDeque::new(),
             });
         rx
     }
@@ -1547,6 +1846,93 @@ mod tests {
             }
             .unpins()
         );
+    }
+
+    /// A core whose events are kept.
+    fn core_rx() -> (
+        tempfile::TempDir,
+        SharedCore,
+        std::sync::mpsc::Receiver<Event>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        ensure_private_dir(&paths.tmp).unwrap();
+        let (core, events) = crate::test_core(paths);
+        (dir, core, events)
+    }
+
+    #[tokio::test]
+    async fn output_kept_last_2000_and_batched() {
+        assert_eq!(MAX_OUTPUT_LINES, 2000);
+        let (_dir, core, events) = core_rx();
+        let _rx = add_run(
+            &core,
+            PKG,
+            RunKind::Script {
+                name: "probe".into(),
+                also: Vec::new(),
+            },
+        );
+        let run = core.frida.devices().get(DEV).unwrap().runs[0].view.run;
+        let nonce = aemu_frida::RunNonce::new_random().unwrap();
+        let mut pump = Pump::new(Some(nonce.clone()));
+        let ready = format!(
+            r#"{{"type":"send","payload":{{"aemu":1,"kind":"ready","nonce":"{}"}}}}"#,
+            nonce.expose()
+        );
+        assert!(pump.line(&core, DEV, run, &ready).is_none());
+        // 2 500 lines, 500 a "second" (each flush is one batch).
+        for chunk in 0..5 {
+            pump.window_start = None;
+            for n in 0..500 {
+                let line = format!("line {}", chunk * 500 + n);
+                assert!(pump.line(&core, DEV, run, &line).is_none());
+            }
+            pump.flush(&core, DEV, run);
+        }
+        let out = run_output(&core, DEV, run);
+        assert_eq!(out.len(), MAX_OUTPUT_LINES);
+        assert_eq!(out[0].text, "line 500");
+        assert_eq!(out[MAX_OUTPUT_LINES - 1].text, "line 2499");
+        assert!(
+            out.iter()
+                .all(|l| l.kind == aemu_frida::OutputKind::Console)
+        );
+        let v = core.frida.devices().get(DEV).unwrap().runs[0].view.clone();
+        assert_eq!((v.output_lines, v.dropped), (2500, 0));
+        // Each batch is one update of at most 500 lines.
+        let batches: Vec<usize> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::FridaRun {
+                    update: RunUpdate::Output(lines),
+                    ..
+                } => Some(lines.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(batches, [500; 5]);
+        // A batch is full at 500: lines past it before the next flush are
+        // dropped and counted.
+        pump.window_start = None;
+        for n in 0..500 {
+            pump.line(&core, DEV, run, &format!("again {n}"));
+        }
+        pump.window_start = None;
+        for n in 0..10 {
+            pump.line(&core, DEV, run, &format!("over {n}"));
+        }
+        pump.flush(&core, DEV, run);
+        let v = core.frida.devices().get(DEV).unwrap().runs[0].view.clone();
+        assert_eq!((v.output_lines, v.dropped), (3000, 10));
+        let out = run_output(&core, DEV, run);
+        assert_eq!(out.len(), MAX_OUTPUT_LINES);
+        assert_eq!(out[MAX_OUTPUT_LINES - 1].text, "again 499");
+        // A line's Debug shows its length only.
+        assert!(!format!("{:?}", out[0]).contains("again"));
+        // An unknown run has no output.
+        assert!(run_output(&core, DEV, RunId(7)).is_empty());
+        assert!(run_output(&core, "other", run).is_empty());
     }
 
     #[tokio::test]

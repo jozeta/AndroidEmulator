@@ -752,6 +752,8 @@ impl ViewState {
             Event::WorkspaceNotice(text) => self.push_message(Message::info(text)),
             // No workbench window yet: nothing asks, so nothing to show.
             Event::Workbench { .. } => {}
+            // No Scripts section yet (Task 21): nothing asks.
+            Event::Scripts(_) | Event::ScriptText { .. } | Event::ScriptCreated(_) => {}
             // The Settings backups row.
             Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
             Event::WorkspaceClosed { device } => {

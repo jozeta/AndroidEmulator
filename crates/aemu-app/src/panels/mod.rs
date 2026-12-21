@@ -4783,6 +4783,7 @@ mod tests {
                 dropped: 0,
                 too_long: 0,
                 errors: 0,
+                output_lines: 0,
             }
         }
 

@@ -429,6 +429,10 @@ impl FridaTab {
             }
             RunUpdate::Dropped(total) => r.dropped = r.dropped.max(total),
             RunUpdate::ScriptError(_) => r.errors = r.errors.saturating_add(1),
+            // The run's Output panel (Task 21) pulls the lines themselves.
+            RunUpdate::Output(lines) => {
+                r.output_lines = r.output_lines.saturating_add(lines.len() as u64);
+            }
         }
         self.relist();
     }
@@ -1387,6 +1391,7 @@ mod tests {
             dropped: 0,
             too_long: 0,
             errors: 0,
+            output_lines: 0,
         }
     }
 

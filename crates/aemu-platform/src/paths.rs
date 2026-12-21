@@ -38,6 +38,9 @@ pub struct AppPaths {
     /// Host backups of edited device files (owner-only; never under
     /// `workspaces`, so never in a workspace export).
     pub backups: PathBuf,
+    /// The user's own Frida scripts, `s-<name>.js` each (owner-only, as
+    /// `backups`).
+    pub scripts: PathBuf,
 }
 
 impl AppPaths {
@@ -55,6 +58,7 @@ impl AppPaths {
             keys: root.join("keys"),
             workspaces: root.join("workspaces"),
             backups: root.join("backups"),
+            scripts: root.join("scripts"),
             root,
         }
     }
@@ -75,9 +79,9 @@ impl AppPaths {
     }
 
     /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces`,
-    /// `keys` and `backups` are made owner-only (0700 on Unix; on Windows `keys` and
-    /// `backups` get the protected owner-only DACL, the rest rely on the user
-    /// profile's permissions).
+    /// `keys`, `backups` and `scripts` are made owner-only (0700 on Unix; on Windows
+    /// `keys`, `backups` and `scripts` get the protected owner-only DACL, the rest
+    /// rely on the user profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
             &self.root,
@@ -94,6 +98,7 @@ impl AppPaths {
         }
         crate::keystore::prepare_key_dir(&self.keys)?;
         crate::ensure_owner_only_dir(&self.backups)?;
+        crate::ensure_owner_only_dir(&self.scripts)?;
         Ok(())
     }
 }
@@ -174,7 +179,42 @@ mod tests {
         assert_eq!(p.keys, root.join("keys"));
         assert_eq!(p.workspaces, root.join("workspaces"));
         assert_eq!(p.backups, root.join("backups"));
+        assert_eq!(p.scripts, root.join("scripts"));
         assert_eq!(p.root, root);
+    }
+
+    /// The user's Frida scripts are owner-only: a 0700 folder (on Windows
+    /// the protected owner-only DACL), also when it existed wider.
+    #[test]
+    fn scripts_dir_is_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = AppPaths::from_root(tmp.path().join("new-root"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&p.scripts).unwrap();
+            std::fs::set_permissions(&p.scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p.ensure_dirs().unwrap();
+        assert!(p.scripts.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p.scripts).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            /// `FILE_FLAG_BACKUP_SEMANTICS`: needed to open a folder.
+            const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(BACKUP_SEMANTICS)
+                .open(&p.scripts)
+                .unwrap();
+            assert!(crate::keystore::winacl::owner_only_file(&dir).unwrap());
+        }
     }
 
     #[test]
