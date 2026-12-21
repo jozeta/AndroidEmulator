@@ -190,7 +190,9 @@ screenshots of the new views yet.
   on Research devices with its reason (one paste runs as one user); Download the items and Upload them
   instead. Play Store devices are unchanged.
 - Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
-  Leftover staging folders are now removed only after an hour untouched.
+  Leftover staging folders are now removed only after an hour untouched, and a staging that runs
+  long (a database restore sent in many pieces) touches its folders after each piece and part, so
+  one still in use is never taken for a leftover.
 - Fixed: Frida output and traffic exports saved on Windows are now owner-only (a protected access
   list with only you), as on macOS. Saving Frida output under a new name now also works on drives
   without hard links (FAT, exFAT), still never replacing an existing file.

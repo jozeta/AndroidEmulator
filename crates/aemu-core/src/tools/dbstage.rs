@@ -8,7 +8,10 @@
 //!   [`EXEC_IN_CAP`] (4 MiB) chunks into the app's own `cache/`, the first
 //!   with [`STAGE_SCRIPT`] and the rest appended with [`APPEND_SCRIPT`],
 //!   since the shell's `/data/local/tmp` can't be read by the app's user.
-//!   Either way the staged file's SHA-256 on the device must equal the host
+//!   Each appended chunk touches its folder and the other live ones (a
+//!   restore's earlier parts), and a restore touches its staged parts'
+//!   folders after each part ([`touch_staging`]), so the sweeps' hour-old
+//!   rule never takes a folder still in use. Either way the staged file's SHA-256 on the device must equal the host
 //!   file's, hashed here in 1 MiB reads; `exec-in` and `push` prove nothing.
 //!   The folder is removed on every way out but success, and then by the
 //!   caller ([`Staged::remove`], or the guard when it is dropped).
@@ -44,8 +47,17 @@ use std::path::Path;
 use tokio::io::AsyncReadExt;
 
 /// Appends stdin to the staging copy `$1` (run through `exec-in` for every
-/// chunk after the first).
-pub(crate) const APPEND_SCRIPT: &str = r#"umask 077; cat >> "$1""#;
+/// chunk after the first), then touches its folder and the other live
+/// staging folders `$2`... (never making one): appending changes only the
+/// file, and a sweep removes a folder untouched for an hour, so a staging
+/// that runs long keeps every folder it still needs fresh. It runs as the
+/// folders' owner (`run-as`).
+pub(crate) const APPEND_SCRIPT: &str =
+    r#"umask 077; cat >> "$1" || exit; d=${1%/*}; shift; touch -c -- "$d" "$@""#;
+/// Touches the staging folders `$2`... (never making one), then prints the
+/// marker `$1`: run as their owner between a restore's parts, so a folder
+/// still in use never looks like an hour-old leftover to a sweep.
+pub(crate) const TOUCH_SCRIPT: &str = r#"m=$1; shift; touch -c -- "$@"; printf %s "$m""#;
 
 /// The SHA-256 of the file at `path` (lower-case hex), read in 1 MiB
 /// pieces.
@@ -86,6 +98,27 @@ impl Staged {
     pub(crate) async fn remove(self) {
         self.staging.remove().await;
     }
+
+    /// The staging folder.
+    pub(crate) fn dir(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
+/// Touches the staging folders `dirs` on the device as `access` (their
+/// owner; see [`TOUCH_SCRIPT`]). A failure is only logged: the sweep's age
+/// rule is a second line, and every write checks its staged file anyway.
+pub(crate) async fn touch_staging(t: &Target, access: &DataAccess, dirs: &[&str]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let marker = fresh_marker();
+    let mut words = vec!["sh", "-c", TOUCH_SCRIPT, "sh", marker.as_str()];
+    words.extend_from_slice(dirs);
+    match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(_) => {}
+        _ => tracing::info!("the live staging folders couldn't be touched"),
+    }
 }
 
 /// Whether `dir` is a staging folder for `access`: `aemu-edit-<16 hex>`
@@ -108,8 +141,9 @@ fn staging_dir_ok(access: &DataAccess, dir: &str) -> bool {
 /// Stages the host file `local` as `<dir>/<name>` on the device (decision
 /// 11): `dir` is made new (`mkdir` fails on an existing name), the file is
 /// sent (`adb push` as root or the shell user, else `exec-in` in 4 MiB
-/// chunks through `run-as`), and its SHA-256 there must equal the host
-/// file's. A file over [`DB_COPY_CAP`] (256 MiB) is refused before anything
+/// chunks through `run-as`; each appended chunk touches `dir` and the
+/// other live staging folders in `fresh`, see [`APPEND_SCRIPT`]), and its
+/// SHA-256 there must equal the host file's. A file over [`DB_COPY_CAP`] (256 MiB) is refused before anything
 /// reaches the device. On any failure the folder is removed and the error is a short
 /// plain text; on success the folder is the returned [`Staged`]'s to remove.
 pub(crate) async fn stage_file(
@@ -118,6 +152,7 @@ pub(crate) async fn stage_file(
     local: &Path,
     dir: &str,
     name: &str,
+    fresh: &[&str],
 ) -> Result<Staged, String> {
     let name_ok = !name.is_empty() && name != "." && name != ".." && !name.contains('/');
     let staged = format!("{dir}/{name}");
@@ -139,7 +174,7 @@ pub(crate) async fn stage_file(
     };
     // Armed before the folder is made: a lost answer still removes it.
     let staging = Staging::new(t, access, dir);
-    match send(t, access, local, dir, &staged, &want).await {
+    match send(t, access, local, dir, &staged, &want, fresh).await {
         Ok(()) => Ok(Staged {
             path: staged,
             sha256: want,
@@ -161,6 +196,7 @@ async fn send(
     dir: &str,
     staged: &str,
     want: &str,
+    fresh: &[&str],
 ) -> Result<(), String> {
     let marker = fresh_marker();
     let words = ["sh", "-c", MKDIR_SCRIPT, "sh", dir, marker.as_str()];
@@ -180,7 +216,7 @@ async fn send(
             .await
             .map_err(|e| format!("The copy couldn't be sent to the device: {e}"))?,
         DataAccess::RunAs(_) | DataAccess::ShellUser => {
-            send_chunks(t, access, local, staged).await?
+            send_chunks(t, access, local, staged, fresh).await?
         }
     }
     // `push` and `exec-in` prove nothing: this is the only proof the bytes
@@ -196,13 +232,14 @@ async fn send(
 
 /// Sends `local` to `staged` through `exec-in` as `access`, in chunks of
 /// at most [`EXEC_IN_CAP`] bytes: the first (also for an empty file) with
-/// [`STAGE_SCRIPT`], the rest with [`APPEND_SCRIPT`]. One chunk is held at
-/// a time.
+/// [`STAGE_SCRIPT`], the rest with [`APPEND_SCRIPT`] (which touches the
+/// staging folder and the folders in `fresh`). One chunk is held at a time.
 async fn send_chunks(
     t: &Target,
     access: &DataAccess,
     local: &Path,
     staged: &str,
+    fresh: &[&str],
 ) -> Result<(), String> {
     let read_failed = |e: io::Error| format!("The file to send couldn't be read: {}", e.kind());
     let mut file = tokio::fs::File::open(local).await.map_err(read_failed)?;
@@ -222,8 +259,12 @@ async fn send_chunks(
         if filled == 0 && !first {
             return Ok(());
         }
-        let script = if first { STAGE_SCRIPT } else { APPEND_SCRIPT };
-        let argv = access.wrap(&["sh", "-c", script, "sh", staged]);
+        let mut words = vec!["sh", "-c", STAGE_SCRIPT, "sh", staged];
+        if !first {
+            words = vec!["sh", "-c", APPEND_SCRIPT, "sh", staged];
+            words.extend_from_slice(fresh);
+        }
+        let argv = access.wrap(&words);
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         let bytes = chunk.get(..filled).unwrap_or_default();
         t.adb
@@ -460,7 +501,7 @@ mod tests {
         let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
         let access = DataAccess::Root;
         let (staging, _) = staging_dir(&access);
-        let staged = stage_file(&t, &access, &local, &staging, "f")
+        let staged = stage_file(&t, &access, &local, &staging, "f", &[])
             .await
             .unwrap();
         assert_eq!(staged.path(), format!("{staging}/f"));
@@ -495,7 +536,7 @@ mod tests {
         let access = DataAccess::RunAs("com.x".to_owned());
         let (staging, _) = staging_dir(&access);
         assert!(staging.starts_with("/data/data/com.x/cache/aemu-edit-"));
-        let staged = stage_file(&t, &access, &local, &staging, "f")
+        let staged = stage_file(&t, &access, &local, &staging, "f", &[])
             .await
             .unwrap();
         assert_eq!(staged.path(), format!("{staging}/f"));
@@ -524,6 +565,128 @@ mod tests {
         staged.remove().await;
     }
 
+    /// Each appended chunk names the staging folders still in use (a
+    /// restore's earlier parts) after its own file, so the device touches
+    /// them all as their owner (`run-as`).
+    #[tokio::test]
+    async fn every_appended_chunk_keeps_the_live_staging_folders_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 9 * MIB);
+        let rules = stage_rules(dir.path(), "");
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::PlayStore);
+        let access = DataAccess::RunAs("com.x".to_owned());
+        let (staging, _) = staging_dir(&access);
+        let (earlier, _) = staging_dir(&access);
+        let staged = stage_file(&t, &access, &local, &staging, "f", &[&earlier])
+            .await
+            .unwrap();
+        let c = calls(&log);
+        let appends: Vec<&String> = c
+            .iter()
+            .filter(|x| x.contains("exec-in") && x.contains(APPEND_SCRIPT))
+            .collect();
+        assert_eq!(appends.len(), 2, "{c:?}");
+        for x in appends {
+            assert!(
+                x.ends_with(&format!("'{staging}/f' '{earlier}'")),
+                "the own file, then the earlier folder: {x}"
+            );
+            assert!(x.contains("'run-as' 'com.x'"), "as the owner: {x}");
+        }
+        staged.remove().await;
+    }
+
+    /// Runs `script` locally under sh with `args` and `stdin`; its stdout.
+    fn sh_in(script: &str, args: &[&str], stdin: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Ages `dir`: its modification time `minutes` ago.
+    fn age(dir: &Path, minutes: u64) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    fn minutes_old(dir: &Path) -> u64 {
+        let m = std::fs::metadata(dir).unwrap().modified().unwrap();
+        m.elapsed().unwrap_or_default().as_secs() / 60
+    }
+
+    /// A staging that runs past an hour (final re-review (c)): appending a
+    /// chunk changes only the file, so the folder's age once grew from its
+    /// first chunk. Each append now touches its folder and the other live
+    /// folders it names; the sweep leaves them alone and still removes a
+    /// real leftover.
+    #[test]
+    fn a_long_chunked_staging_keeps_a_fresh_mtime_and_survives_the_sweep() {
+        use super::super::save::CACHE_SWEEP_SCRIPT;
+        let cache = tempfile::tempdir().unwrap();
+        let mk = |name: &str| {
+            let d = cache.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("f"), b"first chunk").unwrap();
+            d
+        };
+        let live = mk("aemu-edit-00000000000000a1");
+        let earlier = mk("aemu-edit-00000000000000b2");
+        let leftover = mk("aemu-edit-00000000000000c3");
+        // Two hours into a slow restore.
+        for d in [&live, &earlier, &leftover] {
+            age(d, 120);
+        }
+        let f = live.join("f");
+        sh_in(
+            APPEND_SCRIPT,
+            &[f.to_str().unwrap(), earlier.to_str().unwrap()],
+            b" and more",
+        );
+        assert_eq!(std::fs::read(&f).unwrap(), b"first chunk and more");
+        assert_eq!(minutes_old(&live), 0, "the folder was touched");
+        assert_eq!(minutes_old(&earlier), 0, "the earlier part's too");
+        assert_eq!(
+            sh_in(
+                CACHE_SWEEP_SCRIPT,
+                &[cache.path().to_str().unwrap(), "MK"],
+                b""
+            ),
+            "MK"
+        );
+        assert!(live.join("f").exists() && earlier.join("f").exists());
+        assert!(!leftover.exists(), "a real leftover still goes");
+        // A touch never makes a folder that isn't there.
+        let gone = cache.path().join("aemu-edit-00000000000000d4");
+        sh_in(
+            APPEND_SCRIPT,
+            &[f.to_str().unwrap(), gone.to_str().unwrap()],
+            b"!",
+        );
+        assert!(!gone.exists());
+        // The touch between parts names every live folder.
+        age(&live, 120);
+        age(&earlier, 120);
+        let out = sh_in(
+            TOUCH_SCRIPT,
+            &["MK", live.to_str().unwrap(), earlier.to_str().unwrap()],
+            b"",
+        );
+        assert_eq!(out, "MK");
+        assert_eq!(minutes_old(&live), 0);
+        assert_eq!(minutes_old(&earlier), 0);
+    }
+
     #[tokio::test]
     async fn an_empty_file_is_staged_by_one_exec_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -532,7 +695,7 @@ mod tests {
         let (t, log) = target_with(dir.path(), &rules, DeviceKind::PlayStore);
         let access = DataAccess::RunAs("com.x".to_owned());
         let (staging, _) = staging_dir(&access);
-        let staged = stage_file(&t, &access, &local, &staging, "f")
+        let staged = stage_file(&t, &access, &local, &staging, "f", &[])
             .await
             .unwrap();
         let c = calls(&log);
@@ -553,7 +716,7 @@ mod tests {
             let rules = stage_rules(dir.path(), &"0".repeat(64));
             let (t, log) = target_with(dir.path(), &rules, kind);
             let (staging, _) = staging_dir(&access);
-            let e = stage_file(&t, &access, &local, &staging, "f")
+            let e = stage_file(&t, &access, &local, &staging, "f", &[])
                 .await
                 .map(|s| s.path().to_owned())
                 .unwrap_err();
@@ -586,7 +749,7 @@ mod tests {
         let task = tokio::spawn({
             let (access, local, staging) = (access.clone(), local.clone(), staging.clone());
             async move {
-                stage_file(&t, &access, &local, &staging, "f")
+                stage_file(&t, &access, &local, &staging, "f", &[])
                     .await
                     .map(|s| s.path().to_owned())
             }
@@ -635,7 +798,7 @@ mod tests {
             ("relative", "f"),
         ] {
             assert!(
-                stage_file(&t, &DataAccess::Root, &local, folder, name)
+                stage_file(&t, &DataAccess::Root, &local, folder, name, &[])
                     .await
                     .is_err()
             );
@@ -659,7 +822,7 @@ mod tests {
         );
         let access = DataAccess::Root;
         let (staging, _) = staging_dir(&access);
-        let e = stage_file(&t, &access, &local, &staging, "f")
+        let e = stage_file(&t, &access, &local, &staging, "f", &[])
             .await
             .map(|s| s.path().to_owned())
             .unwrap_err();

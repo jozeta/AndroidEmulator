@@ -147,6 +147,8 @@ fn kinds(log: &Path) -> Vec<&'static str> {
                 "stop"
             } else if c.contains("\npush\n") {
                 "push"
+            } else if c.contains("touch -c") {
+                "touch"
             } else if c.contains("sha256sum") {
                 "sha"
             } else if c.contains("rm -rf") {
@@ -469,8 +471,8 @@ async fn failure_after_wal_removed_restores_main_and_wal_verified() {
     assert_eq!(
         &k[w + 1..],
         [
-            "rm", "stop", "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "write",
-            "create", "rm", "rm", "hashes"
+            "rm", "stop", "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "touch",
+            "write", "create", "rm", "rm", "hashes"
         ]
     );
     assert_eq!(s.device("a.db").unwrap(), OLD);
@@ -1284,10 +1286,26 @@ async fn restore_backs_up_current_then_writes_every_part() {
         s.kinds(),
         [
             "owner", "stop", "running", "resolve", "hashes", "backup", "running", "stop",
-            "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "write", "create", "rm",
-            "rm", "hashes"
+            "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "touch", "write", "create",
+            "rm", "rm", "hashes"
         ]
     );
+    // Staging the second part, the first part's folder was touched again
+    // (as its owner): a long restore never leaves a live folder an hour
+    // old for a sweep.
+    let log = std::fs::read_to_string(&s.log).unwrap();
+    let calls: Vec<&str> = log.split("-P\n5137\n").collect();
+    let first = calls
+        .iter()
+        .find(|c| c.contains("mkdir") && c.contains("aemu-edit-"))
+        .and_then(|c| {
+            c.find("/data/local/tmp/aemu-edit-")
+                .map(|at| &c[at..at + 42])
+        })
+        .unwrap()
+        .to_owned();
+    let touch = calls.iter().find(|c| c.contains("touch -c")).unwrap();
+    assert!(touch.contains(&first), "{touch}");
     // The main file through the in-place script, the -wal made again.
     let log = std::fs::read_to_string(&s.log).unwrap();
     let calls: Vec<&str> = log.split("-P\n5137\n").collect();

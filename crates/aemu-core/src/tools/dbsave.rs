@@ -54,7 +54,7 @@ use super::dbowner::{
     DbHashes, DbOwner, app_uid, check_owner, db_edit_block, db_owner, resolve_owned,
     running_or_error, stop_owner,
 };
-use super::dbstage::{DbSource, Staged, backup_database, sha256_file, stage_file};
+use super::dbstage::{DbSource, Staged, backup_database, sha256_file, stage_file, touch_staging};
 use super::fileread::BadFacts;
 use super::files::{bad_path, name_for_text};
 use super::save::{
@@ -818,8 +818,16 @@ pub(crate) async fn write_parts(
     ordered.sort_by_key(|(p, _, _)| DbPart::ALL.iter().position(|q| q == p));
     for (part, file, sha) in ordered {
         let (dir, _) = staging_dir(access);
-        match stage_file(t, access, file, &dir, "f").await {
-            Ok(s) if s.sha256() == sha => staged.push((*part, s)),
+        // The parts staged before stay fresh while this one is sent, and
+        // are touched again once it is there: a long restore never leaves
+        // a live folder an hour old for a sweep.
+        let earlier: Vec<String> = staged.iter().map(|(_, s)| s.dir().to_owned()).collect();
+        let earlier: Vec<&str> = earlier.iter().map(String::as_str).collect();
+        match stage_file(t, access, file, &dir, "f", &earlier).await {
+            Ok(s) if s.sha256() == sha => {
+                touch_staging(t, access, &earlier).await;
+                staged.push((*part, s));
+            }
             Ok(s) => {
                 s.remove().await;
                 remove_staged(staged.into_iter().map(|(_, s)| s).collect()).await;
@@ -1055,7 +1063,7 @@ pub(crate) async fn save_database_on(
     }
     sweep_cache(t, &access).await;
     let (dir, _) = staging_dir(&access);
-    let staged = match stage_file(t, &access, &snap.file, &dir, "f").await {
+    let staged = match stage_file(t, &access, &snap.file, &dir, "f", &[]).await {
         Ok(s) => s,
         Err(details) => {
             return a.refused(

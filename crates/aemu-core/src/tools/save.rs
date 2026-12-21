@@ -18,7 +18,8 @@
 //! itself is dropped); leftovers in `/data/local/tmp` are swept before the
 //! first save after each device-up (see [`Sweeps`]), an app's in its
 //! `cache/` before that app's next save, both only once untouched for an
-//! hour, so a sweep never removes a live save's folder.
+//! hour; a live staging keeps its folders fresh (see
+//! [`CACHE_SWEEP_SCRIPT`]), so a sweep never removes a live save's folder.
 //!
 //! Every device command is one quoted line through `device_argv`, with each
 //! path its own argument. Device output is hostile: only a marker, a code
@@ -164,8 +165,11 @@ pub(crate) const RM_SCRIPT: &str = r#"rm -rf -- "$1"; printf %s "$2""#;
 /// Removes an app's leftover staging folders in its cache folder `$1`
 /// (`run-as`), then prints the marker `$2`. Only a folder untouched for
 /// over an hour (`-mmin +60`) goes: two saves of one app may run at once
-/// (the write slot is per file), and a live save's folder is never that old
-/// (every save step has a time limit of at most 240 s).
+/// (the write slot is per file). A live save's folder is kept fresh: it is
+/// made, and its file written, within one step's time limit (at most
+/// 240 s); a staging in chunks touches its folder (and the restore's other
+/// live folders) after each chunk, and a restore touches its staged parts'
+/// folders after each part (`dbstage::APPEND_SCRIPT`, `touch_staging`).
 pub(crate) const CACHE_SWEEP_SCRIPT: &str = r#"for d in "$1"/aemu-edit-*; do
 [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
 done; printf %s "$2""#;
