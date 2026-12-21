@@ -1,0 +1,966 @@
+//! Tests of the database save (`dbsave.rs`): a fake device for the whole
+//! save, and host runs of the device scripts.
+#![allow(clippy::indexing_slicing)]
+
+use super::*;
+use crate::filebackup::BackupStore;
+use crate::sha256_hex;
+use crate::tools::dbcopy::{CopyRef, EditOrigin};
+use aemu_adb::Adb;
+use aemu_avd::DeviceKind;
+use aemu_testkit::scripts::{AdbRule, scripted_adb};
+use std::path::{Path, PathBuf};
+
+const DEVICE: &str = "Phone";
+const REMOTE: &str = "/data/data/com.x/databases/a.db";
+const OLD: &[u8] = b"SQLite format 3\0old";
+const NEW: &[u8] = b"SQLite format 3\0new contents";
+const WAL: &[u8] = b"wal frames";
+const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Prints argument `k` places from the end (0: the last) into `$v`.
+fn arg(v: &str, k: usize) -> String {
+    format!(r#"eval "{v}=\${{$(($# - {k}))}}""#)
+}
+
+/// Pops the first line of `file` into `$v` (`dflt` when empty or absent).
+fn pop(v: &str, file: &str, dflt: &str) -> String {
+    format!(
+        r#"{v}={dflt}; if [ -s '{file}' ]; then {v}=$(head -n 1 '{file}'); tail -n +2 '{file}' > '{file}.t'; mv '{file}.t' '{file}'; fi"#
+    )
+}
+
+/// The fake device, its state in `d`:
+/// - `dev/a.db`, `dev/a.db-wal`, `dev/a.db-journal` the device's files
+///   (`<name>.link` makes one a link);
+/// - `running`: the running check's answers in order (then `stopped`);
+/// - `codes`: the write's codes in order (then `0`); `0` writes the staged
+///   file and removes the companions, `0bad` writes something else, `72`
+///   cuts the file;
+/// - `bad-stage`: the numbers of the staging hash checks that answer a
+///   wrong hash;
+/// - `staged/<hex>`: what each push sent.
+fn rules(d: &Path) -> Vec<AdbRule> {
+    let d = d.display();
+    let dev = format!("{d}/dev");
+    vec![
+        AdbRule::ok("*\"no 79\"*", "").then(&format!(
+            r#"{m}; {s}; k=${{s#*aemu-edit-}}; k=${{k%/f}}; {c}
+case $c in
+0) cp '{d}/staged/'"$k" '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
+0bad) printf garbage > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal'; c=0;;
+72) printf cut > '{dev}/a.db'; rm -f '{dev}/a.db-wal' '{dev}/a.db-journal';;
+esac
+printf '%s %s' "$c" "$m""#,
+            m = arg("m", 2),
+            s = arg("s", 4),
+            c = pop("c", &format!("{d}/codes"), "0"),
+        )),
+        AdbRule::ok("*\"no 80\"*", "").then(&format!(
+            r#"{m}; {s}; {p}; k=${{s#*aemu-edit-}}; k=${{k%/f}}
+cp '{d}/staged/'"$k" '{dev}/'"${{p##*/}}"; printf '0 %s' "$m""#,
+            m = arg("m", 2),
+            s = arg("s", 4),
+            p = arg("p", 5),
+        )),
+        AdbRule::ok("*\"for s in main wal journal\"*", "").then(&format!(
+            r#"{m}
+for f in a.db a.db-wal a.db-journal; do
+case $f in a.db) s=main;; a.db-wal) s=wal;; *) s=journal;; esac
+if [ -e '{dev}/'"$f.link" ]; then r=link
+elif [ -f '{dev}/'"$f" ]; then r=$(shasum -a 256 '{dev}/'"$f" | cut -d' ' -f1)
+else r=absent; fi
+printf '%s %s\n' "$s" "$r"
+done
+printf %s "$m""#,
+            m = arg("m", 0)
+        )),
+        AdbRule::ok("*\"'sh' '-c' 'if cd -P\"*", "").then(&format!(
+            r#"{f}; {ok}; {miss}
+if [ -f '{dev}/'"$f" ]; then cat '{dev}/'"$f"; printf %s "$ok"; else printf %s "$miss"; fi"#,
+            f = arg("f", 5),
+            ok = arg("ok", 3),
+            miss = arg("miss", 1),
+        )),
+        AdbRule::ok("*\"'sh' '-c' 'cd -P\"*", "").then(&format!(
+            r#"{m}; printf 'D\n10123\n/data/data/com.x/databases%s' "$m""#,
+            m = arg("m", 0)
+        )),
+        AdbRule::ok("*\"'set -f;\"*", "").then(&format!(
+            r#"{m}; {r}; printf '%s\n%s' "$r" "$m""#,
+            m = arg("m", 0),
+            r = pop("r", &format!("{d}/running"), "stopped"),
+        )),
+        AdbRule::ok(
+            "*exec-out*\"'dumpsys' 'package' 'com.x'\"*",
+            "Packages:\n  Package [com.x] (abc):\n    userId=10123\n    pkgFlags=[ HAS_CODE ]\n",
+        ),
+        AdbRule::ok("*\"'am' 'force-stop'\"*", ""),
+        AdbRule::ok("*\" push \"*", "").then(&format!(
+            r#"{l}; {r}; k=${{r#*aemu-edit-}}; k=${{k%/f}}; mkdir -p '{d}/staged'; cp "$l" '{d}/staged/'"$k""#,
+            l = arg("l", 1),
+            r = arg("r", 0),
+        )),
+        AdbRule::ok("*sha256sum*", "").then(&format!(
+            r#"{m}; {p}; k=${{p#*aemu-edit-}}; k=${{k%/f}}
+n=$(( $(cat '{d}/stage-n' 2>/dev/null || echo 0) + 1 )); echo $n > '{d}/stage-n'
+if grep -qx "$n" '{d}/bad-stage' 2>/dev/null; then h={ZEROS}; else h=$(shasum -a 256 '{d}/staged/'"$k" | cut -d' ' -f1); fi
+printf '%s  %s\n%s' "$h" "$p" "$m""#,
+            m = arg("m", 0),
+            p = arg("p", 1),
+        )),
+        AdbRule::ok("*\"rm -rf\"*", "").then(&format!(r#"{}; printf %s "$m""#, arg("m", 0))),
+        AdbRule::ok("*mkdir*", "").then(&format!(r#"{}; printf %s "$m""#, arg("m", 0))),
+    ]
+}
+
+/// The device calls in order, by what each runs.
+fn kinds(log: &Path) -> Vec<&'static str> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.split("-P\n5137\n")
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            if c.contains("no 79") {
+                "write"
+            } else if c.contains("no 80") {
+                "create"
+            } else if c.contains("for s in main wal journal") {
+                "hashes"
+            } else if c.contains("if cd -P") {
+                "backup"
+            } else if c.contains("cd -P") {
+                "resolve"
+            } else if c.contains("set -f;") {
+                "running"
+            } else if c.contains("dumpsys") {
+                "owner"
+            } else if c.contains("force-stop") {
+                "stop"
+            } else if c.contains("\npush\n") {
+                "push"
+            } else if c.contains("sha256sum") {
+                "sha"
+            } else if c.contains("rm -rf") {
+                "rm"
+            } else if c.contains("mkdir") {
+                "mkdir"
+            } else {
+                "other"
+            }
+        })
+        .collect()
+}
+
+/// One fake device with an edit copy of `REMOTE` on this computer.
+struct Setup {
+    _tmp: tempfile::TempDir,
+    d: PathBuf,
+    t: Target,
+    log: PathBuf,
+    store: BackupStore,
+    copy: CopyRef,
+}
+
+impl Setup {
+    /// The device holds `main` and, when given, a `-wal`; the edit copy's
+    /// working file holds `NEW`, its baseline `OLD`.
+    fn new(main: &[u8], wal: Option<&[u8]>) -> Setup {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(d.join("dev")).unwrap();
+        std::fs::write(d.join("dev/a.db"), main).unwrap();
+        if let Some(w) = wal {
+            std::fs::write(d.join("dev/a.db-wal"), w).unwrap();
+        }
+        let (bin, log) = scripted_adb(&d, &rules(&d));
+        let t = Target {
+            adb: Adb::new(bin, 5137, vec![]),
+            serial: "emulator-5554".into(),
+            kind: DeviceKind::Research,
+            root: true,
+            generation: 0,
+            progress: Default::default(),
+        };
+        let dir = d.join("tmp/db-0123456789abcdef");
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::create_dir_all(dir.join("base")).unwrap();
+        std::fs::write(dir.join("work/a.db"), NEW).unwrap();
+        std::fs::write(dir.join("base/a.db"), OLD).unwrap();
+        if let Some(w) = wal {
+            std::fs::write(dir.join("base/a.db-wal"), w).unwrap();
+        }
+        let copy = CopyRef {
+            dir: dir.clone(),
+            file: dir.join("work/a.db"),
+            edit: Some(EditOrigin {
+                remote: REMOTE.to_owned(),
+                owner: DbOwner {
+                    package: "com.x".into(),
+                    user: 0,
+                },
+            }),
+        };
+        let store = BackupStore::new(d.join("backups"));
+        Setup {
+            _tmp: tmp,
+            d,
+            t,
+            log,
+            store,
+            copy,
+        }
+    }
+
+    fn set(&self, file: &str, text: &str) {
+        std::fs::write(self.d.join(file), text).unwrap();
+    }
+
+    fn device(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.d.join("dev").join(name)).ok()
+    }
+
+    fn kinds(&self) -> Vec<&'static str> {
+        kinds(&self.log)
+    }
+
+    fn request(&self, baseline: DbHashes) -> DbSaveRequest {
+        DbSaveRequest {
+            path: REMOTE.to_owned(),
+            local: self.copy.file.clone(),
+            baseline,
+            overwrite_changed: false,
+            pinned: vec![],
+            request: 7,
+        }
+    }
+
+    async fn save(&self, req: DbSaveRequest) -> ToolUpdate {
+        let copies = [self.copy.clone()];
+        save_database_on(&self.t, &self.store, DEVICE, req, &copies, plenty).await
+    }
+}
+
+fn plenty(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+fn base(main: &[u8], wal: Option<&[u8]>) -> DbHashes {
+    DbHashes {
+        main: sha256_hex(main),
+        wal: wal.map(sha256_hex),
+        journal: None,
+    }
+}
+
+fn failed(u: &ToolUpdate) -> (&UserError, &DbSaveOutcome) {
+    match u {
+        ToolUpdate::DatabaseSaveFailed {
+            path,
+            request,
+            error,
+            outcome,
+        } => {
+            assert_eq!(path, REMOTE);
+            assert_eq!(*request, 7);
+            (error, outcome)
+        }
+        other => panic!("expected DatabaseSaveFailed, got {other:?}"),
+    }
+}
+
+fn saved(u: &ToolUpdate) -> (&DbHashes, &crate::filebackup::BackupInfo) {
+    match u {
+        ToolUpdate::DatabaseSaved {
+            path,
+            request,
+            baseline,
+            backup,
+            ..
+        } => {
+            assert_eq!(path, REMOTE);
+            assert_eq!(*request, 7);
+            (baseline, backup)
+        }
+        other => panic!("expected DatabaseSaved, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn save_order_is_stop_compare_backup_stage_check_write_verify() {
+    let s = Setup::new(OLD, None);
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (baseline, backup) = saved(&u);
+    assert_eq!(baseline, &base(NEW, None));
+    assert_eq!(
+        s.kinds(),
+        [
+            "owner", "stop", "running", "resolve", "hashes", "backup", "mkdir", "push", "sha",
+            "running", "write", "rm", "hashes"
+        ]
+    );
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    // The backup is what the device held, and it is bound to the compare.
+    let parts = s.store.read_database(DEVICE, &backup.id).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(std::fs::read(&parts[0].1).unwrap(), OLD);
+    // The write names the resolved path, the package and the app's uid.
+    let log = std::fs::read_to_string(&s.log).unwrap();
+    let write = log
+        .split("-P\n5137\n")
+        .find(|c| c.contains("no 79"))
+        .unwrap();
+    assert!(
+        write.contains("'/data/data/com.x/databases/a.db'"),
+        "{write}"
+    );
+    assert!(write.contains("'com.x' '10123'"), "{write}");
+}
+
+#[tokio::test]
+async fn app_started_again_is_stopped_once_more() {
+    let s = Setup::new(OLD, None);
+    s.set("running", "stopped\nrunning\nstopped\n");
+    let u = s.save(s.request(base(OLD, None))).await;
+    saved(&u);
+    let k = s.kinds();
+    assert_eq!(k.iter().filter(|k| **k == "stop").count(), 2, "{k:?}");
+    let second = k.iter().rposition(|k| *k == "stop").unwrap();
+    assert!(second < k.iter().position(|k| *k == "write").unwrap());
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+}
+
+#[tokio::test]
+async fn app_that_keeps_running_refuses_and_writes_nothing() {
+    let s = Setup::new(OLD, None);
+    s.set("running", "stopped\nrunning\nrunning\n");
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (e, outcome) = failed(&u);
+    assert!(
+        e.title.contains("started again; nothing was written"),
+        "{e:?}"
+    );
+    assert_eq!(e.title, "com.x started again; nothing was written");
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    let k = s.kinds();
+    assert!(!k.contains(&"write"), "{k:?}");
+    assert_eq!(k.last(), Some(&"rm"), "the staging folder goes: {k:?}");
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn a_changed_wal_is_a_conflict_naming_it() {
+    let s = Setup::new(OLD, Some(b"other frames"));
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    match &u {
+        ToolUpdate::DatabaseConflict {
+            path,
+            request,
+            changed,
+        } => {
+            assert_eq!(path, REMOTE);
+            assert_eq!(*request, 7);
+            assert_eq!(changed, &[DbPart::Wal]);
+        }
+        other => panic!("expected DatabaseConflict, got {other:?}"),
+    }
+    let k = s.kinds();
+    assert!(!k.contains(&"backup") && !k.contains(&"write"), "{k:?}");
+    assert!(s.store.list(DEVICE, REMOTE).is_empty());
+    // A `-journal` that appeared is a change too.
+    let s = Setup::new(OLD, None);
+    std::fs::write(s.d.join("dev/a.db-journal"), b"j").unwrap();
+    match s.save(s.request(base(OLD, None))).await {
+        ToolUpdate::DatabaseConflict { changed, .. } => assert_eq!(changed, [DbPart::Journal]),
+        other => panic!("expected DatabaseConflict, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn overwrite_anyway_skips_the_compare_and_backs_up() {
+    let s = Setup::new(b"changed by the app", Some(b"other frames"));
+    let mut req = s.request(base(OLD, None));
+    req.overwrite_changed = true;
+    let u = s.save(req).await;
+    let (_, backup) = saved(&u);
+    let parts = s.store.read_database(DEVICE, &backup.id).unwrap();
+    let parts: Vec<(DbPart, Vec<u8>)> = parts
+        .iter()
+        .map(|(p, f, _)| (*p, std::fs::read(f).unwrap()))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (DbPart::Main, b"changed by the app".to_vec()),
+            (DbPart::Wal, b"other frames".to_vec())
+        ]
+    );
+    assert_eq!(s.device("a.db").unwrap(), NEW);
+    assert!(s.device("a.db-wal").is_none());
+}
+
+#[tokio::test]
+async fn a_wal_that_became_a_link_refuses_even_with_overwrite() {
+    let s = Setup::new(OLD, Some(WAL));
+    std::fs::write(s.d.join("dev/a.db-wal.link"), b"").unwrap();
+    let mut req = s.request(base(OLD, Some(WAL)));
+    req.overwrite_changed = true;
+    let u = s.save(req).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert!(e.next_step.contains("-wal"), "{e:?}");
+    let k = s.kinds();
+    assert!(!k.contains(&"backup") && !k.contains(&"write"), "{k:?}");
+    assert!(s.store.list(DEVICE, REMOTE).is_empty());
+}
+
+#[tokio::test]
+async fn failure_after_wal_removed_restores_main_and_wal_verified() {
+    let s = Setup::new(OLD, Some(WAL));
+    s.set("codes", "72\n");
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(e.next_step, RESTORED_CHECKED);
+    assert_eq!(
+        RESTORED_CHECKED,
+        "The save failed, so the backup was written back and checked."
+    );
+    // The restore staged the backup's main file and `-wal`, wrote the main
+    // file, made the `-wal` again and checked every part.
+    let k = s.kinds();
+    let w = k.iter().position(|k| *k == "write").unwrap();
+    assert_eq!(
+        &k[w + 1..],
+        [
+            "rm", "stop", "running", "mkdir", "push", "sha", "mkdir", "push", "sha", "write",
+            "create", "rm", "rm", "hashes"
+        ]
+    );
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+    assert_eq!(s.device("a.db-wal").unwrap(), WAL);
+    assert!(s.device("a.db-journal").is_none());
+}
+
+#[tokio::test]
+async fn a_failed_auto_restore_says_so() {
+    let s = Setup::new(OLD, Some(WAL));
+    s.set("codes", "72\n");
+    // The save's own staging is check 1; the restore's main file is 2.
+    s.set("bad-stage", "2\n");
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::RestoreFailed);
+    assert_eq!(e.next_step, RESTORE_FAILED);
+    assert_eq!(
+        RESTORE_FAILED,
+        "The save failed and the backup couldn't be written back. It is kept on this computer: use Restore… to try again."
+    );
+    // The backup is still there to restore by hand.
+    assert_eq!(s.store.list(DEVICE, REMOTE).len(), 1);
+    assert_eq!(
+        RESTORED_UNCHECKED,
+        "The save failed. The backup was written back but couldn't be checked; open the database again to see what it holds."
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_result_hash_restores_the_backup() {
+    let s = Setup::new(OLD, None);
+    s.set("codes", "0bad\n");
+    let u = s.save(s.request(base(OLD, None))).await;
+    let (_, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Restored { verified: true });
+    assert_eq!(s.device("a.db").unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn write_codes_that_wrote_nothing_are_untouched() {
+    for code in ["70", "71", "73", "74", "75", "76", "77", "78", "79"] {
+        let s = Setup::new(OLD, None);
+        s.set("codes", &format!("{code}\n"));
+        let u = s.save(s.request(base(OLD, None))).await;
+        let (_, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched, "{code}");
+        let k = s.kinds();
+        assert_eq!(k.iter().filter(|k| **k == "write").count(), 1, "{code}");
+        assert_eq!(k.last(), Some(&"rm"), "{code}: {k:?}");
+    }
+}
+
+#[tokio::test]
+async fn saving_makes_the_copy_the_new_baseline() {
+    let s = Setup::new(OLD, Some(WAL));
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (baseline, _) = saved(&u);
+    assert_eq!(baseline.wal, None);
+    assert_eq!(baseline.journal, None);
+    assert_eq!(baseline.main, sha256_hex(NEW));
+    let dir = &s.copy.dir;
+    assert_eq!(std::fs::read(dir.join("base/a.db")).unwrap(), NEW);
+    assert_eq!(
+        std::fs::read(dir.join("base/a.db")).unwrap(),
+        std::fs::read(dir.join("work/a.db")).unwrap()
+    );
+    assert!(!dir.join("base/a.db-wal").exists());
+    // Nothing temporary is left in the copy's folder.
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["base", "work"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("base/a.db"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn a_local_path_outside_the_edit_copies_is_refused() {
+    let s = Setup::new(OLD, None);
+    let browse_dir = s.d.join("tmp/db-fedcba9876543210");
+    std::fs::create_dir_all(&browse_dir).unwrap();
+    std::fs::write(browse_dir.join("a.db"), NEW).unwrap();
+    let browse = CopyRef {
+        dir: browse_dir.clone(),
+        file: browse_dir.join("a.db"),
+        edit: None,
+    };
+    let copies = [s.copy.clone(), browse];
+    for local in [
+        PathBuf::from("/tmp/x.db"),
+        s.copy.dir.join("base/a.db"),
+        browse_dir.join("a.db"),
+    ] {
+        let mut req = s.request(base(OLD, None));
+        req.local = local.clone();
+        let u = save_database_on(&s.t, &s.store, DEVICE, req, &copies, plenty).await;
+        let (_, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched, "{local:?}");
+    }
+    // The edit copy of another device file isn't this one's.
+    let mut req = s.request(base(OLD, None));
+    req.path = "/data/data/com.x/databases/b.db".into();
+    let u = save_database_on(&s.t, &s.store, DEVICE, req, &copies, plenty).await;
+    assert!(matches!(
+        u,
+        ToolUpdate::DatabaseSaveFailed {
+            outcome: DbSaveOutcome::Untouched,
+            ..
+        }
+    ));
+    assert!(s.kinds().is_empty(), "nothing reached the device");
+}
+
+#[tokio::test]
+async fn a_wal_beside_the_copy_asks_for_a_check_first() {
+    for suffix in ["-wal", "-journal"] {
+        let s = Setup::new(OLD, None);
+        std::fs::write(s.copy.dir.join(format!("work/a.db{suffix}")), b"x").unwrap();
+        let u = s.save(s.request(base(OLD, None))).await;
+        let (e, outcome) = failed(&u);
+        assert_eq!(*outcome, DbSaveOutcome::Untouched);
+        assert_eq!(e.next_step, CHECK_AGAIN);
+        assert_eq!(CHECK_AGAIN, "Check the database again, then save.");
+        assert!(s.kinds().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_backup_that_does_not_fit_refuses_the_save() {
+    let mut s = Setup::new(&[b'm'; 200], None);
+    s.store = BackupStore::with_limits(s.d.join("backups"), 200, 100);
+    let u = s.save(s.request(base(&[b'm'; 200], None))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::Untouched);
+    assert_eq!(e.next_step, crate::filebackup::BACKUP_TOO_BIG);
+    let k = s.kinds();
+    assert!(!k.contains(&"push") && !k.contains(&"write"), "{k:?}");
+}
+
+#[test]
+fn texts_name_the_app() {
+    assert_eq!(saved_text("com.x"), "Saved. com.x was not restarted.");
+    assert_eq!(DbSaveOutcome::Untouched.text(), None);
+    assert_eq!(
+        DbSaveOutcome::Restored { verified: true }.text(),
+        Some(RESTORED_CHECKED)
+    );
+    assert_eq!(
+        DbSaveOutcome::Restored { verified: false }.text(),
+        Some(RESTORED_UNCHECKED)
+    );
+    assert_eq!(DbSaveOutcome::RestoreFailed.text(), Some(RESTORE_FAILED));
+}
+
+#[test]
+fn debug_of_save_request_shows_lengths() {
+    let req = DbSaveRequest {
+        path: "/data/data/com.secret/databases/a.db".into(),
+        local: PathBuf::from("/Users/someone/secret/work/a.db"),
+        baseline: base(OLD, None),
+        overwrite_changed: false,
+        pinned: vec!["/data/data/com.secret/x".into()],
+        request: 3,
+    };
+    let text = format!("{req:?}");
+    assert!(!text.contains("secret"), "{text}");
+    assert!(text.contains("path_len"), "{text}");
+}
+
+// ---- The device scripts on the host ----
+
+/// Stand-ins for the device tools: `stat -c %u` and `id -u` print
+/// `$FAKE_UID`, `ps -A -o NAME=` prints `$FAKE_PS` (one name a line),
+/// `pidof` prints `$FAKE_PIDOF`; `su` drops its uid and runs the rest.
+fn tools() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stub = |name: &str, body: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stub(
+        "stat",
+        r#"case "$2" in %u) echo "$FAKE_UID";; '%u %g %a') echo "$FAKE_UID $FAKE_UID 771";; *) exit 1;; esac"#,
+    );
+    stub("id", r#"echo "$FAKE_UID""#);
+    stub("ps", r#"for n in $FAKE_PS; do echo "$n"; done"#);
+    stub("pidof", r#"[ -n "$FAKE_PIDOF" ] && echo "$FAKE_PIDOF""#);
+    stub("su", r#"shift; exec "$@""#);
+    dir
+}
+
+/// Runs `outer` (`WRITE_SCRIPT` or `ROOT_WRITE_SCRIPT`) with `inner` on
+/// `file` and `staged`, package `com.x` and uid 10123, with `env` set.
+fn run_db(outer: &str, inner: &str, file: &Path, staged: &Path, env: &[(&str, &str)]) -> String {
+    let tools = tools();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args([
+        "-c",
+        outer,
+        "sh",
+        file.to_str().unwrap(),
+        staged.to_str().unwrap(),
+        inner,
+        "MK",
+        "com.x",
+        "10123",
+    ]);
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            tools.path().display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
+    cmd.env("FAKE_UID", "10123");
+    cmd.env("FAKE_PS", "init system_server com.y sh");
+    cmd.env("FAKE_PIDOF", "");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A canonical folder with `a.db` (`OLD`), its three companions and a
+/// staged copy holding `NEW`.
+fn db_tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let dir = root.join("databases");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("a.db");
+    std::fs::write(&file, OLD).unwrap();
+    for s in ["-wal", "-shm", "-journal"] {
+        std::fs::write(dir.join(format!("a.db{s}")), b"x").unwrap();
+    }
+    let staged = root.join("staged");
+    std::fs::write(&staged, NEW).unwrap();
+    (tmp, dir, file, staged)
+}
+
+#[test]
+fn the_db_scripts_parse() {
+    for script in [DB_INPLACE_SCRIPT, DB_CREATE_SCRIPT, DB_HASHES_SCRIPT] {
+        let out = std::process::Command::new("sh")
+            .args(["-n", "-c", script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        assert!(!script.contains("$0"), "{script}");
+    }
+}
+
+#[test]
+fn save_removes_wal_shm_and_journal_before_writing() {
+    let (_tmp, dir, file, staged) = db_tree();
+    let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    assert_eq!(out, "0 MK");
+    assert_eq!(std::fs::read(&file).unwrap(), NEW);
+    for s in ["-wal", "-shm", "-journal"] {
+        assert!(!dir.join(format!("a.db{s}")).exists(), "{s}");
+    }
+    // As root, through the pinned parent and its owner, the same.
+    let (_tmp, dir, file, staged) = db_tree();
+    let out = run_db(ROOT_WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    assert_eq!(out, "0 MK");
+    assert_eq!(std::fs::read(&file).unwrap(), NEW);
+    assert!(!dir.join("a.db-wal").exists());
+}
+
+#[test]
+fn a_removal_that_fails_writes_nothing_79() {
+    let (_tmp, dir, file, staged) = db_tree();
+    let wal = dir.join("a.db-wal");
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    std::fs::write(wal.join("inside"), b"x").unwrap();
+    let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]);
+    assert_eq!(out, "79 MK");
+    assert_eq!(std::fs::read(&file).unwrap(), OLD, "nothing written");
+}
+
+#[test]
+fn db_inplace_script_refuses_while_app_runs_78() {
+    for env in [
+        [("FAKE_PIDOF", "1234"), ("FAKE_PS", "init system_server")],
+        [("FAKE_PIDOF", ""), ("FAKE_PS", "init com.x:remote")],
+        [("FAKE_PIDOF", ""), ("FAKE_PS", "init com.x")],
+        // No process list: never taken as stopped.
+        [("FAKE_PIDOF", ""), ("FAKE_PS", "")],
+    ] {
+        let (_tmp, dir, file, staged) = db_tree();
+        let out = run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &env);
+        assert_eq!(out, "78 MK", "{env:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), OLD);
+        for s in ["-wal", "-shm", "-journal"] {
+            assert!(
+                dir.join(format!("a.db{s}")).exists(),
+                "{s}: nothing removed"
+            );
+        }
+    }
+    // Names that only look alike don't count; `.` is no wildcard.
+    for ps in ["init com.xy", "init com.x.y", "init comax"] {
+        let (_tmp, _dir, file, staged) = db_tree();
+        let env = [("FAKE_PS", ps)];
+        assert_eq!(
+            run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &env),
+            "0 MK",
+            "{ps}"
+        );
+    }
+}
+
+#[test]
+fn db_inplace_script_checks_link_owner_and_writer() {
+    // A link at the file: 70, nothing removed or written.
+    let (_tmp, dir, file, staged) = db_tree();
+    let real = dir.join("real.db");
+    std::fs::rename(&file, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &file).unwrap();
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_INPLACE_SCRIPT, &file, &staged, &[]),
+        "70 MK"
+    );
+    assert_eq!(std::fs::read(&real).unwrap(), OLD);
+    assert!(dir.join("a.db-wal").exists());
+    // Another owner than the app: 77.
+    let (_tmp, _dir, file, staged) = db_tree();
+    let tools = tools();
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            WRITE_SCRIPT,
+            "sh",
+            file.to_str().unwrap(),
+            staged.to_str().unwrap(),
+            DB_INPLACE_SCRIPT,
+            "MK",
+            "com.x",
+            "10999",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                tools.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .env("FAKE_UID", "10123")
+        .env("FAKE_PS", "init system_server")
+        .env("FAKE_PIDOF", "")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "77 MK");
+    assert_eq!(std::fs::read(&file).unwrap(), OLD);
+    // A folder: 71.
+    let (_tmp, dir, _file, staged) = db_tree();
+    std::fs::create_dir(dir.join("b.db")).unwrap();
+    assert_eq!(
+        run_db(
+            WRITE_SCRIPT,
+            DB_INPLACE_SCRIPT,
+            &dir.join("b.db"),
+            &staged,
+            &[]
+        ),
+        "71 MK"
+    );
+}
+
+#[test]
+fn db_create_script_makes_a_new_file_only() {
+    let (_tmp, dir, file, staged) = db_tree();
+    let wal = dir.join("a.db-wal");
+    // There already: 80, untouched.
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_CREATE_SCRIPT, &wal, &staged, &[]),
+        "80 MK"
+    );
+    assert_eq!(std::fs::read(&wal).unwrap(), b"x");
+    std::fs::remove_file(&wal).unwrap();
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_CREATE_SCRIPT, &wal, &staged, &[]),
+        "0 MK"
+    );
+    assert_eq!(std::fs::read(&wal).unwrap(), NEW);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&wal).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "owner-only: {mode:o}");
+    }
+    // A link in its place: 70, nothing written through it.
+    let journal = dir.join("a.db-journal");
+    std::fs::remove_file(&journal).unwrap();
+    let target = dir.join("elsewhere");
+    std::os::unix::fs::symlink(&target, &journal).unwrap();
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_CREATE_SCRIPT, &journal, &staged, &[]),
+        "70 MK"
+    );
+    assert!(!target.exists());
+    // Only a `-wal` or a `-journal` beside the main file is made.
+    assert_eq!(
+        run_db(
+            WRITE_SCRIPT,
+            DB_CREATE_SCRIPT,
+            &dir.join("b.db"),
+            &staged,
+            &[]
+        ),
+        "71 MK"
+    );
+    // Not while the app runs.
+    std::fs::remove_file(&journal).unwrap();
+    let env = [("FAKE_PIDOF", "77")];
+    assert_eq!(
+        run_db(WRITE_SCRIPT, DB_CREATE_SCRIPT, &journal, &staged, &env),
+        "78 MK"
+    );
+    assert!(!journal.exists());
+    drop(file);
+}
+
+#[test]
+fn db_hashes_script_reports_each_part() {
+    let (_tmp, dir, file, _staged) = db_tree();
+    std::fs::remove_file(dir.join("a.db-journal")).unwrap();
+    std::fs::remove_file(dir.join("a.db-wal")).unwrap();
+    std::os::unix::fs::symlink(&file, dir.join("a.db-wal")).unwrap();
+    let out = std::process::Command::new("sh")
+        .args(["-c", DB_HASHES_SCRIPT, "sh", file.to_str().unwrap(), "MK"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let body = out.strip_suffix("MK").expect("the marker ends it");
+    let state = parse_db_hashes(body.as_bytes()).unwrap();
+    assert_eq!(state.main, PartState::Sha(sha256_hex(OLD)));
+    assert_eq!(state.wal, PartState::NotRegular);
+    assert_eq!(state.journal, PartState::Absent);
+    // A folder that isn't where it was resolved prints no marker.
+    let alias = dir.parent().unwrap().join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            DB_HASHES_SCRIPT,
+            "sh",
+            alias.join("a.db").to_str().unwrap(),
+            "MK",
+        ])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("MK"));
+}
+
+#[test]
+fn parse_db_hashes_is_bounded() {
+    let sha = sha256_hex(b"x");
+    let good = format!("main {sha}\nwal absent\njournal other\n");
+    let s = parse_db_hashes(good.as_bytes()).unwrap();
+    assert_eq!(s.main, PartState::Sha(sha.clone()));
+    assert_eq!(s.wal, PartState::Absent);
+    assert_eq!(s.journal, PartState::NotRegular);
+    for bad in [
+        format!("main {}\nwal absent\njournal absent\n", sha.to_uppercase()),
+        format!("main {}\nwal absent\njournal absent\n", &sha[1..]),
+        format!("wal {sha}\nmain absent\njournal absent\n"),
+        format!("main {sha}\nwal absent\n"),
+        format!("main {sha}\nwal absent\njournal absent\nextra x\n"),
+        format!("main  {sha}\nwal absent\njournal absent\n"),
+        "main error\nwal absent\njournal absent\n".to_owned(),
+        String::new(),
+    ] {
+        assert!(parse_db_hashes(bad.as_bytes()).is_err(), "{bad:?}");
+    }
+    let pieces: [&[u8]; 10] = [
+        b"main ",
+        b"wal ",
+        b"journal ",
+        b"absent",
+        b"link",
+        b"other",
+        sha.as_bytes(),
+        b"\n",
+        b" ",
+        b"\xff\x00",
+    ];
+    let mut rng = Rng(0x5eed_7777_0000_0001);
+    for _ in 0..2_000 {
+        let mut input = Vec::new();
+        for _ in 0..rng.below(12) {
+            if rng.below(4) == 0 {
+                input.push(rng.next() as u8);
+            } else {
+                input.extend_from_slice(pieces[rng.below(pieces.len())]);
+            }
+        }
+        let _ = parse_db_hashes(&input);
+    }
+}
+
+/// A small seeded generator, so the random inputs are the same each run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}

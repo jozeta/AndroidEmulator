@@ -85,13 +85,17 @@ else r=72
 fi
 printf '%s %s' "$r" "$2""#;
 /// The write as the user it already runs as (`run-as`, the shell user):
-/// `$1` the file, `$2` the staging copy, `$3` [`INPLACE_SCRIPT`], `$4` the
-/// marker. The staging copy is opened before the file is touched: 73 when
-/// it can't be read (the file is untouched).
+/// `$1` the file, `$2` the staging copy, `$3` the inner script
+/// ([`INPLACE_SCRIPT`], or a database save's), `$4` the marker, `$5` and
+/// `$6` passed on to the inner script as its `$3` and `$4` (empty for a
+/// text save; a database save's package and app uid). The staging copy is
+/// opened before the file is touched: 73 when it can't be read (the file is
+/// untouched).
 pub(crate) const WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
-sh -c "$3" sh "$1" "$4" < "$2""#;
+sh -c "$3" sh "$1" "$4" "$5" "$6" < "$2""#;
 /// The write as root (Research devices), with the arguments of
-/// [`WRITE_SCRIPT`]; `$1` is the canonical path the host resolved first.
+/// [`WRITE_SCRIPT`] (`$5` and `$6` passed on the same way); `$1` is the
+/// canonical path the host resolved first.
 /// Between the checks and the write, whoever may change a folder on the way
 /// could swap it (or the file) for a link, so:
 /// - the path is pinned: it must still be canonical (`readlink -f` gives it
@@ -138,9 +142,9 @@ f=$(stat -c %u -- "$n") || no 76
 [ "$f" = 0 ] || [ "$f" = "$o" ] || no 74
 fi
 if [ "$o" = 0 ]; then
-sh -c "$3" sh "$n" "$k" < "$2"
+sh -c "$3" sh "$n" "$k" "$5" "$6" < "$2"
 else
-su "$o" sh -c "$3" sh "$n" "$k" < "$2"
+su "$o" sh -c "$3" sh "$n" "$k" "$5" "$6" < "$2"
 fi"#;
 /// `$1` with its parent folder made canonical (`cd -P`, `pwd -P`) and its
 /// base name kept exactly as given, then the marker `$2`. The last name is
@@ -203,10 +207,10 @@ impl fmt::Debug for SaveRequest {
 static WRITING: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
 
 /// One running write of a file; ends on drop.
-struct WriteSlot((String, String));
+pub(crate) struct WriteSlot((String, String));
 
 impl WriteSlot {
-    fn take(device: &str, path: &str) -> Option<WriteSlot> {
+    pub(crate) fn take(device: &str, path: &str) -> Option<WriteSlot> {
         let mut set = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (device.to_owned(), path.to_owned());
         set.get_or_insert_with(HashSet::new)
@@ -225,7 +229,7 @@ impl Drop for WriteSlot {
 }
 
 /// A path the viewer may write: absolute, one line, no control character.
-fn plain_path(path: &str) -> bool {
+pub(crate) fn plain_path(path: &str) -> bool {
     validate_remote_path(path).is_ok() && !path.chars().any(char::is_control)
 }
 
@@ -284,7 +288,7 @@ fn in_local_tmp(path: &str) -> bool {
 }
 
 /// Lower-case hex SHA-256.
-fn is_sha256(s: &str) -> bool {
+pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -758,6 +762,7 @@ async fn stage_and_write(
         staged.as_str(),
         INPLACE_SCRIPT,
         marker.as_str(),
+        // No `$5` or `$6`: the inner script's `$3` and `$4` are empty.
     ];
     let code = match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, IO_TIMEOUT).await {
         Step::Done(body) => String::from_utf8_lossy(&body).trim().to_owned(),

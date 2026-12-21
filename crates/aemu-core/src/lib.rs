@@ -143,7 +143,8 @@ pub use endpoints::{
     map_markdown, method_facts, template_path, top_word,
 };
 pub use filebackup::{
-    BackupId, BackupInfo, BackupStore, BackupsCommand, MAX_BACKUP_BYTES, MAX_BACKUPS, PruneNote,
+    BACKUP_TOO_BIG, BackupId, BackupInfo, BackupPart, BackupStore, BackupsCommand, DbPart,
+    MAX_BACKUP_BYTES, MAX_BACKUPS, PruneNote,
 };
 pub use filesearch::{
     DEFAULT_ENCODINGS, FileMatch, FileSearchSpec, MAX_GLOB_CHARS, MAX_GLOBS, MAX_SEARCH_DEPTH,
@@ -255,7 +256,9 @@ pub use tools::{
     keys, log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
 };
 pub use tools::{
-    DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
+    CHECK_AGAIN, DbEditCopy, DbHashes, DbOwner, DbSaveOutcome, DbSaveRequest, EDIT_NEEDS_ROOT,
+    NO_OWNER, OwnerFacts, RESTORE_FAILED, RESTORED_CHECKED, RESTORED_UNCHECKED, db_edit_block,
+    db_owner, saved_text,
 };
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,

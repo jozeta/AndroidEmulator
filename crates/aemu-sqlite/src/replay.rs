@@ -1429,6 +1429,62 @@ mod tests {
         let first = &prep.integrity.problems[0];
         assert!(!first.is_empty());
         assert!(first.chars().all(|c| !c.is_control()), "{first}");
+        // Damage blocks the save.
+        assert!(prep.integrity.blocks_save());
+        assert!(prep.integrity.missing_functions().is_empty());
+    }
+
+    /// An index expression or a `CHECK` constraint calling a function only
+    /// Android has stops the check: not ok, but with its own flag, so the
+    /// Save dialog warns ("Not checked here") rather than blocks.
+    #[test]
+    fn a_missing_function_in_an_index_warns_rather_than_blocks() {
+        use rusqlite::functions::FunctionFlags;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.create_scalar_function(
+            "phone_key",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| ctx.get::<rusqlite::types::Value>(0),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(a, b CHECK (phone_key(b) IS NOT NULL));
+             CREATE INDEX t_key ON t(phone_key(a));
+             INSERT INTO t VALUES (1, 2), (3, 4);",
+        )
+        .unwrap();
+        drop(conn);
+        let db = Database::open_edit(&path, QUERY_TIMEOUT).unwrap();
+        let prep = db.prepare_save().unwrap();
+        assert!(!prep.integrity.ok, "the check didn't run");
+        assert_eq!(prep.integrity.missing_functions(), ["phone_key"]);
+        assert!(
+            !prep.integrity.blocks_save(),
+            "{:?}",
+            prep.integrity.problems
+        );
+        // A real problem beside it still blocks.
+        let mut both = prep.integrity.clone();
+        both.problems.push("row 3 missing from index t_key".into());
+        assert!(both.blocks_save());
+        // Not ok with no reason blocks too; ok never does.
+        assert!(
+            CheckResult {
+                ok: false,
+                ..CheckResult::default()
+            }
+            .blocks_save()
+        );
+        assert!(
+            !CheckResult {
+                ok: true,
+                ..CheckResult::default()
+            }
+            .blocks_save()
+        );
     }
 
     #[test]

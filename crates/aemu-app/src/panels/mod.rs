@@ -1147,6 +1147,12 @@ impl Tools {
             ToolUpdate::DatabaseEditFailed { error, .. } => {
                 self.set_notice(Message::error(error));
             }
+            // The Save dialog (T12) sends database saves; until then none
+            // is asked, and a failure is still said.
+            ToolUpdate::DatabaseSaved { .. } | ToolUpdate::DatabaseConflict { .. } => {}
+            ToolUpdate::DatabaseSaveFailed { error, .. } => {
+                self.set_notice(Message::error(error));
+            }
             ToolUpdate::Saved { what, path } => {
                 // Only the notice of this file gets its Show button.
                 if self.set_notice(Message::info(saved_text(&what, &path))) {

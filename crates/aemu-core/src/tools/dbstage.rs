@@ -23,12 +23,6 @@
 //! command is one quoted line, each path its own argument. Nothing here logs
 //! a path or content.
 #![deny(clippy::indexing_slicing)]
-// The database save (T7) and Restore (T8) are the callers; until then only
-// the tests use this. `expect` fails the build once they do, so it goes then.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the database save and restore (T7, T8)")
-)]
 
 use super::access::DataAccess;
 use super::dbcopy::{DB_COPY_CAP, DB_IDLE, Fetch, Part, Read, fetch};
@@ -568,6 +562,57 @@ mod tests {
                 last.contains("rm -rf") && last.contains(&staging),
                 "the folder is removed: {c:?}"
             );
+        }
+    }
+
+    /// A staging that is cancelled (its task aborted while the file is on
+    /// its way) still removes its folder: the guard armed before `mkdir`
+    /// spawns the removal when it is dropped.
+    #[tokio::test]
+    async fn a_cancelled_staging_removes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let local = write_local(dir.path(), 100);
+        let rules = vec![
+            AdbRule::ok("*\" push \"*", "").then(&format!(": > '{d}/pushing'; sleep 5")),
+            AdbRule::ok("*\"rm -rf\"*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
+            AdbRule::ok("*mkdir*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
+        ];
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let access = DataAccess::Root;
+        let (staging, _) = staging_dir(&access);
+        let task = tokio::spawn({
+            let (access, local, staging) = (access.clone(), local.clone(), staging.clone());
+            async move {
+                stage_file(&t, &access, &local, &staging, "f")
+                    .await
+                    .map(|s| s.path().to_owned())
+            }
+        });
+        let pushing = dir.path().join("pushing");
+        let wait = std::time::Instant::now();
+        while !pushing.exists() {
+            assert!(
+                wait.elapsed() < std::time::Duration::from_secs(10),
+                "no push"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let wait = std::time::Instant::now();
+        loop {
+            let c = calls(&log);
+            if c.iter()
+                .any(|x| x.contains("rm -rf") && x.contains(&staging))
+            {
+                break;
+            }
+            assert!(
+                wait.elapsed() < std::time::Duration::from_secs(10),
+                "the folder wasn't removed: {c:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 

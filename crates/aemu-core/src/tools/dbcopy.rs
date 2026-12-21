@@ -9,8 +9,8 @@
 
 use super::access::DataAccess;
 use super::dbowner::{
-    DbEditCopy, DbHashes, NO_OWNER, app_uid, check_owner, db_edit_block, db_owner, file_sha256,
-    resolve_owned, running_or_error, stop_owner,
+    DbEditCopy, DbHashes, DbOwner, NO_OWNER, app_uid, check_owner, db_edit_block, db_owner,
+    file_sha256, resolve_owned, running_or_error, stop_owner,
 };
 use super::files::{bad_path, fresh_marker, make_private, new_private_dir, strip_marker};
 use super::{Target, ToolUpdate, target};
@@ -66,12 +66,68 @@ const WAL_FAILED: &str = "Opened without the database's -wal file: it couldn't b
 pub(crate) struct DbCopy {
     dir: PathBuf,
     file: PathBuf,
+    /// For an edit copy, the device file it was taken of and its owner;
+    /// `None` for a browse copy.
+    edit: Option<EditOrigin>,
+}
+
+/// What an edit copy was taken of: the device path as opened and the app
+/// that owns it (the save writes only there).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EditOrigin {
+    pub remote: String,
+    pub owner: DbOwner,
+}
+
+impl std::fmt::Debug for EditOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditOrigin")
+            .field("remote_len", &self.remote.len())
+            .field("package_len", &self.owner.package.len())
+            .field("user", &self.owner.user)
+            .finish()
+    }
+}
+
+/// A database copy as the save sees it, taken out of the device's list
+/// (the copy itself stays there).
+#[derive(Debug, Clone)]
+pub(crate) struct CopyRef {
+    /// The copy's own folder (`db-<hex>`).
+    pub dir: PathBuf,
+    /// The file SQLite opens: `<dir>/work/<name>` for an edit copy.
+    pub file: PathBuf,
+    pub edit: Option<EditOrigin>,
+}
+
+impl CopyRef {
+    /// Whether this is an edit copy of `remote` whose working file is
+    /// `local` (`<dir>/work/<name>`, never `base/` or a browse copy).
+    pub(crate) fn is_edit_work(&self, local: &Path, remote: &str) -> bool {
+        self.edit.as_ref().is_some_and(|e| e.remote == remote)
+            && self.file == local
+            && self.file.parent() == Some(self.dir.join(WORK_DIR).as_path())
+    }
+
+    /// The baseline folder `<dir>/base`.
+    pub(crate) fn base_dir(&self) -> PathBuf {
+        self.dir.join(BASE_DIR)
+    }
 }
 
 impl DbCopy {
     /// The copied database file.
     pub(crate) fn file(&self) -> &Path {
         &self.file
+    }
+
+    /// What the save needs to know of this copy.
+    pub(crate) fn describe(&self) -> CopyRef {
+        CopyRef {
+            dir: self.dir.clone(),
+            file: self.file.clone(),
+            edit: self.edit.clone(),
+        }
     }
 }
 
@@ -375,6 +431,7 @@ pub(crate) async fn copy_database(
     let copy = DbCopy {
         file: dir.join(&name),
         dir,
+        edit: None,
     };
     let fetched = fetch(
         t,
@@ -607,6 +664,10 @@ pub(crate) async fn copy_for_edit(
     let copy = DbCopy {
         file: paths.work.clone(),
         dir: dir.clone(),
+        edit: Some(EditOrigin {
+            remote: requested.to_owned(),
+            owner: owner.clone(),
+        }),
     };
     ensure_owner_only_dir(&dir.join(WORK_DIR)).map_err(save_failed)?;
     let size = match fetch(
@@ -765,7 +826,7 @@ const VALUES_DIR: &str = "values";
 
 /// `path` with `suffix` added to its file name (`a.db` → `a.db-wal`), where
 /// SQLite looks for it.
-fn beside(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -786,7 +847,7 @@ fn new_copy_dir(root: &Path) -> std::io::Result<PathBuf> {
 
 /// Copies `from` into a new owner-only file `to` (`create_owner_only_file`,
 /// never over an existing name or through a link), synced.
-fn copy_owner_only(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn copy_owner_only(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut src = std::fs::File::open(from)?;
     let mut dest = create_owner_only_file(to)?;
     std::io::copy(&mut src, &mut dest)?;
@@ -1156,6 +1217,7 @@ mod tests {
         live.db_copies.push(DbCopy {
             file: dir.join("a.db"),
             dir: dir.clone(),
+            edit: None,
         });
         let copies = live.disconnect();
         assert!(live.db_copies.is_empty());

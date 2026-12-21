@@ -21,11 +21,16 @@ pub use clipboard::{
 };
 mod dbcopy;
 mod dbowner;
+mod dbsave;
 mod dbstage;
 pub use dbcopy::{DB_COPY_CAP, copy_state_unknown};
 pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
 pub use dbowner::{
     DbEditCopy, DbHashes, DbOwner, EDIT_NEEDS_ROOT, NO_OWNER, OwnerFacts, db_edit_block, db_owner,
+};
+pub use dbsave::{
+    CHECK_AGAIN, DbSaveOutcome, DbSaveRequest, RESTORE_FAILED, RESTORED_CHECKED,
+    RESTORED_UNCHECKED, saved_text,
 };
 mod fileread;
 mod props;
@@ -641,6 +646,13 @@ pub enum ToolCommand {
     /// write) a host backup; answers `FileSaved`, `SaveConflict` or
     /// `SaveFailed`.
     SaveFile(SaveRequest),
+    /// Writes an edit copy's working file back over its device database,
+    /// with its app stopped, after comparing the device's files with the
+    /// copy's baseline and backing them up (spec call 10); a failed write
+    /// restores that backup. Answers `DatabaseSaved`, `DatabaseConflict`
+    /// or `DatabaseSaveFailed` (with `request`). One save or restore of a
+    /// file at a time (`keys::save`).
+    SaveDatabase(DbSaveRequest),
     /// The host backups of `path` on this device, newest first; answers
     /// `Backups`.
     ListBackups {
@@ -705,6 +717,7 @@ impl ToolCommand {
             ToolCommand::EditDatabase { path, .. } => keys::db_edit(path),
             ToolCommand::ClearLogcat => CLEAR_LOG_KEY.to_string(),
             ToolCommand::SaveFile(req) => keys::save(&req.path),
+            ToolCommand::SaveDatabase(req) => keys::save(&req.path),
             ToolCommand::RestoreBackup { path, .. } => keys::save(path),
             _ => return None,
         })
@@ -1084,6 +1097,34 @@ pub enum ToolUpdate {
         request: u64,
         error: UserError,
         touched: bool,
+    },
+    /// `SaveDatabase` `request` wrote the copy to `path` and checked it:
+    /// `baseline` is the device's state now (the main file's SHA-256, no
+    /// `-wal` or `-journal`), `backup` the record of what was there
+    /// before, and `pruned` the older backups that made room for it. The
+    /// app was not restarted (`saved_text`).
+    DatabaseSaved {
+        path: String,
+        request: u64,
+        baseline: DbHashes,
+        backup: crate::BackupInfo,
+        pruned: u32,
+    },
+    /// `SaveDatabase` `request` wasn't written: these files of the
+    /// database changed on the device since the edit copy was taken
+    /// ("Overwrite anyway" or "Cancel").
+    DatabaseConflict {
+        path: String,
+        request: u64,
+        changed: Vec<crate::DbPart>,
+    },
+    /// `SaveDatabase` `request` failed; `outcome` says what the device
+    /// holds now (untouched, the backup written back, or neither).
+    DatabaseSaveFailed {
+        path: String,
+        request: u64,
+        error: UserError,
+        outcome: DbSaveOutcome,
     },
     /// The answer of `ListBackups`.
     Backups {
@@ -1963,6 +2004,7 @@ async fn run(
             Ok(vec![dbcopy::edit_database(core, id, &path, request).await])
         }
         ToolCommand::SaveFile(req) => Ok(vec![save::save_file(core, id, req).await]),
+        ToolCommand::SaveDatabase(req) => Ok(vec![dbsave::save_database(core, id, req).await]),
         ToolCommand::RestoreBackup {
             path,
             id: backup,

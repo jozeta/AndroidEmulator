@@ -190,6 +190,44 @@ pub struct CheckResult {
     pub unchecked: Vec<String>,
 }
 
+impl CheckResult {
+    /// The functions the host doesn't have that stopped a check (an index
+    /// expression or a `CHECK` constraint calling one of Android's): the
+    /// problems that are only "unknown function: X()" or "no such
+    /// function: X", by name. Such a check didn't run, so `ok` stays false,
+    /// but it says nothing about damage: "Not checked here: uses
+    /// Android-only functions".
+    pub fn missing_functions(&self) -> Vec<String> {
+        self.problems
+            .iter()
+            .filter_map(|p| function_problem(p))
+            .collect()
+    }
+
+    /// Whether the Save dialog refuses: not ok for any reason but a missing
+    /// function (those warn; see [`Self::missing_functions`]). Structural
+    /// problems, page accounting and every other failure block.
+    pub fn blocks_save(&self) -> bool {
+        !self.ok
+            && (self.problems.is_empty()
+                || self.problems.iter().any(|p| function_problem(p).is_none()))
+    }
+}
+
+/// The function a check problem line names when the line is only SQLite's
+/// "unknown function: X()" (a compiled expression) or "no such function:
+/// X" (a statement).
+fn function_problem(line: &str) -> Option<String> {
+    let name = line
+        .strip_prefix("unknown function: ")
+        .map(|rest| rest.strip_suffix("()").unwrap_or(rest))
+        .or_else(|| line.strip_prefix("no such function: "))?;
+    let plain = !name.is_empty()
+        && name.len() <= MAX_ANDROID_NAME
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    plain.then(|| name.to_owned())
+}
+
 impl fmt::Debug for CheckResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CheckResult")
