@@ -515,23 +515,28 @@ impl WorkbenchWindow {
     fn native_action(&mut self, action: NativeAction) {
         match action {
             NativeAction::Go(place) => self.go(place),
-            NativeAction::Hook { lib, symbol } => self.native_hook(&lib, &symbol),
+            NativeAction::Hook {
+                lib,
+                symbol,
+                name_cut,
+            } => self.native_hook(&lib, &symbol, name_cut),
         }
     }
 
     /// "Hook this" on `symbol` of library `lib`: checked again here (the
     /// device's ABI, the names), then handed off as a Java hook is.
-    fn native_hook(&mut self, lib: &str, symbol: &str) {
+    fn native_hook(&mut self, lib: &str, symbol: &str, name_cut: bool) {
         let Some(row) = self.native.lib(lib).cloned() else {
             self.notice = Some("That library isn't in this app".to_owned());
             return;
         };
-        if let Some(reason) = native::native_hook_problem(&row, symbol, self.device_abi.as_deref())
+        if let Some(reason) =
+            native::native_hook_problem(&row, symbol, name_cut, self.device_abi.as_deref())
         {
             self.notice = Some(reason);
             return;
         }
-        match native_export_hook(lib, symbol) {
+        match native_export_hook(lib, symbol, name_cut) {
             Ok(t) => self.hand_off(t, Some(row.abi)),
             Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
         }
@@ -583,6 +588,7 @@ impl WorkbenchWindow {
             place @ (Place::Class(_) | Place::Method(..)) => self.code.open(id, place, out),
             Place::Strings(q) => self.strings.restore(q),
             Place::Xrefs(t) => self.xrefs.find(id, t, out),
+            Place::NativeLibs => self.native.show_list(id, out),
             Place::Lib(key, kind) => self.native.show_lib(id, key, kind, out),
             Place::Disasm(key, start) => self.native.show_disasm(id, key, start, out),
         }
@@ -1009,7 +1015,12 @@ impl WorkbenchWindows {
     pub fn set_device_abis(&self, abi_of: impl Fn(&str) -> Option<String>) {
         for h in &self.windows {
             let mut w = lock(&h.state);
-            let abi = w.device.as_deref().and_then(&abi_of);
+            // An empty ABI (a config without `abi.type`) is unknown.
+            let abi = w
+                .device
+                .as_deref()
+                .and_then(&abi_of)
+                .filter(|a| !a.is_empty());
             w.set_device_abi(abi);
         }
     }

@@ -314,7 +314,7 @@ pub use workbench::{
     REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, ResourceRow, SearchKinds, SmaliText, TreeRow,
     WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId, WorkbenchSource,
     WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, entry_key, java_method_hook,
-    native_export_hook, split_entry_key, xref_target,
+    native_export_hook, native_hook_refusal, split_entry_key, xref_target,
 };
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,

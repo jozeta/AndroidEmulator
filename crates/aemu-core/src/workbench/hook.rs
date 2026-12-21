@@ -41,6 +41,9 @@ pub enum HookRefusal {
     Ambiguous,
     /// A name is longer than the template takes whole.
     TooLong,
+    /// The reader cut the name (no NUL before its table's end), so it isn't
+    /// the name the library resolves.
+    Cut,
 }
 
 /// The name suggested when the method's names give nothing usable.
@@ -102,24 +105,50 @@ fn exact_text(name: &str) -> bool {
     })
 }
 
+/// The file name of library `lib_key` (`<apk>/lib/<abi>/<file>`).
+fn lib_file(lib_key: &str) -> Result<&str, HookRefusal> {
+    let (_, entry) = super::split_entry_key(lib_key).ok_or(HookRefusal::Malformed)?;
+    Ok(entry.rsplit('/').next().unwrap_or(entry))
+}
+
+/// Why [`native_export_hook`] would refuse, without making the template
+/// (the views ask this for every row they show).
+pub fn native_hook_refusal(lib_key: &str, symbol: &str, name_cut: bool) -> Option<HookRefusal> {
+    let file = match lib_file(lib_key) {
+        Ok(f) => f,
+        Err(r) => return Some(r),
+    };
+    if file.is_empty() || symbol.is_empty() {
+        return Some(HookRefusal::Malformed);
+    }
+    if name_cut {
+        return Some(HookRefusal::Cut);
+    }
+    if !exact_text(file) || !exact_text(symbol) {
+        return Some(HookRefusal::Ambiguous);
+    }
+    if symbol.len() > NATIVE_NAME_CAP || file.chars().count() > MAX_TEMPLATE_INPUT {
+        return Some(HookRefusal::TooLong);
+    }
+    None
+}
+
 /// The Native export hook of `symbol` in the library whose entry key is
 /// `lib_key` (`<apk>/lib/<abi>/<file>`): Frida finds a module by its file
 /// name, so the template names the key's last part. Both names must be
-/// exact (see [`exact_text`]) and whole: a symbol name the ELF reader may
-/// have cut ([`NATIVE_NAME_CAP`]) or a file name the template would cut is
-/// refused, never shortened.
-pub fn native_export_hook(lib_key: &str, symbol: &str) -> Result<HookTemplate, HookRefusal> {
-    let (_, entry) = super::split_entry_key(lib_key).ok_or(HookRefusal::Malformed)?;
-    let file = entry.rsplit('/').next().unwrap_or(entry);
-    if file.is_empty() || symbol.is_empty() {
-        return Err(HookRefusal::Malformed);
+/// exact (see [`exact_text`]) and whole: a symbol the ELF reader marked
+/// cut (`name_cut`), one that may have been cut at its length cap
+/// ([`NATIVE_NAME_CAP`]) or a file name the template would cut is refused,
+/// never shortened.
+pub fn native_export_hook(
+    lib_key: &str,
+    symbol: &str,
+    name_cut: bool,
+) -> Result<HookTemplate, HookRefusal> {
+    if let Some(r) = native_hook_refusal(lib_key, symbol, name_cut) {
+        return Err(r);
     }
-    if !exact_text(file) || !exact_text(symbol) {
-        return Err(HookRefusal::Ambiguous);
-    }
-    if symbol.len() > NATIVE_NAME_CAP || file.chars().count() > MAX_TEMPLATE_INPUT {
-        return Err(HookRefusal::TooLong);
-    }
+    let file = lib_file(lib_key)?;
     Ok(HookTemplate {
         name_hint: name_hint("", symbol),
         text: native_hook_template(file, symbol),
@@ -334,7 +363,7 @@ mod tests {
 
     #[test]
     fn native_hook_names_library_and_symbol_exactly() {
-        let t = native_export_hook(LIB, "Java_com_ex_Native_check").expect("plain names");
+        let t = native_export_hook(LIB, "Java_com_ex_Native_check", false).expect("plain names");
         assert!(
             t.text.contains(r#"const LIB = "libnative.so";"#),
             "{}",
@@ -349,7 +378,7 @@ mod tests {
         assert_eq!(t.name_hint, "hook-java-com-ex-native-check");
         assert!(valid_script_name(&t.name_hint));
         // Hostile but exact text stays a literal.
-        let t = native_export_hook(LIB, "x\"+alert(1)+\"").expect("exact");
+        let t = native_export_hook(LIB, "x\"+alert(1)+\"", false).expect("exact");
         assert!(
             t.text.contains(r#"const SYMBOL = "x\"+alert(1)+\"";"#),
             "{}",
@@ -359,25 +388,42 @@ mod tests {
     }
 
     #[test]
+    fn native_hook_refuses_a_cut_name() {
+        assert_eq!(native_export_hook(LIB, "zapq", true), Err(HookRefusal::Cut));
+        assert_eq!(
+            native_hook_refusal(LIB, "zapq", true),
+            Some(HookRefusal::Cut)
+        );
+        assert_eq!(native_hook_refusal(LIB, "zapq", false), None);
+        assert_eq!(
+            native_hook_refusal(LIB, "a\u{fffd}", false),
+            Some(HookRefusal::Ambiguous)
+        );
+    }
+
+    #[test]
     fn native_hook_refuses_what_it_cant_name_exactly() {
         for symbol in ["a\u{fffd}b", "a\u{202e}b", "a\u{7}b", "a\nb"] {
             assert_eq!(
-                native_export_hook(LIB, symbol),
+                native_export_hook(LIB, symbol, false),
                 Err(HookRefusal::Ambiguous),
                 "{symbol:?}"
             );
         }
         assert_eq!(
-            native_export_hook("base.apk/lib/arm64-v8a/lib\u{fffd}.so", "f"),
+            native_export_hook("base.apk/lib/arm64-v8a/lib\u{fffd}.so", "f", false),
             Err(HookRefusal::Ambiguous)
         );
         // A name the ELF reader may have cut at its cap.
         let long = "a".repeat(aemu_apk::MAX_SYMBOL_NAME);
-        assert_eq!(native_export_hook(LIB, &long), Err(HookRefusal::TooLong));
-        let fits = "a".repeat(NATIVE_NAME_CAP);
-        assert!(native_export_hook(LIB, &fits).is_ok());
         assert_eq!(
-            native_export_hook(LIB, &"a".repeat(NATIVE_NAME_CAP + 1)),
+            native_export_hook(LIB, &long, false),
+            Err(HookRefusal::TooLong)
+        );
+        let fits = "a".repeat(NATIVE_NAME_CAP);
+        assert!(native_export_hook(LIB, &fits, false).is_ok());
+        assert_eq!(
+            native_export_hook(LIB, &"a".repeat(NATIVE_NAME_CAP + 1), false),
             Err(HookRefusal::TooLong)
         );
         for (lib, symbol) in [
@@ -386,7 +432,7 @@ mod tests {
             (LIB, ""),
         ] {
             assert_eq!(
-                native_export_hook(lib, symbol),
+                native_export_hook(lib, symbol, false),
                 Err(HookRefusal::Malformed),
                 "{lib:?} {symbol:?}"
             );

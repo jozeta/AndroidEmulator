@@ -6,6 +6,7 @@
 //! the breadcrumb's labels go through `clean`. `Debug` shows lengths only.
 
 use super::WbTab;
+use super::native::NATIVE_LIBS_LABEL;
 use crate::panels::app_report::clean;
 use aemu_core::{CodeView, DisasmStart, HexFile, NativeViewKind, XrefTarget, split_entry_key};
 use std::fmt;
@@ -31,6 +32,8 @@ pub enum Place {
     /// The Strings tab with this query.
     Strings(String),
     Xrefs(XrefTarget),
+    /// The Native tab's library list.
+    NativeLibs,
     Lib(String, NativeViewKind),
     Disasm(String, DisasmStart),
 }
@@ -47,6 +50,7 @@ impl fmt::Debug for Place {
             Place::Method(k, v) => write!(f, "Method({} bytes, {v:?})", k.len()),
             Place::Strings(q) => write!(f, "Strings({} bytes)", q.len()),
             Place::Xrefs(t) => write!(f, "Xrefs({t:?})"),
+            Place::NativeLibs => write!(f, "NativeLibs"),
             Place::Lib(l, v) => write!(f, "Lib({} bytes, {v:?})", l.len()),
             Place::Disasm(l, start) => {
                 let start = match start {
@@ -69,7 +73,7 @@ impl Place {
             Place::Package(_) | Place::Class(_) | Place::Method(..) => WbTab::Code,
             Place::Strings(_) => WbTab::Strings,
             Place::Xrefs(_) => WbTab::Xrefs,
-            Place::Lib(..) | Place::Disasm(..) => WbTab::Native,
+            Place::NativeLibs | Place::Lib(..) | Place::Disasm(..) => WbTab::Native,
         }
     }
 }
@@ -234,7 +238,9 @@ impl Nav {
             }
             Place::Strings(_) => vec![("Strings".to_owned(), place.clone())],
             Place::Xrefs(t) => vec![(target_label(t), place.clone())],
+            Place::NativeLibs => vec![(NATIVE_LIBS_LABEL.to_owned(), Place::NativeLibs)],
             Place::Lib(lib, view) => vec![
+                (NATIVE_LIBS_LABEL.to_owned(), Place::NativeLibs),
                 (
                     label(lib),
                     Place::Lib(lib.clone(), NativeViewKind::Sections),
@@ -247,6 +253,7 @@ impl Nav {
                     DisasmStart::Address(a) => format!("{a:#x}"),
                 };
                 vec![
+                    (NATIVE_LIBS_LABEL.to_owned(), Place::NativeLibs),
                     (label(lib), Place::Lib(lib.clone(), NativeViewKind::Symbols)),
                     (start_label, place.clone()),
                 ]

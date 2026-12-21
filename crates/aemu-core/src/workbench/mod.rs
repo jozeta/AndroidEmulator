@@ -20,7 +20,10 @@ pub use memory::WORKBENCH_MEMORY_BUDGET;
 mod code_tests;
 pub(crate) mod hex;
 mod hook;
-pub use hook::{HookRefusal, HookTemplate, NATIVE_NAME_CAP, java_method_hook, native_export_hook};
+pub use hook::{
+    HookRefusal, HookTemplate, NATIVE_NAME_CAP, java_method_hook, native_export_hook,
+    native_hook_refusal,
+};
 mod native;
 mod search;
 mod session;

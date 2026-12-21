@@ -115,6 +115,8 @@ pub struct Disasm {
     /// file's end); `notes` say what.
     pub cut: bool,
     pub notes: Vec<String>,
+    /// Started from a symbol whose name was cut (`Symbol::name_cut`).
+    pub symbol_cut: bool,
 }
 
 /// The library's architecture, or why it isn't disassembled.
@@ -157,11 +159,13 @@ fn disassemble_cached(
     let arch = arch_of(info).map_err(str::to_string)?;
     let names = Names::new(arch, bytes, info);
     let mut notes: Vec<String> = Vec::new();
+    let mut symbol_cut = false;
     // `sized`: `want` is a symbol's own end, so stopping short of it cuts.
     let (from, want, seg, sized) = match &start {
         DisasmStart::Symbol(name) => {
             let s = find_symbol(info, name)
                 .ok_or_else(|| format!("No defined symbol is named {}", echo(name)))?;
+            symbol_cut = s.name_cut;
             check_aligned(arch, s.value)?;
             let seg = exec_segment(info, s.value)
                 .ok_or_else(|| format!("{} isn't in an executable segment", echo(name)))?;
@@ -253,6 +257,7 @@ fn disassemble_cached(
         lines,
         cut,
         notes,
+        symbol_cut,
     })
 }
 
@@ -898,6 +903,7 @@ mod tests {
             defined: true,
             from_symtab: false,
             jni: None,
+            name_cut: false,
         }
     }
 
@@ -1320,6 +1326,21 @@ mod tests {
         let d = disassemble(&bytes, &info, DisasmStart::Address(CODE + 4)).unwrap();
         assert_eq!(d.start, CODE + 4);
         assert_eq!(d.lines.len(), 3);
+    }
+
+    #[test]
+    fn disassembly_from_a_cut_name_says_so() {
+        let code = words(&[0xd503201f, 0xd65f03c0]);
+        let cut = Symbol {
+            name_cut: true,
+            ..sym("f", CODE, 8)
+        };
+        let (bytes, info) = lib(EM_AARCH64, &code, &[], vec![cut]);
+        assert!(disassemble(&bytes, &info, at("f")).unwrap().symbol_cut);
+        let (bytes, info) = lib(EM_AARCH64, &code, &[], vec![sym("f", CODE, 8)]);
+        assert!(!disassemble(&bytes, &info, at("f")).unwrap().symbol_cut);
+        let d = disassemble(&bytes, &info, DisasmStart::Address(CODE)).unwrap();
+        assert!(!d.symbol_cut, "an address names no symbol");
     }
 
     #[test]

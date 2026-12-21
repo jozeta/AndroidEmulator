@@ -48,6 +48,8 @@ pub const COPIED_SMALI: &str =
     "Copied as smali (as printed: control characters shown as symbols, invisible ones left out)";
 pub const HOOK_AMBIGUOUS: &str = "This method's name can't be hooked exactly";
 pub const HOOK_TOO_LONG: &str = "A name is too long for a hook template";
+pub const HOOK_NAME_CUT: &str =
+    "This name was cut where the library ends it, so a hook couldn't name it exactly";
 pub const COPIED: &str = "Copied";
 const CLASS_PAGES: StepReasons = StepReasons {
     back: "Previous",
@@ -245,6 +247,7 @@ pub fn refusal_text(r: HookRefusal) -> &'static str {
         HookRefusal::Malformed => NOT_HOOKABLE,
         HookRefusal::Ambiguous => HOOK_AMBIGUOUS,
         HookRefusal::TooLong => HOOK_TOO_LONG,
+        HookRefusal::Cut => HOOK_NAME_CUT,
     }
 }
 

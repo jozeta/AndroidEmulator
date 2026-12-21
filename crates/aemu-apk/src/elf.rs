@@ -189,6 +189,9 @@ pub struct Symbol {
     pub defined: bool,
     pub from_symtab: bool,
     pub jni: Option<JniName>,
+    /// The name was cut: longer than `MAX_SYMBOL_NAME`, or no NUL before
+    /// its string table's end. Not the name the linker resolves.
+    pub name_cut: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -829,15 +832,15 @@ fn read_symbols(l: Layout, t: &SymTable<'_>, out: &mut Out) {
         if raw.name == 0 {
             continue;
         }
-        let (name, jni) = match memo.get(&raw.name).and_then(|&at| out.symbols.get(at)) {
-            Some(s) => (s.name.clone(), s.jni.clone()),
+        let (name, jni, name_cut) = match memo.get(&raw.name).and_then(|&at| out.symbols.get(at)) {
+            Some(s) => (s.name.clone(), s.jni.clone(), s.name_cut),
             None => {
                 let Some((name, cut)) = c_name(t.strtab, raw.name) else {
                     past += 1;
                     continue;
                 };
                 let jni = if cut { None } else { decode_jni(&name) };
-                (name, jni)
+                (name, jni, cut)
             }
         };
         if name.is_empty() {
@@ -859,6 +862,7 @@ fn read_symbols(l: Layout, t: &SymTable<'_>, out: &mut Out) {
             defined: raw.shndx != SHN_UNDEF,
             from_symtab: t.from_symtab,
             jni,
+            name_cut,
         });
     }
     if past > 0 {
@@ -1724,6 +1728,36 @@ mod tests {
             assert_eq!(info.symbols.len(), 4);
             assert!(!info.truncated, "{:?}", info.notes);
         }
+    }
+
+    #[test]
+    fn unterminated_name_is_marked_cut() {
+        let spec = Spec {
+            dynsyms: vec![TSym::func("foo", 0x100, 16), TSym::func("zap", 0x200, 16)],
+            ..Spec::default()
+        };
+        let mut built = build(&spec);
+        let info = parse_elf(&built.bytes).unwrap();
+        assert!(info.symbols.iter().all(|s| !s.name_cut));
+        let dynstr = info
+            .sections
+            .iter()
+            .find(|s| s.name == ".dynstr")
+            .expect("a .dynstr");
+        // The last name's NUL is the table's last byte: overwrite it.
+        let last = (dynstr.offset + dynstr.size - 1) as usize;
+        assert_eq!(built.bytes[last], 0);
+        built.bytes[last] = b'q';
+        let info = parse_elf(&built.bytes).unwrap();
+        let cut = info
+            .symbols
+            .iter()
+            .find(|s| s.name == "zapq")
+            .expect("read up to the table's end");
+        assert!(cut.name_cut, "no NUL before the end: cut");
+        assert!(cut.jni.is_none());
+        let foo = info.symbols.iter().find(|s| s.name == "foo").expect("foo");
+        assert!(!foo.name_cut);
     }
 
     #[test]

@@ -90,24 +90,27 @@ impl fmt::Debug for NativeLibRow {
 }
 
 /// One row of a library table: an address (0 where none), a size, a name
-/// and a detail line, all plain.
+/// and a detail line, all plain. `name_cut`: a symbol whose name the
+/// reader cut (`Symbol::name_cut`), never hooked.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeRow {
     pub addr: u64,
     pub size: u64,
     pub name: String,
     pub detail: String,
+    pub name_cut: bool,
 }
 
 impl fmt::Debug for NativeRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "NativeRow({:#x}, size: {}, name: {} bytes, detail: {} bytes)",
+            "NativeRow({:#x}, size: {}, name: {} bytes, detail: {} bytes, name_cut: {})",
             self.addr,
             self.size,
             self.name.len(),
-            self.detail.len()
+            self.detail.len(),
+            self.name_cut
         )
     }
 }
@@ -380,6 +383,7 @@ fn symbol_row(sym: &aemu_apk::Symbol) -> NativeRow {
         size: sym.size,
         name: plain(&sym.name),
         detail: plain(&detail),
+        name_cut: sym.name_cut,
     }
 }
 
@@ -421,6 +425,7 @@ fn view_rows(
                         "type {:#x}, flags {:#x}, offset {:#x}",
                         sec.kind, sec.flags, sec.offset
                     ),
+                    name_cut: false,
                 }),
                 from,
                 n,
@@ -444,6 +449,7 @@ fn view_rows(
                         size: 0,
                         name: plain(lib),
                         detail: "needed library".to_string(),
+                        name_cut: false,
                     })
                     .chain(info.imports().map(symbol_row)),
                 from,
@@ -461,6 +467,7 @@ fn view_rows(
                         size: text.len() as u64,
                         name: plain(text),
                         detail: String::new(),
+                        name_cut: false,
                     }),
                     from,
                     n,
@@ -586,4 +593,30 @@ pub(super) async fn disasm(
         Ok(WorkbenchUpdate::Disasm(plain_disasm(d)))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_row_carries_name_cut() {
+        let sym = aemu_apk::Symbol {
+            name: "zapq".into(),
+            value: 0x200,
+            size: 16,
+            kind: SymKind::Func,
+            global: true,
+            defined: true,
+            from_symtab: false,
+            jni: None,
+            name_cut: true,
+        };
+        assert!(symbol_row(&sym).name_cut);
+        let whole = aemu_apk::Symbol {
+            name_cut: false,
+            ..sym
+        };
+        assert!(!symbol_row(&whole).name_cut);
+    }
 }

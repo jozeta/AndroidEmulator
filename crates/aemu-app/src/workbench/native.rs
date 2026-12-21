@@ -15,8 +15,12 @@
 //!   target (a step in the history). ARM32 isn't disassembled, and says so.
 //! - **Hook this** (export rows and the disassembly header) makes the Native
 //!   export hook through the core's `native_export_hook`, only when the
-//!   library's and the symbol's names are exact and the library is for the
-//!   device's ABI; otherwise it is off with its reason as small text.
+//!   library's and the symbol's names are exact (not cut by the reader:
+//!   `name_cut`) and the library is for the device's ABI; otherwise it is
+//!   off with its reason as small text. The views check through
+//!   `native_hook_refusal`, which makes no template.
+//! - **"◀ All native libraries"** is a place (`Place::NativeLibs`), so Back
+//!   returns to the library.
 //!
 //! Everything from the library is drawn as plain text through `clean`,
 //! nothing is hover-only, and `Debug` shows lengths only.
@@ -28,7 +32,7 @@ use crate::panels::menu::small_note;
 use crate::theme::palette_of;
 use aemu_core::{
     ARM32_REFUSED, Arch, Disasm, DisasmStart, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
-    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, native_export_hook,
+    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, native_hook_refusal,
 };
 use egui::{Button, Grid, Label, RichText, ScrollArea, TextEdit, Ui};
 use std::fmt;
@@ -62,6 +66,9 @@ pub const NOT_CODE: &str = "Not code";
 pub const TYPE_AN_ADDRESS: &str = "Type an address in hex, such as 0x1a2c";
 pub const NOT_AN_ADDRESS: &str = "Not a hex address";
 pub const DISASM_CUT: &str = "… cut at 64 KiB";
+pub const HOOK_WAITS: &str = "Hook this is ready once the disassembly is shown";
+/// The list's place in the breadcrumb.
+pub const NATIVE_LIBS_LABEL: &str = "Native libraries";
 const DISASM_CUT_OTHER: &str = "… the rest isn't shown (see the notes above)";
 const CUT_NOTE: &str = "Cut at 64 KiB";
 const PAGES: StepReasons = StepReasons {
@@ -76,10 +83,12 @@ const PAGES: StepReasons = StepReasons {
 #[derive(Clone, PartialEq, Eq)]
 pub enum NativeAction {
     Go(Place),
-    /// "Hook this" on `symbol` of library `lib` (its entry key).
+    /// "Hook this" on `symbol` of library `lib` (its entry key);
+    /// `name_cut` as the row or the disassembly said.
     Hook {
         lib: String,
         symbol: String,
+        name_cut: bool,
     },
 }
 
@@ -87,9 +96,13 @@ impl fmt::Debug for NativeAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NativeAction::Go(p) => write!(f, "Go({p:?})"),
-            NativeAction::Hook { lib, symbol } => write!(
+            NativeAction::Hook {
+                lib,
+                symbol,
+                name_cut,
+            } => write!(
                 f,
-                "Hook(lib: {} bytes, symbol: {} bytes)",
+                "Hook(lib: {} bytes, symbol: {} bytes, name_cut: {name_cut})",
                 lib.len(),
                 symbol.len()
             ),
@@ -127,36 +140,48 @@ fn abi_reason(lib_abi: &str, device_abi: Option<&str>) -> Option<String> {
 }
 
 /// Why "Hook this" on `symbol` of `lib` is off, if it is: another ABI
-/// than the device's, or a name the template can't hold exactly.
+/// than the device's, a name the reader cut (`name_cut`), or a name the
+/// template can't hold exactly. Only checks: no template is made.
 pub fn native_hook_problem(
     lib: &NativeLibRow,
     symbol: &str,
+    name_cut: bool,
     device_abi: Option<&str>,
 ) -> Option<String> {
     if let Some(reason) = abi_reason(&lib.abi, device_abi) {
         return Some(reason);
     }
-    native_export_hook(&lib.key, symbol)
-        .err()
-        .map(|r| super::code::refusal_text(r).to_owned())
+    native_hook_refusal(&lib.key, symbol, name_cut).map(|r| super::code::refusal_text(r).to_owned())
 }
 
 /// "Hook this" on the disassembly header: the symbol it started from.
+/// `symbol_cut` is the disassembly's `symbol_cut`, `None` until it is
+/// shown (until then the hook waits, since the name may be cut).
 pub fn disasm_hook(
     lib: &NativeLibRow,
     start: &DisasmStart,
+    symbol_cut: Option<bool>,
     device_abi: Option<&str>,
 ) -> Result<NativeAction, String> {
     let DisasmStart::Symbol(symbol) = start else {
         return Err(HOOK_NEEDS_SYMBOL.to_owned());
     };
-    match native_hook_problem(lib, symbol, device_abi) {
+    let Some(name_cut) = symbol_cut else {
+        return Err(HOOK_WAITS.to_owned());
+    };
+    match native_hook_problem(lib, symbol, name_cut, device_abi) {
         Some(reason) => Err(reason),
         None => Ok(NativeAction::Hook {
             lib: lib.key.clone(),
             symbol: symbol.clone(),
+            name_cut,
         }),
     }
+}
+
+/// "◀ All native libraries": the list, as a step in the history.
+pub fn all_libraries_action() -> NativeAction {
+    NativeAction::Go(Place::NativeLibs)
 }
 
 /// The part of a symbol row's detail the core writes from its own words
@@ -327,6 +352,12 @@ impl NativePane {
             self.filter.clear();
             self.ask_page(id, key, kind, 0, out);
         }
+    }
+
+    /// Shows the library list (a place of its own in the history).
+    pub fn show_list(&mut self, id: WorkbenchId, out: &mut Vec<WorkbenchCommand>) {
+        self.ensure(id, out);
+        self.shown = Shown::List;
     }
 
     /// Shows the disassembly from `start` in library `key` (asked unless
@@ -512,7 +543,10 @@ impl NativePane {
         match self.shown.clone() {
             Shown::List => self.list_ui(ui, device_abi),
             Shown::Lib(key, kind) => {
-                let lib = self.lib_or_note(ui, &key)?;
+                let mut action = None;
+                let Some(lib) = self.lib_or_note(ui, &key, &mut action) else {
+                    return action;
+                };
                 let mut action = self.header_ui(ui, &lib, Some(kind), device_abi);
                 if let Some(a) = self.table_ui(ui, id, &lib, kind, device_abi, out) {
                     action = Some(a);
@@ -520,7 +554,10 @@ impl NativePane {
                 action
             }
             Shown::Disasm(key, start) => {
-                let lib = self.lib_or_note(ui, &key)?;
+                let mut action = None;
+                let Some(lib) = self.lib_or_note(ui, &key, &mut action) else {
+                    return action;
+                };
                 let mut action = self.header_ui(ui, &lib, None, device_abi);
                 if let Some(a) = self.disasm_ui(ui, id, &lib, &start, device_abi, out) {
                     action = Some(a);
@@ -530,13 +567,19 @@ impl NativePane {
         }
     }
 
-    /// The library `key` (cloned), or a note that it isn't in the list.
-    fn lib_or_note(&mut self, ui: &mut Ui, key: &str) -> Option<NativeLibRow> {
+    /// The library `key` (cloned), or a note that it isn't in the list
+    /// with a link to the list (into `action`).
+    fn lib_or_note(
+        &self,
+        ui: &mut Ui,
+        key: &str,
+        action: &mut Option<NativeAction>,
+    ) -> Option<NativeLibRow> {
         let lib = self.lib(key).cloned();
         if lib.is_none() {
             small_note(ui, "That library isn't in this app.");
             if ui.link("All native libraries").clicked() {
-                self.shown = Shown::List;
+                *action = Some(all_libraries_action());
             }
         }
         lib
@@ -612,7 +655,7 @@ impl NativePane {
     ) -> Option<NativeAction> {
         let mut action = None;
         if ui.link("◀ All native libraries").clicked() {
-            self.shown = Shown::List;
+            action = Some(all_libraries_action());
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(clean(&lib.file, NAME_LIMIT)).strong());
@@ -658,12 +701,9 @@ impl NativePane {
                     start.clone(),
                 )));
             }
-            if !enabled {
-                disasm_reason = Some(if arm32 {
-                    ARM32_REFUSED
-                } else {
-                    DISASM_NEEDS_START
-                });
+            // ARM32's reason is said once, under the address field.
+            if !enabled && !arm32 {
+                disasm_reason = Some(DISASM_NEEDS_START);
             }
         });
         if let Some(reason) = disasm_reason {
@@ -773,9 +813,6 @@ impl NativePane {
         {
             small_note(ui, reason);
         }
-        if symbols && arm32 {
-            small_note(ui, ARM32_REFUSED);
-        }
         if visible.is_empty() {
             small_note(ui, "No row on this page matches the filter.");
             return None;
@@ -853,9 +890,9 @@ impl NativePane {
                                     return;
                                 }
                                 let problem = if code {
-                                    lib_hook_reason
-                                        .clone()
-                                        .or_else(|| native_hook_problem(lib, &r.name, None))
+                                    lib_hook_reason.clone().or_else(|| {
+                                        native_hook_problem(lib, &r.name, r.name_cut, None)
+                                    })
                                 } else {
                                     Some(HOOK_NOT_CODE.to_owned())
                                 };
@@ -865,6 +902,7 @@ impl NativePane {
                                             action = Some(NativeAction::Hook {
                                                 lib: key.clone(),
                                                 symbol: r.name.clone(),
+                                                name_cut: r.name_cut,
                                             });
                                         }
                                     }
@@ -895,23 +933,25 @@ impl NativePane {
         out: &mut Vec<WorkbenchCommand>,
     ) -> Option<NativeAction> {
         let mut action = None;
-        let arch = self
+        let shown = self
             .disasm
             .as_ref()
             .filter(|(l, s, _)| *l == lib.key && s == start)
-            .map(|(_, _, d)| arch_label(d.arch));
+            .map(|(_, _, d)| d);
+        let arch = shown.map(|d| arch_label(d.arch));
+        let symbol_cut = shown.map(|d| d.symbol_cut);
         ui.horizontal_wrapped(|ui| {
             let what = match arch {
                 Some(a) => format!("Disassembly of {} ({a})", start_label(start)),
                 None => format!("Disassembly of {}", start_label(start)),
             };
             ui.label(RichText::new(what).strong());
-            let hook = if is_arm32(&lib.abi) {
-                Err(ARM32_REFUSED.to_owned())
-            } else {
-                disasm_hook(lib, start, device_abi)
-            };
-            match hook {
+            if is_arm32(&lib.abi) {
+                // Its reason (ARM32) is said once, in the header above.
+                ui.add_enabled(false, Button::new("Hook this"));
+                return;
+            }
+            match disasm_hook(lib, start, symbol_cut, device_abi) {
                 Ok(a) => {
                     if ui.button("Hook this").clicked() {
                         action = Some(a);
@@ -1028,6 +1068,7 @@ fn lib_flags(lib: &NativeLibRow) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::code::HOOK_NAME_CUT;
     use super::super::code::tests::{draw, window};
     use super::super::{TEMPLATE_COPIED, TEMPLATE_SENT, WbTab, WorkbenchAction, WorkbenchWindow};
     use super::*;
@@ -1076,6 +1117,7 @@ mod tests {
             size: 16,
             name: name.into(),
             detail: detail.into(),
+            name_cut: false,
         }
     }
 
@@ -1133,6 +1175,7 @@ mod tests {
             lines,
             cut,
             notes,
+            symbol_cut: false,
         })
     }
 
@@ -1348,11 +1391,12 @@ mod tests {
         let x86 = lib(X86, "x86_64");
         let reason = "This library is for x86_64; the device runs arm64-v8a";
         assert_eq!(
-            native_hook_problem(&x86, "Java_com_ex_Native_check", Some("arm64-v8a")).as_deref(),
+            native_hook_problem(&x86, "Java_com_ex_Native_check", false, Some("arm64-v8a"))
+                .as_deref(),
             Some(reason)
         );
         assert_eq!(
-            native_hook_problem(&x86, "Java_com_ex_Native_check", None),
+            native_hook_problem(&x86, "Java_com_ex_Native_check", false, None),
             None,
             "no device: nothing to compare"
         );
@@ -1365,6 +1409,7 @@ mod tests {
         w.native_action(NativeAction::Hook {
             lib: X86.into(),
             symbol: "Java_com_ex_Native_check".into(),
+            name_cut: false,
         });
         assert!(w.actions.is_empty());
         assert_eq!(w.notice.as_deref(), Some(reason));
@@ -1376,6 +1421,7 @@ mod tests {
         w.native_action(NativeAction::Hook {
             lib: ARM.into(),
             symbol: "Java_com_ex_Native_check".into(),
+            name_cut: false,
         });
         assert_eq!(w.notice.as_deref(), Some(TEMPLATE_SENT));
         let [
@@ -1400,15 +1446,22 @@ mod tests {
             disasm_hook(
                 &lib(ARM, "arm64-v8a"),
                 &DisasmStart::Symbol("f".into()),
+                Some(false),
                 None
             ),
             Ok(NativeAction::Hook {
                 lib: ARM.into(),
-                symbol: "f".into()
+                symbol: "f".into(),
+                name_cut: false,
             })
         );
         assert_eq!(
-            disasm_hook(&lib(ARM, "arm64-v8a"), &DisasmStart::Address(0x10), None),
+            disasm_hook(
+                &lib(ARM, "arm64-v8a"),
+                &DisasmStart::Address(0x10),
+                Some(false),
+                None
+            ),
             Err(HOOK_NEEDS_SYMBOL.to_owned())
         );
         // No device: copied.
@@ -1416,6 +1469,7 @@ mod tests {
         w.native_action(NativeAction::Hook {
             lib: ARM.into(),
             symbol: "JNI_OnLoad".into(),
+            name_cut: false,
         });
         assert!(w.actions.is_empty());
         assert_eq!(w.notice.as_deref(), Some(TEMPLATE_COPIED));
@@ -1428,6 +1482,7 @@ mod tests {
         w.native_action(NativeAction::Hook {
             lib: ARM.into(),
             symbol: "bad\u{fffd}name".into(),
+            name_cut: false,
         });
         assert_eq!(
             w.notice.as_deref(),
@@ -1583,12 +1638,138 @@ mod tests {
             "{p:?} {:?}",
             NativeAction::Hook {
                 lib: ARM.into(),
-                symbol: "secret_name".into()
+                symbol: "secret_name".into(),
+                name_cut: false,
             }
         );
         assert!(
             !dbg.contains("libnative") && !dbg.contains("secret_name"),
             "{dbg}"
+        );
+    }
+
+    // ---- Fix round 1 (T19 review Minors 1, 2, 5 and 6) ----
+
+    #[test]
+    fn cut_name_disables_hook_with_reason() {
+        let arm = lib(ARM, "arm64-v8a");
+        assert_eq!(
+            native_hook_problem(&arm, "zapq", true, Some("arm64-v8a")).as_deref(),
+            Some(HOOK_NAME_CUT)
+        );
+        let mut cut = row(0x200, "zapq", "function, global");
+        cut.name_cut = true;
+        let mut p = pane_on(
+            ARM,
+            NativeViewKind::Exports,
+            rows(NativeViewKind::Exports, vec![cut]),
+        );
+        let (shown, _) = draw(|ui| {
+            p.ui(ui, ID, Some("arm64-v8a"), &mut vec![]);
+        });
+        assert!(shown.iter().any(|t| t == HOOK_NAME_CUT), "{shown:?}");
+        // The disassembly header: a cut start symbol, and one not shown yet.
+        let start = DisasmStart::Symbol("zapq".into());
+        assert_eq!(
+            disasm_hook(&arm, &start, Some(true), None),
+            Err(HOOK_NAME_CUT.to_owned())
+        );
+        assert_eq!(
+            disasm_hook(&arm, &start, None, None),
+            Err(HOOK_WAITS.to_owned())
+        );
+        let mut w = window_on(app(), Some("arm64-v8a"), ARM);
+        w.go(Place::Disasm(ARM.into(), start.clone()));
+        let (_, _, d) = requests(&w.out);
+        let WorkbenchUpdate::Disasm(mut answer) = disasm(vec![], false, vec![]) else {
+            unreachable!()
+        };
+        answer.symbol_cut = true;
+        w.apply(ID, d.expect("asked"), WorkbenchUpdate::Disasm(answer));
+        let (shown, _) = draw(|ui| {
+            w.native.ui(ui, ID, Some("arm64-v8a"), &mut vec![]);
+        });
+        assert!(shown.iter().any(|t| t == HOOK_NAME_CUT), "{shown:?}");
+        // Asked anyway: nothing is sent.
+        w.native_action(NativeAction::Hook {
+            lib: ARM.into(),
+            symbol: "zapq".into(),
+            name_cut: true,
+        });
+        assert!(w.actions.is_empty());
+        assert_eq!(w.notice.as_deref(), Some(HOOK_NAME_CUT));
+    }
+
+    #[test]
+    fn empty_device_abi_is_unknown() {
+        let mut set = super::super::WorkbenchWindows::default();
+        set.windows.push(super::super::Handle {
+            viewport: egui::ViewportId::from_hash_of("t"),
+            state: std::sync::Arc::new(std::sync::Mutex::new(window(app()))),
+        });
+        set.set_device_abis(|_| Some(String::new()));
+        set.with(0, |w| assert_eq!(w.device_abi, None));
+        set.set_device_abis(|_| Some("arm64-v8a".into()));
+        set.with(0, |w| {
+            assert_eq!(w.device_abi.as_deref(), Some("arm64-v8a"))
+        });
+    }
+
+    #[test]
+    fn arm32_reason_said_once() {
+        for kind in [NativeViewKind::Symbols, NativeViewKind::Exports] {
+            let mut p = pane_on(V7, kind, rows(kind, exports()));
+            let (shown, _) = draw(|ui| {
+                p.ui(ui, ID, Some("armeabi-v7a"), &mut vec![]);
+            });
+            let n = shown
+                .iter()
+                .filter(|t| *t == aemu_core::ARM32_REFUSED)
+                .count();
+            assert_eq!(n, 1, "{kind:?}: {shown:?}");
+        }
+        // The disassembly of an ARM32 library (the core refuses it) too.
+        let mut p = NativePane::default();
+        let mut out = vec![];
+        p.show_disasm(ID, V7.into(), DisasmStart::Address(0x1000), &mut out);
+        let (list, _, _) = requests(&out);
+        assert!(p.answer(list.expect("asked"), libs()).is_ok());
+        let (shown, _) = draw(|ui| {
+            p.ui(ui, ID, Some("armeabi-v7a"), &mut vec![]);
+        });
+        let n = shown
+            .iter()
+            .filter(|t| *t == aemu_core::ARM32_REFUSED)
+            .count();
+        assert_eq!(n, 1, "{shown:?}");
+    }
+
+    #[test]
+    fn all_libraries_link_is_a_nav_step() {
+        let mut w = window_on(WorkbenchSource::File("/x/a.apk".into()), None, ARM);
+        let lib_place = Place::Lib(ARM.into(), NativeViewKind::Exports);
+        assert_eq!(w.nav().current(), Some(&lib_place));
+        let crumbs = w.nav().breadcrumb();
+        assert_eq!(crumbs[0], (NATIVE_LIBS_LABEL.to_owned(), Place::NativeLibs));
+        assert_eq!(all_libraries_action(), NativeAction::Go(Place::NativeLibs));
+        w.native_action(all_libraries_action());
+        assert_eq!(w.nav().current(), Some(&Place::NativeLibs));
+        assert_eq!(w.tab(), WbTab::Native);
+        let (shown, _) = draw(|ui| {
+            w.native.ui(ui, ID, None, &mut vec![]);
+        });
+        assert!(
+            shown.iter().any(|t| t == "libold.so"),
+            "the list: {shown:?}"
+        );
+        w.back();
+        assert_eq!(w.nav().current(), Some(&lib_place));
+        let (shown, _) = draw(|ui| {
+            w.native.ui(ui, ID, None, &mut vec![]);
+        });
+        assert!(
+            shown.iter().any(|t| t == "Exports"),
+            "the library again: {shown:?}"
         );
     }
 }
