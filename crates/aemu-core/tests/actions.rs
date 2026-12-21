@@ -252,6 +252,9 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
     h.with_adb(&[
         // Upload's free-name script: the name is free.
         AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
+        // On a Research device the item goes to a new staging folder
+        // first (the shell user copies it into shared storage after).
+        AdbRule::ok("*mkdir*aemu-edit-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\" push \"*", "").then("sleep 30"),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -265,7 +268,12 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
             remote_dir: "/sdcard/".into(),
         },
     );
-    wait_for_log(&h, "push");
+    wait_for_log(&h, " push ");
+    assert!(
+        log_text(&h).contains("/data/local/tmp/aemu-edit-"),
+        "pushed to staging: {}",
+        log_text(&h)
+    );
     tool(&h, &id, ToolCommand::CancelTransfer);
     let u = h.wait_tool(&id, any_update);
     assert!(
