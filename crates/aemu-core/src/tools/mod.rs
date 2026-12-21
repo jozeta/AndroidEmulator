@@ -21,6 +21,7 @@ pub use clipboard::{
 };
 mod dbcopy;
 mod dbowner;
+mod dbstage;
 pub use dbcopy::{DB_COPY_CAP, copy_state_unknown};
 pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
 pub use dbowner::{

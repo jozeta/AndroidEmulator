@@ -92,6 +92,7 @@ fn backup(stamp: &str, unix: i64, size: u64) -> BackupInfo {
         size,
         sha256: "0".repeat(64),
         made: OffsetDateTime::from_unix_timestamp(unix).expect("time"),
+        parts: Vec::new(),
     }
 }
 

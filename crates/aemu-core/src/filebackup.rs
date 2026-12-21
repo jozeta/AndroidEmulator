@@ -11,6 +11,16 @@
 //! [`MAX_BACKUPS`] files and [`MAX_BACKUP_BYTES`] bytes, oldest removed
 //! first, never the newest backup of a file open in a viewer.
 //!
+//! A database backup (the SQLite editor's decision 12) is one record of up
+//! to three parts under one id: `<id>.bak` (the main file), `<id>.wal` and
+//! `<id>.journal` (when the device had them), with a version-2 sidecar that
+//! names each part's size and SHA-256. Its parts are streamed from the
+//! device into owner-only temporary files of a [`DbBackupDraft`], hashed
+//! here in 1 MiB reads and renamed into place by [`DbBackupDraft::commit`];
+//! nothing large is held in memory. A record counts with all its parts
+//! toward the caps and is pruned whole. [`BackupStore::read`] refuses a
+//! database record and [`BackupStore::read_database`] a text one.
+//!
 //! Files are written under a temporary name and renamed into place, and
 //! nothing is ever read or written through a link. The folder is outside
 //! `workspaces`, so no workspace export holds a backup. Nothing here logs a
@@ -41,7 +51,11 @@ pub const MAX_BACKUP_BYTES: u64 = 1 << 30;
 /// The folder under the store's root that holds one folder per device.
 const FILES: &str = "files";
 const BAK: &str = ".bak";
+const WAL: &str = ".wal";
+const JOURNAL: &str = ".journal";
 const SIDECAR: &str = ".json";
+/// The start of a database draft's temporary file names.
+const DRAFT_PREFIX: &str = ".dbpart-";
 /// `YYYYMMDDTHHMMSSmmmZ`.
 const STAMP_LEN: usize = 19;
 const HASH_LEN: usize = 8;
@@ -53,11 +67,87 @@ const DEVICE_MAX: usize = 128;
 const SIDECAR_CAP: u64 = 64 * 1024;
 /// The most folder entries looked at in one scan.
 const MAX_SCAN: usize = 20_000;
-/// The sidecar format written.
+/// The sidecar format of a text backup.
 const SIDECAR_VERSION: u32 = 1;
+/// The sidecar format of a database backup (with its parts).
+const DB_SIDECAR_VERSION: u32 = 2;
+/// The read size when a part is hashed.
+const HASH_CHUNK: usize = 1024 * 1024;
+
+/// Why a database backup isn't kept: it alone is over the byte cap.
+pub const BACKUP_TOO_BIG: &str =
+    "This database's backup would be over 1 GiB, so it can't be kept and nothing was written.";
+/// Why [`BackupStore::read`] refuses a database record.
+pub const IS_DATABASE_BACKUP: &str = "This is a database backup";
+/// Why [`BackupStore::read_database`] refuses a text record.
+pub const NOT_DATABASE_BACKUP: &str = "This isn't a database backup";
 
 /// One writer at a time (puts, prunes and deletes), across every store.
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// The temporary files of the database drafts alive now, which a sweep
+/// leaves alone (a draft is filled from the device without [`LOCK`]).
+static DRAFTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// One file of a database: the main file or the `-wal` or `-journal` beside
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DbPart {
+    Main,
+    Wal,
+    Journal,
+}
+
+impl DbPart {
+    /// Every part, in the order a record lists them.
+    pub const ALL: [DbPart; 3] = [DbPart::Main, DbPart::Wal, DbPart::Journal];
+
+    /// What the device file's name has after the database's: `""`, `-wal`
+    /// or `-journal`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            DbPart::Main => "",
+            DbPart::Wal => "-wal",
+            DbPart::Journal => "-journal",
+        }
+    }
+
+    /// The backup file's extension: `.bak`, `.wal` or `.journal`.
+    pub fn backup_ext(self) -> &'static str {
+        match self {
+            DbPart::Main => BAK,
+            DbPart::Wal => WAL,
+            DbPart::Journal => JOURNAL,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            DbPart::Main => "main",
+            DbPart::Wal => "wal",
+            DbPart::Journal => "journal",
+        }
+    }
+}
+
+/// One file of a database backup, as its sidecar names it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPart {
+    pub part: DbPart,
+    pub size: u64,
+    /// SHA-256 of its bytes, lower-case hex.
+    pub sha256: String,
+}
+
+impl fmt::Debug for BackupPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupPart")
+            .field("part", &self.part)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
 
 /// A backup's name without its extension, checked on every use.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,6 +181,16 @@ pub struct BackupInfo {
     pub sha256: String,
     /// When it was made (UTC, from its name).
     pub made: OffsetDateTime,
+    /// A database backup's parts, main first (`size` is their sum and
+    /// `sha256` the main file's); empty for a text backup.
+    pub parts: Vec<BackupPart>,
+}
+
+impl BackupInfo {
+    /// Whether this is a database backup (with parts).
+    pub fn is_database(&self) -> bool {
+        !self.parts.is_empty()
+    }
 }
 
 impl fmt::Debug for BackupInfo {
@@ -100,6 +200,7 @@ impl fmt::Debug for BackupInfo {
             .field("path_len", &self.path.len())
             .field("size", &self.size)
             .field("made", &self.made)
+            .field("parts", &self.parts)
             .finish_non_exhaustive()
     }
 }
@@ -120,13 +221,29 @@ pub enum BackupsCommand {
     DeleteAll,
 }
 
-/// What a sidecar holds.
+/// What a sidecar holds: version 1 (a text backup) has no `parts`;
+/// version 2 (a database backup) lists them, main first.
 #[derive(Serialize, Deserialize)]
 struct Sidecar {
     version: u32,
     path: String,
     size: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<BackupPart>>,
+}
+
+impl Sidecar {
+    fn info(self, stem: String) -> Option<BackupInfo> {
+        Some(BackupInfo {
+            made: from_stamp(&stem)?,
+            id: BackupId(stem),
+            path: self.path,
+            size: self.size,
+            sha256: self.sha256,
+            parts: self.parts.unwrap_or_default(),
+        })
+    }
 }
 
 /// The backups under `root` (the data folder's `backups`).
@@ -194,6 +311,7 @@ impl BackupStore {
             path: path.to_owned(),
             size: bytes.len() as u64,
             sha256: sha256.clone(),
+            parts: None,
         })
         .map_err(io::Error::other)?;
         let mut last = None;
@@ -219,6 +337,7 @@ impl BackupStore {
                 size: bytes.len() as u64,
                 sha256,
                 made,
+                parts: Vec::new(),
             };
             return Ok((info, note));
         }
@@ -241,13 +360,7 @@ impl BackupStore {
                 if car.path != path {
                     return None;
                 }
-                Some(BackupInfo {
-                    made: from_stamp(&stem)?,
-                    id: BackupId(stem),
-                    path: car.path,
-                    size: car.size,
-                    sha256: car.sha256,
-                })
+                car.info(stem)
             })
             .collect();
         out.sort_by(|a, b| b.id.cmp(&a.id));
@@ -266,6 +379,9 @@ impl BackupStore {
         plain_dir(&self.root.join(FILES))?;
         plain_dir(&dir)?;
         let car = read_sidecar(&dir, &id.0).ok_or_else(|| invalid_data("No readable record"))?;
+        if car.version != SIDECAR_VERSION {
+            return Err(invalid_input(IS_DATABASE_BACKUP));
+        }
         let file = open_plain(&dir.join(format!("{}{BAK}", id.0)))?;
         let len = file.metadata()?.len();
         if len != car.size || car.size > EDIT_CAP as u64 {
@@ -280,6 +396,84 @@ impl BackupStore {
             return Err(invalid_data("The backup's bytes don't match its record"));
         }
         Ok(bytes)
+    }
+
+    /// The most bytes of backups kept per device (a database record larger
+    /// than this alone isn't kept).
+    pub(crate) fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Starts a database backup of `path` on `device`: the device folder is
+    /// made (owner-only), and the draft names one temporary file per part,
+    /// to be filled (created new, owner-only) and then committed. Dropping
+    /// the draft removes them.
+    pub fn begin_database(&self, device: &str, path: &str) -> io::Result<DbBackupDraft> {
+        let dir = self
+            .device_dir(device)
+            .ok_or_else(|| invalid_input("Not a device name"))?;
+        {
+            let _turn = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            ensure_owner_only_dir(&self.root)?;
+            ensure_owner_only_dir(&self.root.join(FILES))?;
+            ensure_owner_only_dir(&dir)?;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let files = DbPart::ALL.map(|part| {
+            dir.join(format!(
+                "{DRAFT_PREFIX}{}-{n}-{}.tmp",
+                std::process::id(),
+                part.word()
+            ))
+        });
+        DRAFTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(files.iter().cloned());
+        Ok(DbBackupDraft {
+            store: self.clone(),
+            dir,
+            path: path.to_owned(),
+            files,
+        })
+    }
+
+    /// Database backup `id`'s parts, main first, each with its file and
+    /// SHA-256: every part is checked to be a plain file (never a link) of
+    /// the size and SHA-256 its sidecar names, hashed in 1 MiB reads. A text
+    /// backup is refused.
+    pub fn read_database(
+        &self,
+        device: &str,
+        id: &BackupId,
+    ) -> io::Result<Vec<(DbPart, PathBuf, String)>> {
+        if !valid_id(&id.0) {
+            return Err(invalid_input("Not a backup name"));
+        }
+        let dir = self
+            .device_dir(device)
+            .ok_or_else(|| invalid_input("Not a device name"))?;
+        plain_dir(&self.root.join(FILES))?;
+        plain_dir(&dir)?;
+        let car = read_sidecar(&dir, &id.0).ok_or_else(|| invalid_data("No readable record"))?;
+        let parts = match car.parts {
+            Some(parts) if car.version == DB_SIDECAR_VERSION => parts,
+            _ => return Err(invalid_input(NOT_DATABASE_BACKUP)),
+        };
+        let mut out = Vec::with_capacity(parts.len());
+        for p in parts {
+            let file = dir.join(format!("{}{}", id.0, p.part.backup_ext()));
+            let (size, sha256) = hash_plain(&file)?;
+            if size != p.size {
+                return Err(invalid_data("The backup's size doesn't match its record"));
+            }
+            if sha256 != p.sha256 {
+                return Err(invalid_data("The backup's bytes don't match its record"));
+            }
+            out.push((p.part, file, sha256));
+        }
+        Ok(out)
     }
 
     /// Deletes device `device`'s backups (a link in place of its folder is
@@ -365,7 +559,10 @@ impl BackupStore {
                 continue;
             }
             if std::fs::remove_file(dir.join(format!("{stem}{BAK}"))).is_ok() {
-                let _ = std::fs::remove_file(dir.join(format!("{stem}{SIDECAR}")));
+                // A database record goes whole.
+                for ext in [WAL, JOURNAL, SIDECAR] {
+                    let _ = std::fs::remove_file(dir.join(format!("{stem}{ext}")));
+                }
                 files -= 1;
                 bytes = bytes.saturating_sub(*size);
                 removed += 1;
@@ -376,6 +573,193 @@ impl BackupStore {
         }
         PruneNote { removed }
     }
+}
+
+/// A database backup being made (see [`BackupStore::begin_database`]): one
+/// temporary file per part in the device folder, removed when the draft is
+/// dropped uncommitted.
+pub struct DbBackupDraft {
+    store: BackupStore,
+    dir: PathBuf,
+    path: String,
+    /// The temporary files, in [`DbPart::ALL`]'s order.
+    files: [PathBuf; 3],
+}
+
+impl fmt::Debug for DbBackupDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbBackupDraft")
+            .field("path_len", &self.path.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DbBackupDraft {
+    /// The temporary file `part` is written to (it doesn't exist yet: the
+    /// writer creates it new and owner-only, never through a link).
+    pub fn part_file(&self, part: DbPart) -> &Path {
+        match part {
+            DbPart::Main => &self.files[0],
+            DbPart::Wal => &self.files[1],
+            DbPart::Journal => &self.files[2],
+        }
+    }
+
+    /// Keeps the `present` parts (the main file among them) as one record:
+    /// each is checked to be a plain file, made owner-only and hashed in
+    /// 1 MiB reads; a record over the byte cap is refused with
+    /// [`BACKUP_TOO_BIG`] (kind `FileTooLarge`) and nothing is kept. Then
+    /// the parts are renamed into place (the main file last), the version-2
+    /// sidecar written, and the oldest backups past the caps removed, never
+    /// the new one nor the newest of each path in `pinned`.
+    pub fn commit(
+        self,
+        present: &[DbPart],
+        pinned: &[String],
+    ) -> io::Result<(BackupInfo, PruneNote)> {
+        if !present.contains(&DbPart::Main) {
+            return Err(invalid_input("A database backup needs its main file"));
+        }
+        let mut parts = Vec::new();
+        let mut total: u64 = 0;
+        for part in DbPart::ALL.into_iter().filter(|p| present.contains(p)) {
+            let (size, sha256) = hash_plain_private(self.part_file(part))?;
+            total = total.saturating_add(size);
+            if total > self.store.max_bytes {
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, BACKUP_TOO_BIG));
+            }
+            parts.push(BackupPart { part, size, sha256 });
+        }
+        let main_sha = parts.first().map(|p| p.sha256.clone()).unwrap_or_default();
+        let sidecar = serde_json::to_vec(&Sidecar {
+            version: DB_SIDECAR_VERSION,
+            path: self.path.clone(),
+            size: total,
+            sha256: main_sha.clone(),
+            parts: Some(parts.clone()),
+        })
+        .map_err(io::Error::other)?;
+        let path_hash = sha256_hex(self.path.as_bytes());
+        let tail = format!(
+            "-{}-{}",
+            safe_form(&self.path),
+            path_hash.get(..HASH_LEN).unwrap_or_default()
+        );
+        let _turn = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        plain_dir(&self.dir)?;
+        let mut last = None;
+        for _ in 0..8 {
+            let ms = next_ms();
+            let stem = format!("{}{tail}", stamp(ms));
+            let names =
+                [BAK, WAL, JOURNAL, SIDECAR].map(|ext| self.dir.join(format!("{stem}{ext}")));
+            if names.iter().any(|n| taken(n)) {
+                last = Some(io::Error::from(io::ErrorKind::AlreadyExists));
+                continue;
+            }
+            let made = from_ms(ms).ok_or_else(|| io::Error::other("bad time"))?;
+            // The -wal and -journal first, the main file last: a crash in
+            // between leaves parts without a `.bak`, which the next sweep
+            // removes.
+            let mut renamed: Vec<PathBuf> = Vec::new();
+            let order = parts.iter().rev().map(|p| p.part);
+            let mut result = Ok(());
+            for part in order {
+                let to = self.dir.join(format!("{stem}{}", part.backup_ext()));
+                match std::fs::rename(self.part_file(part), &to) {
+                    Ok(()) => renamed.push(to),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            let result = result.and_then(|()| {
+                sync_dir(&self.dir);
+                write_atomic(&self.dir, &format!("{stem}{SIDECAR}"), &sidecar)
+            });
+            if let Err(e) = result {
+                for file in &renamed {
+                    let _ = std::fs::remove_file(file);
+                }
+                return Err(e);
+            }
+            let note = self.store.prune(&self.dir, pinned, &stem);
+            let info = BackupInfo {
+                id: BackupId(stem),
+                path: self.path.clone(),
+                size: total,
+                sha256: main_sha,
+                made,
+                parts,
+            };
+            return Ok((info, note));
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("no free backup name")))
+    }
+}
+
+impl Drop for DbBackupDraft {
+    fn drop(&mut self) {
+        for file in &self.files {
+            // Gone after a commit's rename; else a temporary file to remove.
+            if let Err(e) = std::fs::remove_file(file)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!("couldn't remove a backup's temporary file: {}", e.kind());
+            }
+        }
+        DRAFTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|f| !self.files.contains(f));
+    }
+}
+
+/// The size and SHA-256 (lower-case hex) of what `reader` gives, read in
+/// 1 MiB pieces.
+pub(crate) fn sha256_stream(mut reader: impl Read) -> io::Result<(u64, String)> {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buf = vec![0u8; HASH_CHUNK];
+    let mut size: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        ctx.update(buf.get(..n).unwrap_or_default());
+        size = size.saturating_add(n as u64);
+    }
+    let digest = ctx.finish();
+    Ok((
+        size,
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+    ))
+}
+
+/// The size and SHA-256 of the plain file (never a link) at `path`, which
+/// must be as long as the bytes read.
+fn hash_plain(path: &Path) -> io::Result<(u64, String)> {
+    let file = open_plain(path)?;
+    let len = file.metadata()?.len();
+    let (size, sha256) = sha256_stream(&file)?;
+    if size != len {
+        return Err(invalid_data("The file changed while it was read"));
+    }
+    Ok((size, sha256))
+}
+
+/// [`hash_plain`] for a draft's part, made owner-only first (through the
+/// open file, so a link can't redirect it).
+fn hash_plain_private(path: &Path) -> io::Result<(u64, String)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        open_plain(path)?.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    hash_plain(path)
 }
 
 /// Answers a Settings backups command with `Event::FileBackups`.
@@ -543,8 +927,26 @@ fn plain_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// The backups in `dir` as `(stem, size)`: plain files (never links) named
-/// `<valid id>.bak`, from at most [`MAX_SCAN`] entries.
+/// `<valid id>.bak`, from at most [`MAX_SCAN`] entries, each with the sizes
+/// of its plain `<stem>.wal` and `<stem>.journal` added (a database
+/// record's parts count together).
 fn scan_backups(dir: &Path) -> Vec<(String, u64)> {
+    let mut records = scan_mains(dir);
+    for (stem, size) in &mut records {
+        for ext in [WAL, JOURNAL] {
+            if let Ok(meta) = std::fs::symlink_metadata(dir.join(format!("{stem}{ext}")))
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+            {
+                *size = size.saturating_add(meta.len());
+            }
+        }
+    }
+    records
+}
+
+/// The `.bak` files of [`scan_backups`], each with its own size only.
+fn scan_mains(dir: &Path) -> Vec<(String, u64)> {
     if plain_dir(dir).is_err() {
         return Vec::new();
     }
@@ -564,20 +966,30 @@ fn scan_backups(dir: &Path) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Removes temporary files a crash left and sidecars without a backup
-/// (the caller holds the lock, so no write is under way).
+/// Removes temporary files a crash left (never a live database draft's),
+/// and sidecars, `.wal` and `.journal` files without a backup (the caller
+/// holds the lock, so no other write is under way).
 fn sweep_leftovers(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let drafts = DRAFTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     for entry in entries.take(MAX_SCAN).flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let leftover = (name.starts_with('.') && name.ends_with(".tmp"))
-            || name
-                .strip_suffix(SIDECAR)
-                .is_some_and(|stem| valid_id(stem) && !taken(&dir.join(format!("{stem}{BAK}"))));
+        let orphan = |ext: &str| {
+            name.strip_suffix(ext)
+                .is_some_and(|stem| valid_id(stem) && !taken(&dir.join(format!("{stem}{BAK}"))))
+        };
+        let leftover =
+            (name.starts_with('.') && name.ends_with(".tmp") && !drafts.contains(&entry.path()))
+                || orphan(SIDECAR)
+                || orphan(WAL)
+                || orphan(JOURNAL);
         let plain = entry.file_type().is_ok_and(|t| !t.is_dir());
         if leftover && plain {
             let _ = std::fs::remove_file(entry.path());
@@ -586,7 +998,9 @@ fn sweep_leftovers(dir: &Path) {
 }
 
 /// The sidecar of `stem` in `dir`: a plain file, at most [`SIDECAR_CAP`]
-/// bytes, of our version, with a SHA-256 in lower-case hex.
+/// bytes, with a SHA-256 in lower-case hex; version 1 without parts, or
+/// version 2 whose parts (main first, each part once) have SHA-256s, sizes
+/// that add up to `size`, and the main file's SHA-256 as `sha256`.
 fn read_sidecar(dir: &Path, stem: &str) -> Option<Sidecar> {
     let file = open_plain(&dir.join(format!("{stem}{SIDECAR}"))).ok()?;
     let mut bytes = Vec::new();
@@ -595,12 +1009,35 @@ fn read_sidecar(dir: &Path, stem: &str) -> Option<Sidecar> {
         return None;
     }
     let car: Sidecar = serde_json::from_slice(&bytes).ok()?;
-    let hash_ok = car.sha256.len() == 64
-        && car
-            .sha256
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    (car.version == SIDECAR_VERSION && hash_ok).then_some(car)
+    let valid = is_sha256(&car.sha256)
+        && match (car.version, &car.parts) {
+            (SIDECAR_VERSION, None) => true,
+            (DB_SIDECAR_VERSION, Some(parts)) => valid_parts(parts, car.size, &car.sha256),
+            _ => false,
+        };
+    valid.then_some(car)
+}
+
+/// Lower-case hex SHA-256.
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// A database record's parts: the main file first with `sha256`, each part
+/// at most once, every SHA-256 well formed, sizes adding up to `size`.
+fn valid_parts(parts: &[BackupPart], size: u64, sha256: &str) -> bool {
+    let main_first = parts
+        .first()
+        .is_some_and(|p| p.part == DbPart::Main && p.sha256 == sha256);
+    let once = DbPart::ALL
+        .iter()
+        .all(|k| parts.iter().filter(|p| p.part == *k).count() <= 1);
+    let sum = parts
+        .iter()
+        .try_fold(0u64, |acc, p| acc.checked_add(p.size));
+    main_first && once && parts.iter().all(|p| is_sha256(&p.sha256)) && sum == Some(size)
 }
 
 /// Opens a plain file for reading, never through a link (and never
@@ -1011,5 +1448,317 @@ mod tests {
         let (info, _) = store.put(DEV, PREFS, b"x", &[]).unwrap();
         let text = format!("{info:?} {:?}", info.id);
         assert!(!text.contains("shared_prefs"), "{text}");
+        let draft = store.begin_database(DEV, DB).unwrap();
+        let text = format!("{draft:?}");
+        assert!(!text.contains("databases"), "{text}");
+        assert!(!text.contains(".tmp"), "{text}");
+    }
+
+    const DB: &str = "/data/data/com.x/databases/a.db";
+
+    /// A draft with `parts` written as given, committed.
+    fn db_backup(
+        store: &BackupStore,
+        parts: &[(DbPart, &[u8])],
+    ) -> io::Result<(BackupInfo, PruneNote)> {
+        let draft = store.begin_database(DEV, DB)?;
+        for (part, bytes) in parts {
+            std::fs::write(draft.part_file(*part), bytes).unwrap();
+        }
+        let present: Vec<DbPart> = parts.iter().map(|(p, _)| *p).collect();
+        draft.commit(&present, &[])
+    }
+
+    fn part_names(info: &BackupInfo) -> [String; 3] {
+        let id = info.id.as_str();
+        [
+            format!("{id}.bak"),
+            format!("{id}.wal"),
+            format!("{id}.journal"),
+        ]
+    }
+
+    #[test]
+    fn db_part_names() {
+        assert_eq!(DbPart::Main.suffix(), "");
+        assert_eq!(DbPart::Wal.suffix(), "-wal");
+        assert_eq!(DbPart::Journal.suffix(), "-journal");
+        assert_eq!(DbPart::Main.backup_ext(), ".bak");
+        assert_eq!(DbPart::Wal.backup_ext(), ".wal");
+        assert_eq!(DbPart::Journal.backup_ext(), ".journal");
+    }
+
+    #[test]
+    fn database_backup_keeps_main_wal_and_journal() {
+        let (_tmp, store) = store();
+        let (info, note) = db_backup(
+            &store,
+            &[
+                (DbPart::Main, b"main-bytes"),
+                (DbPart::Wal, b"wal"),
+                (DbPart::Journal, b"journal!"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(note, PruneNote { removed: 0 });
+        assert!(info.is_database());
+        assert_eq!(info.size, 10 + 3 + 8);
+        assert_eq!(info.sha256, sha256_hex(b"main-bytes"));
+        assert_eq!(
+            info.parts,
+            vec![
+                BackupPart {
+                    part: DbPart::Main,
+                    size: 10,
+                    sha256: sha256_hex(b"main-bytes")
+                },
+                BackupPart {
+                    part: DbPart::Wal,
+                    size: 3,
+                    sha256: sha256_hex(b"wal")
+                },
+                BackupPart {
+                    part: DbPart::Journal,
+                    size: 8,
+                    sha256: sha256_hex(b"journal!")
+                },
+            ]
+        );
+        let dir = store.device_dir(DEV).unwrap();
+        let [bak, wal, journal] = part_names(&info);
+        assert_eq!(std::fs::read(dir.join(&bak)).unwrap(), b"main-bytes");
+        assert_eq!(std::fs::read(dir.join(&wal)).unwrap(), b"wal");
+        assert_eq!(std::fs::read(dir.join(&journal)).unwrap(), b"journal!");
+        // The sidecar is version 2 with three parts.
+        let json = dir.join(format!("{}.json", info.id.as_str()));
+        let car: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        assert_eq!(car["version"], 2);
+        assert_eq!(car["path"], DB);
+        assert_eq!(car["size"], 21);
+        assert_eq!(car["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(car["parts"][1]["part"], "wal");
+        // One record in the list, its size the sum; usage counts one.
+        let list = store.list(DEV, DB);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].size, 21);
+        assert_eq!(list[0].parts, info.parts);
+        assert_eq!(store.usage(), (21, 1));
+        // Nothing else is left (no temporary files).
+        assert_eq!(files_in(&dir).len(), 4, "{:?}", files_in(&dir));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [bak, wal, journal, format!("{}.json", info.id.as_str())] {
+                let mode = std::fs::metadata(dir.join(&name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
+        // Without a -wal or -journal only the main file is kept.
+        let (main_only, _) = db_backup(&store, &[(DbPart::Main, b"m")]).unwrap();
+        assert_eq!(main_only.parts.len(), 1);
+        let [_, wal, journal] = part_names(&main_only);
+        assert!(!dir.join(wal).exists());
+        assert!(!dir.join(journal).exists());
+    }
+
+    #[test]
+    fn database_backup_size_counts_toward_1_gib_and_prunes_oldest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BackupStore::with_limits(tmp.path().join("b"), 200, 100);
+        let (old_db, _) =
+            db_backup(&store, &[(DbPart::Main, &[0; 5]), (DbPart::Wal, &[0; 5])]).unwrap();
+        let (a, _) = store.put(DEV, PREFS, &[1; 40], &[]).unwrap();
+        // 10 + 40 + 40 = 90: within the cap.
+        let (b, note) = store.put(DEV, PREFS, &[2; 40], &[]).unwrap();
+        assert_eq!(note, PruneNote { removed: 0 });
+        // 90 + 50 = 140: the oldest records go until it fits (the old
+        // database record with both of its parts, then the oldest text one).
+        let (new_db, note) = db_backup(
+            &store,
+            &[
+                (DbPart::Main, &[3; 30]),
+                (DbPart::Wal, &[4; 10]),
+                (DbPart::Journal, &[5; 10]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(note, PruneNote { removed: 2 });
+        let dir = store.device_dir(DEV).unwrap();
+        for name in part_names(&old_db) {
+            assert!(
+                !dir.join(name).exists(),
+                "every part of a pruned record goes"
+            );
+        }
+        assert!(!dir.join(format!("{}.json", old_db.id.as_str())).exists());
+        assert!(!dir.join(format!("{}.bak", a.id.as_str())).exists());
+        assert!(dir.join(format!("{}.bak", b.id.as_str())).exists());
+        assert_eq!(store.list(DEV, DB), vec![new_db.clone()]);
+        assert_eq!(store.usage(), (90, 2));
+        // A text backup that pushes it over prunes the oldest (text) one;
+        // the database record counts as 50 bytes, not as its main file's 30.
+        let (c, note) = store.put(DEV, PREFS, &[6; 40], &[]).unwrap();
+        assert_eq!(note, PruneNote { removed: 1 });
+        assert_eq!(store.list(DEV, DB), vec![new_db.clone()]);
+        let texts: Vec<BackupId> = store.list(DEV, PREFS).into_iter().map(|i| i.id).collect();
+        assert_eq!(texts, vec![c.id]);
+        assert_eq!(store.usage(), (90, 2));
+        // Then a second database record pushes the first one out whole.
+        let (_, note) = db_backup(&store, &[(DbPart::Main, &[7; 50])]).unwrap();
+        assert_eq!(note, PruneNote { removed: 1 });
+        for name in part_names(&new_db) {
+            assert!(
+                !dir.join(name).exists(),
+                "every part of a pruned record goes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_over_the_byte_cap_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = BackupStore::with_limits(tmp.path().join("b"), 200, 100);
+        let (keep, _) = store.put(DEV, PREFS, &[1; 40], &[]).unwrap();
+        let e =
+            db_backup(&store, &[(DbPart::Main, &[0; 60]), (DbPart::Wal, &[0; 41])]).unwrap_err();
+        assert_eq!(e.to_string(), BACKUP_TOO_BIG);
+        assert!(
+            BACKUP_TOO_BIG.contains("over 1 GiB") && BACKUP_TOO_BIG.contains("nothing was written")
+        );
+        let dir = store.device_dir(DEV).unwrap();
+        let names = files_in(&dir);
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        // Nothing older was pruned for it.
+        assert_eq!(store.list(DEV, PREFS), vec![keep.clone()]);
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_database_checks_every_part() {
+        let (tmp, store) = store();
+        let (info, _) = db_backup(
+            &store,
+            &[
+                (DbPart::Main, b"main"),
+                (DbPart::Wal, b"wal-bytes"),
+                (DbPart::Journal, b"journal"),
+            ],
+        )
+        .unwrap();
+        let dir = store.device_dir(DEV).unwrap();
+        let read = store.read_database(DEV, &info.id).unwrap();
+        let [bak, wal, journal] = part_names(&info);
+        assert_eq!(
+            read,
+            vec![
+                (DbPart::Main, dir.join(&bak), sha256_hex(b"main")),
+                (DbPart::Wal, dir.join(&wal), sha256_hex(b"wal-bytes")),
+                (DbPart::Journal, dir.join(&journal), sha256_hex(b"journal")),
+            ]
+        );
+        // A flipped byte in the -wal (same size) is refused.
+        std::fs::write(dir.join(&wal), b"wal-bytez").unwrap();
+        assert_eq!(
+            store.read_database(DEV, &info.id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::write(dir.join(&wal), b"wal-bytes").unwrap();
+        store.read_database(DEV, &info.id).unwrap();
+        // A -journal replaced by a link (to the same bytes) is refused.
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"journal").unwrap();
+        std::fs::remove_file(dir.join(&journal)).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(&journal)).unwrap();
+        assert!(store.read_database(DEV, &info.id).is_err());
+        // A missing part is refused too.
+        std::fs::remove_file(dir.join(&journal)).unwrap();
+        assert!(store.read_database(DEV, &info.id).is_err());
+    }
+
+    #[test]
+    fn text_and_database_reads_refuse_each_other() {
+        let (_tmp, store) = store();
+        let (text, _) = store.put(DEV, PREFS, b"<map/>", &[]).unwrap();
+        let (db, _) = db_backup(&store, &[(DbPart::Main, b"sqlite")]).unwrap();
+        assert!(!text.is_database());
+        assert!(text.parts.is_empty());
+        let e = store.read(DEV, &db.id).unwrap_err();
+        assert!(e.to_string().contains("This is a database backup"), "{e}");
+        assert!(store.read_database(DEV, &text.id).is_err());
+        // Each still reads its own kind.
+        assert_eq!(store.read(DEV, &text.id).unwrap(), b"<map/>");
+        assert_eq!(store.read_database(DEV, &db.id).unwrap().len(), 1);
+        // A version-1 sidecar that names parts isn't taken as either.
+        let dir = store.device_dir(DEV).unwrap();
+        let json = dir.join(format!("{}.json", text.id.as_str()));
+        let mut car: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        car["parts"] = serde_json::json!([{"part": "main", "size": 6, "sha256": text.sha256}]);
+        std::fs::write(&json, serde_json::to_vec(&car).unwrap()).unwrap();
+        assert!(store.read(DEV, &text.id).is_err());
+        assert!(store.read_database(DEV, &text.id).is_err());
+    }
+
+    #[test]
+    fn leftover_parts_without_a_record_are_swept() {
+        let (_tmp, store) = store();
+        let (db, _) = db_backup(
+            &store,
+            &[
+                (DbPart::Main, b"m"),
+                (DbPart::Wal, b"w"),
+                (DbPart::Journal, b"j"),
+            ],
+        )
+        .unwrap();
+        let dir = store.device_dir(DEV).unwrap();
+        // A crash left a -wal and a -journal whose main file never arrived.
+        let orphan = "20200101T000000000Z-_data_data_com.x_databases_a.db-0123abcd";
+        std::fs::write(dir.join(format!("{orphan}.wal")), b"w").unwrap();
+        std::fs::write(dir.join(format!("{orphan}.journal")), b"j").unwrap();
+        // And a crashed draft's temporary file.
+        std::fs::write(dir.join(".dbpart-1-2-wal.tmp"), b"w").unwrap();
+        // The next put sweeps them; the live record keeps every part.
+        store.put(DEV, PREFS, b"x", &[]).unwrap();
+        let names = files_in(&dir);
+        assert!(!names.iter().any(|n| n.starts_with(orphan)), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+        for name in part_names(&db) {
+            assert!(names.contains(&name), "{name} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn dropping_a_draft_removes_its_temp_files() {
+        let (_tmp, store) = store();
+        let dir = store.device_dir(DEV).unwrap();
+        let draft = store.begin_database(DEV, DB).unwrap();
+        let mut temps = Vec::new();
+        for part in [DbPart::Main, DbPart::Wal, DbPart::Journal] {
+            let file = draft.part_file(part).to_path_buf();
+            assert_eq!(file.parent(), Some(dir.as_path()));
+            let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(name.starts_with('.') && name.ends_with(".tmp"), "{name}");
+            std::fs::write(&file, b"x").unwrap();
+            temps.push(file);
+        }
+        // A put meanwhile (with its sweep) leaves a live draft's files alone.
+        store.put(DEV, PREFS, b"x", &[]).unwrap();
+        assert!(temps.iter().all(|t| t.exists()));
+        drop(draft);
+        assert!(temps.iter().all(|t| !t.exists()));
+        // A commit without the main file fails and leaves nothing behind.
+        let draft = store.begin_database(DEV, DB).unwrap();
+        std::fs::write(draft.part_file(DbPart::Wal), b"w").unwrap();
+        assert!(draft.commit(&[DbPart::Wal], &[]).is_err());
+        let names = files_in(&dir);
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        assert!(store.list(DEV, DB).is_empty());
     }
 }

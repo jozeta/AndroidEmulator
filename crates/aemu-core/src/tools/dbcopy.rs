@@ -33,7 +33,7 @@ pub(crate) const STALE_DB_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const DIR_PREFIX: &str = "db-";
 /// A copy that gets no data for this long is given up (a device or an app
 /// that holds the stream open without sending).
-const DB_IDLE: Duration = Duration::from_secs(30);
+pub(super) const DB_IDLE: Duration = Duration::from_secs(30);
 
 /// The device script that reads the database file, checking and reading in
 /// one go so nothing can change between the two: `$1` is the path, `$2` the
@@ -189,7 +189,7 @@ fn file_name_of(remote: &str) -> String {
 
 /// What a fetch reads.
 #[derive(Clone, Copy)]
-enum Read<'a> {
+pub(super) enum Read<'a> {
     /// A device path, checked by [`DB_MAIN_SCRIPT`] or [`DB_WAL_SCRIPT`].
     Path(&'a str),
     /// The file `file` in the resolved folder `dir`, owned by `uid`, checked
@@ -243,7 +243,7 @@ fn fetch_args<'a>(part: Part, read: Read<'a>, m: &'a Markers) -> Vec<&'a str> {
 }
 
 /// How one file's copy ended, when it didn't succeed.
-enum Fetch {
+pub(super) enum Fetch {
     /// Over the room left: nothing is kept.
     TooBig,
     /// The device said the path isn't a regular file.
@@ -257,7 +257,7 @@ enum Fetch {
 
 /// Which file a fetch reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(super) enum Part {
     Main,
     Wal,
     Journal,
@@ -270,7 +270,7 @@ enum Part {
 /// markers is that answer. `dest` is removed unless the copy succeeded.
 /// Returns the size.
 #[allow(clippy::too_many_arguments)]
-async fn fetch(
+pub(super) async fn fetch(
     t: &Target,
     access: &DataAccess,
     part: Part,

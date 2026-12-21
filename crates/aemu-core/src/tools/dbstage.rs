@@ -1,0 +1,708 @@
+//! Moving large database files between this computer and the device
+//! (decisions 11 and 12 of the SQLite editor plan), never holding a whole
+//! file in memory.
+//!
+//! - **Staging** ([`stage_file`]): a file is put into a fresh owner-only
+//!   staging folder `aemu-edit-<16 hex>`: as root (and as the shell user)
+//!   by `adb push` into `/data/local/tmp/`; through `run-as` by `exec-in` in
+//!   [`EXEC_IN_CAP`] (4 MiB) chunks into the app's own `cache/`, the first
+//!   with [`STAGE_SCRIPT`] and the rest appended with [`APPEND_SCRIPT`],
+//!   since the shell's `/data/local/tmp` can't be read by the app's user.
+//!   Either way the staged file's SHA-256 on the device must equal the host
+//!   file's, hashed here in 1 MiB reads; `exec-in` and `push` prove nothing.
+//!   The folder is removed on every way out but success, and then by the
+//!   caller ([`Staged::remove`], or the guard when it is dropped).
+//! - **Backups** ([`backup_database`]): each present part of the device's
+//!   database (main, `-wal`, `-journal`) is streamed into a
+//!   [`DbBackupDraft`]'s owner-only temporary file by the edit copy's pinned
+//!   read, which checks the resolved folder, the link and the owner uid in
+//!   the same device run that reads; the draft is then committed as one
+//!   record. A record over the byte cap refuses with [`BACKUP_TOO_BIG`].
+//!
+//! Device output is hostile: only markers and hashes are read. Every device
+//! command is one quoted line, each path its own argument. Nothing here logs
+//! a path or content.
+#![deny(clippy::indexing_slicing)]
+// The database save (T7) and Restore (T8) are the callers; until then only
+// the tests use this. `expect` fails the build once they do, so it goes then.
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the database save and restore (T7, T8)")
+)]
+
+use super::access::DataAccess;
+use super::dbcopy::{DB_IDLE, Fetch, Part, Read, fetch};
+use super::files::name_for_text;
+use super::save::{
+    IO_TIMEOUT, MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, STAGE_SCRIPT, STAGING_PREFIX,
+    Staging, Step, device_sha, step, step_error,
+};
+use super::{Target, fresh_marker};
+use crate::filebackup::{
+    BACKUP_TOO_BIG, BackupInfo, BackupStore, DbPart, PruneNote, sha256_stream,
+};
+use crate::state::uerr;
+use aemu_adb::{EXEC_IN_CAP, validate_remote_path};
+use aemu_sdk::UserError;
+use std::fmt;
+use std::io;
+use std::path::Path;
+use tokio::io::AsyncReadExt;
+
+/// Appends stdin to the staging copy `$1` (run through `exec-in` for every
+/// chunk after the first).
+pub(crate) const APPEND_SCRIPT: &str = r#"umask 077; cat >> "$1""#;
+
+/// The SHA-256 of the file at `path` (lower-case hex), read in 1 MiB
+/// pieces.
+pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+    sha256_stream(std::fs::File::open(path)?).map(|(_, sha)| sha)
+}
+
+/// A file staged on the device, its SHA-256 checked: its staging folder is
+/// removed by [`Staged::remove`], or by a spawned removal when this is
+/// dropped first.
+pub(crate) struct Staged {
+    path: String,
+    staging: Staging,
+}
+
+impl fmt::Debug for Staged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Staged")
+            .field("path_len", &self.path.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Staged {
+    /// The staged file on the device.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Removes the staging folder now.
+    pub(crate) async fn remove(self) {
+        self.staging.remove().await;
+    }
+}
+
+/// Whether `dir` is a staging folder for `access`: `aemu-edit-<16 hex>`
+/// directly in `/data/local/tmp`, or, for `run-as`, in that app's
+/// `/data/data/<pkg>/cache` (only such a folder is ever removed here).
+fn staging_dir_ok(access: &DataAccess, dir: &str) -> bool {
+    let Some((parent, last)) = dir.rsplit_once('/') else {
+        return false;
+    };
+    let hex_ok = last
+        .strip_prefix(STAGING_PREFIX)
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    let parent_ok = match access {
+        DataAccess::RunAs(package) => parent == format!("/data/data/{package}/cache"),
+        DataAccess::Root | DataAccess::Shell => parent == "/data/local/tmp",
+    };
+    hex_ok && parent_ok
+}
+
+/// Stages the host file `local` as `<dir>/<name>` on the device (decision
+/// 11): `dir` is made new (`mkdir` fails on an existing name), the file is
+/// sent (`adb push` as root or the shell user, else `exec-in` in 4 MiB
+/// chunks through `run-as`), and its SHA-256 there must equal the host
+/// file's. On any failure the folder is removed and the error is a short
+/// plain text; on success the folder is the returned [`Staged`]'s to remove.
+pub(crate) async fn stage_file(
+    t: &Target,
+    access: &DataAccess,
+    local: &Path,
+    dir: &str,
+    name: &str,
+) -> Result<Staged, String> {
+    let name_ok = !name.is_empty() && name != "." && name != ".." && !name.contains('/');
+    let staged = format!("{dir}/{name}");
+    if !name_ok || !staging_dir_ok(access, dir) || validate_remote_path(&staged).is_err() {
+        return Err("Not a staging path".to_owned());
+    }
+    let want = {
+        let local = local.to_path_buf();
+        tokio::task::spawn_blocking(move || sha256_file(&local))
+            .await
+            .map_err(|_| "The file to send couldn't be read.".to_owned())?
+            .map_err(|e| format!("The file to send couldn't be read: {}", e.kind()))?
+    };
+    // Armed before the folder is made: a lost answer still removes it.
+    let staging = Staging::new(t, access, dir);
+    match send(t, access, local, dir, &staged, &want).await {
+        Ok(()) => Ok(Staged {
+            path: staged,
+            staging,
+        }),
+        Err(e) => {
+            staging.remove().await;
+            Err(e)
+        }
+    }
+}
+
+/// The steps of [`stage_file`] after the checks: the folder, the bytes, the
+/// hash.
+async fn send(
+    t: &Target,
+    access: &DataAccess,
+    local: &Path,
+    dir: &str,
+    staged: &str,
+    want: &str,
+) -> Result<(), String> {
+    let marker = fresh_marker();
+    let words = ["sh", "-c", MKDIR_SCRIPT, "sh", dir, marker.as_str()];
+    match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, SMALL_TIMEOUT).await {
+        Step::Done(_) => {}
+        other => {
+            return Err(format!(
+                "The folder for the copy couldn't be made on the device: {}",
+                step_error(other)
+            ));
+        }
+    }
+    match access {
+        DataAccess::Root | DataAccess::Shell => t
+            .adb
+            .push(&t.serial, local, staged)
+            .await
+            .map_err(|e| format!("The copy couldn't be sent to the device: {e}"))?,
+        DataAccess::RunAs(_) => send_chunks(t, access, local, staged).await?,
+    }
+    // `push` and `exec-in` prove nothing: this is the only proof the bytes
+    // arrived whole.
+    match device_sha(t, access, staged).await {
+        Ok(sha) if sha == want => Ok(()),
+        Ok(_) => Err("The copy sent to the device didn't arrive whole.".to_owned()),
+        Err(details) => Err(format!(
+            "The copy sent to the device couldn't be checked: {details}"
+        )),
+    }
+}
+
+/// Sends `local` to `staged` through `exec-in` as `access`, in chunks of
+/// at most [`EXEC_IN_CAP`] bytes: the first (also for an empty file) with
+/// [`STAGE_SCRIPT`], the rest with [`APPEND_SCRIPT`]. One chunk is held at
+/// a time.
+async fn send_chunks(
+    t: &Target,
+    access: &DataAccess,
+    local: &Path,
+    staged: &str,
+) -> Result<(), String> {
+    let read_failed = |e: io::Error| format!("The file to send couldn't be read: {}", e.kind());
+    let mut file = tokio::fs::File::open(local).await.map_err(read_failed)?;
+    let mut chunk = vec![0u8; EXEC_IN_CAP];
+    let mut first = true;
+    loop {
+        let mut filled = 0;
+        while filled < chunk.len() {
+            let room = chunk.get_mut(filled..).unwrap_or_default();
+            match file.read(room).await {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(read_failed(e)),
+            }
+        }
+        if filled == 0 && !first {
+            return Ok(());
+        }
+        let script = if first { STAGE_SCRIPT } else { APPEND_SCRIPT };
+        let argv = access.wrap(&["sh", "-c", script, "sh", staged]);
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let bytes = chunk.get(..filled).unwrap_or_default();
+        t.adb
+            .exec_in(&t.serial, &args, bytes, IO_TIMEOUT)
+            .await
+            .map_err(|e| format!("The copy couldn't be sent to the device: {e}"))?;
+        first = false;
+        if filled < chunk.len() {
+            return Ok(());
+        }
+    }
+}
+
+/// Where a database's files are on the device, as the edit copy proved
+/// them: the resolved path (its folder with every link resolved) and the
+/// uid that must own each file. Every read checks both again in its own
+/// run.
+#[derive(Clone, Copy)]
+pub(crate) struct DbSource<'a> {
+    pub resolved: &'a str,
+    pub uid: u64,
+}
+
+impl fmt::Debug for DbSource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbSource")
+            .field("resolved_len", &self.resolved.len())
+            .field("uid", &self.uid)
+            .finish()
+    }
+}
+
+/// The edit copy's reader for a backup part.
+fn fetch_part(part: DbPart) -> Part {
+    match part {
+        DbPart::Main => Part::Main,
+        DbPart::Wal => Part::Wal,
+        DbPart::Journal => Part::Journal,
+    }
+}
+
+/// Backs up the device's current database (decision 12): each part in
+/// `present` (the main file among them) is read from `source` as `access`
+/// (folder, link and owner checked in the same run) into a draft of
+/// `store`, at most the store's byte cap in all, each read given up after
+/// [`DB_IDLE`] without data; then the draft is committed as one record of
+/// `path` on `device`, pruning the oldest past the caps (never the newest of
+/// each path in `pinned`). A part that is gone, no longer a regular file or
+/// moved refuses the backup: the caller compared these files just before.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn backup_database(
+    t: &Target,
+    access: &DataAccess,
+    store: &BackupStore,
+    device: &str,
+    path: &str,
+    source: &DbSource<'_>,
+    present: &[DbPart],
+    pinned: &[String],
+) -> Result<(BackupInfo, PruneNote), UserError> {
+    let name = name_for_text(path);
+    let title = || format!("Couldn't back up {name}");
+    let kept_failed = |e: io::Error| {
+        uerr(
+            title(),
+            "The backup couldn't be kept on this computer, so nothing was written. Check the free space.",
+            e.kind().to_string(),
+        )
+    };
+    let (dir, file) = match source.resolved.rsplit_once('/') {
+        Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (dir, file),
+        _ => {
+            return Err(uerr(
+                title(),
+                "Not a database path; nothing was written.",
+                "",
+            ));
+        }
+    };
+    if !present.contains(&DbPart::Main) {
+        return Err(uerr(
+            title(),
+            "Its main file is missing; nothing was written.",
+            "",
+        ));
+    }
+    let draft = store.begin_database(device, path).map_err(kept_failed)?;
+    let uid = source.uid.to_string();
+    let mut total: u64 = 0;
+    for part in DbPart::ALL.into_iter().filter(|p| present.contains(p)) {
+        let side = format!("{file}{}", part.suffix());
+        let read = Read::Pinned {
+            dir,
+            file: &side,
+            uid: &uid,
+        };
+        let room = store.max_bytes().saturating_sub(total);
+        let dest = draft.part_file(part);
+        match fetch(
+            t,
+            access,
+            fetch_part(part),
+            read,
+            dest,
+            room,
+            DB_IDLE,
+            &name,
+        )
+        .await
+        {
+            Ok(n) => total = total.saturating_add(n),
+            Err(Fetch::TooBig) => return Err(uerr(title(), BACKUP_TOO_BIG, "")),
+            Err(Fetch::Missing | Fetch::NotRegular | Fetch::Moved) => {
+                return Err(uerr(
+                    format!("{name} changed on the device"),
+                    "Its files changed since they were checked, so no backup was taken and nothing was written. Try again.",
+                    "",
+                ));
+            }
+            Err(Fetch::Failed(e)) => {
+                return Err(uerr(
+                    title(),
+                    "The database couldn't be read for its backup, so nothing was written. Try again.",
+                    e.details,
+                ));
+            }
+        }
+    }
+    let (present, pinned) = (present.to_vec(), pinned.to_vec());
+    // The draft goes into the blocking task: an abort here can't remove its
+    // files while the task still reads them (the task drops it).
+    let committed = tokio::task::spawn_blocking(move || draft.commit(&present, &pinned))
+        .await
+        .map_err(|e| kept_failed(io::Error::other(e.to_string())))?;
+    committed.map_err(|e| {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            uerr(title(), BACKUP_TOO_BIG, "")
+        } else {
+            kept_failed(e)
+        }
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::super::save::{SHA_SCRIPT, staging_dir};
+    use super::*;
+    use aemu_adb::{Adb, EXEC_IN_CAP};
+    use aemu_avd::DeviceKind;
+    use aemu_testkit::scripts::{AdbRule, scripted_adb};
+    use std::path::{Path, PathBuf};
+
+    const MIB: usize = 1024 * 1024;
+    const LAST: &str = r#"eval "m=\${$#}""#;
+
+    fn target_with(dir: &Path, rules: &[AdbRule], kind: DeviceKind) -> (Target, PathBuf) {
+        let (bin, log) = scripted_adb(dir, rules);
+        let t = Target {
+            adb: Adb::new(bin, 5137, vec![]),
+            serial: "emulator-5554".into(),
+            kind,
+            root: kind == DeviceKind::Research,
+            generation: 0,
+            progress: Default::default(),
+        };
+        (t, log)
+    }
+
+    /// The device calls, each as its argv lines joined with spaces.
+    fn calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .split("-P\n5137\n")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.trim_end().replace('\n', " "))
+            .collect()
+    }
+
+    /// The fake device for staging: `mkdir` and `rm` answer their marker;
+    /// `exec-in` writes (`cat >`) or appends (`cat >>`) its stdin to
+    /// `device.bin` and logs its byte count to `counts`; `sha256sum` prints
+    /// `sha` (empty: the SHA-256 of `device.bin`, computed by the test).
+    fn stage_rules(dir: &Path, sha: &str) -> Vec<AdbRule> {
+        let d = dir.display();
+        let hash = if sha.is_empty() {
+            format!("$(shasum -a 256 '{d}/device.bin' | cut -d' ' -f1)")
+        } else {
+            format!("'{sha}'")
+        };
+        vec![
+            AdbRule::ok("*exec-in*\"cat >>\"*", "").then(&format!(
+                "tee -a '{d}/device.bin' | wc -c | tr -d ' ' >> '{d}/counts'"
+            )),
+            AdbRule::ok("*exec-in*", "").then(&format!(
+                "tee '{d}/device.bin' | wc -c | tr -d ' ' >> '{d}/counts'"
+            )),
+            AdbRule::ok("*sha256sum*", "").then(&format!(
+                r#"{LAST}; eval "p=\${{$(($# - 1))}}"; printf '%s  %s\n%s' {hash} "$p" "$m""#
+            )),
+            AdbRule::ok("*\"rm -rf\"*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
+            AdbRule::ok("*mkdir*", "").then(&format!(r#"{LAST}; printf %s "$m""#)),
+        ]
+    }
+
+    fn write_local(dir: &Path, len: usize) -> PathBuf {
+        let local = dir.join("local.db");
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&local, bytes).unwrap();
+        local
+    }
+
+    /// The 16 hex digits after `aemu-edit-` in `call`.
+    fn staging_hex(call: &str) -> String {
+        let at = call.find("aemu-edit-").expect("a staging folder") + "aemu-edit-".len();
+        call[at..at + 16].to_owned()
+    }
+
+    #[test]
+    fn sha256_file_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 3 * MIB + 7);
+        let bytes = std::fs::read(&local).unwrap();
+        assert_eq!(sha256_file(&local).unwrap(), crate::sha256_hex(&bytes));
+        assert!(sha256_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[tokio::test]
+    async fn root_stages_by_push_and_checks_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 1000);
+        let want = sha256_file(&local).unwrap();
+        let rules = stage_rules(dir.path(), &want);
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let access = DataAccess::Root;
+        let (staging, _) = staging_dir(&access);
+        let staged = stage_file(&t, &access, &local, &staging, "f")
+            .await
+            .unwrap();
+        assert_eq!(staged.path(), format!("{staging}/f"));
+        assert!(staged.path().starts_with("/data/local/tmp/aemu-edit-"));
+        let c = calls(&log);
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert!(c[0].contains("mkdir"), "{c:?}");
+        assert_eq!(
+            c[1],
+            format!("-s emulator-5554 push {} {staging}/f", local.display())
+        );
+        let hex = staging_hex(&c[1]);
+        assert_eq!(hex.len(), 16);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{hex}");
+        assert!(c[2].contains(SHA_SCRIPT) && c[2].contains(&format!("{staging}/f")));
+        assert!(!c.iter().any(|x| x.contains("exec-in")), "{c:?}");
+        // The caller removes the folder when it is done with it.
+        staged.remove().await;
+        let c = calls(&log);
+        assert!(c[3].contains("rm -rf") && c[3].contains(&staging), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn run_as_stages_in_4_mib_chunks_into_the_app_cache() {
+        assert_eq!(EXEC_IN_CAP, 4 * MIB);
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 9 * MIB);
+        let rules = stage_rules(dir.path(), "");
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::PlayStore);
+        let access = DataAccess::RunAs("com.x".to_owned());
+        let (staging, _) = staging_dir(&access);
+        assert!(staging.starts_with("/data/data/com.x/cache/aemu-edit-"));
+        let staged = stage_file(&t, &access, &local, &staging, "f")
+            .await
+            .unwrap();
+        assert_eq!(staged.path(), format!("{staging}/f"));
+        let c = calls(&log);
+        let ins: Vec<&String> = c.iter().filter(|x| x.contains("exec-in")).collect();
+        assert_eq!(ins.len(), 3, "{c:?}");
+        assert!(ins[0].contains(STAGE_SCRIPT), "{}", ins[0]);
+        for x in &ins[1..] {
+            assert!(x.contains(APPEND_SCRIPT), "{x}");
+        }
+        for x in &c {
+            assert!(x.contains("'run-as' 'com.x' 'sh'"), "{x}");
+        }
+        for x in &ins {
+            assert!(x.contains(&format!("{staging}/f")), "{x}");
+        }
+        assert!(!c.iter().any(|x| x.contains(" push ")), "{c:?}");
+        let counts = std::fs::read_to_string(dir.path().join("counts")).unwrap();
+        let counts: Vec<usize> = counts.lines().map(|l| l.parse().unwrap()).collect();
+        assert_eq!(counts, vec![4 * MIB, 4 * MIB, MIB]);
+        assert_eq!(
+            std::fs::read(dir.path().join("device.bin")).unwrap(),
+            std::fs::read(&local).unwrap()
+        );
+        assert!(c.last().unwrap().contains("sha256sum"), "{c:?}");
+        staged.remove().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_staged_by_one_exec_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 0);
+        let rules = stage_rules(dir.path(), "");
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::PlayStore);
+        let access = DataAccess::RunAs("com.x".to_owned());
+        let (staging, _) = staging_dir(&access);
+        let staged = stage_file(&t, &access, &local, &staging, "f")
+            .await
+            .unwrap();
+        let c = calls(&log);
+        let ins: Vec<&String> = c.iter().filter(|x| x.contains("exec-in")).collect();
+        assert_eq!(ins.len(), 1, "{c:?}");
+        assert!(ins[0].contains(STAGE_SCRIPT));
+        staged.remove().await;
+    }
+
+    #[tokio::test]
+    async fn a_staged_hash_mismatch_is_an_error_and_the_folder_goes() {
+        for (kind, access) in [
+            (DeviceKind::Research, DataAccess::Root),
+            (DeviceKind::PlayStore, DataAccess::RunAs("com.x".to_owned())),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let local = write_local(dir.path(), 100);
+            let rules = stage_rules(dir.path(), &"0".repeat(64));
+            let (t, log) = target_with(dir.path(), &rules, kind);
+            let (staging, _) = staging_dir(&access);
+            let e = stage_file(&t, &access, &local, &staging, "f")
+                .await
+                .map(|s| s.path().to_owned())
+                .unwrap_err();
+            assert!(e.contains("didn't arrive whole"), "{e}");
+            let c = calls(&log);
+            let last = c.last().unwrap();
+            assert!(
+                last.contains("rm -rf") && last.contains(&staging),
+                "the folder is removed: {c:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_or_folder_is_refused_before_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = write_local(dir.path(), 10);
+        let (t, log) = target_with(
+            dir.path(),
+            &stage_rules(dir.path(), ""),
+            DeviceKind::Research,
+        );
+        for (folder, name) in [
+            ("/data/local/tmp/aemu-edit-0123456789abcdef", "a/b"),
+            ("/data/local/tmp/aemu-edit-0123456789abcdef", ".."),
+            ("/data/local/tmp/aemu-edit-0123456789abcdef", ""),
+            ("/data/local/tmp/x\ny", "f"),
+            ("relative", "f"),
+        ] {
+            assert!(
+                stage_file(&t, &DataAccess::Root, &local, folder, name)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(calls(&log).is_empty());
+    }
+
+    /// The fake device for a backup read: the pinned read script answers
+    /// with `main`, `wal` or the missing marker for each file name.
+    fn backup_rules(main: &str, wal: Option<&str>) -> Vec<AdbRule> {
+        let wal = match wal {
+            Some(w) => format!("printf %s '{w}'; printf %s \"$ok\""),
+            None => "printf %s \"$miss\"".to_owned(),
+        };
+        vec![AdbRule::ok("*exec-out*", "").then(&format!(
+            r#"eval "f=\${{$(($# - 5))}}"; eval "ok=\${{$(($# - 3))}}"; eval "miss=\${{$(($# - 1))}}"
+case "$f" in *-wal) {wal};; *-journal) printf %s "$miss";; *) printf %s '{main}'; printf %s "$ok";; esac"#
+        ))]
+    }
+
+    const RESOLVED: &str = "/data/user/0/com.x/databases/a.db";
+    const OPENED: &str = "/data/data/com.x/databases/a.db";
+
+    #[tokio::test]
+    async fn backup_reads_each_part_pinned_and_keeps_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = backup_rules("MAIN", Some("WAL"));
+        let (t, log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let store = BackupStore::new(dir.path().join("backups"));
+        let source = DbSource {
+            resolved: RESOLVED,
+            uid: 10_123,
+        };
+        let (info, _) = backup_database(
+            &t,
+            &DataAccess::Root,
+            &store,
+            "Phone",
+            OPENED,
+            &source,
+            &[DbPart::Main, DbPart::Wal],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.path, OPENED);
+        assert_eq!(info.parts.len(), 2);
+        assert_eq!(info.size, 7);
+        let read = store.read_database("Phone", &info.id).unwrap();
+        assert_eq!(std::fs::read(&read[0].1).unwrap(), b"MAIN");
+        assert_eq!(std::fs::read(&read[1].1).unwrap(), b"WAL");
+        // Each read names the resolved folder, the file and the app's uid,
+        // checked in the run that reads it.
+        let c = calls(&log);
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(
+            c[0].contains("pwd -P") && c[0].contains("stat -c %u"),
+            "{c:?}"
+        );
+        assert!(
+            c[0].contains("'/data/user/0/com.x/databases' 'a.db' '10123'"),
+            "{}",
+            c[0]
+        );
+        assert!(c[1].contains("'a.db-wal' '10123'"), "{}", c[1]);
+        // Nothing temporary is left in the device folder.
+        let names: Vec<String> = std::fs::read_dir(store.device_dir("Phone").unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_part_gone_from_the_device_refuses_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = backup_rules("MAIN", None);
+        let (t, _log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let store = BackupStore::new(dir.path().join("backups"));
+        let source = DbSource {
+            resolved: RESOLVED,
+            uid: 10_123,
+        };
+        let e = backup_database(
+            &t,
+            &DataAccess::Root,
+            &store,
+            "Phone",
+            OPENED,
+            &source,
+            &[DbPart::Main, DbPart::Wal],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(e.next_step.contains("nothing was written"), "{e:?}");
+        assert!(store.list("Phone", OPENED).is_empty());
+        let names: Vec<String> = std::fs::read_dir(store.device_dir("Phone").unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_backup_over_the_cap_refuses_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = backup_rules(&"m".repeat(60), Some(&"w".repeat(60)));
+        let (t, _log) = target_with(dir.path(), &rules, DeviceKind::Research);
+        let store = BackupStore::with_limits(dir.path().join("backups"), 200, 100);
+        let source = DbSource {
+            resolved: RESOLVED,
+            uid: 10_123,
+        };
+        let e = backup_database(
+            &t,
+            &DataAccess::Root,
+            &store,
+            "Phone",
+            OPENED,
+            &source,
+            &[DbPart::Main, DbPart::Wal],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.next_step, crate::filebackup::BACKUP_TOO_BIG, "{e:?}");
+        let names: Vec<String> = std::fs::read_dir(store.device_dir("Phone").unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+}

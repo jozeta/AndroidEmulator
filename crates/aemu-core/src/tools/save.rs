@@ -56,11 +56,11 @@ const STAGED_NAME: &str = "f";
 const HASH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest the backup read, the staging write or the in-place write may
 /// take.
-const IO_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest a small step (a folder made or removed) may take.
-const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most output a hash, a code or a small step may give.
-const SMALL_OUTPUT_CAP: usize = 8 * 1024;
+pub(crate) const SMALL_OUTPUT_CAP: usize = 8 * 1024;
 
 /// The SHA-256 of `$1` when it is a regular file and no link, then the
 /// marker `$2`.
@@ -290,7 +290,7 @@ fn is_sha256(s: &str) -> bool {
 /// The staging folder for `access`: in the app's own `cache/` for `run-as`
 /// (where the app may write), else in `/data/local/tmp`. Returns the
 /// folder and, for `run-as`, the cache folder whose leftovers go first.
-fn staging_dir(access: &DataAccess) -> (String, Option<String>) {
+pub(crate) fn staging_dir(access: &DataAccess) -> (String, Option<String>) {
     let name = format!("{STAGING_PREFIX}{}", fresh_marker());
     match access {
         DataAccess::RunAs(package) => {
@@ -342,7 +342,11 @@ pub(crate) fn step_error(s: Step) -> String {
 }
 
 /// The SHA-256 of `path` on the device (a regular file, no link).
-async fn device_sha(t: &Target, access: &DataAccess, path: &str) -> Result<String, String> {
+pub(crate) async fn device_sha(
+    t: &Target,
+    access: &DataAccess,
+    path: &str,
+) -> Result<String, String> {
     let marker = fresh_marker();
     let words = ["sh", "-c", SHA_SCRIPT, "sh", path, marker.as_str()];
     match step(t, access, &words, &marker, SMALL_OUTPUT_CAP, HASH_TIMEOUT).await {
@@ -353,7 +357,7 @@ async fn device_sha(t: &Target, access: &DataAccess, path: &str) -> Result<Strin
 
 /// The staging folder on the device; removed by [`Staging::remove`], or,
 /// when dropped before that (the save was aborted), by a spawned removal.
-struct Staging {
+pub(crate) struct Staging {
     adb: Adb,
     serial: String,
     access: DataAccess,
@@ -362,6 +366,18 @@ struct Staging {
 }
 
 impl Staging {
+    /// The staging folder `dir` on `t`, reached as `access`, armed: it is
+    /// removed when this is dropped unless [`Staging::remove`] ran.
+    pub(crate) fn new(t: &Target, access: &DataAccess, dir: &str) -> Staging {
+        Staging {
+            adb: t.adb.clone(),
+            serial: t.serial.clone(),
+            access: access.clone(),
+            dir: dir.to_owned(),
+            armed: true,
+        }
+    }
+
     fn removal(&self) -> (Adb, String, Vec<String>, String) {
         let marker = fresh_marker();
         let argv = self
@@ -383,7 +399,7 @@ impl Staging {
     }
 
     /// Removes the folder now.
-    async fn remove(mut self) {
+    pub(crate) async fn remove(mut self) {
         self.armed = false;
         Self::run_removal(self.removal()).await;
     }
