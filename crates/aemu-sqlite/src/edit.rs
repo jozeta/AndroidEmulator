@@ -1450,10 +1450,11 @@ mod tests {
             db.cell("t\u{200b}", &RowKey::Rowid(1), "a").unwrap(),
             FullValue::Int(8)
         );
-        // T1's lookups by shown name refuse the ambiguity instead of
-        // guessing.
-        assert!(db.structure("t").is_err());
-        assert!(db.count("t").is_err());
+        // Structure and Count take exact names too: each reads its own table.
+        assert_eq!(db.count("t").unwrap(), 1);
+        assert_eq!(db.count("t\u{200b}").unwrap(), 1);
+        assert!(db.structure("t\u{200b}").is_ok());
+        assert!(db.count("t\u{200c}").is_err());
         assert!(
             db.apply(
                 set(

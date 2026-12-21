@@ -585,6 +585,101 @@ pub(crate) async fn pull_database(
     Ok(out)
 }
 
+/// The names Export database snapshots have in their copy folder:
+/// `export-<n>.db`, written by the worker's `Snapshot` (decision 15).
+const EXPORT_PREFIX: &str = "export-";
+const EXPORT_SUFFIX: &str = ".db";
+
+/// Whether `name` is a snapshot's name: `export-<digits>.db`.
+fn is_export_name(name: &str) -> bool {
+    name.strip_prefix(EXPORT_PREFIX)
+        .and_then(|rest| rest.strip_suffix(EXPORT_SUFFIX))
+        .is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn export_refused() -> UserError {
+    uerr(
+        "Couldn't export the database",
+        "Export it again from the Database view.",
+        "",
+    )
+}
+
+/// Publishes the snapshot `local` to `dest`, never over an existing file
+/// (a taken name becomes `<stem> (2).<ext>`, ...), then removes the
+/// snapshot. `local` must be a regular file named `export-<n>.db` directly
+/// in one of `dirs` (this device's copy folders); anything else is refused
+/// before a file is made. Blocking.
+pub(crate) fn publish_export(
+    dirs: &[PathBuf],
+    local: &Path,
+    dest: &Path,
+) -> Result<PathBuf, UserError> {
+    let in_a_copy = local
+        .parent()
+        .is_some_and(|parent| dirs.iter().any(|d| d == parent));
+    let named = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_export_name);
+    let regular = std::fs::symlink_metadata(local).is_ok_and(|m| m.file_type().is_file());
+    if !(in_a_copy && named && regular) {
+        return Err(export_refused());
+    }
+    let (Some(folder), Some(name)) = (
+        dest.parent().filter(|_| dest.is_absolute()),
+        dest.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Err(uerr(
+            "Couldn't export the database",
+            "Pick a file in a folder on this computer.",
+            "",
+        ));
+    };
+    let fail = |e: std::io::Error| {
+        uerr(
+            "Couldn't export the database",
+            "Check that the folder is writable and has room.",
+            e.to_string(),
+        )
+    };
+    let path = super::files::reserve_named(folder, name, false, super::files::candidate_spaced)
+        .map_err(fail)?;
+    let mut cleanup = super::files::RemoveOnDrop::new(&path);
+    let mut source = std::fs::File::open(local).map_err(fail)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(fail)?;
+    std::io::copy(&mut source, &mut target).map_err(fail)?;
+    target.sync_all().map_err(fail)?;
+    cleanup.disarm();
+    let _ = std::fs::remove_file(local);
+    Ok(path)
+}
+
+/// `ExportDatabaseFile`: publishes a snapshot of one of this device's
+/// database copies to the place the user picked.
+pub(crate) async fn export_database_file(
+    core: &SharedCore,
+    id: &str,
+    local: PathBuf,
+    dest: PathBuf,
+) -> Result<ToolUpdate, UserError> {
+    let dirs: Vec<PathBuf> = core
+        .live()
+        .get(id)
+        .map(|l| l.db_copies.iter().map(|c| c.dir.clone()).collect())
+        .ok_or_else(|| not_running(id))?;
+    let path = tokio::task::spawn_blocking(move || publish_export(&dirs, &local, &dest))
+        .await
+        .map_err(|e| uerr("Couldn't export the database", "", e.to_string()))??;
+    Ok(ToolUpdate::Saved {
+        what: "Database".into(),
+        path,
+    })
+}
+
 /// Free bytes on the disk holding a path.
 pub(crate) type FreeSpace = aemu_sqlite::FreeSpace;
 
@@ -2048,5 +2143,68 @@ mod tests {
         assert!(!copy_state_unknown(&DbReply::Rebuilt(Ok(
             aemu_sqlite::RebuildOutcome::Done
         ))));
+    }
+
+    /// A copy folder with an Export database snapshot in it.
+    fn exported() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("db-0123456789abcdef");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("app.db"), b"the copy").unwrap();
+        let snapshot = dir.join("export-1.db");
+        std::fs::write(&snapshot, b"SQLite format 3\0snapshot").unwrap();
+        (root, dir, snapshot)
+    }
+
+    #[test]
+    fn export_database_file_only_takes_a_copy_folder_file() {
+        let (root, dir, snapshot) = exported();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("mine.db");
+        let dirs = [dir.clone()];
+        // Outside every copy folder of the device.
+        let elsewhere = root.path().join("export-1.db");
+        std::fs::write(&elsewhere, b"x").unwrap();
+        assert!(publish_export(&dirs, &elsewhere, &dest).is_err());
+        assert!(publish_export(&[], &snapshot, &dest).is_err());
+        // The copy itself, a folder below and other names are refused.
+        assert!(publish_export(&dirs, &dir.join("app.db"), &dest).is_err());
+        std::fs::create_dir(dir.join("work")).unwrap();
+        let below = dir.join("work").join("export-1.db");
+        std::fs::write(&below, b"x").unwrap();
+        assert!(publish_export(&dirs, &below, &dest).is_err());
+        assert!(publish_export(&dirs, &dir.join("export-x.db"), &dest).is_err());
+        assert!(publish_export(&dirs, &dir.join("export-1.db-wal"), &dest).is_err());
+        // A link named like a snapshot.
+        let link = dir.join("export-2.db");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(publish_export(&dirs, &link, &dest).is_err());
+        // A relative destination.
+        assert!(publish_export(&dirs, &snapshot, Path::new("mine.db")).is_err());
+        assert!(!dest.exists(), "nothing was written");
+        // The snapshot: published, and gone from the copy folder.
+        let written = publish_export(&dirs, &snapshot, &dest).unwrap();
+        assert_eq!(written, dest);
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"SQLite format 3\0snapshot".to_vec()
+        );
+        assert!(!snapshot.exists());
+        assert!(dir.join("app.db").exists(), "the copy stays");
+    }
+
+    #[test]
+    fn export_database_file_never_overwrites() {
+        let (_root, dir, snapshot) = exported();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("mine.db");
+        std::fs::write(&dest, b"old").unwrap();
+        let written = publish_export(&[dir], &snapshot, &dest).unwrap();
+        assert_eq!(written, out.path().join("mine (2).db"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old".to_vec());
+        assert_eq!(
+            std::fs::read(&written).unwrap(),
+            b"SQLite format 3\0snapshot".to_vec()
+        );
     }
 }

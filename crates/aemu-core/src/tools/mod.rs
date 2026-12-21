@@ -634,6 +634,14 @@ pub enum ToolCommand {
     /// save of that copy runs it is kept and `DatabaseCloseRefused`
     /// answers ("Wait for the save to finish").
     CloseDatabase(PathBuf),
+    /// Export database (decision 15): publishes the snapshot `local` (an
+    /// `export-<n>.db` the worker wrote directly in one of this device's
+    /// copy folders; anything else is refused) to `dest`, never over an
+    /// existing file, and removes the snapshot; answers `Saved`.
+    ExportDatabaseFile {
+        local: PathBuf,
+        dest: PathBuf,
+    },
     CloseAll,
     /// Like `StartLogcat`, but only the lines from this log time on
     /// (`MM-DD HH:MM:SS.mmm`), to continue a log after a reconnect or a change
@@ -2066,6 +2074,9 @@ async fn run(
             one(files::save_text(core, id, &stem, &ext, text).await)
         }
         ToolCommand::PullDatabase(remote) => dbcopy::pull_database(core, id, &remote).await,
+        ToolCommand::ExportDatabaseFile { local, dest } => {
+            one(dbcopy::export_database_file(core, id, local, dest).await)
+        }
         ToolCommand::EditDatabase { path, request } => {
             Ok(vec![dbcopy::edit_database(core, id, &path, request).await])
         }

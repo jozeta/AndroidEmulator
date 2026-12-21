@@ -582,6 +582,9 @@ fn save_is_off_for_database_files_with_the_reason() {
         ("/data/data/com.x/databases/a.db-journal", &b""[..]),
     ] {
         let mut v = viewer_with(path, bytes, FileFacts::default());
+        // A database opens in the Database view; its hex has no Save.
+        v.open_as_hex();
+        v.settle();
         assert_eq!(
             v.save_blocked().as_deref(),
             Some(DB_EDIT_ELSEWHERE),

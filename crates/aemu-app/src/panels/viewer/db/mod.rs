@@ -1,0 +1,928 @@
+//! The Database view: a SQLite file of the device, opened in the viewer
+//! from the private copy the core made (`ToolCommand::PullDatabase`). A
+//! sidebar of tables, views, indexes and triggers; the tabs Rows (paged,
+//! sorted, filtered), Structure, Info and SQL; Export CSV and Export
+//! database…. All database work runs on the copy's own worker thread
+//! (`DbWorker`): the view only sends requests and polls for answers, so it
+//! never waits for SQLite.
+//!
+//! Tables and columns are named to the worker by their exact names
+//! (`SchemaObject::raw`, `RowsPage::raw_columns`), never by the plain names
+//! shown, which can look the same for two of them. Everything from the
+//! file is untrusted: already made plain and capped by `aemu-sqlite`, and
+//! drawn as plain text; nothing is only on hover. `Debug` shows lengths.
+
+mod info;
+mod rows;
+mod sidebar;
+mod sql;
+mod structure;
+#[cfg(test)]
+mod tests;
+
+pub use rows::{PAGE_ROWS, page_line};
+
+use self::rows::{Grid, RowsState, TOO_BIG, csv_save_command};
+use super::small;
+use crate::panels::listnav::ListNav;
+use crate::pickers::Pick;
+use aemu_core::sqlite::{
+    CheckResult, DbInfo, DbReply, DbRequest, DbResponse, DbWorker, ObjectKind, QueryResult,
+    RowsQuery, SchemaObject, TableStructure,
+};
+use aemu_core::{Command, DbOwner, MAX_SAVED_TEXT_BYTES, ToolCommand, db_owner, sanitize_line};
+use egui::{Button, Label, Rect, RichText, Sense, Ui, UiBuilder, pos2};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Files up to this size have every table counted when they open
+/// (decision 14); above it each table has a Count button, and the selected
+/// table is counted when it opens.
+pub const AUTO_COUNT_MAX: u64 = 16 << 20;
+/// Said in the SQL tab while browsing.
+pub const READ_ONLY_NOTE: &str = "Read-only: runs on a copy.";
+/// The viewer's note on a database too large to copy.
+pub const OVER_CAP_NOTE: &str = "Databases over 256 MiB open as hex only.";
+/// The viewer's note on a file named like a database that isn't SQLite.
+pub const NOT_PLAIN_NOTE: &str = "Not a plain SQLite database (it may be encrypted); shown as hex.";
+/// The viewer's note when the copy ended without arriving.
+pub const COPY_FAILED: &str = "The database couldn't be copied (the notice says why).";
+
+/// `n` with a space between groups of three digits.
+pub fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The folder an Export database snapshot is written to: the copy's own
+/// folder (`<dir>` of a browse copy `<dir>/<name>`, and of an edit copy
+/// `<dir>/work/<name>`), which the core publishes from.
+pub fn snapshot_dir(local: &Path) -> PathBuf {
+    let parent = local.parent().unwrap_or(local);
+    match (parent.file_name(), parent.parent()) {
+        (Some(name), Some(up)) if name == "work" => up.to_path_buf(),
+        _ => parent.to_path_buf(),
+    }
+}
+
+/// The tabs of the Database view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbTab {
+    Rows,
+    Structure,
+    Info,
+    Sql,
+}
+
+impl DbTab {
+    fn label(self) -> &'static str {
+        match self {
+            DbTab::Rows => "Rows",
+            DbTab::Structure => "Structure",
+            DbTab::Info => "Info",
+            DbTab::Sql => "SQL",
+        }
+    }
+}
+
+/// Whether the object's rows can be paged (a table or a view).
+fn has_rows(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::Table | ObjectKind::WithoutRowid | ObjectKind::Virtual | ObjectKind::View
+    )
+}
+
+/// One open database.
+pub struct DbPane {
+    /// The device path and the private copy it was opened from.
+    remote: String,
+    local: PathBuf,
+    /// The device file's size (it decides the row counts).
+    size: u64,
+    /// The device is rooted (Research): the edit mode (T11) saves as root.
+    #[expect(dead_code, reason = "the edit mode (SQLite editor Task 11) reads it")]
+    root: bool,
+    /// The app whose data folder holds it (T11 stops it for a save).
+    owner: Option<DbOwner>,
+    worker: DbWorker,
+    ticket: u64,
+    schema: Option<Vec<SchemaObject>>,
+    schema_wait: Option<u64>,
+    /// Why the copy couldn't be read at all (plain text).
+    open_error: Option<String>,
+    /// Row counts asked with Count, by exact table name.
+    counts: HashMap<String, Result<u64, String>>,
+    count_wait: HashMap<u64, String>,
+    /// The selected sidebar item (an index into the schema).
+    selected: Option<usize>,
+    tab: DbTab,
+    rows: RowsState,
+    /// The structure on show and the exact name it is of.
+    structure: Option<(String, Result<TableStructure, String>)>,
+    structure_wait: Option<(u64, String)>,
+    /// The CREATE statement in the read-only editor, and the text it shows.
+    create_view: Option<(String, super::super::editor::TextEditor)>,
+    info: Option<Result<DbInfo, String>>,
+    info_wait: Option<u64>,
+    check: Option<Result<CheckResult, String>>,
+    check_wait: Option<u64>,
+    pub sql_text: String,
+    sql_result: Option<QueryResult>,
+    sql_csv: Option<usize>,
+    sql_wait: Option<u64>,
+    /// The last error of the rows or the SQL on show, plain text.
+    pub error: Option<String>,
+    /// Snapshots made so far (their names count up).
+    exports: u32,
+    snapshot_wait: Option<(u64, PathBuf)>,
+    export_note: Option<String>,
+    pick: Option<Pick>,
+    nav: ListNav,
+    scroll_top: bool,
+    #[cfg(test)]
+    pub sent: Vec<DbRequest>,
+    #[cfg(test)]
+    pub last_table: Option<crate::panels::table::TableOut>,
+}
+
+impl std::fmt::Debug for DbPane {
+    /// Lengths only: the paths and names are the device's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbPane")
+            .field("remote_len", &self.remote.len())
+            .field("local_len", &self.local.as_os_str().len())
+            .field("size", &self.size)
+            .field("objects", &self.schema.as_ref().map(Vec::len))
+            .field("tab", &self.tab)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DbPane {
+    /// Opens the copy at `local` (of the device file `remote`, `size`
+    /// bytes, on a rooted device when `root`) and asks for its schema:
+    /// counted when the file is at most [`AUTO_COUNT_MAX`].
+    pub fn open(remote: String, local: PathBuf, size: u64, root: bool) -> DbPane {
+        let worker = DbWorker::spawn(local.clone());
+        let owner = db_owner(&remote);
+        let mut db = DbPane {
+            remote,
+            local,
+            size,
+            root,
+            owner,
+            worker,
+            ticket: 0,
+            schema: None,
+            schema_wait: None,
+            open_error: None,
+            counts: HashMap::new(),
+            count_wait: HashMap::new(),
+            selected: None,
+            tab: DbTab::Rows,
+            rows: RowsState::default(),
+            structure: None,
+            structure_wait: None,
+            create_view: None,
+            info: None,
+            info_wait: None,
+            check: None,
+            check_wait: None,
+            sql_text: String::new(),
+            sql_result: None,
+            sql_csv: None,
+            sql_wait: None,
+            error: None,
+            exports: 0,
+            snapshot_wait: None,
+            export_note: None,
+            pick: None,
+            nav: ListNav::default(),
+            scroll_top: false,
+            #[cfg(test)]
+            sent: Vec::new(),
+            #[cfg(test)]
+            last_table: None,
+        };
+        let ticket = db.next_ticket();
+        db.send(DbRequest::Schema {
+            ticket,
+            count_rows: size <= AUTO_COUNT_MAX,
+        });
+        db.schema_wait = Some(ticket);
+        db
+    }
+
+    /// The private copy (what `CloseDatabase` names).
+    pub fn local(&self) -> &Path {
+        &self.local
+    }
+
+    /// The app whose data folder holds the database, if any.
+    #[expect(
+        dead_code,
+        reason = "the edit mode (SQLite editor Task 11) names the app it stops"
+    )]
+    pub fn owner(&self) -> Option<&DbOwner> {
+        self.owner.as_ref()
+    }
+
+    /// Why the copy couldn't be opened, when it couldn't.
+    pub fn open_error(&self) -> Option<&str> {
+        self.open_error.as_deref()
+    }
+
+    /// The tables, views, indexes and triggers (empty until they arrive).
+    pub fn schema(&self) -> &[SchemaObject] {
+        self.schema.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[cfg(test)]
+    pub fn tab(&self) -> DbTab {
+        self.tab
+    }
+
+    /// The picker Export database… asks for, once its snapshot is written.
+    pub fn take_pick(&mut self) -> Option<Pick> {
+        self.pick.take()
+    }
+
+    fn next_ticket(&mut self) -> u64 {
+        self.ticket += 1;
+        self.ticket
+    }
+
+    fn send(&mut self, req: DbRequest) {
+        #[cfg(test)]
+        self.sent.push(req.clone());
+        self.worker.send(req);
+    }
+
+    /// Takes the answers that arrived; returns whether one is still awaited.
+    pub fn poll(&mut self) -> bool {
+        for response in self.worker.poll() {
+            self.apply(response);
+        }
+        self.schema_wait.is_some()
+            || self.rows.wait.is_some()
+            || !self.count_wait.is_empty()
+            || self.structure_wait.is_some()
+            || self.info_wait.is_some()
+            || self.check_wait.is_some()
+            || self.sql_wait.is_some()
+            || self.snapshot_wait.is_some()
+    }
+
+    /// Folds in one answer; an answer to anything but the latest request of
+    /// its kind is out of date and dropped.
+    pub fn apply(&mut self, response: DbResponse) {
+        let ticket = response.ticket;
+        match response.reply {
+            DbReply::Schema(answer) if self.schema_wait == Some(ticket) => {
+                self.schema_wait = None;
+                match answer {
+                    Ok(list) => {
+                        let first = list.iter().position(|o| has_rows(o.kind));
+                        self.schema = Some(list);
+                        if let Some(i) = first {
+                            self.select(i);
+                        }
+                    }
+                    Err(e) => {
+                        self.schema = Some(Vec::new());
+                        self.open_error = Some(e.to_string());
+                    }
+                }
+            }
+            DbReply::RowsPage(answer) if self.rows.wait == Some(ticket) => {
+                self.rows.wait = None;
+                self.scroll_top = true;
+                self.nav.selected = None;
+                match answer {
+                    Ok(page) => {
+                        self.rows.show(page);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.rows.data = None;
+                        self.rows.csv_bytes = None;
+                        self.error = Some(e.to_string());
+                    }
+                }
+            }
+            DbReply::Rows(answer) if self.sql_wait == Some(ticket) => {
+                self.sql_wait = None;
+                self.scroll_top = true;
+                self.nav.selected = None;
+                match answer {
+                    Ok(result) => {
+                        self.sql_csv = Some(aemu_core::sqlite::csv_len(&result));
+                        self.sql_result = Some(result);
+                        self.error = None;
+                    }
+                    Err(e) => {
+                        self.sql_result = None;
+                        self.sql_csv = None;
+                        self.error = Some(e.to_string());
+                    }
+                }
+            }
+            DbReply::Count(answer) => {
+                if let Some(raw) = self.count_wait.remove(&ticket) {
+                    self.counts.insert(raw, answer.map_err(|e| e.to_string()));
+                }
+            }
+            DbReply::Structure(answer)
+                if self
+                    .structure_wait
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t == ticket) =>
+            {
+                if let Some((_, raw)) = self.structure_wait.take() {
+                    self.structure = Some((raw, answer.map_err(|e| e.to_string())));
+                    self.create_view = None;
+                }
+            }
+            DbReply::Info(answer) if self.info_wait == Some(ticket) => {
+                self.info_wait = None;
+                self.info = Some(answer.map_err(|e| e.to_string()));
+            }
+            DbReply::Check(answer) if self.check_wait == Some(ticket) => {
+                self.check_wait = None;
+                self.check = Some(answer.map_err(|e| e.to_string()));
+            }
+            DbReply::Written(answer)
+                if self
+                    .snapshot_wait
+                    .as_ref()
+                    .is_some_and(|(t, _)| *t == ticket) =>
+            {
+                if let Some((_, local)) = self.snapshot_wait.take() {
+                    match answer {
+                        Ok(_) => {
+                            self.export_note = None;
+                            self.pick = Some(Pick::ExportDatabase {
+                                local,
+                                name: self.file_name(),
+                            });
+                        }
+                        Err(e) => {
+                            self.export_note = Some(format!("Couldn't export the database: {e}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The device file's name (the last part of its path).
+    fn file_name(&self) -> String {
+        self.remote
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The exact name of the table the selection is about: the table or
+    /// view itself, or the table an index or trigger belongs to.
+    fn target_raw(&self) -> Option<String> {
+        let schema = self.schema.as_ref()?;
+        let obj = schema.get(self.selected?)?;
+        if has_rows(obj.kind) {
+            return Some(obj.raw.clone());
+        }
+        schema
+            .iter()
+            .find(|o| has_rows(o.kind) && o.name == obj.table)
+            .map(|o| o.raw.clone())
+    }
+
+    /// Selects sidebar item `i`: a table or view shows its rows (or its
+    /// structure on the Structure tab); an index or trigger shows the
+    /// structure of its table.
+    pub fn select(&mut self, i: usize) {
+        let Some(obj) = self.schema.as_ref().and_then(|s| s.get(i)) else {
+            return;
+        };
+        let rows = has_rows(obj.kind);
+        let countable = rows && obj.kind != ObjectKind::View && obj.count.is_none();
+        let raw = obj.raw.clone();
+        if self.query_running() {
+            self.worker.cancel();
+        }
+        self.selected = Some(i);
+        if !rows {
+            self.tab = DbTab::Structure;
+        } else if matches!(self.tab, DbTab::Sql | DbTab::Info) {
+            self.tab = DbTab::Rows;
+        }
+        let Some(target) = self.target_raw() else {
+            return;
+        };
+        if countable && self.size > AUTO_COUNT_MAX {
+            self.count_raw(raw);
+        }
+        self.rows.reset(target);
+        self.error = None;
+        self.load_rows();
+        if self.tab == DbTab::Structure {
+            self.load_structure();
+        }
+    }
+
+    /// Counts the table `i` (its Count button).
+    pub fn count(&mut self, i: usize) {
+        if let Some(raw) = self.schema().get(i).map(|o| o.raw.clone()) {
+            self.count_raw(raw);
+        }
+    }
+
+    fn count_raw(&mut self, raw: String) {
+        let asked = self.counts.get(&raw).is_some_and(Result::is_ok)
+            || self.count_wait.values().any(|r| *r == raw);
+        if asked {
+            return;
+        }
+        let ticket = self.next_ticket();
+        self.send(DbRequest::Count {
+            ticket,
+            table: raw.clone(),
+        });
+        self.count_wait.insert(ticket, raw);
+    }
+
+    /// The rows of table `i` when known: its count, `?` with the reason
+    /// when it couldn't be counted, or nothing yet.
+    pub fn count_text(&self, i: usize) -> (String, Option<String>) {
+        let Some(obj) = self.schema().get(i) else {
+            return (String::new(), None);
+        };
+        if let Some(n) = obj.count {
+            return (group_digits(n), None);
+        }
+        match self.counts.get(&obj.raw) {
+            Some(Ok(n)) => (group_digits(*n), None),
+            Some(Err(e)) => (
+                "?".into(),
+                Some(format!(
+                    "Couldn't count the rows: {}",
+                    sanitize_line(e, false)
+                )),
+            ),
+            None => (String::new(), None),
+        }
+    }
+
+    /// The selected table's row count, when known.
+    fn known_count(&self) -> Option<u64> {
+        let i = self.selected?;
+        let obj = self.schema().get(i)?;
+        if !has_rows(obj.kind) {
+            return None;
+        }
+        obj.count.or_else(|| {
+            self.counts
+                .get(&obj.raw)
+                .and_then(|c| c.as_ref().ok().copied())
+        })
+    }
+
+    /// Switches the tab (Structure and Info are read when first shown).
+    pub fn set_tab(&mut self, tab: DbTab) {
+        self.tab = tab;
+        match tab {
+            DbTab::Structure => self.load_structure(),
+            DbTab::Info if self.info.is_none() && self.info_wait.is_none() => {
+                let ticket = self.next_ticket();
+                self.send(DbRequest::Info { ticket });
+                self.info_wait = Some(ticket);
+            }
+            _ => {}
+        }
+    }
+
+    /// Asks for the structure of the selected table, unless it is on show
+    /// or on its way.
+    fn load_structure(&mut self) {
+        let Some(raw) = self.target_raw() else {
+            return;
+        };
+        let have = self.structure.as_ref().is_some_and(|(r, _)| *r == raw)
+            || self.structure_wait.as_ref().is_some_and(|(_, r)| *r == raw);
+        if have {
+            return;
+        }
+        let ticket = self.next_ticket();
+        self.send(DbRequest::Structure {
+            ticket,
+            table: raw.clone(),
+        });
+        self.structure_wait = Some((ticket, raw));
+    }
+
+    /// Runs `PRAGMA quick_check` on the copy.
+    pub fn quick_check(&mut self) {
+        if self.check_wait.is_some() {
+            return;
+        }
+        let ticket = self.next_ticket();
+        self.send(DbRequest::QuickCheck { ticket });
+        self.check_wait = Some(ticket);
+        self.check = None;
+    }
+
+    /// Asks for the page on show of the selected table.
+    fn load_rows(&mut self) {
+        let Some(table) = self.rows.table.clone() else {
+            return;
+        };
+        let ticket = self.next_ticket();
+        let query = RowsQuery {
+            table,
+            order: self
+                .rows
+                .sort_raw
+                .clone()
+                .zip(self.rows.sort.map(|(_, desc)| desc)),
+            filters: self.rows.active_filters(),
+            offset: self.rows.page * u64::from(PAGE_ROWS),
+            limit: PAGE_ROWS,
+        };
+        self.send(DbRequest::Rows { ticket, query });
+        self.rows.wait = Some(ticket);
+        self.error = None;
+    }
+
+    /// A click on data column `col`'s title: ascending, descending, off.
+    pub fn click_column(&mut self, col: usize) {
+        if self.rows.click_column(col) {
+            self.load_rows();
+        }
+    }
+
+    /// The sort of the rows on show (a data column and whether descending).
+    #[cfg(test)]
+    pub fn sort(&self) -> Option<(usize, bool)> {
+        self.rows.sort
+    }
+
+    /// Sets column `col`'s filter; the first page is read again.
+    #[cfg(test)]
+    pub fn set_filter(&mut self, col: usize, op: aemu_core::sqlite::FilterOp, value: &str) {
+        if let Some(f) = self.rows.filters.get_mut(col) {
+            *f = (op, value.to_owned());
+            self.rows.page = 0;
+            self.load_rows();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn page(&self) -> u64 {
+        self.rows.page
+    }
+
+    /// The number the grid shows beside row `i` of the page.
+    #[cfg(test)]
+    pub fn row_number(&self, i: usize) -> u64 {
+        self.rows.page * u64::from(PAGE_ROWS) + i as u64 + 1
+    }
+
+    fn has_next_page(&self) -> bool {
+        self.rows.wait.is_none() && self.rows.more()
+    }
+
+    fn has_prev_page(&self) -> bool {
+        self.rows.wait.is_none() && self.rows.page > 0
+    }
+
+    pub fn next_page(&mut self) {
+        if self.has_next_page() {
+            self.rows.page += 1;
+            self.load_rows();
+        }
+    }
+
+    pub fn prev_page(&mut self) {
+        if self.has_prev_page() {
+            self.rows.page -= 1;
+            self.load_rows();
+        }
+    }
+
+    /// "Rows 101–200 of 250" for the page on show: the table's count when
+    /// it is known and no filter applies.
+    pub fn rows_text(&self) -> Option<String> {
+        let data = self.rows.data.as_ref()?;
+        let total = if self.rows.active_filters().is_empty() {
+            self.known_count()
+        } else {
+            None
+        };
+        Some(page_line(
+            self.rows.page * u64::from(PAGE_ROWS),
+            data.result.rows.len() as u64,
+            total,
+            data.result.truncated,
+        ))
+    }
+
+    /// Runs the SQL text: one read-only statement (the worker refuses the
+    /// rest; writes are the edit mode's, through Execute).
+    pub fn run_sql(&mut self) {
+        let sql = self.sql_text.trim().to_owned();
+        if sql.is_empty() {
+            return;
+        }
+        if self.query_running() {
+            self.worker.cancel();
+        }
+        let ticket = self.next_ticket();
+        self.send(DbRequest::Query { ticket, sql });
+        self.sql_wait = Some(ticket);
+        self.sql_result = None;
+        self.sql_csv = None;
+        self.error = None;
+        self.tab = DbTab::Sql;
+    }
+
+    /// Stops the running query.
+    pub fn stop(&mut self) {
+        if self.query_running() {
+            self.worker.cancel();
+        }
+    }
+
+    pub fn query_running(&self) -> bool {
+        self.sql_wait.is_some()
+    }
+
+    /// What the grid shows: the query's result on the SQL tab, else the
+    /// page of the selected table.
+    pub fn shown(&self) -> Option<&QueryResult> {
+        match self.tab {
+            DbTab::Sql => self.sql_result.as_ref(),
+            _ => self.rows.data.as_ref().map(|d| &d.result),
+        }
+    }
+
+    /// The size of what the grid shows as CSV, measured when it arrived.
+    pub fn csv_bytes(&self) -> Option<usize> {
+        match self.tab {
+            DbTab::Sql => self.sql_csv,
+            _ => self.rows.csv_bytes,
+        }
+    }
+
+    /// Whether Export CSV may be pressed, or why not. Cheap: it reads the
+    /// size measured when the result arrived and builds nothing.
+    pub fn export_ready(&self) -> Result<(), &'static str> {
+        match (self.shown(), self.csv_bytes()) {
+            (Some(_), Some(n)) if n > MAX_SAVED_TEXT_BYTES => Err(TOO_BIG),
+            (Some(_), Some(_)) => Ok(()),
+            _ => Err(rows::NO_RESULT),
+        }
+    }
+
+    /// The Export CSV command (the CSV is built here, on a click), or why
+    /// there is none.
+    pub fn export_command(&self) -> Result<ToolCommand, &'static str> {
+        self.export_ready()?;
+        self.shown().map(csv_save_command).ok_or(rows::NO_RESULT)
+    }
+
+    /// Export database…: the worker writes a snapshot of the copy into the
+    /// copy's folder; once written, the save picker asks where it goes and
+    /// the core publishes it there (`ExportDatabaseFile`).
+    pub fn export_database(&mut self) {
+        if self.snapshot_wait.is_some() {
+            return;
+        }
+        self.exports += 1;
+        let dest = snapshot_dir(&self.local).join(format!("export-{}.db", self.exports));
+        let ticket = self.next_ticket();
+        self.send(DbRequest::Snapshot {
+            ticket,
+            dest: dest.clone(),
+        });
+        self.snapshot_wait = Some((ticket, dest));
+        self.export_note = None;
+    }
+
+    /// Draws the view.
+    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if self.poll() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(e) = &self.open_error {
+            let color = crate::theme::palette_of(ui).bad_text;
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "The database couldn't be opened: {}",
+                        sanitize_line(e, false)
+                    ))
+                    .color(color),
+                )
+                .wrap(),
+            );
+            return;
+        }
+        self.tab_bar(ui);
+        if let Some(e) = &self.error {
+            let color = crate::theme::palette_of(ui).bad_text;
+            ui.add(Label::new(RichText::new(sanitize_line(e, false)).color(color)).wrap());
+        }
+        // The sidebar on the left; the tab on the right.
+        let full = ui.available_rect_before_wrap();
+        let list_width = (full.width() * 0.28).clamp(120.0, 220.0);
+        let list_rect = Rect::from_min_max(full.min, pos2(full.min.x + list_width, full.max.y));
+        let right = Rect::from_min_max(pos2(list_rect.max.x + 8.0, full.min.y), full.max);
+        let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list_rect));
+        sidebar::show(self, &mut list_ui, id);
+        let mut right_ui = ui.new_child(UiBuilder::new().max_rect(right));
+        match self.tab {
+            DbTab::Rows => self.rows_ui(&mut right_ui, id, out),
+            DbTab::Structure => structure::show(self, &mut right_ui, id),
+            DbTab::Info => info::show(self, &mut right_ui),
+            DbTab::Sql => sql::show(self, &mut right_ui, id, out),
+        }
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    /// The tabs, Export database… and what the export says.
+    fn tab_bar(&mut self, ui: &mut Ui) {
+        let exporting = self.snapshot_wait.is_some();
+        ui.horizontal_wrapped(|ui| {
+            for tab in [DbTab::Rows, DbTab::Structure, DbTab::Info, DbTab::Sql] {
+                if ui.selectable_label(self.tab == tab, tab.label()).clicked() && self.tab != tab {
+                    self.set_tab(tab);
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!exporting, Button::new("Export database…"))
+                .clicked()
+            {
+                self.export_database();
+            }
+            if exporting {
+                ui.spinner();
+            }
+        });
+        if exporting {
+            small(ui, "Writing a snapshot of the copy…");
+        }
+        if let Some(note) = &self.export_note {
+            small(ui, &sanitize_line(note, false));
+        }
+    }
+
+    /// The Rows tab: the filter row, the grid, the pager and Export CSV.
+    fn rows_ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if self.rows.data.is_none() {
+            if self.rows.wait.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    crate::widgets::muted(ui, "Reading the rows…");
+                });
+            }
+            return;
+        }
+        if rows::filter_row(ui, id, &mut self.rows) {
+            self.rows.page = 0;
+            self.load_rows();
+        }
+        let bar = ui.spacing().interact_size.y * 3.0 + 12.0;
+        let full = ui.available_rect_before_wrap();
+        let grid_rect = Rect::from_min_max(
+            full.min,
+            pos2(full.max.x, (full.max.y - bar).max(full.min.y + 40.0)),
+        );
+        let bar_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.max.y + 4.0), full.max);
+        let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(grid_rect));
+        let clicked = {
+            let Some(data) = self.rows.data.as_ref() else {
+                return;
+            };
+            let grid = Grid {
+                id,
+                salt: self.rows.table.clone().unwrap_or_default(),
+                result: &data.result,
+                first_row: Some(self.rows.page * u64::from(PAGE_ROWS) + 1),
+                sort: self.rows.sort,
+                scroll_top: std::mem::take(&mut self.scroll_top),
+            };
+            let shown = grid.show(&mut grid_ui, &mut self.nav);
+            let clicked = shown.header_clicked;
+            #[cfg(test)]
+            {
+                self.last_table = Some(shown.table);
+            }
+            clicked
+        };
+        if let Some(col) = clicked {
+            self.click_column(col);
+        }
+        let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(bar_rect));
+        bar_ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.has_prev_page(), Button::new("Previous"))
+                .clicked()
+            {
+                self.prev_page();
+            }
+            if ui
+                .add_enabled(self.has_next_page(), Button::new("Next"))
+                .clicked()
+            {
+                self.next_page();
+            }
+            if self.rows.wait.is_some() {
+                ui.spinner();
+            }
+            if let Some(text) = self.rows_text() {
+                crate::widgets::muted(ui, text);
+            }
+        });
+        self.export_csv(&mut bar_ui, id, out);
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    /// Export CSV of what the grid shows.
+    fn export_csv(&self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if rows::export_csv_ui(ui, self.export_ready())
+            && let Ok(cmd) = self.export_command()
+        {
+            out.push(Command::Tool {
+                id: id.to_string(),
+                cmd,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+impl DbPane {
+    /// Waits until every answer asked for has arrived.
+    pub fn settle(&mut self) {
+        let start = std::time::Instant::now();
+        while self.poll() {
+            assert!(start.elapsed().as_secs() < 20, "the answers never came");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Shows `page` as the selected table's rows.
+    pub fn show_page(&mut self, page: aemu_core::sqlite::RowsPage) {
+        self.rows.wait = None;
+        self.rows.show(page);
+    }
+
+    /// Moves to page `n` without reading it.
+    pub fn next_page_for_test(&mut self, n: u64) {
+        self.rows.page = n;
+    }
+
+    /// Forgets every row count.
+    pub fn forget_counts(&mut self) {
+        self.counts.clear();
+        if let Some(s) = self.schema.as_mut() {
+            for o in s {
+                o.count = None;
+            }
+        }
+    }
+
+    /// Table `i`'s count failed with `e`.
+    pub fn count_failed_for_test(&mut self, i: usize, e: aemu_core::sqlite::SqlError) {
+        if let Some(o) = self.schema.as_mut().and_then(|s| s.get_mut(i)) {
+            o.count = None;
+            let raw = o.raw.clone();
+            self.counts.insert(raw, Err(e.to_string()));
+        }
+    }
+
+    pub fn set_csv_bytes(&mut self, n: Option<usize>) {
+        match self.tab {
+            DbTab::Sql => self.sql_csv = n,
+            _ => self.rows.csv_bytes = n,
+        }
+    }
+}

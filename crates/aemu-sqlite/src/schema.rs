@@ -15,8 +15,8 @@ use rusqlite::{Connection, ErrorCode};
 
 use crate::{
     Database, Fail, MAINT_TIMEOUT, MAX_COLUMNS, MAX_TABLES, MAX_TEXT, OpenMode, SqlError,
-    TableKind, error_parts, find_table, plain, plain_bytes, plain_message, plain_name, quote_ident,
-    raw_tables, text_of,
+    TableKind, error_parts, find_table_exact, plain, plain_bytes, plain_message, plain_name,
+    quote_ident, raw_tables, text_of,
 };
 
 /// Bytes of a `CREATE` statement [`Database::structure`] keeps.
@@ -275,7 +275,7 @@ impl Database {
     /// of `table` (a name as [`Database::schema`] lists it).
     pub fn structure(&self, table: &str) -> Result<TableStructure, SqlError> {
         self.run(false, |conn| {
-            let raw = find_table(conn, table)?;
+            let raw = find_table_exact(conn, table)?;
             Ok(TableStructure {
                 columns: column_details(conn, &raw)?,
                 indexes: index_details(conn, &raw)?,
@@ -1212,7 +1212,7 @@ mod tests {
             Database::open(&path).unwrap(),
             Database::open_edit(&path, QUERY_TIMEOUT).unwrap(),
         ] {
-            let page = db.page("l", None, 0, 10).unwrap();
+            let page = crate::tests::page_of(&db, "l", None, 0, 10).unwrap();
             assert_eq!(page.rows.len(), 2);
             assert_eq!(db.count("idx_only").unwrap(), 1);
         }
@@ -1223,11 +1223,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&localized(dir.path())).unwrap();
         assert_eq!(
-            db.page("l", Some(("name", false)), 0, 10),
+            crate::tests::page_of(&db, "l", Some(("name", false)), 0, 10),
             Err(SqlError::Other(android_only_query("LOCALIZED")))
         );
         // Sorting by another column still works.
-        assert!(db.page("l", Some(("n", true)), 0, 10).is_ok());
+        assert!(crate::tests::page_of(&db, "l", Some(("n", true)), 0, 10).is_ok());
     }
 
     #[test]
@@ -1432,7 +1432,9 @@ mod tests {
         );
         // Debug shows lengths, never the SQL.
         assert!(!format!("{s:?}").contains("xxxx"));
-        assert!(db.structure("ab\u{240a}").is_ok());
+        // Read by its exact name, as the view sends it; never by the shown one.
+        assert!(db.structure("a\u{202e}b\n").is_ok());
+        assert!(db.structure("ab\u{240a}").is_err());
     }
 
     #[test]

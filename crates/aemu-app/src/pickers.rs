@@ -72,6 +72,9 @@ pub enum Pick {
     /// A traffic recording to add to workspace `id` (its Workspace tab's
     /// "Add traffic file…").
     WorkspaceTrafficFile { id: String },
+    /// Where Export database… publishes the snapshot `local` (in its copy
+    /// folder) of the device database named `name`.
+    ExportDatabase { local: PathBuf, name: String },
 }
 
 impl Pick {
@@ -152,6 +155,11 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Add traffic file")
             .add_filter("Traffic recording", &["aemutraffic"])
             .pick_file()
+            .map(|p| vec![p]),
+        Pick::ExportDatabase { name, .. } => dialog
+            .set_title("Export database")
+            .set_file_name(safe_name(name, "database.db"))
+            .save_file()
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
@@ -345,6 +353,18 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
+        // The core publishes the snapshot without overwriting anything.
+        Pick::ExportDatabase { local, .. } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::ExportDatabaseFile {
+                    local: local.clone(),
+                    dest,
+                },
+            })
+            .collect(),
     }
 }
 
@@ -356,6 +376,13 @@ fn download_name(items: &[DownloadItem]) -> String {
         .first()
         .and_then(|i| i.path.rsplit('/').next())
         .unwrap_or_default();
+    safe_name(name, "download")
+}
+
+/// `name` (device text) with every character that isn't a plain letter,
+/// digit, dot, dash or underscore made `_`, at most 128 characters, no
+/// leading dots; `fallback` when nothing is left.
+fn safe_name(name: &str, fallback: &str) -> String {
     let safe: String = name
         .chars()
         .take(128)
@@ -368,7 +395,7 @@ fn download_name(items: &[DownloadItem]) -> String {
         })
         .collect();
     match safe.trim_start_matches('.') {
-        "" => "download".to_owned(),
+        "" => fallback.to_owned(),
         s => s.to_owned(),
     }
 }

@@ -9,8 +9,8 @@
 //!   bytes read as UTF-8 with the broken parts replaced, with [`NOT_TEXT`].
 //! - Compiled Android XML (AXML): its readable XML, read-only
 //!   ([`AXML_NOTE`]); Android's newer binary XML (ABX): hex ([`ABX_NOTE`]).
-//! - `shared_prefs` files keep their table; SQLite files offer the
-//!   database browser.
+//! - `shared_prefs` files keep their table; a SQLite file opened as hex
+//!   says so (the viewer opens it in the Database view otherwise).
 //!
 //! The bytes are hostile input: they are only ever made into plain text.
 
@@ -107,6 +107,7 @@ impl Built {
             },
             FileType::Abx => Some(ABX_NOTE),
             FileType::Sqlite => Some(SQLITE_NOTE),
+            _ if text.is_none() && database_name(path) => Some(super::db::NOT_PLAIN_NOTE),
             _ if text.is_none() => Some(NOT_TEXT),
             _ => None,
         };
@@ -147,6 +148,20 @@ impl Built {
             note,
         })
     }
+}
+
+/// Whether `path` is named like a SQLite database (`.db`, `.sqlite`,
+/// `.sqlite3`, any case): one whose bytes aren't SQLite's is likely
+/// encrypted.
+fn database_name(path: &str) -> bool {
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [".db", ".sqlite", ".sqlite3"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
 }
 
 /// The first `n` bytes of `s`, cut back to a character.

@@ -3,8 +3,8 @@
 //! rest, compiled Android XML decoded read-only, files over 4 MiB paged),
 //! shows its facts (`facts`), and holds the tools that work on it: the view
 //! switch, Format and Minify, the format and encoding pickers, Decode
-//! (`decode`), Copy all and the "⋯" menu (Download…, Properties, Open in
-//! Database browser).
+//! (`decode`), Copy all and the "⋯" menu (Download…, Properties, Open as
+//! hex). A SQLite file opens in the Database view (`db`) instead.
 //!
 //! The file comes from the device and is hostile: everything drawn is
 //! plain text (the editor and the hex view draw control and direction
@@ -16,6 +16,7 @@
 //! view. The other view is read-only and follows the edits when it is
 //! shown.
 
+pub mod db;
 mod decode;
 pub mod diffview;
 #[cfg(test)]
@@ -32,6 +33,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+use self::db::{COPY_FAILED, DbPane, OVER_CAP_NOTE};
 use self::decode::{DecodePanel, SELECT_FIRST};
 use self::facts::{FactsStrip, Size, small};
 use self::open::{Built, NOT_TEXT, PAGED_NOTE, RENDER_CUT, SQLITE_NOTE};
@@ -42,10 +44,11 @@ use super::highlight::Lang;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, DeviceKind, DownloadItem, EDIT_CAP, EncodeError, FileFacts, FileMatch, FileProperties,
-    FileType, HEX_PAGE, HexFile, Highlighter, LineEnding, MAX_PREF_ROWS, PrefEntry, SearchStats,
-    StringRun, TextEncoding, ToolCommand, ViewKind, decode_latin1, encode_text, file_type,
-    hex_rows, is_database_file, minify_json, minify_xml, pretty_json, pretty_xml, sanitize_line,
+    Command, DB_COPY_CAP, DeviceKind, DownloadItem, EDIT_CAP, EncodeError, FileFacts, FileMatch,
+    FileProperties, FileType, HEX_PAGE, HexFile, Highlighter, LineEnding, MAX_PREF_ROWS, PrefEntry,
+    SearchStats, StringRun, TextEncoding, ToolCommand, ViewKind, decode_latin1, encode_text,
+    file_type, hex_rows, is_database_file, minify_json, minify_xml, pretty_json, pretty_xml,
+    sanitize_line,
 };
 use egui::{Button, Id, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
 use std::ops::Range;
@@ -152,8 +155,6 @@ impl std::fmt::Debug for FileContentParts {
 pub struct ViewerOut {
     /// Back to the list.
     pub back: bool,
-    /// Open this SQLite file in the database browser.
-    pub database: Option<String>,
     /// Show this file picker.
     pub pick: Option<Pick>,
     /// Read the file again from the device (Reload after a conflict, or a
@@ -221,16 +222,49 @@ enum Sel {
 #[derive(Debug, Default, Clone)]
 pub struct BuildSlot(Arc<SlotState>);
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SlotState {
     /// A build holds the slot.
     taken: AtomicBool,
     /// Build threads running now, and the most that ever ran at once.
     threads: AtomicUsize,
     peak: AtomicUsize,
+    /// Database copies whose view went (with its viewer, or for hex): the
+    /// Files tab sends their `CloseDatabase` at its next pass.
+    closed_dbs: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl std::fmt::Debug for SlotState {
+    /// No paths: the copies are named after device files.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotState")
+            .field("taken", &self.taken)
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BuildSlot {
+    /// The database copy `local` is no longer shown: it is to be closed.
+    fn database_closed(&self, local: std::path::PathBuf) {
+        self.0
+            .closed_dbs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(local);
+    }
+
+    /// The copies to close (each once).
+    pub fn take_closed_databases(&self) -> Vec<std::path::PathBuf> {
+        std::mem::take(
+            &mut *self
+                .0
+                .closed_dbs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// How many build threads run now.
     #[cfg(test)]
     pub fn running(&self) -> usize {
@@ -559,6 +593,8 @@ struct Paged {
     /// The page the text view shows.
     text_page: u64,
     text: Option<(u64, TextEditor)>,
+    /// Why a database shows as hex here (over the copy cap).
+    db_note: Option<&'static str>,
 }
 
 impl Paged {
@@ -597,6 +633,41 @@ enum State {
     Failed,
     Ready(Box<Ready>),
     Paged(Box<Paged>),
+    /// A SQLite file in the Database view.
+    Database(Box<DbState>),
+}
+
+/// A SQLite file shown as a database: its copy on the way, there, or
+/// failed. The first bytes are kept for "Open as hex".
+struct DbState {
+    bytes: Vec<u8>,
+    truncated: bool,
+    phase: DbPhase,
+}
+
+enum DbPhase {
+    /// `PullDatabase` is to be sent (`sent`), its action seen running
+    /// (`armed`), and the copy awaited.
+    Copying {
+        sent: bool,
+        armed: bool,
+    },
+    Open(Box<OpenDb>),
+    /// The copy ended without arriving (failed or cancelled).
+    Failed,
+}
+
+/// An open Database view; when it goes, its copy is closed (the Files
+/// tab sends `CloseDatabase` at its next pass).
+struct OpenDb {
+    pane: DbPane,
+    slot: BuildSlot,
+}
+
+impl Drop for OpenDb {
+    fn drop(&mut self) {
+        self.slot.database_closed(self.pane.local().to_path_buf());
+    }
 }
 
 /// One open file.
@@ -618,8 +689,8 @@ pub struct Viewer {
     facts: FactsStrip,
     decode: DecodePanel,
     selection: Option<Sel>,
-    /// "Open in Database browser" was chosen.
-    database: bool,
+    /// Commands to send at the next pass (the database copy).
+    pending: Vec<ToolCommand>,
     pick: Option<Pick>,
     /// The SHA-256 of the file as opened (only when all of it came).
     sha256: Option<String>,
@@ -647,6 +718,7 @@ impl std::fmt::Debug for Viewer {
             State::Failed => "failed",
             State::Ready(_) => "ready",
             State::Paged(_) => "paged",
+            State::Database(_) => "database",
         };
         f.debug_struct("Viewer")
             .field("path_len", &self.path.len())
@@ -688,7 +760,7 @@ impl Viewer {
             cancel: Arc::default(),
             decode: DecodePanel::default(),
             selection: None,
-            database: false,
+            pending: Vec::new(),
             pick: None,
             sha256: None,
             had_keys: false,
@@ -736,6 +808,10 @@ impl Viewer {
                 self.compare_note = self.compare_blocked().map(str::to_owned);
             }
             State::Failed => self.compare_on_open = false,
+            State::Database(_) => {
+                self.compare_on_open = false;
+                self.compare_note = self.compare_blocked().map(str::to_owned);
+            }
             State::Loading | State::Queued(_) | State::Building(_) => {}
         }
     }
@@ -758,14 +834,54 @@ impl Viewer {
         if update.path != self.path || !matches!(self.state, State::Loading) {
             return;
         }
+        let link = update.facts.link_target.is_some();
+        let size = if update.truncated {
+            update.facts.size
+        } else {
+            update.bytes.len() as u64
+        };
         self.facts.facts = Some(update.facts);
         self.sha256 = update.sha256;
-        if update.truncated {
+        let sqlite = file_type(&update.bytes) == FileType::Sqlite;
+        // A SQLite file opens as a database when asked to open as it fits,
+        // isn't a link (the copy refuses links) and can be copied.
+        let auto = self.how == OpenAs::Auto
+            && self.at.is_none()
+            && !self.compare_on_open
+            && self.compare.is_none()
+            && !link;
+        if auto && sqlite && size <= DB_COPY_CAP {
+            self.facts.size = if update.truncated {
+                Size::MoreThan(EDIT_CAP as u64)
+            } else {
+                Size::Exact(size)
+            };
+            self.facts.file_type = Some(FileType::Sqlite);
+            self.pending
+                .push(ToolCommand::PullDatabase(self.path.clone()));
+            self.state = State::Database(Box::new(DbState {
+                bytes: update.bytes,
+                truncated: update.truncated,
+                phase: DbPhase::Copying {
+                    sent: false,
+                    armed: false,
+                },
+            }));
+            return;
+        }
+        let db_note = (sqlite && size > DB_COPY_CAP).then_some(OVER_CAP_NOTE);
+        self.show_file(update.bytes, update.truncated, db_note);
+    }
+
+    /// Opens the bytes that arrived (all of the file, or its first part
+    /// when `truncated`) in the views that fit, or in pages.
+    fn show_file(&mut self, bytes: Vec<u8>, truncated: bool, db_note: Option<&'static str>) {
+        if truncated {
             // The size of a link is never its facts' size: it comes with
             // the pages.
             self.compare_left_too_big(self.facts.facts.as_ref().map_or(0, |f| f.size));
             self.facts.size = Size::MoreThan(EDIT_CAP as u64);
-            self.facts.file_type = Some(file_type(&update.bytes));
+            self.facts.file_type = Some(file_type(&bytes));
             let mut src = DeviceHexSource::new(self.path.clone());
             src.start();
             self.state = State::Paged(Box::new(Paged {
@@ -774,13 +890,95 @@ impl Viewer {
                 mode: Mode::Hex,
                 text_page: 0,
                 text: None,
+                db_note,
             }));
             return;
         }
-        self.facts.size = Size::Exact(update.bytes.len() as u64);
-        self.facts.file_type = Some(file_type(&update.bytes));
-        self.state = State::Queued(update.bytes);
+        self.facts.size = Size::Exact(bytes.len() as u64);
+        self.facts.file_type = Some(file_type(&bytes));
+        self.state = State::Queued(bytes);
         self.start();
+    }
+
+    /// "Open as hex": the Database view (and its copy) goes and the file
+    /// shows as hex; any other view switches to its hex view.
+    pub fn open_as_hex(&mut self) {
+        match &mut self.state {
+            State::Ready(r) if r.modes.contains(&Mode::Hex) => {
+                r.mode = Mode::Hex;
+                self.selection = None;
+            }
+            State::Paged(p) => p.mode = Mode::Hex,
+            State::Database(_) => {
+                let State::Database(db) = std::mem::replace(&mut self.state, State::Loading) else {
+                    return;
+                };
+                let DbState {
+                    bytes, truncated, ..
+                } = *db;
+                self.how = OpenAs::Hex;
+                self.show_file(bytes, truncated, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// The copy of the database `remote` is at `local`: the Database view
+    /// opens on it if this viewer waits for it. Returns whether it was
+    /// taken (else the copy is to be closed again).
+    pub fn database_copied(&mut self, remote: &str, local: std::path::PathBuf) -> bool {
+        if remote != self.path {
+            return false;
+        }
+        let size = self.facts.facts.as_ref().map_or(0, |f| f.size);
+        let root = self.device_kind == DeviceKind::Research;
+        let slot = self.slot.clone();
+        let State::Database(db) = &mut self.state else {
+            return false;
+        };
+        if !matches!(db.phase, DbPhase::Copying { .. }) {
+            return false;
+        }
+        let size = if db.truncated {
+            size
+        } else {
+            db.bytes.len() as u64
+        };
+        db.phase = DbPhase::Open(Box::new(OpenDb {
+            pane: DbPane::open(remote.to_owned(), local, size, root),
+            slot,
+        }));
+        true
+    }
+
+    /// Whether the database copy's action runs (the Files tab tells each
+    /// pass): once seen running, its end without a copy is a failure.
+    pub fn set_db_copying(&mut self, copying: bool) {
+        let State::Database(db) = &mut self.state else {
+            return;
+        };
+        if let DbPhase::Copying { sent, armed } = &mut db.phase {
+            if !*sent {
+                return;
+            }
+            if *armed && !copying {
+                db.phase = DbPhase::Failed;
+            } else {
+                *armed = true;
+            }
+        }
+    }
+
+    /// The Database view on show.
+    #[cfg(test)]
+    pub fn database_mut(&mut self) -> Option<&mut DbPane> {
+        match &mut self.state {
+            State::Database(db) => match &mut db.phase {
+                DbPhase::Open(open) => Some(&mut open.pane),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Pages of a paged file arrived (the Files tab checked the path).
@@ -1003,13 +1201,6 @@ impl Viewer {
         self.decode.release_keys();
     }
 
-    /// "Open in Database browser": hands a SQLite file to the browser.
-    pub fn open_as_database(&mut self) {
-        if self.is_sqlite() {
-            self.database = true;
-        }
-    }
-
     /// A SQLite file (a paged one too: its first bytes say so).
     fn is_sqlite(&self) -> bool {
         self.kind() == Some(ViewKind::Sqlite) || self.facts.file_type == Some(FileType::Sqlite)
@@ -1155,19 +1346,30 @@ impl Viewer {
             State::Ready(_) if self.comparing() => self.compare_ui(ui),
             State::Ready(_) => self.ready_ui(ui, id, device, hl, out),
             State::Paged(_) => self.paged_ui(ui, id, device, hl, out),
+            State::Database(_) => self.database_ui(ui, id, device, out),
         }
         let mut cmds = self.facts.take_commands();
         if let State::Paged(p) = &mut self.state {
             cmds.extend(p.src.take_commands());
         }
+        if !self.pending.is_empty()
+            && let State::Database(db) = &mut self.state
+            && let DbPhase::Copying { sent, .. } = &mut db.phase
+        {
+            *sent = true;
+        }
+        cmds.append(&mut self.pending);
         out.extend(cmds.into_iter().map(|cmd| Command::Tool {
             id: id.to_string(),
             cmd,
         }));
         self.save_dialogs(ui.ctx(), out);
         self.compare_picker_ui(ui.ctx(), out);
-        if std::mem::take(&mut self.database) {
-            vo.database = Some(self.path.clone());
+        if let State::Database(db) = &mut self.state
+            && let DbPhase::Open(open) = &mut db.phase
+            && let Some(pick) = open.pane.take_pick()
+        {
+            self.pick = Some(pick);
         }
         vo.pick = self.pick.take();
         vo.reload = std::mem::take(&mut self.save.reload);
@@ -1185,12 +1387,32 @@ impl Viewer {
     /// The "⋯" menu: every item is there; one that can't run says why in
     /// small text under it.
     fn menu(&mut self, ui: &mut Ui, out: &mut Vec<Command>) {
-        let sqlite = self.is_sqlite();
         let blocked = self.write_blocked();
+        let database = matches!(self.state, State::Database(_));
         ui.menu_button("⋯", |ui| {
             if ui.button("Download…").clicked() {
                 self.download();
                 ui.close();
+            }
+            let hex_blocked = self.hex_blocked();
+            if ui
+                .add_enabled(hex_blocked.is_none(), Button::new("Open as hex"))
+                .clicked()
+            {
+                self.open_as_hex();
+                ui.close();
+            }
+            if let Some(reason) = hex_blocked {
+                small(ui, reason);
+            }
+            if database {
+                // Compare and Restore are the text and hex views' (a
+                // database's Restore comes with its edit mode).
+                if ui.button("Properties").clicked() {
+                    self.facts.open();
+                    ui.close();
+                }
+                return;
             }
             let compare_blocked = self.compare_blocked();
             if ui
@@ -1217,17 +1439,18 @@ impl Viewer {
             if let Some(reason) = &blocked {
                 small(ui, reason);
             }
-            if ui
-                .add_enabled(sqlite, Button::new("Open in Database browser"))
-                .clicked()
-            {
-                self.open_as_database();
-                ui.close();
-            }
-            if !sqlite {
-                small(ui, "Only for SQLite databases");
-            }
         });
+    }
+
+    /// Why "Open as hex" can't be used now, or `None`.
+    fn hex_blocked(&self) -> Option<&'static str> {
+        match &self.state {
+            State::Ready(r) if r.mode == Mode::Hex => Some("Already shown as hex"),
+            State::Ready(r) if !r.modes.contains(&Mode::Hex) => Some("This view has no hex"),
+            State::Paged(p) if p.mode == Mode::Hex => Some("Already shown as hex"),
+            State::Ready(_) | State::Paged(_) | State::Database(_) => None,
+            _ => Some("The file isn't open yet"),
+        }
     }
 
     /// Save…, Decode and the "⋯" menu; why Save can't be used, and what
@@ -1356,9 +1579,6 @@ impl Viewer {
                 if note == NOT_TEXT && ui.button("Reopen as Latin-1").clicked() {
                     reopen_latin1 = true;
                 }
-                if r.kind == ViewKind::Sqlite && ui.button("Open in Database browser").clicked() {
-                    self.database = true;
-                }
             });
         }
         if r.render_cut && r.mode == Mode::Rendered {
@@ -1419,6 +1639,43 @@ impl Viewer {
         }
     }
 
+    /// A SQLite file: the copy on its way (with Cancel), the Database view,
+    /// or why there is none, with "Open as hex".
+    fn database_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+        ui.horizontal_wrapped(|ui| self.menu(ui, out));
+        self.facts.ui(ui, Id::unique(("viewer-facts", id)), device);
+        let mut hex = false;
+        let State::Database(db) = &mut self.state else {
+            return;
+        };
+        match &mut db.phase {
+            DbPhase::Copying { .. } => {
+                ui.horizontal_wrapped(|ui| {
+                    // A copy that still comes is closed again.
+                    hex = ui.button("Cancel").clicked();
+                    ui.spinner();
+                    muted(ui, "Copying the database…");
+                });
+                small(ui, "Cancel shows the file as hex.");
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            DbPhase::Failed => {
+                small(ui, COPY_FAILED);
+                hex = ui.button("Open as hex").clicked();
+            }
+            DbPhase::Open(open) => {
+                open.pane.ui(ui, id, out);
+                if open.pane.open_error().is_some() {
+                    hex = ui.button("Open as hex").clicked();
+                }
+            }
+        }
+        if hex {
+            self.open_as_hex();
+        }
+    }
+
     fn paged_ui(
         &mut self,
         ui: &mut Ui,
@@ -1439,13 +1696,14 @@ impl Viewer {
         }
         self.tools_row(ui, out);
         small(ui, PAGED_NOTE);
-        if self.is_sqlite() {
-            ui.horizontal_wrapped(|ui| {
-                small(ui, SQLITE_NOTE);
-                if ui.button("Open in Database browser").clicked() {
-                    self.database = true;
-                }
-            });
+        let db_note = match &self.state {
+            State::Paged(p) => p.db_note,
+            _ => None,
+        };
+        if let Some(note) = db_note {
+            small(ui, note);
+        } else if self.is_sqlite() {
+            small(ui, SQLITE_NOTE);
         }
         self.facts.ui(ui, Id::unique(("viewer-facts", id)), device);
         self.decode_ui(ui, id, hl);

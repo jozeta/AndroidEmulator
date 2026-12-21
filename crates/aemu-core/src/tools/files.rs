@@ -213,7 +213,7 @@ pub(super) fn candidate_spaced(name: &str, n: u32) -> String {
 }
 
 /// [`reserve`] with its own way of numbering a taken name.
-fn reserve_named(
+pub(super) fn reserve_named(
     dir: &Path,
     name: &str,
     is_dir: bool,

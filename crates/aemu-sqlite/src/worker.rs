@@ -14,7 +14,7 @@ use crate::{
     BROWSE_ONLY, Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT,
     QUERY_TIMEOUT, QueryResult, RebuildOutcome, RowKey, RowsPage, RowsQuery, SEARCH_TOTAL_LIMIT,
     SavePrep, SchemaObject, SearchOutcome, SearchSpec, SecretCheck, SqlError, SqlOutcome,
-    TableInfo, TableStructure,
+    TableStructure,
 };
 
 /// The files of an edit copy: the working database, the pristine baseline
@@ -47,16 +47,6 @@ pub type FreeSpace = fn(&Path) -> std::io::Result<u64>;
 #[allow(unpredictable_function_pointer_comparisons)]
 #[derive(Clone, PartialEq)]
 pub enum DbRequest {
-    Tables {
-        ticket: u64,
-    },
-    Page {
-        ticket: u64,
-        table: String,
-        order: Option<(String, bool)>,
-        offset: u64,
-        limit: u32,
-    },
     Query {
         ticket: u64,
         sql: String,
@@ -146,21 +136,6 @@ impl fmt::Debug for DbRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let len = |p: &Path| p.as_os_str().len();
         match self {
-            DbRequest::Tables { ticket } => write!(f, "Tables {{ ticket: {ticket} }}"),
-            DbRequest::Page {
-                ticket,
-                table,
-                order,
-                offset,
-                limit,
-            } => f
-                .debug_struct("Page")
-                .field("ticket", ticket)
-                .field("table_len", &table.len())
-                .field("order", &order.as_ref().map(|(c, desc)| (c.len(), *desc)))
-                .field("offset", offset)
-                .field("limit", limit)
-                .finish(),
             DbRequest::Query { ticket, sql } => {
                 write!(f, "Query {{ ticket: {ticket}, sql_len: {} }}", sql.len())
             }
@@ -251,7 +226,6 @@ impl fmt::Debug for DbRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbReply {
-    Tables(Result<Vec<TableInfo>, SqlError>),
     Rows(Result<QueryResult, SqlError>),
     Count(Result<u64, SqlError>),
     Schema(Result<Vec<SchemaObject>, SqlError>),
@@ -280,9 +254,7 @@ pub struct DbResponse {
 impl DbRequest {
     pub fn ticket(&self) -> u64 {
         match self {
-            DbRequest::Tables { ticket }
-            | DbRequest::Page { ticket, .. }
-            | DbRequest::Query { ticket, .. }
+            DbRequest::Query { ticket, .. }
             | DbRequest::Count { ticket, .. }
             | DbRequest::Schema { ticket, .. }
             | DbRequest::Structure { ticket, .. }
@@ -322,8 +294,7 @@ impl DbRequest {
 
     fn kind(&self) -> ReplyKind {
         match self {
-            DbRequest::Tables { .. } => ReplyKind::Tables,
-            DbRequest::Page { .. } | DbRequest::Query { .. } => ReplyKind::Rows,
+            DbRequest::Query { .. } => ReplyKind::Rows,
             DbRequest::Count { .. } => ReplyKind::Count,
             DbRequest::Schema { .. } => ReplyKind::Schema,
             DbRequest::Structure { .. } => ReplyKind::Structure,
@@ -346,7 +317,6 @@ impl DbRequest {
 /// Which [`DbReply`] a request gets, so the handle can answer it itself.
 #[derive(Debug, Clone, Copy)]
 enum ReplyKind {
-    Tables,
     Rows,
     Count,
     Schema,
@@ -837,19 +807,6 @@ fn rebuild_in_place(
 fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
     let ticket = req.ticket();
     let reply = match req {
-        DbRequest::Tables { .. } => DbReply::Tables(db.tables()),
-        DbRequest::Page {
-            table,
-            order,
-            offset,
-            limit,
-            ..
-        } => DbReply::Rows(db.page(
-            &table,
-            order.as_ref().map(|(c, desc)| (c.as_str(), *desc)),
-            offset,
-            limit,
-        )),
         DbRequest::Query { sql, .. } => DbReply::Rows(db.query(&sql)),
         DbRequest::Count { table, .. } => DbReply::Count(db.count(&table)),
         DbRequest::Schema { count_rows, .. } => DbReply::Schema(db.schema(count_rows)),
@@ -887,7 +844,6 @@ fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
 
 fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
     let reply = match kind {
-        ReplyKind::Tables => DbReply::Tables(Err(err)),
         ReplyKind::Rows => DbReply::Rows(Err(err)),
         ReplyKind::Count => DbReply::Count(Err(err)),
         ReplyKind::Schema => DbReply::Schema(Err(err)),
@@ -939,7 +895,10 @@ mod tests {
     fn worker_results_carry_their_ticket() {
         let dir = tempfile::tempdir().unwrap();
         let worker = DbWorker::spawn(sample(dir.path()));
-        worker.send(DbRequest::Tables { ticket: 7 });
+        worker.send(DbRequest::Schema {
+            ticket: 7,
+            count_rows: false,
+        });
         worker.send(DbRequest::Query {
             ticket: 9,
             sql: "SELECT a FROM t".into(),
@@ -948,17 +907,20 @@ mod tests {
             ticket: 11,
             table: "t".into(),
         });
-        worker.send(DbRequest::Page {
+        worker.send(DbRequest::Rows {
             ticket: 12,
-            table: "t".into(),
-            order: Some(("a".into(), true)),
-            offset: 0,
-            limit: 1,
+            query: RowsQuery {
+                table: "t".into(),
+                order: Some(("a".into(), true)),
+                filters: Vec::new(),
+                offset: 0,
+                limit: 1,
+            },
         });
         let got = wait_for(&worker, 4, Duration::from_secs(5));
         assert_eq!(got.len(), 4, "{got:?}");
         assert!(
-            matches!(&got[0], DbResponse { ticket: 7, reply: DbReply::Tables(Ok(t)) } if t.len() == 1)
+            matches!(&got[0], DbResponse { ticket: 7, reply: DbReply::Schema(Ok(t)) } if t.len() == 1)
         );
         assert!(
             matches!(&got[1], DbResponse { ticket: 9, reply: DbReply::Rows(Ok(r)) } if r.rows.len() == 2)
@@ -971,7 +933,7 @@ mod tests {
             }
         );
         assert!(
-            matches!(&got[3], DbResponse { ticket: 12, reply: DbReply::Rows(Ok(r)) } if r.rows == vec![vec![crate::Cell::Int(2)]])
+            matches!(&got[3], DbResponse { ticket: 12, reply: DbReply::RowsPage(Ok(p)) } if p.result.rows == vec![vec![crate::Cell::Int(2)]])
         );
     }
 
@@ -979,7 +941,10 @@ mod tests {
     fn worker_open_failure_answers_every_request() {
         let dir = tempfile::tempdir().unwrap();
         let worker = DbWorker::spawn(dir.path().join("missing.db"));
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         worker.send(DbRequest::Count {
             ticket: 2,
             table: "t".into(),
@@ -990,7 +955,7 @@ mod tests {
             [
                 DbResponse {
                     ticket: 1,
-                    reply: DbReply::Tables(Err(SqlError::Open(_)))
+                    reply: DbReply::Schema(Err(SqlError::Open(_)))
                 },
                 DbResponse {
                     ticket: 2,
@@ -1126,14 +1091,17 @@ mod tests {
         );
         assert_eq!(abandoned.load(Ordering::SeqCst), 1);
         // The database refuses new requests until it is opened again.
-        worker.send(DbRequest::Tables { ticket: 7 });
+        worker.send(DbRequest::Schema {
+            ticket: 7,
+            count_rows: false,
+        });
         let got = wait_for(&worker, 1, Duration::from_secs(1));
         assert!(
             matches!(
                 &got[..],
                 [DbResponse {
                     ticket: 7,
-                    reply: DbReply::Tables(Err(SqlError::Other(_)))
+                    reply: DbReply::Schema(Err(SqlError::Other(_)))
                 }]
             ),
             "{got:?}"
@@ -1152,7 +1120,10 @@ mod tests {
         options.handler = |_, _, _| panic!("handler failed (deliberate, test)");
         let worker = DbWorker::spawn_with_options(sample(dir.path()), options);
         let done = worker.finished_flag();
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         // Well past the answer deadline, with the thread already gone.
         let start = Instant::now();
         while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
@@ -1162,7 +1133,7 @@ mod tests {
         let got = wait_for(&worker, 1, Duration::from_secs(2));
         assert_eq!(abandoned.load(Ordering::SeqCst), 0);
         assert!(
-            matches!(&got[..], [DbResponse { ticket: 1, reply: DbReply::Tables(Err(SqlError::Other(m))) }] if m != ABANDONED_MESSAGE),
+            matches!(&got[..], [DbResponse { ticket: 1, reply: DbReply::Schema(Err(SqlError::Other(m))) }] if m != ABANDONED_MESSAGE),
             "{got:?}"
         );
         assert!(worker.poll().is_empty());
@@ -1185,13 +1156,16 @@ mod tests {
         }));
         let worker = DbWorker::spawn_with_options(PathBuf::new(), options);
         let done = worker.finished_flag();
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         let got = wait_for(&worker, 1, Duration::from_millis(1_200));
         assert_eq!(
             got,
             vec![DbResponse {
                 ticket: 1,
-                reply: DbReply::Tables(Err(SqlError::Other(ABANDONED_MESSAGE.into())))
+                reply: DbReply::Schema(Err(SqlError::Other(ABANDONED_MESSAGE.into())))
             }]
         );
         assert_eq!(abandoned.load(Ordering::SeqCst), 1);
@@ -1224,7 +1198,10 @@ mod tests {
         let path = sample(dir.path());
         let worker = DbWorker::spawn_with_options(path.clone(), options);
         let done = worker.finished_flag();
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         let start = Instant::now();
         while lock(&worker.shared.running).is_none() && start.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(5));
@@ -1239,14 +1216,17 @@ mod tests {
                 abandoned,
             ),
         );
-        next.send(DbRequest::Tables { ticket: 2 });
+        next.send(DbRequest::Schema {
+            ticket: 2,
+            count_rows: false,
+        });
         let got = wait_for(&next, 1, Duration::from_secs(2));
         assert!(
             matches!(
                 &got[..],
                 [DbResponse {
                     ticket: 2,
-                    reply: DbReply::Tables(Err(SqlError::Open(_)))
+                    reply: DbReply::Schema(Err(SqlError::Open(_)))
                 }]
             ),
             "{got:?}"
@@ -1527,14 +1507,17 @@ mod tests {
                 counter(MAX_ABANDONED),
             ),
         );
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         let got = wait_for(&worker, 1, Duration::from_secs(2));
         assert!(
             matches!(
                 &got[..],
                 [DbResponse {
                     ticket: 1,
-                    reply: DbReply::Tables(Err(SqlError::Open(_)))
+                    reply: DbReply::Schema(Err(SqlError::Open(_)))
                 }]
             ),
             "{got:?}"
@@ -1592,7 +1575,10 @@ mod tests {
         drop(conn);
         let worker = DbWorker::spawn(path);
         // Opened and idle first, so the busy mark below is the search's.
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
         let mut spec = search_for("y{150}z");
         spec.regex = true;
@@ -1713,7 +1699,10 @@ mod tests {
         );
         options.search_total = Duration::from_millis(400);
         let worker = DbWorker::spawn_with_options(path, options);
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
         let mut spec = search_for("[xy]{400}[^xy]");
         spec.regex = true;
@@ -1753,7 +1742,10 @@ mod tests {
             .unwrap();
         drop(conn);
         let worker = DbWorker::spawn(path);
-        worker.send(DbRequest::Tables { ticket: 1 });
+        worker.send(DbRequest::Schema {
+            ticket: 1,
+            count_rows: false,
+        });
         assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
         // A query that runs a while, then the search queued behind it.
         worker.send(DbRequest::Query {

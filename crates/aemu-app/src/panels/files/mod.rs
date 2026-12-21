@@ -27,7 +27,6 @@ pub use list::FileSort;
 pub mod places;
 pub mod status;
 
-use super::database::DbView;
 use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
@@ -216,15 +215,6 @@ pub fn parent(path: &str) -> String {
     }
 }
 
-/// A database copy being waited for.
-#[derive(Debug)]
-struct DbWait {
-    remote: String,
-    /// The tab has been drawn since the copy was asked for, so its action is
-    /// in the busy set unless it already ended.
-    armed: bool,
-}
-
 #[derive(Debug, Default)]
 pub struct FilesView {
     /// The package of the app context (set by the panel each frame): adds
@@ -324,10 +314,6 @@ pub struct FilesView {
     compare_mark: Option<String>,
     /// The highlight words the viewer marks.
     hl: Option<Arc<Highlighter>>,
-    /// The database on show instead of the viewer.
-    pub database: Option<DbView>,
-    /// The database whose copy is awaited.
-    db_wait: Option<DbWait>,
     /// Copies that came for nobody: closed at the next pass.
     db_forget: Vec<std::path::PathBuf>,
     /// The folder `listing` is of.
@@ -665,7 +651,7 @@ impl FilesView {
 
     /// Whether the folder list shows (not the viewer or the database).
     pub fn browser_shows(&self) -> bool {
-        self.viewer.is_none() && self.database.is_none() && self.db_wait.is_none()
+        self.viewer.is_none()
     }
 
     /// The index in `listing` of the selected entry (none for "..").
@@ -1165,87 +1151,33 @@ impl FilesView {
         }
     }
 
-    /// Asks for a private copy of the database `remote` to open (a database
-    /// on show closes first).
-    pub fn open_database(&mut self, id: &str, remote: String, out: &mut Vec<Command>) {
-        self.close_database(id, out);
-        out.push(Command::Tool {
-            id: id.to_string(),
-            cmd: ToolCommand::PullDatabase(remote.clone()),
-        });
-        self.db_wait = Some(DbWait {
-            remote,
-            armed: false,
-        });
-    }
-
-    /// The device file whose copy is awaited.
-    pub fn database_waiting(&self) -> Option<&str> {
-        self.db_wait.as_ref().map(|w| w.remote.as_str())
-    }
-
-    /// The copy of `remote` is at `local`: it opens if it is the one awaited;
-    /// any other copy is closed again at the next pass.
+    /// The copy of `remote` is at `local`: the viewer's Database view opens
+    /// on it if it waits for it; any other copy is closed again at the next
+    /// pass.
     pub fn database_copied(&mut self, remote: &str, local: std::path::PathBuf) {
-        if self.database_waiting() == Some(remote) {
-            self.db_wait = None;
-            self.database = Some(DbView::open(remote.to_owned(), local));
-        } else {
+        let taken = self
+            .viewer
+            .as_mut()
+            .is_some_and(|v| v.database_copied(remote, local.clone()));
+        if !taken {
             self.db_forget.push(local);
         }
     }
 
-    /// Closes the database on show (its worker stops) and asks the core to
-    /// delete its copy.
-    pub fn close_database(&mut self, id: &str, out: &mut Vec<Command>) {
-        if let Some(db) = self.database.take() {
-            let local = db.local.clone();
-            drop(db);
+    /// The database part of a pass: copies nobody wants, and those of
+    /// Database views that went, are closed; the viewer hears whether its
+    /// copy still runs.
+    fn database_pass(&mut self, id: &str, busy: &Busy, out: &mut Vec<Command>) {
+        let gone = self.builds.take_closed_databases();
+        for local in self.db_forget.drain(..).chain(gone) {
             out.push(Command::Tool {
                 id: id.to_string(),
                 cmd: ToolCommand::CloseDatabase(local),
             });
         }
-    }
-
-    /// The database part of a pass: copies nobody wants are closed, a copy
-    /// that is awaited shows a spinner (until it comes, or its action ends
-    /// without it), an open database is drawn. Returns whether it drew the
-    /// tab.
-    fn database_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) -> bool {
-        for local in self.db_forget.drain(..) {
-            out.push(Command::Tool {
-                id: id.to_string(),
-                cmd: ToolCommand::CloseDatabase(local),
-            });
+        if let Some(v) = self.viewer.as_mut() {
+            v.set_db_copying(busy.is(&aemu_core::keys::db_copy(v.path())));
         }
-        if let Some(wait) = self.db_wait.as_mut() {
-            let copying = busy.is(&aemu_core::keys::db_copy(&wait.remote));
-            if wait.armed && !copying {
-                // It failed or was cancelled (the notice says which).
-                self.db_wait = None;
-            } else {
-                wait.armed = true;
-                let mut cancel = false;
-                ui.horizontal_wrapped(|ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    ui.spinner();
-                    muted(ui, "Copying the database…");
-                });
-                if cancel {
-                    // A copy that still comes is closed again.
-                    self.db_wait = None;
-                }
-                return true;
-            }
-        }
-        if let Some(db) = self.database.as_mut() {
-            if db.ui(ui, id, out) {
-                self.close_database(id, out);
-            }
-            return true;
-        }
-        false
     }
 
     /// The device stopped: the folders are gone; the tab starts over (the
@@ -1345,9 +1277,7 @@ impl FilesView {
         // Filled again by the list when it is drawn this pass.
         self.folder_rows.clear();
         self.drop_row = None;
-        if self.database_ui(ui, id, busy, out) {
-            return;
-        }
+        self.database_pass(id, busy, out);
         self.device_kind = Some(device);
         if let Some(viewer) = self.viewer.as_mut() {
             let hl = self
@@ -1366,10 +1296,6 @@ impl FilesView {
                 self.open_viewer(id, path, out);
             } else if vo.back {
                 self.close_viewer();
-            } else if let Some(remote) = vo.database {
-                // "Open in Database browser": the browser shows instead of
-                // the viewer and Back returns to it.
-                self.open_database(id, remote, out);
             }
             return;
         }
@@ -3458,7 +3384,14 @@ mod tests {
     #[test]
     fn database_wait_button_says_cancel() {
         let mut v = shown_view(&["a.db"]);
-        v.open_database("d", "/sdcard/a.db".into(), &mut vec![]);
+        v.open_found("d", "/sdcard/a.db", &mut vec![]);
+        v.viewer_content(super::super::viewer::FileContentParts {
+            path: "/sdcard/a.db".into(),
+            facts: aemu_core::FileFacts::default(),
+            bytes: b"SQLite format 3\0abc".to_vec(),
+            truncated: false,
+            sha256: None,
+        });
         let mut busy = Busy::default();
         busy.start(aemu_core::keys::db_copy("/sdcard/a.db"));
         let ctx = egui::Context::default();
@@ -3466,12 +3399,25 @@ mod tests {
         for _ in 0..2 {
             texts = drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, vec![]).2;
         }
-        assert!(texts.iter().all(|(t, _)| t != "Back"), "no Back");
+        assert!(
+            texts.iter().any(|(t, _)| t == "Copying the database…"),
+            "{texts:?}"
+        );
         let at = place_of(&texts, "Cancel").center();
         let [press, release] = crate::panels::table::testing::click_at(at);
         drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, press);
         drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, release);
-        assert_eq!(v.database_waiting(), None, "Cancel stops waiting");
+        // Cancel stops waiting: the file shows as hex, and a copy that
+        // still comes is closed again.
+        let viewer = v.viewer.as_mut().expect("the viewer stays");
+        viewer.settle();
+        assert!(viewer.hex().is_some(), "hex");
+        v.database_copied("/sdcard/a.db", "/tmp/c/a.db".into());
+        let (out, ..) = drawn_pass(&ctx, &mut v, 700.0, DeviceKind::Research, &busy, vec![]);
+        assert!(out.iter().any(|c| matches!(
+            c,
+            Command::Tool { cmd: ToolCommand::CloseDatabase(p), .. } if *p == std::path::Path::new("/tmp/c/a.db")
+        )));
     }
 
     /// Back and Forward are in the "⋯" menu (a visible way back for a

@@ -317,33 +317,44 @@ fn prefs_table_kept() {
 }
 
 #[test]
-fn sqlite_offers_database_browser() {
+fn sqlite_asks_for_a_copy_and_hex_says_it_is_a_database() {
     let ctx = Context::default();
+    // Opened as it fits: no views are built, the copy is asked for.
     let mut v = loaded("/x/a.db", b"SQLite format 3\0abc");
-    assert_eq!(v.kind(), Some(ViewKind::Sqlite));
-    assert_eq!(v.mode(), Some(Mode::Hex));
-    let (vo, text, _) = pass(&ctx, &mut v, vec![]);
-    assert!(text.contains("Open in Database browser"), "{text}");
-    assert!(vo.database.is_none());
-    v.open_as_database();
-    let (vo, _, _) = pass(&ctx, &mut v, vec![]);
-    assert_eq!(vo.database.as_deref(), Some("/x/a.db"));
-    // A database over 4 MiB opens paged, and still in the browser.
+    assert_eq!(v.kind(), None);
+    let (_, text, out) = pass(&ctx, &mut v, vec![]);
+    assert!(text.contains("Copying the database"), "{text}");
+    assert!(out.iter().any(|c| matches!(
+        c,
+        Command::Tool { cmd: ToolCommand::PullDatabase(p), .. } if p == "/x/a.db"
+    )));
+    // A database over 4 MiB (and under the copy cap) asks for a copy too.
     let (mut big, _) = opened("/x/big.db");
     let mut head = b"SQLite format 3\0".to_vec();
     head.resize(EDIT_CAP, 0);
     big.content(parts("/x/big.db", &head, true));
-    let (_, text, _) = pass(&ctx, &mut big, vec![]);
-    assert!(text.contains("Open in Database browser"), "{text}");
-    big.open_as_database();
-    let (vo, _, _) = pass(&ctx, &mut big, vec![]);
-    assert_eq!(vo.database.as_deref(), Some("/x/big.db"));
-    // Other files never ask for the database browser.
-    let mut t = loaded("/x/a.txt", b"hi");
-    t.open_as_database();
-    let (vo, text, _) = pass(&ctx, &mut t, vec![]);
-    assert!(vo.database.is_none());
+    let (_, _, out) = pass(&ctx, &mut big, vec![]);
+    assert!(out.iter().any(|c| matches!(
+        c,
+        Command::Tool { cmd: ToolCommand::PullDatabase(p), .. } if p == "/x/big.db"
+    )));
+    // Opened as hex, it says what it is.
+    let (mut h, _) = opened_at("/x/a.db", OpenAs::Hex, None);
+    h.content(parts("/x/a.db", b"SQLite format 3\0abc", false));
+    h.settle();
+    assert_eq!(h.kind(), Some(ViewKind::Sqlite));
+    let (_, text, out) = pass(&ctx, &mut h, vec![]);
     assert!(!text.contains("Open in Database browser"), "{text}");
+    assert!(
+        !out.iter().any(|c| matches!(
+            c,
+            Command::Tool {
+                cmd: ToolCommand::PullDatabase(_),
+                ..
+            }
+        )),
+        "no copy for hex"
+    );
 }
 
 #[test]
@@ -871,14 +882,14 @@ fn shared_prefs_open_as_a_table() {
 }
 
 #[test]
-fn binary_files_open_as_hex_and_sqlite_can_open_as_a_database() {
-    let ctx = Context::default();
+fn binary_files_open_as_hex_and_a_database_can_open_as_hex() {
     let mut v = loaded("/x/a.db", b"SQLite format 3\0abc");
+    assert_eq!(v.kind(), None, "a database view first");
+    v.open_as_hex();
+    v.settle();
     assert_eq!(v.kind(), Some(ViewKind::Sqlite));
     assert_eq!(v.modes(), [Mode::Hex, Mode::Text]);
-    v.open_as_database();
-    let (vo, _, _) = pass(&ctx, &mut v, vec![]);
-    assert_eq!(vo.database.as_deref(), Some("/x/a.db"));
+    assert_eq!(v.mode(), Some(Mode::Hex));
 }
 
 #[test]

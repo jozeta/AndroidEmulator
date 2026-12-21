@@ -99,9 +99,6 @@ pub const SUPER_JOURNAL: &str =
 const SUPER_JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 /// Why an edit copy's `query` refused a statement that would write.
 pub const USE_RUN: &str = "Use Run to change data.";
-/// Why a table named by its shown name can't be picked.
-const LOOKALIKE_TABLES: &str =
-    "Two tables have names that look the same here; use the SQL box to tell them apart.";
 /// The answer of a call that a cancel (not the time limit) stopped.
 pub(crate) const CANCELLED: &str = "The query was cancelled.";
 /// Rows a query returns at most.
@@ -185,21 +182,6 @@ pub enum OpenMode {
 pub enum TableKind {
     Table,
     View,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnInfo {
-    pub name: String,
-    pub decl_type: String,
-}
-
-/// A table or view. Names are plain text (see [`Database::page`] for how they
-/// are matched back to the real names).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableInfo {
-    pub name: String,
-    pub kind: TableKind,
-    pub columns: Vec<ColumnInfo>,
 }
 
 /// One value, made plain and capped: text at most [`MAX_TEXT`] bytes (cut
@@ -527,84 +509,9 @@ impl Database {
         Ok(db)
     }
 
-    /// Tables and views (at most [`MAX_TABLES`], by name) with their columns.
-    /// A view whose columns can't be worked out (it calls a refused
-    /// function, say) is listed without columns.
-    pub fn tables(&self) -> Result<Vec<TableInfo>, SqlError> {
-        // One time limit for the whole listing, not one per table.
-        self.run(false, |conn| {
-            let raw = raw_tables(conn)?;
-            let mut out = Vec::with_capacity(raw.len());
-            for (name, kind) in raw {
-                let columns = match raw_columns(conn, &name) {
-                    Ok(cols) => cols
-                        .into_iter()
-                        .map(|(name, decl_type)| ColumnInfo {
-                            name: plain_name(&name),
-                            decl_type: plain_name(&decl_type),
-                        })
-                        .collect(),
-                    Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
-                        return Err(e.into());
-                    }
-                    Err(_) => Vec::new(),
-                };
-                out.push(TableInfo {
-                    name: plain_name(&name),
-                    kind,
-                    columns,
-                });
-            }
-            Ok(out)
-        })
-    }
-
-    /// A page of `table`, optionally sorted by a column (`true` = descending).
-    /// `table` and the column are names as [`Database::tables`] lists them;
-    /// anything else is refused. At most [`MAX_PAGE_ROWS`] rows; `truncated`
-    /// says more rows follow.
-    pub fn page(
-        &self,
-        table: &str,
-        order: Option<(&str, bool)>,
-        offset: u64,
-        limit: u32,
-    ) -> Result<QueryResult, SqlError> {
-        let (raw, order_by) = self.run(false, |conn| {
-            let raw = find_table(conn, table)?;
-            let order_by = match order {
-                None => String::new(),
-                Some((column, desc)) => {
-                    let raw_col = raw_columns(conn, &raw)?
-                        .into_iter()
-                        .map(|(name, _)| name)
-                        .find(|name| plain_name(name) == column)
-                        .ok_or_else(|| {
-                            Fail::Own(SqlError::Other("No such column in this table.".into()))
-                        })?;
-                    let dir = if desc { "DESC" } else { "ASC" };
-                    format!(" ORDER BY {} {dir}", quote_ident(&raw_col))
-                }
-            };
-            Ok((raw, order_by))
-        })?;
-        let limit = limit.min(MAX_PAGE_ROWS) as usize;
-        let sql = format!(
-            "SELECT * FROM main.{}{order_by} LIMIT ?1 OFFSET ?2",
-            quote_ident(&raw)
-        );
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        self.run(true, |conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            // One row more than asked tells whether more follow.
-            let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
-            collect(&mut stmt, (fetch, offset), limit)
-        })
-    }
-
-    /// The number of rows of `table` (a name as [`Database::tables`] lists it).
+    /// The number of rows of `table` (its exact name, [`SchemaObject::raw`]).
     pub fn count(&self, table: &str) -> Result<u64, SqlError> {
-        let raw = self.run(false, |conn| find_table(conn, table))?;
+        let raw = self.run(false, |conn| find_table_exact(conn, table))?;
         let sql = format!("SELECT count(*) FROM main.{}", quote_ident(&raw));
         self.run(true, |conn| {
             let n: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
@@ -792,35 +699,6 @@ pub(crate) fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, Tab
         out.push((name.to_string(), kind));
     }
     Ok(out)
-}
-
-/// Real column names and declared types of a table or view (our own
-/// statement: run it unrestricted). Works them out without running a view.
-pub(crate) fn raw_columns(
-    conn: &Connection,
-    raw_table: &str,
-) -> rusqlite::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT name, type FROM pragma_table_info(?1, 'main') LIMIT ?2")?;
-    let rows = stmt.query_map((raw_table, MAX_COLUMNS as i64), |row| {
-        Ok((text_of(row.get_ref(0)?), text_of(row.get_ref(1)?)))
-    })?;
-    rows.collect()
-}
-
-/// The real name of the table or view listed as `shown`; the first one wins
-/// when two names read the same once made plain.
-pub(crate) fn find_table(conn: &Connection, shown: &str) -> Result<String, Fail> {
-    let mut found = raw_tables(conn)?
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| plain_name(name) == shown);
-    let first = found
-        .next()
-        .ok_or_else(|| Fail::Own(SqlError::Other("No such table or view.".into())))?;
-    if found.next().is_some() {
-        return Err(Fail::Own(SqlError::Other(LOOKALIKE_TABLES.into())));
-    }
-    Ok(first)
 }
 
 /// The table or view named exactly `raw` (as [`SchemaObject::raw`] gives
@@ -1107,13 +985,50 @@ pub(crate) fn plain_message(message: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::Instant;
 
     /// Set in the child process [`in_own_process`] starts.
     const OWN_PROCESS: &str = "AEMU_SQLITE_TEST_OWN_PROCESS";
+
+    /// A page of `table` as the Database view reads one (exact names, no
+    /// filter).
+    pub(crate) fn page_of(
+        db: &Database,
+        table: &str,
+        order: Option<(&str, bool)>,
+        offset: u64,
+        limit: u32,
+    ) -> Result<QueryResult, SqlError> {
+        db.rows(&RowsQuery {
+            table: table.into(),
+            order: order.map(|(c, desc)| (c.into(), desc)),
+            filters: Vec::new(),
+            offset,
+            limit,
+        })
+        .map(|p| p.result)
+    }
+
+    /// The tables and views the schema lists, by their shown names.
+    fn table_names(db: &Database) -> Vec<String> {
+        db.schema(false)
+            .unwrap()
+            .into_iter()
+            .filter(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Table
+                        | ObjectKind::WithoutRowid
+                        | ObjectKind::Virtual
+                        | ObjectKind::View
+                )
+            })
+            .map(|o| o.name)
+            .collect()
+    }
 
     /// Runs `body` in a child process of this test binary that runs only
     /// the test `name`, for a test that fills SQLite's process-wide heap
@@ -1191,47 +1106,52 @@ mod tests {
     fn tables_lists_tables_views_and_columns() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&sample(dir.path())).unwrap();
-        let col = |name: &str, decl_type: &str| ColumnInfo {
-            name: name.into(),
-            decl_type: decl_type.into(),
-        };
+        let kinds: Vec<(String, ObjectKind)> = db
+            .schema(false)
+            .unwrap()
+            .into_iter()
+            .map(|o| (o.name, o.kind))
+            .collect();
         assert_eq!(
-            db.tables().unwrap(),
+            kinds,
             vec![
-                TableInfo {
-                    name: "t".into(),
-                    kind: TableKind::Table,
-                    columns: vec![col("a", "INTEGER"), col("b", "TEXT")],
-                },
-                TableInfo {
-                    name: "v".into(),
-                    kind: TableKind::View,
-                    columns: vec![col("b", "TEXT")],
-                },
+                ("t".to_string(), ObjectKind::Table),
+                ("v".to_string(), ObjectKind::View)
             ]
         );
+        let columns = |table: &str| -> Vec<(String, String)> {
+            db.structure(table)
+                .unwrap()
+                .columns
+                .into_iter()
+                .map(|c| (c.name, c.decl_type))
+                .collect()
+        };
+        let col = |name: &str, decl_type: &str| (name.to_string(), decl_type.to_string());
+        assert_eq!(columns("t"), vec![col("a", "INTEGER"), col("b", "TEXT")]);
+        assert_eq!(columns("v"), vec![col("b", "TEXT")]);
     }
 
     #[test]
     fn page_sorts_and_offsets() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&sample(dir.path())).unwrap();
-        let page = db.page("t", Some(("a", true)), 1, 2).unwrap();
+        let page = page_of(&db, "t", Some(("a", true)), 1, 2).unwrap();
         assert_eq!(page.columns, vec!["a", "b"]);
         assert_eq!(column(&page, 0), vec![Cell::Int(3), Cell::Int(2)]);
         assert!(page.truncated, "a row follows the page");
-        let last = db.page("t", Some(("a", false)), 2, 2).unwrap();
+        let last = page_of(&db, "t", Some(("a", false)), 2, 2).unwrap();
         assert_eq!(
             column(&last, 1),
             vec![Cell::Text("c".into()), Cell::Text("d".into())]
         );
         assert!(!last.truncated);
-        assert_eq!(db.page("v", None, 0, 10).unwrap().rows.len(), 3);
+        assert_eq!(page_of(&db, "v", None, 0, 10).unwrap().rows.len(), 3);
 
         let hostile = r#"a"; drop table t; --"#;
-        assert!(db.page("t", Some((hostile, false)), 0, 10).is_err());
-        assert!(db.page(hostile, None, 0, 10).is_err());
-        assert!(db.page("nope", None, 0, 10).is_err());
+        assert!(page_of(&db, "t", Some((hostile, false)), 0, 10).is_err());
+        assert!(page_of(&db, hostile, None, 0, 10).is_err());
+        assert!(page_of(&db, "nope", None, 0, 10).is_err());
         assert!(db.count(hostile).is_err());
         assert_eq!(db.count("t").unwrap(), 4);
     }
@@ -1246,7 +1166,7 @@ mod tests {
              INSERT INTO n SELECT i FROM c;",
         );
         let db = Database::open(&path).unwrap();
-        let page = db.page("n", None, 0, 5_000).unwrap();
+        let page = page_of(&db, "n", None, 0, 5_000).unwrap();
         assert_eq!(page.rows.len(), MAX_PAGE_ROWS as usize);
         assert!(page.truncated);
     }
@@ -1397,9 +1317,9 @@ mod tests {
             &format!("CREATE TABLE t(a); CREATE VIEW slow AS {RUNAWAY};"),
         );
         let db = Database::open_with_timeout(&path, Duration::from_millis(300)).unwrap();
-        assert_eq!(db.page("slow", None, 0, 10), Err(SqlError::Timeout));
+        assert_eq!(page_of(&db, "slow", None, 0, 10), Err(SqlError::Timeout));
         assert_eq!(db.count("slow"), Err(SqlError::Timeout));
-        assert!(db.tables().is_ok(), "listing doesn't run the view");
+        assert!(db.schema(false).is_ok(), "listing doesn't run the view");
     }
 
     #[test]
@@ -1424,10 +1344,9 @@ mod tests {
              PRAGMA writable_schema=OFF;",
         );
         let db = Database::open(&path).unwrap();
-        let tables = db.tables().unwrap();
-        let vt = tables.iter().find(|t| t.name == "vt").unwrap();
-        assert!(vt.columns.is_empty());
-        assert!(db.page("vt", None, 0, 10).is_err());
+        assert!(table_names(&db).contains(&"vt".to_string()));
+        assert!(db.structure("vt").is_err() || db.structure("vt").unwrap().columns.is_empty());
+        assert!(page_of(&db, "vt", None, 0, 10).is_err());
         assert_eq!(db.count("t").unwrap(), 1);
     }
 
@@ -1510,7 +1429,7 @@ mod tests {
         let damaged_path = dir.path().join("damaged.db");
         std::fs::write(&damaged_path, &damaged).unwrap();
         if let Ok(db) = Database::open(&damaged_path) {
-            let _ = db.tables();
+            let _ = db.schema(false);
             let _ = db.query("SELECT * FROM sqlite_master");
         }
 
@@ -1536,17 +1455,17 @@ mod tests {
              CREATE VIEW ok AS SELECT a FROM t;",
         );
         let db = Database::open(&path).unwrap();
-        let names: Vec<String> = db.tables().unwrap().into_iter().map(|t| t.name).collect();
+        let names: Vec<String> = table_names(&db);
         assert!(names.contains(&"evil".to_string()), "{names:?}");
         for view in ["evil", "tok"] {
             let q = db.query(&format!("SELECT * FROM {view}"));
             assert!(matches!(q, Err(SqlError::Denied(_))), "{view}: {q:?}");
-            let p = db.page(view, None, 0, 10);
+            let p = page_of(&db, view, None, 0, 10);
             assert!(matches!(p, Err(SqlError::Denied(_))), "{view} page: {p:?}");
         }
         // Not built into this SQLite: unknown, so an error either way.
         assert!(db.query("SELECT * FROM rf").is_err());
-        assert!(db.page("rf", None, 0, 10).is_err());
+        assert!(page_of(&db, "rf", None, 0, 10).is_err());
         assert_eq!(
             db.query("SELECT * FROM ok").unwrap().rows,
             vec![vec![Cell::Int(1)]]
@@ -1584,8 +1503,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         {
             let db = Database::open(&path).unwrap();
-            db.tables().unwrap();
-            db.page("t", Some(("a", false)), 0, 10).unwrap();
+            db.schema(false).unwrap();
+            page_of(&db, "t", Some(("a", false)), 0, 10).unwrap();
             db.query("SELECT * FROM v").unwrap();
             let _ = db.query("INSERT INTO t VALUES (5,'e')");
             let _ = db.query("VACUUM");
@@ -1609,7 +1528,7 @@ mod tests {
         for table in ["f4", "f5", "r"] {
             let q = db.query(&format!("SELECT * FROM {table}"));
             assert!(matches!(&q, Ok(r) if r.rows.len() == 1), "{table}: {q:?}");
-            let p = db.page(table, None, 0, 10);
+            let p = page_of(&db, table, None, 0, 10);
             assert!(
                 matches!(&p, Ok(r) if r.rows.len() == 1),
                 "{table} page: {p:?}"
@@ -1729,7 +1648,7 @@ mod tests {
              PRAGMA writable_schema=OFF;",
         );
         let db = Database::open(&path).unwrap();
-        let names: Vec<String> = db.tables().unwrap().into_iter().map(|t| t.name).collect();
+        let names: Vec<String> = table_names(&db);
         assert_eq!(names, vec!["t"]);
         assert_eq!(db.count("t").unwrap(), 0);
     }
