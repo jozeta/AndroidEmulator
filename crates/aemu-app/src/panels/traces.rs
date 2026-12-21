@@ -139,10 +139,11 @@ fn ret_is_phones(r: &str) -> bool {
     r != THREW
 }
 
-/// A call as the highlight words list it: only what the phone sent, the
-/// arguments and the return value, one per line, each made plain and cut
-/// as the selected call's text shows it (never the API name, which comes
-/// from our preset's hook list, nor our `threw`).
+/// A call as the highlight words list it: only what the phone sent (and
+/// the detail box marks), the arguments, the return value and the thread,
+/// one per line, each made plain and cut as the selected call's text shows
+/// it (never the API name, which comes from our preset's hook list, nor
+/// our `threw`).
 pub fn call_text(e: &TraceEvent) -> String {
     let mut lines: Vec<String> = e.args.iter().map(|a| plain(a, DETAIL_CHARS)).collect();
     lines.extend(
@@ -151,6 +152,7 @@ pub fn call_text(e: &TraceEvent) -> String {
             .filter(|r| ret_is_phones(r))
             .map(|r| plain(r, DETAIL_CHARS)),
     );
+    lines.extend(e.thread.map(|t| t.to_string()));
     lines.join("\n")
 }
 
@@ -1585,6 +1587,25 @@ mod tests {
         assert_eq!(pieces(&e, &mut marks), ["needle"]);
         let e = call("a.B.m0", &[], Some("needle returned"));
         assert_eq!(pieces(&e, &mut marks), ["needle", "return"]);
+    }
+
+    #[test]
+    fn trace_thread_is_listed_when_marked() {
+        // The thread id is the phone's: marked in the detail box, so listed.
+        let hl = words(&["7"], 1);
+        let e = call("a.B.m0", &["x"], None);
+        let (text, found) = detail_marks(&e, &hl, &mut TextMarks::default());
+        let pieces: Vec<&str> = found
+            .iter()
+            .filter_map(|m| text.get(m.range.clone()))
+            .collect();
+        assert_eq!(pieces, ["7"]);
+        assert!(call_text(&e).split('\n').any(|l| l == "7"));
+        let src = FakeTraces::with_device("t1", vec![e]);
+        let mut list = MatchList::default();
+        let mut m = TraceMatcher::default();
+        assert_eq!(m.step(&src, "d", &hl, &mut list), (1, 1));
+        assert_eq!(listed(&list, &hl, 0), [0]);
     }
 
     #[test]

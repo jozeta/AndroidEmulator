@@ -171,7 +171,8 @@ scripts) before the first public release. Version 1.3.0 is set locally; no relea
   never the app's own wording** (owner ruling 2026-12-21): a label that mixes both marks only the
   phone's ranges (`TextMarks::of_parts`; Findings' `Explained::from_traffic`, the Frida tab's
   `RunLine`, a trace call's `detail_marks`, App analysis's `from_apk` and
-  `component_detail_parts`, the Raw view's placeholder lines). Names from our own tables are the
+  `component_detail_parts`, the Raw view's `LineLimit`s for its placeholder lines and its rebuilt
+  first line, whose `HTTP/1.1`/`HTTP/2` token is ours). Names from our own tables are the
   app's even when the phone picks which apply: technology names, `Where::Missing` header names,
   Frida's hooked and not found methods, a trace's API name (and our `threw`). **Words that look like secrets are for this run only** (never
   written, dropped from a hand-edited file); **snippets are redacted by default** (`Show secret text`

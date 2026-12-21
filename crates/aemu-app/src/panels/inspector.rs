@@ -644,6 +644,65 @@ fn colors_of(view: &BodyView) -> Vec<Vec<Span>> {
     }
 }
 
+/// The traffic's ranges of the Raw view's first line, which we rebuild:
+/// the method and path of a request, the status of a response, never the
+/// `version` token (from the flow's protocol, not the wire) nor "(no
+/// response)". `pieces` is how many lines the first line became (a long
+/// path is cut into pieces; the ones between the first and the last are
+/// all path).
+fn first_line_limits(
+    lines: &Lines,
+    pieces: usize,
+    side: Side,
+    status: Option<u16>,
+    version: &str,
+) -> Vec<LineLimit> {
+    let text = |i: usize| lines.get(i).map_or("", |(t, _)| t.as_str());
+    match (side, status) {
+        (Side::Response, None) => vec![(0, Vec::new())],
+        (Side::Response, Some(_)) => {
+            let line = text(0);
+            let start = version.len() + 1;
+            let status = (line.starts_with(&format!("{version} ")) && start < line.len())
+                .then_some(start..line.len());
+            vec![(0, status.into_iter().collect())]
+        }
+        (Side::Request, _) => {
+            let last = pieces.saturating_sub(1);
+            let tail = format!(" {version}");
+            let mut out: Vec<LineLimit> = Vec::new();
+            for i in [0, last] {
+                if out.iter().any(|(l, _)| *l == i) {
+                    continue;
+                }
+                let line = text(i);
+                let mut parts = Vec::new();
+                let mut start = 0;
+                if i == 0
+                    && let Some(space) = line.find(' ')
+                {
+                    parts.push(0..space);
+                    start = space + 1;
+                }
+                // The version ends the last piece; when it is split across
+                // pieces, nothing more of the last piece is marked.
+                let end = if i != last {
+                    line.len()
+                } else if line.ends_with(&tail) {
+                    line.len() - tail.len()
+                } else {
+                    start
+                };
+                if start < end {
+                    parts.push(start..end);
+                }
+                out.push((i, parts));
+            }
+            out
+        }
+    }
+}
+
 /// The Raw view's lines (made plain, with their secret hits) and their
 /// colours: the head as an HTTP head, an empty line, then the body (if
 /// any) coloured as its kind.
@@ -701,9 +760,13 @@ const GROW_THROTTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// the body page.
 type RawKey = (Option<FlowId>, u64, Side, Option<(BodyForm, usize)>);
 
-/// The Raw view as built: what from, its lines and colours, and the numbers
-/// of the lines that are the app's own words.
-type RawBuilt = (RawKey, Lines, Vec<Vec<Span>>, Vec<usize>);
+/// A line that is partly or wholly the app's own words: its number and the
+/// ranges of it that came from the traffic (none: never marked).
+type LineLimit = (usize, Vec<std::ops::Range<usize>>);
+
+/// The Raw view as built: what from, its lines and colours, and the lines
+/// that are partly or wholly the app's own words.
+type RawBuilt = (RawKey, Lines, Vec<Vec<Span>>, Vec<LineLimit>);
 
 /// The view a line of highlight marks belongs to, with what its text was
 /// made from (a body's form and the bytes read), so a key names its text.
@@ -725,15 +788,26 @@ struct LineMarks<'a> {
     hl: &'a aemu_core::Highlighter,
     cache: &'a mut MarkCache<LineKey>,
     base: (Option<FlowId>, u64, Side, Pane),
-    /// Lines that are the app's own words (a placeholder): never marked.
-    ours: &'a [usize],
+    /// Lines that are partly or wholly the app's own words (a placeholder,
+    /// the rebuilt protocol token): marked only inside their ranges.
+    ours: &'a [LineLimit],
 }
 
 impl LineMarks<'_> {
     /// The marks of line `i`, whose text is `text`.
     fn of(&mut self, i: usize, text: &str) -> Arc<[Mark]> {
-        if self.hl.is_empty() || self.ours.contains(&i) {
+        if self.hl.is_empty() {
             return Arc::from([]);
+        }
+        if let Some((_, parts)) = self.ours.iter().find(|(line, _)| *line == i) {
+            // At most a few short lines: matched part by part, uncached.
+            let mut marks = Vec::new();
+            for r in parts {
+                if let Some(part) = text.get(r.clone()) {
+                    marks.extend(super::marks::shifted(&self.hl.marks(part), r.start));
+                }
+            }
+            return marks.into();
         }
         self.cache.get_or(self.hl, (self.base, i), text)
     }
@@ -1813,7 +1887,7 @@ impl Inspector {
     /// The Raw view of the side shown, built once per [`RawKey`], with the
     /// numbers of the lines that are the app's own words ("(no response)",
     /// the binary body's size, the cut mark), never marked.
-    fn build_raw(&mut self, d: &FlowDetail) -> (Lines, Vec<Vec<Span>>, Vec<usize>) {
+    fn build_raw(&mut self, d: &FlowDetail) -> (Lines, Vec<Vec<Span>>, Vec<LineLimit>) {
         #[cfg(test)]
         {
             self.work.raw_builds += 1;
@@ -1833,10 +1907,9 @@ impl Inspector {
                 &d.res_headers,
             ),
         };
-        let mut ours = Vec::new();
-        if self.side == Side::Response && s.status.is_none() {
-            ours.push(0);
-        }
+        let mut ours: Vec<LineLimit> = Vec::new();
+        // The first line as `plain_body` cuts it (a long path makes pieces).
+        let first_pieces = plain_body(&first).split('\n').count();
         let mut text = first;
         for h in headers {
             text.push('\n');
@@ -1866,14 +1939,21 @@ impl Inspector {
             }
         });
         let (lines, colors) = raw_lines(&text, body.as_ref().map(|(t, l, ..)| (t.as_str(), *l)));
+        ours.extend(first_line_limits(
+            &lines,
+            first_pieces,
+            self.side,
+            s.status,
+            version,
+        ));
         if let Some((_, _, placeholder, cut)) = body {
             // The body starts after the head's lines and the empty line.
             let start = plain_body(&text).split('\n').count() + 1;
             if placeholder {
-                ours.push(start);
+                ours.push((start, Vec::new()));
             }
             if cut {
-                ours.push(lines.len().saturating_sub(1));
+                ours.push((lines.len().saturating_sub(1), Vec::new()));
             }
         }
         (lines, colors, ours)
@@ -5674,6 +5754,39 @@ mod tests {
             .map(|(_, m)| m)
             .collect();
         assert_eq!(marked, ["x"]);
+    }
+
+    #[test]
+    fn raw_first_line_protocol_is_never_highlighted() {
+        // `HTTP/1.1` on the Raw view's first line is our reconstruction:
+        // only the method and path (request) or status (response) are the
+        // traffic's.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        s.respond(id, 200, vec![]);
+        s.finish(id, FlowState::Complete);
+        let mut v = view(&s, 1);
+        v.set_highlighter(&crate::panels::app_report::tests::highlighter(&[
+            "http", "1.1", "get", "q=1", "200",
+        ]));
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Raw;
+        for (side, line, want) in [
+            (Side::Request, "GET /x?q=1 HTTP/1.1", vec!["GET", "q=1"]),
+            (Side::Response, "HTTP/1.1 200", vec!["200"]),
+        ] {
+            v.inspector.pick_side(side);
+            let drawn = sections(&mut v);
+            assert!(drawn.iter().any(|(t, _)| t == line), "{drawn:?}");
+            let marked: Vec<String> = yellow(&drawn)
+                .into_iter()
+                .filter(|(t, _)| t == line)
+                .map(|(_, m)| m)
+                .collect();
+            assert_eq!(marked, want, "{side:?}");
+        }
     }
 
     #[test]

@@ -75,6 +75,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
   (never the labels or the hooked and not found methods, which come from our hook list); in a trace
   call the arguments, return value and thread (never the labels, the API name from our hook list or
   our `threw`); in the Flows path cell the path (never the ✎ ↻ ⇄ marks); and in the Raw view never
+  the rebuilt `HTTP/1.1` or `HTTP/2` on the first line (only the method and path, or the status),
   "(no response)", the binary body line or the cut mark.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace

@@ -5223,9 +5223,9 @@ mod tests {
                 &["cleartext\u{200f}\x07"],
                 Some("x\ny"),
             );
-            // One line per argument and return value; each line plain.
+            // One line per argument, return value and thread; each plain.
             let text = traces::call_text(&e);
-            assert_eq!(text.split('\n').count(), 2, "{text:?}");
+            assert_eq!(text.split('\n').count(), 3, "{text:?}");
             assert!(
                 !text
                     .split('\n')
