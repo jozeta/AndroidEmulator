@@ -4299,6 +4299,9 @@ fn edit_db_rules() -> Vec<AdbRule> {
         AdbRule::ok("*\"'am' 'force-stop'\"*", ""),
         AdbRule::ok("*exec-out*\"'sh' '-c' 'set -f;\"*", "")
             .then(&format!("printf 'stopped\\n'; {PRINT_MARKER}")),
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'cd -P\"*", "").then(&format!(
+            "printf 'D\\n10100\\n/data/user/0/com.x/databases'; {PRINT_MARKER}"
+        )),
         db_no_wal(),
         db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK),
     ]

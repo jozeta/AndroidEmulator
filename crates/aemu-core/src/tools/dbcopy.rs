@@ -10,7 +10,7 @@
 use super::access::DataAccess;
 use super::dbowner::{
     DbEditCopy, DbHashes, NO_OWNER, check_owner, db_edit_block, db_owner, file_sha256,
-    running_or_error, stop_owner,
+    resolve_owned, running_or_error, stop_owner,
 };
 use super::files::{
     bad_path, create_private_dir, fresh_marker, make_private, new_private_dir, strip_marker,
@@ -142,7 +142,10 @@ pub(crate) fn copies_dir(data_root: &Path) -> PathBuf {
 fn size_text(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
-    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
         format!("{} MiB", bytes / MIB)
     } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
         format!("{} KiB", bytes / KIB)
@@ -505,6 +508,7 @@ pub(crate) async fn copy_for_edit(
     idle: Duration,
     free: FreeSpace,
 ) -> Result<(DbCopy, DbEditCopy), UserError> {
+    let requested = remote;
     let name = file_name_of(remote);
     if let Some(reason) = db_edit_block(t.root, remote) {
         return Err(uerr(format!("{name} can't be edited"), reason, ""));
@@ -512,8 +516,12 @@ pub(crate) async fn copy_for_edit(
     let Some(owner) = db_owner(remote) else {
         return Err(uerr(format!("{name} can't be edited"), NO_OWNER, ""));
     };
-    check_owner(t, &owner).await?;
+    let app_id = check_owner(t, &owner).await?;
     stop_owner(t, &owner).await?;
+    // Proven on the device, with the app stopped: every read below uses the
+    // resolved path, so the file copied is the file checked.
+    let resolved = resolve_owned(t, remote, &owner, app_id).await?;
+    let remote = resolved.as_str();
     let access = DataAccess::for_path(t, remote);
     let save_failed = |e: std::io::Error| {
         uerr(
@@ -586,6 +594,9 @@ pub(crate) async fn copy_for_edit(
         }
     }
     // The app may have been woken while it was copied (a broadcast, a job).
+    // This is a point in time: a wake that wrote and ended between the two
+    // checks goes unseen here, and only Save's compare of the device's
+    // hashes with the baseline catches it, so that compare must stay.
     if running_or_error(t, &owner).await? {
         return Err(uerr(
             format!(
@@ -607,26 +618,34 @@ pub(crate) async fn copy_for_edit(
         return Err(uerr(
             format!("Not enough room to edit {name}"),
             format!(
-                "Editing keeps a second copy ({}) and needs 1 GiB to spare. Free some disk space and try again.",
-                size_text(total)
+                "Editing keeps a second copy ({}) and needs {} to spare. Free some disk space and try again.",
+                size_text(total),
+                size_text(aemu_platform::MIN_FREE_DISK)
             ),
             "",
         ));
     }
-    let baseline = {
+    // The copy goes into the blocking task and comes back: an abort here
+    // can't remove the folder while the task still writes into it (the
+    // task drops it, and so the folder, when it ends).
+    let (copy, baseline) = {
         let (dir, paths) = (dir.clone(), paths.clone());
         let suffixes: Vec<&'static str> = present.clone();
-        tokio::task::spawn_blocking(move || make_baseline(&dir, &paths, &suffixes))
-            .await
-            .map_err(|e| save_failed(std::io::Error::other(e.to_string())))?
-            .map_err(save_failed)?
+        let (copy, made) = tokio::task::spawn_blocking(move || {
+            let made = make_baseline(&dir, &paths, &suffixes);
+            (copy, made)
+        })
+        .await
+        .map_err(|e| save_failed(std::io::Error::other(e.to_string())))?;
+        (copy, made.map_err(save_failed)?)
     };
     let note = present
         .contains(&"-journal")
         .then(|| JOURNAL_COPIED.to_owned());
     let edit = DbEditCopy {
         request,
-        remote: remote.to_owned(),
+        remote: requested.to_owned(),
+        resolved,
         owner,
         paths,
         baseline,
@@ -1011,6 +1030,21 @@ mod tests {
         journal_rule(&print_arg(0))
     }
 
+    /// Where the resolve script finds the database: `answer` before its
+    /// marker (the last argument).
+    fn resolve_rule(answer: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'cd -P\"*", "")
+            .then(&format!("printf '{answer}'; {}", print_arg(0)))
+    }
+
+    /// The real folder of `/data/data/com.x/databases`, owned by app id
+    /// 10123 for user 0.
+    const RESOLVED_DIR: &str = "/data/user/0/com.x/databases";
+
+    fn resolved_ok() -> AdbRule {
+        resolve_rule(&format!("D\\n10123\\n{RESOLVED_DIR}"))
+    }
+
     /// An ordinary app that stays stopped, with these file rules (the
     /// `-journal`'s before the `-wal`'s, whose glob also matches it).
     fn edit_rules(files: &[AdbRule]) -> Vec<AdbRule> {
@@ -1018,6 +1052,7 @@ mod tests {
             dumpsys(PLAIN_APP),
             force_stop(),
             running_rule(&says("stopped")),
+            resolved_ok(),
         ];
         rules.extend_from_slice(files);
         rules
@@ -1098,6 +1133,14 @@ mod tests {
             .position(|w| w == "dumpsys")
             .expect("facts read");
         assert!(dump < stop, "the facts come first: {words:?}");
+        // The path is proven after the stop, and read as resolved.
+        let resolve = words
+            .iter()
+            .position(|w| w.starts_with("cd -P"))
+            .expect("resolved");
+        assert!(stop < resolve && resolve < first_read, "{words:?}");
+        assert_eq!(words[first_read + 2], format!("{RESOLVED_DIR}/a.db"));
+        assert_eq!(edit.resolved, format!("{RESOLVED_DIR}/a.db"));
         // Checked again after the copy: two running checks in all.
         assert_eq!(
             words.iter().filter(|w| w.starts_with("set -f;")).count(),
@@ -1233,6 +1276,7 @@ mod tests {
                 dumpsys(PLAIN_APP),
                 force_stop(),
                 running_rule(&check),
+                resolved_ok(),
                 no_journal(),
                 no_wal(),
                 main_ok("printf main"),
@@ -1338,6 +1382,97 @@ mod tests {
             .expect_err("refused");
         assert_eq!(e.next_step, super::super::dbowner::EDIT_NEEDS_ROOT);
         assert!(argv(&log).is_empty());
+    }
+
+    /// The edit copy with the resolve script answering `answer`, for the
+    /// database at `remote` (app id 10123).
+    async fn edit_resolving(
+        remote: &str,
+        answer: &str,
+    ) -> (
+        Result<(DbCopy, DbEditCopy), UserError>,
+        Vec<String>,
+        PathBuf,
+        tempfile::TempDir,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(
+            tmp.path(),
+            &[
+                dumpsys(PLAIN_APP),
+                force_stop(),
+                running_rule(&says("stopped")),
+                resolve_rule(answer),
+                no_journal(),
+                no_wal(),
+                main_ok("printf main"),
+            ],
+        );
+        let r = copy_for_edit(&t, remote, 3, &root, DB_COPY_CAP, IDLE, plenty).await;
+        (r, words_of(&log), root, tmp)
+    }
+
+    #[tokio::test]
+    async fn link_in_path_to_another_app_is_refused() {
+        // `databases` is a link into another app's folder.
+        let (r, words, root, _tmp) =
+            edit_resolving(REMOTE, "D\\n10123\\n/data/user/0/com.victim/databases").await;
+        let e = r.expect_err("refused");
+        assert_eq!(
+            e.next_step,
+            "This database is reached through a link; open it from /data/user/0/com.victim/databases/a.db."
+        );
+        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        // The file itself is a link.
+        let (r, words, root, _tmp) =
+            edit_resolving(REMOTE, "L\\n/data/user/0/com.victim/databases/x.db").await;
+        let e = r.expect_err("refused");
+        assert_eq!(
+            e.next_step,
+            "This database is reached through a link; open it from /data/user/0/com.victim/databases/x.db."
+        );
+        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        // The same app, another user's folder.
+        let (r, _, _, _tmp) =
+            edit_resolving(REMOTE, "D\\n10123\\n/data/user/10/com.x/databases").await;
+        assert!(r.expect_err("refused").next_step.contains("through a link"));
+        // No answer: refused, never read.
+        let (r, words, _, _tmp) = edit_resolving(REMOTE, "cd: no such folder").await;
+        assert!(r.is_err());
+        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+    }
+
+    #[tokio::test]
+    async fn file_owned_by_other_uid_is_refused() {
+        let (r, words, root, _tmp) =
+            edit_resolving(REMOTE, &format!("D\\n10999\\n{RESOLVED_DIR}")).await;
+        let e = r.expect_err("refused");
+        assert_eq!(e.next_step, "This database isn't owned by com.x.");
+        assert!(!words.iter().any(|w| w.starts_with("if [")), "{words:?}");
+        assert_eq!(copy_dirs(&root), Vec::<String>::new());
+        // Root's file in the app's folder too.
+        let (r, _, _, _tmp) = edit_resolving(REMOTE, &format!("D\\n0\\n{RESOLVED_DIR}")).await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_secondary_users_database_needs_that_users_uid() {
+        let remote = "/data/user/10/com.x/databases/a.db";
+        let dir = "/data/user/10/com.x/databases";
+        let (r, words, _, _tmp) = edit_resolving(remote, &format!("D\\n1010123\\n{dir}")).await;
+        let (_copy, edit) = r.expect("user 10's uid");
+        assert_eq!(edit.owner.user, 10);
+        assert_eq!(edit.resolved, format!("{dir}/a.db"));
+        let stop = words.iter().position(|w| w == "force-stop").unwrap();
+        assert_eq!(words[stop + 1..stop + 3], ["--user", "10"]);
+        let (r, _, _, _tmp) = edit_resolving(remote, &format!("D\\n10123\\n{dir}")).await;
+        assert_eq!(
+            r.expect_err("user 0's uid").next_step,
+            "This database isn't owned by com.x."
+        );
     }
 
     #[tokio::test]

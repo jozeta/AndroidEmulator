@@ -306,8 +306,8 @@ pub mod sqlite {
     pub use aemu_sqlite::{
         ABANDONED_MESSAGE, ANSWER_DEADLINE, BLOB_PREVIEW, BROWSE_ONLY, CANT_UNDO, CELL_EDIT_CAP,
         CELL_FILE_CAP, Cell, Change, ChangeSource, ChangeValue, CheckResult, ColumnDetail,
-        ColumnFilter, ColumnInfo, Database, DbHit, DbInfo, DbReply, DbRequest, DbResponse,
-        DbWorker, EDIT_SQL_LENGTH, EDIT_VDBE_OP, EXCERPT_CHARS, EditPaths, EditValue, Editable,
+        ColumnFilter, ColumnInfo, DbHit, DbInfo, DbReply, DbRequest, DbResponse, DbWorker,
+        EDIT_SQL_LENGTH, EDIT_VDBE_OP, EXCERPT_CHARS, EditPaths, EditValue, Editable,
         FILE_TOO_LARGE, FilterOp, FkViolation, ForeignKey, FreeSpace, FullValue, GridEdit,
         INLINE_VALUE_MAX, IndexDetail, MAINT_TIMEOUT, MAX_ABANDONED, MAX_CHANGES, MAX_CREATE_SQL,
         MAX_DB_HITS, MAX_DELETE_ROWS, MAX_FK_SHOWN, MAX_PAGE_ROWS, MAX_QUERY_ROWS,

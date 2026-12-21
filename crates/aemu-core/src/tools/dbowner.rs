@@ -114,7 +114,125 @@ pub struct OwnerFacts {
     pub persistent: bool,
     /// It has a `sharedUser=`, or no app id of 10000 or more.
     pub shared_user: bool,
+    /// The app id every block names (`userId=`/`appId=`), when they agree
+    /// and it is an app's (10000 to 99999); `None` marks the app shared.
+    pub app_id: Option<u32>,
 }
+
+/// The uids of one Android user: an app's uid is `user * 100000 + appId`.
+pub(crate) const PER_USER_RANGE: u64 = 100_000;
+
+/// The uid the app with `app_id` runs as for `user` (`UserHandle.getUid`).
+pub fn app_uid(user: u32, app_id: u32) -> u64 {
+    u64::from(user) * PER_USER_RANGE + u64::from(app_id)
+}
+
+/// The device script that proves where the database really is, run with
+/// the access the copy and the save use: `$1` is the path, `$2` the marker.
+/// It enters the file's folder with `cd -P` (every link in the folders
+/// resolved) and prints `D`, the file's numeric owner (`stat -c %u`, the
+/// link itself never followed) and the resolved folder, or, when the file
+/// itself is a link, `L` and where it leads (`readlink -f`); each on its
+/// own line, then the marker. A folder or file that can't be read prints
+/// no marker. `$0` is the placeholder `sh`.
+pub(crate) const RESOLVE_SCRIPT: &str = r#"cd -P -- "${1%/*}" 2>/dev/null || exit 0; f=${1##*/}; if [ -L "$f" ]; then t=$(readlink -f -- "$f") || exit 0; printf 'L\n%s%s' "$t" "$2"; else u=$(stat -c %u -- "$f" 2>/dev/null) || exit 0; p=$(pwd -P; printf x); printf 'D\n%s\n%s%s' "$u" "${p%?x}" "$2"; fi"#;
+
+/// Where a database was found to be (see [`RESOLVE_SCRIPT`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resolved {
+    /// The file's owner uid and its folder with every link resolved.
+    Dir { uid: u64, dir: String },
+    /// The file itself is a link, leading here.
+    Link(String),
+}
+
+/// Reads [`RESOLVE_SCRIPT`]'s answer (the marker already taken off).
+pub(crate) fn parse_resolved(body: &[u8]) -> Option<Resolved> {
+    let text = std::str::from_utf8(body).ok()?;
+    if let Some(target) = text.strip_prefix("L\n") {
+        return (!target.is_empty()).then(|| Resolved::Link(target.to_owned()));
+    }
+    let (uid, dir) = text.strip_prefix("D\n")?.split_once('\n')?;
+    let digits = !uid.is_empty() && uid.len() <= 19 && uid.bytes().all(|b| b.is_ascii_digit());
+    if !digits || dir.is_empty() {
+        return None;
+    }
+    Some(Resolved::Dir {
+        uid: uid.parse().ok()?,
+        dir: dir.to_owned(),
+    })
+}
+
+/// Why a database reached through a link isn't edited.
+pub(crate) fn through_link(resolved: &str) -> String {
+    format!(
+        "This database is reached through a link; open it from {}.",
+        shown(resolved)
+    )
+}
+
+/// Device text for a message: at most 512 characters, control characters
+/// as `?`.
+fn shown(s: &str) -> String {
+    s.chars()
+        .take(512)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Proves on the device that `remote` is `owner`'s file: its folder, with
+/// every link resolved, must still be in `owner`'s data folder of the same
+/// user, the file itself no link, and its owner uid the app's
+/// (`app_uid(owner.user, app_id)`). Returns the resolved path, which every
+/// later read uses, so the file copied is the file checked.
+pub(crate) async fn resolve_owned(
+    t: &Target,
+    remote: &str,
+    owner: &DbOwner,
+    app_id: u32,
+) -> Result<String, UserError> {
+    let name = remote.rsplit('/').next().unwrap_or("");
+    let marker = fresh_marker();
+    let access = DataAccess::for_path(t, remote);
+    let words = ["sh", "-c", RESOLVE_SCRIPT, "sh", remote, marker.as_str()];
+    let answer = match step(t, &access, &words, &marker, RESOLVE_CAP, RESOLVE_TIMEOUT).await {
+        Step::Done(body) => parse_resolved(&body),
+        Step::Refused(_) => None,
+        other => {
+            return Err(uerr(
+                "Couldn't check where the database is",
+                "Check that the device is still running and try again.",
+                step_error(other),
+            ));
+        }
+    };
+    let refuse = |why: String| Err(uerr("This database can't be edited", why, ""));
+    let (uid, dir) = match answer {
+        Some(Resolved::Dir { uid, dir }) => (uid, dir),
+        Some(Resolved::Link(target)) => return refuse(through_link(&target)),
+        None => {
+            return Err(uerr(
+                "Couldn't check where the database is",
+                "Check that the file still exists on the device and try again.",
+                "",
+            ));
+        }
+    };
+    let resolved = format!("{dir}/{name}");
+    let same_owner = aemu_adb::validate_remote_path(&resolved).is_ok()
+        && db_owner(&resolved).as_ref() == Some(owner);
+    if !same_owner {
+        return refuse(through_link(&resolved));
+    }
+    if uid != app_uid(owner.user, app_id) {
+        return refuse(format!("This database isn't owned by {}.", app_name(owner)));
+    }
+    Ok(resolved)
+}
+
+/// The most the resolve script may print, and its wait.
+const RESOLVE_CAP: usize = 16 * 1024;
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The facts of `package` from `dumpsys package` output: only the lines of
 /// its `Package [<pkg>]` blocks count (an updated system app has two), at
@@ -128,9 +246,11 @@ pub(crate) fn parse_owner_facts(dumpsys: &[u8], package: &str) -> OwnerFacts {
         installed: false,
         persistent: false,
         shared_user: false,
+        app_id: None,
     };
-    // Whether every block named an app id, and none under 10000.
+    // Whether every block named an app id, all the same and an app's.
     let mut app_ids_ok = true;
+    let mut seen_id: Option<u64> = None;
     // The indent of the block's head line, and whether it named an app id.
     let mut block: Option<(usize, bool)> = None;
     for line in text.lines() {
@@ -138,7 +258,7 @@ pub(crate) fn parse_owner_facts(dumpsys: &[u8], package: &str) -> OwnerFacts {
         let indent = line.len() - fact.len();
         if let Some((head_indent, has_id)) = block.as_mut() {
             if fact.is_empty() || indent > *head_indent {
-                read_fact(fact, &mut facts, has_id, &mut app_ids_ok);
+                read_fact(fact, &mut facts, has_id, &mut app_ids_ok, &mut seen_id);
                 continue;
             }
             // A line as far out as the head ends the block.
@@ -158,14 +278,23 @@ pub(crate) fn parse_owner_facts(dumpsys: &[u8], package: &str) -> OwnerFacts {
     if block.is_some_and(|(_, has_id)| !has_id) {
         app_ids_ok = false;
     }
-    if facts.installed && !app_ids_ok {
+    if facts.installed && app_ids_ok {
+        facts.app_id = seen_id.and_then(|id| u32::try_from(id).ok());
+    }
+    if facts.installed && facts.app_id.is_none() {
         facts.shared_user = true;
     }
     facts
 }
 
 /// Reads one line of a `Package [<pkg>]` block into `facts`.
-fn read_fact(fact: &str, facts: &mut OwnerFacts, has_id: &mut bool, app_ids_ok: &mut bool) {
+fn read_fact(
+    fact: &str,
+    facts: &mut OwnerFacts,
+    has_id: &mut bool,
+    app_ids_ok: &mut bool,
+    seen_id: &mut Option<u64>,
+) {
     for key in ["flags=[", "pkgFlags=["] {
         if let Some(rest) = fact.strip_prefix(key) {
             let list = rest.split(']').next().unwrap_or("");
@@ -191,21 +320,29 @@ fn read_fact(fact: &str, facts: &mut OwnerFacts, has_id: &mut bool, app_ids_ok: 
             .take(20)
             .collect();
         match digits.parse::<u64>() {
-            Ok(id) if id >= FIRST_APP_ID => {}
-            // Under 10000 (a system uid), or not a number: not an app id.
+            Ok(id)
+                if (FIRST_APP_ID..PER_USER_RANGE).contains(&id)
+                    && seen_id.is_none_or(|s| s == id) =>
+            {
+                *seen_id = Some(id);
+            }
+            // Under 10000 (a system uid), past one user's range, another
+            // block's other id, or not a number: no app id.
             _ => *app_ids_ok = false,
         }
     }
 }
 
 /// The device script that tells whether an app runs (decision 9): `$1` is
-/// the package, `$2` the marker. It prints `running` when `pidof` finds the
+/// the package, `$2` the marker. A process list without `system_server`
+/// isn't the whole device's (a hidden `/proc`) and prints no marker. It
+/// prints `running` when `pidof` finds the
 /// package or any process name (`ps -A -o NAME=`) is the package or starts
 /// with `<pkg>:` (an app's `:service` processes, which `pidof` misses),
 /// compared with a quoted `case` pattern, so nothing in the name is a
 /// wildcard; else `stopped`; then a newline and the marker. A process list
 /// that can't be read prints no marker. `$0` is the placeholder `sh`.
-pub(crate) const RUNNING_SCRIPT: &str = r#"set -f; n=$(ps -A -o NAME= 2>/dev/null) && [ -n "$n" ] || { printf 'no process list'; exit 0; }; r=stopped; [ -n "$(pidof -- "$1" 2>/dev/null)" ] && r=running; for p in $n; do case "$p" in "$1"|"$1":*) r=running; break;; esac; done; printf '%s\n%s' "$r" "$2""#;
+pub(crate) const RUNNING_SCRIPT: &str = r#"set -f; n=$(ps -A -o NAME= 2>/dev/null) && [ -n "$n" ] || { printf 'no process list'; exit 0; }; r=stopped; s=; [ -n "$(pidof -- "$1" 2>/dev/null)" ] && r=running; for p in $n; do [ "$p" = system_server ] && s=1; case "$p" in "$1"|"$1":*) r=running;; esac; done; [ -n "$s" ] || { printf 'no system_server'; exit 0; }; printf '%s\n%s' "$r" "$2""#;
 
 /// Whether the owner runs on the device (see [`RUNNING_SCRIPT`]). The
 /// answer is read only from the marked output; anything else is an error.
@@ -277,7 +414,7 @@ pub(crate) async fn running_or_error(t: &Target, owner: &DbOwner) -> Result<bool
 
 /// Reads `dumpsys package` for the owner and refuses an app that can't be
 /// stopped safely (not installed, persistent, or sharing a system uid).
-pub(crate) async fn check_owner(t: &Target, owner: &DbOwner) -> Result<(), UserError> {
+pub(crate) async fn check_owner(t: &Target, owner: &DbOwner) -> Result<u32, UserError> {
     let app = app_name(owner);
     let out = t
         .adb
@@ -316,15 +453,20 @@ pub(crate) async fn check_owner(t: &Target, owner: &DbOwner) -> Result<(), UserE
         ))
     } else if facts.shared_user {
         Some((
-            format!("{app} shares a system user id"),
+            format!("{app} shares its user id with other apps"),
             "Other apps or the system run as the same user and may use the database, so it can't be edited. This one can be browsed.",
         ))
     } else {
         None
     };
-    match refusal {
-        Some((title, next)) => Err(uerr(title, next, "")),
-        None => Ok(()),
+    match (refusal, facts.app_id) {
+        (Some((title, next)), _) => Err(uerr(title, next, "")),
+        (None, Some(id)) => Ok(id),
+        (None, None) => Err(uerr(
+            format!("{app} shares its user id with other apps"),
+            "Other apps may use the database, so it can't be edited. This one can be browsed.",
+            "",
+        )),
     }
 }
 
@@ -344,6 +486,9 @@ pub struct DbHashes {
 pub struct DbEditCopy {
     pub request: u64,
     pub remote: String,
+    /// `remote` with every link in its folders resolved: the file that was
+    /// checked and copied (and that a save writes).
+    pub resolved: String,
     pub owner: DbOwner,
     pub paths: EditPaths,
     pub baseline: DbHashes,
@@ -356,6 +501,7 @@ impl fmt::Debug for DbEditCopy {
         f.debug_struct("DbEditCopy")
             .field("request", &self.request)
             .field("remote_len", &self.remote.len())
+            .field("resolved_len", &self.resolved.len())
             .field("package_len", &self.owner.package.len())
             .field("user", &self.owner.user)
             .field("paths", &self.paths)
@@ -490,7 +636,8 @@ Queries:
             OwnerFacts {
                 installed: true,
                 persistent: false,
-                shared_user: false
+                shared_user: false,
+                app_id: Some(10123),
             }
         );
         // Another package's block doesn't count, nor does a name that only
@@ -500,7 +647,8 @@ Queries:
             OwnerFacts {
                 installed: false,
                 persistent: false,
-                shared_user: false
+                shared_user: false,
+                app_id: None,
             }
         );
         let y = parse_owner_facts(DUMP.as_bytes(), "com.y");
@@ -516,6 +664,19 @@ Queries:
         assert!(parse_owner_facts(system_uid.as_bytes(), "com.u").shared_user);
         let app_id = "  Package [com.a] (1):\n    appId=10050\n";
         assert!(!parse_owner_facts(app_id.as_bytes(), "com.a").shared_user);
+        assert_eq!(
+            parse_owner_facts(app_id.as_bytes(), "com.a").app_id,
+            Some(10050)
+        );
+        // Blocks that disagree on the id, or an id past one user's range,
+        // give no app id and count as shared.
+        let differ =
+            "  Package [com.d] (1):\n    userId=10001\n  Package [com.d] (2):\n    userId=10002\n";
+        let d = parse_owner_facts(differ.as_bytes(), "com.d");
+        assert!(d.shared_user && d.app_id.is_none(), "{d:?}");
+        let big = "  Package [com.b] (1):\n    userId=100001\n";
+        let b = parse_owner_facts(big.as_bytes(), "com.b");
+        assert!(b.shared_user && b.app_id.is_none(), "{b:?}");
         // No app id at all fails toward refusing.
         let no_id = "  Package [com.n] (1):\n    flags=[ HAS_CODE ]\n";
         assert!(parse_owner_facts(no_id.as_bytes(), "com.n").shared_user);
@@ -620,23 +781,125 @@ Queries:
     #[test]
     fn running_script_matches_process_names_literally() {
         let names = |n: &[&str]| run_script("com.x", Some(n), "");
-        assert_eq!(names(&["init", "com.x:remote"]), "running\nMARK");
-        assert_eq!(names(&["init", "com.x"]), "running\nMARK");
-        assert_eq!(names(&["init", "com.xy", "com.x.y"]), "stopped\nMARK");
-        // `.` is never a wildcard, nor is any other character.
-        assert_eq!(names(&["init", "comAx", "comXx:remote"]), "stopped\nMARK");
-        assert_eq!(names(&["init", "*", "?"]), "stopped\nMARK");
+        assert_eq!(names(&["system_server", "com.x:remote"]), "running\nMARK");
+        assert_eq!(names(&["system_server", "com.x"]), "running\nMARK");
         assert_eq!(
-            run_script("com.x", Some(&["init"]), "com.x"),
+            names(&["system_server", "com.xy", "com.x.y"]),
+            "stopped\nMARK"
+        );
+        // `.` is never a wildcard, nor is any other character.
+        assert_eq!(
+            names(&["system_server", "comAx", "comXx:remote"]),
+            "stopped\nMARK"
+        );
+        assert_eq!(names(&["system_server", "*", "?"]), "stopped\nMARK");
+        assert_eq!(
+            run_script("com.x", Some(&["system_server"]), "com.x"),
             "running\nMARK"
         );
         assert_eq!(
-            run_script("com.x", Some(&["init"]), "com.y"),
+            run_script("com.x", Some(&["system_server"]), "com.y"),
             "stopped\nMARK"
         );
         // A process list that can't be read gives no answer.
         assert!(!run_script("com.x", None, "").ends_with("MARK"));
         assert!(!run_script("com.x", Some(&[]), "").ends_with("MARK"));
+        // A list without system_server isn't the whole device's.
+        assert!(!run_script("com.x", Some(&["sh", "ps"]), "").ends_with("MARK"));
+    }
+
+    #[test]
+    fn owner_uid_for_secondary_user_is_computed() {
+        assert_eq!(app_uid(0, 10123), 10123);
+        assert_eq!(app_uid(10, 10123), 1_010_123);
+        assert_eq!(app_uid(999_999, 99_999), 99_999_999_999);
+    }
+
+    #[test]
+    fn resolve_answers_parse() {
+        assert_eq!(
+            parse_resolved(b"D\n10123\n/data/user/0/com.x/databases"),
+            Some(Resolved::Dir {
+                uid: 10123,
+                dir: "/data/user/0/com.x/databases".into()
+            })
+        );
+        assert_eq!(
+            parse_resolved(b"L\n/data/user/0/com.y/databases/x.db"),
+            Some(Resolved::Link("/data/user/0/com.y/databases/x.db".into()))
+        );
+        for bad in [
+            &b""[..],
+            b"D\n",
+            b"D\nabc\n/x",
+            b"D\n10123",
+            b"D\n99999999999999999999999\n/x",
+            b"X\n1\n/x",
+            b"L\n",
+            b"D\n10123\n",
+        ] {
+            assert_eq!(parse_resolved(bad), None, "{bad:?}");
+        }
+        let mut rng = Rng(0x5eed_0000_dead_beef);
+        for _ in 0..2_000 {
+            let input: Vec<u8> = (0..rng.below(40))
+                .map(|_| [b'D', b'L', b'\n', b'1', b'/', b'x', 0xff][rng.below(7)])
+                .collect();
+            let _ = parse_resolved(&input);
+        }
+    }
+
+    /// Runs [`RESOLVE_SCRIPT`] on this host on `path`, with a fake `stat`
+    /// that prints 4242 for `-c %u`.
+    #[cfg(unix)]
+    fn resolve_here(dir: &Path, path: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stat = bin.join("stat");
+        std::fs::write(
+            &stat,
+            "#!/bin/sh\n[ \"$1 $2\" = '-c %u' ] && printf '4242\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", RESOLVE_SCRIPT, "sh", path, "MARK"])
+            .env("PATH", path_var)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_script_follows_folder_links_and_reports_file_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let real = base.join("victim");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("x.db"), b"x").unwrap();
+        let mine = base.join("mine");
+        std::fs::create_dir(&mine).unwrap();
+        std::fs::write(mine.join("a.db"), b"a").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("linked")).unwrap();
+        std::os::unix::fs::symlink(real.join("x.db"), mine.join("l.db")).unwrap();
+        let p = |q: &Path| q.to_str().unwrap().to_owned();
+        assert_eq!(
+            resolve_here(&base, &p(&mine.join("a.db"))),
+            format!("D\n4242\n{}MARK", p(&mine))
+        );
+        assert_eq!(
+            resolve_here(&base, &p(&base.join("linked").join("x.db"))),
+            format!("D\n4242\n{}MARK", p(&real))
+        );
+        assert_eq!(
+            resolve_here(&base, &p(&mine.join("l.db"))),
+            format!("L\n{}MARK", p(&real.join("x.db")))
+        );
+        // A folder that isn't there gives no marker.
+        assert!(!resolve_here(&base, &p(&base.join("none").join("a.db"))).ends_with("MARK"));
     }
 
     #[test]
@@ -644,6 +907,7 @@ Queries:
         let copy = DbEditCopy {
             request: 7,
             remote: "/data/data/com.secret/databases/a.db".into(),
+            resolved: "/data/user/0/com.secret/databases/a.db".into(),
             owner: DbOwner {
                 package: "com.secret".into(),
                 user: 0,
