@@ -41,6 +41,9 @@ pub const NO_TEXT: &str = "Type something to search for.";
 pub const ONE_RUNS: &str = "A search is running; stop it first.";
 /// Why Stop is off.
 pub const NOT_RUNNING: &str = "No search is running.";
+/// Under the SQL tab's Stop while a search is awaited (the query waits for
+/// it rather than interrupting it).
+pub const SQL_STOP_WAITS: &str = "A search is running; stop it in Search all tables.";
 /// An excerpt that looks like a secret, until "Show secret text".
 pub const SECRET_HIDDEN: &str = "Secret hidden";
 /// The notes on how a search ended.
@@ -114,6 +117,10 @@ pub struct DbSearch {
     stopping: bool,
     /// The last search's answer.
     outcome: Option<SearchOutcome>,
+    /// Per hit: its Key cell is hidden until "Show secret text" (the hit
+    /// is secret, or its key's text looks like a secret). Worked out once,
+    /// when the answer arrives.
+    key_hidden: Vec<bool>,
     error: Option<String>,
     /// The `Locate` awaited, with the match.
     locate: Option<(u64, DbHit)>,
@@ -146,6 +153,13 @@ impl DbSearch {
     /// The search awaited.
     pub fn waiting(&self) -> Option<u64> {
         self.wait
+    }
+
+    /// The user went elsewhere: a `Locate` on its way no longer moves the
+    /// view (its answer is dropped), nor does a jump's page.
+    pub(super) fn drop_locate(&mut self) {
+        self.locate = None;
+        self.jump = None;
     }
 
     /// Whether a `Locate` is awaited.
@@ -191,6 +205,24 @@ impl DbSearch {
         if let Some(t) = self.wait.as_mut() {
             *t += 1_000_000;
         }
+    }
+}
+
+/// A key's own text, for the secret check only (never shown): the rowid,
+/// or the primary key's values as stored, joined.
+fn key_raw(key: &RowKey) -> String {
+    match key {
+        RowKey::Rowid(n) => n.to_string(),
+        RowKey::Pk(values) => values
+            .iter()
+            .map(|v| match v {
+                SqlValue::Text(t) => t.clone(),
+                SqlValue::Int(n) => n.to_string(),
+                SqlValue::Real(x) => x.to_string(),
+                SqlValue::Null | SqlValue::Blob(_) => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
     }
 }
 
@@ -303,11 +335,17 @@ impl DbPane {
                 for h in &mut o.hits {
                     h.secret = h.secret || has_secret(&h.excerpt);
                 }
+                s.key_hidden = o
+                    .hits
+                    .iter()
+                    .map(|h| h.secret || has_secret(&key_raw(&h.key)))
+                    .collect();
                 s.outcome = Some(o);
                 s.error = None;
             }
             Err(e) => {
                 s.outcome = None;
+                s.key_hidden.clear();
                 s.error = Some(e.to_string());
             }
         }
@@ -486,7 +524,7 @@ fn results(db: &mut DbPane, ui: &mut Ui, id: &str) {
             ),
         );
     }
-    let secrets = o.hits.iter().any(|h| h.secret);
+    let secrets = o.hits.iter().any(|h| h.secret) || db.search.key_hidden.contains(&true);
     if secrets && crate::widgets::switch(ui, db.search.show_secret, SHOW_SECRET, true).clicked() {
         db.search.show_secret = !db.search.show_secret;
     }
@@ -520,6 +558,7 @@ fn results(db: &mut DbPane, ui: &mut Ui, id: &str) {
     };
     let show_secret = db.search.show_secret;
     let hits = &o.hits;
+    let key_hidden = &db.search.key_hidden;
     let shown = table::show(ui, &spec, &mut db.search.nav, |ui, row, col| {
         let Some(h) = hits.get(row) else {
             return;
@@ -529,7 +568,13 @@ fn results(db: &mut DbPane, ui: &mut Ui, id: &str) {
                 ui.add(Label::new(mono(plain(&h.table, NAME_CHARS))).truncate());
             }
             1 => {
-                ui.add(Label::new(mono(key_text(&h.key))).truncate());
+                let hidden = !show_secret && key_hidden.get(row).copied().unwrap_or(true);
+                let text = if hidden {
+                    SECRET_HIDDEN.to_owned()
+                } else {
+                    key_text(&h.key)
+                };
+                ui.add(Label::new(mono(text)).truncate());
             }
             2 => {
                 ui.add(Label::new(mono(plain(&h.column, NAME_CHARS))).truncate());
@@ -744,12 +789,116 @@ mod tests {
         assert!(!debug.contains("token"), "{debug}");
     }
 
+    /// A match in a text primary key that holds a token: the key and the
+    /// excerpt both carry it.
+    fn token_key_hit(token: &str) -> DbHit {
+        let mut h = hit("tokens", "token", &format!("x {token} y"), token);
+        h.key = RowKey::Pk(vec![aemu_core::sqlite::SqlValue::Text(token.into())]);
+        h
+    }
+
+    #[test]
+    fn secret_primary_key_is_hidden_until_show_secret_text() {
+        let (_dir, mut db) = opened();
+        searching(&mut db, "ghp");
+        let token = format!("ghp_{}", "Zx9".repeat(12)); // secret-scan:allow
+        // A second hit whose excerpt doesn't hold the token: the key alone
+        // must still hide it.
+        let mut bare = hit("tokens", "note", "plain words", "plain");
+        bare.key = RowKey::Pk(vec![aemu_core::sqlite::SqlValue::Text(token.clone())]);
+        answer(
+            &mut db,
+            SearchOutcome {
+                hits: vec![token_key_hit(&token), bare],
+                tables_searched: 1,
+                ..SearchOutcome::default()
+            },
+        );
+        let text = drawn(&mut db);
+        assert!(!text.contains(&token), "{text}");
+        assert!(text.matches(SECRET_HIDDEN).count() >= 3, "{text}");
+        // The words of the second excerpt aren't a secret: they show.
+        assert!(text.contains("plain words"), "{text}");
+        let ctx = Context::default();
+        click_text(&ctx, &mut db, crate::panels::highlights::SHOW_SECRET);
+        let text = drawn(&mut db);
+        assert!(text.contains(&token), "{text}");
+        assert!(!text.contains(SECRET_HIDDEN), "{text}");
+    }
+
+    #[test]
+    fn selecting_a_hidden_key_hit_still_opens_its_row() {
+        let (_dir, mut db) = opened();
+        searching(&mut db, "ghp");
+        let token = format!("ghp_{}", "Qw7".repeat(12)); // secret-scan:allow
+        answer(
+            &mut db,
+            SearchOutcome {
+                hits: vec![token_key_hit(&token)],
+                tables_searched: 1,
+                ..SearchOutcome::default()
+            },
+        );
+        assert!(!drawn(&mut db).contains(&token));
+        // A click on the hidden row sends the real key.
+        let ctx = Context::default();
+        click_text(&ctx, &mut db, SECRET_HIDDEN);
+        let key = last_sent(&db, |r| match r {
+            DbRequest::Locate { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .expect("a Locate was sent");
+        assert_eq!(
+            key,
+            RowKey::Pk(vec![aemu_core::sqlite::SqlValue::Text(token)])
+        );
+    }
+
+    #[test]
+    fn sql_stop_says_why_during_a_search() {
+        let (_dir, mut db) = opened();
+        searching(&mut db, "note");
+        db.sql_text = "SELECT 1".into();
+        db.run_sql();
+        // The query stays awaited (its real answer is out of date), as it
+        // would while it waits behind the search.
+        db.sql_wait = db.sql_wait.map(|t| t + 1_000_000);
+        let text = drawn(&mut db);
+        assert!(text.contains(SQL_STOP_WAITS), "{text}");
+    }
+
+    #[test]
+    fn a_late_locate_after_leaving_does_not_move_the_view() {
+        let (_dir, mut db) = opened();
+        searching(&mut db, "note");
+        answer(
+            &mut db,
+            SearchOutcome {
+                hits: vec![hit("notes", "title", "note 001", "note")],
+                tables_searched: 2,
+                ..SearchOutcome::default()
+            },
+        );
+        db.open_hit(0);
+        let ticket = db.search.locating().unwrap();
+        // The user goes elsewhere before the answer.
+        db.select(index_of(&db, "tags"));
+        db.apply(DbResponse {
+            ticket,
+            reply: DbReply::Located(Ok(0)),
+        });
+        assert_eq!(db.selected(), Some(index_of(&db, "tags")));
+        assert!(db.search.locating().is_none());
+    }
+
     #[test]
     fn show_secret_text_is_never_saved() {
         let (_dir, mut db) = opened();
         db.search.show_secret = true;
         // The device window's kept state has no place for it, and a
-        // database opened again starts hidden.
+        // database opened again starts hidden. This holds because the
+        // Database view keeps no UI state at all: if it ever gains one
+        // (`ui_state`), check here that `show_secret` stays out of it.
         let kept = format!(
             "{:?}",
             crate::panels::files::FilesView::default().ui_state()

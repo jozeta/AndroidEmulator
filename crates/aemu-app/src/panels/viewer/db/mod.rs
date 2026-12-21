@@ -707,6 +707,9 @@ impl DbPane {
     /// structure on the Structure tab); an index or trigger shows the
     /// structure of its table.
     pub fn select(&mut self, i: usize) {
+        // The user went elsewhere: a match's jump still on its way is
+        // dropped.
+        self.search.drop_locate();
         self.select_at(i, 0);
     }
 
@@ -805,6 +808,7 @@ impl DbPane {
         // the other's.
         if self.tab != tab {
             self.nav.restore(Default::default(), None, None);
+            self.search.drop_locate();
         }
         self.tab = tab;
         match tab {
@@ -870,6 +874,17 @@ impl DbPane {
         self.rows_error = None;
         // Sent with the filters as they are now.
         self.filter_due = None;
+    }
+
+    /// A pager click during the filter's pause: the new filter's first page
+    /// is read now instead (its page number would belong to the old filter).
+    fn flush_filter(&mut self) -> bool {
+        if self.filter_due.is_none() {
+            return false;
+        }
+        self.rows.page = 0;
+        self.load_rows();
+        true
     }
 
     /// The filter row changed at `now`: the page is read again once typing
@@ -950,6 +965,9 @@ impl DbPane {
     }
 
     pub fn next_page(&mut self) {
+        if self.flush_filter() {
+            return;
+        }
         if self.has_next_page() {
             self.rows.page += 1;
             self.load_rows();
@@ -957,6 +975,9 @@ impl DbPane {
     }
 
     pub fn prev_page(&mut self) {
+        if self.flush_filter() {
+            return;
+        }
         if self.has_prev_page() {
             self.rows.page -= 1;
             self.load_rows();

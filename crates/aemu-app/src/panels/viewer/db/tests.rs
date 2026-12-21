@@ -3061,3 +3061,20 @@ fn filter_typing_waits_before_reading() {
     assert!(db.send_due_filter(later).is_none());
     assert_eq!(rows_sent(&db), before + 1, "sent once");
 }
+
+#[test]
+fn a_pager_click_during_the_filter_pause_starts_at_the_first_page() {
+    let (_dir, mut db) = opened();
+    db.select(index_of(&db, "notes"));
+    db.settle();
+    db.next_page();
+    db.settle();
+    assert_eq!(db.page(), 1);
+    db.rows.filters[1] = (FilterOp::Contains, "note".into());
+    db.filter_edited(std::time::Instant::now());
+    // Next within the pause reads the new filter's first page.
+    db.next_page();
+    let q = last_rows(&db).unwrap();
+    assert_eq!(q.offset, 0);
+    assert_eq!(q.filters[0].value, "note");
+}

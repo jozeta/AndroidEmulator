@@ -44,7 +44,10 @@ pub(super) fn show(db: &mut DbPane, ui: &mut Ui, id: &str, out: &mut Vec<Command
         stop = ui.add_enabled(running, Button::new("Stop")).clicked();
     });
     let editing = db.edit.is_editing();
-    if running {
+    if running && db.search.waiting().is_some() {
+        // Stop doesn't interrupt: the running statement may be the search.
+        small(ui, super::search::SQL_STOP_WAITS);
+    } else if running {
         small(ui, "A statement is running.");
     } else if db.sql_text.trim().is_empty() && editing {
         small(ui, "Type a statement to run it.");
