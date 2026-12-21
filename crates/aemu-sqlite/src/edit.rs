@@ -410,17 +410,7 @@ impl Database {
             if stmt.readonly() {
                 return Ok(SqlOutcome::Rows(collect(&mut stmt, [], MAX_QUERY_ROWS)?));
             }
-            let before = conn.total_changes();
-            let mut rows = stmt.query([])?;
-            while rows.next()?.is_some() {}
-            drop(rows);
-            // `changes()` keeps the last INSERT, UPDATE or DELETE's count
-            // through schema changes; the total moves only when rows did.
-            let rows = if conn.total_changes() == before {
-                0
-            } else {
-                conn.changes()
-            };
+            let rows = run_to_end(conn, &mut stmt)?;
             Ok(SqlOutcome::Changed(Change {
                 sql: sql.to_string(),
                 params: Vec::new(),
@@ -554,7 +544,7 @@ impl Database {
     }
 
     /// Whether foreign keys are enforced now.
-    fn foreign_keys_on(&self) -> Result<bool, SqlError> {
+    pub(crate) fn foreign_keys_on(&self) -> Result<bool, SqlError> {
         self.run(false, |conn| {
             Ok(conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0)
         })
@@ -573,6 +563,27 @@ impl Database {
             Ok(())
         });
     }
+}
+
+/// Runs a statement that writes to its end (rows a `RETURNING` gives are
+/// dropped) and gives the rows it changed itself: 0 for a schema change.
+/// The SQL box's statements run, and Undo replays them, through this one
+/// count.
+pub(crate) fn run_to_end(
+    conn: &Connection,
+    stmt: &mut rusqlite::Statement<'_>,
+) -> rusqlite::Result<u64> {
+    let before = conn.total_changes();
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    drop(rows);
+    // `changes()` keeps the last INSERT, UPDATE or DELETE's count
+    // through schema changes; the total moves only when rows did.
+    Ok(if conn.total_changes() == before {
+        0
+    } else {
+        conn.changes()
+    })
 }
 
 /// The edit's SQL and parameters, after checking that its table can be

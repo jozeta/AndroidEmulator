@@ -17,6 +17,7 @@
 mod authz;
 mod csv;
 mod edit;
+mod replay;
 mod rows;
 mod schema;
 mod search;
@@ -27,6 +28,10 @@ pub use csv::{csv_len, csv_text, to_csv};
 pub use edit::{
     Change, ChangeSource, ChangeValue, EditValue, FILE_TOO_LARGE, GridEdit, INLINE_VALUE_MAX,
     MAX_DELETE_ROWS, SqlOutcome,
+};
+pub use replay::{
+    CANT_UNDO, FkViolation, MAX_CHANGES, MAX_FK_SHOWN, NO_ROOM_TO_UNDO, RebuildOutcome, SavePrep,
+    UNDO_MIN_FREE,
 };
 pub use rows::{
     ColumnFilter, FilterOp, FullValue, ROW_GONE, RowKey, RowsPage, RowsQuery, SqlValue,
@@ -93,6 +98,8 @@ pub const USE_RUN: &str = "Use Run to change data.";
 /// Why a table named by its shown name can't be picked.
 const LOOKALIKE_TABLES: &str =
     "Two tables have names that look the same here; use the SQL box to tell them apart.";
+/// The answer of a call that a cancel (not the time limit) stopped.
+pub(crate) const CANCELLED: &str = "The query was cancelled.";
 /// Rows a query returns at most.
 pub const MAX_QUERY_ROWS: usize = 10_000;
 /// Rows a table page returns at most.
@@ -712,7 +719,7 @@ impl Database {
                 if self.guard.timed_out.load(Ordering::Relaxed) {
                     SqlError::Timeout
                 } else {
-                    SqlError::Other("The query was cancelled.".into())
+                    SqlError::Other(CANCELLED.into())
                 }
             }
             Some(ErrorCode::AuthorizationForStatementDenied | ErrorCode::ReadOnly) => {

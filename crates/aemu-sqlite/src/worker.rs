@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use rusqlite::InterruptHandle;
 
+use crate::replay::{RebuildHooks, rebuild};
 use crate::{
-    Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT, QUERY_TIMEOUT,
-    QueryResult, RowKey, RowsPage, RowsQuery, SEARCH_TOTAL_LIMIT, SchemaObject, SearchOutcome,
-    SearchSpec, SecretCheck, SqlError, SqlOutcome, TableInfo, TableStructure,
+    BROWSE_ONLY, Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT,
+    QUERY_TIMEOUT, QueryResult, RebuildOutcome, RowKey, RowsPage, RowsQuery, SEARCH_TOTAL_LIMIT,
+    SavePrep, SchemaObject, SearchOutcome, SearchSpec, SecretCheck, SqlError, SqlOutcome,
+    TableInfo, TableStructure,
 };
 
 /// The files of an edit copy: the working database, the pristine baseline
@@ -127,6 +129,17 @@ pub enum DbRequest {
         table: String,
         key: RowKey,
     },
+    /// Undo: rebuild the edit copy from its baseline with these changes
+    /// (all kept changes but the undone ones), swapped in only when every
+    /// one replays as it ran.
+    Rebuild {
+        ticket: u64,
+        changes: Vec<Change>,
+    },
+    /// Make the edit copy ready to write back ([`Database::prepare_save`]).
+    PrepareSave {
+        ticket: u64,
+    },
 }
 
 impl fmt::Debug for DbRequest {
@@ -226,6 +239,12 @@ impl fmt::Debug for DbRequest {
                 .field("table_len", &table.len())
                 .field("key", key)
                 .finish(),
+            DbRequest::Rebuild { ticket, changes } => write!(
+                f,
+                "Rebuild {{ ticket: {ticket}, changes: {} }}",
+                changes.len()
+            ),
+            DbRequest::PrepareSave { ticket } => write!(f, "PrepareSave {{ ticket: {ticket} }}"),
         }
     }
 }
@@ -248,6 +267,8 @@ pub enum DbReply {
     Executed(Result<SqlOutcome, SqlError>),
     Search(Result<SearchOutcome, SqlError>),
     Located(Result<u64, SqlError>),
+    Rebuilt(Result<RebuildOutcome, SqlError>),
+    Prepared(Result<SavePrep, SqlError>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -275,19 +296,23 @@ impl DbRequest {
             | DbRequest::Execute { ticket, .. }
             | DbRequest::Snapshot { ticket, .. }
             | DbRequest::Search { ticket, .. }
-            | DbRequest::Locate { ticket, .. } => *ticket,
+            | DbRequest::Locate { ticket, .. }
+            | DbRequest::Rebuild { ticket, .. }
+            | DbRequest::PrepareSave { ticket } => *ticket,
         }
     }
 
     /// How long the handle waits for this request's answer before giving
     /// the worker up: [`ANSWER_DEADLINE`], or twice the maintenance limit
-    /// and 2 s for a check or a snapshot that runs under [`MAINT_TIMEOUT`],
+    /// and 2 s for a check, a snapshot, Undo's rebuild or the save
+    /// preparation, which run under [`MAINT_TIMEOUT`],
     /// or the search's total limit, two query limits and 2 s for a search.
     pub fn answer_deadline(&self) -> Duration {
         match self {
-            DbRequest::QuickCheck { .. } | DbRequest::Snapshot { .. } => {
-                2 * MAINT_TIMEOUT + Duration::from_secs(2)
-            }
+            DbRequest::QuickCheck { .. }
+            | DbRequest::Snapshot { .. }
+            | DbRequest::Rebuild { .. }
+            | DbRequest::PrepareSave { .. } => 2 * MAINT_TIMEOUT + Duration::from_secs(2),
             DbRequest::Search { .. } => {
                 SEARCH_TOTAL_LIMIT + 2 * QUERY_TIMEOUT + Duration::from_secs(2)
             }
@@ -312,6 +337,8 @@ impl DbRequest {
             DbRequest::Execute { .. } => ReplyKind::Executed,
             DbRequest::Search { .. } => ReplyKind::Search,
             DbRequest::Locate { .. } => ReplyKind::Located,
+            DbRequest::Rebuild { .. } => ReplyKind::Rebuilt,
+            DbRequest::PrepareSave { .. } => ReplyKind::Prepared,
         }
     }
 }
@@ -334,6 +361,8 @@ enum ReplyKind {
     Executed,
     Search,
     Located,
+    Rebuilt,
+    Prepared,
 }
 
 /// How long the handle waits for the running request's answer before giving
@@ -375,7 +404,6 @@ struct WorkerOptions {
 
 /// What an edit worker keeps beside its database: the copy's files and how
 /// to ask for free disk space (Undo's rebuild uses both).
-#[allow(dead_code)] // Read by Undo's rebuild (plan Task 4).
 struct EditContext {
     paths: EditPaths,
     free_space: FreeSpace,
@@ -554,13 +582,7 @@ impl DbWorker {
             let started = std::thread::Builder::new()
                 .name("aemu-sqlite".into())
                 .stack_size(STACK_SIZE)
-                .spawn(move || {
-                    let values = edit
-                        .as_ref()
-                        .map(|e| e.paths.values.clone())
-                        .unwrap_or_default();
-                    serve(open, handler, &values, base, request_rx, out, thread_shared)
-                });
+                .spawn(move || serve(open, handler, edit, base, request_rx, out, thread_shared));
             match started {
                 Ok(_) => State::Running,
                 Err(_) => {
@@ -709,15 +731,19 @@ impl Drop for DbWorker {
 fn serve(
     open: OpenFn,
     handler: Handler,
-    values: &Path,
+    edit: Option<EditContext>,
     base_deadline: Duration,
     requests: mpsc::Receiver<DbRequest>,
     out: mpsc::Sender<DbResponse>,
     shared: Arc<Shared>,
 ) {
     let _finished = Finished(Arc::clone(&shared));
+    let values = edit
+        .as_ref()
+        .map(|e| e.paths.values.clone())
+        .unwrap_or_default();
     // A schema load that never ends is given up like a stuck request.
-    let db = {
+    let mut db = {
         let _busy = Busy::start(&shared.running, base_deadline);
         open()
     };
@@ -751,17 +777,28 @@ fn serve(
         };
         let response = {
             let _busy = Busy::start(&shared.running, deadline);
-            match &db {
-                // Cancelled while queued: it ends at once, with nothing found.
-                Ok(_) if is_search && cancelled_early => DbResponse {
+            if let DbRequest::Rebuild { changes, .. } = &req {
+                let reply = match &edit {
+                    Some(edit) => rebuild_in_place(&mut db, edit, changes, &shared),
+                    None => Err(SqlError::Denied(BROWSE_ONLY.into())),
+                };
+                DbResponse {
                     ticket,
-                    reply: DbReply::Search(Ok(SearchOutcome {
-                        stopped: true,
-                        ..SearchOutcome::default()
-                    })),
-                },
-                Ok(db) => handler(db, values, req),
-                Err(e) => error_answer(ticket, req.kind(), e.clone()),
+                    reply: DbReply::Rebuilt(reply),
+                }
+            } else {
+                match &db {
+                    // Cancelled while queued: it ends at once, with nothing found.
+                    Ok(_) if is_search && cancelled_early => DbResponse {
+                        ticket,
+                        reply: DbReply::Search(Ok(SearchOutcome {
+                            stopped: true,
+                            ..SearchOutcome::default()
+                        })),
+                    },
+                    Ok(db) => handler(db, &values, req),
+                    Err(e) => error_answer(ticket, req.kind(), e.clone()),
+                }
             }
         };
         lock(&shared.searches).running = None;
@@ -772,6 +809,27 @@ fn serve(
     // Forget the handle before the database closes.
     *lock(&shared.interrupt) = None;
     *lock(&shared.stop) = None;
+}
+
+/// Undo's rebuild on the worker's thread: the database running now (the
+/// scratch copy while it replays) is the one a cancel or a drop stops, and
+/// `db` becomes the reopened copy once it is swapped in.
+fn rebuild_in_place(
+    db: &mut Result<Database, SqlError>,
+    edit: &EditContext,
+    changes: &[Change],
+    shared: &Shared,
+) -> Result<RebuildOutcome, SqlError> {
+    let attach = |running: Option<&Database>| {
+        *lock(&shared.interrupt) = running.map(Database::interrupt_handle);
+        *lock(&shared.stop) = running.map(|d| Arc::clone(&d.search_stop));
+    };
+    let closed = || shared.closed.load(Ordering::SeqCst);
+    let hooks = RebuildHooks {
+        attach: &attach,
+        closed: &closed,
+    };
+    rebuild(db, &edit.paths, edit.free_space, changes, &hooks)
 }
 
 /// Answers one request; `values` is the edit copy's folder of kept change
@@ -817,6 +875,11 @@ fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
             DbReply::Search(db.search(&spec, &db.search_stop, secret))
         }
         DbRequest::Locate { table, key, .. } => DbReply::Located(db.locate(&table, &key)),
+        // `serve` rebuilds itself: it replaces the database.
+        DbRequest::Rebuild { .. } => {
+            DbReply::Rebuilt(Err(SqlError::Other("Undo isn't available here.".into())))
+        }
+        DbRequest::PrepareSave { .. } => DbReply::Prepared(db.prepare_save()),
     };
     DbResponse { ticket, reply }
 }
@@ -838,6 +901,8 @@ fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
         ReplyKind::Executed => DbReply::Executed(Err(err)),
         ReplyKind::Search => DbReply::Search(Err(err)),
         ReplyKind::Located => DbReply::Located(Err(err)),
+        ReplyKind::Rebuilt => DbReply::Rebuilt(Err(err)),
+        ReplyKind::Prepared => DbReply::Prepared(Err(err)),
     };
     DbResponse { ticket, reply }
 }

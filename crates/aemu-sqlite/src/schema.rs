@@ -38,7 +38,7 @@ const MAX_LISTED: usize = 1_000;
 /// Bytes of an object's SQL scanned for identifiers and collations.
 const MAX_SCAN_SQL: usize = 1 << 20;
 /// Problems a check keeps.
-const MAX_PROBLEMS: usize = 20;
+pub(crate) const MAX_PROBLEMS: usize = 20;
 /// Characters of an Android-only collation or function name shown.
 const MAX_ANDROID_NAME: usize = 64;
 /// Collations only Android has that an index or trigger may name even when
