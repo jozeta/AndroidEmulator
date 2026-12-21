@@ -709,7 +709,7 @@ pub enum Event {
         sha256: String,
     },
     /// The outcome of `Command::ScriptsRequest` number `request`: the saved,
-    /// created or imported script's facts, the name the store chose
+    /// created, imported or renamed script's facts, the name the store chose
     /// included (`Event::Scripts` follows), or why the store refused (never
     /// the text).
     ScriptDone {

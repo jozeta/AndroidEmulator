@@ -12,6 +12,11 @@
 //! - **The text stays here.** A script's text is never in the window's
 //!   saved view settings (only the selected script's name), never logged,
 //!   and `Debug` shows lengths only.
+//! - **Rename** asks the store under this pane's own request number and
+//!   follows the new name (the editor's title and the window's saved
+//!   choice) only on the store's answer; the name is checked as the store
+//!   checks it while typing, and a refusal shows the store's reason in the
+//!   dialog. Unsaved changes are asked about first.
 //! - A hook template from the workbench ("Hook this") opens as a new,
 //!   unsaved script ([`ScriptsPane::open_template`]); a native hook for a
 //!   library of another ABI than the device's says so in a note.
@@ -32,6 +37,15 @@ pub const RUN_LABEL: &str = "Run";
 pub const NEW_LABEL: &str = "New script";
 pub const IMPORT_LABEL: &str = "Open a script file…";
 pub const DELETE_LABEL: &str = "Delete…";
+pub const RENAME_LABEL: &str = "Rename…";
+/// The rename dialog's button.
+pub const RENAME_CONFIRM: &str = "Rename";
+pub const RENAMING: &str = "Renaming…";
+/// Why a new name can't be used (the store's own rule and words).
+pub const BAD_NAME: &str =
+    "A script name is 1 to 48 lowercase letters, digits and hyphens, not only hyphens.";
+pub const NAME_TAKEN: &str = "A script with that name exists already.";
+pub const SAME_NAME: &str = "That is the script's name now.";
 pub const REVEAL_LABEL: &str = "Show file";
 /// The consent dialog's run button.
 pub const RUN_AS_ROOT: &str = "Run as root";
@@ -125,6 +139,8 @@ enum Next {
     Load(String),
     New,
     Template(OpenScript),
+    /// The rename dialog for this saved script.
+    Rename(String),
 }
 
 impl fmt::Debug for Next {
@@ -133,8 +149,18 @@ impl fmt::Debug for Next {
             Next::Load(n) => f.debug_tuple("Load").field(n).finish(),
             Next::New => f.write_str("New"),
             Next::Template(s) => f.debug_tuple("Template").field(s).finish(),
+            Next::Rename(n) => f.debug_tuple("Rename").field(n).finish(),
         }
     }
+}
+
+/// The rename dialog: the script's name and the new one being typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenameDialog {
+    from: String,
+    text: String,
+    /// Why the store refused the last try (our words), until the next.
+    failed: Option<String>,
 }
 
 /// What the tab knows when the section draws.
@@ -178,6 +204,11 @@ pub struct ScriptsPane {
     discard: Option<Next>,
     /// The delete question (the script's name), while open.
     delete: Option<String>,
+    /// The rename dialog, while open.
+    rename: Option<RenameDialog>,
+    /// A rename on its way to the store: its request number and the old
+    /// name (followed on the answer, even after the dialog closed).
+    renaming: Option<(u64, String)>,
     /// Store commands to send in the next pass (a Load chosen outside one).
     outbox: Vec<ScriptCommand>,
 }
@@ -198,6 +229,8 @@ impl Default for ScriptsPane {
             failed: None,
             discard: None,
             delete: None,
+            rename: None,
+            renaming: None,
             outbox: Vec::new(),
         }
     }
@@ -293,6 +326,20 @@ impl ScriptsPane {
     }
 
     fn apply(&mut self, next: Next) {
+        if let Next::Rename(name) = next {
+            // Changes were discarded: the saved text opens again.
+            if self.is_dirty() {
+                self.open = None;
+                self.outbox.push(ScriptCommand::Load(name.clone()));
+                self.loading = Some(name.clone());
+            }
+            self.rename = Some(RenameDialog {
+                text: name.clone(),
+                from: name,
+                failed: None,
+            });
+            return;
+        }
         self.saving = None;
         self.failed = None;
         self.consent = None;
@@ -316,6 +363,44 @@ impl ScriptsPane {
                 self.loading = None;
                 self.open = Some(script);
             }
+            Next::Rename(_) => {}
+        }
+    }
+
+    /// Why `new` can't be the new name of `from`, if it can't (the store
+    /// checks again).
+    fn rename_problem(&self, from: &str, new: &str) -> Option<&'static str> {
+        if !aemu_core::valid_store_name(new) {
+            Some(BAD_NAME)
+        } else if new == from {
+            Some(SAME_NAME)
+        } else if self.list.iter().any(|s| s.name == new) {
+            Some(NAME_TAKEN)
+        } else if self.renaming.is_some() {
+            Some(RENAMING)
+        } else {
+            None
+        }
+    }
+
+    /// The store renamed `from` to `to`: the editor, a pending open, the
+    /// window's saved choice and an open question follow.
+    fn follow_rename(&mut self, from: &str, to: &str) {
+        if let Some(open) = &mut self.open
+            && open.name.as_deref() == Some(from)
+        {
+            open.name = Some(to.to_owned());
+            open.hint = to.to_owned();
+        }
+        for name in [&mut self.loading, &mut self.restore, &mut self.delete] {
+            if name.as_deref() == Some(from) {
+                *name = Some(to.to_owned());
+            }
+        }
+        if let Some(c) = &mut self.consent
+            && c.script == from
+        {
+            c.script = to.to_owned();
         }
     }
 
@@ -361,6 +446,19 @@ impl ScriptsPane {
     /// the text sent), an import opens the new script, and a refusal ends
     /// the wait and says why.
     fn on_done(&mut self, request: u64, result: &Result<ScriptInfo, aemu_core::UserError>) {
+        if let Some((_, from)) = self.renaming.take_if(|(r, _)| *r == request) {
+            match result {
+                Ok(info) => {
+                    self.follow_rename(&from, &info.name);
+                    self.rename = None;
+                }
+                Err(e) => match &mut self.rename {
+                    Some(d) if d.from == from => d.failed = Some(refusal_text(e)),
+                    _ => self.failed = Some(refusal_text(e)),
+                },
+            }
+            return;
+        }
         if self.importing == Some(request) {
             self.importing = None;
             match result {
@@ -566,12 +664,24 @@ impl ScriptsPane {
             {
                 out.push(Command::Scripts(ScriptCommand::Reveal(n.clone())));
             }
+            let renamable = named.and(match (&self.saving, &self.renaming) {
+                (Some(_), _) => Err(SAVING),
+                (_, Some(_)) => Err(RENAMING),
+                _ => Ok(()),
+            });
+            if widgets::action_button(ui, RENAME_LABEL, renamable)
+                && let Some(n) = &current
+            {
+                self.go(Next::Rename(n.clone()));
+            }
             if widgets::action_button(ui, DELETE_LABEL, named) {
                 self.delete = current.clone();
             }
         });
         if current.is_none() && self.open.is_some() {
-            muted(ui, "Show file and Delete need a saved script.");
+            muted(ui, "Show file, Rename and Delete need a saved script.");
+        } else if current.is_some() && self.saving.is_some() {
+            muted(ui, "Rename waits for the save.");
         }
         if let Some(name) = chosen {
             self.go(Next::Load(name));
@@ -651,7 +761,65 @@ impl ScriptsPane {
         self.consent_dialog(ui, cx, out);
         self.discard_dialog(ui, cx);
         self.delete_dialog(ui, cx, out);
+        self.rename_dialog(ui, cx, out);
         out.extend(self.outbox.drain(..).map(Command::Scripts));
+    }
+
+    /// The new name, checked while typing; Rename asks the store, which
+    /// answers this pane's request (the dialog stays until it does, and
+    /// shows a refusal's reason).
+    fn rename_dialog(&mut self, ui: &mut Ui, cx: &RunContext, out: &mut Vec<Command>) {
+        let Some(mut d) = self.rename.take() else {
+            return;
+        };
+        let problem = self.rename_problem(&d.from, &d.text);
+        let mut close = false;
+        let mut send = false;
+        let response = Modal::new(Id::unique(("frida-rename", cx.device))).show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            ui.heading("Rename the script");
+            ui.add(Label::new(format!("Now “{}”.", plain(&d.from, NAME_CHARS))).wrap());
+            ui.add_space(4.0);
+            let field = ui.add(
+                TextEdit::singleline(&mut d.text)
+                    .id(Id::unique(("frida-rename-text", cx.device)))
+                    .char_limit(NAME_CHARS)
+                    .desired_width(f32::INFINITY),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            muted(ui, "Lowercase letters, digits and hyphens, at most 48.");
+            if let Some(why) = problem {
+                warn(ui, why);
+            }
+            if let Some(why) = &d.failed {
+                warn(ui, why);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let can = problem.map_or(Ok(()), Err);
+                if widgets::action_button(ui, RENAME_CONFIRM, can) || (entered && can.is_ok()) {
+                    send = true;
+                }
+                if primary_button(ui, true, CANCEL_LABEL).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if send && problem.is_none() {
+            let request = next_request();
+            out.push(Command::ScriptsRequest {
+                request,
+                cmd: ScriptCommand::Rename {
+                    from: d.from.clone(),
+                    to: d.text.clone(),
+                },
+            });
+            d.failed = None;
+            self.renaming = Some((request, d.from.clone()));
+        }
+        if !(close || response.should_close()) {
+            self.rename = Some(d);
+        }
     }
 
     /// Decision 4: the script, the app, root, and the saved text's hash.
@@ -1233,6 +1401,140 @@ mod tests {
         assert!(
             matches!(scripts(&out).as_slice(), [ScriptCommand::Save { name, .. }] if name == "hook-x"),
             "{out:?}"
+        );
+    }
+
+    /// The rename dialog's name field, as if typed.
+    fn type_new_name(b: &mut Bench, name: &str) {
+        b.pane.rename.as_mut().expect("the rename dialog").text = name.into();
+    }
+
+    #[test]
+    fn rename_follows_the_new_name_and_the_saved_choice() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        assert!(b.click(RENAME_LABEL).is_empty());
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "Rename the script"), "{shown:?}");
+        type_new_name(&mut b, "probe-2");
+        let out = b.click(RENAME_CONFIRM);
+        assert!(
+            matches!(scripts(&out).as_slice(), [ScriptCommand::Rename { from, to }]
+                if from == "probe" && to == "probe-2"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out.as_slice(), [Command::ScriptsRequest { .. }]),
+            "a numbered request: {out:?}"
+        );
+        // Nothing moves before the store's answer.
+        assert_eq!(b.pane.selected_name().as_deref(), Some("probe"));
+        complete(&mut b, &out, "probe-2", "x();");
+        let open = b.pane.open.as_ref().unwrap();
+        assert_eq!(open.name.as_deref(), Some("probe-2"));
+        assert!(!open.dirty);
+        assert_eq!(b.pane.selected_name().as_deref(), Some("probe-2"));
+        assert!(b.pane.rename.is_none(), "the dialog closes");
+        // The window's saved settings follow (the Frida tab saves this name).
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| t == "Rename the script"), "{shown:?}");
+    }
+
+    #[test]
+    fn rename_checks_the_name_inline_and_sends_nothing_bad() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.pane.on_event(&Event::Scripts(vec![
+            info("probe", "x();"),
+            info("taken", "y();"),
+        ]));
+        b.click(RENAME_LABEL);
+        for (name, why) in [
+            ("Bad Name", BAD_NAME),
+            ("---", BAD_NAME),
+            ("", BAD_NAME),
+            ("taken", NAME_TAKEN),
+            ("probe", SAME_NAME),
+        ] {
+            type_new_name(&mut b, name);
+            let shown = b.drawn();
+            assert!(shown.iter().any(|t| t == why), "{name}: {shown:?}");
+            assert!(scripts(&b.click(RENAME_CONFIRM)).is_empty(), "{name}");
+        }
+        assert_eq!(
+            BAD_NAME,
+            "A script name is 1 to 48 lowercase letters, digits and hyphens, not only hyphens."
+        );
+    }
+
+    #[test]
+    fn a_refused_rename_shows_why_and_keeps_the_name() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.click(RENAME_LABEL);
+        type_new_name(&mut b, "probe-2");
+        let out = b.click(RENAME_CONFIRM);
+        b.pane.on_event(&Event::ScriptDone {
+            request: request(&out),
+            result: Err(aemu_core::UserError {
+                title: "Couldn't rename the script".into(),
+                next_step: "A script with that name exists already.".into(),
+                details: String::new(),
+            }),
+        });
+        let shown = b.drawn();
+        assert!(
+            shown.iter().any(|t| t
+                == "Couldn't rename the script: A script with that name exists already."),
+            "{shown:?}"
+        );
+        assert_eq!(b.pane.selected_name().as_deref(), Some("probe"));
+        assert!(b.pane.rename.is_some(), "the dialog stays to try again");
+    }
+
+    #[test]
+    fn rename_over_unsaved_changes_asks_first() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.pane.open.as_mut().unwrap().text = "edited();".into();
+        b.pane.open.as_mut().unwrap().dirty = true;
+        b.click(RENAME_LABEL);
+        assert!(b.pane.rename.is_none());
+        let shown = b.drawn();
+        assert!(
+            shown.iter().any(|t| t == "Discard your changes?"),
+            "{shown:?}"
+        );
+        // Keep editing keeps the edits and renames nothing.
+        b.click("Keep editing");
+        assert_eq!(b.pane.open.as_ref().unwrap().text, "edited();");
+        assert!(b.pane.rename.is_none());
+        // Discard reloads the saved text and then asks for the new name.
+        b.click(RENAME_LABEL);
+        let out = b.click("Discard changes");
+        let out = [out, b.pass(vec![]).0].concat();
+        assert!(
+            scripts(&out)
+                .iter()
+                .any(|c| matches!(c, ScriptCommand::Load(n) if n == "probe")),
+            "{out:?}"
+        );
+        assert_eq!(b.pane.rename.as_ref().unwrap().from, "probe");
+    }
+
+    #[test]
+    fn rename_needs_a_saved_script_and_says_so() {
+        let mut b = Bench::new();
+        b.pane
+            .open_template("hook-x".into(), "send(1);".into(), None);
+        assert!(b.click(RENAME_LABEL).is_empty());
+        assert!(b.pane.rename.is_none());
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Show file, Rename and Delete need a saved script."),
+            "{shown:?}"
         );
     }
 }

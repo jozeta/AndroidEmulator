@@ -76,8 +76,10 @@ screenshots of the new views yet.
   build tags and properties) or with the secure flag that blocks screenshots cleared. Off, with the
   reason as text, on Play Store devices and while a script runs in the app.
 - **Your own Frida scripts.** A **Scripts** section in the Frida tab: a list of saved scripts, a
-  monospace editor (256 KiB) with **Save**, **New script**, **Open a script file…**, **Show file** and
-  **Delete…**, **Start the app** or **Attach to it**, and collapsed **Run options** to add bypasses.
+  monospace editor (256 KiB) with **Save**, **New script**, **Open a script file…**, **Show file**,
+  **Rename…** (the new name checked as you type, a refusal's reason in the dialog, the window's choice
+  following it) and **Delete…**, **Start the app** or **Attach to it**, and collapsed **Run options**
+  to add bypasses.
   **Run** saves, then asks "Run “<script>” in <app> as root?" with the saved text's SHA-256, every
   time; **Cancel** sends nothing. The workbench's **Hook this** opens its template here as a new,
   unsaved script (a native hook for another ABI than the device's says so).

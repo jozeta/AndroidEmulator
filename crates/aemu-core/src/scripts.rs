@@ -92,7 +92,8 @@ impl PartialEq<str> for ScriptSource {
 /// (the list, after every change and for `List`), `Event::ScriptText` (for
 /// `Load`); a refusal is an `Event::Error`. Sent as
 /// `Command::ScriptsRequest`, the outcome (the name `Create` or `Import`
-/// chose included) is that request's `Event::ScriptDone`, before the list.
+/// chose, or the new name of a `Rename`, included) is that request's
+/// `Event::ScriptDone`, before the list.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ScriptCommand {
     List,
@@ -579,7 +580,8 @@ pub(crate) fn handle(core: &SharedCore, request: Option<u64>, cmd: ScriptCommand
     });
 }
 
-/// Runs `cmd`; the saved, created or imported script's facts, if any.
+/// Runs `cmd`; the saved, created, imported or renamed script's facts, if
+/// any.
 fn run(
     core: &SharedCore,
     store: &ScriptStore,
@@ -612,7 +614,8 @@ fn run(
             store
                 .rename(&from, &to)
                 .map_err(|e| refused("Couldn't rename the script", &e))?;
-            None
+            // The facts under the new name, for the pane that asked.
+            store.load(&to).ok().map(|(_, facts)| facts)
         }
         ScriptCommand::Delete(name) => {
             store

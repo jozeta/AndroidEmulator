@@ -634,7 +634,10 @@ folder, never in a session or workspace export).
    Java work in `Java.perform(() => { … })`); `console.log` and `send` lines show in the run's
    Output, at most 200 a second (the rest are counted as dropped); `Java.registerClass` isn't
    supported. Click **Save** (a new script is named `script`, or after what **Hook this** hooked, with `-2`, `-3`… added when taken).
-   **Show file** shows the saved file in Finder or Explorer; **Delete…** asks first. Choosing another script, **New script** or
+   **Show file** shows the saved file in Finder or Explorer; **Delete…** asks first. **Rename…** gives a
+   saved script a new name (lowercase letters, digits and hyphens, at most 48; a name in use, or one
+   that breaks the rule, is said under the field and Rename stays off); the window keeps the new name
+   as its choice. Choosing another script, **New script**, **Rename…** or
    a new **Hook this** while the editor has unsaved changes asks before they are dropped.
 3. Choose the app under **Apps**, then **Start the app** (force-stops it and runs the script from its
    start) or **Attach to it** (the app must be running), and optionally open **Run options** to add

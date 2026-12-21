@@ -382,3 +382,44 @@ fn delete_and_rename() {
         Err(ScriptStoreError::NotFound)
     ));
 }
+
+/// A requested Rename answers its request with the script's facts under
+/// the new name (the pane follows the rename only on that answer), and a
+/// refusal answers it with the store's reason; the list follows a rename.
+#[test]
+fn a_requested_rename_answers_with_the_new_name_or_why_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = aemu_platform::AppPaths::from_root(tmp.path().join("data"));
+    let (core, events) = crate::test_core(paths);
+    let store = ScriptStore::new(core.paths.scripts.clone());
+    store.save("probe", "x();").unwrap();
+    store.save("taken", "y();").unwrap();
+    let ok = run(
+        &core,
+        &store,
+        ScriptCommand::Rename {
+            from: "probe".into(),
+            to: "probe-2".into(),
+        },
+    )
+    .unwrap()
+    .expect("the renamed script's facts");
+    assert_eq!(ok.name, "probe-2");
+    assert_eq!(ok.sha256, crate::sha256_hex(b"x();"));
+    let listed = events.try_iter().any(|e| {
+        matches!(&e, Event::Scripts(l) if l.iter().any(|s| s.name == "probe-2")
+            && !l.iter().any(|s| s.name == "probe"))
+    });
+    assert!(listed, "the list follows the rename");
+    let e = run(
+        &core,
+        &store,
+        ScriptCommand::Rename {
+            from: "probe-2".into(),
+            to: "taken".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e.title, "Couldn't rename the script");
+    assert_eq!(e.next_step, "A script with that name exists already.");
+}
