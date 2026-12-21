@@ -11,8 +11,8 @@ use rusqlite::InterruptHandle;
 
 use crate::{
     Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT, QUERY_TIMEOUT,
-    QueryResult, RowKey, RowsPage, RowsQuery, SchemaObject, SqlError, SqlOutcome, TableInfo,
-    TableStructure,
+    QueryResult, RowKey, RowsPage, RowsQuery, SEARCH_TOTAL_LIMIT, SchemaObject, SearchOutcome,
+    SearchSpec, SqlError, SqlOutcome, TableInfo, TableStructure,
 };
 
 /// The files of an edit copy: the working database, the pristine baseline
@@ -110,6 +110,18 @@ pub enum DbRequest {
         ticket: u64,
         dest: PathBuf,
     },
+    /// Search all tables; [`DbWorker::cancel`] stops it, and it still
+    /// answers once, with what it found.
+    Search {
+        ticket: u64,
+        spec: SearchSpec,
+    },
+    /// The offset of the row `key` in `table` (exact name), for a jump.
+    Locate {
+        ticket: u64,
+        table: String,
+        key: RowKey,
+    },
 }
 
 impl fmt::Debug for DbRequest {
@@ -198,6 +210,17 @@ impl fmt::Debug for DbRequest {
                 "Snapshot {{ ticket: {ticket}, dest_len: {} }}",
                 len(dest)
             ),
+            DbRequest::Search { ticket, spec } => f
+                .debug_struct("Search")
+                .field("ticket", ticket)
+                .field("spec", spec)
+                .finish(),
+            DbRequest::Locate { ticket, table, key } => f
+                .debug_struct("Locate")
+                .field("ticket", ticket)
+                .field("table_len", &table.len())
+                .field("key", key)
+                .finish(),
         }
     }
 }
@@ -218,6 +241,8 @@ pub enum DbReply {
     Written(Result<u64, SqlError>),
     Changed(Result<Change, SqlError>),
     Executed(Result<SqlOutcome, SqlError>),
+    Search(Result<SearchOutcome, SqlError>),
+    Located(Result<u64, SqlError>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,17 +268,23 @@ impl DbRequest {
             | DbRequest::CellToFile { ticket, .. }
             | DbRequest::Apply { ticket, .. }
             | DbRequest::Execute { ticket, .. }
-            | DbRequest::Snapshot { ticket, .. } => *ticket,
+            | DbRequest::Snapshot { ticket, .. }
+            | DbRequest::Search { ticket, .. }
+            | DbRequest::Locate { ticket, .. } => *ticket,
         }
     }
 
     /// How long the handle waits for this request's answer before giving
     /// the worker up: [`ANSWER_DEADLINE`], or twice the maintenance limit
-    /// and 2 s for a check or a snapshot that runs under [`MAINT_TIMEOUT`].
+    /// and 2 s for a check or a snapshot that runs under [`MAINT_TIMEOUT`],
+    /// or the search's total limit, two query limits and 2 s for a search.
     pub fn answer_deadline(&self) -> Duration {
         match self {
             DbRequest::QuickCheck { .. } | DbRequest::Snapshot { .. } => {
                 2 * MAINT_TIMEOUT + Duration::from_secs(2)
+            }
+            DbRequest::Search { .. } => {
+                SEARCH_TOTAL_LIMIT + 2 * QUERY_TIMEOUT + Duration::from_secs(2)
             }
             _ => ANSWER_DEADLINE,
         }
@@ -274,6 +305,8 @@ impl DbRequest {
             DbRequest::CellToFile { .. } | DbRequest::Snapshot { .. } => ReplyKind::Written,
             DbRequest::Apply { .. } => ReplyKind::Changed,
             DbRequest::Execute { .. } => ReplyKind::Executed,
+            DbRequest::Search { .. } => ReplyKind::Search,
+            DbRequest::Locate { .. } => ReplyKind::Located,
         }
     }
 }
@@ -294,6 +327,8 @@ enum ReplyKind {
     Written,
     Changed,
     Executed,
+    Search,
+    Located,
 }
 
 /// How long the handle waits for the running request's answer before giving
@@ -356,6 +391,9 @@ impl WorkerOptions {
 struct Shared {
     /// The open database's interrupt handle, while there is one.
     interrupt: Mutex<Option<InterruptHandle>>,
+    /// The open database's search stop flag, set with every interrupt so a
+    /// search ends between statements too.
+    stop: Mutex<Option<Arc<AtomicBool>>>,
     /// When the request running now started, and how long its answer may
     /// take.
     running: Mutex<Option<(Instant, Duration)>>,
@@ -372,6 +410,9 @@ struct Shared {
 
 impl Shared {
     fn interrupt(&self) {
+        if let Some(stop) = lock(&self.stop).as_ref() {
+            stop.store(true, Ordering::SeqCst);
+        }
         if let Some(handle) = lock(&self.interrupt).as_ref() {
             handle.interrupt();
         }
@@ -464,6 +505,7 @@ impl DbWorker {
         let (out, responses) = mpsc::channel::<DbResponse>();
         let shared = Arc::new(Shared {
             interrupt: Mutex::new(None),
+            stop: Mutex::new(None),
             running: Mutex::new(None),
             closed: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
@@ -587,7 +629,8 @@ impl DbWorker {
     }
 
     /// Stops the statement that is running now (its answer is a "cancelled"
-    /// error); queued requests still run.
+    /// error; a search answers with what it found and `stopped`); queued
+    /// requests still run.
     pub fn cancel(&self) {
         self.shared.interrupt();
     }
@@ -632,6 +675,7 @@ fn serve(
         open()
     };
     if let Ok(db) = &db {
+        *lock(&shared.stop) = Some(Arc::clone(&db.search_stop));
         *lock(&shared.interrupt) = Some(db.interrupt_handle());
         // Dropped before the first statement: a drop that raced the open
         // would otherwise find no handle to interrupt.
@@ -645,6 +689,12 @@ fn serve(
             break;
         }
         let deadline = base_deadline + req.answer_deadline().saturating_sub(ANSWER_DEADLINE);
+        // A cancel stops the request running when it lands; one left from
+        // before this request doesn't stop it. Cleared before the request is
+        // marked running, so a cancel seen while it runs always sticks.
+        if let Ok(db) = &db {
+            db.search_stop.store(false, Ordering::SeqCst);
+        }
         let response = {
             let _busy = Busy::start(&shared.running, deadline);
             match &db {
@@ -658,6 +708,7 @@ fn serve(
     }
     // Forget the handle before the database closes.
     *lock(&shared.interrupt) = None;
+    *lock(&shared.stop) = None;
 }
 
 /// Answers one request; `values` is the edit copy's folder of kept change
@@ -699,6 +750,8 @@ fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
         DbRequest::Apply { edit, .. } => DbReply::Changed(db.apply(edit, values)),
         DbRequest::Execute { sql, .. } => DbReply::Executed(db.execute(&sql, values)),
         DbRequest::Snapshot { dest, .. } => DbReply::Written(db.snapshot_to(&dest)),
+        DbRequest::Search { spec, .. } => DbReply::Search(db.search(&spec, &db.search_stop)),
+        DbRequest::Locate { table, key, .. } => DbReply::Located(db.locate(&table, &key)),
     };
     DbResponse { ticket, reply }
 }
@@ -718,6 +771,8 @@ fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
         ReplyKind::Written => DbReply::Written(Err(err)),
         ReplyKind::Changed => DbReply::Changed(Err(err)),
         ReplyKind::Executed => DbReply::Executed(Err(err)),
+        ReplyKind::Search => DbReply::Search(Err(err)),
+        ReplyKind::Located => DbReply::Located(Err(err)),
     };
     DbResponse { ticket, reply }
 }
@@ -1353,5 +1408,132 @@ mod tests {
             ),
             "{got:?}"
         );
+    }
+
+    fn search_for(text: &str) -> SearchSpec {
+        SearchSpec {
+            text: text.into(),
+            case: false,
+            regex: false,
+        }
+    }
+
+    #[test]
+    fn search_deadline_follows_its_total_limit() {
+        let req = DbRequest::Search {
+            ticket: 1,
+            spec: search_for("x"),
+        };
+        assert_eq!(
+            req.answer_deadline(),
+            SEARCH_TOTAL_LIMIT + 2 * QUERY_TIMEOUT + Duration::from_secs(2)
+        );
+        let shown = format!(
+            "{req:?} {:?}",
+            DbRequest::Locate {
+                ticket: 2,
+                table: "secret".into(),
+                key: RowKey::Rowid(99),
+            }
+        );
+        assert!(
+            !shown.contains("secret") && !shown.contains("99"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_search_answers_with_what_it_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(a TEXT);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000)
+             INSERT INTO t SELECT printf('%.200c', 'y') || x FROM c;",
+        )
+        .unwrap();
+        drop(conn);
+        let worker = DbWorker::spawn(path);
+        // Opened and idle first, so the busy mark below is the search's.
+        worker.send(DbRequest::Tables { ticket: 1 });
+        assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
+        let mut spec = search_for("y{150}z");
+        spec.regex = true;
+        worker.send(DbRequest::Search { ticket: 2, spec });
+        let start = Instant::now();
+        while lock(&worker.shared.running).is_none() && start.elapsed() < Duration::from_secs(5) {
+            std::hint::spin_loop();
+        }
+        worker.cancel();
+        let got = wait_for(&worker, 1, Duration::from_secs(10));
+        assert!(
+            matches!(
+                &got[..],
+                [DbResponse { ticket: 2, reply: DbReply::Search(Ok(o)) }] if o.stopped && !o.timed_out
+            ),
+            "{got:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(worker.poll().is_empty());
+        // The next search isn't stopped by the last cancel.
+        worker.send(DbRequest::Search {
+            ticket: 3,
+            spec: search_for("y1999"),
+        });
+        let got = wait_for(&worker, 1, Duration::from_secs(10));
+        assert!(
+            matches!(
+                &got[..],
+                [DbResponse { ticket: 3, reply: DbReply::Search(Ok(o)) }] if !o.stopped && o.hits.len() == 111
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_table_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE a(t TEXT); INSERT INTO a VALUES ('needle in a');
+             CREATE TABLE big(t TEXT);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000)
+             INSERT INTO big SELECT 'y' || x FROM c;
+             CREATE TABLE c(t TEXT); INSERT INTO c VALUES ('needle in c');",
+        )
+        .unwrap();
+        drop(conn);
+        let worker = DbWorker::spawn_with_options(
+            path,
+            WorkerOptions::new(
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+                counter(0),
+            ),
+        );
+        // A call of the regexp function per row: far over 50 ms for `big`.
+        let mut spec = search_for("needle");
+        spec.regex = true;
+        worker.send(DbRequest::Search { ticket: 4, spec });
+        let got = wait_for(&worker, 1, Duration::from_secs(10));
+        let [
+            DbResponse {
+                ticket: 4,
+                reply: DbReply::Search(Ok(o)),
+            },
+        ] = &got[..]
+        else {
+            panic!("{got:?}");
+        };
+        assert!(!o.stopped && !o.timed_out, "{o:?}");
+        assert_eq!(
+            o.skipped,
+            vec![("big".to_string(), "took too long".to_string())]
+        );
+        let tables: Vec<&str> = o.hits.iter().map(|h| h.table.as_str()).collect();
+        assert_eq!(tables, vec!["a", "c"]);
+        assert_eq!(o.tables_searched, 2);
     }
 }

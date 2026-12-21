@@ -32,7 +32,7 @@ pub const ROW_GONE: &str = "The row is gone or changed; reload the page.";
 const MAX_KEY_BYTES: usize = 4 << 10;
 /// Bytes of a column name that can be named exactly; a longer one can't be
 /// edited, filtered or sorted by.
-const MAX_EXACT_NAME: usize = 64 << 10;
+pub(crate) const MAX_EXACT_NAME: usize = 64 << 10;
 /// Columns a table lists at most (as `lib.rs`'s `MAX_COLUMNS`).
 const MAX_LISTED_COLUMNS: i64 = 1_000;
 /// Filters one page may have (each is at most one parameter).
@@ -536,7 +536,7 @@ fn collect_keyed(
 }
 
 /// What a kept key counts toward a page's byte budget.
-fn key_cost(key: Option<&RowKey>) -> usize {
+pub(crate) fn key_cost(key: Option<&RowKey>) -> usize {
     let parts = match key {
         Some(RowKey::Pk(parts)) => parts.as_slice(),
         _ => &[],
@@ -558,7 +558,11 @@ fn key_cost(key: Option<&RowKey>) -> usize {
 /// The key in columns `from..` of `row`, or `None` when it can't find the
 /// row again (a NULL part, text that isn't UTF-8, or text and blobs over
 /// [`MAX_KEY_BYTES`] in all).
-fn read_key(row: &Row<'_>, from: usize, key: &KeyCols) -> rusqlite::Result<Option<RowKey>> {
+pub(crate) fn read_key(
+    row: &Row<'_>,
+    from: usize,
+    key: &KeyCols,
+) -> rusqlite::Result<Option<RowKey>> {
     if let KeyCols::Rowid(_) = key {
         return Ok(match row.get_ref(from)? {
             ValueRef::Integer(id) => Some(RowKey::Rowid(id)),

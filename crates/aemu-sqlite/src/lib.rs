@@ -19,6 +19,7 @@ mod csv;
 mod edit;
 mod rows;
 mod schema;
+mod search;
 mod worker;
 
 pub use authz::leading_keyword;
@@ -35,6 +36,10 @@ pub use schema::{
     BROWSE_ONLY, CheckResult, ColumnDetail, DbInfo, Editable, ForeignKey, IndexDetail,
     MAX_CREATE_SQL, ObjectKind, READ_ONLY_NO_KEY, READ_ONLY_VIEW, READ_ONLY_VIRTUAL, SchemaObject,
     TableStructure, android_only, android_only_query,
+};
+pub use search::{
+    DbHit, EXCERPT_CHARS, MAX_DB_HITS, MAX_SEARCH_TEXT, SEARCH_TOTAL_LIMIT, SearchOutcome,
+    SearchSpec,
 };
 pub use worker::{DbReply, DbRequest, DbResponse, DbWorker, EditPaths};
 
@@ -277,6 +282,8 @@ pub struct Database {
     timeout: Duration,
     mode: OpenMode,
     path: PathBuf,
+    /// Set by [`DbWorker::cancel`] to end a running search.
+    pub(crate) search_stop: Arc<AtomicBool>,
 }
 
 impl Database {
@@ -360,6 +367,7 @@ impl Database {
             conn.set_db_config(config, on).map_err(open_err)?;
         }
         disable_load_extension(&conn)?;
+        search::register_regexp(&conn).map_err(open_err)?;
         let guard = Arc::new(Guard {
             restricted: AtomicBool::new(true),
             base: Instant::now(),
@@ -391,6 +399,7 @@ impl Database {
             timeout,
             mode,
             path: path.to_path_buf(),
+            search_stop: Arc::new(AtomicBool::new(false)),
         };
         let opened = db.run(false, |conn| {
             let mode_pragmas: &[&str] = if edit {
@@ -989,14 +998,7 @@ pub fn is_invisible_format(c: char) -> bool {
 pub(crate) fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
     let mut out = String::with_capacity(text.len().min(max));
     let mut cut = false;
-    for c in text.chars().filter(|c| !is_invisible_format(*c)) {
-        let c = match c {
-            '\t' | '\n' | '\r' if keep_breaks => c,
-            '\u{7f}' => '\u{2421}',
-            c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
-            c if c.is_control() => '\u{fffd}',
-            c => c,
-        };
+    for c in text.chars().filter_map(|c| plain_char(c, keep_breaks)) {
         if out.len() + c.len_utf8() > max {
             cut = true;
             break;
@@ -1007,6 +1009,22 @@ pub(crate) fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
         out.push('…');
     }
     out
+}
+
+/// One character as [`plain`] shows it: `None` for an invisible format
+/// character, a control character's picture (tab, line feed and carriage
+/// return kept when `keep_breaks`), else itself.
+pub(crate) fn plain_char(c: char, keep_breaks: bool) -> Option<char> {
+    if is_invisible_format(c) {
+        return None;
+    }
+    Some(match c {
+        '\t' | '\n' | '\r' if keep_breaks => c,
+        '\u{7f}' => '\u{2421}',
+        c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    })
 }
 
 /// Bytes of text (maybe not UTF-8) made plain; only the first `max` bytes are

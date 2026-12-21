@@ -906,7 +906,7 @@ fn read_quoted(it: &mut std::iter::Peekable<std::str::Chars<'_>>, quote: char) -
 }
 
 /// Whether `sql` is a `CREATE VIRTUAL TABLE` statement.
-fn is_virtual_sql(sql: &str) -> bool {
+pub(crate) fn is_virtual_sql(sql: &str) -> bool {
     let words = identifiers(sql.get(..200).unwrap_or(sql));
     matches!(&words[..], [c, v, t, ..]
         if c.eq_ignore_ascii_case("CREATE")
