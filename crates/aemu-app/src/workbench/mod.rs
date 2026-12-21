@@ -939,6 +939,15 @@ impl WorkbenchWindows {
         self.windows.len()
     }
 
+    /// Remembers an open whose owner is gone (a closed device window's
+    /// summary session): its first answer gets a `Close`.
+    pub fn adopt_orphan(&mut self, request: u64) {
+        self.orphans.push_back(request);
+        if self.orphans.len() > MAX_ORPHANS {
+            self.orphans.pop_front();
+        }
+    }
+
     /// Whether an answer is a window's, or an orphaned open's (which
     /// [`WorkbenchWindows::route`] closes).
     pub fn claims(&self, id: WorkbenchId, request: u64) -> bool {

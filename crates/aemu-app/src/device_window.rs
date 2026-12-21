@@ -963,6 +963,12 @@ impl DeviceWindow {
         lock(&self.state).tools.apps.take_workbench()
     }
 
+    /// The window closes: its reports' summary sessions to close now, and
+    /// the opens whose id hasn't come yet (for `WorkbenchWindows`' orphans).
+    pub fn abandon_workbench(&self) -> (Vec<Command>, Vec<u64>) {
+        lock(&self.state).tools.apps.abandon_workbench()
+    }
+
     /// A workbench answer no workbench window took: one of this window's
     /// reports may own it; given back when none does.
     pub fn workbench_update(
@@ -8209,6 +8215,107 @@ mod tests {
                 .pending_hook
                 .is_none()
         );
+    }
+
+    #[test]
+    fn closing_device_window_closes_its_summary_sessions() {
+        use crate::panels::app_report::{ReportState, show_workbench_section_for_tests};
+        use crate::workbench::WorkbenchWindows;
+        use aemu_core::{WorkbenchCommand, WorkbenchId, WorkbenchUpdate};
+        let w = DeviceWindow::new(device("dev-1", RunState::Running), None);
+        let ctx = egui::Context::default();
+        let report = Arc::new(crate::panels::app_report::tests::report());
+        // The Workbench section opened in the detail report and in two
+        // file reports' windows.
+        let mut opens = vec![];
+        {
+            let mut st = lock(&w.state);
+            let apps = &mut st.tools.apps;
+            let mut out = vec![];
+            apps.open_detail("dev-1", "com.example.app", &mut out);
+            apps.open_file_report("dev-1", "/x/a.apk".into(), &mut out);
+            apps.open_file_report("dev-1", "/x/b.apk".into(), &mut out);
+            let views = apps
+                .detail
+                .as_mut()
+                .map(|d| &mut d.report)
+                .into_iter()
+                .chain(apps.file_reports.iter_mut());
+            for view in views {
+                view.state = ReportState::Loaded(Arc::clone(&report));
+                let mut out = vec![];
+                let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    show_workbench_section_for_tests(ui, view, &mut out);
+                });
+                o.textures_delta.clear();
+                let [Command::Workbench(WorkbenchCommand::Open { request, .. })] = out.as_slice()
+                else {
+                    panic!("{out:?}");
+                };
+                opens.push(*request);
+            }
+        }
+        let [detail, file_a, file_b] = opens[..] else {
+            panic!("{opens:?}");
+        };
+        // The detail report's session is asking for its summary (Asking),
+        // file a's has its id (Opening), file b's has no id yet (Opening).
+        let opened = || WorkbenchUpdate::Opened {
+            title: "t".into(),
+            apks: vec![],
+            entries: 1,
+            dex_magic: vec![],
+            left_out: 0,
+        };
+        let progress = || WorkbenchUpdate::Progress("p".into());
+        assert!(
+            w.workbench_update(WorkbenchId(1), detail, progress())
+                .is_ok()
+        );
+        assert!(w.workbench_update(WorkbenchId(1), detail, opened()).is_ok());
+        assert!(
+            w.workbench_update(WorkbenchId(2), file_a, progress())
+                .is_ok()
+        );
+        let (_, sent) = w.take_workbench();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Command::Workbench(WorkbenchCommand::Summary { .. })]
+            ),
+            "{sent:?}"
+        );
+        // The window closes.
+        let (closes, orphans) = w.abandon_workbench();
+        let closed: Vec<WorkbenchId> = closes
+            .iter()
+            .filter_map(|c| match c {
+                Command::Workbench(WorkbenchCommand::Close(id)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closes.len(), closed.len(), "only Closes: {closes:?}");
+        assert_eq!(closed, [WorkbenchId(1), WorkbenchId(2)]);
+        assert_eq!(orphans, [file_b]);
+        // The app hands the rest to the workbench windows: the first answer
+        // to it gets exactly one Close, and a later one none.
+        let mut set = WorkbenchWindows::default();
+        for r in orphans {
+            set.adopt_orphan(r);
+        }
+        let mut out = vec![];
+        assert!(set.claims(WorkbenchId(3), file_b));
+        let _ = set.route(WorkbenchId(3), file_b, progress(), &mut out);
+        let _ = set.route(WorkbenchId(3), file_b, opened(), &mut out);
+        assert!(
+            matches!(out.as_slice(), [Command::Workbench(WorkbenchCommand::Close(c))] if *c == WorkbenchId(3)),
+            "{out:?}"
+        );
+        assert!(!set.claims(WorkbenchId(3), file_b));
+        // Nothing of the window's is left to send.
+        assert_eq!(w.take_workbench().1.len(), 0);
+        let (c, o) = w.abandon_workbench();
+        assert!(c.is_empty() && o.is_empty(), "{c:?} {o:?}");
     }
 
     #[test]

@@ -623,6 +623,13 @@ pub(crate) fn shell_user_for(kind: DeviceKind, adbd_root: bool) -> bool {
     adbd_root || kind == DeviceKind::Research
 }
 
+/// Whether a launch on a device of `kind` goes through `su 2000`, for the
+/// launcher's preview and note: the rule `launch` uses. adbd runs as root
+/// (`Target.root`) only on Research devices, which this rule covers.
+pub fn launches_as_shell_user(kind: DeviceKind) -> bool {
+    shell_user_for(kind, false)
+}
+
 /// How one launch ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchRun {
@@ -1435,6 +1442,9 @@ mod tests {
 
     #[test]
     fn play_store_runs_without_su() {
+        // The app's preview uses the same rule as `launch`.
+        assert!(launches_as_shell_user(DeviceKind::Research));
+        assert!(!launches_as_shell_user(DeviceKind::PlayStore));
         let s = spec(LaunchAction::StartActivity, "com.example.app.Main");
         let a = launch_argv(&s, &report(), false).unwrap();
         assert_eq!(a.first().map(String::as_str), Some("am"));

@@ -323,6 +323,20 @@ impl AppsView {
         }
     }
 
+    /// The window goes: every report is retired. Gives the `Close`
+    /// commands to send now and the open requests whose id hasn't come yet
+    /// (the app closes those on their first answer).
+    pub fn abandon_workbench(&mut self) -> (Vec<Command>, Vec<u64>) {
+        self.close_detail();
+        for view in std::mem::take(&mut self.file_reports) {
+            self.retire(view);
+        }
+        (
+            std::mem::take(&mut self.workbench_out),
+            self.wb_orphans.drain(..).collect(),
+        )
+    }
+
     /// A launch's answer: the open report's form takes its own; false when
     /// none does.
     pub fn launch_update(&mut self, update: &ToolUpdate) -> bool {
@@ -530,7 +544,7 @@ impl AppsView {
             return;
         };
         let package = view.package.clone();
-        view.report.shell_user = device == DeviceKind::Research;
+        view.report.shell_user = aemu_core::launches_as_shell_user(device);
         let changing = busy.is(&keys::app_setting(&package));
         let actions = app_detail::ui(ui, view, device, &backup, changing);
         out.append(&mut view.outbox);

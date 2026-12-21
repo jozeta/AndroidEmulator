@@ -885,6 +885,8 @@ impl App {
         let devices = &self.state.devices;
         let failures = &self.state.failure_details;
         let commands = &self.core.commands;
+        // The summary sessions of the App reports of windows that close.
+        let mut wb_orphans = Vec::new();
         self.windows.retain(|id, w| {
             let device = devices.iter().find(|d| d.id == *id);
             let keep = !w.is_closed() && device.is_some();
@@ -907,6 +909,13 @@ impl App {
                     // and a waiting change mustn't bring it back.
                     w.discard_ui_state();
                 }
+                // Their reports' summary sessions: closed now, or on the
+                // first answer when the id hasn't come yet.
+                let (closes, orphans) = w.abandon_workbench();
+                for command in closes {
+                    let _ = commands.send(command);
+                }
+                wb_orphans.extend(orphans);
                 // A gone core is reported elsewhere.
                 let _ = commands.send(Command::CloseStream(id.clone()));
                 // Ends the window's logcat and shell sessions.
@@ -917,6 +926,9 @@ impl App {
             }
             keep
         });
+        for request in wb_orphans {
+            self.workbenches.adopt_orphan(request);
+        }
     }
 
     /// Opens the Shortcuts window, or brings it forward if it is open.
