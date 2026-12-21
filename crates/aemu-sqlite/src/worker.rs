@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use rusqlite::InterruptHandle;
 
 use crate::{
-    CheckResult, Database, DbInfo, MAINT_TIMEOUT, QUERY_TIMEOUT, QueryResult, SchemaObject,
-    SqlError, TableInfo, TableStructure,
+    Change, CheckResult, Database, DbInfo, FullValue, GridEdit, MAINT_TIMEOUT, QUERY_TIMEOUT,
+    QueryResult, RowKey, RowsPage, RowsQuery, SchemaObject, SqlError, SqlOutcome, TableInfo,
+    TableStructure,
 };
 
 /// The files of an edit copy: the working database, the pristine baseline
@@ -37,7 +38,9 @@ impl fmt::Debug for EditPaths {
 /// Free bytes on the disk holding a path.
 pub type FreeSpace = fn(&Path) -> std::io::Result<u64>;
 
-#[derive(Debug, Clone, PartialEq)]
+/// A request to the worker. `Debug` shows lengths only, never SQL, names,
+/// keys, values or paths.
+#[derive(Clone, PartialEq)]
 pub enum DbRequest {
     Tables {
         ticket: u64,
@@ -75,6 +78,128 @@ pub enum DbRequest {
         ticket: u64,
         on: bool,
     },
+    Rows {
+        ticket: u64,
+        query: RowsQuery,
+    },
+    Cell {
+        ticket: u64,
+        table: String,
+        key: RowKey,
+        column: String,
+    },
+    CellToFile {
+        ticket: u64,
+        table: String,
+        key: RowKey,
+        column: String,
+        dest: PathBuf,
+    },
+    /// A grid edit; values it keeps go to the edit copy's `values` folder.
+    Apply {
+        ticket: u64,
+        edit: GridEdit,
+    },
+    /// One statement from the SQL box.
+    Execute {
+        ticket: u64,
+        sql: String,
+    },
+    /// Export database: the copy, checkpointed, to a new file `dest`.
+    Snapshot {
+        ticket: u64,
+        dest: PathBuf,
+    },
+}
+
+impl fmt::Debug for DbRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |p: &Path| p.as_os_str().len();
+        match self {
+            DbRequest::Tables { ticket } => write!(f, "Tables {{ ticket: {ticket} }}"),
+            DbRequest::Page {
+                ticket,
+                table,
+                order,
+                offset,
+                limit,
+            } => f
+                .debug_struct("Page")
+                .field("ticket", ticket)
+                .field("table_len", &table.len())
+                .field("order", &order.as_ref().map(|(c, desc)| (c.len(), *desc)))
+                .field("offset", offset)
+                .field("limit", limit)
+                .finish(),
+            DbRequest::Query { ticket, sql } => {
+                write!(f, "Query {{ ticket: {ticket}, sql_len: {} }}", sql.len())
+            }
+            DbRequest::Count { ticket, table } => {
+                write!(
+                    f,
+                    "Count {{ ticket: {ticket}, table_len: {} }}",
+                    table.len()
+                )
+            }
+            DbRequest::Schema { ticket, count_rows } => {
+                write!(f, "Schema {{ ticket: {ticket}, count_rows: {count_rows} }}")
+            }
+            DbRequest::Structure { ticket, table } => write!(
+                f,
+                "Structure {{ ticket: {ticket}, table_len: {} }}",
+                table.len()
+            ),
+            DbRequest::Info { ticket } => write!(f, "Info {{ ticket: {ticket} }}"),
+            DbRequest::QuickCheck { ticket } => write!(f, "QuickCheck {{ ticket: {ticket} }}"),
+            DbRequest::SetForeignKeys { ticket, on } => {
+                write!(f, "SetForeignKeys {{ ticket: {ticket}, on: {on} }}")
+            }
+            DbRequest::Rows { ticket, query } => f
+                .debug_struct("Rows")
+                .field("ticket", ticket)
+                .field("query", query)
+                .finish(),
+            DbRequest::Cell {
+                ticket,
+                table,
+                key,
+                column,
+            } => f
+                .debug_struct("Cell")
+                .field("ticket", ticket)
+                .field("table_len", &table.len())
+                .field("key", key)
+                .field("column_len", &column.len())
+                .finish(),
+            DbRequest::CellToFile {
+                ticket,
+                table,
+                key,
+                column,
+                dest,
+            } => f
+                .debug_struct("CellToFile")
+                .field("ticket", ticket)
+                .field("table_len", &table.len())
+                .field("key", key)
+                .field("column_len", &column.len())
+                .field("dest_len", &len(dest))
+                .finish(),
+            DbRequest::Apply { ticket, edit } => f
+                .debug_struct("Apply")
+                .field("ticket", ticket)
+                .field("edit", edit)
+                .finish(),
+            DbRequest::Execute { ticket, sql } => {
+                write!(f, "Execute {{ ticket: {ticket}, sql_len: {} }}", sql.len())
+            }
+            DbRequest::Snapshot { ticket, dest } => write!(
+                f,
+                "Snapshot {{ ticket: {ticket}, dest_len: {} }}",
+                len(dest)
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +212,12 @@ pub enum DbReply {
     Info(Result<DbInfo, SqlError>),
     Check(Result<CheckResult, SqlError>),
     Done(Result<(), SqlError>),
+    RowsPage(Result<RowsPage, SqlError>),
+    Cell(Result<FullValue, SqlError>),
+    /// Bytes written by `CellToFile` or `Snapshot`.
+    Written(Result<u64, SqlError>),
+    Changed(Result<Change, SqlError>),
+    Executed(Result<SqlOutcome, SqlError>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,16 +237,24 @@ impl DbRequest {
             | DbRequest::Structure { ticket, .. }
             | DbRequest::Info { ticket }
             | DbRequest::QuickCheck { ticket }
-            | DbRequest::SetForeignKeys { ticket, .. } => *ticket,
+            | DbRequest::SetForeignKeys { ticket, .. }
+            | DbRequest::Rows { ticket, .. }
+            | DbRequest::Cell { ticket, .. }
+            | DbRequest::CellToFile { ticket, .. }
+            | DbRequest::Apply { ticket, .. }
+            | DbRequest::Execute { ticket, .. }
+            | DbRequest::Snapshot { ticket, .. } => *ticket,
         }
     }
 
     /// How long the handle waits for this request's answer before giving
     /// the worker up: [`ANSWER_DEADLINE`], or twice the maintenance limit
-    /// and 2 s for a check that runs under [`MAINT_TIMEOUT`].
+    /// and 2 s for a check or a snapshot that runs under [`MAINT_TIMEOUT`].
     pub fn answer_deadline(&self) -> Duration {
         match self {
-            DbRequest::QuickCheck { .. } => 2 * MAINT_TIMEOUT + Duration::from_secs(2),
+            DbRequest::QuickCheck { .. } | DbRequest::Snapshot { .. } => {
+                2 * MAINT_TIMEOUT + Duration::from_secs(2)
+            }
             _ => ANSWER_DEADLINE,
         }
     }
@@ -130,6 +269,11 @@ impl DbRequest {
             DbRequest::Info { .. } => ReplyKind::Info,
             DbRequest::QuickCheck { .. } => ReplyKind::Check,
             DbRequest::SetForeignKeys { .. } => ReplyKind::Done,
+            DbRequest::Rows { .. } => ReplyKind::RowsPage,
+            DbRequest::Cell { .. } => ReplyKind::Cell,
+            DbRequest::CellToFile { .. } | DbRequest::Snapshot { .. } => ReplyKind::Written,
+            DbRequest::Apply { .. } => ReplyKind::Changed,
+            DbRequest::Execute { .. } => ReplyKind::Executed,
         }
     }
 }
@@ -145,6 +289,11 @@ enum ReplyKind {
     Info,
     Check,
     Done,
+    RowsPage,
+    Cell,
+    Written,
+    Changed,
+    Executed,
 }
 
 /// How long the handle waits for the running request's answer before giving
@@ -166,7 +315,7 @@ const STACK_SIZE: usize = 8 << 20;
 static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 
 type OpenFn = Box<dyn FnOnce() -> Result<Database, SqlError> + Send>;
-type Handler = fn(&Database, DbRequest) -> DbResponse;
+type Handler = fn(&Database, &Path, DbRequest) -> DbResponse;
 
 /// Settings a test can shorten or replace.
 struct WorkerOptions {
@@ -337,8 +486,11 @@ impl DbWorker {
                 .name("aemu-sqlite".into())
                 .stack_size(STACK_SIZE)
                 .spawn(move || {
-                    let _edit = edit;
-                    serve(open, handler, base, request_rx, out, thread_shared)
+                    let values = edit
+                        .as_ref()
+                        .map(|e| e.paths.values.clone())
+                        .unwrap_or_default();
+                    serve(open, handler, &values, base, request_rx, out, thread_shared)
                 });
             match started {
                 Ok(_) => State::Running,
@@ -467,6 +619,7 @@ impl Drop for DbWorker {
 fn serve(
     open: OpenFn,
     handler: Handler,
+    values: &Path,
     base_deadline: Duration,
     requests: mpsc::Receiver<DbRequest>,
     out: mpsc::Sender<DbResponse>,
@@ -495,7 +648,7 @@ fn serve(
         let response = {
             let _busy = Busy::start(&shared.running, deadline);
             match &db {
-                Ok(db) => handler(db, req),
+                Ok(db) => handler(db, values, req),
                 Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
             }
         };
@@ -507,7 +660,9 @@ fn serve(
     *lock(&shared.interrupt) = None;
 }
 
-fn handle(db: &Database, req: DbRequest) -> DbResponse {
+/// Answers one request; `values` is the edit copy's folder of kept change
+/// values (empty for a read-only worker, whose edits are refused).
+fn handle(db: &Database, values: &Path, req: DbRequest) -> DbResponse {
     let ticket = req.ticket();
     let reply = match req {
         DbRequest::Tables { .. } => DbReply::Tables(db.tables()),
@@ -530,6 +685,20 @@ fn handle(db: &Database, req: DbRequest) -> DbResponse {
         DbRequest::Info { .. } => DbReply::Info(db.info()),
         DbRequest::QuickCheck { .. } => DbReply::Check(db.quick_check()),
         DbRequest::SetForeignKeys { on, .. } => DbReply::Done(db.set_foreign_keys(on)),
+        DbRequest::Rows { query, .. } => DbReply::RowsPage(db.rows(&query)),
+        DbRequest::Cell {
+            table, key, column, ..
+        } => DbReply::Cell(db.cell(&table, &key, &column)),
+        DbRequest::CellToFile {
+            table,
+            key,
+            column,
+            dest,
+            ..
+        } => DbReply::Written(db.cell_to_file(&table, &key, &column, &dest)),
+        DbRequest::Apply { edit, .. } => DbReply::Changed(db.apply(edit, values)),
+        DbRequest::Execute { sql, .. } => DbReply::Executed(db.execute(&sql, values)),
+        DbRequest::Snapshot { dest, .. } => DbReply::Written(db.snapshot_to(&dest)),
     };
     DbResponse { ticket, reply }
 }
@@ -544,6 +713,11 @@ fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
         ReplyKind::Info => DbReply::Info(Err(err)),
         ReplyKind::Check => DbReply::Check(Err(err)),
         ReplyKind::Done => DbReply::Done(Err(err)),
+        ReplyKind::RowsPage => DbReply::RowsPage(Err(err)),
+        ReplyKind::Cell => DbReply::Cell(Err(err)),
+        ReplyKind::Written => DbReply::Written(Err(err)),
+        ReplyKind::Changed => DbReply::Changed(Err(err)),
+        ReplyKind::Executed => DbReply::Executed(Err(err)),
     };
     DbResponse { ticket, reply }
 }
@@ -789,7 +963,7 @@ mod tests {
             Duration::from_millis(200),
             abandoned,
         );
-        options.handler = |_, _| panic!("handler failed (deliberate, test)");
+        options.handler = |_, _, _| panic!("handler failed (deliberate, test)");
         let worker = DbWorker::spawn_with_options(sample(dir.path()), options);
         let done = worker.finished_flag();
         worker.send(DbRequest::Tables { ticket: 1 });
@@ -857,9 +1031,9 @@ mod tests {
             Duration::from_secs(30),
             abandoned,
         );
-        options.handler = |db, req| {
+        options.handler = |db, values, req| {
             std::thread::sleep(Duration::from_millis(1_000));
-            handle(db, req)
+            handle(db, values, req)
         };
         let path = sample(dir.path());
         let worker = DbWorker::spawn_with_options(path.clone(), options);
@@ -970,6 +1144,158 @@ mod tests {
     }
 
     #[test]
+    fn edit_worker_answers_rows_cells_edits_and_snapshots() {
+        use crate::{ChangeValue, EditValue, INLINE_VALUE_MAX, SqlValue};
+        let dir = tempfile::tempdir().unwrap();
+        let work = sample(dir.path());
+        let values = dir.path().join("values");
+        std::fs::create_dir(&values).unwrap();
+        let paths = EditPaths {
+            work: work.clone(),
+            baseline: dir.path().join("base.db"),
+            values: values.clone(),
+        };
+        let worker = DbWorker::spawn_edit(paths, |_| Ok(u64::MAX));
+        worker.send(DbRequest::Rows {
+            ticket: 1,
+            query: RowsQuery {
+                table: "t".into(),
+                order: Some(("a".into(), true)),
+                filters: Vec::new(),
+                offset: 0,
+                limit: 10,
+            },
+        });
+        let big = vec![7u8; INLINE_VALUE_MAX + 1];
+        worker.send(DbRequest::Apply {
+            ticket: 2,
+            edit: GridEdit::Set {
+                table: "t".into(),
+                key: RowKey::Rowid(1),
+                column: "a".into(),
+                value: EditValue::Value(SqlValue::Blob(big.clone())),
+            },
+        });
+        worker.send(DbRequest::Cell {
+            ticket: 3,
+            table: "t".into(),
+            key: RowKey::Rowid(1),
+            column: "a".into(),
+        });
+        let out = dir.path().join("cell.bin");
+        worker.send(DbRequest::CellToFile {
+            ticket: 4,
+            table: "t".into(),
+            key: RowKey::Rowid(1),
+            column: "a".into(),
+            dest: out.clone(),
+        });
+        worker.send(DbRequest::Execute {
+            ticket: 5,
+            sql: "DELETE FROM t WHERE a = 2".into(),
+        });
+        let export = dir.path().join("export-1.db");
+        worker.send(DbRequest::Snapshot {
+            ticket: 6,
+            dest: export.clone(),
+        });
+        let got = wait_for(&worker, 6, Duration::from_secs(10));
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert!(
+            matches!(&got[0], DbResponse { ticket: 1, reply: DbReply::RowsPage(Ok(p)) }
+                if p.keys == vec![Some(RowKey::Rowid(2)), Some(RowKey::Rowid(1))]),
+            "{got:?}"
+        );
+        let DbResponse {
+            ticket: 2,
+            reply: DbReply::Changed(Ok(change)),
+        } = &got[1]
+        else {
+            panic!("{got:?}");
+        };
+        let ChangeValue::Stored { name, .. } = &change.params[0] else {
+            panic!("{change:?}");
+        };
+        assert_eq!(std::fs::read(values.join(name)).unwrap(), big);
+        assert!(
+            matches!(&got[2], DbResponse { ticket: 3, reply: DbReply::Cell(Ok(crate::FullValue::Blob(b))) } if *b == big)
+        );
+        assert_eq!(
+            got[3],
+            DbResponse {
+                ticket: 4,
+                reply: DbReply::Written(Ok(big.len() as u64))
+            }
+        );
+        assert!(
+            matches!(&got[4], DbResponse { ticket: 5, reply: DbReply::Executed(Ok(crate::SqlOutcome::Changed(c))) } if c.rows == 1)
+        );
+        assert!(matches!(
+            &got[5],
+            DbResponse {
+                ticket: 6,
+                reply: DbReply::Written(Ok(n))
+            } if *n > 0
+        ));
+        assert!(export.exists());
+    }
+
+    #[test]
+    fn a_read_worker_refuses_edits_and_debug_shows_no_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = DbWorker::spawn(sample(dir.path()));
+        let secret = "hunter2-secret";
+        let apply = DbRequest::Apply {
+            ticket: 1,
+            edit: GridEdit::Delete {
+                table: "t".into(),
+                keys: vec![RowKey::Rowid(1)],
+            },
+        };
+        let execute = DbRequest::Execute {
+            ticket: 2,
+            sql: format!("SELECT '{secret}'"),
+        };
+        let shown = format!(
+            "{execute:?} {:?} {:?}",
+            DbRequest::Query {
+                ticket: 3,
+                sql: secret.into()
+            },
+            DbRequest::Snapshot {
+                ticket: 4,
+                dest: PathBuf::from(secret)
+            }
+        );
+        assert!(!shown.contains(secret), "{shown}");
+        assert_eq!(
+            DbRequest::Snapshot {
+                ticket: 4,
+                dest: PathBuf::new()
+            }
+            .answer_deadline(),
+            Duration::from_secs(242)
+        );
+        worker.send(apply);
+        worker.send(execute);
+        let got = wait_for(&worker, 2, Duration::from_secs(5));
+        assert_eq!(
+            got[0],
+            DbResponse {
+                ticket: 1,
+                reply: DbReply::Changed(Err(SqlError::Denied(crate::BROWSE_ONLY.into())))
+            }
+        );
+        assert!(matches!(
+            &got[1],
+            DbResponse {
+                ticket: 2,
+                reply: DbReply::Executed(Ok(crate::SqlOutcome::Rows(_)))
+            }
+        ));
+    }
+
+    #[test]
     fn a_long_request_waits_for_its_own_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let abandoned = counter(0);
@@ -978,9 +1304,9 @@ mod tests {
             Duration::from_millis(200),
             abandoned,
         );
-        options.handler = |db, req| {
+        options.handler = |db, values, req| {
             std::thread::sleep(Duration::from_millis(600));
-            handle(db, req)
+            handle(db, values, req)
         };
         let worker = DbWorker::spawn_with_options(sample(dir.path()), options);
         worker.send(DbRequest::QuickCheck { ticket: 1 });

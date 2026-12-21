@@ -15,7 +15,8 @@ use rusqlite::{Connection, ErrorCode};
 
 use crate::{
     Database, Fail, MAINT_TIMEOUT, MAX_COLUMNS, MAX_TABLES, MAX_TEXT, OpenMode, SqlError,
-    error_parts, find_table, plain, plain_bytes, plain_message, plain_name, quote_ident, text_of,
+    TableKind, error_parts, find_table, plain, plain_bytes, plain_message, plain_name, quote_ident,
+    raw_tables, text_of,
 };
 
 /// Bytes of a `CREATE` statement [`Database::structure`] keeps.
@@ -203,7 +204,7 @@ impl Database {
     pub fn schema(&self, count_rows: bool) -> Result<Vec<SchemaObject>, SqlError> {
         let mode = self.mode;
         let expired = || self.guard.past_deadline();
-        let listed = self.run(false, |conn| list_schema(conn, mode, &expired))?;
+        let listed = self.run(false, |conn| list_schema(conn, mode, &expired, None))?;
         let (mut objects, raws): (Vec<SchemaObject>, Vec<Option<String>>) =
             listed.into_iter().unzip();
         if count_rows {
@@ -341,6 +342,7 @@ fn list_schema(
     conn: &Connection,
     mode: OpenMode,
     expired: &dyn Fn() -> bool,
+    only: Option<&str>,
 ) -> Result<Vec<(SchemaObject, Option<String>)>, Fail> {
     let entries = schema_entries(conn)?;
     let kinds = table_kinds(conn)?;
@@ -389,6 +391,9 @@ fn list_schema(
     }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
+        if only.is_some_and(|raw| raw != entry.name) {
+            continue;
+        }
         let (kind, edit, count_name) = match entry.kind {
             "view" => (
                 ObjectKind::View,
@@ -616,20 +621,99 @@ fn probe_writes(
     Ok(None)
 }
 
+/// The real columns a table's rows are found by (decision 4).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum KeyCols {
+    /// The rowid under this name.
+    Rowid(&'static str),
+    /// These primary key columns (real names), in key order.
+    Pk(Vec<String>),
+}
+
+impl KeyCols {
+    /// How many values a key of this table has.
+    pub(crate) fn width(&self) -> usize {
+        match self {
+            KeyCols::Rowid(_) => 1,
+            KeyCols::Pk(columns) => columns.len(),
+        }
+    }
+
+    /// The key columns as SQL (the rowid name, or quoted real names).
+    pub(crate) fn sql_names(&self) -> Vec<String> {
+        match self {
+            KeyCols::Rowid(alias) => vec![(*alias).to_string()],
+            KeyCols::Pk(columns) => columns.iter().map(|c| quote_ident(c)).collect(),
+        }
+    }
+}
+
 /// How a table's rows are found (decision 4), or `None` when they can't be.
 fn key_of(columns: &[RawColumn], without_rowid: bool) -> Option<Editable> {
-    if !without_rowid
-        && let Some(alias) = ROWID_ALIASES
-            .into_iter()
-            .find(|alias| !columns.iter().any(|c| c.name.eq_ignore_ascii_case(alias)))
-    {
-        return Some(Editable::Rowid { alias });
+    Some(match raw_key(columns, without_rowid)? {
+        KeyCols::Rowid(alias) => Editable::Rowid { alias },
+        KeyCols::Pk(columns) => Editable::PrimaryKey {
+            columns: columns.iter().map(|c| plain_name(c)).collect(),
+        },
+    })
+}
+
+fn raw_key(columns: &[RawColumn], without_rowid: bool) -> Option<KeyCols> {
+    if !without_rowid && let Some(alias) = free_alias(columns) {
+        return Some(KeyCols::Rowid(alias));
     }
     let mut key: Vec<&RawColumn> = columns.iter().filter(|c| c.pk > 0).collect();
     key.sort_by_key(|c| c.pk);
-    (!key.is_empty()).then(|| Editable::PrimaryKey {
-        columns: key.into_iter().map(|c| plain_name(&c.name)).collect(),
-    })
+    (!key.is_empty()).then(|| KeyCols::Pk(key.into_iter().map(|c| c.name.clone()).collect()))
+}
+
+/// The first rowid name no column shadows.
+fn free_alias(columns: &[RawColumn]) -> Option<&'static str> {
+    ROWID_ALIASES
+        .into_iter()
+        .find(|alias| !columns.iter().any(|c| c.name.eq_ignore_ascii_case(alias)))
+}
+
+/// The key of the table `raw` (a real name), or `None` for a view or a
+/// table without one (our own statements: run unrestricted, only prepared).
+/// A table is taken as `WITHOUT ROWID` when its free rowid name can't be
+/// selected.
+pub(crate) fn key_columns(conn: &Connection, raw: &str) -> Result<Option<KeyCols>, Fail> {
+    let is_view = raw_tables(conn)?
+        .into_iter()
+        .any(|(name, kind)| name == raw && kind == TableKind::View);
+    if is_view {
+        return Ok(None);
+    }
+    let columns = xinfo(conn, raw)?;
+    let without_rowid = match free_alias(&columns) {
+        Some(alias) => {
+            match conn.prepare(&format!("SELECT {alias} FROM main.{}", quote_ident(raw))) {
+                Ok(_) => false,
+                Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+                    return Err(e.into());
+                }
+                Err(_) => true,
+            }
+        }
+        None => false,
+    };
+    Ok(raw_key(&columns, without_rowid))
+}
+
+/// Whether and how the table `raw` (a real name) can be edited, worked out
+/// as [`Database::schema`] does, for it alone.
+pub(crate) fn editable_of(
+    conn: &Connection,
+    mode: OpenMode,
+    raw: &str,
+    expired: &dyn Fn() -> bool,
+) -> Result<Editable, Fail> {
+    list_schema(conn, mode, expired, Some(raw))?
+        .into_iter()
+        .next()
+        .map(|(object, _)| object.edit)
+        .ok_or_else(|| Fail::Own(SqlError::Other("No such table or view.".into())))
 }
 
 fn column_details(conn: &Connection, raw: &str) -> rusqlite::Result<Vec<ColumnDetail>> {

@@ -16,11 +16,21 @@
 
 mod authz;
 mod csv;
+mod edit;
+mod rows;
 mod schema;
 mod worker;
 
 pub use authz::leading_keyword;
 pub use csv::{csv_len, csv_text, to_csv};
+pub use edit::{
+    Change, ChangeSource, ChangeValue, EditValue, FILE_TOO_LARGE, GridEdit, INLINE_VALUE_MAX,
+    MAX_DELETE_ROWS, SqlOutcome,
+};
+pub use rows::{
+    ColumnFilter, FilterOp, FullValue, ROW_GONE, RowKey, RowsPage, RowsQuery, SqlValue,
+    filter_value, like_pattern,
+};
 pub use schema::{
     BROWSE_ONLY, CheckResult, ColumnDetail, DbInfo, Editable, ForeignKey, IndexDetail,
     MAX_CREATE_SQL, ObjectKind, READ_ONLY_NO_KEY, READ_ONLY_VIEW, READ_ONLY_VIRTUAL, SchemaObject,
