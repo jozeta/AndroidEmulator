@@ -1487,8 +1487,6 @@ impl Ticket {
     }
 }
 
-/// Runs a tool command in the background and answers with `Event::Tool`.
-/// Stopping, closing and typing into the shell are done right here.
 /// A device's runtime entry ended with `copies`: its edit copies are kept
 /// for its next run (see [`KeptCopies`]); the browse copies come back for
 /// the caller to drop outside the live lock.
@@ -1504,6 +1502,8 @@ pub(crate) fn with_kept_copies(core: &SharedCore, id: &str, mut entry: Live) -> 
     entry
 }
 
+/// Runs a tool command in the background and answers with `Event::Tool`.
+/// Stopping, closing and typing into the shell are done right here.
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let mut ticket = Ticket::default();
     match &cmd {

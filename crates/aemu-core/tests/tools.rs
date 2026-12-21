@@ -1242,7 +1242,7 @@ fn push_copies_files_into_the_folder_and_relists() {
         // On a Research device the file goes to a new staging folder, is
         // handed to the shell user, who fills the claimed name: each step
         // prints its marker, the last argument.
-        AdbRule::ok("*mkdir*aemu-edit-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
+        AdbRule::ok("*mkdir*aemu-upload-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\"chown -hR\"*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\"cat < \"*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD),
@@ -1274,7 +1274,7 @@ fn push_copies_files_into_the_folder_and_relists() {
     assert!(
         lines.windows(3).any(|w| w[0] == "push"
             && w[1] == local.display().to_string()
-            && w[2].starts_with("/data/local/tmp/aemu-edit-")
+            && w[2].starts_with("/data/local/tmp/aemu-upload-")
             && w[2].ends_with("/f")),
         "{lines:?}"
     );

@@ -455,7 +455,8 @@ fn checked_paste(
 }
 
 /// The error of a device-side file script (`FS_SCRIPT`, `PASTE_SCRIPT`,
-/// `PASTE_CONFLICTS_SCRIPT`) that exited non-zero, by its exit code (125:
+/// `PASTE_CONFLICTS_SCRIPT`) that exited non-zero, by its exit code (73:
+/// root would have changed shared storage; 125:
 /// the shell user's guard refused, so the script never ran); any other
 /// failure gives the first line of its output, or `fallback`.
 fn script_refusal(exec: &Exec, fallback: &str) -> AdbError {
@@ -468,6 +469,7 @@ fn script_refusal(exec: &Exec, fallback: &str) -> AdbError {
         Some(67) => AdbError::ProtectedPath,
         Some(68) => refused("an item with that name already exists"),
         Some(69) => refused("an item can't be pasted into itself or into the folder it came from"),
+        Some(73) => AdbError::SharedStorageAsRoot,
         // The shell user's guard (see `SHELL_USER_GUARD`): the command
         // never ran.
         Some(125) => {
@@ -555,6 +557,25 @@ macro_rules! user_areas {
     };
 }
 
+/// The device-side guard that keeps root out of shared storage (fix round
+/// 1, I-1): the shell function `aemu_rs <resolved path>` succeeds when the
+/// script runs as root (uid 0) and the path is in shared storage
+/// (`/storage`, `/sdcard`, `/data/media`, `/mnt`), except in `Android/data`
+/// and `Android/obb` (any case), which stay root's (bind-mounted app folders
+/// on ext4). The file scripts call it on every resolved path they change, so
+/// a link from app data or `/data/local/tmp` into shared storage, or a
+/// `/data/media/<n>` path, is refused with exit 73
+/// ([`AdbError::SharedStorageAsRoot`]): shared storage is changed only as
+/// the shell user. Exported for the core's own root write scripts (the
+/// save's `ROOT_WRITE_SCRIPT`, Upload's name claim).
+#[macro_export]
+macro_rules! root_shared_fn {
+    () => {
+        r#"aemu_rs() { [ "$(id -u)" = 0 ] || return 1; case "$1" in /storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*) ;; *) return 1;; esac; l=$(printf '%s/' "$1" | tr 'A-Z' 'a-z'); case "$l" in */android/data/*|*/android/obb/*) return 1;; esac; return 0; }
+"#
+    };
+}
+
 /// The device-side script of a change. It runs as ONE `sh -c` with the
 /// parent folder, the item's name, the operation and (rename) the new name as
 /// separate arguments (`$1`..`$4`): it enters the folder with `cd -P`, takes
@@ -563,8 +584,9 @@ macro_rules! user_areas {
 /// matches) and then acts only on `./<name>`, so a link or a swapped folder
 /// can't redirect it after the check. Exit codes: 64 bad name, 66 folder
 /// can't be entered, 67 outside user storage, 68 the target exists (rename,
-/// new file).
+/// new file), 73 root would change shared storage (see [`root_shared_fn`]).
 const FS_SCRIPT: &str = concat!(
+    root_shared_fn!(),
     r#"case "$2" in ""|*/*|.|..) exit 64;; esac
 case "$3" in rename) case "$4" in ""|*/*|.|..) exit 64;; esac;; esac
 cd -P -- "$1" 2>/dev/null || exit 66
@@ -575,6 +597,8 @@ case "$d/$2" in
     r#") ;;
   *) exit 67;;
 esac
+aemu_rs "$d/$2" && exit 73
+case "$3" in rename) aemu_rs "$d/$4" && exit 73;; esac
 case "$3" in
   delete) rm -rf -- "./$2";;
   mkdir) mkdir -- "./$2";;
@@ -606,8 +630,11 @@ esac"#
 /// removed (66 when it can't be reached; a missing item is still 72). A replace removes the existing item
 /// first (`rm -rf`), then `cp -a` or `mv` runs. Exit codes: 64 bad argument, 66 a folder can't
 /// be entered, 67 outside user storage, 68 the name exists (no replace), 69
-/// into itself or its own folder, 72 `rm`, `cp` or `mv` failed.
+/// into itself or its own folder, 72 `rm`, `cp` or `mv` failed, 73 root
+/// would read or change shared storage on either side (see
+/// [`root_shared_fn`]; a Move would remove the source as root).
 pub const PASTE_SCRIPT: &str = concat!(
+    root_shared_fn!(),
     r#"case "$2" in ""|*/*|.|..) exit 64;; esac
 case "$4" in copy|move) ;; *) exit 64;; esac
 case "$5" in 0|1) ;; *) exit 64;; esac
@@ -617,11 +644,13 @@ area() { case "$1" in "#,
 cd -P -- "$1" 2>/dev/null || exit 66
 s=$(pwd -P) || exit 66
 area "$s/$2" || exit 67
+aemu_rs "$s/$2" && exit 73
 exec 4< . || exit 66
 p=/proc/$$/fd/4
 cd -P -- "$3" 2>/dev/null || exit 66
 t=$(pwd -P) || exit 66
 area "$t/$2" || exit 67
+aemu_rs "$t/$2" && exit 73
 view() { case "$1" in /data/media/[0-9]*) echo "/storage/emulated/${1#/data/media/}";; *) echo "$1";; esac; }
 under() { d=$1; while :; do [ "$d" -ef "$2" ] && return 0; case "$d" in /*/*) d=${d%/*};; *) return 1;; esac; done; }
 sv=$(view "$s"); tv=$(view "$t")
@@ -645,8 +674,10 @@ fi"#
 /// The device-side script of [`Adb::paste_conflicts`]: `$1` the destination
 /// folder, then the names. It enters the folder with `cd -P` and prints each
 /// name that exists there (a dangling link too), NUL-ended. Exit codes: 64
-/// bad name, 66 the folder can't be entered, 67 outside user storage.
+/// bad name, 66 the folder can't be entered, 67 outside user storage, 73
+/// root would paste into shared storage (see [`root_shared_fn`]).
 pub const PASTE_CONFLICTS_SCRIPT: &str = concat!(
+    root_shared_fn!(),
     r#"cd -P -- "$1" 2>/dev/null || exit 66
 t=$(pwd -P) || exit 66
 shift
@@ -655,6 +686,7 @@ for n in "$@"; do
   case "$t/$n" in "#,
     user_areas!(),
     r#") ;; *) exit 67;; esac
+  aemu_rs "$t/$n" && exit 73
   if [ -e "./$n" ] || [ -L "./$n" ]; then printf '%s\000' "$n"; fi
 done"#
 );
@@ -5110,5 +5142,117 @@ exec("/bin/$name", @out) or die "exec: $!\n";
         let rm = PASTE_SCRIPT.find("rm -rf").expect("rm");
         assert!(ef < rm);
         assert_eq!(PASTE_SCRIPT.matches("rm -rf").count(), 1);
+    }
+
+    // ---- Fix round 1, I-1: root never changes shared storage ----
+
+    /// The root check of the device-side shared-storage guard.
+    const ROOT_CHECK: &str = r#"[ "$(id -u)" = 0 ]"#;
+    /// The guard's list of shared-storage places, as the device sees them.
+    const SHARED_LIST: &str = "/storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*";
+
+    /// `script` with `root` as a user area, run as if by root (the uid
+    /// check always true), with `<root>/shared` standing in for shared
+    /// storage.
+    fn as_root_with_shared(script: &str, root: &Path) -> String {
+        let script = with_area(script, root);
+        assert!(
+            script.contains(ROOT_CHECK),
+            "the root check is in the script"
+        );
+        assert!(
+            script.contains(SHARED_LIST),
+            "the shared list is in the script"
+        );
+        script
+            .replace(ROOT_CHECK, "true")
+            .replace(SHARED_LIST, &format!("{}/shared/*", root.display()))
+    }
+
+    /// A user area with `shared/0/a.txt`, `shared/0/Android/data/x` and
+    /// `app/sd` a link to `shared/0` (one an app could plant in its own
+    /// data), and an empty `tmp/`.
+    fn shared_layout() -> (tempfile::TempDir, std::path::PathBuf) {
+        let (t, root) = real_tmp();
+        std::fs::create_dir_all(root.join("shared/0/Android/data")).expect("shared");
+        std::fs::write(root.join("shared/0/a.txt"), "keep").expect("a");
+        std::fs::write(root.join("shared/0/Android/data/x"), "app").expect("x");
+        std::fs::create_dir_all(root.join("app")).expect("app");
+        std::fs::create_dir_all(root.join("tmp")).expect("tmp");
+        std::os::unix::fs::symlink(root.join("shared/0"), root.join("app/sd")).expect("link");
+        (t, root)
+    }
+
+    #[test]
+    fn root_changes_nothing_in_shared_storage_reached_through_a_link() {
+        let (_t, root) = shared_layout();
+        let script = as_root_with_shared(FS_SCRIPT, &root);
+        let sd = root.join("app/sd");
+        for (name, op, new) in [
+            ("a.txt", "delete", ""),
+            ("a.txt", "rename", "b.txt"),
+            ("n.txt", "newfile", ""),
+            ("dir", "mkdir", ""),
+        ] {
+            assert_eq!(
+                run(&script, &[s(&sd), name, op, new]).0,
+                Some(73),
+                "{op} {name}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared/0/a.txt")).expect("kept"),
+            "keep"
+        );
+        assert!(!root.join("shared/0/b.txt").exists());
+        assert!(!root.join("shared/0/n.txt").exists());
+        assert!(!root.join("shared/0/dir").exists());
+        // Android/data stays root's (bind-mounted app folders, by design).
+        let data = root.join("app/sd/Android/data");
+        assert_eq!(run(&script, &[s(&data), "x", "delete", ""]).0, Some(0));
+        assert!(!root.join("shared/0/Android/data/x").exists());
+        // Outside shared storage root works as before.
+        let tmp = root.join("tmp");
+        assert_eq!(run(&script, &[s(&tmp), "n", "newfile", ""]).0, Some(0));
+    }
+
+    #[test]
+    fn root_never_pastes_into_or_moves_out_of_shared_storage() {
+        let (_t, root) = shared_layout();
+        let script = as_root_with_shared(PASTE_SCRIPT, &root);
+        let (shared, tmp) = (root.join("shared/0"), root.join("tmp"));
+        // A Move out of shared storage removes nothing as root.
+        assert_eq!(
+            run(&script, &[s(&shared), "a.txt", s(&tmp), "move", "0"]).0,
+            Some(73)
+        );
+        assert!(root.join("shared/0/a.txt").exists());
+        assert!(!root.join("tmp/a.txt").exists());
+        // Into shared storage through a link in app data: nothing written.
+        std::fs::write(root.join("tmp/t.txt"), "t").expect("t");
+        let sd = root.join("app/sd");
+        assert_eq!(
+            run(&script, &[s(&tmp), "t.txt", s(&sd), "copy", "0"]).0,
+            Some(73)
+        );
+        assert!(!root.join("shared/0/t.txt").exists());
+        // The conflicts check of a paste into it refuses too.
+        let conflicts = as_root_with_shared(PASTE_CONFLICTS_SCRIPT, &root);
+        assert_eq!(run(&conflicts, &[s(&sd), "a.txt"]).0, Some(73));
+    }
+
+    #[tokio::test]
+    async fn the_shared_storage_refusal_is_its_own_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*\"'sh' '-c'\"*", "").exit(73)]);
+        let err = adb
+            .fs_op(S, &[], FsOp::NewFile("/data/local/tmp/l/x".into()))
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, AdbError::SharedStorageAsRoot), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "shared storage is changed only as the shell user, so nothing was changed"
+        );
     }
 }

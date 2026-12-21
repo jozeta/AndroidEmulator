@@ -26,7 +26,7 @@
 //! or a hash is read from it. Nothing here logs a path or content.
 #![deny(clippy::indexing_slicing)]
 
-use super::access::DataAccess;
+use super::access::{DataAccess, SHARED_AS_ROOT};
 use super::fileread::{
     BadFacts, EDIT_CAP, FACTS_OUTPUT_CAP, FACTS_TIMEOUT, FileFacts, error_line, facts_args,
     file_head_args, is_database_file, parse_facts,
@@ -50,7 +50,7 @@ pub const CHANGED_ON_DEVICE: &str = "This file changed on the device since you o
 /// The start of a staging folder's name (16 hex digits follow).
 pub const STAGING_PREFIX: &str = "aemu-edit-";
 /// Where staging folders are made for root and the shell user.
-const TMP_STAGING_ROOT: &str = "/data/local/tmp";
+pub(crate) const TMP_STAGING_ROOT: &str = "/data/local/tmp";
 /// The staging copy's name inside its folder.
 const STAGED_NAME: &str = "f";
 
@@ -112,11 +112,16 @@ sh -c "$3" sh "$1" "$4" "$5" "$6" < "$2""#;
 ///   (or, for an app, its cache group), unless the sticky bit is set; then
 ///   the file itself must belong to root or that owner (no one else can
 ///   then rename or remove it);
+/// - a resolved path in shared storage (outside `Android/data` and
+///   `Android/obb`) is never written as root: 82 (`aemu_adb::root_shared_fn`;
+///   the host refuses it first when the resolved path shows it);
 /// - the write runs as the parent's owner (`su <uid>`, keeping the working
 ///   folder and the staging copy root opened on its stdin), or as root
 ///   when root owns the parent, so a link leads only where the writer could
 ///   write anyway.
-pub(crate) const ROOT_WRITE_SCRIPT: &str = r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
+pub(crate) const ROOT_WRITE_SCRIPT: &str = concat!(
+    aemu_adb::root_shared_fn!(),
+    r#"[ -r "$2" ] || { printf '73 %s' "$4"; exit 0; }
 k=$4
 no() { printf '%s %s' "$1" "$k"; exit 0; }
 r=$(readlink -f -- "$1") || no 75
@@ -125,6 +130,7 @@ d=${1%/*}; [ -n "$d" ] || d=/
 n=./${1##*/}
 cd -P -- "$d" 2>/dev/null || no 75
 [ "$(pwd -P)" = "$d" ] || no 75
+aemu_rs "$d/${n#./}" && no 82
 s=$(stat -c '%u %g %a' -- .) || no 76
 o=${s%% *}; s=${s#* }; g=${s%% *}; m=${s#* }
 case $o in ''|*[!0-9]*|??????????*) no 76;; esac
@@ -147,7 +153,8 @@ if [ "$o" = 0 ]; then
 sh -c "$3" sh "$n" "$k" "$5" "$6" < "$2"
 else
 su "$o" sh -c "$3" sh "$n" "$k" "$5" "$6" < "$2"
-fi"#;
+fi"#
+);
 /// `$1` with its parent folder made canonical (`cd -P`, `pwd -P`) and its
 /// base name kept exactly as given, then the marker `$2`. The last name is
 /// never followed: a link there stays a link, so the facts step sees it and
@@ -176,9 +183,14 @@ done; printf %s "$2""#;
 /// The device-up sweep of the leftover staging folders in
 /// `/data/local/tmp`, by the same age rule as [`CACHE_SWEEP_SCRIPT`] (a
 /// sweep that failed runs again later, while other saves of the device may
-/// run); prints the marker `$1`.
+/// run), and of Upload's `aemu-upload-` folders after a day untouched (they
+/// are touched only at their handover, a push may run long, and the copy's
+/// limit is at most 12 hours; fix round 1, m-3); prints the marker `$1`.
 pub(crate) const SWEEP_SCRIPT: &str = r#"for d in /data/local/tmp/aemu-edit-*; do
 [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
+done
+for d in /data/local/tmp/aemu-upload-*; do
+[ -n "$(find "$d" -maxdepth 0 -mmin +1440 2>/dev/null)" ] && rm -rf -- "$d"
 done; printf %s "$1""#;
 
 /// A request to write `bytes` to `path` (see `ToolCommand::SaveFile`).
@@ -270,11 +282,16 @@ pub(crate) fn shared_storage(path: &str) -> bool {
         parts.as_slice(),
         ["sdcard", ..] | ["storage", ..] | ["mnt", "sdcard", ..] | ["mnt", "user", ..]
     );
-    let app_owned = parts.windows(2).any(|w| {
+    under && !app_owned(&parts)
+}
+
+/// Whether a path's `parts` pass through `Android/data` or `Android/obb`
+/// (any case): bind-mounted app folders on ext4, which stay root's.
+pub(crate) fn app_owned(parts: &[&str]) -> bool {
+    parts.windows(2).any(|w| {
         matches!(w, [a, b] if a.eq_ignore_ascii_case("android")
             && (b.eq_ignore_ascii_case("data") || b.eq_ignore_ascii_case("obb")))
-    });
-    under && !app_owned
+    })
 }
 
 /// Whether only root can save `path` (the viewer's disabled reason), by the
@@ -521,8 +538,16 @@ pub(crate) async fn save_on(
     // here (`/data/user/0` is a link), the base name as opened, so a link
     // there is still refused below. The answer and the backup keep the
     // path the user opened.
+    if let Some(why) = DataAccess::change_refusal(t, &req.path) {
+        return a.refused(why, "");
+    }
     let real = match access {
         DataAccess::Root => match resolve(t, &req.path).await {
+            // Root never writes shared storage: a link that leads there is
+            // refused before anything is read (the device checks again).
+            Ok(real) if shared_storage(&real) || super::access::media_backing(&real) => {
+                return a.refused(SHARED_AS_ROOT, "");
+            }
             Ok(real) => real,
             Err((next_step, details)) => return a.refused(next_step, details),
         },
@@ -861,6 +886,7 @@ async fn stage_and_write(
                 "",
             ));
         }
+        "82" => return Err(a.refused_boxed(SHARED_AS_ROOT, "")),
         "72" => {
             return Err(a.touched(uerr(
                 format!("Couldn't save {}", a.name),
@@ -2488,6 +2514,24 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert!(!leftover.exists());
     }
 
+    /// Fix round 1, m-3: an upload's staging folder (`aemu-upload-<hex>`)
+    /// is touched only at its handover, and a push may run long, so the
+    /// device-up sweep takes it only after a day untouched (a copy's limit
+    /// is at most 12 hours); the hour rule of a save's folder doesn't apply.
+    #[test]
+    fn the_device_up_sweep_gives_an_upload_s_staging_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let script = SWEEP_SCRIPT.replace(TMP_STAGING_ROOT, root.to_str().unwrap());
+        let pushing = stage_locally(&root, "aemu-upload-00000000000000a1");
+        age(&pushing, 5 * 60);
+        let leftover = stage_locally(&root, "aemu-upload-00000000000000b2");
+        age(&leftover, 25 * 60);
+        assert_eq!(sh_out(&script, &["MK"]), "MK");
+        assert!(pushing.exists(), "a five-hour push stays");
+        assert!(!leftover.exists(), "a day-old leftover goes");
+    }
+
     /// When `su 2000` can't drop to the shell user (the guard refuses, or
     /// su fails), the save of shared storage on a Research device stops
     /// before anything is written; it never runs as root instead.
@@ -2580,6 +2624,59 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
             let (_, touched) = failed(&r.update);
             assert!(!touched);
             assert_eq!(r.kinds, ["resolve"]);
+        }
+    }
+
+    /// Fix round 1, I-1: a root save whose path resolves into shared
+    /// storage (a link in app data to `/storage/emulated/0`) is refused
+    /// before anything is read or written, and the device's own refusal
+    /// (82, the backstop in `ROOT_WRITE_SCRIPT`) has its reason.
+    #[tokio::test]
+    async fn a_root_save_never_writes_shared_storage_through_a_link() {
+        for real in ["/storage/emulated/0/a.xml", "/data/media/0/a.xml"] {
+            let f = Fake {
+                resolved: Some(real.to_owned()),
+                ..Fake::default()
+            };
+            let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+            let (e, touched) = failed(&r.update);
+            assert!(!touched, "{real}");
+            assert_eq!(e.next_step, SHARED_AS_ROOT, "{real}");
+            assert_eq!(r.kinds, ["resolve"], "{real}");
+        }
+        let f = Fake {
+            write: "82",
+            ..Fake::default()
+        };
+        let r = run_save(f, request(NEW, true), DeviceKind::Research).await;
+        let (e, touched) = failed(&r.update);
+        assert!(!touched);
+        assert_eq!(e.next_step, SHARED_AS_ROOT);
+        assert!(ROOT_WRITE_SCRIPT.contains("aemu_rs"), "the device backstop");
+    }
+
+    /// Fix round 1, I-1: `/data/media/<n>/...` is shared storage's backing
+    /// folder; the shell user can't reach it, so a change there on a
+    /// Research device is refused with the way round, never run as root.
+    /// `Android/data` and `Android/obb` stay root's, as under `/sdcard`.
+    #[test]
+    fn data_media_is_shared_storage_s_backing_folder() {
+        for p in [
+            "/data/media/0/Download/a.txt",
+            "/data/media/10/x",
+            "/data/media/0/Android",
+        ] {
+            assert!(super::super::access::media_backing(p), "{p}");
+        }
+        for p in [
+            "/data/media/0",
+            "/data/media/obb/x",
+            "/data/media/0/Android/data/com.x/f",
+            "/data/media/0/android/OBB/com.x/f",
+            "/data/media/0/../x",
+            "/sdcard/x",
+        ] {
+            assert!(!super::super::access::media_backing(p), "{p}");
         }
     }
 

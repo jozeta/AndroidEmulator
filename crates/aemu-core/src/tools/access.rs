@@ -46,7 +46,44 @@ pub fn access_kind(root: bool, path: &str) -> AccessKind {
     }
 }
 
+/// Shown when a change on a Research device names shared storage's backing
+/// folder `/data/media/<n>/...`: the shell user can't reach it, and root
+/// never changes shared storage.
+pub(crate) const MEDIA_BACKING: &str = "On a Research device, shared storage is changed only as the shell user, who can't reach /data/media. Open the same folder under /storage/emulated or /sdcard and try again.";
+/// Shown when a change as root would reach shared storage (a link in app
+/// data or `/data/local/tmp` that leads there): refused on the host when the
+/// resolved path shows it, else by the device's own check (exit 73 of the
+/// file scripts, 82 of the root save).
+pub(crate) const SHARED_AS_ROOT: &str = "This path leads into shared storage (through a link), which is changed only as the shell user, so nothing was changed. Open it under /sdcard or /storage/emulated instead.";
+
+/// Whether `path` is below shared storage's backing folder
+/// `/data/media/<n>/` (a user number), outside `Android/data` and
+/// `Android/obb` (which stay root's, as under `/sdcard`; any case). A path
+/// with an empty, `.` or `..` part is not.
+pub(crate) fn media_backing(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return false;
+    }
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(parts.as_slice(), ["data", "media", n, _, ..] if number(n))
+        && !super::save::app_owned(&parts)
+}
+
 impl DataAccess {
+    /// Why `path` can't be changed on this target at all, if it can't: on a
+    /// device where adbd runs as root, shared storage's backing folder
+    /// `/data/media/<n>/...` ([`MEDIA_BACKING`]).
+    pub(crate) fn change_refusal(t: &Target, path: &str) -> Option<&'static str> {
+        (t.root && media_backing(path)).then_some(MEDIA_BACKING)
+    }
+
     /// The access that fits `path` on this target.
     pub(crate) fn for_path(t: &Target, path: &str) -> DataAccess {
         match access_kind(t.root, path) {

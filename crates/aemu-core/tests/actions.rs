@@ -254,7 +254,7 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
         AdbRule::ok("*aemu_upload*", "").then(r#"for a; do p=$m; m=$a; done; printf '%s:1' "$p""#),
         // On a Research device the item goes to a new staging folder
         // first (the shell user copies it into shared storage after).
-        AdbRule::ok("*mkdir*aemu-edit-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
+        AdbRule::ok("*mkdir*aemu-upload-*", "").then(r#"for a; do m=$a; done; printf %s "$m""#),
         AdbRule::ok("*\" push \"*", "").then("sleep 30"),
     ]);
     let id = h.running(DeviceKind::Research);
@@ -270,7 +270,7 @@ fn cancelling_a_push_removes_the_partial_file_on_the_device() {
     );
     wait_for_log(&h, " push ");
     assert!(
-        log_text(&h).contains("/data/local/tmp/aemu-edit-"),
+        log_text(&h).contains("/data/local/tmp/aemu-upload-"),
         "pushed to staging: {}",
         log_text(&h)
     );

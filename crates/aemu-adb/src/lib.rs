@@ -91,6 +91,11 @@ pub enum AdbError {
     /// The path is one the file browser never deletes or renames.
     #[error("that path is protected")]
     ProtectedPath,
+    /// A change as root would have reached shared storage (through a link,
+    /// or `/data/media`): it is changed only as the shell user, so the
+    /// device-side check refused it (exit 73) and nothing was changed.
+    #[error("shared storage is changed only as the shell user, so nothing was changed")]
+    SharedStorageAsRoot,
     /// A new file or folder name is not one plain name.
     #[error("invalid file name")]
     InvalidName,

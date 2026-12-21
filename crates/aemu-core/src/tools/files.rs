@@ -2,7 +2,7 @@
 //! saving that exports share. Everything saved from device data is readable
 //! by the owner only (unix), because it can contain an app's private data.
 
-use super::access::DataAccess;
+use super::access::{DataAccess, MEDIA_BACKING, SHARED_AS_ROOT};
 use super::untar::{self, UntarError};
 use super::{FileOpRequest, Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
@@ -700,10 +700,22 @@ pub(crate) async fn file_op_on(
         summary,
         verb,
     } = op_plan(req)?;
+    if let Some(why) = DataAccess::change_refusal(t, &at) {
+        return Err(uerr(
+            format!("Couldn't {verb} {}", name_for_text(&at)),
+            why,
+            "",
+        ));
+    }
     let prefix = DataAccess::for_change(t, &at).prefix();
     match t.adb.fs_op(&t.serial, &prefix, op).await {
         Ok(()) => Ok(vec![ToolUpdate::FileOpDone { parent, summary }]),
         Err(AdbError::ProtectedPath) => Err(outside_user_storage()),
+        Err(AdbError::SharedStorageAsRoot) => Err(uerr(
+            format!("Couldn't {verb} {}", name_for_text(&at)),
+            SHARED_AS_ROOT,
+            "",
+        )),
         Err(AdbError::InvalidName) => Err(bad_name()),
         Err(AdbError::InvalidPath) => Err(bad_path()),
         Err(AdbError::DeviceRefused { reason }) => Err(uerr(
@@ -729,6 +741,44 @@ const TWO_APPS: &str = "Copying between two apps' folders needs root";
 /// runs as one user.
 pub(crate) const SHARED_STORAGE_SPLIT: &str = "On a Research device, shared storage is changed only as the shell user and other folders as root, so Paste can't cross between them. Download the items and Upload them instead.";
 
+/// Why a paste is refused before the device is asked (see
+/// [`paste_precheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteRefusal {
+    Empty,
+    TooMany,
+    /// A touched path is outside the user areas.
+    Outside,
+    /// A touched path is in `/data/media/<n>` on a Research device.
+    MediaBacking,
+    /// Shared storage against a place changed as root (Research).
+    SharedSplit,
+    /// Two apps' private folders, or an app's and another place.
+    TwoApps,
+}
+
+impl PasteRefusal {
+    /// The plan's refusal text.
+    fn text(self) -> String {
+        match self {
+            PasteRefusal::Empty => "Nothing to paste".to_owned(),
+            PasteRefusal::TooMany => format!("Paste at most {MAX_PASTE_ITEMS} items at a time"),
+            PasteRefusal::Outside => OUTSIDE_STORAGE.to_owned(),
+            PasteRefusal::MediaBacking => MEDIA_BACKING.to_owned(),
+            PasteRefusal::SharedSplit => SHARED_STORAGE_SPLIT.to_owned(),
+            PasteRefusal::TwoApps => TWO_APPS.to_owned(),
+        }
+    }
+
+    /// The paste's error.
+    fn error(self) -> UserError {
+        match self {
+            PasteRefusal::Outside => outside_user_storage(),
+            other => uerr("Couldn't paste", other.text(), ""),
+        }
+    }
+}
+
 /// Why `error` of a paste's checks means "can't paste", in plain words; `None`
 /// when it is a real failure to report as one.
 fn paste_refusal(error: &AdbError) -> Option<String> {
@@ -740,6 +790,7 @@ fn paste_refusal(error: &AdbError) -> Option<String> {
     };
     match error {
         AdbError::ProtectedPath => Some("That folder is outside app and user storage".into()),
+        AdbError::SharedStorageAsRoot => Some(SHARED_AS_ROOT.into()),
         AdbError::InvalidName => Some("An item has a name that can't be used".into()),
         AdbError::InvalidPath => Some("That isn't a device path".into()),
         AdbError::DeviceRefused { reason } if reason.contains("Paste into another folder") => {
@@ -759,12 +810,12 @@ fn paste_refusal(error: &AdbError) -> Option<String> {
 /// On a Research device that is shared storage (the shell user) against
 /// any place changed as root: refused rather than run as root on either
 /// side.
-fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
+fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<PasteRefusal> {
     if items.is_empty() {
-        return Some("Nothing to paste".into());
+        return Some(PasteRefusal::Empty);
     }
     if items.len() > MAX_PASTE_ITEMS {
-        return Some(format!("Paste at most {MAX_PASTE_ITEMS} items at a time"));
+        return Some(PasteRefusal::TooMany);
     }
     // Fail closed: every path the paste touches is checked here, before
     // anything runs (never a partial paste of the items before a bad one):
@@ -779,7 +830,13 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
         })
         .collect();
     if touched.iter().any(|p| aemu_adb::protected_path(p)) {
-        return Some(OUTSIDE_STORAGE.to_owned());
+        return Some(PasteRefusal::Outside);
+    }
+    if touched
+        .iter()
+        .any(|p| DataAccess::change_refusal(t, p).is_some())
+    {
+        return Some(PasteRefusal::MediaBacking);
     }
     // One paste runs as one user: the destination's, which every touched
     // path must need too.
@@ -789,14 +846,11 @@ fn paste_precheck(t: &Target, items: &[String], dest: &str) -> Option<String> {
         .map(|p| DataAccess::for_change(t, p))
         .find(|a| *a != want)?;
     let shell_user = [&want, &split].contains(&&DataAccess::ShellUser);
-    Some(
-        if shell_user {
-            SHARED_STORAGE_SPLIT
-        } else {
-            TWO_APPS
-        }
-        .to_owned(),
-    )
+    Some(if shell_user {
+        PasteRefusal::SharedSplit
+    } else {
+        PasteRefusal::TwoApps
+    })
 }
 
 /// The refusal of a paste whose check the device couldn't answer.
@@ -841,8 +895,8 @@ pub(crate) async fn paste_plan_on(
         existing,
         refusal,
     };
-    if let Some(reason) = paste_precheck(t, &items, &dest) {
-        return plan(Vec::new(), Some(reason));
+    if let Some(refusal) = paste_precheck(t, &items, &dest) {
+        return plan(Vec::new(), Some(refusal.text()));
     }
     let prefix = DataAccess::for_change(t, &dest).prefix();
     match t
@@ -881,11 +935,8 @@ pub(crate) async fn paste_on(
     mode: PasteMode,
     replace: Vec<String>,
 ) -> Result<Vec<ToolUpdate>, UserError> {
-    if let Some(reason) = paste_precheck(t, &items, &dest) {
-        if reason == OUTSIDE_STORAGE {
-            return Err(outside_user_storage());
-        }
-        return Err(uerr("Couldn't paste", reason, ""));
+    if let Some(refusal) = paste_precheck(t, &items, &dest) {
+        return Err(refusal.error());
     }
     let prefix = DataAccess::for_change(t, &dest).prefix();
     let total = items.len();
@@ -936,10 +987,14 @@ pub(crate) async fn paste_on(
                 AdbError::DeviceRefused { reason } => reason.clone(),
                 other => other.to_string(),
             };
+            let why = match e {
+                AdbError::SharedStorageAsRoot => format!(" {SHARED_AS_ROOT}"),
+                _ => String::new(),
+            };
             uerr(
                 format!("Couldn't paste {}", name_for_text(item)),
                 format!(
-                    "{} of {total} items were pasted; the rest were not.",
+                    "{} of {total} items were pasted; the rest were not.{why}",
                     stop.done
                 ),
                 details,
@@ -1307,9 +1362,33 @@ pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
 /// as an empty file made under `set -C` (`O_EXCL`), so nothing that appears
 /// between the check and the push is ever replaced, and the file is known to
 /// be this upload's own. A folder's name is only checked (`adb push` into an
-/// existing folder would nest it). The answer is in-band, `<marker>:<n>` for
-/// the `n`th name or `<marker>:full`: the script always exits 0.
-const UPLOAD_NAME_SCRIPT: &str = r#"aemu_upload() { i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; f="$1/$n"; if [ ! -e "$f" ] && [ ! -L "$f" ]; then if [ "$5" = d ] || (set -C; : > "$f") 2>/dev/null; then printf '%s:%s' "$6" "$i"; return; fi; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#;
+/// existing folder would nest it). Run as root, it first resolves the folder
+/// (`cd -P`) and claims nothing when that is in shared storage (a link
+/// there from app data or `/data/local/tmp`; see
+/// `aemu_adb::root_shared_fn`), answering `<marker>:shared`. The answer is
+/// in-band, `<marker>:<n>` for the `n`th name, `<marker>:full` or
+/// `<marker>:shared`: the script always exits 0.
+const UPLOAD_NAME_SCRIPT: &str = concat!(
+    aemu_adb::root_shared_fn!(),
+    r#"aemu_upload() { r=$(cd -P -- "${1:-/}" 2>/dev/null && pwd -P) || r=; if aemu_rs "$r/$2"; then printf '%s:shared' "$6"; return; fi; i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; f="$1/$n"; if [ ! -e "$f" ] && [ ! -L "$f" ]; then if [ "$5" = d ] || (set -C; : > "$f") 2>/dev/null; then printf '%s:%s' "$6" "$i"; return; fi; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#
+);
+
+/// The script of [`upload_name_args`] (for tests that run it).
+#[cfg(test)]
+fn upload_name_script() -> &'static str {
+    UPLOAD_NAME_SCRIPT
+}
+
+/// What the name script answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadChoice {
+    /// The `n`th name is free (and, for a file, claimed).
+    Name(u32),
+    /// Every name up to [`UPLOAD_MAX_NAMES`] is taken.
+    Full,
+    /// Root would have written into shared storage: nothing claimed.
+    Shared,
+}
 
 /// The two parts of `name` around an upload's number, so that the script's
 /// `<stem> (<n>)<ext>` is [`candidate_spaced`]`(name, n)` for `n >= 2`.
@@ -1348,16 +1427,18 @@ fn upload_name_args<'a>(
 /// Which of an upload's names the script picked: `Ok(Some(n))`, or
 /// `Ok(None)` when every name was taken. Anything else (no marker, a number
 /// out of range) is `Err`: the device didn't run the script.
-fn read_upload_choice(out: &str, marker: &str) -> Result<Option<u32>, ()> {
+fn read_upload_choice(out: &str, marker: &str) -> Result<UploadChoice, ()> {
     let tail = out
         .rsplit_once(&format!("{marker}:"))
         .map(|(_, t)| t.trim())
         .ok_or(())?;
-    if tail == "full" {
-        return Ok(None);
+    match tail {
+        "full" => return Ok(UploadChoice::Full),
+        "shared" => return Ok(UploadChoice::Shared),
+        _ => {}
     }
     match tail.parse::<u32>() {
-        Ok(n) if (1..=UPLOAD_MAX_NAMES).contains(&n) => Ok(Some(n)),
+        Ok(n) if (1..=UPLOAD_MAX_NAMES).contains(&n) => Ok(UploadChoice::Name(n)),
         _ => Err(()),
     }
 }
@@ -1389,8 +1470,11 @@ async fn upload_name(
         .await
         .map_err(|e| failed(e.to_string()))?;
     match read_upload_choice(&out, &marker) {
-        Ok(Some(n)) => Ok(candidate_spaced(name, n)),
-        Ok(None) => Err(uerr(
+        Ok(UploadChoice::Name(n)) => Ok(candidate_spaced(name, n)),
+        Ok(UploadChoice::Shared) => {
+            Err(uerr(format!("Couldn't upload {name}"), SHARED_AS_ROOT, ""))
+        }
+        Ok(UploadChoice::Full) => Err(uerr(
             format!("Couldn't upload {name}"),
             format!(
                 "Every name from {name} to {} is taken in that folder, and Upload never replaces anything. Rename or remove one and try again.",
@@ -1457,7 +1541,11 @@ async fn push_on(
     let mut uploaded = Vec::with_capacity(local.len());
     for (p, name) in local.iter().zip(names) {
         let folder = p.is_dir();
-        let user = upload_user(t, &format!("{dir}/{name}"));
+        if let Some(why) = DataAccess::change_refusal(t, &format!("{dir}/{name}")) {
+            return Err(uerr(format!("Couldn't upload {name}"), why, ""));
+        }
+        let mode = upload_user(t, &format!("{dir}/{name}"));
+        let user = mode.access();
         // Not raced with a cancel: the claim must be known before anything
         // is removed.
         let chosen = upload_name(t, &user, dir, name, folder).await?;
@@ -1475,7 +1563,7 @@ async fn push_on(
             return Err(fail(String::new(), "That path is too long for the device."));
         }
         let copying = async {
-            if user == DataAccess::ShellUser {
+            if mode == UploadUser::ShellUser {
                 push_as_shell_user(t, p, &remote, folder).await
             } else {
                 t.adb.push(&t.serial, p, &remote).await
@@ -1543,24 +1631,82 @@ async fn remove_created(t: &Target, user: &DataAccess, remote: &str) -> Result<S
     t.adb.shell(&t.serial, &args).await
 }
 
-/// Who an upload to `path` runs as on the device: the shell user (behind
-/// `su 2000` and its uid guard) for shared storage on a Research device,
-/// where adbd runs as root ([`DataAccess::for_change`]); else adbd itself,
-/// as before (no prefix).
-fn upload_user(t: &Target, path: &str) -> DataAccess {
-    match DataAccess::for_change(t, path) {
-        DataAccess::ShellUser => DataAccess::ShellUser,
-        _ => DataAccess::Root,
+/// Who an upload runs as on the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadUser {
+    /// adbd itself, with no prefix (root on a Research device, the shell
+    /// user on a Play Store one), as before.
+    Adbd,
+    /// The shell user behind `su 2000` and its uid guard: shared storage on
+    /// a Research device, where adbd runs as root.
+    ShellUser,
+}
+
+impl UploadUser {
+    /// The device commands' access: `Root` stands for "no prefix" there.
+    fn access(self) -> DataAccess {
+        match self {
+            UploadUser::Adbd => DataAccess::Root,
+            UploadUser::ShellUser => DataAccess::ShellUser,
+        }
     }
 }
 
-/// The longest the shell user's copy into place may take (as long as an
-/// `adb push`).
-const UPLOAD_COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Who an upload to `path` runs as ([`DataAccess::for_change`]).
+fn upload_user(t: &Target, path: &str) -> UploadUser {
+    match DataAccess::for_change(t, path) {
+        DataAccess::ShellUser => UploadUser::ShellUser,
+        _ => UploadUser::Adbd,
+    }
+}
+
+/// The name of an upload's staging folder in `/data/local/tmp`, before its
+/// 16 hex digits: not a save's `aemu-edit-`, so the save sweeps' hour rule
+/// never takes it (the device-up sweep gives it a day, see
+/// `save::SWEEP_SCRIPT`): it is touched only at its handover, and a push may
+/// run long.
+pub(crate) const UPLOAD_STAGING_PREFIX: &str = "aemu-upload-";
+
+/// The longest the shell user's copy into place of `bytes` may take: 10
+/// minutes, plus a second per MiB (FUSE writes are far faster), at most 12
+/// hours (below the device-up sweep's day for an upload's staging folder).
+fn upload_copy_limit(bytes: u64) -> Duration {
+    const BASE: u64 = 600;
+    const MOST: u64 = 12 * 3600;
+    Duration::from_secs(BASE.saturating_add(bytes / (1024 * 1024)).min(MOST))
+}
+
+/// The bytes of the local file or folder `p` (links not followed; what
+/// can't be read counts as nothing).
+fn local_size(p: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return if meta.is_file() { meta.len() } else { 0 };
+    }
+    let mut total = 0u64;
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => {
+                    total = total.saturating_add(e.metadata().map_or(0, |m| m.len()));
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
 
 /// Uploads `local` to `remote` (its claimed free name) as the shell user
 /// from a root adbd. `adb push` can't drop privileges, so: a new owner-only
-/// staging folder `aemu-edit-<16 hex>` is made in `/data/local/tmp` (as
+/// staging folder `aemu-upload-<16 hex>` is made in `/data/local/tmp` (as
 /// root; apps can't reach it), the item is pushed into it, the folder is
 /// handed to the shell user ([`UPLOAD_HANDOVER_SCRIPT`], links never
 /// followed), and the shell user copies it into place
@@ -1575,12 +1721,16 @@ async fn push_as_shell_user(
     remote: &str,
     folder: bool,
 ) -> Result<(), AdbError> {
-    use super::save::{MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, Staging, Step, staging_dir};
+    use super::save::{MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, Staging, Step};
     let refused = |what: &str, s: Step| AdbError::DeviceRefused {
         reason: format!("{what}: {}", super::save::step_error(s)),
     };
     let root = DataAccess::Root;
-    let (dir, _) = staging_dir(&root);
+    let dir = format!(
+        "{}/{UPLOAD_STAGING_PREFIX}{}",
+        super::save::TMP_STAGING_ROOT,
+        fresh_marker()
+    );
     // Armed before the folder is made: a lost answer still removes it.
     let staging = Staging::new(t, &root, &dir);
     let marker = fresh_marker();
@@ -1616,7 +1766,7 @@ async fn push_as_shell_user(
         &words,
         &marker,
         SMALL_OUTPUT_CAP,
-        UPLOAD_COPY_TIMEOUT,
+        upload_copy_limit(local_size(local)),
     )
     .await;
     staging.remove().await;
@@ -1674,7 +1824,11 @@ mod tests {
             let args = upload_name_args(d, name, false, "MK", "99");
             let out = run_local(&args, dir.path());
             let out = String::from_utf8(out.stdout).unwrap();
-            assert_eq!(read_upload_choice(&out, "MK"), Ok(Some(2)), "{name}: {out}");
+            assert_eq!(
+                read_upload_choice(&out, "MK"),
+                Ok(UploadChoice::Name(2)),
+                "{name}: {out}"
+            );
             let made = dir.path().join(candidate_spaced(name, 2));
             assert_eq!(std::fs::read(&made).unwrap(), b"", "{name}: claimed");
             assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"old");
@@ -1682,14 +1836,14 @@ mod tests {
         std::fs::create_dir(dir.path().join("f.d")).unwrap();
         let args = upload_name_args(d, "f.d", true, "MK", "99");
         let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
-        assert_eq!(read_upload_choice(&out, "MK"), Ok(Some(2)));
+        assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Name(2)));
         assert!(
             !dir.path().join("f (2).d").exists(),
             "a folder is only checked"
         );
         let args = upload_name_args(d, "a.txt", false, "MK", "2");
         let out = String::from_utf8(run_local(&args, dir.path()).stdout).unwrap();
-        assert_eq!(read_upload_choice(&out, "MK"), Ok(None));
+        assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Full));
         assert_eq!(read_upload_choice("oops", "MK"), Err(()));
         assert_eq!(read_upload_choice("MK:100", "MK"), Err(()));
     }
@@ -2014,6 +2168,140 @@ mod tests {
             }
         }
 
+        /// Fix round 1, I-1: on a Research device, `/data/media/<n>/...` is
+        /// refused with the way round for every change (the shell user
+        /// can't reach it; root never changes shared storage), before the
+        /// device is asked. Its `Android/data` stays root's.
+        #[tokio::test]
+        async fn data_media_changes_are_refused_with_the_way_round() {
+            let dir = "/data/media/0/Download";
+            for req in ops(dir) {
+                let tmp = tempfile::tempdir().unwrap();
+                let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+                let e = file_op_on(&t, req.clone()).await.expect_err("refused");
+                assert_eq!(e.next_step, MEDIA_BACKING, "{req:?}");
+                assert!(calls(&log).is_empty(), "{req:?}");
+            }
+            for (items, dest) in [
+                (vec![format!("{dir}/a")], "/data/local/tmp"),
+                (vec!["/data/local/tmp/a".to_owned()], dir),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+                let plan = paste_plan_on(&t, items.clone(), dest.into(), PasteMode::Move).await;
+                let ToolUpdate::PastePlan {
+                    refusal: Some(reason),
+                    ..
+                } = plan
+                else {
+                    panic!("refused: {plan:?}");
+                };
+                assert_eq!(reason, MEDIA_BACKING);
+                let e = paste_on(&t, items, dest.into(), PasteMode::Move, vec![])
+                    .await
+                    .expect_err("refused");
+                assert_eq!(e.next_step, MEDIA_BACKING);
+                assert!(calls(&log).is_empty());
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let local = tmp.path().join("up.txt");
+            std::fs::write(&local, "x").unwrap();
+            let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+            let e = push_on(&t, &[local], &["up.txt".to_owned()], dir)
+                .await
+                .expect_err("refused");
+            assert_eq!(e.next_step, MEDIA_BACKING);
+            assert!(calls(&log).is_empty());
+            // Android/data under it stays root's, as under /sdcard.
+            let tmp = tempfile::tempdir().unwrap();
+            let (t, log) = target_with(tmp.path(), &[], DeviceKind::Research);
+            let req = FileOpRequest::Delete("/data/media/0/Android/data/com.x/f".into());
+            file_op_on(&t, req).await.expect("done");
+            assert!(!calls(&log)[0].contains(SU));
+        }
+
+        /// Fix round 1, I-1: a change the device refused because root would
+        /// have reached shared storage (exit 73: a link in app data or
+        /// `/data/local/tmp`) says so.
+        #[tokio::test]
+        async fn the_device_s_shared_storage_refusal_is_said() {
+            let tmp = tempfile::tempdir().unwrap();
+            let rules = [AdbRule::ok("*\"'sh' '-c'\"*", "").exit(73)];
+            let (t, _) = target_with(tmp.path(), &rules, DeviceKind::Research);
+            let req = FileOpRequest::Delete("/data/data/com.x/files/sd/a".into());
+            let e = file_op_on(&t, req).await.expect_err("refused");
+            assert_eq!(e.next_step, SHARED_AS_ROOT);
+            let tmp = tempfile::tempdir().unwrap();
+            let rules = [AdbRule::ok("*\"'sh' '-c'\"*", "").exit(73)];
+            let (t, _) = target_with(tmp.path(), &rules, DeviceKind::Research);
+            let e = paste_on(
+                &t,
+                vec!["/data/data/com.x/files/sd/a".into()],
+                "/data/local/tmp".into(),
+                PasteMode::Move,
+                vec![],
+            )
+            .await
+            .expect_err("refused");
+            assert!(e.next_step.contains(SHARED_AS_ROOT), "{e:?}");
+        }
+
+        /// Fix round 1, I-1: an upload as root into a folder that is a link
+        /// into shared storage claims nothing and pushes nothing: the name
+        /// script, run as root, answers `shared`.
+        #[test]
+        fn the_upload_claim_as_root_refuses_a_folder_in_shared_storage() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("shared/0")).unwrap();
+            std::fs::create_dir_all(root.join("app")).unwrap();
+            std::os::unix::fs::symlink(root.join("shared/0"), root.join("app/sd")).unwrap();
+            let script = upload_name_script()
+                .replace(r#"[ "$(id -u)" = 0 ]"#, "true")
+                .replace(
+                    "/storage/*|/sdcard|/sdcard/*|/data/media/*|/mnt/*",
+                    &format!("{}/shared/*", root.display()),
+                );
+            assert_ne!(script, upload_name_script(), "the guard is in the script");
+            let sd = root.join("app/sd");
+            let args = upload_name_args(sd.to_str().unwrap(), "a.txt", false, "MK", "99");
+            let mut args: Vec<&str> = args;
+            args[2] = &script;
+            let out = run_local(&args, &root);
+            let out = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Shared));
+            assert!(!root.join("shared/0/a.txt").exists(), "nothing claimed");
+            // Elsewhere the name is claimed as before.
+            let app = root.join("app");
+            let args = upload_name_args(app.to_str().unwrap(), "a.txt", false, "MK", "99");
+            let mut args: Vec<&str> = args;
+            args[2] = &script;
+            let out = String::from_utf8(run_local(&args, &root).stdout).unwrap();
+            assert_eq!(read_upload_choice(&out, "MK"), Ok(UploadChoice::Name(1)));
+        }
+
+        /// Fix round 1, m-3: the shell user's copy into place has a limit
+        /// that grows with the item's size (10 minutes, plus a second per
+        /// MiB, at most 12 hours: below the day after which the device-up
+        /// sweep takes an upload's staging folder).
+        #[test]
+        fn the_copy_into_place_has_a_limit_that_grows_with_the_size() {
+            const MIB: u64 = 1024 * 1024;
+            assert_eq!(upload_copy_limit(0), Duration::from_secs(600));
+            assert_eq!(upload_copy_limit(5 * MIB), Duration::from_secs(605));
+            assert_eq!(
+                upload_copy_limit(4096 * MIB),
+                Duration::from_secs(600 + 4096)
+            );
+            assert_eq!(upload_copy_limit(u64::MAX), Duration::from_secs(12 * 3600));
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join("d/e")).unwrap();
+            std::fs::write(tmp.path().join("d/a"), vec![0u8; 1000]).unwrap();
+            std::fs::write(tmp.path().join("d/e/b"), vec![0u8; 24]).unwrap();
+            assert_eq!(local_size(&tmp.path().join("d")), 1024);
+            assert_eq!(local_size(&tmp.path().join("d/a")), 1000);
+        }
+
         /// The fake device for an upload: the name claim answers its first
         /// name (`<marker>:1`), every marked step its marker.
         fn upload_rules() -> Vec<AdbRule> {
@@ -2054,7 +2342,7 @@ mod tests {
             let push = c.iter().position(|x| x.contains(" push ")).expect("push");
             assert!(claim < push);
             assert!(
-                c[push].contains("/data/local/tmp/aemu-edit-"),
+                c[push].contains("/data/local/tmp/aemu-upload-"),
                 "staged, never pushed into shared storage: {}",
                 c[push]
             );
@@ -2067,7 +2355,7 @@ mod tests {
             assert!(c[fill].contains(SU), "the copy: {}", c[fill]);
             assert!(c[fill].contains("'/sdcard/Download/a.txt'"), "{}", c[fill]);
             let rm = c.iter().rposition(|x| x.contains("rm -rf")).expect("rm");
-            assert!(fill < rm && c[rm].contains("aemu-edit-"), "{c:?}");
+            assert!(fill < rm && c[rm].contains("aemu-upload-"), "{c:?}");
             // Every call into shared storage went through su.
             for x in c.iter().filter(|x| x.contains("/sdcard")) {
                 assert!(x.contains(SU) || x.contains("'ls'"), "{x}");

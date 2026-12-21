@@ -753,6 +753,7 @@ fn untouched_reason(code: &str, verb: &str) -> Option<String> {
         "78" => format!(
             "The app was running when the database was to be written, so nothing was written. Close it and {verb} again."
         ),
+        "82" => super::access::SHARED_AS_ROOT.to_owned(),
         "79" => "The database's -wal, -shm or -journal isn't a regular file, so it can't be removed; nothing was changed.".to_owned(),
         _ => return None,
     })
