@@ -1289,6 +1289,7 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
     let utf8 = c.utf8;
     let mut copy = None;
     let mut save = false;
+    let mut set_raw = None;
     ui.horizontal_wrapped(|ui| {
         for form in [CopyAs::Text, CopyAs::Hex, CopyAs::Base64] {
             let ok = copy_allowed(&value, form, utf8).is_ok();
@@ -1304,8 +1305,10 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
             .clicked();
         if c.json().is_some() {
             let mut raw = c.raw;
+            // Applied once the value is back below: the view is rebuilt
+            // from it.
             if ui.checkbox(&mut raw, "Raw").changed() {
-                c.set_raw(raw);
+                set_raw = Some(raw);
             }
         }
     });
@@ -1334,6 +1337,9 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
         ));
     }
     c.value = Some(value);
+    if let Some(raw) = set_raw {
+        c.set_raw(raw);
+    }
     if save {
         db.save_cell_to_file();
     }

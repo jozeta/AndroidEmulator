@@ -1919,3 +1919,22 @@ fn switching_tabs_forgets_the_rows_chosen() {
     db.set_tab(DbTab::Rows);
     assert!(db.nav.selection().is_empty());
 }
+
+// ---- Fix round 2 ----
+
+#[test]
+fn clicking_raw_shows_the_stored_text_then_the_indented_text() {
+    let ctx = Context::default();
+    let (_dir, mut db) = opened();
+    db.select_cell(0, 2);
+    db.fake_cell_value(FullValue::Text(br#"{"a":[1,2]}"#.to_vec()));
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(r#""a": ["#), "indented at first: {text}");
+    click_text(&ctx, &mut db, "Raw");
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(r#"{"a":[1,2]}"#), "raw after a click: {text}");
+    click_text(&ctx, &mut db, "Raw");
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(r#""a": ["#), "indented again: {text}");
+    assert!(!text.contains(r#"{"a":[1,2]}"#), "{text}");
+}
