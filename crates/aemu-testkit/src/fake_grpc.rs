@@ -3,8 +3,10 @@
 
 use aemu_emulator::pb;
 use aemu_emulator::pb::emulator_controller_server::{EmulatorController, EmulatorControllerServer};
+use aemu_emulator::pb::physical_model_value::{PhysicalType, State as ModelState};
 use aemu_emulator::pb::snapshot_service_server::{SnapshotService, SnapshotServiceServer};
 use futures::{Stream, StreamExt};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
@@ -12,10 +14,14 @@ use tonic::{Request, Response, Status};
 
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
+/// Physical model targets (`PhysicalType` as i32) to their status
+/// (`State` as i32) and values.
+pub type PhysicalModels = HashMap<i32, (i32, Vec<f32>)>;
+
 /// Smallest valid PNG header; the client only checks the signature.
 pub const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Fake {
     pub log: Arc<Mutex<Vec<String>>>,
     pub snapshots: Arc<Mutex<Vec<String>>>,
@@ -41,6 +47,53 @@ pub struct Fake {
     pub drop_clipboard_sets: Arc<std::sync::atomic::AtomicBool>,
     /// When set, clipboard calls fail with a transient error (Unavailable).
     pub transient_clipboard_error: Arc<std::sync::atomic::AtomicBool>,
+    /// The `PhoneResponse` code `sendSms`, `sendPhone` and `setPhoneNumber`
+    /// answer (default OK).
+    pub phone_response: Arc<Mutex<i32>>,
+    /// The battery: set by `setBattery`, read by `getBattery`.
+    pub battery: Arc<Mutex<pb::BatteryState>>,
+    /// Physical model targets (`PhysicalType` as i32) to their status and
+    /// values: set by `setPhysicalModel`, read by `getPhysicalModel`; a
+    /// target that isn't here answers `NO_SERVICE`. Seeded with ROTATION,
+    /// whose z angle stays in [`Fake::rotation_z`].
+    pub physical: Arc<Mutex<PhysicalModels>>,
+    /// The last fix `setGps` received, read by `getGps`.
+    pub gps: Arc<Mutex<Option<pb::GpsState>>>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        let rotation = (
+            PhysicalType::Rotation as i32,
+            (ModelState::Ok as i32, vec![0.0, 0.0, 0.0]),
+        );
+        Fake {
+            log: Arc::default(),
+            snapshots: Arc::default(),
+            oversize: Arc::default(),
+            hold_streams: Arc::default(),
+            touch_delay_ms: Arc::default(),
+            wheel_delay_ms: Arc::default(),
+            fail_physical_model: Arc::default(),
+            rotation_z: Arc::default(),
+            clipboard: Arc::default(),
+            fail_clipboard: Arc::default(),
+            drop_clipboard_sets: Arc::default(),
+            transient_clipboard_error: Arc::default(),
+            phone_response: Arc::new(Mutex::new(pb::phone_response::Response::Ok as i32)),
+            // What a fresh emulator reports: on AC, full and healthy.
+            battery: Arc::new(Mutex::new(pb::BatteryState {
+                has_battery: true,
+                is_present: true,
+                charger: pb::battery_state::BatteryCharger::Ac as i32,
+                charge_level: 100,
+                health: pb::battery_state::BatteryHealth::Good as i32,
+                status: pb::battery_state::BatteryStatus::Charging as i32,
+            })),
+            physical: Arc::new(Mutex::new(HashMap::from([rotation]))),
+            gps: Arc::default(),
+        }
+    }
 }
 
 impl Fake {
@@ -52,6 +105,11 @@ impl Fake {
 
     pub fn calls(&self) -> Vec<String> {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    fn phone_reply(&self) -> Result<Response<pb::PhoneResponse>, Status> {
+        let response = self.phone_response.lock().map(|r| *r).unwrap_or_default();
+        Ok(Response::new(pb::PhoneResponse { response }))
     }
 }
 
@@ -191,10 +249,13 @@ impl EmulatorController for Fake {
         {
             return Err(Status::unavailable("sensor busy"));
         }
-        if m.target == pb::physical_model_value::PhysicalType::Rotation as i32
+        if m.target == PhysicalType::Rotation as i32
             && let (Some(z), Ok(mut at)) = (data.get(2), self.rotation_z.lock())
         {
             *at = *z;
+        }
+        if let Ok(mut p) = self.physical.lock() {
+            p.insert(m.target, (ModelState::Ok as i32, data));
         }
         Ok(Response::new(()))
     }
@@ -237,16 +298,28 @@ impl EmulatorController for Fake {
     ) -> Result<Response<pb::PhysicalModelValue>, Status> {
         let target = r.into_inner().target;
         self.record(format!("get_physical_model target={target}"));
-        if target != pb::physical_model_value::PhysicalType::Rotation as i32 {
-            return Err(Status::unimplemented("only ROTATION is faked"));
+        let known = self
+            .physical
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&target).cloned());
+        let Some((status, mut data)) = known else {
+            return Ok(Response::new(pb::PhysicalModelValue {
+                target,
+                status: ModelState::NoService as i32,
+                value: None,
+            }));
+        };
+        // ROTATION's z angle lives in `rotation_z`, which tests set directly.
+        if target == PhysicalType::Rotation as i32
+            && let (Some(at), Ok(z)) = (data.get_mut(2), self.rotation_z.lock())
+        {
+            *at = *z;
         }
-        let z = self.rotation_z.lock().map(|z| *z).unwrap_or_default();
         Ok(Response::new(pb::PhysicalModelValue {
             target,
-            status: pb::physical_model_value::State::Ok as i32,
-            value: Some(pb::ParameterValue {
-                data: vec![0.0, 0.0, z],
-            }),
+            status,
+            value: Some(pb::ParameterValue { data }),
         }))
     }
 
@@ -320,47 +393,62 @@ impl EmulatorController for Fake {
 
     async fn set_battery(
         &self,
-        _request: tonic::Request<pb::BatteryState>,
+        request: tonic::Request<pb::BatteryState>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let b = request.into_inner();
+        self.record(format!(
+            "set_battery has={} present={} charger={} level={} health={} status={}",
+            b.has_battery, b.is_present, b.charger, b.charge_level, b.health, b.status
+        ));
+        if let Ok(mut at) = self.battery.lock() {
+            *at = b;
+        }
+        Ok(Response::new(()))
     }
 
     async fn get_battery(
         &self,
         _request: tonic::Request<()>,
     ) -> Result<tonic::Response<pb::BatteryState>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        self.record("get_battery".to_string());
+        let b = self.battery.lock().map(|b| *b).unwrap_or_default();
+        Ok(Response::new(b))
     }
 
     async fn set_gps(
         &self,
-        _request: tonic::Request<pb::GpsState>,
+        request: tonic::Request<pb::GpsState>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let g = request.into_inner();
+        self.record(format!(
+            "set_gps lat={} lon={} alt={} speed={} bearing={} sats={} passive={}",
+            g.latitude, g.longitude, g.altitude, g.speed, g.bearing, g.satellites, g.passive_update
+        ));
+        if let Ok(mut at) = self.gps.lock() {
+            *at = Some(g);
+        }
+        Ok(Response::new(()))
     }
 
     async fn get_gps(
         &self,
         _request: tonic::Request<()>,
     ) -> Result<tonic::Response<pb::GpsState>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        self.record("get_gps".to_string());
+        let g = self.gps.lock().ok().and_then(|g| *g).unwrap_or_default();
+        Ok(Response::new(g))
     }
 
     async fn send_fingerprint(
         &self,
-        _request: tonic::Request<pb::Fingerprint>,
+        request: tonic::Request<pb::Fingerprint>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let f = request.into_inner();
+        self.record(format!(
+            "send_fingerprint touching={} id={}",
+            f.is_touching, f.touch_id
+        ));
+        Ok(Response::new(()))
     }
 
     async fn send_mouse(
@@ -403,29 +491,39 @@ impl EmulatorController for Fake {
 
     async fn send_phone(
         &self,
-        _request: tonic::Request<pb::PhoneCall>,
+        request: tonic::Request<pb::PhoneCall>,
     ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let p = request.into_inner();
+        // Numbers are user data: only their length is recorded.
+        self.record(format!(
+            "send_phone op={} number_len={}",
+            p.operation,
+            p.number.len()
+        ));
+        self.phone_reply()
     }
 
     async fn send_sms(
         &self,
-        _request: tonic::Request<pb::SmsMessage>,
+        request: tonic::Request<pb::SmsMessage>,
     ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let m = request.into_inner();
+        // The sender and the text are user data: only their lengths are recorded.
+        self.record(format!(
+            "send_sms sender_len={} text_len={}",
+            m.src_address.len(),
+            m.text.len()
+        ));
+        self.phone_reply()
     }
 
     async fn set_phone_number(
         &self,
-        _request: tonic::Request<pb::PhoneNumber>,
+        request: tonic::Request<pb::PhoneNumber>,
     ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let n = request.into_inner();
+        self.record(format!("set_phone_number len={}", n.number.len()));
+        self.phone_reply()
     }
 
     async fn stream_audio(
@@ -520,11 +618,10 @@ impl EmulatorController for Fake {
 
     async fn set_posture(
         &self,
-        _request: tonic::Request<pb::Posture>,
+        request: tonic::Request<pb::Posture>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        self.record(format!("set_posture value={}", request.get_ref().value));
+        Ok(Response::new(()))
     }
 
     async fn get_brightness(

@@ -8,9 +8,11 @@ pub mod grpc;
 pub mod input;
 pub mod launch;
 pub mod log;
+pub mod netcmd;
 pub mod ports;
 pub mod process;
 pub mod secret;
+pub mod sim;
 
 /// Generated protobuf and gRPC types (client; plus server with the `test-fakes` feature).
 #[doc(hidden)]
@@ -35,7 +37,12 @@ pub mod pb {
 pub use console::{ConsoleClient, ConsoleCommand, bare_name_required, console_token_path};
 pub use grpc::{EmulatorClient, Frame, MAX_CLIPBOARD_GET, MAX_CLIPBOARD_SET};
 pub use input::{KeyPress, Orientation, map_view_to_device};
+pub use netcmd::{DelayPreset, GsmState, NetDelay, NetSpeed, SpeedPreset};
 pub use secret::Secret;
+pub use sim::{
+    BatteryHealth, BatteryState, BatteryStatus, Charger, GpsFix, PhoneOp, PhoneResult, Posture,
+    SensorTarget,
+};
 
 pub use discovery::{DiscoveryInfo, discovery_dirs, parse_discovery, pid_alive, scan_running};
 pub use launch::{LaunchOptions, emulator_env};

@@ -2,7 +2,8 @@
 //! command lines it receives and acts on `screenrecord` like the emulator
 //! (the recording file is written when the recording stops) and on
 //! `network capture` (the pcap header is written at the start, one packet
-//! at the stop).
+//! at the stop). `network` and `gsm` lines are recorded and answered OK;
+//! `network status` gets [`FAKE_NETWORK_STATUS`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,6 +29,15 @@ pub const FAKE_PCAP_RECORD: [u8; 30] = [
 /// What emulator 37.x answers a start with a path (after `KO: <file> `).
 pub const BARE_FILENAME_KO: &str = "must be a bare filename (written under the AVD content \
 directory); path separators and '..' are not allowed";
+
+/// What the fake answers `network status` (in the emulator's layout); every
+/// other `network speed|delay` and `gsm` line is recorded and answered OK.
+pub const FAKE_NETWORK_STATUS: &str = "Current network status:\r\n\
+\x20 download speed:   14400 bits/s (1.8 KB/s)\r\n\
+\x20 upload speed:     14400 bits/s (1.8 KB/s)\r\n\
+\x20 minimum latency:  150 ms\r\n\
+\x20 maximum latency:  550 ms\r\n\
+OK\r\n";
 
 const BANNER: &[u8] = b"Android Console: Authentication required\r\n\
 Android Console: type 'auth <auth_token>' to authenticate\r\n\
@@ -103,6 +113,9 @@ impl FakeConsole {
     fn reply(&self, line: &str) -> Vec<u8> {
         if let Ok(mut l) = self.log.lock() {
             l.push(line.to_string());
+        }
+        if line == "network status" {
+            return FAKE_NETWORK_STATUS.as_bytes().to_vec();
         }
         self.answer(line)
             .map(|()| b"OK\r\n".to_vec())

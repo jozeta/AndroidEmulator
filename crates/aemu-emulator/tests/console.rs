@@ -157,6 +157,47 @@ async fn console_token_from_home_file_and_missing_file() {
 }
 
 #[tokio::test]
+async fn fake_console_records_network_lines() {
+    use aemu_emulator::{DelayPreset, GsmState, NetDelay, NetSpeed, SpeedPreset};
+    let (port, fake, _task) = aemu_testkit::fake_console::start("ctok").await;
+    let mut c = ConsoleClient::connect(port, "ctok").await.unwrap();
+    for cmd in [
+        ConsoleCommand::NetworkSpeed(NetSpeed::Preset(SpeedPreset::Edge)),
+        ConsoleCommand::NetworkSpeed(NetSpeed::UpDown { up: 64, down: 512 }),
+        ConsoleCommand::NetworkDelay(NetDelay::Preset(DelayPreset::Umts)),
+        ConsoleCommand::NetworkDelay(NetDelay::MinMax { min: 40, max: 100 }),
+        ConsoleCommand::GsmData(GsmState::Off),
+        ConsoleCommand::GsmVoice(GsmState::Roaming),
+        ConsoleCommand::GsmSignal { rssi: 10, ber: 2 },
+        ConsoleCommand::GsmSignalProfile(3),
+    ] {
+        c.command(&cmd).await.unwrap();
+    }
+    let status = c.command(&ConsoleCommand::NetworkStatus).await.unwrap();
+    assert!(status.contains("download speed"), "{status}");
+    // A refused value never reaches the console.
+    assert!(
+        c.command(&ConsoleCommand::GsmSignalProfile(9))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fake.commands(),
+        vec![
+            "network speed edge",
+            "network speed 64:512",
+            "network delay umts",
+            "network delay 40:100",
+            "gsm data off",
+            "gsm voice roaming",
+            "gsm signal 10 2",
+            "gsm signal-profile 3",
+            "network status",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn console_connect_refused_is_an_error() {
     // Port 1 on loopback is not listening.
     let r = ConsoleClient::connect(1, "t").await;

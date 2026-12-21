@@ -10,6 +10,7 @@ use crate::pb;
 use crate::pb::emulator_controller_client::EmulatorControllerClient;
 use crate::pb::snapshot_service_client::SnapshotServiceClient;
 use crate::secret::Secret;
+use crate::sim::{self, BatteryState, GpsFix, PhoneOp, PhoneResult, Posture, SensorTarget};
 use futures::{Stream, StreamExt};
 use std::future::Future;
 use std::time::Duration;
@@ -352,6 +353,123 @@ impl EmulatorClient {
             .filter(|z| z.is_finite())
             .ok_or_else(|| EmuError::Grpc("the rotation sensor sent no angle".into()))?;
         Ok(Orientation::from_z_degrees(z))
+    }
+
+    /// Sets the device's location (`setGps`): 8 satellites, never a passive
+    /// update. The fix is checked first.
+    pub async fn set_gps(&self, fix: &GpsFix) -> Result<(), EmuError> {
+        fix.check()?;
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_gps(fix.to_pb())).await?;
+        Ok(())
+    }
+
+    /// Delivers an incoming SMS from `sender`.
+    pub async fn send_sms(&self, sender: &str, text: &str) -> Result<PhoneResult, EmuError> {
+        sim::check_sms(sender, text)?;
+        let msg = pb::SmsMessage {
+            src_address: sender.to_string(),
+            text: text.to_string(),
+        };
+        let mut c = self.controller.clone();
+        let r = call(CALL_TIMEOUT, c.send_sms(msg)).await?.into_inner();
+        Ok(PhoneResult::from_pb(r.response))
+    }
+
+    /// A phone call action for `number`.
+    pub async fn send_phone(&self, op: PhoneOp, number: &str) -> Result<PhoneResult, EmuError> {
+        sim::check_phone_number(number)?;
+        let msg = pb::PhoneCall {
+            operation: op.to_pb() as i32,
+            number: number.to_string(),
+        };
+        let mut c = self.controller.clone();
+        let r = call(CALL_TIMEOUT, c.send_phone(msg)).await?.into_inner();
+        Ok(PhoneResult::from_pb(r.response))
+    }
+
+    /// Sets the device's own phone number.
+    pub async fn set_phone_number(&self, number: &str) -> Result<PhoneResult, EmuError> {
+        sim::check_phone_number(number)?;
+        let msg = pb::PhoneNumber {
+            number: number.to_string(),
+        };
+        let mut c = self.controller.clone();
+        let r = call(CALL_TIMEOUT, c.set_phone_number(msg))
+            .await?
+            .into_inner();
+        Ok(PhoneResult::from_pb(r.response))
+    }
+
+    /// Puts finger `id` (1 to 10) on the sensor, or lifts it.
+    pub async fn send_fingerprint(&self, touching: bool, id: u8) -> Result<(), EmuError> {
+        sim::check_finger(id)?;
+        let msg = pb::Fingerprint {
+            is_touching: touching,
+            touch_id: i32::from(id),
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.send_fingerprint(msg)).await?;
+        Ok(())
+    }
+
+    /// The emulated battery's state.
+    pub async fn get_battery(&self) -> Result<BatteryState, EmuError> {
+        let mut c = self.controller.clone();
+        let b = call(CALL_TIMEOUT, c.get_battery(())).await?.into_inner();
+        BatteryState::from_pb(&b)
+    }
+
+    /// Sets the whole battery state at once.
+    pub async fn set_battery(&self, s: &BatteryState) -> Result<(), EmuError> {
+        let msg = s.to_pb()?;
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_battery(msg)).await?;
+        Ok(())
+    }
+
+    /// Sets a physical model target: three finite values for ROTATION, one
+    /// for the others.
+    pub async fn set_physical_model(
+        &self,
+        t: SensorTarget,
+        values: &[f32],
+    ) -> Result<(), EmuError> {
+        t.check_values(values)?;
+        let model = pb::PhysicalModelValue {
+            target: t.to_pb() as i32,
+            status: pb::physical_model_value::State::Ok as i32,
+            value: Some(pb::ParameterValue {
+                data: values.to_vec(),
+            }),
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_physical_model(model)).await?;
+        Ok(())
+    }
+
+    /// A physical model target's values; `None` when the emulator answers a
+    /// status other than OK (no such sensor, as a hinge on a phone).
+    pub async fn get_physical_model(&self, t: SensorTarget) -> Result<Option<Vec<f32>>, EmuError> {
+        let ask = pb::PhysicalModelValue {
+            target: t.to_pb() as i32,
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        let model = call(CALL_TIMEOUT, c.get_physical_model(ask))
+            .await?
+            .into_inner();
+        sim::model_values(model)
+    }
+
+    /// Sets a foldable's posture.
+    pub async fn set_posture(&self, p: Posture) -> Result<(), EmuError> {
+        let msg = pb::Posture {
+            value: p.to_pb() as i32,
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_posture(msg)).await?;
+        Ok(())
     }
 
     /// Whether Android has finished booting.

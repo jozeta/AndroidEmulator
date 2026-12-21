@@ -5,6 +5,7 @@
 //! every read has a timeout.
 
 use crate::EmuError;
+use crate::netcmd::{self, GsmState, NetDelay, NetSpeed};
 use crate::secret::Secret;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,6 +41,20 @@ pub enum ConsoleCommand {
     AvdName,
     /// `kill`: the emulator exits at once (no clean shutdown).
     Kill,
+    /// `network speed <preset | kbps | up:down>`
+    NetworkSpeed(NetSpeed),
+    /// `network delay <preset | ms | min:max>`
+    NetworkDelay(NetDelay),
+    /// `network status`: the current speed and delay.
+    NetworkStatus,
+    /// `gsm data <state>`
+    GsmData(GsmState),
+    /// `gsm voice <state>`
+    GsmVoice(GsmState),
+    /// `gsm signal <rssi> <ber>`: rssi 0–31 or 99, ber 0–7 or 99.
+    GsmSignal { rssi: u8, ber: u8 },
+    /// `gsm signal-profile <0–4>`
+    GsmSignalProfile(u8),
 }
 
 impl ConsoleCommand {
@@ -56,6 +71,18 @@ impl ConsoleCommand {
             ConsoleCommand::NetworkCaptureStop => Ok("network capture stop".into()),
             ConsoleCommand::AvdName => Ok("avd name".into()),
             ConsoleCommand::Kill => Ok("kill".into()),
+            ConsoleCommand::NetworkSpeed(s) => Ok(format!("network speed {}", s.arg()?)),
+            ConsoleCommand::NetworkDelay(d) => Ok(format!("network delay {}", d.arg()?)),
+            ConsoleCommand::NetworkStatus => Ok("network status".into()),
+            ConsoleCommand::GsmData(s) => Ok(format!("gsm data {}", s.word())),
+            ConsoleCommand::GsmVoice(s) => Ok(format!("gsm voice {}", s.word())),
+            ConsoleCommand::GsmSignal { rssi, ber } => {
+                Ok(format!("gsm signal {}", netcmd::signal_args(*rssi, *ber)?))
+            }
+            ConsoleCommand::GsmSignalProfile(p) => Ok(format!(
+                "gsm signal-profile {}",
+                netcmd::signal_profile_arg(*p)?
+            )),
         }
     }
 }
@@ -374,6 +401,84 @@ mod tests {
                 .render()
                 .unwrap(),
             "network capture start aemu-0123abcd.pcap"
+        );
+    }
+
+    #[test]
+    fn network_and_gsm_lines_render_from_typed_values_only() {
+        use crate::netcmd::{GsmState, NetDelay, NetSpeed, SpeedPreset};
+        assert_eq!(
+            ConsoleCommand::NetworkSpeed(NetSpeed::Preset(SpeedPreset::Lte))
+                .render()
+                .unwrap(),
+            "network speed lte"
+        );
+        assert_eq!(
+            ConsoleCommand::NetworkSpeed(NetSpeed::UpDown {
+                up: 128,
+                down: 1024
+            })
+            .render()
+            .unwrap(),
+            "network speed 128:1024"
+        );
+        assert_eq!(
+            ConsoleCommand::NetworkDelay(NetDelay::MinMax { min: 40, max: 100 })
+                .render()
+                .unwrap(),
+            "network delay 40:100"
+        );
+        assert_eq!(
+            ConsoleCommand::GsmSignal { rssi: 99, ber: 99 }
+                .render()
+                .unwrap(),
+            "gsm signal 99 99"
+        );
+        assert!(
+            ConsoleCommand::GsmSignal { rssi: 32, ber: 0 }
+                .render()
+                .is_err()
+        );
+        assert!(ConsoleCommand::GsmSignalProfile(5).render().is_err());
+        assert!(
+            ConsoleCommand::NetworkDelay(NetDelay::MinMax { min: 100, max: 40 })
+                .render()
+                .is_err()
+        );
+        // The rest of the bounds.
+        assert_eq!(
+            ConsoleCommand::GsmSignal { rssi: 0, ber: 7 }
+                .render()
+                .unwrap(),
+            "gsm signal 0 7"
+        );
+        assert_eq!(
+            ConsoleCommand::GsmSignal { rssi: 31, ber: 0 }
+                .render()
+                .unwrap(),
+            "gsm signal 31 0"
+        );
+        for (rssi, ber) in [(98, 0), (100, 0), (0, 8), (0, 98), (0, 255)] {
+            assert!(
+                ConsoleCommand::GsmSignal { rssi, ber }.render().is_err(),
+                "{rssi} {ber}"
+            );
+        }
+        for p in 0..=4 {
+            assert_eq!(
+                ConsoleCommand::GsmSignalProfile(p).render().unwrap(),
+                format!("gsm signal-profile {p}")
+            );
+        }
+        assert_eq!(
+            ConsoleCommand::NetworkStatus.render().unwrap(),
+            "network status"
+        );
+        assert_eq!(
+            ConsoleCommand::GsmVoice(GsmState::Roaming)
+                .render()
+                .unwrap(),
+            "gsm voice roaming"
         );
     }
 
