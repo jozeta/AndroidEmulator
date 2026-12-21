@@ -1712,25 +1712,30 @@ results are capped at 10,000 rows, and `ATTACH`, settings `PRAGMA`s and extensio
 `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, and a field with a quote, comma,
 semicolon, tab or line break is quoted. **Export database...** saves a copy of the database.
 
-**Edit.** Editing works on a copy taken with the owning app stopped (a running app is stopped; a
-debuggable app on a Play Store device is reached through `run-as`, while other users' data and
-`user_de` need a Research device). Edit a cell, **Add row**, **Delete rows**, or run SQL that
-changes data; each change goes to the **Changes** list, and **Undo** takes the last one back (at
-most 1,000 changes; a value up to 4 MiB by hand and up to 64 MiB from a file). A table with an
-Android-only collation, no usable key or a shadowed row id is read-only, with the reason shown.
-**Enforce foreign keys** is off at the start of each edit copy (the app's own setting can't be
-known); foreign key problems are warnings, never blockers. **Discard changes** throws the edit copy
-away.
+**Edit.** Editing works on a copy taken with the owning app stopped. The first edit (the **Edit…**
+button, a double-click on a cell, **Add row**, **Delete rows** or SQL that changes data) asks "Stop
+<app> and copy again?"; **Stop and copy** stops the app and takes the edit copy, **Cancel** changes
+nothing. A database no app owns, or one that needs root on a device without it (other users' data,
+`user_de`), keeps **Edit…** off with the reason beside it; a debuggable app on a Play Store device
+is reached through `run-as`. Edit a cell, **Add row**, **Delete rows**, or run SQL that changes
+data; each change is counted in **Show changes (n)**, which lists them, and **Undo** takes the last
+one back (at most 1,000 changes; a value up to 4 MiB by hand and up to 64 MiB from a file). A table
+with an Android-only collation, no usable key or a shadowed row id is read-only, with the reason
+shown. **Enforce foreign keys** is off at the start of each edit copy (the app's own setting can't
+be known); foreign key problems are warnings, never blockers. **Discard changes** asks, then throws
+the changes away and takes a fresh edit copy (the app is stopped again).
 
-**Save to the device.** **Save** runs an integrity check on the changed copy first (a damaged result
-blocks the save) and then asks, naming the database and the device. When you confirm, the app is
-stopped, the device's file is checked against the baseline (a database that changed meanwhile is
-refused), a backup of what is there is kept on your computer, the new file is written through a
-staging copy and checked by SHA-256, the old `-wal` and `-journal` are removed, and the result is
-verified. If a step after the removal fails, the backup is written back by itself. **Open the app**
-starts the app again afterwards. While it saves, the dialog's **Hide** closes only the dialog: Close
-and Discard are refused until the save ends, and Back, closing the window, stopping the device and
-quit wait for it. A save is refused when any of the device's files is over 256 MiB.
+**Save to the device.** **Save…** runs an integrity check on the changed copy first (a damaged
+result blocks the save) and then asks, naming the database and the device. When you confirm, the app
+is stopped and the device's file is checked against the baseline. A database that changed meanwhile
+stops the save with "The database changed on the device"; **Overwrite anyway** writes your copy over
+it (what is there is backed up first), **Cancel** stops. A backup of what is there is kept on your
+computer, the new file is written through a staging copy and checked by SHA-256, the old `-wal`,
+`-shm` and `-journal` are removed, and the result is verified. If a step after the removal fails,
+the backup is written back by itself. **Open the app** starts the app again afterwards. While it
+saves, the dialog's **Hide** closes only the dialog: Close and Discard are refused until the save
+ends, and Back, closing the window, stopping the device and quit wait for it. A save is refused when
+any of the device's files is over 256 MiB.
 
 **Restore a backup.** **Restore backup...** lists the backups of this database with their local
 24-hour times and, after a confirm, writes one back the same way (the current file is backed up
@@ -2006,7 +2011,7 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   signing certificate.
 - **CPU % is an average** since the process started, not the current load.
 - **Databases are copies.** The Database view works on a copy taken when you open it; later changes on
-  the device don't show until you open it again, and a save is refused if the device's file changed.
+  the device don't show until you open it again, and a save stops and asks if the device's file changed.
 - **Clipboard depends on the image.** Without the emulator's clipboard service the section is off.
 - **Backups on Android 12 and later** leave out the data of apps that aren't debuggable.
 - **Recording with a bare file name.** Emulators that refuse a path for a recording are recognised

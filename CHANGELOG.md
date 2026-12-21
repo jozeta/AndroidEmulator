@@ -9,7 +9,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
   quick check, and **Search all tables** (plain or regex, Case; secret hits, keys too, stay hidden
   until **Show secret text**; typing in a filter waits 300 ms). Edit cells, **Add row** and **Delete
   rows**, or run any SQL, on a copy taken with the owning app stopped; the Changes list shows each
-  change and **Undo** takes it back. **Save** asks first, names the file and the device, stops the
+  change and **Undo** takes it back. **Save…** asks first, names the file and the device, stops the
   app, keeps a backup, writes and verifies; it restores by itself if the write fails. **Restore
   backup...** puts a database backup back. **Export database...** saves a copy of the database to the
   computer. Android-only collations make a table read-only. The hex view of a database file is
