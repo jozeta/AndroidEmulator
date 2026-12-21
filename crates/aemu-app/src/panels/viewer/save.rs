@@ -367,7 +367,7 @@ impl Viewer {
     pub fn edit_save(&self) -> EditSave {
         if self.is_saving() {
             EditSave::Saving
-        } else if self.is_dirty() {
+        } else if self.is_dirty() || self.db_unsaved() {
             EditSave::Failed
         } else {
             EditSave::Clean
@@ -1079,6 +1079,9 @@ pub struct EditsPrompt {
     /// Not about edits: a database save or restore is writing, and what
     /// waits goes on once it ends (only Cancel can be clicked).
     pub writing: bool,
+    /// About a Database view's unsaved edit-copy changes: Save opens the
+    /// database's own Save flow, and the prompt hands over to it.
+    pub database: bool,
 }
 
 impl EditsPrompt {
@@ -1099,14 +1102,35 @@ impl EditsPrompt {
             blocked,
             backup_first,
             writing: false,
+            database: false,
         }
     }
 }
 
 impl Viewer {
-    /// The file's name when it has unsaved edits.
+    /// The file's name when it has unsaved edits (a Database view's
+    /// unsaved edit-copy changes too: the window close and the quit ask).
     pub fn unsaved_name(&self) -> Option<String> {
-        self.is_dirty().then(|| file_name(&self.path))
+        (self.is_dirty() || self.db_unsaved()).then(|| file_name(&self.path))
+    }
+
+    /// Why the Database view's Save… can't be used now (the device stopped,
+    /// a change still running, ...), or `Ok` when it can.
+    pub fn db_save_ready(&self) -> Result<(), String> {
+        // The window knows first; the pane hears it at its next draw.
+        if self.is_device_down() {
+            return Err(super::db::savedlg::DEVICE_DOWN.to_owned());
+        }
+        self.db_pane()
+            .map_or_else(|| Err(NOT_OPEN.to_owned()), |p| p.save_ready())
+    }
+
+    /// The Database view's Save…: its own flow (the copy is prepared, then
+    /// its confirm shows), as the button does.
+    pub fn db_ask_save(&mut self) {
+        if let Some(p) = self.db_pane_mut() {
+            p.ask_save();
+        }
     }
 
     /// `pruned` older backups were removed to stay within the caps: said
@@ -1147,6 +1171,22 @@ impl Viewer {
             p.writing = true;
             return Some(p);
         }
+        if !self.is_dirty() && self.db_unsaved() {
+            // Fix round 1, I-2: a Database view's unsaved edit-copy changes
+            // are asked about like a text file's edits. Save hands over to
+            // the database's own Save flow (off with its reason, such as a
+            // stopped device).
+            let mut p = EditsPrompt::new(
+                file_name(&self.path),
+                self.path.clone(),
+                self.device_name.clone(),
+                then,
+                self.db_save_ready().err(),
+                false,
+            );
+            p.database = true;
+            return Some(p);
+        }
         self.is_dirty().then(|| {
             let blocked = self.save_blocked().or_else(|| self.bytes_to_save().err());
             EditsPrompt::new(
@@ -1160,6 +1200,9 @@ impl Viewer {
         })
     }
 }
+
+/// The prompt's note for a Database view's changes.
+pub const DB_PROMPT_SAVE: &str = "These are unsaved changes in the database's edit copy. Save opens its Save dialog; close again once it is saved.";
 
 /// The unsaved-edit prompt's contents; the choice made in this pass.
 pub fn edits_prompt_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {
@@ -1180,6 +1223,9 @@ pub fn edits_prompt_body(ui: &mut Ui, p: &EditsPrompt) -> Option<PromptChoice> {
     ));
     if p.backup_first {
         small(ui, BACKUP_FIRST);
+    }
+    if p.database {
+        small(ui, DB_PROMPT_SAVE);
     }
     if let Some(reason) = &p.blocked {
         small(ui, reason);

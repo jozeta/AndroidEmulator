@@ -4682,6 +4682,21 @@ mod tests {
         assert!(w.unsaved_edit().is_some());
     }
 
+    /// Fix round 1, I-2: Close workspace only ends the workspace's link; the
+    /// open file and its unsaved edits (a Database view's changes too) stay
+    /// as they are, so nothing is dropped there and nothing needs asking.
+    #[test]
+    fn close_workspace_keeps_the_open_file_and_its_edits() {
+        let ctx = Context::default();
+        let (w, _, _) = edited_linked_window(&ctx);
+        let mut out = vec![];
+        close_workspace("d", &mut lock(&w.state), &mut out);
+        let st = lock(&w.state);
+        assert!(st.tools.files.viewer.is_some(), "the file stays open");
+        assert!(st.tools.files.unsaved_edit().is_some(), "its edits stay");
+        assert!(st.tools.files.edits_prompt.is_none());
+    }
+
     #[test]
     fn quit_save_also_saves_a_prompt_already_asking() {
         let ctx = Context::default();

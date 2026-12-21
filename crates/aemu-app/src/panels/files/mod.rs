@@ -886,6 +886,22 @@ impl FilesView {
                 if prompt.state != EditsState::Asking {
                     return None;
                 }
+                if prompt.database {
+                    // The database's own Save flow takes over (it asks to
+                    // stop the app and confirms); what waited is dropped.
+                    let Some(v) = self.viewer.as_mut() else {
+                        self.edits_prompt = None;
+                        return None;
+                    };
+                    match v.db_save_ready() {
+                        Ok(()) => {
+                            v.db_ask_save();
+                            self.edits_prompt = None;
+                        }
+                        Err(reason) => prompt.blocked = Some(reason),
+                    }
+                    return None;
+                }
                 match self.viewer.as_mut().map(|v| v.save_now(false, out)) {
                     Some(Ok(request)) => prompt.state = EditsState::Saving(request),
                     Some(Err(reason)) => prompt.blocked = Some(reason),

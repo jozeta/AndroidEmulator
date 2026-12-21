@@ -17,7 +17,7 @@ mod changes;
 mod editgate;
 mod info;
 mod rows;
-mod savedlg;
+pub(crate) mod savedlg;
 mod search;
 mod sidebar;
 mod sql;

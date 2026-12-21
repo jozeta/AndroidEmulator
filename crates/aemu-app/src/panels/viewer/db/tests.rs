@@ -3167,3 +3167,103 @@ fn a_device_stop_keeps_unsaved_database_changes_with_save_off() {
     t.files.device_stopped();
     assert!(t.files.viewer.is_none());
 }
+
+mod close_prompts {
+    use super::*;
+    use crate::panels::viewer::save::AfterEdits;
+    use crate::panels::workspace::PromptChoice;
+
+    /// Fix round 1, I-2 (owner: "closing still asks"): Back asks before a
+    /// Database view's unsaved edit-copy changes are dropped, with the text
+    /// editor's prompt; Discard drops them, Cancel keeps them.
+    #[test]
+    fn back_asks_before_dropping_unsaved_database_changes() {
+        let (_dirs, mut t) = editing_tools(2);
+        t.files.close_viewer();
+        assert!(t.files.viewer.is_some(), "the view stays while asked");
+        let p = t.files.edits_prompt.as_ref().expect("asked");
+        assert_eq!(p.then, AfterEdits::CloseFile);
+        assert!(p.database);
+        assert_eq!(p.blocked, None, "Save can be used while the device runs");
+        let mut out = vec![];
+        assert_eq!(
+            t.files.edits_choice("d", PromptChoice::Cancel, &mut out),
+            None
+        );
+        assert!(t.files.viewer.is_some());
+        assert_eq!(
+            t.files
+                .viewer
+                .as_mut()
+                .unwrap()
+                .database_mut()
+                .unwrap()
+                .unsaved_changes(),
+            2
+        );
+        t.files.close_viewer();
+        t.files.edits_choice("d", PromptChoice::Discard, &mut out);
+        assert!(t.files.viewer.is_none(), "Discard drops them");
+    }
+
+    /// Opening another file asks first, and opens it after Discard.
+    #[test]
+    fn opening_another_file_asks_about_unsaved_database_changes() {
+        let (_dirs, mut t) = editing_tools(1);
+        let mut out = vec![];
+        t.files.open_found("d", "/sdcard/b.txt", &mut out);
+        let p = t.files.edits_prompt.as_ref().expect("asked");
+        assert_eq!(p.then, AfterEdits::Open("/sdcard/b.txt".into()));
+        assert!(t.files.viewer.as_ref().unwrap().db_unsaved());
+        t.files.edits_choice("d", PromptChoice::Discard, &mut out);
+        assert_eq!(t.files.viewer.as_ref().unwrap().path(), "/sdcard/b.txt");
+    }
+
+    /// The window's close and the quit see the changes too: the window asks
+    /// (CloseWindow), the quit's list names the file, and the quit's wait
+    /// counts them as not saved until they are.
+    #[test]
+    fn window_close_and_quit_see_unsaved_database_changes() {
+        let (_dirs, mut t) = editing_tools(3);
+        assert_eq!(t.files.unsaved_edit().as_deref(), Some("a.db"));
+        assert!(t.files.ask_edits(AfterEdits::CloseWindow));
+        assert_eq!(
+            t.files.edits_prompt.as_ref().unwrap().then,
+            AfterEdits::CloseWindow
+        );
+        assert_eq!(
+            t.files.viewer.as_ref().unwrap().edit_save(),
+            crate::panels::viewer::save::EditSave::Failed,
+            "the quit doesn't go on by itself"
+        );
+    }
+
+    /// While the device is down the prompt's Save is off with the stop's
+    /// reason as small text; once it runs, Save opens the database's own Save
+    /// flow (the copy is prepared, then its confirm shows) and the prompt
+    /// closes (close again once it is saved).
+    #[test]
+    fn the_prompt_s_save_is_off_while_the_device_is_down() {
+        let (_dirs, mut t) = editing_tools(2);
+        t.files.device_stopped();
+        t.files.close_viewer();
+        let p = t.files.edits_prompt.clone().expect("asked");
+        assert_eq!(p.blocked.as_deref(), Some(super::savedlg::DEVICE_DOWN));
+        let mut out = vec![];
+        assert_eq!(
+            t.files.edits_choice("d", PromptChoice::Save, &mut out),
+            None
+        );
+        assert!(t.files.edits_prompt.is_some(), "nothing saved while down");
+        assert!(!t.files.viewer.as_ref().unwrap().is_saving());
+        t.files.edits_choice("d", PromptChoice::Cancel, &mut out);
+        t.files.device_running();
+        t.files.close_viewer();
+        assert_eq!(t.files.edits_prompt.as_ref().unwrap().blocked, None);
+        t.files.edits_choice("d", PromptChoice::Save, &mut out);
+        assert!(t.files.edits_prompt.is_none(), "the prompt hands over");
+        let v = t.files.viewer.as_ref().expect("the view stays");
+        assert!(v.is_saving(), "the database's Save flow started");
+        assert!(v.db_unsaved());
+    }
+}
