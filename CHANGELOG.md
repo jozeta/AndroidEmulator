@@ -78,7 +78,7 @@ screenshots of the new views yet.
 - **Your own Frida scripts.** A **Scripts** section in the Frida tab: a list of saved scripts, a
   monospace editor (256 KiB) with **Save**, **New script**, **Open a script file…**, **Show file**,
   **Rename…** (the new name checked as you type, a refusal's reason in the dialog, the window's choice
-  following it) and **Delete…**, **Start the app** or **Attach to it**, and collapsed **Run options**
+  following it, and every other window following the new name too) and **Delete…**, **Start the app** or **Attach to it**, and collapsed **Run options**
   to add bypasses.
   **Run** saves, then asks "Run “<script>” in <app> as root?" with the saved text's SHA-256, every
   time; **Cancel** sends nothing. The workbench's **Hook this** opens its template here as a new,
@@ -190,7 +190,16 @@ screenshots of the new views yet.
   private staging folder on the device and the shell user copies it into its free name, so Upload still
   never replaces anything. A Paste between shared storage and app data or `/data/local/tmp` is refused
   on Research devices with its reason (one paste runs as one user); Download the items and Upload them
-  instead. Play Store devices are unchanged.
+  instead. Play Store devices are unchanged. The same changes under `/data/media` (shared storage's
+  backing folder, which the shell user can't reach) are refused with the way round: open the folder under
+  `/sdcard` or `/storage/emulated` instead. As a backstop, every change the app makes as root on the
+  device refuses a path that turns out to lead into shared storage (through a link, for example), so
+  "Shared storage is changed only as the shell user" and nothing changes; a Move out of shared storage
+  never removes the source as root. `Android/data` and `Android/obb` (apps' own folders, which the shell
+  user can't change) are still changed as root.
+- Upload into shared storage on a Research device: the shell user's copy into place now has a limit
+  that grows with the item (10 minutes plus a second per MiB, at most 12 hours), and the device-up
+  sweep keeps an upload's staging folder for a day, so a long push is never cut short.
 - Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
   Leftover staging folders are now removed only after an hour untouched, and a staging that runs
   long (a database restore sent in many pieces) touches its folders after each piece and part, so
@@ -207,6 +216,10 @@ screenshots of the new views yet.
   again to save." under it. Once the device runs again Save works, and the save checks the app, its
   user id and the database's hash on the device as always, so a database that changed meanwhile is
   still caught. Before, a device stop closed the view and dropped the changes without asking.
+- **Closing a Database view with unsaved changes asks first.** Back, opening another file, the
+  window's close and quit ask "Save your edits to <file>?" as for a text file, with Save, Discard and
+  Cancel. Save opens the database's own Save dialog (close again once it is saved); while the device
+  is stopped Save is off with its reason under it. Close workspace leaves the open file as it is.
 
 ## 1.3.0 (2026-12-18), milestone M5: assessment workspace
 

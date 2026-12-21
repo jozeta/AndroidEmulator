@@ -113,7 +113,11 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   device's runtime entry (`tools::KeptCopies`; browse copies still go, and `CloseDatabase`, `CloseAll`
   and a device delete drop kept ones), the next run takes it back, and Save is off with "The device
   stopped. Start it again to save." until the device runs; the save's usual owner, uid and hash
-  checks then run.
+  checks then run. **Back, opening another file, the window close and quit ask about a Database
+  view's unsaved changes** with the text editor's prompt (`Viewer::edits_prompt` with
+  `EditsPrompt::database`; `unsaved_name` and `edit_save` count `db_unsaved`): Save hands over to the
+  database's own Save flow (`db_ask_save`) and drops what waited, Save is off with `DEVICE_DOWN` while
+  the device is stopped; Close workspace leaves the open file alone.
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1. **CA private keys (every secret the app keeps) are owner-only
   files** in the data folder, `keys/<account>.key` (0700 folder, 0600 files; on Windows a
@@ -258,7 +262,14 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   **shared storage is always changed as the shell user** (owner decision 2026-12-21: the save, Restore,
   Upload, Delete, Rename, New file and folder and Paste all go by `DataAccess::for_change`; on Research
   devices through `su 2000` behind the uid guard, `aemu_adb::shell_user_prefix`, and a failed drop
-  refuses, never root); Upload there pushes (as root) into a new `/data/local/tmp/aemu-edit-<hex>/`, hands
+  refuses, never root); `/data/media/<n>/…` is refused as root with the way round (`MEDIA_BACKING`,
+  `DataAccess::change_refusal`); **every root write script refuses a resolved path in shared storage**
+  (`aemu_adb::root_shared_fn!`'s `aemu_rs`: `/storage`, `/sdcard`, `/data/media`, `/mnt`, except
+  `Android/data` and `Android/obb`, which stay root: exit 73 in `FS_SCRIPT`/`PASTE_SCRIPT`/the conflict
+  check as `AdbError::SharedStorageAsRoot`, 82 in the save's root write, the Upload claim's `:shared`;
+  all `SHARED_AS_ROOT`); Upload there pushes (as root) into a new `/data/local/tmp/aemu-upload-<hex>/`
+  (swept at device-up after a day untouched; the shell user's copy has `upload_copy_limit`, 600 s plus
+  1 s per MiB, at most 12 h), hands
   it to uid 2000 (`chown -hR`) and the shell user fills the claimed empty file or makes the folder new
   (`mkdir`, then `cp -R`), so it still never overwrites; one Paste runs as one user, so on Research devices
   a paste between shared storage and a root place is refused with its reason (`SHARED_STORAGE_SPLIT`);
