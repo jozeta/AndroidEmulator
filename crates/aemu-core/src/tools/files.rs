@@ -1353,7 +1353,9 @@ pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
 /// storage (`<marker>:shared`; see `aemu_adb::root_shared_fn`). A name is
 /// taken when `[ -e ]` or `[ -L ]` says so; the free one is claimed at once,
 /// a file as an empty file made under `set -C` (`O_EXCL`), a folder by
-/// `mkdir`, so nothing that appears meanwhile is ever replaced, and the
+/// `mkdir` (under `umask 077`: a claimed folder is owner-only, so no app
+/// can put anything in it), so nothing that appears meanwhile is ever
+/// replaced, and the
 /// claim's inode number (`ls -di`) is answered as its id, which the move
 /// into place checks ([`UPLOAD_PLACE_SCRIPT`]). The answer is in-band,
 /// `<marker>:<n>:<id>` for the `n`th name, `<marker>:full`, `:gone` (the
@@ -1361,7 +1363,7 @@ pub(crate) const UPLOAD_MAX_NAMES: u32 = 99;
 /// 0.
 const UPLOAD_NAME_SCRIPT: &str = concat!(
     aemu_adb::root_shared_fn!(),
-    r#"aemu_upload() { cd -P -- "${1:-/}" 2>/dev/null || { printf '%s:gone' "$6"; return; }; r=$(pwd -P) || { printf '%s:gone' "$6"; return; }; case "$r/$2" in "#,
+    r#"umask 077; aemu_upload() { cd -P -- "${1:-/}" 2>/dev/null || { printf '%s:gone' "$6"; return; }; r=$(pwd -P) || { printf '%s:gone' "$6"; return; }; case "$r/$2" in "#,
     aemu_adb::user_areas!(),
     r#") ;; *) printf '%s:outside' "$6"; return;; esac; if aemu_rs "$r/$2"; then printf '%s:shared' "$6"; return; fi; i=1; while [ "$i" -le "$7" ]; do if [ "$i" -eq 1 ]; then n=$2; else n="$3 ($i)$4"; fi; if [ ! -e "./$n" ] && [ ! -L "./$n" ]; then if [ "$5" = d ]; then mkdir -- "./$n" 2>/dev/null; else (set -C; : > "./$n") 2>/dev/null; fi && { printf '%s:%s:' "$6" "$i"; ls -di -- "./$n" | { read -r a b; printf %s "$a"; }; return; }; fi; i=$((i + 1)); done; printf '%s:full' "$6"; }; aemu_upload "$@""#
 );
@@ -1379,14 +1381,19 @@ const UPLOAD_NAME_SCRIPT: &str = concat!(
 ///   (`ln` never follows a link and never replaces anything; where hard
 ///   links don't work, `mv -n` after a check, and `rename` never writes
 ///   through a link either), so Upload still never overwrites;
-/// - a folder is entered (`cd -P`, the real path checked) and the staged
-///   items copied in (`cp -R`, dot files too).
+/// - a folder is entered (`cd -P`, the real path checked) and must still be
+///   the claim (its inode) and empty; run as root it must also be owner-only
+///   (0700) and owned by root (fix round 3: so no app can have planted a
+///   link inside for root's `cp` to follow), else nothing is copied. The
+///   staged items are copied in (`cp -R`, dot files too), then the folder
+///   gets the mode a new folder gets under adbd's umask, as before.
 ///
 /// The marker comes only when it worked; a refusal prints
 /// `aemu-place:<code>` ([`PlaceFailure`]).
 const UPLOAD_PLACE_SCRIPT: &str = concat!(
     aemu_adb::root_shared_fn!(),
     r#"no() { printf 'aemu-place:%s' "$1"; exit 1; }
+o=$(umask) || no 69
 umask 022
 case "$2" in ""|*/*|.|..) no 64;; esac
 cd -P -- "${1:-/}" 2>/dev/null || no 66
@@ -1405,7 +1412,16 @@ if [ "$4" = d ]; then
   [ -d "./$2" ] || no 69
   cd -P -- "./$2" 2>/dev/null || no 69
   [ "$(pwd -P)" = "${d%/}/$2" ] || no 69
+  i=$(ls -di . 2>/dev/null | { read -r a b; printf %s "$a"; })
+  [ -n "$i" ] && [ "$i" = "$5" ] || no 69
+  [ -z "$(ls -A . 2>/dev/null)" ] || no 69
+  w=$(id -u) || no 69
+  if [ "$w" = 0 ]; then
+    m=$(ls -ldn . 2>/dev/null | { read -r p l u r; printf '%s %s' "$p" "$u"; })
+    case "$m" in "drwx------ $w"|"drwx------"?" $w") ;; *) no 69;; esac
+  fi
   cp -R -- "$3/." . || no 72
+  chmod "$(printf %o $(( 8#777 & ~8#$o )))" . || no 72
 else
   [ -f "./$2" ] && [ ! -s "./$2" ] || no 69
   t=".aemu-upload-$6"
@@ -2791,6 +2807,158 @@ mod tests {
             assert!(out.ends_with("MK"), "{out}");
             assert_eq!(std::fs::read(files.join("d/.hidden")).unwrap(), b"h");
             assert_eq!(std::fs::read(files.join("d/sub/f")).unwrap(), b"f");
+        }
+
+        // ---- Fix round 3, R2-1: a folder's copy never follows what an app planted ----
+
+        /// The place script's running-user line and its root-only check.
+        const PLACE_UID: &str = r#"w=$(id -u) || no 69"#;
+        const PLACE_ROOT_ONLY: &str = r#"if [ "$w" = 0 ]; then"#;
+
+        /// The move into place as root would run it here: the root check
+        /// always true, with `uid` as the running user.
+        fn place_as(root: &Path, uid: &str) -> String {
+            let script = in_area(UPLOAD_PLACE_SCRIPT, root);
+            assert!(
+                script.contains(PLACE_UID),
+                "the user check is in the script"
+            );
+            assert!(
+                script.contains(PLACE_ROOT_ONLY),
+                "the root check is in the script"
+            );
+            script
+                .replace(PLACE_UID, &format!("w={uid}"))
+                .replace(PLACE_ROOT_ONLY, "if true; then")
+        }
+
+        fn my_uid() -> String {
+            let out = std::process::Command::new("id").arg("-u").output().unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        fn mode_of(p: &Path) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        }
+
+        /// The folder claim is made owner-only (0700), whatever the umask.
+        #[test]
+        fn a_claimed_folder_is_owner_only() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let UploadChoice::Name(1, _) = claim_here(&root, &files, "d", true) else {
+                panic!("claimed")
+            };
+            assert_eq!(mode_of(&files.join("d")), 0o700);
+        }
+
+        /// A tree staged in `stage/d` (`sub/f` and `.hidden`).
+        fn staged_tree(root: &Path) -> PathBuf {
+            let tree = root.join("stage/d");
+            std::fs::create_dir_all(tree.join("sub")).unwrap();
+            std::fs::write(tree.join(".hidden"), b"h").unwrap();
+            std::fs::write(tree.join("sub/f"), b"f").unwrap();
+            tree
+        }
+
+        fn run_place(
+            root: &Path,
+            script: &str,
+            dir: &Path,
+            name: &str,
+            staged: &Path,
+            id: &str,
+        ) -> String {
+            let args = upload_place_args(s(dir), name, s(staged), true, id, "MK");
+            let mut args: Vec<&str> = args;
+            args[2] = script;
+            String::from_utf8(run_local(&args, root).stdout).unwrap()
+        }
+
+        /// As root, a claimed folder that is no longer 0700, or not owned by
+        /// the running user, is refused before anything is copied, and
+        /// nothing is removed.
+        #[test]
+        fn a_claimed_folder_not_owner_only_is_refused_before_any_copy() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let tree = staged_tree(&root);
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "d", true) else {
+                panic!("claimed")
+            };
+            let claimed = files.join("d");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claimed, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let out = run_place(&root, &place_as(&root, &my_uid()), &files, "d", &tree, &id);
+            assert_eq!(
+                read_place_failure(&out),
+                Some(PlaceFailure::Changed),
+                "{out}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&claimed).unwrap().count(),
+                0,
+                "nothing copied"
+            );
+            assert!(claimed.is_dir(), "nothing removed");
+            // Owned by someone else than the running user.
+            std::fs::set_permissions(&claimed, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let out = run_place(&root, &place_as(&root, "0"), &files, "d", &tree, &id);
+            assert_eq!(
+                read_place_failure(&out),
+                Some(PlaceFailure::Changed),
+                "{out}"
+            );
+            assert_eq!(std::fs::read_dir(&claimed).unwrap().count(), 0);
+            // Owner-only and ours: copied, then given the mode a new folder
+            // gets under the device's umask (as before).
+            let out = run_place(&root, &place_as(&root, &my_uid()), &files, "d", &tree, &id);
+            assert!(out.ends_with("MK"), "{out}");
+            assert_eq!(std::fs::read(claimed.join("sub/f")).unwrap(), b"f");
+            let umask = std::process::Command::new("sh")
+                .args(["-c", "umask"])
+                .output()
+                .unwrap();
+            let umask =
+                u32::from_str_radix(String::from_utf8(umask.stdout).unwrap().trim(), 8).unwrap();
+            assert_eq!(mode_of(&claimed), 0o777 & !umask);
+        }
+
+        /// A link planted inside the claimed folder is never followed: the
+        /// copy runs only into an empty folder.
+        #[test]
+        fn a_link_planted_in_the_claimed_folder_is_never_followed() {
+            let (_tmp, root) = race_layout();
+            let files = root.join("app/files");
+            let tree = staged_tree(&root);
+            let UploadChoice::Name(1, id) = claim_here(&root, &files, "d", true) else {
+                panic!("claimed")
+            };
+            std::os::unix::fs::symlink(root.join("sys"), files.join("d/sub")).unwrap();
+            let out = run_place(&root, &place_as(&root, &my_uid()), &files, "d", &tree, &id);
+            assert_eq!(
+                read_place_failure(&out),
+                Some(PlaceFailure::Changed),
+                "{out}"
+            );
+            assert!(!root.join("sys/f").exists());
+            assert_eq!(std::fs::read_dir(root.join("sys")).unwrap().count(), 1);
+            // The same as the shell user (no root check): refused too.
+            let out = run_place(
+                &root,
+                &in_area(UPLOAD_PLACE_SCRIPT, &root),
+                &files,
+                "d",
+                &tree,
+                &id,
+            );
+            assert_eq!(
+                read_place_failure(&out),
+                Some(PlaceFailure::Changed),
+                "{out}"
+            );
+            assert!(!root.join("sys/f").exists());
         }
 
         /// Outside the user areas nothing is claimed.
