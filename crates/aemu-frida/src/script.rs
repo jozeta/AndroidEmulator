@@ -32,6 +32,41 @@ pub enum ScriptError {
     BadName,
     #[error("The packed script is larger than 1 MiB")]
     BundleTooLarge,
+    /// Frida reads the source up to its first NUL, so the device would run
+    /// less than the text the user confirmed.
+    #[error("The script contains a NUL character")]
+    Nul,
+}
+
+/// A custom script run's nonce: 32 lower-hex digits from the OS CSPRNG,
+/// made once per run. [`script_bundle`](crate::script_bundle) packs it so
+/// that our own events carry it, and
+/// [`parse_script_line`](crate::parse_script_line) takes an event only with
+/// it. That keeps text the app controls (logged by the script, printed by
+/// `frida-inject`) from passing for our events. It is not a secret from the
+/// user's own script, which shares the JS realm with ours. `Debug` prints
+/// `[nonce]`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunNonce(String);
+
+impl RunNonce {
+    /// A new nonce from `aws_lc_rs::rand`.
+    pub fn new_random() -> Result<RunNonce, crate::PlanError> {
+        let mut bytes = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut bytes).map_err(|_| crate::PlanError::Random)?;
+        Ok(RunNonce(hex::encode(bytes)))
+    }
+
+    /// The nonce's text (for the package and for tests).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RunNonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[nonce]")
+    }
 }
 
 /// Whether `name` is a script name: 1 to [`MAX_SCRIPT_NAME`] of `a`–`z`,

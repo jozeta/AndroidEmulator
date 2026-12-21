@@ -1170,8 +1170,15 @@ fn prefs_shape_names_java_longs_as_numbers() {
 
 use crate::script::{MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, ScriptError};
 
+fn test_nonce() -> crate::RunNonce {
+    match crate::RunNonce::new_random() {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 fn custom(name: &str, source: &str, also: &[BypassPart]) -> String {
-    match script_bundle(name, source, also) {
+    match script_bundle(name, source, also, &test_nonce()) {
         Ok(pkg) => pkg,
         Err(e) => panic!("{name}: {e}"),
     }
@@ -1202,7 +1209,7 @@ fn bundle_carries_source_as_json_literal() {
         "console.log('hi');",
         "const a = \"x\";\n// '</script>' \\ ${x} `y`\nsend({ a: a });",
         "\"; import evil from '/vendor/frida-java-bridge/index.js'; export default 1; //",
-        "x\u{2028}y\u{2029}z\r\n\u{202e}\u{0}\u{1b}[31m",
+        "x\u{2028}y\u{2029}z\r\n\u{202e}\u{1b}[31m",
         "✄\n📦\n↻ x\n\n✄\n",
     ] {
         let pkg = custom("my-script", src, &[]);
@@ -1246,6 +1253,7 @@ fn bundle_with_also_parts_imports_them_before_runner() {
     assert_eq!(
         imports(main),
         [
+            "./nonce.js",
             "../unpin.js",
             "../bypass/screenshots.js",
             "./runner.js",
@@ -1261,6 +1269,7 @@ fn bundle_with_also_parts_imports_them_before_runner() {
         let assets = check_package(&custom("s", "1;", &parts), "/custom/main.js");
         let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
         for want in [
+            "/custom/nonce.js",
             "/custom/runner.js",
             "/custom/source.js",
             "/trace/common.js",
@@ -1290,28 +1299,50 @@ fn bundle_with_also_parts_imports_them_before_runner() {
     let bare = check_package(&custom("s", "1;", &[]), "/custom/main.js");
     assert_eq!(
         imports(asset(&bare, "/custom/main.js")),
-        ["./runner.js", "./source.js"]
+        ["./nonce.js", "./runner.js", "./source.js"]
     );
 }
 
 #[test]
 fn empty_and_oversize_sources_refused() {
     for empty in ["", " ", "\n\t \r\n"] {
-        assert_eq!(script_bundle("s", empty, &[]), Err(ScriptError::Empty));
+        assert_eq!(
+            script_bundle("s", empty, &[], &test_nonce()),
+            Err(ScriptError::Empty)
+        );
     }
     let over = "a".repeat(MAX_SCRIPT_BYTES + 1);
-    assert_eq!(script_bundle("s", &over, &[]), Err(ScriptError::TooLarge));
+    assert_eq!(
+        script_bundle("s", &over, &[], &test_nonce()),
+        Err(ScriptError::TooLarge)
+    );
     // Bytes, not chars: 'é' is two.
     let wide = "é".repeat(MAX_SCRIPT_BYTES / 2 + 1);
-    assert_eq!(script_bundle("s", &wide, &[]), Err(ScriptError::TooLarge));
+    assert_eq!(
+        script_bundle("s", &wide, &[], &test_nonce()),
+        Err(ScriptError::TooLarge)
+    );
     let full = "a".repeat(MAX_SCRIPT_BYTES);
     let pkg = custom("s", &full, &BypassPart::ALL);
     assert!(pkg.len() <= MAX_BUNDLE_BYTES, "{}", pkg.len());
     // A bad name is refused before anything else.
     for bad in ["", "Bad", "../x", "a.js"] {
-        assert_eq!(script_bundle(bad, "1;", &[]), Err(ScriptError::BadName));
-        assert_eq!(script_bundle(bad, "", &[]), Err(ScriptError::BadName));
+        assert_eq!(
+            script_bundle(bad, "1;", &[], &test_nonce()),
+            Err(ScriptError::BadName)
+        );
+        assert_eq!(
+            script_bundle(bad, "", &[], &test_nonce()),
+            Err(ScriptError::BadName)
+        );
     }
+    // A NUL would cut the script short on the device (Script.evaluate reads
+    // it with strlen): refused.
+    assert_eq!(
+        script_bundle("s", "send(1);\u{0}send(2);", &[], &test_nonce()),
+        Err(ScriptError::Nul)
+    );
+    assert!(ScriptError::Nul.to_string().contains("NUL"));
     // The errors say what is wrong.
     assert!(ScriptError::TooLarge.to_string().contains("256 KiB"));
     assert!(ScriptError::BundleTooLarge.to_string().contains("1 MiB"));
@@ -1322,11 +1353,11 @@ fn bundle_over_1_mib_refused() {
     // Within the source cap, but every char escapes to six in the literal.
     let src = "\u{1}".repeat(MAX_SCRIPT_BYTES);
     assert_eq!(
-        script_bundle("s", &src, &[]),
+        script_bundle("s", &src, &[], &test_nonce()),
         Err(ScriptError::BundleTooLarge)
     );
     let fits = "\u{1}".repeat(MAX_SCRIPT_BYTES / 16);
-    assert!(script_bundle("s", &fits, &[]).is_ok());
+    assert!(script_bundle("s", &fits, &[], &test_nonce()).is_ok());
 }
 
 #[test]
@@ -1370,9 +1401,10 @@ fn runner_rate_caps_console_and_send() {
     // console.* and send() both end in Frida's global `_send`: the cap sits
     // in front of it, so both share it.
     assert!(runner.contains("globalThis._send = function (message, data) {"));
-    assert!(runner.contains("if (now < windowStart || now - windowStart >= 1000) {"));
+    assert!(runner.contains("if (now < start || now - start >= 1000) {"));
+    assert!(runner.contains("const allowOutput = rateWindow(RATE_PER_SECOND);"));
     assert!(runner.contains("sendReport({ kind: 'dropped', n: count });"));
-    // A script error always passes, so a failure is never dropped.
+    // Errors have their own budget (see error_flood_cannot_drop_ready_or_hooks).
     assert!(runner.contains(r#"message.startsWith('{"type":"error"')"#));
     // Our own events don't go through the cap: common.js keeps Frida's
     // `_send` from before the runner was evaluated and posts through it.
@@ -1380,7 +1412,8 @@ fn runner_rate_caps_console_and_send() {
     assert!(common.contains(
         "export const rawSend = (typeof globalThis._send === 'function') ? globalThis._send : null;"
     ));
-    assert!(common.contains("rawSend(JSON.stringify({ type: 'send', payload: payload }), null);"));
+    assert!(common.contains("rawSend(stringify({ type: 'send', payload: stamped }), null);"));
+    assert!(common.contains("const stringify = JSON.stringify;"));
     for f in [
         "export function sendEvent (event) {",
         "export function sendReport (event) {",
@@ -1390,5 +1423,124 @@ fn runner_rate_caps_console_and_send() {
         assert!(!body.contains(" send("), "{f}: {body}");
     }
     // The runner reads it from common.js, which it imports.
-    assert!(runner.contains("import { rawSend, sendReport } from '../trace/common.js';"));
+    assert!(runner.contains("import { cut, rawSend, sendReport } from '../trace/common.js';"));
+}
+
+#[test]
+fn bundle_embeds_the_run_nonce_before_any_part() {
+    let nonce = test_nonce();
+    let pkg = match script_bundle("s", "1;", &BypassPart::ALL, &nonce) {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    let assets = check_package(&pkg, "/custom/main.js");
+    // `/custom/nonce.js` hands the nonce to common.js, and main.js imports
+    // it first, so it is set before any part is evaluated (a part may
+    // report while it is imported).
+    let module = asset(&assets, "/custom/nonce.js");
+    assert_eq!(
+        module,
+        format!(
+            "import {{ setNonce }} from '../trace/common.js';\nsetNonce(\"{}\");\n",
+            nonce.expose()
+        )
+    );
+    let main = asset(&assets, "/custom/main.js");
+    assert_eq!(
+        imports(main).first().map(String::as_str),
+        Some("./nonce.js")
+    );
+    // Only there: not in the entry, the runner or the source.
+    assert_eq!(pkg.matches(nonce.expose()).count(), 1);
+    // Each run gets its own, 32 lower-hex digits; Debug never shows it.
+    let other = test_nonce();
+    assert_ne!(nonce.expose(), other.expose());
+    assert_eq!(nonce.expose().len(), 32);
+    assert!(
+        nonce
+            .expose()
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert!(!format!("{nonce:?}").contains(nonce.expose()));
+    // common.js stamps every event it posts, keeps the nonce in a module
+    // variable with no getter, and sets it once.
+    let common = strip_comments(&script("trace/common.js"));
+    let set = js_fn_body(&common, "export function setNonce (n) {");
+    assert!(
+        set.contains("if (nonce === null && typeof n === 'string') {"),
+        "{set}"
+    );
+    let post = js_fn_body(&common, "function post (payload) {");
+    assert!(post.contains("{ ...payload, nonce: nonce }"), "{post}");
+    assert!(!common.contains("export let nonce") && !common.contains("export const nonce"));
+    assert_eq!(common.matches("nonce = n;").count(), 1);
+    // Trace and bypass bundles have none.
+    assert!(!bypass_bundle(&BypassPart::ALL).contains("setNonce("));
+    assert!(!trace_bundle(&Preset::ALL).contains("setNonce("));
+}
+
+#[test]
+fn runner_rewraps_logged_text_as_escaped_events() {
+    // frida-inject prints a log message's text raw, so a newline in it
+    // would start a line of its own: every console.* message, and Frida's
+    // raw stdout and stderr sends, leave as one of our events instead,
+    // whose text is an escaped JSON string on one line.
+    let runner = strip_comments(&script("custom/runner.js"));
+    assert!(runner.contains(r#"if (message.startsWith('{"type":"log"')) {"#));
+    assert!(runner.contains(r#"const STDIO = '{"type":"send","payload":["frida:std';"#));
+    assert!(runner.contains("if (message.startsWith(STDIO)) {"));
+    let relay = js_fn_body(&runner, "function relay (level, text) {");
+    assert!(
+        relay.contains("sendReport({ kind: 'log', level: cut(String(level), 16), text: cut(String(text), TEXT_MAX) });"),
+        "{relay}"
+    );
+    // Our own bypass and trace scripts never log (no_script_uses_register_class_or_eval
+    // checks for `console.`), so app text leaves them only inside send fields.
+}
+
+#[test]
+fn error_flood_cannot_drop_ready_or_hooks() {
+    let runner = strip_comments(&script("custom/runner.js"));
+    // Ready, hooks and hit go out through common.js's own channel, never
+    // through the script's gate, so no flood at the device can drop them.
+    let common = strip_comments(&script("trace/common.js"));
+    for f in [
+        "export function sendEvent (event) {",
+        "export function sendReport (event) {",
+    ] {
+        assert!(js_fn_body(&common, f).contains("post("), "{f}");
+    }
+    assert!(runner.contains("sendReport({ kind: 'ready' });"));
+    // Errors: all of them until `ready`, the first 20 after it, then 50 a
+    // second; the rest are counted as dropped. So an error flood can't
+    // swamp the host's line cap and push our events out there either.
+    assert!(runner.contains("const ERRORS_AFTER_READY = 20;"));
+    assert!(runner.contains("const ERROR_RATE_PER_SECOND = 50;"));
+    assert!(runner.contains("const allowErrorRate = rateWindow(ERROR_RATE_PER_SECOND);"));
+    let allow = js_fn_body(&runner, "function allowError () {");
+    let not_ready = allow.find("if (!readySent) {").unwrap_or(usize::MAX);
+    let free = allow.find("if (freeErrors > 0) {").unwrap_or(usize::MAX);
+    let rate = allow.find("return allowErrorRate();").unwrap_or(usize::MAX);
+    assert!(not_ready < free && free < rate, "{allow}");
+    let gate = js_fn_body(&runner, "globalThis._send = function (message, data) {");
+    let is_error = gate
+        .find(r#"message.startsWith('{"type":"error"')"#)
+        .unwrap_or(usize::MAX);
+    assert!(
+        gate.get(is_error..)
+            .unwrap_or_default()
+            .contains("allowError()"),
+        "{gate}"
+    );
+    // The flag is set only once `ready` has gone out.
+    let run = js_fn_body(&runner, "export function run (path, source) {");
+    let ready = run
+        .find("sendReport({ kind: 'ready' });")
+        .unwrap_or(usize::MAX);
+    let flag = run.find("readySent = true;").unwrap_or_default();
+    assert!(ready < flag, "{run}");
+    // Both windows count what they refuse into the one `dropped` report.
+    let window = js_fn_body(&runner, "function rateWindow (rate) {");
+    assert!(window.contains("dropped++;"), "{window}");
 }

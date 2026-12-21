@@ -13,7 +13,7 @@
 //! there is none.
 
 use crate::script::{
-    MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, ScriptError, js_string, valid_script_name,
+    MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, RunNonce, ScriptError, js_string, valid_script_name,
 };
 use crate::trace::Preset;
 use serde::{Deserialize, Serialize};
@@ -232,16 +232,23 @@ const RUNNER: JsAsset = js!("custom/runner.js");
 /// ([`valid_script_name`]), with the bypass parts `also` (each once, in
 /// [`BypassPart::ALL`] order).
 ///
-/// The entry `/custom/main.js` is generated: it imports the chosen parts
-/// (which place their hooks and report as in a bypass run), then
+/// The entry `/custom/main.js` is generated: it imports `/custom/nonce.js`
+/// first (which hands the run's `nonce` to `common.js`, so every event of
+/// ours carries it from the first one on), then the chosen parts (which
+/// place their hooks and report as in a bypass run), then
 /// `/custom/runner.js` and `/custom/source.js`, and calls
 /// `run("/user/<name>.js", source)`. `/custom/source.js` is
 /// `export default <JSON string literal>;`: the source is never spliced in
 /// as code, and only the runner hands it to `Script.evaluate`, which runs
 /// it as a strict global script. The name is checked first, then the
-/// source (not blank, at most [`MAX_SCRIPT_BYTES`]), then the package (at
-/// most [`MAX_BUNDLE_BYTES`]).
-pub fn script_bundle(name: &str, source: &str, also: &[BypassPart]) -> Result<String, ScriptError> {
+/// source (not blank, at most [`MAX_SCRIPT_BYTES`], no NUL), then the
+/// package (at most [`MAX_BUNDLE_BYTES`]).
+pub fn script_bundle(
+    name: &str,
+    source: &str,
+    also: &[BypassPart],
+    nonce: &RunNonce,
+) -> Result<String, ScriptError> {
     if !valid_script_name(name) {
         return Err(ScriptError::BadName);
     }
@@ -251,11 +258,14 @@ pub fn script_bundle(name: &str, source: &str, also: &[BypassPart]) -> Result<St
     if source.len() > MAX_SCRIPT_BYTES {
         return Err(ScriptError::TooLarge);
     }
+    if source.contains('\0') {
+        return Err(ScriptError::Nul);
+    }
     let chosen: Vec<BypassPart> = BypassPart::ALL
         .into_iter()
         .filter(|p| also.contains(p))
         .collect();
-    let mut main = String::new();
+    let mut main = String::from("import './nonce.js';\n");
     for p in &chosen {
         main.push_str(&format!("import '..{}';\n", p.asset().path));
     }
@@ -266,10 +276,15 @@ pub fn script_bundle(name: &str, source: &str, also: &[BypassPart]) -> Result<St
         js_string(&format!("/user/{name}.js"))
     ));
     let literal = format!("export default {};\n", js_string(source));
+    let stamp = format!(
+        "import {{ setNonce }} from '../trace/common.js';\nsetNonce({});\n",
+        js_string(nonce.expose())
+    );
     let mut first = vec![COMMON];
     first.extend(chosen.iter().map(|p| p.asset()));
     let mut assets = vec![
         ("/custom/main.js", main.as_str()),
+        ("/custom/nonce.js", stamp.as_str()),
         (RUNNER.path, RUNNER.source),
         ("/custom/source.js", literal.as_str()),
     ];

@@ -4,15 +4,26 @@
 //!
 //! Only a send whose payload is an object with `"aemu": 1` and a known
 //! `kind` is an event; everything else is a log line. A bare payload without
-//! the send envelope is only text. But a `console.log` of a whole envelope
-//! line is byte for byte the same as a real send on stdout, and the target
-//! app shares its address space with the agent anyway: events are untrusted
-//! display data, never commands. Our scripts never `console.log` text the app
-//! controls; app values go only inside `send` fields. A line longer than
+//! the send envelope is only text. But `frida-inject` prints a log
+//! message's text raw, so a `console.log` of a whole envelope, or of text
+//! with a newline before one, prints a line byte for byte the same as a
+//! real send. Two rules keep app text from passing for our events:
+//!
+//! - Bypass and trace runs ([`parse_inject_line`]): our scripts never
+//!   `console.log` anything (a test checks for `console.`); app values go
+//!   only inside `send` fields, as escaped JSON.
+//! - Custom script runs ([`parse_script_line`]): the runner sends every
+//!   console line as our `log` event (escaped, one line), and every event
+//!   of ours carries the run's [`RunNonce`]; an event-shaped line without
+//!   it is console text.
+//!
+//! The target app shares its address space with the agent anyway: events
+//! are untrusted display data, never commands. A line longer than
 //! [`MAX_LINE`] is not parsed at all. Every string returned is made plain
 //! (control and direction characters neutralised) and capped.
 
 use crate::bundle::BypassPart;
+use crate::script::RunNonce;
 use crate::text::{plain_bytes, plain_chars};
 use crate::trace::{Preset, TraceEvent};
 use serde_json::{Map, Value};
@@ -118,6 +129,9 @@ pub enum ScriptLine {
         text: String,
     },
     Ready,
+    /// Lines the run dropped over its caps: the runner's count of the
+    /// script's output and errors and `common.js`'s count of hook events,
+    /// each reported once a second (the host adds them up).
     Dropped(u64),
     Hooks {
         part: BypassPart,
@@ -160,9 +174,14 @@ impl std::fmt::Debug for ScriptLine {
     }
 }
 
-/// Reads one output line of a custom script run (a trailing `\r` or `\n`
-/// is ignored). Never panics.
-pub fn parse_script_line(line: &str) -> ScriptLine {
+/// Our event kinds in a custom script run: each needs the run's nonce.
+const NONCE_KINDS: [&str; 5] = ["ready", "dropped", "hooks", "hit", "log"];
+
+/// Reads one output line of a custom script run whose events carry `nonce`
+/// (a trailing `\r` or `\n` is ignored). A send whose payload has
+/// `"aemu": 1` and one of our event kinds but not the run's nonce is
+/// console text: whatever printed it, it isn't ours. Never panics.
+pub fn parse_script_line(line: &str, nonce: &RunNonce) -> ScriptLine {
     let line = line.trim_end_matches(['\r', '\n']);
     let console = || ScriptLine::Output {
         kind: OutputKind::Console,
@@ -174,6 +193,23 @@ pub fn parse_script_line(line: &str) -> ScriptLine {
     match msg.get("type").and_then(Value::as_str) {
         Some("send") => {
             let payload = msg.get("payload").unwrap_or(&Value::Null);
+            match stamp(payload, nonce) {
+                Stamp::None => {}
+                Stamp::Forged => return console(),
+                Stamp::Ours if kind_of(payload) == Some("log") => {
+                    return match payload.get("text").and_then(Value::as_str) {
+                        Some(text) => ScriptLine::Output {
+                            kind: OutputKind::Console,
+                            text: plain_bytes(text, OUTPUT_MAX_BYTES),
+                        },
+                        None => ScriptLine::Output {
+                            kind: OutputKind::Send,
+                            text: payload_text(payload),
+                        },
+                    };
+                }
+                Stamp::Ours => {}
+            }
             match event(payload) {
                 Some(ScriptEvent::Ready) => ScriptLine::Ready,
                 Some(ScriptEvent::Dropped(n)) => ScriptLine::Dropped(n),
@@ -199,6 +235,36 @@ pub fn parse_script_line(line: &str) -> ScriptLine {
             text: error_text(&msg),
         },
         _ => console(),
+    }
+}
+
+/// Whether a send payload is one of our events: not event-shaped, carrying
+/// the run's nonce, or event-shaped without it.
+enum Stamp {
+    None,
+    Ours,
+    Forged,
+}
+
+/// The `kind` of a payload with `"aemu": 1`.
+fn kind_of(payload: &Value) -> Option<&str> {
+    let p = payload.as_object()?;
+    if p.get("aemu").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    p.get("kind")?.as_str()
+}
+
+fn stamp(payload: &Value, nonce: &RunNonce) -> Stamp {
+    match kind_of(payload) {
+        Some(kind) if NONCE_KINDS.contains(&kind) => {
+            if payload.get("nonce").and_then(Value::as_str) == Some(nonce.expose()) {
+                Stamp::Ours
+            } else {
+                Stamp::Forged
+            }
+        }
+        _ => Stamp::None,
     }
 }
 

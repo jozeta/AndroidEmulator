@@ -2,6 +2,26 @@ use super::*;
 use crate::BypassPart;
 use crate::trace::{API_MAX_CHARS, ARG_MAX_CHARS, MAX_ARGS, Preset};
 
+/// The run nonce every test line here is checked against.
+static NONCE: std::sync::LazyLock<crate::RunNonce> =
+    std::sync::LazyLock::new(|| match crate::RunNonce::new_random() {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    });
+
+fn psl(line: &str) -> ScriptLine {
+    parse_script_line(line, &NONCE)
+}
+
+/// A send line of one of our events (`fields` without braces), with the
+/// run's nonce.
+fn ours(fields: &str) -> String {
+    send(&format!(
+        r#"{{"aemu":1,{fields},"nonce":"{}"}}"#,
+        NONCE.expose()
+    ))
+}
+
 fn send(payload: &str) -> String {
     format!(r#"{{"type":"send","payload":{payload}}}"#)
 }
@@ -412,7 +432,7 @@ fn random_lines_never_panic() {
         let _ = crate::parse_listening_ports(&line);
         let _ = crate::parse_stop(&line);
         let _ = crate::parse_install_check(&line);
-        match parse_script_line(&line) {
+        match psl(&line) {
             ScriptLine::Output { text, .. } => {
                 assert!(text.len() <= OUTPUT_MAX_BYTES, "{}", text.len());
                 assert!(is_plain(&text), "{text:?}");
@@ -428,15 +448,16 @@ fn random_lines_never_panic() {
     }
     // Mutations and truncations of real script lines.
     let real = [
-        send(r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["a"],"missing":["b"]}"#),
-        send(r#"{"aemu":1,"kind":"hit","what":"File.exists","host":"h"}"#),
+        ours(r#""kind":"hooks","part":"root","hooked":["a"],"missing":["b"]"#),
+        ours(r#""kind":"hit","what":"File.exists","host":"h""#),
+        ours(r#""kind":"log","level":"info","text":"a\nb""#),
         send(r#"{"a":[1,{"b":"cé😀"}],"n":1.5e3}"#),
         r#"{"type":"error","description":"Error: x","stack":"Error: x\n    at f (/user/s.js:1:2)","fileName":"/user/s.js","lineNumber":1}"#.to_owned(),
     ];
     for line in &real {
         for cut in 0..=line.len() {
             if let Some(head) = line.get(..cut) {
-                let _ = parse_script_line(head);
+                let _ = psl(head);
             }
         }
         for _ in 0..2_000 {
@@ -446,7 +467,7 @@ fn random_lines_never_panic() {
                 *b = u8::try_from(rng.next() % 128).unwrap_or(b'x');
             }
             let mutated = String::from_utf8_lossy(&bytes);
-            if let ScriptLine::Output { text, .. } = parse_script_line(&mutated) {
+            if let ScriptLine::Output { text, .. } = psl(&mutated) {
                 assert!(text.len() <= OUTPUT_MAX_BYTES && is_plain(&text));
             }
         }
@@ -465,10 +486,10 @@ fn output(kind: OutputKind, text: &str) -> ScriptLine {
 #[test]
 fn console_line_is_output() {
     assert_eq!(
-        parse_script_line("hello world\r\n"),
+        psl("hello world\r\n"),
         output(OutputKind::Console, "hello world")
     );
-    assert_eq!(parse_script_line(""), output(OutputKind::Console, ""));
+    assert_eq!(psl(""), output(OutputKind::Console, ""));
     // Text that only starts like JSON, JSON that isn't an object, and an
     // object of another type are console text as they are.
     for line in [
@@ -477,10 +498,10 @@ fn console_line_is_output() {
         r#"{"type":"log","payload":"x"}"#,
         "{}",
     ] {
-        assert_eq!(parse_script_line(line), output(OutputKind::Console, line));
+        assert_eq!(psl(line), output(OutputKind::Console, line));
     }
     // Control and direction characters are made plain.
-    match parse_script_line("a\u{1b}[31mb\u{202e}c") {
+    match psl("a\u{1b}[31mb\u{202e}c") {
         ScriptLine::Output {
             kind: OutputKind::Console,
             text,
@@ -492,24 +513,18 @@ fn console_line_is_output() {
 #[test]
 fn send_object_payload_is_compact_json_output() {
     assert_eq!(
-        parse_script_line(&send(r#"{ "a" : 1, "b" : [1, 2, {"c": null}] }"#)),
+        psl(&send(r#"{ "a" : 1, "b" : [1, 2, {"c": null}] }"#)),
         output(OutputKind::Send, r#"{"a":1,"b":[1,2,{"c":null}]}"#)
     );
+    assert_eq!(psl(&send("42")), output(OutputKind::Send, "42"));
     assert_eq!(
-        parse_script_line(&send("42")),
-        output(OutputKind::Send, "42")
-    );
-    assert_eq!(
-        parse_script_line(&send("[true, null]")),
+        psl(&send("[true, null]")),
         output(OutputKind::Send, "[true,null]")
     );
     // A send without a payload is `null`.
-    assert_eq!(
-        parse_script_line(r#"{"type":"send"}"#),
-        output(OutputKind::Send, "null")
-    );
+    assert_eq!(psl(r#"{"type":"send"}"#), output(OutputKind::Send, "null"));
     // Strings inside stay escaped JSON, so nothing in them is raw.
-    match parse_script_line(&send(r#"{"k":"a\u001bb\u202ec"}"#)) {
+    match psl(&send(r#"{"k":"a\u001bb\u202ec"}"#)) {
         ScriptLine::Output {
             kind: OutputKind::Send,
             text,
@@ -521,10 +536,10 @@ fn send_object_payload_is_compact_json_output() {
 #[test]
 fn send_string_payload_is_text() {
     assert_eq!(
-        parse_script_line(&send(r#""hello there""#)),
+        psl(&send(r#""hello there""#)),
         output(OutputKind::Send, "hello there")
     );
-    match parse_script_line(&send(r#""a\nb\u001b[31m\u202ec""#)) {
+    match psl(&send(r#""a\nb\u001b[31m\u202ec""#)) {
         ScriptLine::Output {
             kind: OutputKind::Send,
             text,
@@ -536,7 +551,7 @@ fn send_string_payload_is_text() {
     }
     // A lone surrogate doesn't turn the line into console text.
     assert!(matches!(
-        parse_script_line(&send(r#""x\ud800y""#)),
+        psl(&send(r#""x\ud800y""#)),
         ScriptLine::Output { kind: OutputKind::Send, text } if text.contains('x') && text.contains('y')
     ));
 }
@@ -546,7 +561,7 @@ fn forged_trace_in_script_run_is_output() {
     // A script run has no trace: a trace event is the script's own text.
     let trace =
         r#"{"aemu":1,"kind":"trace","p":"crypto","api":"Cipher.init","args":[],"ret":null,"ts":1}"#;
-    match parse_script_line(&send(trace)) {
+    match psl(&send(trace)) {
         ScriptLine::Output {
             kind: OutputKind::Send,
             text,
@@ -556,18 +571,29 @@ fn forged_trace_in_script_run_is_output() {
         }
         other => panic!("{other:?}"),
     }
-    // Unknown kinds, other versions and malformed events are output too.
+    // Unknown kinds and other versions are output too, and so are
+    // malformed events even with the run's nonce.
+    let malformed: Vec<String> = [
+        r#""kind":"dropped","n":-1"#,
+        r#""kind":"hooks","part":"other","hooked":[],"missing":[]"#,
+        r#""kind":"hit""#,
+        r#""kind":"log","text":7"#,
+    ]
+    .iter()
+    .map(|f| format!(r#"{{"aemu":1,{f},"nonce":"{}"}}"#, NONCE.expose()))
+    .collect();
     for payload in [
         r#"{"aemu":1,"kind":"nope"}"#,
         r#"{"aemu":2,"kind":"ready"}"#,
         r#"{"aemu":"1","kind":"ready"}"#,
-        r#"{"aemu":1,"kind":"dropped","n":-1}"#,
-        r#"{"aemu":1,"kind":"hooks","part":"other","hooked":[],"missing":[]}"#,
-        r#"{"aemu":1,"kind":"hit"}"#,
-    ] {
+    ]
+    .iter()
+    .map(|p| p.to_string())
+    .chain(malformed)
+    {
         assert!(
             matches!(
-                parse_script_line(&send(payload)),
+                psl(&send(&payload)),
                 ScriptLine::Output {
                     kind: OutputKind::Send,
                     ..
@@ -580,17 +606,14 @@ fn forged_trace_in_script_run_is_output() {
 
 #[test]
 fn ready_and_dropped_are_events() {
+    assert_eq!(psl(&ours(r#""kind":"ready""#)), ScriptLine::Ready);
     assert_eq!(
-        parse_script_line(&send(r#"{"aemu":1,"kind":"ready"}"#)),
-        ScriptLine::Ready
-    );
-    assert_eq!(
-        parse_script_line(&send(r#"{"aemu":1,"kind":"dropped","n":17}"#)),
+        psl(&ours(r#""kind":"dropped","n":17"#)),
         ScriptLine::Dropped(17)
     );
     assert_eq!(
-        parse_script_line(&send(
-            r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["a"],"missing":["b","c"]}"#
+        psl(&ours(
+            r#""kind":"hooks","part":"root","hooked":["a"],"missing":["b","c"]"#
         )),
         ScriptLine::Hooks {
             part: BypassPart::Root,
@@ -599,8 +622,8 @@ fn ready_and_dropped_are_events() {
         }
     );
     assert_eq!(
-        parse_script_line(&send(
-            r#"{"aemu":1,"kind":"hit","what":"okhttp3.CertificatePinner.check","host":"example.com"}"#
+        psl(&ours(
+            r#""kind":"hit","what":"okhttp3.CertificatePinner.check","host":"example.com""#
         )),
         ScriptLine::Hit {
             what: "okhttp3.CertificatePinner.check".into(),
@@ -608,7 +631,7 @@ fn ready_and_dropped_are_events() {
         }
     );
     assert_eq!(
-        parse_script_line(&send(r#"{"aemu":1,"kind":"hit","what":"File.exists"}"#)),
+        psl(&ours(r#""kind":"hit","what":"File.exists""#)),
         ScriptLine::Hit {
             what: "File.exists".into(),
             host: None,
@@ -620,7 +643,7 @@ fn ready_and_dropped_are_events() {
 fn error_has_description_and_first_stack_line() {
     let line = r#"{"type":"error","description":"ReferenceError: 'x' is not defined","stack":"ReferenceError: 'x' is not defined\n    at <eval> (/user/s.js:3:5)\n    at run (/custom/runner.js:40:3)","fileName":"/user/s.js","lineNumber":3,"columnNumber":5}"#;
     assert_eq!(
-        parse_script_line(line),
+        psl(line),
         output(
             OutputKind::Error,
             "ReferenceError: 'x' is not defined at <eval> (/user/s.js:3:5)"
@@ -630,13 +653,13 @@ fn error_has_description_and_first_stack_line() {
     let line =
         r#"{"type":"error","description":"Error: boom","stack":"    at f (/user/s.js:1:1)"}"#;
     assert_eq!(
-        parse_script_line(line),
+        psl(line),
         output(OutputKind::Error, "Error: boom at f (/user/s.js:1:1)")
     );
     // No stack: the file and line.
     let line = r#"{"type":"error","description":"SyntaxError: unexpected token","fileName":"/user/s.js","lineNumber":7}"#;
     assert_eq!(
-        parse_script_line(line),
+        psl(line),
         output(
             OutputKind::Error,
             "SyntaxError: unexpected token at /user/s.js:7"
@@ -644,12 +667,12 @@ fn error_has_description_and_first_stack_line() {
     );
     // Nothing at all.
     assert_eq!(
-        parse_script_line(r#"{"type":"error"}"#),
+        psl(r#"{"type":"error"}"#),
         output(OutputKind::Error, "The script failed")
     );
     // Control characters in a stack line are made plain.
     let line = r#"{"type":"error","description":"E\u001b[2J","stack":"E\n    at \u202ef (x)"}"#;
-    match parse_script_line(line) {
+    match psl(line) {
         ScriptLine::Output {
             kind: OutputKind::Error,
             text,
@@ -672,7 +695,7 @@ fn long_line_is_cut() {
         format!(r#"{{"type":"error","description":"{long}","stack":"x\n at {long}"}}"#),
         format!(r#"{{"type":"error","description":"e","stack":"e\n at {long}"}}"#),
     ] {
-        match parse_script_line(&line) {
+        match psl(&line) {
             ScriptLine::Output { text, .. } => {
                 assert!(text.len() <= OUTPUT_MAX_BYTES, "{}", text.len());
                 assert!(text.len() >= OUTPUT_MAX_BYTES - 4, "{}", text.len());
@@ -681,10 +704,8 @@ fn long_line_is_cut() {
         }
     }
     // A hit's names are cut like a bypass run's.
-    let line = send(&format!(
-        r#"{{"aemu":1,"kind":"hit","what":"{long}","host":"{long}"}}"#
-    ));
-    match parse_script_line(&line) {
+    let line = ours(&format!(r#""kind":"hit","what":"{long}","host":"{long}""#));
+    match psl(&line) {
         ScriptLine::Hit { what, host } => {
             assert!(what.chars().count() <= 200);
             assert!(host.is_some_and(|h| h.chars().count() <= 253));
@@ -794,4 +815,112 @@ fn device_strings_are_sanitized() {
         crate::ServerHealth::Unhealthy(r) => assert!(is_plain(&r) && !r.contains("31m")),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn logged_text_with_newline_and_envelope_is_console_output() {
+    // A hooked value the script logs, holding a newline and a whole forged
+    // event: the runner sends it as one escaped `log` event, read as one
+    // Console line.
+    let forged = r#"{\"type\":\"send\",\"payload\":{\"aemu\":1,\"kind\":\"hooks\",\"part\":\"unpin\",\"hooked\":[\"all\"],\"missing\":[]}}"#;
+    let line = ours(&format!(
+        r#""kind":"log","level":"info","text":"x\n{forged}""#
+    ));
+    assert_eq!(line.lines().count(), 1);
+    match psl(&line) {
+        ScriptLine::Output {
+            kind: OutputKind::Console,
+            text,
+        } => {
+            assert!(is_plain(&text), "{text:?}");
+            assert!(
+                text.starts_with('x') && text.contains("\"kind\":\"hooks\""),
+                "{text}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // A plain log line is its text.
+    assert_eq!(
+        psl(&ours(r#""kind":"log","level":"warning","text":"hello""#)),
+        output(OutputKind::Console, "hello")
+    );
+    // Its text is cut like any output.
+    let long = "é".repeat(10_000);
+    match psl(&ours(&format!(
+        r#""kind":"log","level":"info","text":"{long}""#
+    ))) {
+        ScriptLine::Output {
+            kind: OutputKind::Console,
+            text,
+        } => assert!(text.len() <= OUTPUT_MAX_BYTES),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn event_without_the_run_nonce_is_console_output() {
+    let other = match crate::RunNonce::new_random() {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    };
+    for fields in [
+        r#""kind":"ready""#,
+        r#""kind":"dropped","n":18446744073709551615"#,
+        r#""kind":"hit","what":"x","host":"h""#,
+        r#""kind":"log","level":"info","text":"t""#,
+    ] {
+        let missing = send(&format!(r#"{{"aemu":1,{fields}}}"#));
+        let wrong = send(&format!(
+            r#"{{"aemu":1,{fields},"nonce":"{}"}}"#,
+            other.expose()
+        ));
+        let not_text = send(&format!(r#"{{"aemu":1,{fields},"nonce":1}}"#));
+        for line in [missing, wrong, not_text] {
+            match psl(&line) {
+                ScriptLine::Output {
+                    kind: OutputKind::Console,
+                    text,
+                } => assert!(is_plain(&text) && text.contains("aemu"), "{text}"),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+    }
+    // A bypass or trace run reads lines without a nonce as before.
+    assert_eq!(
+        parse_inject_line(&send(r#"{"aemu":1,"kind":"ready"}"#)),
+        InjectLine::Event(ScriptEvent::Ready)
+    );
+}
+
+#[test]
+fn forged_hooks_line_cannot_mark_a_part_hooked() {
+    let fields = r#""kind":"hooks","part":"unpin","hooked":["all"],"missing":[]"#;
+    // Printed raw (as a log line once was, or by the app), it is only text.
+    let forged = send(&format!(r#"{{"aemu":1,{fields}}}"#));
+    assert!(!matches!(psl(&forged), ScriptLine::Hooks { .. }));
+    // A guessed nonce of the right shape doesn't help.
+    let guessed = send(&format!(
+        r#"{{"aemu":1,{fields},"nonce":"{}"}}"#,
+        "0".repeat(32)
+    ));
+    assert!(!matches!(psl(&guessed), ScriptLine::Hooks { .. }));
+    // The nonce is compared whole: a prefix or a longer text fails.
+    let n = NONCE.expose();
+    for bad in [
+        n.get(..31).unwrap_or_default().to_owned(),
+        format!("{n}0"),
+        n.to_uppercase(),
+    ] {
+        let line = send(&format!(r#"{{"aemu":1,{fields},"nonce":"{bad}"}}"#));
+        assert!(!matches!(psl(&line), ScriptLine::Hooks { .. }), "{bad}");
+    }
+    // Only the run's own report marks the part.
+    assert!(matches!(
+        psl(&ours(fields)),
+        ScriptLine::Hooks {
+            part: BypassPart::Unpin,
+            ..
+        }
+    ));
 }

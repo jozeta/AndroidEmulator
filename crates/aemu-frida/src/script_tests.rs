@@ -1,5 +1,12 @@
 use super::*;
 
+fn test_nonce() -> crate::RunNonce {
+    match crate::RunNonce::new_random() {
+        Ok(n) => n,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 #[test]
 fn names_valid_and_invalid() {
     assert_eq!(MAX_SCRIPT_NAME, 48);
@@ -67,7 +74,7 @@ fn java_template_uses_exact_overload_when_params_known() {
     assert!(EMPTY_TEMPLATE.contains("Java"));
     assert!(EMPTY_TEMPLATE.contains("registerClass"));
     for t in [EMPTY_TEMPLATE, exact.as_str(), every.as_str()] {
-        assert!(crate::script_bundle("t", t, &[]).is_ok());
+        assert!(crate::script_bundle("t", t, &[], &test_nonce()).is_ok());
         assert!(!t.contains("Script.evaluate"));
     }
 }
@@ -158,5 +165,5 @@ fn native_template_uses_frida_17_api() {
     ] {
         assert!(!t.contains(removed), "uses Frida 16's {removed}");
     }
-    assert!(crate::script_bundle("n", &t, &[]).is_ok());
+    assert!(crate::script_bundle("n", &t, &[], &test_nonce()).is_ok());
 }

@@ -25,13 +25,29 @@ let dropped = 0;
 // of the global one. That cap is for the script's output; our events keep
 // their own cap below. Null if Frida has no `_send` (then send() is used).
 export const rawSend = (typeof globalThis._send === 'function') ? globalThis._send : null;
+const stringify = JSON.stringify;
 
-// Posts one message as Frida's send(payload) does.
+// A custom script run's nonce (set once, by the generated
+// `/custom/nonce.js`, before any part is evaluated); null in bypass and
+// trace runs. The host takes an event of a script run only with it, so
+// text the app controls can't pass for one. There is no getter; it is not
+// a secret from the user's own script, which shares this JS realm.
+let nonce = null;
+
+export function setNonce (n) {
+  if (nonce === null && typeof n === 'string') {
+    nonce = n;
+  }
+}
+
+// Posts one message as Frida's send(payload) does, with the run's nonce
+// (an own data property of a new object, so no setter sees it).
 function post (payload) {
+  const stamped = (nonce === null) ? payload : { ...payload, nonce: nonce };
   if (rawSend !== null) {
-    rawSend(JSON.stringify({ type: 'send', payload: payload }), null);
+    rawSend(stringify({ type: 'send', payload: stamped }), null);
   } else {
-    send(payload);
+    send(stamped);
   }
 }
 
