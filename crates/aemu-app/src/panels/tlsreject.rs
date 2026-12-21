@@ -19,8 +19,8 @@ use crate::widgets::{self, muted};
 use aemu_core::{
     CertStatus, Command, DeviceKind, FlowSummary, FridaCommand, FridaRunState, FridaView,
     MAX_GROUP_FLOWS, MAX_RUNS_PER_DEVICE, OffsetDateTime, ReasonFacts, RejectGroup, RejectReason,
-    RunId, RunKind, RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason,
-    unpin_outcome,
+    RunId, RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason,
+    unpin_outcome, unpin_run,
 };
 use egui::{Align, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -569,13 +569,8 @@ impl TlsRejectView {
             return Some((f.clone(), None));
         }
         if u.run.is_none() {
-            u.run = runs
-                .iter()
-                .filter(|r| {
-                    r.package == package && r.kind == RunKind::Unpin && !u.before.contains(&r.run.0)
-                })
-                .max_by_key(|r| (r.started, r.run.0))
-                .map(|r| r.run);
+            // Unpin alone or in a union with other bypass parts.
+            u.run = unpin_run(runs, package, &u.before).map(|r| r.run);
         }
         let view_gone = self.frida.is_none();
         let Some(id) = u.run else {
@@ -1022,7 +1017,7 @@ mod tests {
         RunView {
             run: RunId(id),
             package: "com.a".into(),
-            kind: RunKind::Unpin,
+            kind: aemu_core::RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
             started: at(5),
             spawned: spawned.map(at),
             ended: ended.map(at),
@@ -1031,6 +1026,7 @@ mod tests {
             } else {
                 FridaRunState::Running
             },
+            ready_parts: vec![],
             hooked: vec![],
             missing: vec![],
             hits: 0,

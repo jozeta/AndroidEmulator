@@ -1,8 +1,9 @@
-// The pinning bypass. Hooks the platform's and common libraries' pinning
-// and trust checks so they pass, each in its own try, retrying for classes
-// the app loads later. Reports once which hooks were placed and which
-// classes or methods weren't found, and sends a `hit` (with the host only)
-// each time a check is bypassed.
+// The pinning bypass (the Unpin part of a bypass run, imported by the
+// generated `/bypass/main.js`). Hooks the platform's and common libraries'
+// pinning and trust checks so they pass, each in its own try, retrying for
+// classes the app loads later. Reports once which hooks were placed and
+// which classes or methods weren't found (part `unpin`), and sends a `hit`
+// (with the host only) each time a check is bypassed.
 //
 // Not covered: Flutter and other native TLS (BoringSSL in libflutter.so),
 // Cronet's native pinning, custom native checks, and obfuscated copies of
@@ -94,6 +95,6 @@ Java.perform(() => {
     bypass('com.datatheorem.android.trustkit.pinning.OkHostnameVerifier', 'verify',
       () => true, stringAt(0))
   ], (hooked, missing) => {
-    sendReport({ kind: 'unpin', hooked: hooked, missing: missing });
+    sendReport({ kind: 'hooks', part: 'unpin', hooked: hooked, missing: missing });
   });
 });

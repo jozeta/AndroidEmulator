@@ -422,6 +422,11 @@ impl WorkspaceManifest {
 }
 
 /// One app's Frida plan: what to run on it when the workspace is opened.
+///
+/// Its shape is M5's and stays so (M6 decision 9): `unpin` is the only
+/// bypass part a workspace keeps (root and screenshot bypasses and custom
+/// scripts are not saved), so a 1.3.0 `scripts.json` loads unchanged and
+/// a 1.4.0 one opens in 1.3.0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FridaPlanEntry {
     pub package: String,
@@ -992,6 +997,35 @@ mod tests {
             WorkspaceScripts::from_json(text),
             Err(WorkspaceError::Damaged(_))
         ));
+    }
+
+    #[test]
+    fn m5_frida_plan_with_unpin_still_loads() {
+        // A 1.3.0 `scripts.json`: Unpin is a flag, the presets their ids.
+        let text = br#"{"frida":[{"package":"com.example.app","unpin":true,"presets":["crypto","prefs"]},{"package":"com.example.other","unpin":true}]}"#;
+        let s = WorkspaceScripts::from_json(text).unwrap();
+        assert_eq!(
+            s.frida,
+            vec![
+                FridaPlanEntry {
+                    package: "com.example.app".into(),
+                    unpin: true,
+                    presets: vec![Preset::Crypto, Preset::Prefs],
+                },
+                FridaPlanEntry {
+                    package: "com.example.other".into(),
+                    unpin: true,
+                    presets: vec![],
+                },
+            ]
+        );
+        // And it is written back in the same shape.
+        let back = String::from_utf8(s.to_json().unwrap()).unwrap();
+        assert!(back.contains(r#""unpin": true"#), "{back}");
+        assert!(
+            !back.contains("parts") && !back.contains("bypass"),
+            "{back}"
+        );
     }
 
     #[test]

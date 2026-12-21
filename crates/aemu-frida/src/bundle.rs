@@ -13,6 +13,7 @@
 //! there is none.
 
 use crate::trace::Preset;
+use serde::{Deserialize, Serialize};
 
 /// The vendored `frida-java-bridge` release.
 pub const BRIDGE_VERSION: &str = "7.1.0";
@@ -111,8 +112,69 @@ const BRIDGE: [JsAsset; 16] = [
 const ALIASES: [(&str, &str); 2] = [("frida-java-bridge", BRIDGE_ENTRY), ("buffer", BUFFER_SHIM)];
 
 const UNPIN: JsAsset = js!("unpin.js");
+const ROOT: JsAsset = js!("bypass/root.js");
+const SCREENSHOTS: JsAsset = js!("bypass/screenshots.js");
 const COMMON: JsAsset = js!("trace/common.js");
 const BUFFER: JsAsset = js!("shim/buffer.js");
+
+/// One part of a bypass run: our own generic hooks (decision 7). Parts
+/// combine in one run; the core restarts an app with the union of its
+/// bypass run's parts and the new ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BypassPart {
+    /// Certificate-pinning bypass (`unpin.js`).
+    Unpin,
+    /// Root-detection bypass (`bypass/root.js`).
+    Root,
+    /// Screenshot-block bypass (`bypass/screenshots.js`).
+    Screenshots,
+}
+
+impl BypassPart {
+    /// Every part, in display and packing order.
+    pub const ALL: [BypassPart; 3] = [BypassPart::Unpin, BypassPart::Root, BypassPart::Screenshots];
+
+    /// The name shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            BypassPart::Unpin => "Unpin",
+            BypassPart::Root => "Root detection",
+            BypassPart::Screenshots => "Screenshots",
+        }
+    }
+
+    /// The id in script events (`"part"`) and in serde.
+    pub fn id(self) -> &'static str {
+        match self {
+            BypassPart::Unpin => "unpin",
+            BypassPart::Root => "root",
+            BypassPart::Screenshots => "screenshots",
+        }
+    }
+
+    /// The part with exactly this [`BypassPart::id`].
+    pub fn from_id(id: &str) -> Option<BypassPart> {
+        BypassPart::ALL.into_iter().find(|p| p.id() == id)
+    }
+
+    fn asset(self) -> JsAsset {
+        match self {
+            BypassPart::Unpin => UNPIN,
+            BypassPart::Root => ROOT,
+            BypassPart::Screenshots => SCREENSHOTS,
+        }
+    }
+
+    /// How `/bypass/main.js` imports the part.
+    fn import(self) -> &'static str {
+        match self {
+            BypassPart::Unpin => "../unpin.js",
+            BypassPart::Root => "./root.js",
+            BypassPart::Screenshots => "./screenshots.js",
+        }
+    }
+}
 
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {
@@ -134,9 +196,31 @@ fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
     modules
 }
 
-/// The pinning bypass (`/unpin.js`) with everything it imports.
+/// The pinning bypass alone: [`bypass_bundle`] of [`BypassPart::Unpin`].
 pub fn unpin_bundle() -> String {
-    pack(&UNPIN, &with_runtime(&[COMMON]), &ALIASES)
+    bypass_bundle(&[BypassPart::Unpin])
+}
+
+/// A bypass run of `parts` (each once, in [`BypassPart::ALL`] order). The
+/// entry `/bypass/main.js` is generated: it imports `common.js` and the
+/// chosen parts, which install their hooks as they are evaluated (imports
+/// first, in order), then sends `ready` once. With no part it only sends
+/// `ready` (the core never runs that).
+pub fn bypass_bundle(parts: &[BypassPart]) -> String {
+    let chosen: Vec<BypassPart> = BypassPart::ALL
+        .into_iter()
+        .filter(|p| parts.contains(p))
+        .collect();
+    let mut main = String::from("import { sendReport } from '../trace/common.js';\n");
+    for p in &chosen {
+        main.push_str(&format!("import '{}';\n", p.import()));
+    }
+    main.push_str("sendReport({ kind: 'ready' });\n");
+    let mut first = vec![COMMON];
+    first.extend(chosen.iter().map(|p| p.asset()));
+    let mut assets = vec![("/bypass/main.js", main.as_str())];
+    assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
+    pack_sources(&assets, &ALIASES)
 }
 
 /// A trace run hooking `presets` (each once, in [`Preset::ALL`] order). The

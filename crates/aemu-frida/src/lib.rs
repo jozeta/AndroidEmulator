@@ -21,7 +21,9 @@ mod output;
 mod text;
 mod trace;
 
-pub use bundle::{BRIDGE_VERSION, JsAsset, pack, trace_bundle, unpin_bundle};
+pub use bundle::{
+    BRIDGE_VERSION, BypassPart, JsAsset, bypass_bundle, pack, trace_bundle, unpin_bundle,
+};
 pub use device::{
     DEVICE_ROOT, INJECT_RUN_SH, INSTALL_CHECK_SH, InjectTarget, InstalledFile, PlanError,
     RUN_LIST_SH, RUN_SECURE_SH, RUN_STOP_SH, RUN_UNLINK_SH, RunId, SECURE_SH, SERVER_ENDED,

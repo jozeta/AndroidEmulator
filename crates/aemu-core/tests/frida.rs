@@ -272,6 +272,34 @@ exit 0"#
     }
 
     #[test]
+    fn play_store_bypass_is_refused_with_reason() {
+        let mut h = Harness::new();
+        let dev = h.tmp.path().join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        h.with_adb(&device_rules(&dev));
+        plant_frida(&h);
+        let id = h.running(DeviceKind::PlayStore);
+        for parts in [
+            vec![BypassPart::Root],
+            vec![BypassPart::Screenshots],
+            vec![BypassPart::Unpin, BypassPart::Root],
+        ] {
+            h.send(Command::Frida(FridaCommand::Bypass {
+                device: id.clone(),
+                package: "com.example.app".into(),
+                parts,
+            }));
+            let e = device_error(&mut h, &id, "Frida");
+            assert_eq!(e.next_step, FRIDA_NEEDS_ROOT);
+        }
+        h.drain(Duration::from_millis(300));
+        // The app is never touched and nothing is pushed or run.
+        assert!(lines(&dev, "force-stops").is_empty());
+        assert!(lines(&dev, "pushes").is_empty());
+        assert!(lines(&dev, "injects").is_empty());
+    }
+
+    #[test]
     fn unsupported_abi_is_refused_with_reason() {
         let mut h = Harness::new();
         let mut spec = spec_kind("Old", DeviceKind::Research);
@@ -1124,7 +1152,7 @@ exit 0"#
             assert!(aemu_frida::RUN_SECURE_SH.contains("chmod 600"));
             assert!(aemu_frida::RUN_SECURE_SH.contains("grep -qx '0 600'"));
             let v = run_view(&h, &id, run);
-            assert_eq!(v.kind, RunKind::Unpin);
+            assert_eq!(v.kind, RunKind::Bypass(vec![BypassPart::Unpin]));
             assert_eq!(v.package, PKG);
             assert_eq!(v.state, FridaRunState::Running);
 
@@ -1187,7 +1215,7 @@ exit 0"#
         fn events_are_batched() {
             let (mut h, id, _dev) = frida_device(|dev| {
                 let mut out = String::new();
-                out.push_str(r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["okhttp3.CertificatePinner"],"missing":["\u001b[31mTrustKit"]}}"#);
+                out.push_str(r#"{"type":"send","payload":{"aemu":1,"kind":"hooks","part":"unpin","hooked":["okhttp3.CertificatePinner"],"missing":["\u001b[31mTrustKit"]}}"#);
                 out.push('\n');
                 out.push_str(r#"{"type":"send","payload":{"aemu":1,"kind":"hit","what":"okhttp3.CertificatePinner","host":"api.example.com"}}"#);
                 out.push('\n');
@@ -1200,9 +1228,12 @@ exit 0"#
             });
             let run = run_started(&mut h, &id, PKG);
             let (_, u) = wait_run(&mut h, &id, "the unpin report", |u| {
-                matches!(u, RunUpdate::Unpin { .. })
+                matches!(u, RunUpdate::Hooks { .. })
             });
-            let RunUpdate::Unpin { hooked, missing } = u else {
+            let RunUpdate::Hooks {
+                hooked, missing, ..
+            } = u
+            else {
                 unreachable!()
             };
             assert_eq!(hooked, ["okhttp3.CertificatePinner"]);
@@ -1463,7 +1494,10 @@ exit 0"#
                 .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
                 .unwrap();
             assert!(stop < inject);
-            assert_eq!(run_view(&h, &id, run).kind, RunKind::Unpin);
+            assert_eq!(
+                run_view(&h, &id, run).kind,
+                RunKind::Bypass(vec![BypassPart::Unpin])
+            );
         }
 
         /// A TLS rejection of `PKG` on `device` that started at `at`.
@@ -1634,7 +1668,7 @@ exit 0"#
             let (mut h, id, _dev) = frida_device(|dev| {
                 std::fs::write(
                     dev.join("inject-out"),
-                    r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["okhttp3.CertificatePinner","TrustManagerImpl"],"missing":["TrustKit"]}}"#.to_owned() + "\n",
+                    r#"{"type":"send","payload":{"aemu":1,"kind":"hooks","part":"unpin","hooked":["okhttp3.CertificatePinner","TrustManagerImpl"],"missing":["TrustKit"]}}"#.to_owned() + "\n",
                 )
                 .unwrap();
             });
@@ -1691,7 +1725,7 @@ exit 0"#
         /// parse all the same.
         #[test]
         fn crlf_lines_parse() {
-            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["TrustManagerImpl"],"missing":["TrustKit"]}}"#;
+            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"hooks","part":"unpin","hooked":["TrustManagerImpl"],"missing":["TrustKit"]}}"#;
             let hit = r#"{"type":"send","payload":{"aemu":1,"kind":"hit","what":"TrustManagerImpl","host":"example.com"}}"#;
             let (mut h, id, _dev) = frida_device(|dev| {
                 std::fs::write(
@@ -1702,9 +1736,12 @@ exit 0"#
             });
             let run = run_started(&mut h, &id, PKG);
             let (_, update) = wait_run(&mut h, &id, "the unpin report", |u| {
-                matches!(u, RunUpdate::Unpin { .. })
+                matches!(u, RunUpdate::Hooks { .. })
             });
-            let RunUpdate::Unpin { hooked, missing } = update else {
+            let RunUpdate::Hooks {
+                hooked, missing, ..
+            } = update
+            else {
                 unreachable!()
             };
             assert_eq!(hooked, ["TrustManagerImpl"]);
@@ -1765,7 +1802,7 @@ exit 0"#
         /// is closed.
         #[test]
         fn stop_drains_the_tail_before_closing() {
-            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["TrustManagerImpl"],"missing":[]}}"#;
+            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"hooks","part":"unpin","hooked":["TrustManagerImpl"],"missing":[]}}"#;
             let (mut h, id, dev) = frida_device(|dev| {
                 std::fs::write(dev.join("inject-tail"), format!("{report}\r\n")).unwrap();
             });
@@ -1776,7 +1813,7 @@ exit 0"#
             }));
             assert_eq!(ended_of(&mut h, &id, run), "Stopped");
             let unpin_at = h.seen.iter().position(|e| {
-                matches!(e, Event::FridaRun { run: r, update: RunUpdate::Unpin { hooked, .. }, .. }
+                matches!(e, Event::FridaRun { run: r, update: RunUpdate::Hooks { hooked, .. }, .. }
                     if *r == run && hooked.as_slice() == ["TrustManagerImpl"])
             });
             let ended_at = h.seen.iter().position(|e| {
@@ -2220,8 +2257,107 @@ exit 0"#
             assert!(lines(&dev, "run-stops").contains(&traced.0.to_string()));
             assert_eq!(lines(&dev, "force-stops"), [PKG, PKG]);
             let v = run_view(&h, &id, unpinned);
-            assert_eq!((v.state, v.kind), (FridaRunState::Running, RunKind::Unpin));
+            assert_eq!(
+                (v.state, v.kind),
+                (
+                    FridaRunState::Running,
+                    RunKind::Bypass(vec![BypassPart::Unpin])
+                )
+            );
             // The ended trace stays in the store.
+            assert_eq!(h.handle().traces().traces(&id).len(), 1);
+        }
+
+        fn bypass(h: &mut Harness, id: &str, package: &str, parts: &[BypassPart]) {
+            h.send(Command::Frida(FridaCommand::Bypass {
+                device: id.to_owned(),
+                package: package.to_owned(),
+                parts: parts.to_vec(),
+            }));
+        }
+
+        fn bypass_started(h: &mut Harness, id: &str, package: &str, parts: &[BypassPart]) -> RunId {
+            started_by(h, id, package, |h| bypass(h, id, package, parts))
+        }
+
+        #[test]
+        fn bypass_root_force_stops_then_spawns() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let run = bypass_started(&mut h, &id, PKG, &[BypassPart::Root]);
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -f {PKG}", run.0)]
+            );
+            let adb = adb_text(&h);
+            let stop = adb.find("'am' 'force-stop'").unwrap();
+            let inject = adb
+                .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
+                .unwrap();
+            assert!(stop < inject);
+            // The root bypass alone was pushed.
+            assert_eq!(
+                std::fs::read_to_string(dev.join(format!("{}.js", run.0))).unwrap(),
+                aemu_frida::bypass_bundle(&[BypassPart::Root])
+            );
+            let v = run_view(&h, &id, run);
+            assert_eq!(v.kind, RunKind::Bypass(vec![BypassPart::Root]));
+            assert!(!v.kind.unpins());
+            assert_eq!(v.kind.parts(), [BypassPart::Root]);
+            // No part: nothing to run, and the app isn't touched.
+            bypass(&mut h, &id, "com.example.other", &[]);
+            device_error(&mut h, &id, "Choose");
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        #[test]
+        fn root_after_unpin_restarts_with_both() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let unpinned = run_started(&mut h, &id, PKG);
+            let both = bypass_started(&mut h, &id, PKG, &[BypassPart::Root]);
+            assert_eq!(ended_of(&mut h, &id, unpinned), "Stopped");
+            assert_eq!(lines(&dev, "force-stops"), [PKG, PKG]);
+            let union = [BypassPart::Unpin, BypassPart::Root];
+            let v = run_view(&h, &id, both);
+            assert_eq!(v.kind, RunKind::Bypass(union.to_vec()));
+            assert!(v.kind.unpins());
+            assert_eq!(
+                std::fs::read_to_string(dev.join(format!("{}.js", both.0))).unwrap(),
+                aemu_frida::bypass_bundle(&union)
+            );
+            // Unpin again adds nothing new: the union stays, the app restarts.
+            let again = run_started(&mut h, &id, PKG);
+            assert_eq!(ended_of(&mut h, &id, both), "Stopped");
+            assert_eq!(
+                run_view(&h, &id, again).kind,
+                RunKind::Bypass(union.to_vec())
+            );
+            // Screenshots joins them all, in `BypassPart::ALL` order.
+            let all = bypass_started(&mut h, &id, PKG, &[BypassPart::Screenshots]);
+            assert_eq!(
+                run_view(&h, &id, all).kind,
+                RunKind::Bypass(BypassPart::ALL.to_vec())
+            );
+        }
+
+        #[test]
+        fn bypass_replaces_a_trace_run_as_unpin_did() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let traced = trace_started(&mut h, &id, PKG, &[Preset::Crypto], true);
+            let bypassed = bypass_started(&mut h, &id, PKG, &[BypassPart::Screenshots]);
+            assert_eq!(ended_of(&mut h, &id, traced), "Stopped");
+            assert!(lines(&dev, "run-stops").contains(&traced.0.to_string()));
+            assert_eq!(lines(&dev, "force-stops"), [PKG, PKG]);
+            // A trace's presets are no bypass part: only the clicked part runs.
+            let v = run_view(&h, &id, bypassed);
+            assert_eq!(
+                (v.state, v.kind),
+                (
+                    FridaRunState::Running,
+                    RunKind::Bypass(vec![BypassPart::Screenshots])
+                )
+            );
             assert_eq!(h.handle().traces().traces(&id).len(), 1);
         }
     }

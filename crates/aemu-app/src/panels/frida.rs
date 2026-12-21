@@ -16,10 +16,10 @@ use super::traces::{TraceSource, TraceView, plain, preset_names};
 use crate::model::Availability;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
-    Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
-    FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource, Highlighter,
-    JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, PackageInfo, Preset, RUN_COULDNT_START, RunId,
-    RunKind, RunUpdate, RunView, ServerHealth,
+    BypassPart, Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT,
+    FRIDA_VERSION, FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource,
+    Highlighter, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, PackageInfo, Preset,
+    RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView, ServerHealth,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
@@ -275,10 +275,27 @@ fn is_active(r: &RunView) -> bool {
     !matches!(r.state, FridaRunState::Ended(_))
 }
 
+/// The bypass parts' names, as the UI shows them ("Unpin, Root detection").
+fn part_names(parts: &[BypassPart]) -> String {
+    parts
+        .iter()
+        .map(|p| p.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn kind_text(kind: &RunKind) -> String {
     match kind {
-        RunKind::Unpin => "Unpin".to_owned(),
+        RunKind::Bypass(parts) => format!("Bypass: {}", part_names(parts)),
         RunKind::Trace(p) => format!("Trace: {}", preset_names(p)),
+        RunKind::Script { name, also } if also.is_empty() => {
+            format!("Script: {}", plain(name, NAME_CHARS))
+        }
+        RunKind::Script { name, also } => format!(
+            "Script: {} (also: {})",
+            plain(name, NAME_CHARS),
+            part_names(also)
+        ),
     }
 }
 
@@ -392,9 +409,19 @@ impl FridaTab {
         };
         match update {
             RunUpdate::State(s) => r.state = s,
-            RunUpdate::Unpin { hooked, missing } => {
-                r.hooked = hooked;
-                r.missing = missing;
+            // One part's report: added once, as the core's view merges it.
+            RunUpdate::Hooks {
+                part,
+                hooked,
+                missing,
+            } => {
+                if !r.ready_parts.contains(&part) {
+                    r.ready_parts.push(part);
+                    r.ready_parts
+                        .sort_by_key(|p| BypassPart::ALL.iter().position(|a| a == p));
+                    r.hooked.extend(hooked);
+                    r.missing.extend(missing);
+                }
             }
             RunUpdate::Hit { .. } => r.hits = r.hits.saturating_add(1),
             RunUpdate::Trace(events) => {
@@ -1072,7 +1099,7 @@ impl FridaTab {
             muted(ui, kind_text(&r.kind));
             ui.label(state_text(&r.state));
             let counted = match r.kind {
-                RunKind::Unpin => count(r.hits, "hit", "hits"),
+                RunKind::Bypass(_) | RunKind::Script { .. } => count(r.hits, "hit", "hits"),
                 RunKind::Trace(_) => count(r.events, "call", "calls"),
             };
             muted(ui, counted);
@@ -1352,6 +1379,7 @@ mod tests {
             spawned: None,
             ended: None,
             state,
+            ready_parts: vec![],
             hooked: vec![],
             missing: vec![],
             hits: 0,
@@ -1410,7 +1438,13 @@ mod tests {
             "no view yet"
         );
         let full: Vec<RunView> = (0..MAX_RUNS_PER_DEVICE as u64)
-            .map(|i| run(i, RunKind::Unpin, FridaRunState::Running))
+            .map(|i| {
+                run(
+                    i,
+                    RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
+                    FridaRunState::Running,
+                )
+            })
             .collect();
         assert_eq!(
             tab(Some(view(Some(FRIDA_VERSION), ServerHealth::Stopped, full)))
@@ -1419,7 +1453,13 @@ mod tests {
         );
         // Ended runs don't count.
         let ended: Vec<RunView> = (0..MAX_RUNS_PER_DEVICE as u64)
-            .map(|i| run(i, RunKind::Unpin, FridaRunState::Ended("done".into())))
+            .map(|i| {
+                run(
+                    i,
+                    RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
+                    FridaRunState::Ended("done".into()),
+                )
+            })
             .collect();
         assert_eq!(
             tab(Some(view(
@@ -1820,7 +1860,7 @@ mod tests {
         let mut b = Bench::research();
         let mut r = run(
             1,
-            RunKind::Unpin,
+            RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
             FridaRunState::Ended("Frida couldn't start: bad\u{1b}[31m".into()),
         );
         r.package = "com.evil\u{202e}gpj".into();
@@ -2027,6 +2067,52 @@ mod tests {
     }
 
     #[test]
+    fn run_kinds_name_their_parts() {
+        use aemu_core::BypassPart;
+        assert_eq!(
+            kind_text(&RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root])),
+            "Bypass: Unpin, Root detection"
+        );
+        assert_eq!(
+            kind_text(&RunKind::Bypass(vec![BypassPart::Unpin])),
+            "Bypass: Unpin"
+        );
+        assert_eq!(
+            kind_text(&RunKind::Script {
+                name: "probe".into(),
+                also: vec![BypassPart::Screenshots],
+            }),
+            "Script: probe (also: Screenshots)"
+        );
+        // A part's report is merged once, as the core merges it.
+        let mut tab = FridaTab {
+            view: Some(view(
+                None,
+                ServerHealth::Stopped,
+                vec![run(
+                    1,
+                    RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root]),
+                    FridaRunState::Running,
+                )],
+            )),
+            ..FridaTab::default()
+        };
+        for _ in 0..2 {
+            tab.on_run(
+                RunId(1),
+                RunUpdate::Hooks {
+                    part: BypassPart::Root,
+                    hooked: vec!["java.io.File.exists".into()],
+                    missing: vec![],
+                },
+            );
+        }
+        let r = &tab.view.as_ref().unwrap().runs[0];
+        assert_eq!(r.ready_parts, [BypassPart::Root]);
+        assert_eq!(r.hooked, ["java.io.File.exists"]);
+    }
+
+    #[test]
     fn unpin_and_trace_need_an_app_and_send_their_commands() {
         let mut b = Bench::research();
         assert!(b.drawn().iter().any(|t| t == NO_APP));
@@ -2055,7 +2141,13 @@ mod tests {
         assert!(not_check(&b.click(START_TRACE_LABEL)).is_empty());
         // Four active runs: no fifth.
         let runs = (1..=4)
-            .map(|i| run(i, RunKind::Unpin, FridaRunState::Running))
+            .map(|i| {
+                run(
+                    i,
+                    RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
+                    FridaRunState::Running,
+                )
+            })
             .collect();
         b.tab
             .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, runs));

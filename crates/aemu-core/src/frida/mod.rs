@@ -92,9 +92,20 @@ pub enum FridaCommand {
     /// Puts the `adb forward` line and the server's `--token` on the
     /// clipboard (the user's explicit "Use with my tools").
     CopyServerAccess(String),
+    /// "Unpin and restart": a [`FridaCommand::Bypass`] that adds
+    /// [`BypassPart::Unpin`](aemu_frida::BypassPart::Unpin) to the app's
+    /// bypass run (a failure comes as `ToolUpdate::UnpinFailed`).
     Unpin {
         device: String,
         package: String,
+    },
+    /// Restarts `package` with the union of `parts` and the parts of its
+    /// active bypass run (refused while a script runs in it; Research
+    /// devices only).
+    Bypass {
+        device: String,
+        package: String,
+        parts: Vec<aemu_frida::BypassPart>,
     },
     Trace {
         device: String,
@@ -114,6 +125,7 @@ impl FridaCommand {
             FridaCommand::Install { device }
             | FridaCommand::AcceptAndInstall { device }
             | FridaCommand::Unpin { device, .. }
+            | FridaCommand::Bypass { device, .. }
             | FridaCommand::Trace { device, .. }
             | FridaCommand::StopRun { device, .. } => device,
             FridaCommand::StartServer(d)
@@ -314,6 +326,11 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 }
                 Ok(())
             }
+            FridaCommand::Bypass {
+                device,
+                package,
+                parts,
+            } => runs::bypass(&c, &device, package, parts).await.map(|_| ()),
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
             FridaCommand::Trace {
                 device,

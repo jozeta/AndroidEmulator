@@ -4770,11 +4770,12 @@ mod tests {
             RunView {
                 run: RunId(id),
                 package: package.into(),
-                kind: RunKind::Unpin,
+                kind: RunKind::Bypass(vec![aemu_core::BypassPart::Unpin]),
                 started: aemu_core::OffsetDateTime::UNIX_EPOCH,
                 spawned: None,
                 ended: None,
                 state: FridaRunState::Running,
+                ready_parts: vec![],
                 hooked: vec![],
                 missing: vec![],
                 hits: 0,

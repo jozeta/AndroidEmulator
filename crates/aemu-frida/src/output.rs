@@ -12,6 +12,7 @@
 //! [`MAX_LINE`] is not parsed at all. Every string returned is made plain
 //! (control and direction characters neutralised) and capped.
 
+use crate::bundle::BypassPart;
 use crate::text::{plain_bytes, plain_chars};
 use crate::trace::{Preset, TraceEvent};
 use serde_json::{Map, Value};
@@ -22,7 +23,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub const LOG_MAX_BYTES: usize = 4 * 1024;
 /// Longest error description kept, in bytes.
 pub const ERROR_MAX_BYTES: usize = 1024;
-/// Most names in each list of an unpin report.
+/// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
 const NAME_MAX_CHARS: usize = 200;
@@ -44,12 +45,15 @@ pub enum InjectLine {
 /// What our scripts send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptEvent {
-    /// The unpin script's hooks: placed and not found (once per run).
-    UnpinReady {
+    /// One bypass part's hooks: placed and not found (once per part and
+    /// run).
+    HooksReady {
+        part: BypassPart,
         hooked: Vec<String>,
         missing: Vec<String>,
     },
-    /// A pinning check was bypassed.
+    /// A bypass hook did its work: a pinning check passed (with the host
+    /// when the check named one), root or the secure flag was hidden.
     Hit {
         what: String,
         host: Option<String>,
@@ -155,7 +159,8 @@ fn event(payload: &Value) -> Option<ScriptEvent> {
         return None;
     }
     match p.get("kind")?.as_str()? {
-        "unpin" => Some(ScriptEvent::UnpinReady {
+        "hooks" => Some(ScriptEvent::HooksReady {
+            part: BypassPart::from_id(p.get("part")?.as_str()?)?,
             hooked: names(p.get("hooked")?)?,
             missing: names(p.get("missing")?)?,
         }),

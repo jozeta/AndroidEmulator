@@ -631,7 +631,19 @@ async fn run_ticketed(
 /// whether it was unpinned and every preset it was traced with (in
 /// `Preset::ALL` order). The [`MAX_FRIDA_PLAN`] apps run most recently, in
 /// the order they were first run.
+///
+/// Decision 9: the plan keeps M5's shape. Of a bypass run only its Unpin
+/// is kept (root and screenshot bypasses are not saved), and a script run
+/// adds nothing (its "also" parts neither): workspace scripts need their
+/// own design, because a shared script runs as root. A run that keeps
+/// nothing doesn't count as the app's.
 fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
+    let kept = |kind: &crate::RunKind| match kind {
+        crate::RunKind::Bypass(_) => kind.unpins(),
+        crate::RunKind::Trace(presets) => !presets.is_empty(),
+        crate::RunKind::Script { .. } => false,
+    };
+    let runs: Vec<&(String, crate::RunKind)> = runs.iter().filter(|(_, k)| kept(k)).collect();
     let mut recent: Vec<&str> = Vec::new();
     for (package, _) in runs.iter().rev() {
         if recent.len() == MAX_FRIDA_PLAN {
@@ -661,7 +673,7 @@ fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
             continue;
         };
         match kind {
-            crate::RunKind::Unpin => entry.unpin = true,
+            crate::RunKind::Bypass(_) => entry.unpin |= kind.unpins(),
             crate::RunKind::Trace(presets) => {
                 for p in presets {
                     if !entry.presets.contains(p) {
@@ -669,6 +681,7 @@ fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
                     }
                 }
             }
+            crate::RunKind::Script { .. } => {}
         }
     }
     for entry in &mut plan {
@@ -886,7 +899,7 @@ fn summary(
 mod tests {
     #![allow(clippy::indexing_slicing)]
     use super::*;
-    use crate::{MatchMode, Preset, Rule, RuleSide, RuleTarget, RunKind};
+    use crate::{BypassPart, MatchMode, Preset, Rule, RuleSide, RuleTarget, RunKind};
     use aemu_platform::{AppPaths, ensure_private_dir};
 
     const DEV: &str = "research_1";
@@ -930,7 +943,11 @@ mod tests {
             s.intercept.pause_when = "host:example.com".into();
         }
         let f = &core.frida;
-        f.note_run(DEV, "com.example.bank", RunKind::Unpin);
+        f.note_run(
+            DEV,
+            "com.example.bank",
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+        );
         f.note_run(
             DEV,
             "com.example.shop",
@@ -941,9 +958,17 @@ mod tests {
             "com.example.bank",
             RunKind::Trace(vec![Preset::Crypto]),
         );
-        f.note_run(DEV, "com.example.shop", RunKind::Unpin);
+        f.note_run(
+            DEV,
+            "com.example.shop",
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+        );
         // Another device's runs are not this plan's.
-        f.note_run("play_1", "com.example.other", RunKind::Unpin);
+        f.note_run(
+            "play_1",
+            "com.example.other",
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+        );
         run(
             &core,
             WorkspaceCommand::UpdateScripts {
@@ -979,7 +1004,12 @@ mod tests {
     #[test]
     fn frida_plan_keeps_the_most_recent_apps() {
         let runs: Vec<(String, RunKind)> = (0..20)
-            .map(|i| (format!("com.example.app{i}"), RunKind::Unpin))
+            .map(|i| {
+                (
+                    format!("com.example.app{i}"),
+                    RunKind::Bypass(vec![BypassPart::Unpin]),
+                )
+            })
             .collect();
         let plan = frida_plan(&runs);
         assert_eq!(plan.len(), MAX_FRIDA_PLAN);
@@ -994,6 +1024,49 @@ mod tests {
         ]);
         assert_eq!(traced[0].presets, vec![Preset::ALL[0], Preset::ALL[1]]);
         assert!(!traced[0].unpin);
+    }
+
+    #[test]
+    fn workspace_update_keeps_only_unpin_from_bypass_runs() {
+        // Decision 9: the plan keeps M5's shape; of a bypass run only its
+        // Unpin is kept, and a script run (its "also" parts too) adds
+        // nothing, so an app with only those has no entry.
+        let plan = frida_plan(&[
+            (
+                "com.a".into(),
+                RunKind::Bypass(vec![BypassPart::Root, BypassPart::Screenshots]),
+            ),
+            (
+                "com.b".into(),
+                RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root]),
+            ),
+            (
+                "com.c".into(),
+                RunKind::Script {
+                    name: "probe".into(),
+                    also: vec![BypassPart::Unpin],
+                },
+            ),
+            ("com.c".into(), RunKind::Trace(vec![Preset::Crypto])),
+        ]);
+        assert_eq!(
+            plan,
+            vec![
+                FridaPlanEntry {
+                    package: "com.b".into(),
+                    unpin: true,
+                    presets: vec![],
+                },
+                FridaPlanEntry {
+                    package: "com.c".into(),
+                    unpin: false,
+                    presets: vec![Preset::Crypto],
+                },
+            ]
+        );
+        // The saved form is M5's: no bypass part or script name in it.
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(!json.contains("root") && !json.contains("probe"), "{json}");
     }
 
     #[tokio::test]

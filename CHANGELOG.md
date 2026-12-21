@@ -4,6 +4,9 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Changed: an Unpin run's row reads "Bypass: Unpin".** Unpin is now one part of a bypass run,
+  which can also hold the root-detection and screenshot bypasses (their buttons come with the Frida
+  tab's update); a new bypass of an app restarts it with every part it already had.
 - **SQLite editor.** A SQLite file opens as a database in the viewer: tables, views, indexes and
   triggers with their row counts, Rows with a filter row under the headers, Structure, Info with a
   quick check, and **Search all tables** (plain or regex, Case; secret hits, keys too, stay hidden

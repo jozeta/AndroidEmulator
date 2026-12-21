@@ -28,9 +28,9 @@ use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
 use aemu_adb::LineStream;
 use aemu_frida::{
-    DEVICE_ROOT, InjectLine, InjectTarget, Preset, RunId, ScriptEvent, StopOutcome, TraceEvent,
-    inject_args, inject_refusal, parse_inject_line, parse_run_file, parse_stop, run_secure_args,
-    run_stop_args, run_unlink_args,
+    BypassPart, DEVICE_ROOT, InjectLine, InjectTarget, Preset, RunId, ScriptEvent, StopOutcome,
+    TraceEvent, inject_args, inject_refusal, parse_inject_line, parse_run_file, parse_stop,
+    run_secure_args, run_stop_args, run_unlink_args,
 };
 use aemu_sdk::{FridaTool, UserError};
 use std::sync::atomic::Ordering;
@@ -64,7 +64,7 @@ const STOP_SERVER_FOR_SPAWN: bool = false;
 /// How long a stopped run's output is still read for what `aemu-fi` writes
 /// as it stops (see `drain_tail`).
 const TAIL_DRAIN: Duration = Duration::from_secs(2);
-/// How long Unpin waits for the run it replaces to end.
+/// How long a bypass waits for the run it replaces to end.
 const REPLACE_WAIT: Duration = Duration::from_secs(5);
 
 const END_STOPPED: &str = "Stopped";
@@ -79,10 +79,39 @@ const END_REASON_MAX: usize = 1024;
 /// What a run injects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunKind {
-    /// The pinning bypass.
-    Unpin,
+    /// Our bypass presets (in [`BypassPart::ALL`] order, each once): one
+    /// run per app holds them all.
+    Bypass(Vec<BypassPart>),
     /// API call traces of these presets.
     Trace(Vec<Preset>),
+    /// The user's own script `name`, with these bypass parts packed in
+    /// before it ("Also: …"). Never replaced by a bypass of its app.
+    Script { name: String, also: Vec<BypassPart> },
+}
+
+impl RunKind {
+    /// The bypass parts the run holds (none for a trace).
+    pub fn parts(&self) -> &[BypassPart] {
+        match self {
+            RunKind::Bypass(parts) => parts,
+            RunKind::Script { also, .. } => also,
+            RunKind::Trace(_) => &[],
+        }
+    }
+
+    /// Whether the run bypasses certificate pinning (Unpin, alone or with
+    /// other parts): the TLS rejections view follows such a run's outcome.
+    pub fn unpins(&self) -> bool {
+        self.parts().contains(&BypassPart::Unpin)
+    }
+}
+
+/// `parts` each once, in [`BypassPart::ALL`] order.
+fn chosen_parts(parts: &[BypassPart]) -> Vec<BypassPart> {
+    BypassPart::ALL
+        .into_iter()
+        .filter(|p| parts.contains(p))
+        .collect()
 }
 
 /// Where a run is.
@@ -99,12 +128,15 @@ pub enum RunState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunUpdate {
     State(RunState),
-    /// The unpin script's hooks: placed and not found.
-    Unpin {
+    /// One bypass part's hooks: placed and not found (once per part of
+    /// the run; `RunView` merges them).
+    Hooks {
+        part: BypassPart,
         hooked: Vec<String>,
         missing: Vec<String>,
     },
-    /// A pinning check was bypassed.
+    /// A bypass hook did its work (a pinning check passed, root or the
+    /// secure flag was hidden); `host` only for pinning checks that name one.
     Hit {
         what: String,
         host: Option<String>,
@@ -135,6 +167,11 @@ pub struct RunView {
     /// counts connections only before it.
     pub ended: Option<OffsetDateTime>,
     pub state: RunState,
+    /// The bypass parts that reported their hooks, in [`BypassPart::ALL`]
+    /// order.
+    pub ready_parts: Vec<BypassPart>,
+    /// Every reported part's placed hooks, then its missing ones, in the
+    /// order the reports came.
     pub hooked: Vec<String>,
     pub missing: Vec<String>,
     pub hits: u64,
@@ -236,6 +273,27 @@ fn with_run(core: &SharedCore, device: &str, run: RunId, f: impl FnOnce(&mut Run
     }
 }
 
+/// Adds one part's hook report to `view`: its names after those of the
+/// parts that reported before, and the part to `ready_parts`. Each part of
+/// the run reports once; a second report of it, or one of a part the run
+/// doesn't hold (the app shares the script's address space and may forge
+/// sends), changes nothing. Whether it was added.
+fn merge_hooks(
+    view: &mut RunView,
+    part: BypassPart,
+    hooked: Vec<String>,
+    missing: Vec<String>,
+) -> bool {
+    if !view.kind.parts().contains(&part) || view.ready_parts.contains(&part) {
+        return false;
+    }
+    view.ready_parts.push(part);
+    view.ready_parts = chosen_parts(&view.ready_parts);
+    view.hooked.extend(hooked);
+    view.missing.extend(missing);
+    true
+}
+
 /// The most run ids one app run hands out.
 const MAX_RUN_IDS: u64 = 1 << 32;
 
@@ -278,15 +336,18 @@ pub(super) fn is_own_run(core: &SharedCore, run: RunId) -> bool {
 /// Records a new run of `package` as Starting, within the limits; its id,
 /// the receiver its task ends on and the device's generation it belongs to.
 ///
-/// With `replace` (Unpin) the active runs of `package` don't count and
+/// With `replace` (a bypass) the active runs of `package` don't count and
 /// don't refuse it: they are told to stop in the same step, so no second
-/// Unpin can reserve the app meanwhile. A run of it that is still Starting
-/// refuses, though.
+/// bypass can reserve the app meanwhile, and a [`RunKind::Bypass`] becomes
+/// the union of its parts and those of the app's run it replaces (a click
+/// restarts the app with every part, decision 7). A run of the app that is
+/// still Starting refuses, though, and so does an active Script run: a
+/// script is never replaced silently (decision 6).
 fn reserve(
     core: &SharedCore,
     device: &str,
     package: &str,
-    kind: RunKind,
+    mut kind: RunKind,
     replace: bool,
 ) -> Result<(RunId, oneshot::Receiver<End>, u64), UserError> {
     let mut devices = core.frida.devices();
@@ -294,16 +355,34 @@ fn reserve(
         return Err(uerr("The app is closing", "", ""));
     }
     let d = devices.entry(device.to_owned()).or_default();
-    if replace
-        && d.runs
-            .iter()
-            .any(|r| r.active() && r.view.package == package && r.view.state == RunState::Starting)
-    {
-        return Err(uerr(
-            "An Unpin for this app is already starting",
-            "Wait for it, or stop it first.",
-            "",
-        ));
+    if replace {
+        let of_app = || {
+            d.runs
+                .iter()
+                .filter(|r| r.active() && r.view.package == package)
+        };
+        if of_app().any(|r| matches!(r.view.kind, RunKind::Script { .. })) {
+            return Err(uerr(
+                "A script runs in this app",
+                "Stop the script first, or add the bypass to it.",
+                "",
+            ));
+        }
+        if of_app().any(|r| r.view.state == RunState::Starting) {
+            let title = if kind.parts() == [BypassPart::Unpin] {
+                "An Unpin for this app is already starting"
+            } else {
+                "A bypass for this app is already starting"
+            };
+            return Err(uerr(title, "Wait for it, or stop it first.", ""));
+        }
+        if let RunKind::Bypass(parts) = &kind {
+            let mut union = parts.clone();
+            for r in of_app() {
+                union.extend_from_slice(r.view.kind.parts());
+            }
+            kind = RunKind::Bypass(chosen_parts(&union));
+        }
     }
     let active: Vec<&RunEntry> = d
         .runs
@@ -354,6 +433,7 @@ fn reserve(
             spawned: None,
             ended: None,
             state: RunState::Starting,
+            ready_parts: Vec::new(),
             hooked: Vec::new(),
             missing: Vec::new(),
             hits: 0,
@@ -367,11 +447,15 @@ fn reserve(
     Ok((run, rx, d.generation))
 }
 
-/// The active Unpin run of `package` on `device`: its id and spawn time
-/// (`None` until the app was spawned: an outcome counts from there).
-#[expect(
-    dead_code,
-    reason = "no core reader since the outcome log was dropped; the UI reads RunView::spawned"
+/// The active run of `package` on `device` that unpins (Unpin alone or in
+/// a union): its id and spawn time (`None` until the app was spawned: an
+/// outcome counts from there).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no core reader since the outcome log was dropped; the UI reads RunView::spawned"
+    )
 )]
 pub(crate) fn unpin_started(
     core: &SharedCore,
@@ -380,7 +464,7 @@ pub(crate) fn unpin_started(
 ) -> Option<(RunId, OffsetDateTime)> {
     let devices = core.frida.devices();
     devices.get(device)?.runs.iter().find_map(|r| {
-        if r.active() && r.view.kind == RunKind::Unpin && r.view.package == package {
+        if r.active() && r.view.kind.unpins() && r.view.package == package {
             Some((r.view.run, r.view.spawned?))
         } else {
             None
@@ -417,22 +501,59 @@ async fn check_installed(t: &Target, package: &str) -> Result<(), UserError> {
     Ok(())
 }
 
-/// Unpin and restart: `package` must be installed; an active run of it is
-/// stopped first, the app is force-stopped, then it is spawned with our
-/// certificate-pinning bypass.
+/// Unpin and restart: [`bypass`] with [`BypassPart::Unpin`] added to the
+/// app's bypass run, if it has one.
 pub(crate) async fn unpin(
     core: &SharedCore,
     device: &str,
     package: String,
 ) -> Result<RunId, UserError> {
+    bypass(core, device, package, vec![BypassPart::Unpin]).await
+}
+
+/// A bypass and restart (decisions 7 and 8): `package` must be installed;
+/// the app's active run is stopped first (a trace or bypass run; a script
+/// run refuses), the app is force-stopped, then it is spawned with the
+/// union of `parts` and the parts of the bypass run it replaced, packed
+/// into one script. Research devices only.
+pub(crate) async fn bypass(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+    parts: Vec<BypassPart>,
+) -> Result<RunId, UserError> {
     supported(core, device)?;
     check_package(&package)?;
+    if parts.is_empty() {
+        return Err(uerr(
+            "Choose at least one bypass",
+            "Pick what to bypass, then start again.",
+            "",
+        ));
+    }
     let t = crate::tools::target(core, device).await?;
     check_installed(&t, &package).await?;
-    // The slot first (this also tells a run of the app to stop, and
-    // refuses a second Unpin of it), then the old run's end, then the
-    // app's force-stop: a refused or cancelled Unpin never touches the app.
-    let reserved = reserve(core, device, &package, RunKind::Unpin, true)?;
+    // The slot first (this also tells a run of the app to stop, takes the
+    // union of the parts, and refuses a second bypass of it or a script
+    // run's app), then the old run's end, then the app's force-stop: a
+    // refused or cancelled bypass never touches the app.
+    let reserved = reserve(
+        core,
+        device,
+        &package,
+        RunKind::Bypass(chosen_parts(&parts)),
+        true,
+    )?;
+    let script = match core.frida.devices().get(device).and_then(|d| {
+        d.runs
+            .iter()
+            .find(|r| r.view.run == reserved.0)
+            .map(|r| aemu_frida::bypass_bundle(r.view.kind.parts()))
+    }) {
+        Some(script) => script,
+        // Gone already (the device's entry went): the end follows below.
+        None => aemu_frida::bypass_bundle(&parts),
+    };
     emit_update(
         core,
         device,
@@ -440,15 +561,7 @@ pub(crate) async fn unpin(
         RunUpdate::State(RunState::Starting),
     );
     emit_view(core, device).await;
-    spawn_reserved(
-        core,
-        device,
-        &t,
-        reserved,
-        package,
-        aemu_frida::unpin_bundle(),
-    )
-    .await
+    spawn_reserved(core, device, &t, reserved, package, script).await
 }
 
 /// Records API calls of `package` with the trace presets `presets`
@@ -943,8 +1056,6 @@ struct Pump {
     dirty: bool,
     /// The script has sent an event (it runs).
     seen_event: bool,
-    /// The unpin report was seen (its view is sent once).
-    ready_seen: bool,
     /// The last plain line before the script sent anything, made plain and
     /// cut: frida-inject prints why it couldn't start (spawn, attach,
     /// script load) as plain text on stderr and exits.
@@ -966,7 +1077,6 @@ impl Pump {
             error_sent: None,
             dirty: false,
             seen_event: false,
-            ready_seen: false,
             last_log: None,
         }
     }
@@ -1065,18 +1175,31 @@ impl Pump {
 
     fn event(&mut self, core: &SharedCore, device: &str, run: RunId, event: ScriptEvent) {
         match event {
-            ScriptEvent::UnpinReady { hooked, missing } => {
+            ScriptEvent::HooksReady {
+                part,
+                hooked,
+                missing,
+            } => {
+                let mut merged = false;
                 with_run(core, device, run, |r| {
-                    r.view.hooked = hooked.clone();
-                    r.view.missing = missing.clone();
+                    merged = merge_hooks(&mut r.view, part, hooked.clone(), missing.clone());
                 });
-                emit_update(core, device, run, RunUpdate::Unpin { hooked, missing });
-                // The view lists them too.
-                if !self.ready_seen {
-                    self.ready_seen = true;
-                    let (c, d) = (core.clone(), device.to_owned());
-                    tokio::spawn(async move { emit_view(&c, &d).await });
+                if !merged {
+                    return;
                 }
+                emit_update(
+                    core,
+                    device,
+                    run,
+                    RunUpdate::Hooks {
+                        part,
+                        hooked,
+                        missing,
+                    },
+                );
+                // The view lists them too.
+                let (c, d) = (core.clone(), device.to_owned());
+                tokio::spawn(async move { emit_view(&c, &d).await });
             }
             ScriptEvent::Hit { what, host } => {
                 self.hits = self.hits.saturating_add(1);
@@ -1236,3 +1359,217 @@ async fn run_task(
 pub(super) const HOOK_STOPPED: &str = END_STOPPED;
 /// The end text of runs ended by their device stopping or restarting.
 pub(super) const HOOK_DEVICE_STOPPED: &str = END_DEVICE_STOPPED;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_frida::BypassPart;
+    use aemu_platform::{AppPaths, ensure_private_dir};
+
+    const DEV: &str = "research_1";
+    const PKG: &str = "com.example.app";
+
+    fn core() -> (tempfile::TempDir, SharedCore) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("data"));
+        ensure_private_dir(&paths.tmp).unwrap();
+        let (core, _events) = crate::test_core(paths);
+        (dir, core)
+    }
+
+    fn view(kind: RunKind) -> RunView {
+        RunView {
+            run: RunId(1),
+            package: PKG.into(),
+            kind,
+            started: OffsetDateTime::UNIX_EPOCH,
+            spawned: None,
+            ended: None,
+            state: RunState::Running,
+            ready_parts: Vec::new(),
+            hooked: Vec::new(),
+            missing: Vec::new(),
+            hits: 0,
+            events: 0,
+            dropped: 0,
+            too_long: 0,
+            errors: 0,
+        }
+    }
+
+    /// Puts an active run of `kind` on `package` into the state; its end
+    /// receiver tells whether it was told to stop.
+    fn add_run(core: &SharedCore, package: &str, kind: RunKind) -> oneshot::Receiver<End> {
+        let (tx, rx) = oneshot::channel();
+        let mut v = view(kind);
+        v.package = package.to_owned();
+        v.run = new_run_id(core).unwrap();
+        let mut devices = core.frida.devices();
+        devices
+            .entry(DEV.to_owned())
+            .or_default()
+            .runs
+            .push(RunEntry {
+                view: v,
+                stop: Some(tx),
+            });
+        rx
+    }
+
+    #[tokio::test]
+    async fn bypass_refused_while_script_runs() {
+        let (_dir, core) = core();
+        let mut script_rx = add_run(
+            &core,
+            PKG,
+            RunKind::Script {
+                name: "probe".into(),
+                also: vec![BypassPart::Unpin],
+            },
+        );
+        for parts in [vec![BypassPart::Root], vec![BypassPart::Unpin]] {
+            let Err(e) = reserve(&core, DEV, PKG, RunKind::Bypass(parts), true) else {
+                panic!("a bypass replaced a script run")
+            };
+            assert_eq!(e.title, "A script runs in this app");
+            assert_eq!(
+                e.next_step,
+                "Stop the script first, or add the bypass to it."
+            );
+        }
+        // The script goes on: it was never told to stop, and no run was added.
+        assert!(matches!(
+            script_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(core.frida.devices().get(DEV).unwrap().runs.len(), 1);
+        // Another app's bypass is not refused.
+        assert!(
+            reserve(
+                &core,
+                DEV,
+                "com.example.other",
+                RunKind::Bypass(vec![BypassPart::Root]),
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_takes_the_union_of_the_bypass_it_replaces() {
+        let (_dir, core) = core();
+        let mut old = add_run(&core, PKG, RunKind::Bypass(vec![BypassPart::Screenshots]));
+        let (run, _rx, _) = reserve(
+            &core,
+            DEV,
+            PKG,
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(old.try_recv(), Ok(End::User)));
+        let devices = core.frida.devices();
+        let r = devices
+            .get(DEV)
+            .unwrap()
+            .runs
+            .iter()
+            .find(|r| r.view.run == run)
+            .unwrap();
+        assert_eq!(
+            r.view.kind,
+            RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Screenshots])
+        );
+    }
+
+    #[test]
+    fn hooks_reports_merge_per_part() {
+        let mut v = view(RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root]));
+        assert!(merge_hooks(
+            &mut v,
+            BypassPart::Root,
+            vec!["r1".into()],
+            vec!["r2".into()]
+        ));
+        assert!(merge_hooks(
+            &mut v,
+            BypassPart::Unpin,
+            vec!["u1".into()],
+            vec![]
+        ));
+        // Each part reports once: a second report of it changes nothing.
+        assert!(!merge_hooks(
+            &mut v,
+            BypassPart::Root,
+            vec!["x".into()],
+            vec!["y".into()]
+        ));
+        // A part the run doesn't hold is not this run's report.
+        assert!(!merge_hooks(
+            &mut v,
+            BypassPart::Screenshots,
+            vec!["s".into()],
+            vec![]
+        ));
+        assert_eq!(v.ready_parts, [BypassPart::Unpin, BypassPart::Root]);
+        assert_eq!(v.hooked, ["r1", "u1"]);
+        assert_eq!(v.missing, ["r2"]);
+        // A trace run holds no part; a script run holds its "also" parts.
+        let mut t = view(RunKind::Trace(vec![Preset::Crypto]));
+        assert!(!merge_hooks(
+            &mut t,
+            BypassPart::Unpin,
+            vec!["u".into()],
+            vec![]
+        ));
+        assert!(t.hooked.is_empty() && t.ready_parts.is_empty());
+        let mut s = view(RunKind::Script {
+            name: "probe".into(),
+            also: vec![BypassPart::Screenshots],
+        });
+        assert!(merge_hooks(
+            &mut s,
+            BypassPart::Screenshots,
+            vec!["s".into()],
+            vec![]
+        ));
+        assert_eq!(s.ready_parts, [BypassPart::Screenshots]);
+        // What each kind unpins and holds.
+        assert!(RunKind::Bypass(vec![BypassPart::Root, BypassPart::Unpin]).unpins());
+        assert!(!RunKind::Bypass(vec![BypassPart::Root]).unpins());
+        assert!(!RunKind::Trace(vec![Preset::Crypto]).unpins());
+        assert!(RunKind::Trace(vec![Preset::Crypto]).parts().is_empty());
+        assert!(
+            RunKind::Script {
+                name: "p".into(),
+                also: vec![BypassPart::Unpin]
+            }
+            .unpins()
+        );
+    }
+
+    #[tokio::test]
+    async fn unpin_started_finds_unpin_in_a_union() {
+        let (_dir, core) = core();
+        let _root = add_run(&core, PKG, RunKind::Bypass(vec![BypassPart::Root]));
+        assert_eq!(unpin_started(&core, DEV, PKG), None);
+        let _both = add_run(
+            &core,
+            "com.example.both",
+            RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root]),
+        );
+        let at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        if let Some(r) = core.frida.devices().get_mut(DEV).and_then(|d| {
+            d.runs
+                .iter_mut()
+                .find(|r| r.view.package == "com.example.both")
+        }) {
+            r.view.spawned = Some(at);
+        }
+        assert_eq!(
+            unpin_started(&core, DEV, "com.example.both").map(|(_, t)| t),
+            Some(at)
+        );
+    }
+}

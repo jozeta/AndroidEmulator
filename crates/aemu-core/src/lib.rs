@@ -96,7 +96,9 @@ pub use aemu_certs::{
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 /// Frida's device side as the UI sees it (from `aemu-frida`).
-pub use aemu_frida::{InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent};
+pub use aemu_frida::{
+    BypassPart, InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent,
+};
 pub use aemu_platform::{AccelStatus, AppPaths};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;
@@ -250,7 +252,7 @@ pub use timeline::{
 pub use tlsreject::{
     MAX_GROUP_FLOWS, MAX_GROUP_HOSTS, MAX_GROUPS, OUTCOME_GRACE, OUTCOME_WINDOW, ReasonFacts,
     RejectGroup, RejectReason, UnpinOutcome, group_rejections, likely_reason, report_host_rules,
-    unpin_outcome,
+    unpin_outcome, unpin_run,
 };
 pub use tools::{
     AccessKind, CHANGED_ON_DEVICE, EDIT_CAP, FileFacts, FileProperties, FileType, FolderTotals,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::BypassPart;
 use crate::trace::{API_MAX_CHARS, ARG_MAX_CHARS, MAX_ARGS, Preset};
 
 fn send(payload: &str) -> String {
@@ -10,7 +11,7 @@ fn console_text_that_looks_like_an_event_is_a_log_line() {
     // console.log prints plain text: an event without the send envelope is
     // only text, whatever it says.
     for line in [
-        r#"{"aemu":1,"kind":"unpin","hooked":["x"],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":["x"],"missing":[]}"#,
         r#"{"aemu":1,"kind":"hit","what":"okhttp3","host":"evil.example"}"#,
         r#"{"type":"log","payload":{"aemu":1,"kind":"dropped","n":5}}"#,
         r#"{"type":"send","payload":"{\"aemu\":1,\"kind\":\"dropped\",\"n\":5}"}"#,
@@ -31,11 +32,12 @@ fn console_text_that_looks_like_an_event_is_a_log_line() {
 #[test]
 fn send_event_parses_unpin_ready() {
     let line = send(
-        r#"{"aemu":1,"kind":"unpin","hooked":["okhttp3.CertificatePinner.check","TrustManagerImpl.verifyChain"],"missing":["TrustKit"]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":["okhttp3.CertificatePinner.check","TrustManagerImpl.verifyChain"],"missing":["TrustKit"]}"#,
     );
     assert_eq!(
         parse_inject_line(&line),
-        InjectLine::Event(ScriptEvent::UnpinReady {
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Unpin,
             hooked: vec![
                 "okhttp3.CertificatePinner.check".into(),
                 "TrustManagerImpl.verifyChain".into()
@@ -46,11 +48,12 @@ fn send_event_parses_unpin_ready() {
     // CRLF and extra fields are fine.
     let crlf = format!(
         "{}\r\n",
-        send(r#"{"aemu":1,"kind":"unpin","hooked":[],"missing":[],"x":0}"#)
+        send(r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":[],"missing":[],"x":0}"#)
     );
     assert_eq!(
         parse_inject_line(&crlf),
-        InjectLine::Event(ScriptEvent::UnpinReady {
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Unpin,
             hooked: vec![],
             missing: vec![]
         })
@@ -92,8 +95,8 @@ fn send_event_parses_unpin_ready() {
         r#"{"kind":"ready"}"#,
         r#"{"aemu":1,"kind":"dropped","n":-1}"#,
         r#"{"aemu":1,"kind":"dropped"}"#,
-        r#"{"aemu":1,"kind":"unpin","hooked":"x","missing":[]}"#,
-        r#"{"aemu":1,"kind":"unpin","hooked":[1],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":"x","missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":[1],"missing":[]}"#,
         r#"{"aemu":1,"kind":"hit"}"#,
     ] {
         let line = send(bad);
@@ -108,12 +111,12 @@ fn send_event_parses_unpin_ready() {
         .map(|i| format!("\"{}{i}\"", "h".repeat(300)))
         .collect();
     let line = send(&format!(
-        r#"{{"aemu":1,"kind":"unpin","hooked":[{}],"missing":[]}}"#,
+        r#"{{"aemu":1,"kind":"hooks","part":"unpin","hooked":[{}],"missing":[]}}"#,
         many.join(",")
     ));
     assert!(line.len() <= MAX_LINE);
     match parse_inject_line(&line) {
-        InjectLine::Event(ScriptEvent::UnpinReady { hooked, .. }) => {
+        InjectLine::Event(ScriptEvent::HooksReady { hooked, .. }) => {
             assert_eq!(hooked.len(), 64);
             assert!(hooked.iter().all(|h| h.chars().count() == 200));
         }
@@ -131,6 +134,74 @@ fn send_event_parses_unpin_ready() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn parses_root_and_screenshots_reports() {
+    let root = send(
+        r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["java.io.File.exists","libc.access"],"missing":[]}"#,
+    );
+    assert_eq!(
+        parse_inject_line(&root),
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Root,
+            hooked: vec!["java.io.File.exists".into(), "libc.access".into()],
+            missing: vec![],
+        })
+    );
+    let shots = send(
+        r#"{"aemu":1,"kind":"hooks","part":"screenshots","hooked":["android.view.Window.setFlags"],"missing":["android.view.SurfaceView.setSecure"]}"#,
+    );
+    assert_eq!(
+        parse_inject_line(&shots),
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Screenshots,
+            hooked: vec!["android.view.Window.setFlags".into()],
+            missing: vec!["android.view.SurfaceView.setSecure".into()],
+        })
+    );
+    // A report without a known part, or the 1.3.0 shape, is only text.
+    for bad in [
+        r#"{"aemu":1,"kind":"hooks","hooked":[],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"Root","hooked":[],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"trace","hooked":[],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":1,"hooked":[],"missing":[]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"root","hooked":[]}"#,
+        r#"{"aemu":1,"kind":"unpin","hooked":[],"missing":[]}"#,
+    ] {
+        let line = send(bad);
+        assert_eq!(
+            parse_inject_line(&line),
+            InjectLine::Log(line.clone()),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn report_lists_missing_rootbeer() {
+    // An app without RootBeer: its checks are listed as not found, the
+    // generic hooks as placed.
+    let line = send(
+        r#"{"aemu":1,"kind":"hooks","part":"root","hooked":["java.io.File.exists","java.lang.Runtime.exec"],"missing":["com.scottyab.rootbeer.RootBeer.isRooted","com.scottyab.rootbeer.RootBeerNative.checkForRoot"]}"#,
+    );
+    let InjectLine::Event(ScriptEvent::HooksReady {
+        part,
+        hooked,
+        missing,
+    }) = parse_inject_line(&line)
+    else {
+        panic!("not a report")
+    };
+    assert_eq!(part, BypassPart::Root);
+    assert_eq!(hooked.len(), 2);
+    assert_eq!(
+        missing,
+        [
+            "com.scottyab.rootbeer.RootBeer.isRooted",
+            "com.scottyab.rootbeer.RootBeerNative.checkForRoot"
+        ]
+    );
 }
 
 #[test]
@@ -371,10 +442,12 @@ fn device_strings_are_sanitized() {
         other => panic!("{other:?}"),
     }
     let unpin = send(&format!(
-        r#"{{"aemu":1,"kind":"unpin","hooked":["{BAD}"],"missing":["{BAD}"]}}"#
+        r#"{{"aemu":1,"kind":"hooks","part":"unpin","hooked":["{BAD}"],"missing":["{BAD}"]}}"#
     ));
     match parse_inject_line(&unpin) {
-        InjectLine::Event(ScriptEvent::UnpinReady { hooked, missing }) => {
+        InjectLine::Event(ScriptEvent::HooksReady {
+            hooked, missing, ..
+        }) => {
             assert!(hooked.iter().chain(&missing).all(|n| is_plain(n)));
             assert_eq!(hooked.len(), 1);
         }

@@ -1,6 +1,7 @@
 //! From TLS rejection to unpinning (Decision 13): TLS-rejected flows grouped
 //! by device and app, a likely reason for each, and what the next
-//! connection did after "Unpin and restart this app".
+//! connection did after "Unpin and restart this app" (whose run may hold
+//! other bypass parts too: `unpin_run` finds it by Unpin alone).
 //!
 //! Everything read here is untrusted: package names and hosts are device
 //! and network text (sanitized and cut by the flow store), shown as plain
@@ -320,6 +321,21 @@ pub fn unpin_outcome(
             }
         }
     }
+}
+
+/// The run of `package` whose outcome "Unpin and restart this app" follows:
+/// the newest in `runs` that unpins ([`RunKind::unpins`](crate::RunKind::unpins):
+/// Unpin alone, or in a union with other bypass parts) and isn't one of
+/// `before` (the app's run ids at the click). Its `spawned` and `ended`
+/// go to [`unpin_outcome`].
+pub fn unpin_run<'a>(
+    runs: &'a [crate::RunView],
+    package: &str,
+    before: &std::collections::BTreeSet<u64>,
+) -> Option<&'a crate::RunView> {
+    runs.iter()
+        .filter(|r| r.package == package && r.kind.unpins() && !before.contains(&r.run.0))
+        .max_by_key(|r| (r.started, r.run.0))
 }
 
 /// Whether `s` decides an Unpin's outcome: `Some(true)` for a decrypted
@@ -987,5 +1003,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn run(id: u64, package: &str, kind: crate::RunKind, started: i64) -> crate::RunView {
+        crate::RunView {
+            run: aemu_frida::RunId(id),
+            package: package.into(),
+            kind,
+            started: at(started),
+            spawned: Some(at(started + 1)),
+            ended: None,
+            state: crate::FridaRunState::Running,
+            ready_parts: Vec::new(),
+            hooked: Vec::new(),
+            missing: Vec::new(),
+            hits: 0,
+            events: 0,
+            dropped: 0,
+            too_long: 0,
+            errors: 0,
+        }
+    }
+
+    #[test]
+    fn tls_outcome_still_tracks_unpin_in_union() {
+        use crate::RunKind;
+        use aemu_frida::{BypassPart, Preset};
+        let runs = vec![
+            run(1, "com.a", RunKind::Bypass(vec![BypassPart::Unpin]), 1),
+            run(2, "com.a", RunKind::Trace(vec![Preset::Crypto]), 2),
+            run(3, "com.a", RunKind::Bypass(vec![BypassPart::Root]), 3),
+            run(
+                4,
+                "com.a",
+                RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Root]),
+                4,
+            ),
+            run(5, "com.b", RunKind::Bypass(vec![BypassPart::Unpin]), 5),
+        ];
+        // The newest run of the app that unpins, the union included.
+        let before = std::collections::BTreeSet::from([1]);
+        let got = unpin_run(&runs, "com.a", &before).map(|r| r.run.0);
+        assert_eq!(got, Some(4));
+        // A run without Unpin (root alone, a trace) is never the Unpin's.
+        let before = std::collections::BTreeSet::from([1, 4]);
+        assert_eq!(unpin_run(&runs, "com.a", &before), None);
+        // Its outcome counts from the union run's spawn, as for Unpin.
+        let union = unpin_run(&runs, "com.a", &std::collections::BTreeSet::new()).unwrap();
+        let ok = request(9, "com.a", "ok.test", 6, FlowState::Complete);
+        let since = union.spawned.unwrap();
+        assert_eq!(
+            unpin_outcome(&[ok], "Pixel", "com.a", since, at(30), union.ended),
+            UnpinOutcome::Works("ok.test".into())
+        );
     }
 }

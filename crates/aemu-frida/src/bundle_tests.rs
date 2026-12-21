@@ -359,34 +359,300 @@ fn pack_refuses_an_alias_without_its_asset() {
     let _ = pack(&a, &[], &[("x", "/nope.js")]);
 }
 
+/// Every non-empty choice of bypass parts.
+fn part_choices() -> Vec<Vec<BypassPart>> {
+    (1u8..8)
+        .map(|mask| {
+            BypassPart::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, p)| p)
+                .collect()
+        })
+        .collect()
+}
+
+/// The packed module of one part.
+fn part_path(p: BypassPart) -> &'static str {
+    match p {
+        BypassPart::Unpin => "/unpin.js",
+        BypassPart::Root => "/bypass/root.js",
+        BypassPart::Screenshots => "/bypass/screenshots.js",
+    }
+}
+
 #[test]
-fn unpin_bundle_entry_is_first_and_imports_resolve() {
-    let assets = check_package(&unpin_bundle(), "/unpin.js");
-    let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
-    assert!(
-        names.contains(&"/vendor/frida-java-bridge/index.js"),
-        "{names:?}"
+fn bypass_bundle_holds_only_chosen_parts() {
+    let pkg = bypass_bundle(&[
+        BypassPart::Screenshots,
+        BypassPart::Unpin,
+        BypassPart::Screenshots,
+    ]);
+    let assets = check_package(&pkg, "/bypass/main.js");
+    let ours: Vec<&str> = assets
+        .iter()
+        .map(|a| a.name.as_str())
+        .filter(|n| !n.starts_with("/vendor/") && !n.starts_with("/shim/"))
+        .collect();
+    assert_eq!(
+        ours,
+        [
+            "/bypass/main.js",
+            "/trace/common.js",
+            "/unpin.js",
+            "/bypass/screenshots.js"
+        ]
     );
-    assert!(names.contains(&"/shim/buffer.js"), "{names:?}");
-    assert!(
-        !names
-            .iter()
-            .any(|n| n.starts_with("/trace/") && *n != "/trace/common.js")
+    // The entry imports the parts once each, in `BypassPart::ALL` order,
+    // and reports `ready` after they were all evaluated.
+    let main = assets.first().map(|a| a.data.as_str()).unwrap_or_default();
+    assert_eq!(
+        imports(main),
+        ["../trace/common.js", "../unpin.js", "./screenshots.js"]
     );
-    // Every vendored bridge module is packed (none left out by mistake).
+    assert_eq!(main.matches("kind: 'ready'").count(), 1);
+    assert!(main.rfind("import ") < main.find("kind: 'ready'"));
+    // Each choice holds exactly its parts.
+    for parts in part_choices() {
+        let assets = check_package(&bypass_bundle(&parts), "/bypass/main.js");
+        for p in BypassPart::ALL {
+            assert_eq!(
+                assets.iter().any(|a| a.name == part_path(p)),
+                parts.contains(&p),
+                "{parts:?} {p:?}"
+            );
+        }
+    }
+    // Labels and ids.
+    let labels: Vec<&str> = BypassPart::ALL.iter().map(|p| p.label()).collect();
+    assert_eq!(labels, ["Unpin", "Root detection", "Screenshots"]);
+    for p in BypassPart::ALL {
+        assert_eq!(BypassPart::from_id(p.id()), Some(p));
+        assert_eq!(
+            serde_json::to_string(&p).unwrap_or_default(),
+            format!("\"{}\"", p.id())
+        );
+    }
+    assert_eq!(BypassPart::from_id("Root"), None);
+}
+
+#[test]
+fn bypass_bundle_imports_resolve() {
     let lib = files_under(&crate_dir().join("js/vendor/frida-java-bridge"));
-    for f in lib.iter().filter(|f| f.ends_with(".js")) {
-        let path = format!("/vendor/frida-java-bridge/{f}");
-        assert!(names.contains(&path.as_str()), "{path} not packed");
+    for parts in part_choices() {
+        let assets = check_package(&bypass_bundle(&parts), "/bypass/main.js");
+        let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+        // Every vendored bridge module is packed (none left out by mistake).
+        for f in lib.iter().filter(|f| f.ends_with(".js")) {
+            let path = format!("/vendor/frida-java-bridge/{f}");
+            assert!(names.contains(&path.as_str()), "{path} not packed");
+        }
+        assert!(names.contains(&"/shim/buffer.js"), "{names:?}");
+        // No trace preset rides along.
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("/trace/") && *n != "/trace/common.js"),
+            "{names:?}"
+        );
+        // The packed sources are the files on disk, byte for byte.
+        for a in assets.iter().skip(1) {
+            let rel = a.name.trim_start_matches('/');
+            let disk =
+                std::fs::read_to_string(crate_dir().join("js").join(rel)).unwrap_or_default();
+            assert_eq!(a.data, disk, "{}", a.name);
+        }
     }
-    // The packed sources are the files on disk, byte for byte.
-    for a in &assets {
-        let rel = a.name.trim_start_matches('/');
-        let disk = std::fs::read_to_string(crate_dir().join("js").join(rel)).unwrap_or_default();
-        assert_eq!(a.data, disk, "{}", a.name);
+    for p in BypassPart::ALL {
+        let src = script(part_path(p).trim_start_matches('/'));
+        assert!(
+            imports(&src).contains(&"frida-java-bridge".to_owned()),
+            "{p:?}"
+        );
     }
-    let unpin = assets.first().map(|a| a.data.as_str()).unwrap_or_default();
-    assert!(imports(unpin).contains(&"frida-java-bridge".to_owned()));
+}
+
+#[test]
+fn unpin_bundle_unchanged_in_behaviour() {
+    // Unpin alone is the bypass bundle of Unpin: the same hooks, the same
+    // events, nothing of the other parts.
+    assert_eq!(unpin_bundle(), bypass_bundle(&[BypassPart::Unpin]));
+    let assets = check_package(&unpin_bundle(), "/bypass/main.js");
+    assert!(assets.iter().any(|a| a.name == "/unpin.js"));
+    assert!(
+        !assets
+            .iter()
+            .any(|a| a.name.starts_with("/bypass/") && a.name != "/bypass/main.js")
+    );
+    let unpin = strip_comments(&script("unpin.js"));
+    for hook in [
+        "'com.android.org.conscrypt.TrustManagerImpl', 'verifyChain'",
+        "'com.android.org.conscrypt.TrustManagerImpl', 'checkTrustedRecursive'",
+        "'android.net.http.X509TrustManagerExtensions', 'checkServerTrusted'",
+        "'android.security.net.config.NetworkSecurityTrustManager', 'checkPins'",
+        "'okhttp3.CertificatePinner', 'check'",
+        "'okhttp3.CertificatePinner', 'check$okhttp'",
+        "'com.squareup.okhttp.CertificatePinner', 'check'",
+        "'com.android.org.conscrypt.CertPinManager', 'checkChainPinning'",
+        "'android.webkit.WebViewClient', 'onReceivedSslError'",
+        "'com.datatheorem.android.trustkit.pinning.OkHostnameVerifier', 'verify'",
+    ] {
+        assert!(unpin.contains(hook), "unpin.js lost {hook}");
+    }
+    // Its report names its part; hits carry the host only.
+    assert!(unpin.contains(
+        "sendReport({ kind: 'hooks', part: 'unpin', hooked: hooked, missing: missing });"
+    ));
+    assert!(unpin.contains("sendEvent({ kind: 'hit', what: what, host: h });"));
+    // The report parses as Unpin's.
+    let line = sent(r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":["a"],"missing":[]}"#);
+    assert_eq!(
+        parse_inject_line(&line),
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Unpin,
+            hooked: vec!["a".into()],
+            missing: vec![],
+        })
+    );
+}
+
+/// RootBeer's boolean checks (`com.scottyab.rootbeer.RootBeer`).
+const ROOTBEER_CHECKS: [&str; 16] = [
+    "isRooted",
+    "isRootedWithBusyBoxCheck",
+    "isRootedWithoutBusyBoxCheck",
+    "detectRootManagementApps",
+    "detectPotentiallyDangerousApps",
+    "detectRootCloakingApps",
+    "detectTestKeys",
+    "checkForBusyBoxBinary",
+    "checkForSuBinary",
+    "checkForMagiskBinary",
+    "checkForBinary",
+    "checkSuExists",
+    "checkForRWPaths",
+    "checkForDangerousProps",
+    "checkForRootNative",
+    "isAnyPackageFromListInstalled",
+];
+
+#[test]
+fn root_hooks_every_rootbeer_check_named_in_decision_7() {
+    let root = strip_comments(&script("bypass/root.js"));
+    assert!(root.contains("const ROOTBEER = 'com.scottyab.rootbeer.RootBeer';"));
+    for check in ROOTBEER_CHECKS {
+        assert!(
+            root.contains(&format!("'{check}'")),
+            "root.js misses {check}"
+        );
+    }
+    // Each RootBeer check answers false, RootBeerNative.checkForRoot 0.
+    assert!(root.contains("ROOTBEER_CHECKS.map((m) => answer(ROOTBEER, m, false))"));
+    assert!(root.contains("answer('com.scottyab.rootbeer.RootBeerNative', 'checkForRoot', 0)"));
+    // File.exists for su, busybox and magisk names and /sbin/.magisk.
+    assert!(root.contains("'java.io.File', 'exists'"));
+    for name in ["'su'", "'busybox'", "'magisk'", "'/sbin/.magisk'"] {
+        assert!(root.contains(name), "root.js misses {name}");
+    }
+    // Runtime.exec and ProcessBuilder.start throw for su and `which su`.
+    assert!(root.contains("'java.lang.Runtime', 'exec'"));
+    assert!(root.contains("'java.lang.ProcessBuilder', 'start'"));
+    assert!(root.contains("'java.io.IOException'"));
+    assert!(root.contains("words[0] === 'which' && words[1] === 'su'"));
+    // Package lookups of RootBeer's lists throw NameNotFoundException.
+    assert!(root.contains("'android.content.pm.PackageManager$NameNotFoundException'"));
+    assert!(root.contains("'android.app.ApplicationPackageManager', 'getPackageInfo'"));
+    for pkg in [
+        "'com.topjohnwu.magisk'",
+        "'eu.chainfire.supersu'",
+        "'com.noshufou.android.su'",
+        "'com.koushikdutta.superuser'",
+        "'com.devadvance.rootcloak'",
+        "'de.robv.android.xposed.installer'",
+        "'com.dimonvideo.luckypatcher'",
+    ] {
+        assert!(root.contains(pkg), "root.js misses {pkg}");
+    }
+    // Build.TAGS and the system properties.
+    assert!(root.contains("Java.use('android.os.Build').TAGS.value = 'release-keys';"));
+    assert!(root.contains("'android.os.SystemProperties', 'get'"));
+    for prop in [
+        "'ro.debuggable': '0'",
+        "'ro.secure': '1'",
+        "'ro.build.tags': 'release-keys'",
+        "'ro.build.type': 'user'",
+    ] {
+        assert!(root.contains(prop), "root.js misses {prop}");
+    }
+    // libc access, stat, lstat and fopen fail with ENOENT for the su paths.
+    for f in ["'access'", "'stat'", "'lstat'", "'fopen'"] {
+        assert!(root.contains(f), "root.js misses libc {f}");
+    }
+    assert!(root.contains("const ENOENT = 2;"));
+    assert!(root.contains("this.errno = ENOENT;"));
+    // One report for the part; hits carry no app values.
+    assert!(root.contains(
+        "sendReport({ kind: 'hooks', part: 'root', hooked: hooked.concat(placed), missing: missing.concat(notPlaced) });"
+    ));
+    assert!(root.contains("hookWhenLoaded("));
+    assert!(root.contains("sendEvent({ kind: 'hit', what: what });"));
+    assert!(!root.contains("host:"), "root.js sends a host");
+}
+
+#[test]
+fn root_uses_no_removed_frida_16_api() {
+    // Frida 17 dropped the static Module and Memory lookups.
+    for (name, src) in own_scripts() {
+        let code = strip_comments(&src);
+        for gone in [
+            "Module.findExportByName",
+            "Module.getExportByName",
+            "Module.findBaseAddress",
+            "Module.getBaseAddress",
+            "Module.ensureInitialized",
+            "Module.enumerate",
+            "Module.findSymbolByName",
+            "Memory.read",
+            "Memory.write",
+            "Process.enumerateModulesSync",
+        ] {
+            assert!(!code.contains(gone), "{name} uses {gone}");
+        }
+    }
+    let root = strip_comments(&script("bypass/root.js"));
+    assert!(root.contains("Process.getModuleByName('libc.so')"));
+    assert!(root.contains("libc.findExportByName(name)"));
+    assert!(root.contains("args[0].readCString()"));
+    // A NULL path is never read.
+    assert!(root.contains("args[0].isNull()"));
+}
+
+#[test]
+fn screenshots_clears_0x2000_in_set_flags_add_flags_and_attributes() {
+    let shots = strip_comments(&script("bypass/screenshots.js"));
+    assert!(shots.contains("const FLAG_SECURE = 0x2000;"));
+    assert!(shots.contains("return flags & ~FLAG_SECURE;"));
+    assert!(shots.contains("'android.view.Window', 'setFlags'"));
+    assert!(shots.contains("'android.view.Window', 'addFlags'"));
+    assert!(shots.contains("'android.view.Window', 'setAttributes'"));
+    // setFlags(flags, mask) and addFlags(flags) get the flag cleared;
+    // setAttributes(params) its params' flags.
+    assert!(shots.contains("ov.call(this, withoutSecure(a[0]), a[1])"));
+    assert!(shots.contains("ov.call(this, withoutSecure(a[0]))"));
+    assert!(shots.contains("a[0].flags.value = withoutSecure(a[0].flags.value);"));
+    // SurfaceView.setSecure always passes false.
+    assert!(shots.contains("'android.view.SurfaceView', 'setSecure'"));
+    assert!(shots.contains("ov.call(this, false)"));
+    // Windows that exist already are cleared on the main thread.
+    assert!(shots.contains("const PHONE_WINDOW = 'com.android.internal.policy.PhoneWindow';"));
+    assert!(shots.contains("Java.choose(PHONE_WINDOW, {"));
+    assert!(shots.contains("Java.scheduleOnMainThread("));
+    assert!(shots.contains("w.clearFlags(FLAG_SECURE);"));
+    assert!(shots.contains(
+        "sendReport({ kind: 'hooks', part: 'screenshots', hooked: hooked.concat(placed), missing: missing.concat(notPlaced) });"
+    ));
+    assert!(!shots.contains("host:"), "screenshots.js sends a host");
 }
 
 #[test]
@@ -470,11 +736,11 @@ fn bridge_files_match_version_manifest() {
 #[test]
 fn no_script_uses_register_class_or_eval() {
     let scripts = own_scripts();
-    assert!(
-        scripts.len() >= 9,
-        "{:?}",
-        scripts.iter().map(|s| &s.0).collect::<Vec<_>>()
-    );
+    let names: Vec<&str> = scripts.iter().map(|s| s.0.as_str()).collect();
+    assert!(scripts.len() >= 11, "{names:?}");
+    for want in ["bypass/root.js", "bypass/screenshots.js", "unpin.js"] {
+        assert!(names.contains(&want), "{want} not checked: {names:?}");
+    }
     for (name, src) in &scripts {
         let code = strip_comments(src);
         for bad in ["registerClass", "eval(", "Function(", "console."] {
@@ -599,11 +865,12 @@ fn sent(payload: &str) -> String {
 fn script_events_parse_on_the_host() {
     // The shapes our scripts send, field for field.
     let unpin = sent(
-        r#"{"aemu":1,"kind":"unpin","hooked":["com.android.org.conscrypt.TrustManagerImpl.verifyChain"],"missing":["okhttp3.CertificatePinner.check"]}"#,
+        r#"{"aemu":1,"kind":"hooks","part":"unpin","hooked":["com.android.org.conscrypt.TrustManagerImpl.verifyChain"],"missing":["okhttp3.CertificatePinner.check"]}"#,
     );
     assert_eq!(
         parse_inject_line(&unpin),
-        InjectLine::Event(ScriptEvent::UnpinReady {
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Unpin,
             hooked: vec!["com.android.org.conscrypt.TrustManagerImpl.verifyChain".into()],
             missing: vec!["okhttp3.CertificatePinner.check".into()],
         })
@@ -662,7 +929,8 @@ fn script_events_parse_on_the_host() {
     // The scripts send these kinds and fields.
     let unpin_js = script("unpin.js");
     for want in [
-        "kind: 'unpin'",
+        "kind: 'hooks'",
+        "part: 'unpin'",
         "hooked",
         "missing",
         "kind: 'hit'",
