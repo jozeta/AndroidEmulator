@@ -59,7 +59,9 @@ mod view;
 mod workbench;
 mod workspace;
 
-pub use aemu_adb::{LINE_LIMIT, LogBufferKind, is_invisible_format, sanitize_line, sanitize_text};
+pub use aemu_adb::{
+    LINE_LIMIT, LogBufferKind, escape_invisible, is_invisible_format, sanitize_line, sanitize_text,
+};
 /// The app analysis types (from `aemu-apk`): the UI reaches the crate only
 /// through here.
 pub use aemu_apk::{

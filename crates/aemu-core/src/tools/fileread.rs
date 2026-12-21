@@ -9,7 +9,7 @@ use super::files::{bad_path, name_for_text};
 use super::{ToolUpdate, target};
 use crate::state::{SharedCore, uerr};
 use crate::tools::{fresh_marker, read_marked};
-use aemu_adb::{is_invisible_format, sanitize_line, validate_remote_path};
+use aemu_adb::{escape_invisible, sanitize_line, validate_remote_path};
 use aemu_sdk::UserError;
 use std::time::Duration;
 
@@ -198,18 +198,7 @@ fn plain_fact(text: &str) -> String {
 /// direction override, a zero-width space) is written out as `\u{...}`, so
 /// a target can't hide what it points at.
 fn plain_target(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len().min(MAX_FACT_BYTES * 2));
-    for c in text.chars() {
-        if shown.len() > MAX_FACT_BYTES {
-            break;
-        }
-        if is_invisible_format(c) {
-            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else {
-            shown.push(c);
-        }
-    }
-    plain_fact(&shown)
+    plain_fact(&escape_invisible(text, MAX_FACT_BYTES + 1))
 }
 
 /// A number of up to `max` ASCII digits.

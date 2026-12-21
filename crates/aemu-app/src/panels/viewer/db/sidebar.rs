@@ -1,12 +1,13 @@
 //! The sidebar: Tables, Views, Indexes and Triggers, each item one plain
-//! line; a table's row count beside it (or a Count button for a large
+//! line (its exact name, with direction overrides and other invisible
+//! characters written out as `\u{202e}`); a stored table's row count beside it (or a Count button for a large
 //! file, decision 14); under the selected item, why it can't be edited, as
 //! small text. A count that failed says why under its table.
 
 use super::{DbPane, small};
-use crate::widgets::{muted, truncate};
-use aemu_core::sanitize_line;
+use crate::widgets::muted;
 use aemu_core::sqlite::{Editable, ObjectKind};
+use aemu_core::{escape_invisible, sanitize_line};
 use egui::{Button, RichText, ScrollArea, Ui, vec2};
 
 /// Characters of a name shown in the sidebar.
@@ -66,8 +67,13 @@ pub(super) fn show(db: &mut DbPane, ui: &mut Ui, id: &str) {
                 for i in items {
                     let Some(obj) = schema.get(i) else { continue };
                     let selected = db.selected == Some(i);
-                    let name = sanitize_line(&truncate(&obj.name, NAME_CHARS), false);
-                    let is_table = kinds.contains(&ObjectKind::Table);
+                    // The exact name, with any invisible character written
+                    // out: two names never look the same here.
+                    let mut name = sanitize_line(&escape_invisible(&obj.raw, NAME_CHARS), false);
+                    if obj.raw.chars().nth(NAME_CHARS).is_some() {
+                        name.push('…');
+                    }
+                    let is_table = super::counts_rows(obj.kind);
                     let (count, why) = if is_table {
                         db.count_text(i)
                     } else {

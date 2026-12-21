@@ -52,6 +52,9 @@ pub(super) fn show(db: &mut DbPane, ui: &mut Ui, id: &str, out: &mut Vec<Command
     if stop {
         db.stop();
     }
+    if let Some(e) = &db.error {
+        super::error_line(ui, e);
+    }
     let Some(result) = db.sql_result.as_ref() else {
         if db.sql_wait.is_some() {
             ui.horizontal(|ui| {
@@ -80,6 +83,8 @@ pub(super) fn show(db: &mut DbPane, ui: &mut Ui, id: &str, out: &mut Vec<Command
         first_row: None,
         sort: None,
         scroll_top: std::mem::take(&mut db.scroll_top),
+        raw_columns: None,
+        filters: None,
     };
     let shown = grid.show(&mut grid_ui, &mut db.nav);
     #[cfg(test)]

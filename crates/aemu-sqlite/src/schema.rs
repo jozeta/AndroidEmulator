@@ -98,8 +98,11 @@ pub struct SchemaObject {
     /// plain).
     pub raw: String,
     pub kind: ObjectKind,
-    /// The table it belongs to (its own name for tables and views).
+    /// The table it belongs to (its own name for tables and views), plain.
     pub table: String,
+    /// That table's exact name, untrusted and never shown: what an index's
+    /// or trigger's table is looked up and asked for by.
+    pub table_raw: String,
     /// Rows, when counted (tables only).
     pub count: Option<u64>,
     pub edit: Editable,
@@ -499,6 +502,7 @@ fn list_schema(
                 raw: entry.name.clone(),
                 kind,
                 table: plain_name(&entry.table),
+                table_raw: entry.table.clone(),
                 count: None,
                 edit,
             },

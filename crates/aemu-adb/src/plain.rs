@@ -37,6 +37,23 @@ pub fn is_invisible_format(c: char) -> bool {
     )
 }
 
+/// `text` with every invisible format character (a direction override, a
+/// zero-width space) written out as `\u{...}`, so a name or a link target
+/// can't hide what it is or pass for another; at most `max` characters of
+/// `text` are read. Control characters are left for [`sanitize_line`],
+/// which a caller runs on the result before showing it.
+pub fn escape_invisible(text: &str, max: usize) -> String {
+    let mut shown = String::with_capacity(text.len().min(max * 4));
+    for c in text.chars().take(max) {
+        if is_invisible_format(c) {
+            shown.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// A line of device text as plain text: control characters (an escape
 /// sequence's ESC included) become their visible "control picture", text
 /// direction overrides and other invisible format characters are dropped,
@@ -77,6 +94,20 @@ pub fn sanitize_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_invisible_writes_out_format_characters_only() {
+        assert_eq!(escape_invisible("a\u{202e}b", 10), "a\\u{202e}b");
+        assert_eq!(escape_invisible("x\u{200b}", 10), "x\\u{200b}");
+        // Control characters are left for sanitize_line; the cap counts
+        // characters of the input.
+        assert_eq!(escape_invisible("a\nb", 10), "a\nb");
+        assert_eq!(escape_invisible("abcdef", 3), "abc");
+        assert_eq!(
+            sanitize_line(&escape_invisible("a\u{202e}\u{1b}", 10), false),
+            "a\\u{202e}\u{241b}"
+        );
+    }
 
     #[test]
     fn plain_text_is_kept_as_it_is() {

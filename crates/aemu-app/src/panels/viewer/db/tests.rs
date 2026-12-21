@@ -727,9 +727,10 @@ fn hostile_names_draw_plain() {
     assert_eq!(db.shown().unwrap().rows.len(), 1);
     let text = drawn(&mut db);
     assert!(!text.contains('\u{202e}'), "{text:?}");
+    // The override is shown, written out, so it can't pass for `ab`.
     let line = text
         .lines()
-        .find(|l| l.starts_with('a') && l.ends_with('b'))
+        .find(|l| *l == "a\\u{202e}b")
         .unwrap_or_else(|| panic!("one escaped line: {text:?}"));
     assert!(!line.chars().any(char::is_control), "{line:?}");
 }
@@ -914,4 +915,287 @@ fn debug_shows_no_paths() {
     let d = format!("{db:?}");
     assert!(!d.contains("com.x"), "{d}");
     assert!(!d.contains("sample.db"), "{d}");
+}
+
+// ---- Fix round 1 ----
+
+/// `lookalike.db`: the tables `ab` (one row, `plain`) and `a`, U+202E, `b`
+/// (one row, `hidden`), which read the same once made plain, and the index
+/// `second_idx` on the second.
+const LOOKALIKE: &[u8] = include_bytes!("../../testdata/lookalike.db");
+
+/// Every text the pane draws in one 900×600 pass, with where.
+fn places(ctx: &Context, db: &mut DbPane, size: (f32, f32)) -> Vec<(String, egui::Rect)> {
+    let mut output = ctx.run_ui(input(size, vec![]), |ui| {
+        db.ui(ui, "d", &mut vec![]);
+    });
+    output.textures_delta.clear();
+    fn walk(shape: &Shape, texts: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            Shape::Text(t) => texts.push((
+                t.galley.text().to_owned(),
+                egui::Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+            _ => {}
+        }
+    }
+    let mut texts = vec![];
+    for s in &output.shapes {
+        walk(&s.shape, &mut texts);
+    }
+    texts
+}
+
+/// Clicks the text `label` the pane draws.
+fn click_text(ctx: &Context, db: &mut DbPane, label: &str) {
+    let all = places(ctx, db, (900.0, 600.0));
+    let at = all
+        .iter()
+        .find(|(t, _)| t == label)
+        .map(|(_, r)| r.center())
+        .unwrap_or_else(|| panic!("{label:?} is drawn: {all:?}"));
+    let [press, release] = click_at(at);
+    pass(ctx, db, press);
+    pass(ctx, db, release);
+}
+
+#[test]
+fn index_of_a_look_alike_table_opens_the_right_table() {
+    let (_dir, path) = copy_of(LOOKALIKE, "l.db");
+    let mut db = DbPane::open("/x/l.db".into(), path, LOOKALIKE.len() as u64, true);
+    db.settle();
+    let idx = index_of(&db, "second_idx");
+    assert_eq!(db.schema()[idx].table_raw, "a\u{202e}b");
+    db.select(idx);
+    db.settle();
+    assert_eq!(db.tab(), DbTab::Structure);
+    // The index's own table, by its exact name: never the look-alike `ab`.
+    assert_eq!(last_rows(&db).unwrap().table, "a\u{202e}b");
+    let structure = last_sent(&db, |r| match r {
+        DbRequest::Structure { table, .. } => Some(table.clone()),
+        _ => None,
+    });
+    assert_eq!(structure.as_deref(), Some("a\u{202e}b"));
+    db.set_tab(DbTab::Rows);
+    db.settle();
+    assert_eq!(column(&db, "y"), ["hidden"]);
+}
+
+#[test]
+fn failed_rows_request_keeps_controls_and_offers_clear() {
+    let (_dir, mut db) = opened();
+    let title = db
+        .shown()
+        .unwrap()
+        .columns
+        .iter()
+        .position(|c| c == "title")
+        .unwrap();
+    db.click_column(title);
+    db.set_filter(0, FilterOp::Gt, "3");
+    let fail = |db: &mut DbPane| {
+        let ticket = db.rows.wait.expect("a rows request");
+        db.apply(DbResponse {
+            ticket,
+            reply: DbReply::RowsPage(Err(SqlError::Other(
+                "This sort needs Android's LOCALIZED collation".into(),
+            ))),
+        });
+    };
+    fail(&mut db);
+    let text = drawn(&mut db);
+    assert!(text.contains("LOCALIZED"), "the error: {text}");
+    // The headers, the filter row and the pager stay.
+    assert!(text.contains("title"), "headers: {text}");
+    assert!(text.contains("Previous") && text.contains("Next"), "{text}");
+    assert!(text.contains("Clear filter"), "{text}");
+    assert!(text.contains("Clear sort"), "{text}");
+    // Clear sort: the same filters, no order.
+    let ctx = Context::default();
+    for _ in 0..2 {
+        pass(&ctx, &mut db, vec![]);
+    }
+    click_text(&ctx, &mut db, "Clear sort");
+    let q = last_rows(&db).unwrap();
+    assert_eq!(q.order, None);
+    assert_eq!(q.filters.len(), 1);
+    assert_eq!(db.sort(), None);
+    fail(&mut db);
+    for _ in 0..2 {
+        pass(&ctx, &mut db, vec![]);
+    }
+    click_text(&ctx, &mut db, "Clear filter");
+    assert!(last_rows(&db).unwrap().filters.is_empty());
+    db.settle();
+    assert_eq!(db.rows_text().as_deref(), Some("Rows 1–100 of 250"));
+    assert!(drawn(&mut db).contains("Rows 1–100 of 250"));
+}
+
+#[test]
+fn the_filter_row_sits_under_the_column_headers() {
+    let (_dir, mut db) = opened();
+    let title = db
+        .shown()
+        .unwrap()
+        .columns
+        .iter()
+        .position(|c| c == "title")
+        .unwrap();
+    let ctx = Context::default();
+    for _ in 0..3 {
+        pass(&ctx, &mut db, vec![]);
+    }
+    let texts = places(&ctx, &mut db, (900.0, 600.0));
+    let table = db.last_table.as_ref().expect("the grid");
+    let header = table.header[title + 1];
+    let first_cell = table
+        .cells
+        .iter()
+        .map(|(_, _, r)| r.min.y)
+        .fold(f32::INFINITY, f32::min);
+    // The title column's value field: under its title, inside its column,
+    // above the first row.
+    let field = texts
+        .iter()
+        .filter(|(t, _)| t == "value")
+        .map(|(_, r)| *r)
+        .find(|r| r.center().x > header.min.x && r.center().x < header.max.x)
+        .unwrap_or_else(|| panic!("a value field under the title: {texts:?}"));
+    assert!(field.min.y >= header.max.y - 1.0, "{field:?} {header:?}");
+    assert!(field.max.y <= first_cell + 1.0, "{field:?} {first_cell}");
+    // No separate strip that repeats the names: the title is drawn once.
+    assert_eq!(texts.iter().filter(|(t, _)| t == "title").count(), 1);
+    // Typing there filters by that column, and doesn't sort.
+    let [press, release] = click_at(field.center());
+    pass(&ctx, &mut db, press);
+    pass(&ctx, &mut db, release);
+    pass(&ctx, &mut db, vec![Event::Text("note 7".into())]);
+    let q = last_rows(&db).unwrap();
+    assert_eq!(
+        q.filters,
+        [ColumnFilter {
+            column: "title".into(),
+            op: FilterOp::Contains,
+            value: "note 7".into(),
+        }]
+    );
+    assert_eq!(db.sort(), None);
+}
+
+#[test]
+fn the_grid_fits_a_narrow_panel_and_scrolls_sideways() {
+    let (_dir, mut db) = opened();
+    let ctx = Context::default();
+    let width = 330.0;
+    for _ in 0..3 {
+        places(&ctx, &mut db, (width, 600.0));
+    }
+    let grid = db.last_table.as_ref().expect("the grid");
+    // Every column is there (the row number and each data column, none
+    // left out), the first one right of the sidebar and inside the panel;
+    // the rest scroll sideways.
+    assert_eq!(grid.visible.len(), db.shown().unwrap().columns.len() + 1);
+    let first = grid.header[0];
+    assert!(first.min.x >= 120.0 && first.min.x < width, "{first:?}");
+    assert!(
+        grid.cells
+            .iter()
+            .all(|(_, _, r)| r.min.y >= first.max.y - 1.0)
+    );
+}
+
+#[test]
+fn resting_on_a_long_cell_shows_its_text() {
+    let (_dir, mut db) = opened();
+    let long = format!("{}\u{202e}end", "word ".repeat(100));
+    let (row, col) = (0, 1);
+    db.rows.data.as_mut().unwrap().result.rows[row][col] = Cell::Text(long);
+    let ctx = Context::default();
+    for _ in 0..3 {
+        pass(&ctx, &mut db, vec![]);
+    }
+    // The grid's column 0 is the row number.
+    let rect = db
+        .last_table
+        .as_ref()
+        .unwrap()
+        .cells
+        .iter()
+        .find(|(r, c, _)| (*r, *c) == (row, col + 1))
+        .map(|(_, _, rect)| *rect)
+        .expect("the cell is drawn");
+    pass(&ctx, &mut db, vec![Event::PointerMoved(rect.center())]);
+    pass(&ctx, &mut db, vec![]);
+    let tip = db
+        .last_table
+        .as_ref()
+        .unwrap()
+        .tip
+        .clone()
+        .expect("a hover");
+    assert!(tip.chars().count() > rows::CELL_CHARS, "the whole value");
+    assert!(!tip.contains('\u{202e}'), "plain text: {tip:?}");
+    assert!(tip.ends_with("end"));
+}
+
+#[test]
+fn sql_errors_show_as_plain_text() {
+    let (_dir, mut db) = opened();
+    db.sql_text = "SELEC 1".into();
+    db.run_sql();
+    db.settle();
+    let e = db.error.clone().expect("an error");
+    assert!(e.contains("syntax error"), "{e}");
+    assert!(db.shown().is_none(), "no result to export");
+    // A name with control characters comes back plain.
+    db.sql_text = "SELECT * FROM \"a\u{1b}[31m\nb\"".into();
+    db.run_sql();
+    db.settle();
+    let e = db.error.clone().expect("an error");
+    assert!(e.contains("no such table"), "{e}");
+    assert!(!e.chars().any(char::is_control), "{e:?}");
+    let text = drawn(&mut db);
+    assert!(text.contains("no such table"), "{text}");
+    // The SQL error is the SQL tab's: the Rows tab doesn't show it.
+    db.set_tab(DbTab::Rows);
+    let text = drawn(&mut db);
+    assert!(!text.contains("no such table"), "{text}");
+}
+
+#[test]
+fn the_export_note_names_this_systems_file_manager() {
+    let (_dir, mut db) = opened();
+    let text = drawn(&mut db);
+    assert!(text.contains(crate::widgets::REVEAL_LABEL), "{text}");
+    assert!(text.contains(FORMULA_NOTE), "{text}");
+}
+
+#[test]
+fn virtual_tables_are_never_counted() {
+    let (_dir, mut db) = opened();
+    let tags = index_of(&db, "tags");
+    if let Some(s) = db.schema.as_mut() {
+        s[tags].kind = ObjectKind::Virtual;
+        s[tags].count = None;
+    }
+    db.size = AUTO_COUNT_MAX + 1;
+    db.select(tags);
+    assert!(
+        !db.sent.iter().any(|r| matches!(r, DbRequest::Count { .. })),
+        "no count on select"
+    );
+    let text = drawn(&mut db);
+    assert!(!text.contains("Count"), "no Count button: {text}");
+}
+
+#[test]
+fn the_pager_says_why_it_is_off() {
+    let (_dir, mut db) = opened();
+    let tags = index_of(&db, "tags");
+    db.select(tags);
+    db.settle();
+    let text = drawn(&mut db);
+    assert!(text.contains("On the first page"), "{text}");
+    assert!(text.contains("On the last page"), "{text}");
 }

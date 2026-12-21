@@ -266,10 +266,42 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
+    cell: impl FnMut(&mut Ui, usize, usize),
+    hover: impl FnMut(usize, usize) -> Option<T>,
+    menu: Option<RowMenu<'_>>,
+    header_menu: Option<HeaderMenu<'_>>,
+) -> TableOut {
+    show_all(ui, spec, nav, cell, hover, menu, header_menu, None)
+}
+
+/// Fills one column's part of the filter row under the titles: `(ui,
+/// column)`, in a line as high as a text field.
+pub type FilterRow<'a> = &'a mut dyn FnMut(&mut Ui, usize);
+
+/// [`show_with_hover`], with a filter row in the header, under the column
+/// titles: `filter(ui, column)` fills each column's part (aligned with it
+/// and as wide). A title still sorts on a click; the filter row doesn't.
+pub fn show_with_filter_row<T: Into<egui::WidgetText>>(
+    ui: &mut Ui,
+    spec: &Spec,
+    nav: &mut ListNav,
+    cell: impl FnMut(&mut Ui, usize, usize),
+    hover: impl FnMut(usize, usize) -> Option<T>,
+    filter: FilterRow<'_>,
+) -> TableOut {
+    show_all(ui, spec, nav, cell, hover, None, None, Some(filter))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_all<T: Into<egui::WidgetText>>(
+    ui: &mut Ui,
+    spec: &Spec,
+    nav: &mut ListNav,
     mut cell: impl FnMut(&mut Ui, usize, usize),
     mut hover: impl FnMut(usize, usize) -> Option<T>,
     mut menu: Option<RowMenu<'_>>,
     mut header_menu: Option<HeaderMenu<'_>>,
+    mut filter: Option<FilterRow<'_>>,
 ) -> TableOut {
     let mut out = TableOut::default();
     let p = crate::theme::palette_of(ui);
@@ -305,6 +337,12 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
         t.resize_stroke = Some(Stroke::new(1.0, p.border));
         t.cell_margin = CELL_MARGIN;
         let inner = row_inner_height(ui);
+        // A filter row under the titles makes the header a field higher.
+        let filter_height = if filter.is_some() {
+            ui.spacing().interact_size.y + 4.0
+        } else {
+            0.0
+        };
         let mut builder = TableBuilder::new(ui)
             .id_salt((spec.id, mask))
             .striped(true)
@@ -337,11 +375,41 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
                     .resizable(false),
             });
         }
-        let header_height = inner + 2.0;
+        let header_height = inner + 2.0 + filter_height;
         let table = builder.header(header_height, |mut header| {
             for (i, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
                 let sorted = spec.sort.filter(|(col, _)| *col == i).map(|(_, d)| d);
+                let mut title_band = Rect::EVERYTHING;
                 let (_, response) = header.col(|ui| {
+                    let full = ui.max_rect();
+                    let mut title_ui = match filter.as_mut() {
+                        None => None,
+                        Some(f) => {
+                            let split = full.max.y - filter_height;
+                            title_band =
+                                Rect::from_min_max(full.min, egui::pos2(full.max.x, split));
+                            let below = Rect::from_min_max(egui::pos2(full.min.x, split), full.max);
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(below)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                                |ui| {
+                                    // The fields take their clicks; a click
+                                    // here never sorts.
+                                    ui.style_mut().interaction.selectable_labels = false;
+                                    f(ui, i);
+                                },
+                            );
+                            Some(
+                                ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(title_band)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                ),
+                            )
+                        }
+                    };
+                    let ui = title_ui.as_mut().unwrap_or(ui);
                     #[cfg(test)]
                     {
                         out.header[i] = ui.max_rect();
@@ -387,7 +455,11 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
                 if let Some(m) = header_menu.as_mut() {
                     response.context_menu(|ui| m(ui));
                 }
-                if response.clicked() {
+                let on_title = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+                    .is_none_or(|at| title_band.contains(at));
+                if response.clicked() && on_title {
                     out.header_clicked = Some(i);
                 }
             }

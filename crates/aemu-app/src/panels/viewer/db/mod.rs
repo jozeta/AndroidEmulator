@@ -101,6 +101,18 @@ fn has_rows(kind: ObjectKind) -> bool {
     )
 }
 
+/// Whether the object's rows are counted (or offer Count): a stored table.
+/// A view runs its query and a virtual table its module, so neither is.
+fn counts_rows(kind: ObjectKind) -> bool {
+    matches!(kind, ObjectKind::Table | ObjectKind::WithoutRowid)
+}
+
+/// An error line: plain text in the error colour, wrapped.
+pub(super) fn error_line(ui: &mut Ui, e: &str) {
+    let color = crate::theme::palette_of(ui).bad_text;
+    ui.add(Label::new(RichText::new(sanitize_line(e, false)).color(color)).wrap());
+}
+
 /// One open database.
 pub struct DbPane {
     /// The device path and the private copy it was opened from.
@@ -139,8 +151,10 @@ pub struct DbPane {
     sql_result: Option<QueryResult>,
     sql_csv: Option<usize>,
     sql_wait: Option<u64>,
-    /// The last error of the rows or the SQL on show, plain text.
+    /// The SQL tab's last error, plain text.
     pub error: Option<String>,
+    /// Why the last page of rows couldn't be read (the Rows tab's).
+    rows_error: Option<String>,
     /// Snapshots made so far (their names count up).
     exports: u32,
     snapshot_wait: Option<(u64, PathBuf)>,
@@ -203,6 +217,7 @@ impl DbPane {
             sql_csv: None,
             sql_wait: None,
             error: None,
+            rows_error: None,
             exports: 0,
             snapshot_wait: None,
             export_note: None,
@@ -316,12 +331,14 @@ impl DbPane {
                 match answer {
                     Ok(page) => {
                         self.rows.show(page);
-                        self.error = None;
+                        self.rows_error = None;
                     }
                     Err(e) => {
-                        self.rows.data = None;
-                        self.rows.csv_bytes = None;
-                        self.error = Some(e.to_string());
+                        // The columns stay (their titles, the filter row and
+                        // the pager), without rows: the sort or filter that
+                        // failed can be changed or cleared.
+                        self.rows.failed();
+                        self.rows_error = Some(e.to_string());
                     }
                 }
             }
@@ -408,9 +425,10 @@ impl DbPane {
         if has_rows(obj.kind) {
             return Some(obj.raw.clone());
         }
+        // By the exact name: two tables can look the same once made plain.
         schema
             .iter()
-            .find(|o| has_rows(o.kind) && o.name == obj.table)
+            .find(|o| has_rows(o.kind) && o.raw == obj.table_raw)
             .map(|o| o.raw.clone())
     }
 
@@ -422,7 +440,7 @@ impl DbPane {
             return;
         };
         let rows = has_rows(obj.kind);
-        let countable = rows && obj.kind != ObjectKind::View && obj.count.is_none();
+        let countable = counts_rows(obj.kind) && obj.count.is_none();
         let raw = obj.raw.clone();
         if self.query_running() {
             self.worker.cancel();
@@ -440,7 +458,7 @@ impl DbPane {
             self.count_raw(raw);
         }
         self.rows.reset(target);
-        self.error = None;
+        self.rows_error = None;
         self.load_rows();
         if self.tab == DbTab::Structure {
             self.load_structure();
@@ -567,7 +585,24 @@ impl DbPane {
         };
         self.send(DbRequest::Rows { ticket, query });
         self.rows.wait = Some(ticket);
-        self.error = None;
+        self.rows_error = None;
+    }
+
+    /// "Clear sort": the rows in their own order, first page again.
+    pub fn clear_sort(&mut self) {
+        self.rows.sort = None;
+        self.rows.sort_raw = None;
+        self.rows.page = 0;
+        self.load_rows();
+    }
+
+    /// "Clear filter": every column's filter emptied, first page again.
+    pub fn clear_filters(&mut self) {
+        for f in &mut self.rows.filters {
+            *f = (aemu_core::sqlite::FilterOp::Contains, String::new());
+        }
+        self.rows.page = 0;
+        self.load_rows();
     }
 
     /// A click on data column `col`'s title: ascending, descending, off.
@@ -745,10 +780,6 @@ impl DbPane {
             return;
         }
         self.tab_bar(ui);
-        if let Some(e) = &self.error {
-            let color = crate::theme::palette_of(ui).bad_text;
-            ui.add(Label::new(RichText::new(sanitize_line(e, false)).color(color)).wrap());
-        }
         // The sidebar on the left; the tab on the right.
         let full = ui.available_rect_before_wrap();
         let list_width = (full.width() * 0.28).clamp(120.0, 220.0);
@@ -794,7 +825,9 @@ impl DbPane {
         }
     }
 
-    /// The Rows tab: the filter row, the grid, the pager and Export CSV.
+    /// The Rows tab: the grid with its filter row under the titles, why the
+    /// last page couldn't be read (with Clear filter and Clear sort), the
+    /// pager and Export CSV.
     fn rows_ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
         if self.rows.data.is_none() {
             if self.rows.wait.is_some() {
@@ -803,21 +836,21 @@ impl DbPane {
                     crate::widgets::muted(ui, "Reading the rows…");
                 });
             }
+            self.rows_error_ui(ui);
             return;
         }
-        if rows::filter_row(ui, id, &mut self.rows) {
-            self.rows.page = 0;
-            self.load_rows();
-        }
-        let bar = ui.spacing().interact_size.y * 3.0 + 12.0;
+        // Room under the grid: the error line with its buttons, the pager
+        // and its reasons, and Export CSV with its note.
+        let line = ui.spacing().interact_size.y;
+        let bar = line * 5.0 + 24.0;
         let full = ui.available_rect_before_wrap();
         let grid_rect = Rect::from_min_max(
             full.min,
-            pos2(full.max.x, (full.max.y - bar).max(full.min.y + 40.0)),
+            pos2(full.max.x, (full.max.y - bar).max(full.min.y + 60.0)),
         );
         let bar_rect = Rect::from_min_max(pos2(full.min.x, grid_rect.max.y + 4.0), full.max);
         let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(grid_rect));
-        let clicked = {
+        let (clicked, filtered) = {
             let Some(data) = self.rows.data.as_ref() else {
                 return;
             };
@@ -828,19 +861,26 @@ impl DbPane {
                 first_row: Some(self.rows.page * u64::from(PAGE_ROWS) + 1),
                 sort: self.rows.sort,
                 scroll_top: std::mem::take(&mut self.scroll_top),
+                raw_columns: Some(&data.raw_columns),
+                filters: Some(&mut self.rows.filters),
             };
             let shown = grid.show(&mut grid_ui, &mut self.nav);
-            let clicked = shown.header_clicked;
+            let out = (shown.header_clicked, shown.filter_changed);
             #[cfg(test)]
             {
                 self.last_table = Some(shown.table);
             }
-            clicked
+            out
         };
+        if filtered {
+            self.rows.page = 0;
+            self.load_rows();
+        }
         if let Some(col) = clicked {
             self.click_column(col);
         }
         let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(bar_rect));
+        self.rows_error_ui(&mut bar_ui);
         bar_ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.has_prev_page(), Button::new("Previous"))
@@ -861,8 +901,54 @@ impl DbPane {
                 crate::widgets::muted(ui, text);
             }
         });
+        if let Some(why) = self.pager_note() {
+            small(&mut bar_ui, why);
+        }
         self.export_csv(&mut bar_ui, id, out);
         ui.allocate_rect(full, Sense::hover());
+    }
+
+    /// Why Previous and Next are off, when a page is on show.
+    fn pager_note(&self) -> Option<&'static str> {
+        if self.rows.wait.is_some() || self.rows.data.is_none() {
+            return None;
+        }
+        match (self.has_prev_page(), self.has_next_page()) {
+            (false, false) => Some("On the first page. On the last page."),
+            (false, true) => Some("On the first page."),
+            (true, false) => Some("On the last page."),
+            (true, true) => None,
+        }
+    }
+
+    /// Why the last page couldn't be read, and the way out: Clear filter
+    /// and Clear sort, each with why it is off.
+    fn rows_error_ui(&mut self, ui: &mut Ui) {
+        let Some(e) = self.rows_error.clone() else {
+            return;
+        };
+        error_line(ui, &e);
+        let filtered = !self.rows.active_filters().is_empty();
+        let sorted = self.rows.sort.is_some();
+        let mut clear_filter = false;
+        let mut clear_sort = false;
+        ui.horizontal_wrapped(|ui| {
+            clear_filter = ui
+                .add_enabled(filtered, Button::new("Clear filter"))
+                .clicked();
+            clear_sort = ui.add_enabled(sorted, Button::new("Clear sort")).clicked();
+        });
+        match (filtered, sorted) {
+            (false, false) => small(ui, "No filter or sort to clear."),
+            (false, true) => small(ui, "No filter to clear."),
+            (true, false) => small(ui, "No sort to clear."),
+            (true, true) => {}
+        }
+        if clear_filter {
+            self.clear_filters();
+        } else if clear_sort {
+            self.clear_sort();
+        }
     }
 
     /// Export CSV of what the grid shows.
