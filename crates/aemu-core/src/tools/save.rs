@@ -52,7 +52,8 @@ const TMP_STAGING_ROOT: &str = "/data/local/tmp";
 /// The staging copy's name inside its folder.
 const STAGED_NAME: &str = "f";
 
-/// The longest a hash of a file (at most [`EDIT_CAP`]) may take.
+/// The longest a device hash may take: of a file the viewer saves (at most
+/// [`EDIT_CAP`]) or of a staged database file (at most 256 MiB).
 const HASH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The longest the backup read, the staging write or the in-place write may
 /// take.

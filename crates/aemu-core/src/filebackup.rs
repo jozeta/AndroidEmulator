@@ -320,7 +320,10 @@ impl BackupStore {
             let stem = format!("{}{tail}", stamp(ms));
             let bak = format!("{stem}{BAK}");
             let json = format!("{stem}{SIDECAR}");
-            if taken(&dir.join(&bak)) || taken(&dir.join(&json)) {
+            if [BAK, WAL, JOURNAL, SIDECAR]
+                .iter()
+                .any(|ext| taken(&dir.join(format!("{stem}{ext}"))))
+            {
                 last = Some(io::Error::from(io::ErrorKind::AlreadyExists));
                 continue;
             }
@@ -440,7 +443,7 @@ impl BackupStore {
     }
 
     /// Database backup `id`'s parts, main first, each with its file and
-    /// SHA-256: every part is checked to be a plain file (never a link) of
+    /// SHA-256: every part is checked to be an owner-only plain file (never a link) of
     /// the size and SHA-256 its sidecar names, hashed in 1 MiB reads. A text
     /// backup is refused.
     pub fn read_database(
@@ -464,7 +467,7 @@ impl BackupStore {
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             let file = dir.join(format!("{}{}", id.0, p.part.backup_ext()));
-            let (size, sha256) = hash_plain(&file)?;
+            let (size, sha256) = hash_owner_only(&file)?;
             if size != p.size {
                 return Err(invalid_data("The backup's size doesn't match its record"));
             }
@@ -606,7 +609,7 @@ impl DbBackupDraft {
     }
 
     /// Keeps the `present` parts (the main file among them) as one record:
-    /// each is checked to be a plain file, made owner-only and hashed in
+    /// each is checked to be an owner-only plain file (as `fetch` makes it) and hashed in
     /// 1 MiB reads; a record over the byte cap is refused with
     /// [`BACKUP_TOO_BIG`] (kind `FileTooLarge`) and nothing is kept. Then
     /// the parts are renamed into place (the main file last), the version-2
@@ -623,7 +626,7 @@ impl DbBackupDraft {
         let mut parts = Vec::new();
         let mut total: u64 = 0;
         for part in DbPart::ALL.into_iter().filter(|p| present.contains(p)) {
-            let (size, sha256) = hash_plain_private(self.part_file(part))?;
+            let (size, sha256) = hash_owner_only(self.part_file(part))?;
             total = total.saturating_add(size);
             if total > self.store.max_bytes {
                 return Err(io::Error::new(io::ErrorKind::FileTooLarge, BACKUP_TOO_BIG));
@@ -740,26 +743,23 @@ pub(crate) fn sha256_stream(mut reader: impl Read) -> io::Result<(u64, String)> 
 }
 
 /// The size and SHA-256 of the plain file (never a link) at `path`, which
-/// must be as long as the bytes read.
-fn hash_plain(path: &Path) -> io::Result<(u64, String)> {
+/// must be owner-only (0600 and ours on Unix, the protected one-entry DACL
+/// on Windows, checked on the open file; else `PermissionDenied`) and as
+/// long as the bytes read.
+fn hash_owner_only(path: &Path) -> io::Result<(u64, String)> {
     let file = open_plain(path)?;
+    if !aemu_platform::is_owner_only(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The backup file isn't owner-only",
+        ));
+    }
     let len = file.metadata()?.len();
     let (size, sha256) = sha256_stream(&file)?;
     if size != len {
         return Err(invalid_data("The file changed while it was read"));
     }
     Ok((size, sha256))
-}
-
-/// [`hash_plain`] for a draft's part, made owner-only first (through the
-/// open file, so a link can't redirect it).
-fn hash_plain_private(path: &Path) -> io::Result<(u64, String)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        open_plain(path)?.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    hash_plain(path)
 }
 
 /// Answers a Settings backups command with `Event::FileBackups`.
@@ -985,11 +985,15 @@ fn sweep_leftovers(dir: &Path) {
             name.strip_suffix(ext)
                 .is_some_and(|stem| valid_id(stem) && !taken(&dir.join(format!("{stem}{BAK}"))))
         };
-        let leftover =
-            (name.starts_with('.') && name.ends_with(".tmp") && !drafts.contains(&entry.path()))
-                || orphan(SIDECAR)
-                || orphan(WAL)
-                || orphan(JOURNAL);
+        // A draft is known by its file name (pid and counter make it
+        // unique), however its store's root is spelled.
+        let live_draft = drafts
+            .iter()
+            .any(|d| d.file_name() == Some(entry.file_name().as_os_str()));
+        let leftover = (name.starts_with('.') && name.ends_with(".tmp") && !live_draft)
+            || orphan(SIDECAR)
+            || orphan(WAL)
+            || orphan(JOURNAL);
         let plain = entry.file_type().is_ok_and(|t| !t.is_dir());
         if leftover && plain {
             let _ = std::fs::remove_file(entry.path());
@@ -1463,7 +1467,11 @@ mod tests {
     ) -> io::Result<(BackupInfo, PruneNote)> {
         let draft = store.begin_database(DEV, DB)?;
         for (part, bytes) in parts {
-            std::fs::write(draft.part_file(*part), bytes).unwrap();
+            // As `fetch` makes them: new and owner-only.
+            create_owner_only_file(draft.part_file(*part))
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
         }
         let present: Vec<DbPart> = parts.iter().map(|(p, _)| *p).collect();
         draft.commit(&present, &[])
@@ -1564,6 +1572,70 @@ mod tests {
         let [_, wal, journal] = part_names(&main_only);
         assert!(!dir.join(wal).exists());
         assert!(!dir.join(journal).exists());
+    }
+
+    #[test]
+    fn database_backup_parts_are_owner_only() {
+        let (_tmp, store) = store();
+        let (info, _) = db_backup(
+            &store,
+            &[
+                (DbPart::Main, b"main"),
+                (DbPart::Wal, b"wal"),
+                (DbPart::Journal, b"journal"),
+            ],
+        )
+        .unwrap();
+        let dir = store.device_dir(DEV).unwrap();
+        let mut names = part_names(&info).to_vec();
+        names.push(format!("{}.json", info.id.as_str()));
+        for name in &names {
+            let file = open_plain(&dir.join(name)).unwrap();
+            // Unix: 0600 and ours; Windows: the protected one-entry DACL.
+            assert!(aemu_platform::is_owner_only(&file).unwrap(), "{name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}");
+            }
+        }
+        // Reading the record back checks it too.
+        store.read_database(DEV, &info.id).unwrap();
+
+        // A part that isn't owner-only (made the ordinary way, with the
+        // default access) is refused, and nothing is kept.
+        let draft = store.begin_database(DEV, DB).unwrap();
+        create_owner_only_file(draft.part_file(DbPart::Main))
+            .unwrap()
+            .write_all(b"m")
+            .unwrap();
+        let wal = std::fs::File::create(draft.part_file(DbPart::Wal)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            wal.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        drop(wal);
+        let e = draft.commit(&[DbPart::Main, DbPart::Wal], &[]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(store.list(DEV, DB), vec![info.clone()]);
+        let left = files_in(&dir);
+        assert!(left.iter().all(|n| !n.ends_with(".tmp")), "{left:?}");
+
+        // A kept part whose access was widened later is refused on read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let [_, wal, _] = part_names(&info);
+            std::fs::set_permissions(dir.join(wal), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert_eq!(
+                store.read_database(DEV, &info.id).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[test]

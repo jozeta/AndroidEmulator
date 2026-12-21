@@ -24,7 +24,7 @@ pub use keystore::{
 };
 pub use limits::raise_open_file_limit;
 pub use paths::{AppPaths, PlatformError, create_private_file, ensure_private_dir};
-pub use private::{create_owner_only_file, ensure_owner_only_dir};
+pub use private::{create_owner_only_file, ensure_owner_only_dir, is_owner_only};
 pub use process::reveal_in_file_manager;
 pub use time::local_offset_secs;
 

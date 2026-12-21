@@ -267,7 +267,8 @@ pub(super) enum Part {
 /// `access` into `dest`, at most `room` bytes, giving up after `idle`
 /// without data. The success marker must end the stream, or what came is
 /// the device's error text; a stream that is exactly one of the other
-/// markers is that answer. `dest` is removed unless the copy succeeded.
+/// markers is that answer. `dest` is created new and owner-only
+/// (`create_owner_only_file`), and removed unless the copy succeeded.
 /// Returns the size.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch(
@@ -295,9 +296,13 @@ pub(super) async fn fetch(
         min_free: TransferLimits::DEFAULT.min_free,
         idle: Some(idle),
     };
+    // Owner-only from its first moment, as every private host file is (on
+    // Windows the protected one-entry DACL, which a folder doesn't pass on).
+    let file = aemu_platform::create_owner_only_file(dest)
+        .map_err(|e| Fetch::Failed(copy_error(name, &AdbError::from(e))))?;
     let written = t
         .adb
-        .exec_out_to_file_counted(&t.serial, &args, dest, limits, &t.progress)
+        .exec_out_into_file(&t.serial, &args, file, dest, limits, &t.progress)
         .await
         .map_err(|e| match e {
             AdbError::TooLarge { .. } => Fetch::TooBig,

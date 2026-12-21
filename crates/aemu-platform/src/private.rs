@@ -44,9 +44,65 @@ pub fn create_owner_only_file(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Whether the open `file` is owner-only as [`create_owner_only_file`]
+/// makes it: on Unix owned by this user with no access for group or others;
+/// on Windows owned by the user with a DACL that grants nobody else
+/// anything.
+pub fn is_owner_only(file: &File) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        crate::keystore::winacl::owner_only_file(file)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        // SAFETY: `geteuid` has no preconditions and can't fail.
+        let me = unsafe { libc::geteuid() };
+        Ok(meta.uid() == me && meta.mode() & 0o077 == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_only_check_tells_private_from_shared_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        let file = create_owner_only_file(&private).unwrap();
+        assert!(is_owner_only(&file).unwrap());
+        drop(file);
+        // A file made the ordinary way is not owner-only.
+        let shared = tmp.path().join("shared");
+        let file = std::fs::File::create(&shared).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        assert!(!is_owner_only(&file).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Group or others with any access is not owner-only either.
+            for mode in [0o640, 0o604, 0o610] {
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+                assert!(!is_owner_only(&file).unwrap(), "{mode:o}");
+            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(is_owner_only(&file).unwrap());
+        }
+    }
 
     #[test]
     fn private_file_is_new_and_refuses_an_existing_name() {

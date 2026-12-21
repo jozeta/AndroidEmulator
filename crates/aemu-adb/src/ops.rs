@@ -1637,6 +1637,31 @@ impl Adb {
             .await
     }
 
+    /// [`exec_out_to_file_counted`](Self::exec_out_to_file_counted) into
+    /// `file`, which the caller has just created new and empty at `dest`
+    /// (with the access it chose, owner-only for example); `dest` is removed
+    /// unless the transfer succeeds.
+    pub async fn exec_out_into_file(
+        &self,
+        serial: &str,
+        args: &[&str],
+        file: std::fs::File,
+        dest: &Path,
+        limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<u64, AdbError> {
+        let mut guard = RemoveOnDrop::new(dest);
+        validate_serial(serial)?;
+        let file = tokio::fs::File::from_std(file);
+        let result = self
+            .stream_with_limit(serial, args, file, dest, limits, counter, false)
+            .await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
     async fn exec_out_to_file_with(
         &self,
         serial: &str,
@@ -1654,16 +1679,41 @@ impl Adb {
         open.mode(0o600);
         let file = open.open(dest).await?;
         let mut guard = RemoveOnDrop::new(dest);
-        let argv = device_argv(serial, "exec-out", args);
-        let run = self.stream_to(&argv, file, dest, limits, counter, idle_after_first_byte);
-        let result = match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
-            Ok(r) => r,
-            Err(_) => Err(AdbError::Timeout),
-        };
+        let result = self
+            .stream_with_limit(
+                serial,
+                args,
+                file,
+                dest,
+                limits,
+                counter,
+                idle_after_first_byte,
+            )
+            .await;
         if result.is_ok() {
             guard.disarm();
         }
         result
+    }
+
+    /// Streams `adb exec-out <args>` into `file` within the transfer limit.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_with_limit(
+        &self,
+        serial: &str,
+        args: &[&str],
+        file: tokio::fs::File,
+        dest: &Path,
+        limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
+        idle_after_first_byte: bool,
+    ) -> Result<u64, AdbError> {
+        let argv = device_argv(serial, "exec-out", args);
+        let run = self.stream_to(&argv, file, dest, limits, counter, idle_after_first_byte);
+        match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
+            Ok(r) => r,
+            Err(_) => Err(AdbError::Timeout),
+        }
     }
 
     /// Run `adb exec-out <args>` and keep at most `cap` bytes of its output.
@@ -3644,6 +3694,39 @@ drwxr-xr-x root root 4096 2024-01-01 10:00 d\n\
         let err = adb.exec_out_to_file(S, &["x"], &dest, cap(4_000_000)).await;
         assert!(matches!(err, Err(AdbError::Io(_))));
         assert!(dest.exists());
+    }
+
+    #[tokio::test]
+    async fn exec_out_into_file_writes_the_file_it_is_given() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 3000 /dev/zero")],
+        );
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        // The caller made the file (owner-only, for example): it is kept as
+        // it was made and filled.
+        let dest = tmp.path().join("made.bin");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .expect("create");
+        let n = adb
+            .exec_out_into_file(S, &["x"], file, &dest, cap(4000), &counter)
+            .await
+            .expect("fits");
+        assert_eq!(n, 3000);
+        assert_eq!(std::fs::metadata(&dest).expect("meta").len(), 3000);
+        // On a failure the file is removed.
+        let dest = tmp.path().join("small.bin");
+        let file = std::fs::File::create(&dest).expect("create");
+        let err = adb
+            .exec_out_into_file(S, &["x"], file, &dest, cap(1000), &counter)
+            .await
+            .expect_err("too large");
+        assert!(matches!(err, AdbError::TooLarge { limit: 1000 }), "{err:?}");
+        assert!(!dest.exists());
     }
 
     #[tokio::test]

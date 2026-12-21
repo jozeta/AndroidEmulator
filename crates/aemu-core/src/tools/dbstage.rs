@@ -31,7 +31,7 @@
 )]
 
 use super::access::DataAccess;
-use super::dbcopy::{DB_IDLE, Fetch, Part, Read, fetch};
+use super::dbcopy::{DB_COPY_CAP, DB_IDLE, Fetch, Part, Read, fetch};
 use super::files::name_for_text;
 use super::save::{
     IO_TIMEOUT, MKDIR_SCRIPT, SMALL_OUTPUT_CAP, SMALL_TIMEOUT, STAGE_SCRIPT, STAGING_PREFIX,
@@ -64,6 +64,7 @@ pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
 /// dropped first.
 pub(crate) struct Staged {
     path: String,
+    sha256: String,
     staging: Staging,
 }
 
@@ -79,6 +80,12 @@ impl Staged {
     /// The staged file on the device.
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    /// The SHA-256 the staged file was verified to have (the host file's
+    /// when it was sent): what the write into place is checked against.
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
     }
 
     /// Removes the staging folder now.
@@ -108,7 +115,8 @@ fn staging_dir_ok(access: &DataAccess, dir: &str) -> bool {
 /// 11): `dir` is made new (`mkdir` fails on an existing name), the file is
 /// sent (`adb push` as root or the shell user, else `exec-in` in 4 MiB
 /// chunks through `run-as`), and its SHA-256 there must equal the host
-/// file's. On any failure the folder is removed and the error is a short
+/// file's. A file over [`DB_COPY_CAP`] (256 MiB) is refused before anything
+/// reaches the device. On any failure the folder is removed and the error is a short
 /// plain text; on success the folder is the returned [`Staged`]'s to remove.
 pub(crate) async fn stage_file(
     t: &Target,
@@ -122,6 +130,12 @@ pub(crate) async fn stage_file(
     if !name_ok || !staging_dir_ok(access, dir) || validate_remote_path(&staged).is_err() {
         return Err("Not a staging path".to_owned());
     }
+    let len = std::fs::metadata(local)
+        .map_err(|e| format!("The file to send couldn't be read: {}", e.kind()))?
+        .len();
+    if len > DB_COPY_CAP {
+        return Err("The file is too big to send (over 256 MiB).".to_owned());
+    }
     let want = {
         let local = local.to_path_buf();
         tokio::task::spawn_blocking(move || sha256_file(&local))
@@ -134,6 +148,7 @@ pub(crate) async fn stage_file(
     match send(t, access, local, dir, &staged, &want).await {
         Ok(()) => Ok(Staged {
             path: staged,
+            sha256: want,
             staging,
         }),
         Err(e) => {
@@ -454,6 +469,8 @@ mod tests {
             .unwrap();
         assert_eq!(staged.path(), format!("{staging}/f"));
         assert!(staged.path().starts_with("/data/local/tmp/aemu-edit-"));
+        // The hash that was verified on the device, for the write's check.
+        assert_eq!(staged.sha256(), want);
         let c = calls(&log);
         assert_eq!(c.len(), 3, "{c:?}");
         assert!(c[0].contains("mkdir"), "{c:?}");
@@ -579,6 +596,30 @@ mod tests {
         assert!(calls(&log).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_file_over_the_database_limit_is_refused_before_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("big.db");
+        // Sparse: no real 256 MiB is written.
+        std::fs::File::create(&local)
+            .unwrap()
+            .set_len(super::super::dbcopy::DB_COPY_CAP + 1)
+            .unwrap();
+        let (t, log) = target_with(
+            dir.path(),
+            &stage_rules(dir.path(), ""),
+            DeviceKind::Research,
+        );
+        let access = DataAccess::Root;
+        let (staging, _) = staging_dir(&access);
+        let e = stage_file(&t, &access, &local, &staging, "f")
+            .await
+            .map(|s| s.path().to_owned())
+            .unwrap_err();
+        assert!(e.contains("too big"), "{e}");
+        assert!(calls(&log).is_empty());
+    }
+
     /// The fake device for a backup read: the pinned read script answers
     /// with `main`, `wal` or the missing marker for each file name.
     fn backup_rules(main: &str, wal: Option<&str>) -> Vec<AdbRule> {
@@ -623,6 +664,11 @@ case "$f" in *-wal) {wal};; *-journal) printf %s "$miss";; *) printf %s '{main}'
         let read = store.read_database("Phone", &info.id).unwrap();
         assert_eq!(std::fs::read(&read[0].1).unwrap(), b"MAIN");
         assert_eq!(std::fs::read(&read[1].1).unwrap(), b"WAL");
+        // The parts fetched from the device are owner-only from the start.
+        for (_, file, _) in &read {
+            let f = std::fs::File::open(file).unwrap();
+            assert!(aemu_platform::is_owner_only(&f).unwrap());
+        }
         // Each read names the resolved folder, the file and the app's uid,
         // checked in the run that reads it.
         let c = calls(&log);
