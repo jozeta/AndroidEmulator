@@ -255,12 +255,6 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   the item's folder is held open as fd 4 right after its check and `mv`/`cp` reach the item only through
   `/proc/$$/fd/4/<name>` (never its path again: a folder swapped for a link mid-paste changes nothing; 66
   before any `rm` when that can't be reached);
-  **Upload never overwrites** (a free `name (N).ext`, up to 99), Download never overwrites on the host, and
-  Download, Pull and a multi-split Export APK add `.txt` to auto-run file names (`untar::host_file_name`);
-  **the Files toolbar has no Back, Forward or Up** (history by keys, mouse and the `⋯` menu; a `..` row goes
-  up); **⌘C copies the selection's paths and marks them for Paste, and so does ⌘X** (Cut marks a move);
-  ⌘⌫ deletes after the naming confirm only while the Files list has the keyboard, otherwise it is Back; a
-  device that stops by itself keeps the editor's edits with Save off; hashes and folder totals are computed only
   **shared storage is always changed as the shell user** (owner decision 2026-12-21: the save, Restore,
   Upload, Delete, Rename, New file and folder and Paste all go by `DataAccess::for_change`; on Research
   devices through `su 2000` behind the uid guard, `aemu_adb::shell_user_prefix`, and a failed drop
@@ -268,6 +262,12 @@ scripts) before the first public release. Version 1.4.0 is set locally; no relea
   it to uid 2000 (`chown -hR`) and the shell user fills the claimed empty file or makes the folder new
   (`mkdir`, then `cp -R`), so it still never overwrites; one Paste runs as one user, so on Research devices
   a paste between shared storage and a root place is refused with its reason (`SHARED_STORAGE_SPLIT`);
+  **Upload never overwrites** (a free `name (N).ext`, up to 99), Download never overwrites on the host, and
+  Download, Pull and a multi-split Export APK add `.txt` to auto-run file names (`untar::host_file_name`);
+  **the Files toolbar has no Back, Forward or Up** (history by keys, mouse and the `⋯` menu; a `..` row goes
+  up); **⌘C copies the selection's paths and marks them for Paste, and so does ⌘X** (Cut marks a move);
+  ⌘⌫ deletes after the naming confirm only while the Files list has the keyboard, otherwise it is Back; a
+  device that stops by itself keeps the editor's edits with Save off; hashes and folder totals are computed only
   when asked; Compare needs each side under 4 MiB; ABX is shown in hex, never decoded.
 - M6 (app-testing toolkit and APK workbench, plan `docs/superpowers/plans/2026-12-18-m6-app-testing-toolkit.md`,
   whose numbered decisions 1 to 25 hold the details):

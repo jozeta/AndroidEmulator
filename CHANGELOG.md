@@ -182,12 +182,6 @@ screenshots of the new views yet.
 - **Saving a file in shared storage on a Research device runs as the shell user.** Every step of the
   save (and of Restore backup) now drops from root to the shell user through `su 2000`, behind a
   check of the user id; if that drop fails, the save is refused and nothing is written as root.
-- Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
-  Leftover staging folders are now removed only after an hour untouched.
-- Fixed: Frida output and traffic exports saved on Windows are now owner-only (a protected access
-  list with only you), as on macOS. Saving Frida output under a new name now also works on drives
-  without hard links (FAT, exFAT), still never replacing an existing file.
-- Fixed: on a text with very many secrets, the editor's secret marking could leave one unmarked
 - **Every change in shared storage on a Research device runs as the shell user.** Upload, Delete,
   Rename, New file, New folder and Paste in `/sdcard` and `/storage` now drop to the shell user the same
   way, and are refused (nothing changed) if the drop fails. Upload there first sends the item to a
@@ -195,6 +189,12 @@ screenshots of the new views yet.
   never replaces anything. A Paste between shared storage and app data or `/data/local/tmp` is refused
   on Research devices with its reason (one paste runs as one user); Download the items and Upload them
   instead. Play Store devices are unchanged.
+- Fixed: two saves in one app at the same time could delete each other's staging copy on the device.
+  Leftover staging folders are now removed only after an hour untouched.
+- Fixed: Frida output and traffic exports saved on Windows are now owner-only (a protected access
+  list with only you), as on macOS. Saving Frida output under a new name now also works on drives
+  without hard links (FAT, exFAT), still never replacing an existing file.
+- Fixed: on a text with very many secrets, the editor's secret marking could leave one unmarked
   between marked ones after it reached its limit. It now stops before the first one it skipped.
 - Fixed: "Hook this" on a static initializer (`<clinit>`) is refused with its reason in the core
   too, never a template that always fails.
