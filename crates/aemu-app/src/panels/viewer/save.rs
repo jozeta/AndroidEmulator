@@ -20,9 +20,9 @@ use crate::panels::workspace::PromptChoice;
 use crate::theme;
 use crate::widgets::primary_button;
 use aemu_core::{
-    BackupInfo, CHANGED_ON_DEVICE, Command, DB_EDIT_ELSEWHERE, DeviceKind, EncodeError,
-    OffsetDateTime, SaveRequest, ToolCommand, UserError, is_db_companion, sanitize_line,
-    save_needs_root,
+    BackupInfo, CHANGED_ON_DEVICE, Command, DB_EDIT_ELSEWHERE, DbPart, DbSaveOutcome, DeviceKind,
+    EncodeError, OffsetDateTime, SAVE_RUNNING, SaveRequest, ToolCommand, ToolUpdate, UserError,
+    db_edit_block, db_owner, is_db_companion, sanitize_line, save_needs_root,
 };
 use egui::{Button, Id, Label, Modal, RichText, ScrollArea, Ui};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +55,30 @@ pub const RESTORE_CONFIRM: &str = "Restore";
 pub const NO_BACKUPS: &str = "No backups of this file yet";
 const CANCEL: &str = "Cancel";
 const CLOSE: &str = "Close";
+/// The Restore window of a database with no database backups.
+pub const NO_DB_BACKUPS: &str = "No database backups of this file yet";
+
+/// What a database Restore's confirm asks (`time` local, 24-hour).
+pub fn db_restore_question(time: &str, name: &str, device: &str, app: &str) -> String {
+    format!(
+        "Restore the backup from {time} to {name} on {device}? {app} will be stopped; what is there now is backed up first."
+    )
+}
+
+/// A database backup's parts: "main file, -wal".
+pub fn parts_text(b: &BackupInfo) -> String {
+    let names: Vec<&str> = b
+        .parts
+        .iter()
+        .map(|p| match p.part {
+            DbPart::Main => "main file",
+            DbPart::Wal => "-wal",
+            DbPart::Journal => "-journal",
+        })
+        .collect();
+    names.join(", ")
+}
+
 /// The most characters of a failure's details shown.
 const DETAILS_CHARS: usize = 400;
 
@@ -62,7 +86,7 @@ const DETAILS_CHARS: usize = 400;
 /// an answer is never taken for another viewer's request).
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
-fn next_request() -> u64 {
+pub(super) fn next_request() -> u64 {
     NEXT_REQUEST.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -166,12 +190,12 @@ pub(super) struct SaveFlow {
     /// A write since the file was opened kept its backup: later ones don't.
     saved_once: bool,
     /// Said under the toolbar after a save.
-    note: Option<String>,
+    pub(super) note: Option<String>,
     /// The device's file is to be read again (Reload, or a restore).
     pub(super) reload: bool,
     /// The device stopped while the file had edits: they are kept, and
     /// nothing is written until it runs again.
-    device_down: bool,
+    pub(super) device_down: bool,
 }
 
 impl SaveFlow {
@@ -424,6 +448,72 @@ impl Viewer {
         true
     }
 
+    /// An answer to a database save or restore: a restore of this viewer
+    /// is taken here (on success the database opens again from the
+    /// device); a save goes to the Database view. Returns whether it was
+    /// this viewer's.
+    pub fn database_save_update(&mut self, update: &ToolUpdate) -> bool {
+        let mine = |path: &str, request: u64| {
+            path == self.path && self.save.pending.as_ref().map(|p| p.request) == Some(request)
+        };
+        match update {
+            ToolUpdate::DatabaseSaved { path, request, .. } if mine(path, *request) => {
+                self.save.pending = None;
+                self.database_restored();
+                true
+            }
+            ToolUpdate::DatabaseSaveFailed {
+                path,
+                request,
+                error,
+                outcome,
+            } if mine(path, *request) => {
+                self.save.pending = None;
+                self.database_restore_failed(error, *outcome);
+                true
+            }
+            _ => self.db_pane_mut().is_some_and(|p| p.save_update(update)),
+        }
+    }
+
+    /// A database restore was written and checked: the window closes and
+    /// the database opens again from the device.
+    fn database_restored(&mut self) {
+        let made = self
+            .save
+            .restore
+            .as_ref()
+            .and_then(|w| w.confirm.as_ref())
+            .map(|b| made_text(b.made));
+        let app = sanitize_line(&self.db_app(), false);
+        self.save.restore = None;
+        self.save.note = Some(match made {
+            Some(t) => {
+                format!("Restored the backup from {t} and checked it. {app} was not restarted.")
+            }
+            None => format!("Restored the backup and checked it. {app} was not restarted."),
+        });
+        self.reopen_database();
+    }
+
+    /// A database restore failed: its window says what the core said (or
+    /// the outcome's text when it said nothing).
+    fn database_restore_failed(&mut self, error: &UserError, outcome: DbSaveOutcome) {
+        let mut error = error.clone();
+        if error.next_step.is_empty() {
+            error.next_step = outcome.restore_text().unwrap_or_default().to_owned();
+        }
+        if let Some(w) = self.save.restore.as_mut() {
+            w.confirm = None;
+            w.error = Some(error);
+        } else {
+            self.save.note = Some(sanitize_line(
+                &format!("{}. {}", error.title, error.next_step),
+                false,
+            ));
+        }
+    }
+
     /// Restore backup…: the window opens and the file's backups are asked
     /// for.
     pub fn open_restore(&mut self, out: &mut Vec<Command>) {
@@ -443,26 +533,82 @@ impl Viewer {
             return;
         }
         self.compare_backups(path, &list);
+        // Text and database records never mix: each view lists its own.
+        let database = self.is_database_view();
         if let Some(w) = self.save.restore.as_mut() {
+            list.retain(|b| b.is_database() == database);
             list.sort_by_key(|b| std::cmp::Reverse(b.made));
             w.list = Some(list);
         }
     }
 
+    /// Whether this file shows as a database (its Restore lists database
+    /// records and writes them through `RestoreDatabase`).
+    pub(super) fn is_database_view(&self) -> bool {
+        matches!(self.state, State::Database(_))
+    }
+
+    /// Why Restore backup… can't write now; `None` when it can be tried.
+    /// A database's goes by its owner (the core stops the app), not by the
+    /// text save's rules.
+    pub fn restore_blocked(&self) -> Option<String> {
+        if !self.is_database_view() {
+            return self.write_blocked();
+        }
+        if self.save.device_down {
+            return Some(DEVICE_STOPPED.to_owned());
+        }
+        if let Some(target) = self
+            .facts
+            .facts
+            .as_ref()
+            .and_then(|f| f.link_target.as_deref())
+        {
+            return Some(link_reason(target));
+        }
+        let root = self.device_kind == DeviceKind::Research;
+        if let Some(why) = db_edit_block(root, &self.path) {
+            return Some(why.to_owned());
+        }
+        if self.db_pane().is_some_and(|p| p.is_saving()) {
+            return Some(SAVE_RUNNING.to_owned());
+        }
+        None
+    }
+
+    /// The app a database restore stops (its package), or "the app".
+    fn db_app(&self) -> String {
+        db_owner(&self.path).map_or_else(|| "the app".to_owned(), |o| o.package)
+    }
+
     /// Writes backup `b` over the file (after its confirm).
     fn restore_now(&mut self, b: &BackupInfo, out: &mut Vec<Command>) {
-        if self.save.pending.is_some() || self.write_blocked().is_some() {
+        if self.save.pending.is_some() || self.restore_blocked().is_some() {
+            return;
+        }
+        let database = self.is_database_view();
+        if database != b.is_database() {
             return;
         }
         let request = next_request();
-        out.push(Command::Tool {
-            id: self.id.clone(),
-            cmd: ToolCommand::RestoreBackup {
+        let cmd = if database {
+            ToolCommand::RestoreDatabase {
                 path: self.path.clone(),
                 id: b.id.clone(),
                 pinned: vec![self.path.clone()],
                 request,
-            },
+            }
+        } else {
+            ToolCommand::RestoreBackup {
+                path: self.path.clone(),
+                id: b.id.clone(),
+                pinned: vec![self.path.clone()],
+                request,
+            }
+        };
+        out.push(Command::Tool {
+            id: self.id.clone(),
+            cmd,
         });
         self.save.pending = Some(Pending {
             request,
@@ -551,9 +697,12 @@ impl Viewer {
         let name = file_name(&self.path);
         let path = sanitize_line(&self.path, false);
         let device = sanitize_line(&self.device_name, false);
-        let blocked = self.write_blocked();
+        let blocked = self.restore_blocked();
         let restoring = self.is_saving();
         let dirty = self.is_dirty();
+        let database = self.is_database_view();
+        let app = sanitize_line(&self.db_app(), false);
+        let unsaved = self.db_pane().map_or(0, |p| p.unsaved_changes());
         let Some(w) = self.save.restore.as_mut() else {
             return;
         };
@@ -563,13 +712,52 @@ impl Viewer {
         let modal = Modal::new(Id::unique(("viewer-restore", self.id.as_str()))).show(ctx, |ui| {
             ui.set_max_width(440.0);
             if let Some(b) = w.confirm.clone() {
-                ui.heading(format!("Write this backup over {name} on {device}?"));
-                ui.add(Label::new(path.as_str()).wrap());
-                small(
-                    ui,
-                    &format!("Backup of {} · {}", made_text(b.made), format_bytes(b.size)),
-                );
-                small(ui, "What is on the device now is kept as a backup first.");
+                if database {
+                    ui.add(
+                        Label::new(
+                            RichText::new(db_restore_question(
+                                &made_text(b.made),
+                                &name,
+                                &device,
+                                &app,
+                            ))
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(Label::new(path.as_str()).wrap());
+                    small(
+                        ui,
+                        &format!("{} · {}", format_bytes(b.size), parts_text(&b)),
+                    );
+                    small(
+                        ui,
+                        &format!(
+                            "{app} isn't started again. The database opens again from the device afterwards."
+                        ),
+                    );
+                    if unsaved > 0 {
+                        small(
+                            ui,
+                            &format!(
+                                "Your {} in the edit copy are discarded.",
+                                if unsaved == 1 {
+                                    "1 unsaved change".to_owned()
+                                } else {
+                                    format!("{unsaved} unsaved changes")
+                                }
+                            ),
+                        );
+                    }
+                } else {
+                    ui.heading(format!("Write this backup over {name} on {device}?"));
+                    ui.add(Label::new(path.as_str()).wrap());
+                    small(
+                        ui,
+                        &format!("Backup of {} · {}", made_text(b.made), format_bytes(b.size)),
+                    );
+                    small(ui, "What is on the device now is kept as a backup first.");
+                }
                 if dirty {
                     small(ui, "Your edits here are discarded.");
                 }
@@ -604,17 +792,24 @@ impl Viewer {
                         small(ui, "Reading the backups…");
                     });
                 }
-                Some(list) if list.is_empty() => small(ui, NO_BACKUPS),
+                Some(list) if list.is_empty() => {
+                    small(ui, if database { NO_DB_BACKUPS } else { NO_BACKUPS });
+                }
                 Some(list) => {
                     small(ui, "Newest first. Times are this computer's local time.");
                     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         for b in list {
                             ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{} · {}",
-                                    made_text(b.made),
-                                    format_bytes(b.size)
-                                ));
+                                ui.label(if database {
+                                    format!(
+                                        "{} · {} · {}",
+                                        made_text(b.made),
+                                        format_bytes(b.size),
+                                        parts_text(b)
+                                    )
+                                } else {
+                                    format!("{} · {}", made_text(b.made), format_bytes(b.size))
+                                });
                                 if ui
                                     .add_enabled(blocked.is_none(), Button::new("Restore…"))
                                     .clicked()

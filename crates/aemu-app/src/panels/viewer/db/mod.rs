@@ -13,17 +13,22 @@
 //! drawn as plain text; nothing is only on hover. `Debug` shows lengths.
 
 mod cell;
+mod changes;
 mod editgate;
 mod info;
 mod rows;
+mod savedlg;
 mod sidebar;
 mod sql;
 mod structure;
 #[cfg(test)]
 mod tests;
 
+pub use changes::ChangeLog;
 pub use editgate::EditState;
 pub use rows::{PAGE_ROWS, page_line};
+#[cfg(test)]
+pub use savedlg::SaveStage;
 
 use self::cell::{AddForm, CellDetail, CellEditor, DeleteAsk, FileFor};
 use self::rows::{Grid, RowsState, TOO_BIG, csv_save_command};
@@ -31,7 +36,7 @@ use super::small;
 use crate::panels::listnav::ListNav;
 use crate::pickers::Pick;
 use aemu_core::sqlite::{
-    Change, CheckResult, DbInfo, DbReply, DbRequest, DbResponse, DbWorker, ObjectKind, QueryResult,
+    CheckResult, DbInfo, DbReply, DbRequest, DbResponse, DbWorker, ObjectKind, QueryResult,
     RowsQuery, SchemaObject, SqlOutcome, TableStructure, copy_state_unknown, leading_keyword,
 };
 use aemu_core::{
@@ -157,7 +162,24 @@ pub struct DbPane {
     /// Why the last edit copy or edit didn't happen (plain text).
     edit_error: Option<String>,
     /// The changes made to the edit copy, in order.
-    changes: Vec<Change>,
+    changes: ChangeLog,
+    /// The `Rebuild` (Undo) awaited.
+    undo_wait: Option<u64>,
+    /// Undo stopped at a change that didn't replay: why (the dialog shows).
+    undo_stopped: Option<String>,
+    /// "Enforce foreign keys" (off at each edit copy), and the
+    /// `SetForeignKeys` awaited with the state it sets.
+    fk_on: bool,
+    fk_wait: Option<(u64, bool)>,
+    /// The Changes list is shown.
+    show_changes: bool,
+    /// The Save dialog.
+    save: savedlg::SaveFlow,
+    /// The device's name (the Save dialog names it) and whether it stopped.
+    device_name: String,
+    device_down: bool,
+    /// The database is to be opened again from the device, with this note.
+    reopen: Option<String>,
     /// Why the edit copy's state is unknown (only Discard goes on).
     copy_unknown: Option<String>,
     /// The `Apply` or `Execute` awaited.
@@ -231,6 +253,7 @@ impl std::fmt::Debug for DbPane {
             .field("rows", &self.rows)
             .field("edit", &self.edit)
             .field("changes", &self.changes.len())
+            .field("save", &self.save.stage)
             .field("cell", &self.cell)
             .finish_non_exhaustive()
     }
@@ -252,7 +275,16 @@ impl DbPane {
             edit: EditState::Browse { block },
             previous: None,
             edit_error: None,
-            changes: Vec::new(),
+            changes: ChangeLog::default(),
+            undo_wait: None,
+            undo_stopped: None,
+            fk_on: false,
+            fk_wait: None,
+            show_changes: false,
+            save: savedlg::SaveFlow::default(),
+            device_name: "the device".to_owned(),
+            device_down: false,
+            reopen: None,
             copy_unknown: None,
             change_wait: None,
             cell: None,
@@ -364,6 +396,9 @@ impl DbPane {
             || self.change_wait.is_some()
             || self.cell_file_wait.is_some()
             || self.cell.as_ref().is_some_and(|c| c.ticket.is_some())
+            || self.undo_wait.is_some()
+            || self.fk_wait.is_some()
+            || self.save.prep_wait.is_some()
     }
 
     /// Folds in one answer; an answer to anything but the latest request of
@@ -497,6 +532,14 @@ impl DbPane {
                         None => self.edit_error = Some(e.to_string()),
                     },
                 }
+            }
+            DbReply::Rebuilt(answer) if self.undo_wait == Some(ticket) => self.rebuilt(answer),
+            DbReply::Done(answer) if self.fk_wait.is_some_and(|(t, _)| t == ticket) => {
+                let on = self.fk_wait.is_some_and(|(_, on)| on);
+                self.foreign_keys_set(on, answer);
+            }
+            DbReply::Prepared(answer) if self.save.prep_wait == Some(ticket) => {
+                self.prepared(answer);
             }
             DbReply::Executed(answer) if self.sql_wait == Some(ticket) => {
                 self.sql_wait = None;
@@ -1026,6 +1069,8 @@ impl DbPane {
         ui.allocate_rect(full, Sense::hover());
         self.question_ui(ui.ctx(), id);
         self.edit_dialogs(ui.ctx(), id);
+        self.undo_dialog(ui.ctx(), id);
+        self.save_dialog(ui.ctx(), id);
         out.extend(self.outbox.drain(..).map(|cmd| Command::Tool {
             id: id.to_string(),
             cmd,

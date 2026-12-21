@@ -1154,11 +1154,16 @@ impl Tools {
                     self.set_notice(Message::error(error));
                 }
             }
-            // The Save dialog (T12) sends database saves; until then none
-            // is asked, and a failure is still said.
-            ToolUpdate::DatabaseSaved { .. } | ToolUpdate::DatabaseConflict { .. } => {}
-            ToolUpdate::DatabaseSaveFailed { error, .. } => {
-                self.set_notice(Message::error(error));
+            // The Database view's Save dialog and the viewer's Restore take
+            // their own answers; a failure nobody waits for is still said.
+            ToolUpdate::DatabaseSaved { .. }
+            | ToolUpdate::DatabaseConflict { .. }
+            | ToolUpdate::DatabaseSaveFailed { .. } => {
+                if !self.files.database_save_update(&update)
+                    && let ToolUpdate::DatabaseSaveFailed { error, .. } = update
+                {
+                    self.set_notice(Message::error(error));
+                }
             }
             ToolUpdate::DatabaseCloseRefused { error, .. } => {
                 self.set_notice(Message::error(error));

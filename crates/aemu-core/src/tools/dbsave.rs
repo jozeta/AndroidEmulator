@@ -195,6 +195,11 @@ pub const RESTORED_UNCHECKED: &str = "The save failed. The backup was written ba
 /// [`DbSaveOutcome::RestoreFailed`].
 pub const RESTORE_FAILED: &str = "The save failed and the backup couldn't be written back. It is kept on this computer: use Restore… to try again.";
 
+/// [`DbSaveOutcome::RestoreUncertain`], after a save or a restore: the
+/// write-back's own answer never came, so what the device holds can't be
+/// told (never "unchanged").
+pub const RESTORE_UNCERTAIN: &str = "The restore may not have finished. The backup is kept; open the file again before you try anything else.";
+
 /// [`DbSaveOutcome::WriteUncertain`] `{ restored: Some(true) }`.
 pub const MAYBE_WRITTEN_CHECKED: &str =
     "The save may have been written; the backup was restored and verified.";
@@ -413,6 +418,11 @@ pub enum DbSaveOutcome {
     Restored { verified: bool },
     /// The write failed and so did writing the backup back.
     RestoreFailed,
+    /// The write failed (or may have been written), and writing the
+    /// backup back got no answer: it may not have finished, or may still
+    /// be running. What the device holds can't be told; the backup is
+    /// kept.
+    RestoreUncertain,
     /// The write's answer never came, so it may have been written (or may
     /// still be writing). `Some(verified)`: once the file stopped changing
     /// the backup was written back; `None`: the file kept changing and
@@ -428,6 +438,7 @@ impl DbSaveOutcome {
             DbSaveOutcome::Restored { verified: true } => Some(RESTORED_CHECKED),
             DbSaveOutcome::Restored { verified: false } => Some(RESTORED_UNCHECKED),
             DbSaveOutcome::RestoreFailed => Some(RESTORE_FAILED),
+            DbSaveOutcome::RestoreUncertain => Some(RESTORE_UNCERTAIN),
             DbSaveOutcome::WriteUncertain {
                 restored: Some(true),
             } => Some(MAYBE_WRITTEN_CHECKED),
@@ -1210,6 +1221,7 @@ impl DbSaveOutcome {
             DbSaveOutcome::Restored { verified: true } => Some(RESTORE_UNDONE_CHECKED),
             DbSaveOutcome::Restored { verified: false } => Some(RESTORE_UNDONE_UNCHECKED),
             DbSaveOutcome::RestoreFailed => Some(RESTORE_NOT_UNDONE),
+            DbSaveOutcome::RestoreUncertain => Some(RESTORE_UNCERTAIN),
             DbSaveOutcome::WriteUncertain {
                 restored: Some(true),
             } => Some(RESTORE_MAYBE_CHECKED),
@@ -1671,6 +1683,12 @@ async fn restore_backup(
         Ok(parts) => match write_parts(t, access, owner, uid, resolved, &parts).await {
             Ok(PartsCheck::Verified) => (DbSaveOutcome::Restored { verified: true }, false),
             Ok(PartsCheck::Unchecked(_)) => (DbSaveOutcome::Restored { verified: false }, false),
+            // No answer: the write-back may not have finished (or may
+            // still run), so it is neither done nor known to have failed.
+            Err(PartsError {
+                left: PartsLeft::NoAnswer,
+                ..
+            }) => (DbSaveOutcome::RestoreUncertain, false),
             Err(_) => (DbSaveOutcome::RestoreFailed, false),
         },
         Err(gone) => (DbSaveOutcome::RestoreFailed, gone),

@@ -818,8 +818,17 @@ impl DbPane {
         if self.changes.len() >= MAX_CHANGES {
             return Err(TOO_MANY_CHANGES.into());
         }
-        if self.change_wait.is_some() {
+        if self.change_wait.is_some() || self.fk_wait.is_some() {
             return Err(CHANGE_RUNNING.into());
+        }
+        if self.undo_wait.is_some() {
+            return Err(super::changes::UNDO_RUNNING.into());
+        }
+        if self.save.busy() {
+            return Err(aemu_core::SAVE_RUNNING.into());
+        }
+        if self.save.stage.is_some() {
+            return Err("Close the Save dialog first.".into());
         }
         Ok(())
     }

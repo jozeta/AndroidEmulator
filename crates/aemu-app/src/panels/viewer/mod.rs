@@ -986,6 +986,36 @@ impl Viewer {
         }
     }
 
+    /// The Database view on show, to read.
+    fn db_pane(&self) -> Option<&DbPane> {
+        match &self.state {
+            State::Database(db) => match &db.phase {
+                DbPhase::Open(open) => Some(&open.pane),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn db_pane_mut(&mut self) -> Option<&mut DbPane> {
+        self.database_mut_for_any()
+    }
+
+    /// The database is opened again from the device: a fresh browse copy
+    /// is asked for, and the view on show (with its copy, which is closed)
+    /// goes.
+    pub fn reopen_database(&mut self) {
+        let State::Database(db) = &mut self.state else {
+            return;
+        };
+        db.phase = DbPhase::Copying {
+            sent: false,
+            armed: false,
+        };
+        self.pending
+            .push(ToolCommand::PullDatabase(self.path.clone()));
+    }
+
     /// The Database view on show of the device file `path`.
     pub fn database_mut_for(&mut self, path: &str) -> Option<&mut DbPane> {
         if path != self.path {
@@ -1430,11 +1460,22 @@ impl Viewer {
                 small(ui, reason);
             }
             if database {
-                // Compare and Restore are the text and hex views' (a
-                // database's Restore comes with its edit mode).
+                // Compare is the text and hex views'; a database's Restore
+                // lists its database backups only.
                 if ui.button("Properties").clicked() {
                     self.facts.open();
                     ui.close();
+                }
+                let restore_blocked = self.restore_blocked();
+                if ui
+                    .add_enabled(restore_blocked.is_none(), Button::new(save::RESTORE_BACKUP))
+                    .clicked()
+                {
+                    self.open_restore(out);
+                    ui.close();
+                }
+                if let Some(reason) = &restore_blocked {
+                    small(ui, reason);
                 }
                 return;
             }
@@ -1668,7 +1709,13 @@ impl Viewer {
     fn database_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
         ui.horizontal_wrapped(|ui| self.menu(ui, out));
         self.facts.ui(ui, Id::unique(("viewer-facts", id)), device);
+        if let Some(note) = &self.save.note {
+            small(ui, note);
+        }
         let mut hex = false;
+        let mut reopen = false;
+        let device_name = self.device_name.clone();
+        let device_down = self.save.device_down;
         let State::Database(db) = &mut self.state else {
             return;
         };
@@ -1689,13 +1736,20 @@ impl Viewer {
                 hex = ui.button("Open as hex").clicked();
             }
             DbPhase::Open(open) => {
+                open.pane.set_device(&device_name, device_down);
                 open.pane.ui(ui, id, out);
                 if open.pane.open_error().is_some() {
                     hex = ui.button("Open as hex").clicked();
                 }
+                if let Some(note) = open.pane.take_reopen() {
+                    self.save.note = Some(note);
+                    reopen = true;
+                }
             }
         }
-        if hex {
+        if reopen {
+            self.reopen_database();
+        } else if hex {
             self.open_as_hex();
         }
     }

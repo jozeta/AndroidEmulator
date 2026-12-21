@@ -100,8 +100,13 @@ impl DbPane {
     /// copy on show stays until the new one arrives (or the answer is No,
     /// or the copy fails).
     pub fn discard(&mut self) {
-        // A change on its way could still land in the copy (I3): wait.
-        if !self.edit.is_editing() || self.change_wait.is_some() {
+        // A change on its way could still land in the copy (I3): wait. A
+        // save writes this copy: wait for it too.
+        if !self.edit.is_editing()
+            || self.change_wait.is_some()
+            || self.undo_wait.is_some()
+            || self.save.busy()
+        {
             return;
         }
         if let EditState::Editing(copy) = std::mem::replace(&mut self.edit, EditState::Asking) {
@@ -152,6 +157,14 @@ impl DbPane {
         self.changes.clear();
         self.copy_unknown = None;
         self.edit_error = None;
+        // A new copy: the switch starts off, and nothing of the old one's
+        // Undo or Save is awaited.
+        self.fk_on = false;
+        self.fk_wait = None;
+        self.undo_wait = None;
+        self.undo_stopped = None;
+        self.show_changes = false;
+        self.save = super::savedlg::SaveFlow::default();
         self.reload_all();
         old
     }
@@ -216,21 +229,19 @@ impl DbPane {
             }
             EditState::Editing(_) => {
                 let n = self.changes.len();
-                let running = self.change_wait.is_some();
-                let can_discard = (n > 0 || self.copy_unknown.is_some()) && !running;
+                let saving = self.save.busy();
+                let running = self.change_wait.is_some() || self.undo_wait.is_some();
+                let can_discard = (n > 0 || self.copy_unknown.is_some()) && !running && !saving;
                 ui.horizontal_wrapped(|ui| {
                     crate::widgets::muted(ui, editing_text(&app));
-                    let count = if n == 1 {
-                        "1 change".to_owned()
-                    } else {
-                        format!("{n} changes")
-                    };
-                    crate::widgets::muted(ui, count);
+                    crate::widgets::muted(ui, super::changes::count_text(n));
                     discard = ui
                         .add_enabled(can_discard, Button::new("Discard changes"))
                         .clicked();
                 });
-                if running {
+                if saving {
+                    small(ui, aemu_core::SAVE_RUNNING);
+                } else if running {
                     small(ui, CHANGE_RUNNING);
                 } else if !can_discard {
                     small(ui, "No changes to discard.");
@@ -243,6 +254,7 @@ impl DbPane {
         if let Some(e) = &self.edit_error {
             error_line(ui, e);
         }
+        self.changes_ui(ui);
         if start {
             self.start_edit();
         }
@@ -270,13 +282,12 @@ impl DbPane {
         let modal = Modal::new(Id::unique(("db-edit-question", id))).show(ctx, |ui| {
             if discarding && n == 0 {
                 ui.label("Discard this copy and take a fresh one from the device?");
+                ui.label(edit_question(&app));
             } else if discarding {
-                ui.label(format!(
-                    "Discard {n} {} and take a fresh copy from the device?",
-                    if n == 1 { "change" } else { "changes" }
-                ));
+                ui.label(super::changes::discard_question(n, &app));
+            } else {
+                ui.label(edit_question(&app));
             }
-            ui.label(edit_question(&app));
             small(
                 ui,
                 &format!(

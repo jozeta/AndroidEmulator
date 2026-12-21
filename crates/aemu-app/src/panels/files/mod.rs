@@ -1189,6 +1189,14 @@ impl FilesView {
             .is_some_and(|db| db.edit_failed(request, error))
     }
 
+    /// An answer to a database save or restore: whether the viewer (its
+    /// restore, or its Database view's save) took it.
+    pub fn database_save_update(&mut self, update: &aemu_core::ToolUpdate) -> bool {
+        self.viewer
+            .as_mut()
+            .is_some_and(|v| v.database_save_update(update))
+    }
+
     /// An edit copy's action ended (a cancelled one never answered).
     pub fn database_edit_ended(&mut self, key: &str) {
         if let Some(db) = self.viewer.as_mut().and_then(|v| v.database_mut_for_any()) {

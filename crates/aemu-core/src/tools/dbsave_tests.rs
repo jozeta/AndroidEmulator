@@ -1733,3 +1733,49 @@ async fn a_restore_left_with_mismatched_parts_writes_the_state_before_back() {
     assert_eq!(s.device("a.db").unwrap(), NEW);
     assert!(s.device("a.db-wal").is_none());
 }
+
+// ---- A write-back that never answered (T12 carry) ----
+
+/// A write-back whose own answer never came is neither a failure nor a
+/// restore: it may not have finished, the backup is kept, and the text
+/// never says the device is unchanged.
+#[tokio::test]
+async fn a_write_back_that_never_answered_is_its_own_outcome() {
+    let s = Setup::new(OLD, Some(WAL));
+    // The save's write cuts the file; the write-back hangs.
+    s.set("codes", "72\nhang\n");
+    let u = s.save(s.request(base(OLD, Some(WAL)))).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::RestoreUncertain);
+    assert_eq!(e.next_step, RESTORE_UNCERTAIN);
+    assert_eq!(
+        RESTORE_UNCERTAIN,
+        "The restore may not have finished. The backup is kept; open the file again before you try anything else."
+    );
+    for word in ["unchanged", "untouched", "nothing was written", "verified"] {
+        assert!(!e.next_step.contains(word), "{word}");
+    }
+    assert!(
+        !s.store.list(&s.dev_id, REMOTE).is_empty(),
+        "the backup is kept"
+    );
+    assert_eq!(
+        DbSaveOutcome::RestoreUncertain.text(),
+        Some(RESTORE_UNCERTAIN)
+    );
+    assert_eq!(
+        DbSaveOutcome::RestoreUncertain.restore_text(),
+        Some(RESTORE_UNCERTAIN)
+    );
+    // The background writer ends before its folder goes.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    // A restore whose own write-back of what was there never answered.
+    let s = Setup::new(NEW, None);
+    let rec = s.record(&[(DbPart::Main, OLD)]);
+    s.set("codes", "72\nhang\n");
+    let u = s.restore(&rec.id).await;
+    let (e, outcome) = failed(&u);
+    assert_eq!(*outcome, DbSaveOutcome::RestoreUncertain);
+    assert_eq!(e.next_step, RESTORE_UNCERTAIN);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+}

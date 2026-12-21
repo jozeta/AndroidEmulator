@@ -1938,3 +1938,730 @@ fn clicking_raw_shows_the_stored_text_then_the_indented_text() {
     assert!(text.contains(r#""a": ["#), "indented again: {text}");
     assert!(!text.contains(r#"{"a":[1,2]}"#), "{text}");
 }
+
+// ---- Task 12: Changes, Undo, the Save dialog and Restore ----
+
+use super::savedlg::{failure_text, stopped_text};
+use aemu_core::sqlite::{CANT_UNDO, CheckResult, FkViolation, RebuildOutcome, SavePrep};
+use aemu_core::{BackupId, BackupInfo, BackupPart, DbPart, DbSaveOutcome, OffsetDateTime};
+
+/// Runs `sql` in the SQL box of an editing pane and waits for it.
+fn run(db: &mut DbPane, sql: &str) {
+    db.sql_text = sql.into();
+    db.run_sql();
+    db.settle();
+}
+
+/// The score of note `id` in the copy, as text.
+fn score_of(db: &mut DbPane, id: u32) -> String {
+    run(db, &format!("SELECT score FROM notes WHERE id = {id}"));
+    column(db, "score")[0].clone()
+}
+
+/// A preparation that passes every check.
+fn clean_prep() -> SavePrep {
+    SavePrep {
+        integrity: CheckResult {
+            ok: true,
+            problems: vec![],
+            unchecked: vec![],
+        },
+        fk: vec![],
+        fk_more: false,
+        size: 12_288,
+        sha256: "ab".repeat(32),
+    }
+}
+
+/// The `SaveDatabase` requests among `out`.
+fn save_requests(out: &[Command]) -> Vec<aemu_core::DbSaveRequest> {
+    tools(out)
+        .into_iter()
+        .filter_map(|c| match c {
+            ToolCommand::SaveDatabase(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An editing pane with `n` made-up changes on "Pixel 9", Save asked and
+/// its preparation answered with `prep` (the worker's own answer comes
+/// late and is dropped).
+fn ready_with(n: usize, prep: SavePrep) -> (Vec<tempfile::TempDir>, DbPane) {
+    let (dirs, mut db, _) = editing();
+    db.fill_changes_for_test(n);
+    db.set_device("Pixel 9", false);
+    db.ask_save();
+    let ticket = last_sent(&db, |r| match r {
+        DbRequest::PrepareSave { ticket } => Some(*ticket),
+        _ => None,
+    })
+    .expect("PrepareSave sent first");
+    db.apply(DbResponse {
+        ticket,
+        reply: DbReply::Prepared(Ok(prep)),
+    });
+    (dirs, db)
+}
+
+/// The pane after a confirmed save: the request sent.
+fn sent_save(ctx: &Context, db: &mut DbPane) -> aemu_core::DbSaveRequest {
+    settled_pass(ctx, db);
+    let out = click_text_out(ctx, db, "Save");
+    let mut sent = save_requests(&out);
+    assert_eq!(sent.len(), 1, "{out:?}");
+    sent.remove(0)
+}
+
+/// A database record of `APP_DB` made at `unix`, with `parts`.
+fn db_backup(unix: i64, parts: &[DbPart]) -> BackupInfo {
+    let made = OffsetDateTime::from_unix_timestamp(unix).expect("time");
+    BackupInfo {
+        id: BackupId::new(&format!(
+            "20261218T140500000Z-_data_data_com.x_databases_a.db-{unix:08x}"
+        ))
+        .expect("id"),
+        path: APP_DB.into(),
+        size: 4096 * parts.len() as u64,
+        sha256: "0".repeat(64),
+        made,
+        parts: parts
+            .iter()
+            .map(|p| BackupPart {
+                part: *p,
+                size: 4096,
+                sha256: "0".repeat(64),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn every_change_is_listed_in_order_with_its_values() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    db.edit_cell(0, 1);
+    db.settle();
+    db.editor_input(CellInput::Text("hidden\u{202e}gnp.exe".into()));
+    db.apply_editor();
+    db.settle();
+    run(&mut db, "DELETE FROM tags WHERE tag = 'zeta'");
+    assert_eq!(db.change_count(), 2);
+    let lines = db.changes.lines();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("1. UPDATE"), "{lines:?}");
+    assert!(
+        lines[0].contains("'hidden"),
+        "the value in place: {lines:?}"
+    );
+    // `Change::display` already drops the override (`plain`); the list
+    // escapes whatever invisible character would still reach it.
+    assert!(
+        !lines[0].contains('\u{202e}'),
+        "no override reaches the list: {lines:?}"
+    );
+    let mut sneaky = aemu_core::sqlite::Change {
+        sql: "UPDATE t SET a = 1".into(),
+        params: vec![],
+        rows: 1,
+        inserted: None,
+        fk: false,
+        source: aemu_core::sqlite::ChangeSource::Sql,
+    };
+    sneaky.sql.push('\u{1b}');
+    let shown = super::changes::shown_change(&sneaky);
+    assert!(
+        !shown.contains('\u{1b}'),
+        "control drawn visibly: {shown:?}"
+    );
+    assert_eq!(lines[1], "2. DELETE FROM tags WHERE tag = 'zeta'");
+    db.show_changes = true;
+    let (text, _) = settled_pass(&ctx, &mut db);
+    let first = text.find("1. UPDATE").expect("the first change drawn");
+    let second = text.find("2. DELETE").expect("the second change drawn");
+    assert!(first < second, "{text}");
+    assert!(text.contains("Show changes (2)"), "{text}");
+}
+
+#[test]
+fn undo_sends_all_but_the_last_change() {
+    let (_dirs, mut db, _) = editing();
+    let before = score_of(&mut db, 3);
+    run(&mut db, "UPDATE notes SET score = 101 WHERE id = 1");
+    run(&mut db, "UPDATE notes SET score = 102 WHERE id = 2");
+    run(&mut db, "UPDATE notes SET score = 103 WHERE id = 3");
+    assert_eq!(db.change_count(), 3);
+    let kept = db.changes.undo_request().expect("something to undo");
+    db.undo();
+    let sent = last_sent(&db, |r| match r {
+        DbRequest::Rebuild { changes, .. } => Some(changes.clone()),
+        _ => None,
+    })
+    .expect("Rebuild sent");
+    assert_eq!(sent, kept);
+    let sqls: Vec<&str> = sent.iter().map(|c| c.sql.as_str()).collect();
+    assert_eq!(
+        sqls,
+        [
+            "UPDATE notes SET score = 101 WHERE id = 1",
+            "UPDATE notes SET score = 102 WHERE id = 2"
+        ]
+    );
+    db.settle();
+    assert_eq!(db.change_count(), 2);
+    assert_eq!(score_of(&mut db, 3), before, "the last change is undone");
+    assert_eq!(score_of(&mut db, 2), "102");
+    // Nothing left to undo after the last one goes too.
+    let mut log = ChangeLog::default();
+    assert!(log.undo_request().is_none());
+    log.push(sent[0].clone());
+    assert_eq!(log.undo_request(), Some(vec![]));
+    log.applied_undo();
+    assert_eq!(log.len(), 0);
+}
+
+#[test]
+fn undo_that_cannot_replay_offers_discard() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(2);
+    db.undo();
+    let ticket = last_sent(&db, |r| match r {
+        DbRequest::Rebuild { ticket, .. } => Some(*ticket),
+        _ => None,
+    })
+    .expect("Rebuild sent");
+    db.apply(DbResponse {
+        ticket,
+        reply: DbReply::Rebuilt(Ok(RebuildOutcome::Stopped {
+            at: 1,
+            reason: "change 2 changed 0 rows, not 1".into(),
+        })),
+    });
+    assert_eq!(db.change_count(), 2, "the list is unchanged");
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(CANT_UNDO), "{text}");
+    assert!(text.contains("change 2 changed 0 rows"), "{text}");
+    assert!(text.contains("Cancel"), "{text}");
+    // "Discard changes" goes to Discard's own question.
+    db.undo_choice(true);
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(!text.contains(CANT_UNDO), "{text}");
+}
+
+#[test]
+fn discard_names_the_count_and_stops_the_app_again() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(2);
+    db.discard();
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(
+        text.contains(
+            "Discard 2 changes? A fresh copy is taken from the device, which stops com.x again."
+        ),
+        "{text}"
+    );
+    db.answer_edit(true);
+    let (_, out) = settled_pass(&ctx, &mut db);
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::EditDatabase { path, .. } if path == APP_DB)),
+        "{out:?}"
+    );
+    assert_eq!(
+        super::changes::discard_question(1, "com.y"),
+        "Discard 1 change? A fresh copy is taken from the device, which stops com.y again."
+    );
+}
+
+#[test]
+fn foreign_key_switch_starts_off_and_sends_its_state() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    assert!(!db.foreign_keys());
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains("Enforce foreign keys"), "{text}");
+    db.set_foreign_keys(true);
+    assert_eq!(
+        last_sent(&db, |r| match r {
+            DbRequest::SetForeignKeys { on, .. } => Some(*on),
+            _ => None,
+        }),
+        Some(true)
+    );
+    db.settle();
+    assert!(db.foreign_keys());
+    db.set_foreign_keys(false);
+    db.settle();
+    assert_eq!(
+        last_sent(&db, |r| match r {
+            DbRequest::SetForeignKeys { on, .. } => Some(*on),
+            _ => None,
+        }),
+        Some(false)
+    );
+    // Off again at the next edit copy.
+    db.set_foreign_keys(true);
+    db.settle();
+    db.fill_changes_for_test(1);
+    db.discard();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!("copying: {:?}", db.edit_state());
+    };
+    let (_work, copy) = edit_copy_of(request, APP_DB);
+    db.edit_copy(Box::new(copy));
+    db.settle();
+    assert!(!db.foreign_keys(), "off at each edit start");
+}
+
+#[test]
+fn save_prepares_first_then_shows_the_dialog() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    // Off with its reason until there is a change.
+    assert_eq!(db.save_ready(), Err(super::savedlg::NO_CHANGES.to_owned()));
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains(super::savedlg::NO_CHANGES), "{text}");
+    run(&mut db, "UPDATE notes SET score = 1 WHERE id = 1");
+    run(&mut db, "UPDATE notes SET score = 2 WHERE id = 2");
+    run(&mut db, "UPDATE notes SET score = 3 WHERE id = 3");
+    db.set_device("Pixel 9", false);
+    db.ask_save();
+    assert!(matches!(db.save_stage(), Some(SaveStage::Preparing)));
+    assert!(
+        last_sent(&db, |r| matches!(r, DbRequest::PrepareSave { .. })
+            .then_some(()))
+        .is_some()
+    );
+    db.settle();
+    let Some(SaveStage::Ready(prep)) = db.save_stage().cloned() else {
+        panic!("ready: {:?}", db.save_stage());
+    };
+    assert!(prep.integrity.ok, "{prep:?}");
+    let (text, _) = settled_pass(&ctx, &mut db);
+    for want in [
+        APP_DB,
+        "3 changes",
+        "com.x",
+        "Pixel 9",
+        &stopped_text("com.x"),
+        "1. UPDATE notes SET score = 1 WHERE id = 1",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert_eq!(
+        stopped_text("com.x"),
+        "com.x will be stopped so it can't write to the database while it's replaced. Its current file is kept as a backup."
+    );
+    let req = sent_save(&ctx, &mut db);
+    assert_eq!(req.path, APP_DB);
+    assert_eq!(req.checked_sha, prep.sha256, "the bytes the check saw");
+    assert!(!req.overwrite_changed);
+    assert_eq!(req.pinned, vec![APP_DB.to_owned()]);
+    let EditState::Editing(copy) = db.edit_state() else {
+        panic!()
+    };
+    assert_eq!(req.local, copy.paths.work);
+    assert_eq!(req.baseline, copy.baseline);
+    assert!(matches!(db.save_stage(), Some(SaveStage::Saving)));
+    // While it saves: Discard and the edits are off, with the reason.
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains("Wait for the save to finish"), "{text}");
+    db.discard();
+    assert!(db.edit_state().is_editing(), "Discard waits for the save");
+    assert_eq!(
+        db.edit_allowed(),
+        Err("Wait for the save to finish.".to_owned())
+    );
+    db.close_save();
+    assert!(matches!(db.save_stage(), Some(SaveStage::Saving)));
+    // A browsing view and a stopped device say why Save is off.
+    let (_dir, browse) = opened_at(APP_DB, true);
+    assert_eq!(
+        browse.save_ready(),
+        Err(super::savedlg::NOT_EDITING.to_owned())
+    );
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(1);
+    db.set_device("Pixel 9", true);
+    assert_eq!(db.save_ready(), Err(super::savedlg::DEVICE_DOWN.to_owned()));
+}
+
+#[test]
+fn integrity_problems_block_save_with_the_first_one() {
+    let ctx = Context::default();
+    let mut prep = clean_prep();
+    prep.integrity = CheckResult {
+        ok: false,
+        problems: vec![
+            "unknown function: phone_digits()".into(),
+            "row 3 missing from index tags_by_note".into(),
+            "wrong # of entries in index tags_by_note".into(),
+        ],
+        unchecked: vec![],
+    };
+    let (_dirs, mut db) = ready_with(1, prep);
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(
+        text.contains("The copy fails its integrity check: row 3 missing from index tags_by_note"),
+        "{text}"
+    );
+    db.confirm_save(false);
+    let (_, out) = settled_pass(&ctx, &mut db);
+    assert!(save_requests(&out).is_empty(), "{out:?}");
+    // Only a missing Android function: a warning, and Save goes on.
+    let mut prep = clean_prep();
+    prep.integrity = CheckResult {
+        ok: false,
+        problems: vec!["unknown function: phone_digits()".into()],
+        unchecked: vec!["contacts".into()],
+    };
+    let (_dirs, mut db) = ready_with(1, prep);
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(
+        text.contains("This database uses functions only Android has: phone_digits"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Not checked here: uses Android-only collations: contacts"),
+        "{text}"
+    );
+    assert!(!text.contains("fails its integrity check"), "{text}");
+    assert_eq!(sent_save(&ctx, &mut db).path, APP_DB);
+}
+
+#[test]
+fn foreign_key_violations_warn_but_allow_save() {
+    let ctx = Context::default();
+    let violation = |rowid| FkViolation {
+        table: "tags".into(),
+        rowid: Some(rowid),
+        parent: "notes".into(),
+        warning: None,
+    };
+    let mut prep = clean_prep();
+    prep.fk = vec![violation(4), violation(5)];
+    let (_dirs, mut db) = ready_with(1, prep);
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(
+        text.contains("2 rows break foreign keys; the save isn't blocked."),
+        "{text}"
+    );
+    assert!(text.contains("tags row 4"), "{text}");
+    assert!(!text.contains("and more"), "{text}");
+    assert_eq!(sent_save(&ctx, &mut db).path, APP_DB);
+    // Past the list's cap: "and more".
+    let mut prep = clean_prep();
+    prep.fk = (0..100).map(violation).collect();
+    prep.fk_more = true;
+    let (_dirs, mut db) = ready_with(1, prep);
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains("break foreign keys"), "{text}");
+    assert!(text.contains("and more"), "{text}");
+}
+
+#[test]
+fn a_conflict_offers_overwrite_anyway_naming_the_wal() {
+    let ctx = Context::default();
+    let prep = clean_prep();
+    let (_dirs, mut db) = ready_with(1, prep.clone());
+    let req = sent_save(&ctx, &mut db);
+    // Another request's answer isn't this view's.
+    let other = ToolUpdate::DatabaseConflict {
+        path: APP_DB.into(),
+        request: req.request + 1000,
+        changed: vec![DbPart::Main],
+    };
+    assert!(!db.save_update(&other));
+    assert!(db.save_update(&ToolUpdate::DatabaseConflict {
+        path: APP_DB.into(),
+        request: req.request,
+        changed: vec![DbPart::Wal],
+    }));
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains("the -wal file changed on Pixel 9"), "{text}");
+    assert!(text.contains("Overwrite anyway"), "{text}");
+    let out = click_text_out(&ctx, &mut db, "Overwrite anyway");
+    let sent = save_requests(&out);
+    assert_eq!(sent.len(), 1, "{out:?}");
+    assert!(sent[0].overwrite_changed);
+    assert_eq!(sent[0].checked_sha, prep.sha256);
+    assert_ne!(sent[0].request, req.request, "a new request");
+}
+
+#[test]
+fn saved_says_not_restarted_and_offers_open_the_app() {
+    let ctx = Context::default();
+    let (_dirs, mut db) = ready_with(3, clean_prep());
+    let req = sent_save(&ctx, &mut db);
+    let backup = db_backup(1_797_589_800, &[DbPart::Main, DbPart::Wal]);
+    let baseline = aemu_core::DbHashes {
+        main: "cd".repeat(32),
+        wal: None,
+        journal: None,
+    };
+    assert!(db.save_update(&ToolUpdate::DatabaseSaved {
+        path: APP_DB.into(),
+        request: req.request,
+        baseline: baseline.clone(),
+        backup: backup.clone(),
+        pruned: 0,
+        baseline_kept: true,
+    }));
+    assert_eq!(db.change_count(), 0, "the Changes list is empty");
+    let EditState::Editing(copy) = db.edit_state() else {
+        panic!()
+    };
+    assert_eq!(copy.baseline, baseline, "the new baseline");
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(text.contains("Saved. com.x was not restarted."), "{text}");
+    let time = crate::panels::viewer::save::made_text(backup.made);
+    assert!(text.contains(&time), "the backup's local time: {text}");
+    let out = click_text_out(&ctx, &mut db, "Open the app");
+    assert!(
+        tools(&out).iter().any(|c| matches!(c,
+            ToolCommand::App { package, action: aemu_core::AppAction::Launch } if package == "com.x")),
+        "{out:?}"
+    );
+    assert!(db.save_stage().is_none());
+    // A baseline that couldn't be kept opens the database again.
+    let (_dirs, mut db) = ready_with(1, clean_prep());
+    let req = sent_save(&ctx, &mut db);
+    db.save_update(&ToolUpdate::DatabaseSaved {
+        path: APP_DB.into(),
+        request: req.request,
+        baseline,
+        backup,
+        pruned: 0,
+        baseline_kept: false,
+    });
+    let note = db.take_reopen().expect("opened again");
+    assert!(note.contains("was not restarted"), "{note}");
+}
+
+#[test]
+fn each_failure_outcome_has_its_text() {
+    let ctx = Context::default();
+    let error = |next: &str| aemu_core::UserError {
+        title: "Couldn't save a.db".into(),
+        next_step: next.into(),
+        details: String::new(),
+    };
+    for (outcome, want) in [
+        (
+            DbSaveOutcome::Restored { verified: true },
+            aemu_core::RESTORED_CHECKED,
+        ),
+        (
+            DbSaveOutcome::Restored { verified: false },
+            aemu_core::RESTORED_UNCHECKED,
+        ),
+        (DbSaveOutcome::RestoreFailed, aemu_core::RESTORE_FAILED),
+        (
+            DbSaveOutcome::RestoreUncertain,
+            aemu_core::RESTORE_UNCERTAIN,
+        ),
+    ] {
+        let (_dirs, mut db) = ready_with(1, clean_prep());
+        let req = sent_save(&ctx, &mut db);
+        // The core's own words; here it said none, so the outcome's.
+        assert!(db.save_update(&ToolUpdate::DatabaseSaveFailed {
+            path: APP_DB.into(),
+            request: req.request,
+            error: error(""),
+            outcome,
+        }));
+        let Some(SaveStage::Failed { text, outcome: o }) = db.save_stage().cloned() else {
+            panic!("failed: {:?}", db.save_stage());
+        };
+        assert_eq!(o, outcome);
+        assert!(text.contains(want), "{outcome:?}: {text}");
+        let (drawn, _) = settled_pass(&ctx, &mut db);
+        assert!(drawn.contains(want), "{outcome:?}: {drawn}");
+        assert_eq!(db.change_count(), 1, "the changes stay");
+    }
+    // "Restored and checked" only when the core says so.
+    assert!(
+        !failure_text(&error(""), DbSaveOutcome::Restored { verified: false })
+            .contains("and checked")
+    );
+    // A gone backup never suggests Restore….
+    let text = failure_text(&error(aemu_core::BACKUP_GONE), DbSaveOutcome::RestoreFailed);
+    assert!(text.contains(aemu_core::BACKUP_GONE), "{text}");
+    assert!(!text.contains("Restore…"), "{text}");
+}
+
+#[test]
+fn restore_lists_only_database_backups_in_24_hour_time() {
+    let ctx = Context::default();
+    let mut v = viewer_of(APP_DB, parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    v.set_device("Pixel 9", DeviceKind::Research);
+    viewer_pass(&ctx, &mut v, vec![]);
+    let (_dir, local) = sample();
+    assert!(v.database_copied(APP_DB, local.clone()));
+    v.database_mut().unwrap().settle();
+    let mut out = vec![];
+    v.open_restore(&mut out);
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::ListBackups { path } if path == APP_DB)),
+        "{out:?}"
+    );
+    // 2026-12-18 14:05:00 on this computer's clock.
+    let utc = 1_797_602_700_i64;
+    let unix = utc - i64::from(aemu_platform::local_offset_secs(utc));
+    let record = db_backup(unix, &[DbPart::Main, DbPart::Wal]);
+    // A text backup of the same path, an hour earlier, isn't listed.
+    let text_backup = db_backup(unix - 3600, &[]);
+    v.backups(APP_DB, vec![text_backup, record.clone()]);
+    let mut text = String::new();
+    for _ in 0..3 {
+        text = viewer_pass(&ctx, &mut v, vec![]).1;
+    }
+    assert!(text.contains("2026-12-18 14:05:00"), "{text}");
+    assert!(text.contains("main file, -wal"), "{text}");
+    assert!(!text.contains("13:05"), "no text backup: {text}");
+    // Restore… asks, naming the time, the file, the device and the app.
+    let at = viewer_place(&ctx, &mut v, "Restore…");
+    let [press, release] = click_at(at.center());
+    viewer_pass(&ctx, &mut v, press);
+    viewer_pass(&ctx, &mut v, release);
+    for _ in 0..2 {
+        text = viewer_pass(&ctx, &mut v, vec![]).1;
+    }
+    assert!(
+        text.contains(
+            "Restore the backup from 2026-12-18 14:05:00 to a.db on Pixel 9? com.x will be stopped; what is there now is backed up first."
+        ),
+        "{text}"
+    );
+    let at = viewer_place(&ctx, &mut v, "Restore");
+    let [press, release] = click_at(at.center());
+    viewer_pass(&ctx, &mut v, press);
+    let (_, _, out) = viewer_pass(&ctx, &mut v, release);
+    let request = tools(&out)
+        .iter()
+        .find_map(|c| match c {
+            ToolCommand::RestoreDatabase {
+                path,
+                id,
+                pinned,
+                request,
+            } if path == APP_DB && *id == record.id && *pinned == [APP_DB.to_owned()] => {
+                Some(*request)
+            }
+            _ => None,
+        })
+        .expect("RestoreDatabase sent");
+    // Restored: the view opens again on a fresh browse copy.
+    assert!(v.database_save_update(&ToolUpdate::DatabaseSaved {
+        path: APP_DB.into(),
+        request,
+        baseline: aemu_core::DbHashes {
+            main: "cd".repeat(32),
+            wal: Some("ef".repeat(32)),
+            journal: None,
+        },
+        backup: db_backup(unix + 60, &[DbPart::Main]),
+        pruned: 0,
+        baseline_kept: false,
+    }));
+    assert!(v.database_mut().is_none(), "the old view went");
+    let (_, text, out) = viewer_pass(&ctx, &mut v, vec![]);
+    assert!(
+        tools(&out)
+            .iter()
+            .any(|c| matches!(c, ToolCommand::PullDatabase(p) if p == APP_DB)),
+        "{out:?}"
+    );
+    assert!(
+        text.contains("Restored the backup from 2026-12-18 14:05:00 and checked it."),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_tools_route_database_saves_to_the_view() {
+    let (_dir, local) = sample();
+    let mut t = crate::panels::Tools::default();
+    let mut out = vec![];
+    t.files.open_found("d", APP_DB, &mut out);
+    t.files
+        .viewer_content(parts(APP_DB, SAMPLE, false, SAMPLE.len() as u64));
+    t.files.viewer.as_mut().unwrap().settle();
+    t.apply(ToolUpdate::DatabaseCopy {
+        remote: APP_DB.into(),
+        local,
+    });
+    // Nobody waits for this failure: it is said as a notice.
+    t.apply(ToolUpdate::DatabaseSaveFailed {
+        path: APP_DB.into(),
+        request: 424_242,
+        error: aemu_core::UserError {
+            title: "Couldn't save a.db".into(),
+            next_step: String::new(),
+            details: String::new(),
+        },
+        outcome: DbSaveOutcome::Untouched,
+    });
+    assert!(
+        t.notice
+            .as_ref()
+            .is_some_and(|n| n.title.contains("Couldn't save a.db"))
+    );
+    // This view's own save takes its answer.
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.start_edit();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!()
+    };
+    let (_work, copy) = edit_copy_of(request, APP_DB);
+    t.apply(ToolUpdate::DatabaseEditCopy(Box::new(copy)));
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    db.settle();
+    db.fill_changes_for_test(1);
+    db.ask_save();
+    db.settle();
+    db.confirm_save(false);
+    let ctx = Context::default();
+    let (_, out) = settled_pass(&ctx, db);
+    let req = save_requests(&out).pop().expect("SaveDatabase sent");
+    t.notice = None;
+    t.apply(ToolUpdate::DatabaseConflict {
+        path: APP_DB.into(),
+        request: req.request,
+        changed: vec![DbPart::Main],
+    });
+    let db = t.files.viewer.as_mut().unwrap().database_mut().unwrap();
+    assert!(matches!(db.save_stage(), Some(SaveStage::Conflict(_))));
+}
+
+#[test]
+fn save_debug_shows_lengths_only() {
+    let stage = SaveStage::Failed {
+        text: "secret_table".into(),
+        outcome: DbSaveOutcome::Untouched,
+    };
+    let shown = format!("{stage:?}");
+    assert!(!shown.contains("secret"), "{shown}");
+    let shown = format!("{:?}", SaveStage::Refused("secret".into()));
+    assert!(!shown.contains("secret"), "{shown}");
+    let mut log = ChangeLog::default();
+    log.push(aemu_core::sqlite::Change {
+        sql: "UPDATE secret SET x = 1".into(),
+        params: vec![],
+        rows: 1,
+        inserted: None,
+        fk: false,
+        source: aemu_core::sqlite::ChangeSource::Sql,
+    });
+    let shown = format!("{log:?}");
+    assert!(!shown.contains("secret"), "{shown}");
+}
