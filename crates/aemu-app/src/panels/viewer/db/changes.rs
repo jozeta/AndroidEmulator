@@ -149,9 +149,7 @@ impl DbPane {
         let Some(changes) = self.changes.undo_request() else {
             return;
         };
-        if self.query_running() {
-            self.worker.cancel();
-        }
+        self.cancel_query();
         let ticket = self.next_ticket();
         self.send(DbRequest::Rebuild { ticket, changes });
         self.undo_wait = Some(ticket);

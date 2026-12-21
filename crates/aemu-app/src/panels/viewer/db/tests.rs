@@ -34,7 +34,7 @@ fn sample() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// The sample opened as a small file (every table counted), settled.
-fn opened() -> (tempfile::TempDir, DbPane) {
+pub(super) fn opened() -> (tempfile::TempDir, DbPane) {
     let (dir, path) = sample();
     let mut db = DbPane::open(
         "/data/data/com.x/databases/sample.db".into(),
@@ -46,7 +46,7 @@ fn opened() -> (tempfile::TempDir, DbPane) {
     (dir, db)
 }
 
-fn index_of(db: &DbPane, name: &str) -> usize {
+pub(super) fn index_of(db: &DbPane, name: &str) -> usize {
     db.schema()
         .iter()
         .position(|o| o.name == name)
@@ -72,7 +72,7 @@ fn collect_text(shape: &Shape, out: &mut String) {
 
 /// One pass of the pane in a 900×600 window: every text drawn, and the
 /// commands sent.
-fn pass(ctx: &Context, db: &mut DbPane, events: Vec<Event>) -> (String, Vec<Command>) {
+pub(super) fn pass(ctx: &Context, db: &mut DbPane, events: Vec<Event>) -> (String, Vec<Command>) {
     let mut out = vec![];
     let mut output = ctx.run_ui(input((900.0, 600.0), events), |ui| {
         db.ui(ui, "d", &mut out);
@@ -86,7 +86,7 @@ fn pass(ctx: &Context, db: &mut DbPane, events: Vec<Event>) -> (String, Vec<Comm
 }
 
 /// A few passes, so the layout settles; the last one's text.
-fn drawn(db: &mut DbPane) -> String {
+pub(super) fn drawn(db: &mut DbPane) -> String {
     let ctx = Context::default();
     let mut text = String::new();
     for _ in 0..3 {
@@ -96,11 +96,11 @@ fn drawn(db: &mut DbPane) -> String {
 }
 
 /// The last request of the kind `pick` takes that the pane sent.
-fn last_sent<T>(db: &DbPane, pick: impl Fn(&DbRequest) -> Option<T>) -> Option<T> {
+pub(super) fn last_sent<T>(db: &DbPane, pick: impl Fn(&DbRequest) -> Option<T>) -> Option<T> {
     db.sent.iter().rev().find_map(pick)
 }
 
-fn last_rows(db: &DbPane) -> Option<aemu_core::sqlite::RowsQuery> {
+pub(super) fn last_rows(db: &DbPane) -> Option<aemu_core::sqlite::RowsQuery> {
     last_sent(db, |r| match r {
         DbRequest::Rows { query, .. } => Some(query.clone()),
         _ => None,
@@ -930,7 +930,11 @@ fn debug_shows_no_paths() {
 const LOOKALIKE: &[u8] = include_bytes!("../../testdata/lookalike.db");
 
 /// Every text the pane draws in one 900×600 pass, with where.
-fn places(ctx: &Context, db: &mut DbPane, size: (f32, f32)) -> Vec<(String, egui::Rect)> {
+pub(super) fn places(
+    ctx: &Context,
+    db: &mut DbPane,
+    size: (f32, f32),
+) -> Vec<(String, egui::Rect)> {
     let mut output = ctx.run_ui(input(size, vec![]), |ui| {
         db.ui(ui, "d", &mut vec![]);
     });
@@ -953,7 +957,7 @@ fn places(ctx: &Context, db: &mut DbPane, size: (f32, f32)) -> Vec<(String, egui
 }
 
 /// Clicks the text `label` the pane draws.
-fn click_text(ctx: &Context, db: &mut DbPane, label: &str) {
+pub(super) fn click_text(ctx: &Context, db: &mut DbPane, label: &str) {
     let all = places(ctx, db, (900.0, 600.0));
     let at = all
         .iter()
@@ -1076,6 +1080,11 @@ fn the_filter_row_sits_under_the_column_headers() {
     pass(&ctx, &mut db, press);
     pass(&ctx, &mut db, release);
     pass(&ctx, &mut db, vec![Event::Text("note 7".into())]);
+    // Read once typing rests (`FILTER_DEBOUNCE`).
+    assert!(
+        db.send_due_filter(std::time::Instant::now() + FILTER_DEBOUNCE)
+            .is_none()
+    );
     let q = last_rows(&db).unwrap();
     assert_eq!(
         q.filters,
@@ -3019,4 +3028,36 @@ fn hiding_the_saving_dialog_keeps_the_save_gated() {
     let (text, _) = settled_pass(&ctx, db);
     assert!(text.contains("was not restarted"), "{text}");
     assert!(!text.contains("the answer will show here"), "{text}");
+}
+
+#[test]
+fn filter_typing_waits_before_reading() {
+    let (_dir, mut db) = opened();
+    db.select(index_of(&db, "notes"));
+    db.settle();
+    let rows_sent = |db: &DbPane| {
+        db.sent
+            .iter()
+            .filter(|r| matches!(r, DbRequest::Rows { .. }))
+            .count()
+    };
+    let before = rows_sent(&db);
+    let t0 = std::time::Instant::now();
+    // Three keystrokes in quick succession: nothing is read yet.
+    for (i, at) in [0u64, 100, 200].into_iter().enumerate() {
+        db.rows.filters[1] = (FilterOp::Contains, "note"[..=i].to_owned());
+        let now = t0 + Duration::from_millis(at);
+        db.filter_edited(now);
+        assert!(db.send_due_filter(now).is_some(), "still waiting");
+    }
+    assert_eq!(rows_sent(&db), before);
+    // Once typing rests, one read with the last text.
+    let later = t0 + Duration::from_millis(200) + FILTER_DEBOUNCE;
+    assert!(db.send_due_filter(later).is_none());
+    assert_eq!(rows_sent(&db), before + 1);
+    let q = last_rows(&db).unwrap();
+    assert_eq!(q.filters[0].value, "not");
+    assert_eq!(q.offset, 0);
+    assert!(db.send_due_filter(later).is_none());
+    assert_eq!(rows_sent(&db), before + 1, "sent once");
 }

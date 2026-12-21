@@ -291,9 +291,7 @@ impl DbPane {
         if self.save_ready().is_err() || self.save.stage.is_some() {
             return;
         }
-        if self.query_running() {
-            self.worker.cancel();
-        }
+        self.cancel_query();
         let ticket = self.next_ticket();
         self.send(aemu_core::sqlite::DbRequest::PrepareSave { ticket });
         self.save = super::savedlg::SaveFlow {

@@ -18,6 +18,7 @@ mod editgate;
 mod info;
 mod rows;
 mod savedlg;
+mod search;
 mod sidebar;
 mod sql;
 mod structure;
@@ -47,12 +48,15 @@ use aemu_core::{
 use egui::{Button, Label, Rect, RichText, Sense, Ui, UiBuilder, pos2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Files up to this size have every table counted when they open
 /// (decision 14); above it each table has a Count button, and the selected
 /// table is counted when it opens.
 pub const AUTO_COUNT_MAX: u64 = 16 << 20;
+/// How long the filter row waits after the last keystroke before it reads
+/// the page again (one read per pause, not one per key).
+pub const FILTER_DEBOUNCE: Duration = Duration::from_millis(300);
 /// Said in the SQL tab while browsing.
 pub const READ_ONLY_NOTE: &str = "Read-only: runs on a copy.";
 /// The viewer's note on a database too large to copy.
@@ -93,6 +97,7 @@ pub enum DbTab {
     Structure,
     Info,
     Sql,
+    Search,
 }
 
 impl DbTab {
@@ -102,6 +107,7 @@ impl DbTab {
             DbTab::Structure => "Structure",
             DbTab::Info => "Info",
             DbTab::Sql => "SQL",
+            DbTab::Search => "Search all tables",
         }
     }
 }
@@ -236,6 +242,10 @@ pub struct DbPane {
     pick: Option<Pick>,
     nav: ListNav,
     scroll_top: bool,
+    /// Search all tables.
+    pub search: search::DbSearch,
+    /// When the filter row's last edit is read (see [`FILTER_DEBOUNCE`]).
+    filter_due: Option<Instant>,
     #[cfg(test)]
     pub sent: Vec<DbRequest>,
     #[cfg(test)]
@@ -256,6 +266,7 @@ impl std::fmt::Debug for DbPane {
             .field("changes", &self.changes.len())
             .field("save", &self.save.stage)
             .field("cell", &self.cell)
+            .field("search", &self.search)
             .finish_non_exhaustive()
     }
 }
@@ -326,6 +337,8 @@ impl DbPane {
             pick: None,
             nav: ListNav::default(),
             scroll_top: false,
+            search: search::DbSearch::default(),
+            filter_due: None,
             #[cfg(test)]
             sent: Vec::new(),
             #[cfg(test)]
@@ -400,6 +413,8 @@ impl DbPane {
             || self.undo_wait.is_some()
             || self.fk_wait.is_some()
             || self.save.prep_wait.is_some()
+            || self.search.waiting().is_some()
+            || self.search.locate_pending()
     }
 
     /// Folds in one answer; an answer to anything but the latest request of
@@ -444,6 +459,7 @@ impl DbPane {
                     Ok(page) => {
                         self.rows.show(page);
                         self.rows_error = None;
+                        self.finish_jump(ticket);
                     }
                     Err(e) => {
                         // The columns stay (their titles, the filter row and
@@ -577,6 +593,10 @@ impl DbPane {
                     }
                 }
             }
+            DbReply::Search(answer) if self.search.waiting() == Some(ticket) => {
+                self.search_answer(answer);
+            }
+            DbReply::Located(answer) => self.located(ticket, answer),
             _ => {}
         }
     }
@@ -644,6 +664,8 @@ impl DbPane {
         self.delete_ask = None;
         self.file_for = None;
         self.cell_file_wait = None;
+        self.filter_due = None;
+        self.search.worker_gone();
         self.request_schema();
     }
 
@@ -652,7 +674,7 @@ impl DbPane {
     fn select_keeping_tab(&mut self, i: usize) {
         let tab = self.tab;
         self.select(i);
-        if matches!(tab, DbTab::Sql | DbTab::Info) {
+        if matches!(tab, DbTab::Sql | DbTab::Info | DbTab::Search) {
             self.set_tab(tab);
         }
     }
@@ -685,21 +707,24 @@ impl DbPane {
     /// structure on the Structure tab); an index or trigger shows the
     /// structure of its table.
     pub fn select(&mut self, i: usize) {
+        self.select_at(i, 0);
+    }
+
+    /// [`DbPane::select`], at page `page` of its rows (a search's jump).
+    fn select_at(&mut self, i: usize, page: u64) {
         let Some(obj) = self.schema.as_ref().and_then(|s| s.get(i)) else {
             return;
         };
         let rows = has_rows(obj.kind);
         let countable = counts_rows(obj.kind) && obj.count.is_none();
         let raw = obj.raw.clone();
-        if self.query_running() {
-            self.worker.cancel();
-        }
+        self.cancel_query();
         self.selected = Some(i);
         self.cell = None;
         self.editor = None;
         if !rows {
             self.tab = DbTab::Structure;
-        } else if matches!(self.tab, DbTab::Sql | DbTab::Info) {
+        } else if matches!(self.tab, DbTab::Sql | DbTab::Info | DbTab::Search) {
             self.tab = DbTab::Rows;
         }
         let Some(target) = self.target_raw() else {
@@ -709,6 +734,7 @@ impl DbPane {
             self.count_raw(raw);
         }
         self.rows.reset(target);
+        self.rows.page = page;
         self.rows_error = None;
         self.load_rows();
         if self.tab == DbTab::Structure {
@@ -842,6 +868,26 @@ impl DbPane {
         self.send(DbRequest::Rows { ticket, query });
         self.rows.wait = Some(ticket);
         self.rows_error = None;
+        // Sent with the filters as they are now.
+        self.filter_due = None;
+    }
+
+    /// The filter row changed at `now`: the page is read again once typing
+    /// rests for [`FILTER_DEBOUNCE`].
+    pub fn filter_edited(&mut self, now: Instant) {
+        self.filter_due = Some(now + FILTER_DEBOUNCE);
+    }
+
+    /// Reads the first page again when the filter's pause is over at `now`;
+    /// otherwise how long is left (to repaint then).
+    pub fn send_due_filter(&mut self, now: Instant) -> Option<Duration> {
+        let due = self.filter_due?;
+        if now < due {
+            return Some(due - now);
+        }
+        self.rows.page = 0;
+        self.load_rows();
+        None
     }
 
     /// "Clear sort": the rows in their own order, first page again.
@@ -953,9 +999,7 @@ impl DbPane {
             self.tab = DbTab::Sql;
             return;
         }
-        if self.query_running() {
-            self.worker.cancel();
-        }
+        self.cancel_query();
         let ticket = self.next_ticket();
         if editing {
             self.send(DbRequest::Execute { ticket, sql });
@@ -972,9 +1016,7 @@ impl DbPane {
 
     /// Stops the running query.
     pub fn stop(&mut self) {
-        if self.query_running() {
-            self.worker.cancel();
-        }
+        self.cancel_query();
     }
 
     pub fn query_running(&self) -> bool {
@@ -1066,6 +1108,7 @@ impl DbPane {
             DbTab::Structure => structure::show(self, &mut right_ui, id),
             DbTab::Info => info::show(self, &mut right_ui),
             DbTab::Sql => sql::show(self, &mut right_ui, id, out),
+            DbTab::Search => search::show(self, &mut right_ui, id),
         }
         ui.allocate_rect(full, Sense::hover());
         self.question_ui(ui.ctx(), id);
@@ -1082,7 +1125,13 @@ impl DbPane {
     fn tab_bar(&mut self, ui: &mut Ui) {
         let exporting = self.snapshot_wait.is_some();
         ui.horizontal_wrapped(|ui| {
-            for tab in [DbTab::Rows, DbTab::Structure, DbTab::Info, DbTab::Sql] {
+            for tab in [
+                DbTab::Rows,
+                DbTab::Structure,
+                DbTab::Info,
+                DbTab::Sql,
+                DbTab::Search,
+            ] {
                 if ui.selectable_label(self.tab == tab, tab.label()).clicked() && self.tab != tab {
                     self.set_tab(tab);
                 }
@@ -1166,8 +1215,10 @@ impl DbPane {
             out
         };
         if filtered {
-            self.rows.page = 0;
-            self.load_rows();
+            self.filter_edited(Instant::now());
+        }
+        if let Some(left) = self.send_due_filter(Instant::now()) {
+            ui.ctx().request_repaint_after(left);
         }
         if let Some(col) = clicked {
             self.click_column(col);
