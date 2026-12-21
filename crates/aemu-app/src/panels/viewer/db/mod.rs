@@ -372,7 +372,10 @@ impl DbPane {
         let ticket = response.ticket;
         // An edit given up on may still have run: whatever its ticket, the
         // copy's state is unknown from now on (carry 3).
-        if self.edit.is_editing() && copy_state_unknown(&response.reply) {
+        // The edit worker also runs while Discard's question or copy is
+        // pending (`previous`), and the copy goes back to it on No (I3).
+        let edit_worker = self.edit.is_editing() || self.previous.is_some();
+        if edit_worker && copy_state_unknown(&response.reply) {
             self.copy_unknown = Some(editgate::COPY_UNKNOWN.into());
         }
         match response.reply {
@@ -728,6 +731,11 @@ impl DbPane {
 
     /// Switches the tab (Structure and Info are read when first shown).
     pub fn set_tab(&mut self, tab: DbTab) {
+        // The Rows and SQL grids share one list: rows chosen in one aren't
+        // the other's.
+        if self.tab != tab {
+            self.nav.restore(Default::default(), None, None);
+        }
         self.tab = tab;
         match tab {
             DbTab::Structure => self.load_structure(),

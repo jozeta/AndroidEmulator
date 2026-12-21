@@ -1770,3 +1770,152 @@ fn the_files_tab_routes_the_edit_copy_and_closes_the_one_replaced() {
         "{out:?}"
     );
 }
+
+// ---- Fix round 1 ----
+
+/// Clicks the text `label` the pane draws; the commands of the release.
+fn click_text_out(ctx: &Context, db: &mut DbPane, label: &str) -> Vec<Command> {
+    let all = places(ctx, db, (900.0, 600.0));
+    let at = all
+        .iter()
+        .find(|(t, _)| t == label)
+        .map(|(_, r)| r.center())
+        .unwrap_or_else(|| panic!("{label:?} is drawn: {all:?}"));
+    let [press, release] = click_at(at);
+    pass(ctx, db, press);
+    pass(ctx, db, release).1
+}
+
+#[test]
+fn cancelling_the_edit_copy_leaves_other_transfers_running() {
+    let ctx = Context::default();
+    let (_dir, mut db) = opened_at(APP_DB, true);
+    db.start_edit();
+    db.answer_edit(true);
+    settled_pass(&ctx, &mut db);
+    let out = click_text_out(&ctx, &mut db, "Cancel");
+    let sent = tools(&out);
+    assert!(
+        matches!(&sent[..], [ToolCommand::CancelAction(k)] if *k == aemu_core::keys::db_edit(APP_DB)),
+        "only this copy is cancelled: {out:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, ToolCommand::CancelTransfer))
+    );
+}
+
+#[test]
+fn the_cell_panel_encodes_and_parses_once_not_every_frame() {
+    let (_dir, mut db) = opened();
+    db.select_cell(0, 2);
+    let big = format!("[{}]", vec!["1"; 100_000].join(","));
+    db.fake_cell_value(FullValue::Text(big.into_bytes()));
+    super::cell::reset_work_counts();
+    let ctx = Context::default();
+    for _ in 0..5 {
+        pass(&ctx, &mut db, vec![]);
+    }
+    let (encodes, parses) = super::cell::work_counts();
+    assert_eq!(encodes, 0, "nothing is encoded until Copy is clicked");
+    assert_eq!(
+        parses, 0,
+        "the JSON verdict is kept from when the value came"
+    );
+    // Copy is still offered, with no encoding to decide it.
+    let text = drawn(&mut db);
+    assert!(text.contains("Copy hex") && text.contains("Raw"), "{text}");
+}
+
+#[test]
+fn unknown_copy_blocks_edits_while_discard_is_pending() {
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(1);
+    db.discard();
+    assert_eq!(*db.edit_state(), EditState::Asking);
+    // A change given up on answers while the question is open.
+    db.apply(DbResponse {
+        ticket: 999,
+        reply: DbReply::Changed(Err(SqlError::Other(
+            aemu_core::sqlite::ABANDONED_MESSAGE.into(),
+        ))),
+    });
+    db.answer_edit(false);
+    assert!(db.edit_state().is_editing());
+    assert_eq!(
+        db.edit_allowed(),
+        Err(super::editgate::COPY_UNKNOWN.to_owned())
+    );
+    // And during the copy, which then fails.
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(1);
+    db.discard();
+    db.answer_edit(true);
+    let EditState::Copying { request } = *db.edit_state() else {
+        panic!()
+    };
+    db.apply(DbResponse {
+        ticket: 998,
+        reply: DbReply::Executed(Err(SqlError::Other(
+            aemu_core::sqlite::ABANDONED_MESSAGE.into(),
+        ))),
+    });
+    let error = aemu_core::UserError {
+        title: "x".into(),
+        next_step: String::new(),
+        details: String::new(),
+    };
+    assert!(db.edit_failed(request, &error));
+    assert_eq!(
+        db.edit_allowed(),
+        Err(super::editgate::COPY_UNKNOWN.to_owned())
+    );
+}
+
+#[test]
+fn discard_is_off_while_a_change_runs() {
+    let (_dirs, mut db, _) = editing();
+    db.fill_changes_for_test(1);
+    db.edit_cell(0, 1);
+    db.settle();
+    db.editor_input(CellInput::Text("x".into()));
+    db.apply_editor();
+    assert!(db.change_wait.is_some());
+    db.change_wait = Some(u64::MAX);
+    db.discard();
+    assert!(db.edit_state().is_editing(), "Discard waits for the change");
+    let text = drawn(&mut db);
+    assert!(text.contains(super::editgate::CHANGE_RUNNING), "{text}");
+}
+
+#[test]
+fn file_for_debug_shows_no_names() {
+    let f = super::cell::FileFor::SaveCell {
+        table: "secret_table".into(),
+        key: RowKey::Rowid(5),
+        column: "secret_col".into(),
+    };
+    let shown = format!("{f:?}");
+    assert!(!shown.contains("secret"), "{shown}");
+}
+
+#[test]
+fn discarding_with_no_recorded_change_says_so() {
+    let ctx = Context::default();
+    let (_dirs, mut db, _) = editing();
+    db.copy_unknown = Some(super::editgate::COPY_UNKNOWN.into());
+    db.discard();
+    let (text, _) = settled_pass(&ctx, &mut db);
+    assert!(!text.contains("Discard 0 changes"), "{text}");
+    assert!(text.contains("Discard this copy"), "{text}");
+}
+
+#[test]
+fn switching_tabs_forgets_the_rows_chosen() {
+    let (_dir, mut db) = opened();
+    db.nav.select_rows(0..2);
+    db.set_tab(DbTab::Sql);
+    db.set_tab(DbTab::Rows);
+    assert!(db.nav.selection().is_empty());
+}

@@ -243,8 +243,57 @@ impl CopyAs {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Full encodings and JSON checks done on this thread (tests count
+    /// the work a frame does).
+    static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub fn reset_work_counts() {
+    WORK.with(|w| w.set((0, 0)));
+}
+
+/// The encodings and the JSON checks counted since the reset.
+#[cfg(test)]
+pub fn work_counts() -> (usize, usize) {
+    WORK.with(std::cell::Cell::get)
+}
+
+fn count_encode() {
+    #[cfg(test)]
+    WORK.with(|w| w.set((w.get().0 + 1, w.get().1)));
+}
+
+fn count_parse() {
+    #[cfg(test)]
+    WORK.with(|w| w.set((w.get().0, w.get().1 + 1)));
+}
+
+/// Whether `value` can be copied as `form`, or why not, decided from its
+/// kind and length alone (nothing is encoded). `utf8`: text is UTF-8.
+pub fn copy_allowed(value: &FullValue, form: CopyAs, utf8: bool) -> Result<(), &'static str> {
+    let len = match value {
+        FullValue::TooLarge { .. } => return Err(TOO_LARGE_COPY),
+        FullValue::Null => return Err(NULL_COPY),
+        FullValue::Int(_) | FullValue::Real(_) => 0,
+        FullValue::Text(t) => t.len(),
+        FullValue::Blob(b) => b.len(),
+    };
+    if len > COPY_CAP {
+        return Err(TOO_LARGE_COPY);
+    }
+    match (form, value) {
+        (CopyAs::Text, FullValue::Blob(_)) => Err(BLOB_TEXT_COPY),
+        (CopyAs::Text, FullValue::Text(_)) if !utf8 => Err(NOT_UTF8_COPY),
+        _ => Ok(()),
+    }
+}
+
 /// The value copied as `form` (at most 4 MiB of value), or why not.
 pub fn copy_value(value: &FullValue, form: CopyAs) -> Result<String, &'static str> {
+    count_encode();
     let number;
     let bytes: &[u8] = match value {
         FullValue::TooLarge { .. } => return Err(TOO_LARGE_COPY),
@@ -329,6 +378,10 @@ pub struct CellDetail {
     pub note: Option<String>,
     raw: bool,
     view: Option<ValueView>,
+    /// Worked out once when the value arrives, never per frame: the value
+    /// indented when it is JSON text, and whether text is UTF-8.
+    pretty: Option<String>,
+    utf8: bool,
 }
 
 impl fmt::Debug for CellDetail {
@@ -356,6 +409,8 @@ impl CellDetail {
             note: None,
             raw: false,
             view: None,
+            pretty: None,
+            utf8: true,
         }
     }
 
@@ -364,6 +419,16 @@ impl CellDetail {
     }
 
     fn set_value(&mut self, value: FullValue) {
+        (self.pretty, self.utf8) = match &value {
+            FullValue::Text(t) => match std::str::from_utf8(t) {
+                Ok(text) => {
+                    count_parse();
+                    (pretty_json_checked(text), true)
+                }
+                Err(_) => (None, false),
+            },
+            _ => (None, true),
+        };
         self.value = Some(value);
         self.error = None;
         self.build_view();
@@ -376,7 +441,7 @@ impl CellDetail {
             FullValue::Text(t) => {
                 let text = String::from_utf8_lossy(t);
                 Some(match self.json() {
-                    Some(pretty) if !self.raw => pretty,
+                    Some(pretty) if !self.raw => pretty.to_owned(),
                     _ => text.into_owned(),
                 })
             }
@@ -386,12 +451,9 @@ impl CellDetail {
         }
     }
 
-    /// The value indented, when it is JSON text.
-    fn json(&self) -> Option<String> {
-        match &self.value {
-            Some(FullValue::Text(t)) => pretty_json_checked(std::str::from_utf8(t).ok()?),
-            _ => None,
-        }
+    /// The value indented, when it is JSON text (kept from its arrival).
+    fn json(&self) -> Option<&str> {
+        self.pretty.as_deref()
     }
 
     /// "Raw": the stored text instead of the indented JSON.
@@ -598,8 +660,8 @@ impl fmt::Debug for DeleteAsk {
     }
 }
 
-/// What a picked file is for.
-#[derive(Debug, Clone, PartialEq)]
+/// What a picked file is for. `Debug` shows lengths only.
+#[derive(Clone, PartialEq)]
 pub enum FileFor {
     /// "Save cell to file…" of this cell.
     SaveCell {
@@ -609,6 +671,20 @@ pub enum FileFor {
     },
     /// The editor's "From file…".
     Editor,
+}
+
+impl fmt::Debug for FileFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileFor::SaveCell { table, key, column } => f
+                .debug_struct("SaveCell")
+                .field("table_len", &table.len())
+                .field("key", key)
+                .field("column_len", &column.len())
+                .finish(),
+            FileFor::Editor => f.write_str("Editor"),
+        }
+    }
 }
 
 impl DbPane {
@@ -1202,18 +1278,20 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
     let Some(c) = db.cell.as_mut() else {
         return;
     };
-    let Some(value) = c.value.clone() else {
+    // Borrowed out and put back below: never cloned per frame.
+    let Some(value) = c.value.take() else {
         ui.horizontal(|ui| {
             ui.spinner();
             crate::widgets::muted(ui, READING_WHOLE);
         });
         return;
     };
+    let utf8 = c.utf8;
     let mut copy = None;
     let mut save = false;
     ui.horizontal_wrapped(|ui| {
         for form in [CopyAs::Text, CopyAs::Hex, CopyAs::Base64] {
-            let ok = copy_value(&value, form).is_ok();
+            let ok = copy_allowed(&value, form, utf8).is_ok();
             if ui.add_enabled(ok, Button::new(form.label())).clicked() {
                 copy = Some(form);
             }
@@ -1234,7 +1312,7 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
     // Why a Copy is off (the first reason; they say the same per value).
     if let Some(why) = [CopyAs::Text, CopyAs::Hex, CopyAs::Base64]
         .iter()
-        .find_map(|f| copy_value(&value, *f).err())
+        .find_map(|f| copy_allowed(&value, *f, utf8).err())
     {
         small(ui, why);
     }
@@ -1245,6 +1323,7 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
         small(ui, &sanitize_line(note, false));
     }
     value_ui(c, &value, ui, id);
+    // Encoded only now, on the click.
     if let Some(form) = copy
         && let Ok(text) = copy_value(&value, form)
     {
@@ -1254,6 +1333,7 @@ pub(super) fn detail_ui(db: &mut DbPane, ui: &mut Ui, id: &str) {
             form.label().trim_start_matches("Copy ")
         ));
     }
+    c.value = Some(value);
     if save {
         db.save_cell_to_file();
     }
@@ -1265,16 +1345,17 @@ fn value_ui(c: &mut CellDetail, value: &FullValue, ui: &mut Ui, id: &str) {
         FullValue::Null => {
             crate::widgets::muted(ui, "NULL");
         }
-        FullValue::Int(_) | FullValue::Real(_) => {
-            ui.add(Label::new(
-                RichText::new(c.shown_text().unwrap_or_default()).monospace(),
-            ));
+        FullValue::Int(n) => {
+            ui.add(Label::new(RichText::new(n.to_string()).monospace()));
+        }
+        FullValue::Real(x) => {
+            ui.add(Label::new(RichText::new(x.to_string()).monospace()));
         }
         FullValue::TooLarge { len, text } => {
             small(ui, &too_large_text(*len, *text));
         }
-        FullValue::Text(t) => {
-            if std::str::from_utf8(t).is_err() {
+        FullValue::Text(_) => {
+            if !c.utf8 {
                 small(ui, "Not valid UTF-8: shown with replacement characters.");
             }
             if let Some(ValueView::Text(ed)) = c.view.as_mut() {

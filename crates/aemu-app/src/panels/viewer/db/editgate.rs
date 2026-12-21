@@ -100,7 +100,8 @@ impl DbPane {
     /// copy on show stays until the new one arrives (or the answer is No,
     /// or the copy fails).
     pub fn discard(&mut self) {
-        if !self.edit.is_editing() {
+        // A change on its way could still land in the copy (I3): wait.
+        if !self.edit.is_editing() || self.change_wait.is_some() {
             return;
         }
         if let EditState::Editing(copy) = std::mem::replace(&mut self.edit, EditState::Asking) {
@@ -215,7 +216,8 @@ impl DbPane {
             }
             EditState::Editing(_) => {
                 let n = self.changes.len();
-                let can_discard = n > 0 || self.copy_unknown.is_some();
+                let running = self.change_wait.is_some();
+                let can_discard = (n > 0 || self.copy_unknown.is_some()) && !running;
                 ui.horizontal_wrapped(|ui| {
                     crate::widgets::muted(ui, editing_text(&app));
                     let count = if n == 1 {
@@ -228,7 +230,9 @@ impl DbPane {
                         .add_enabled(can_discard, Button::new("Discard changes"))
                         .clicked();
                 });
-                if !can_discard {
+                if running {
+                    small(ui, CHANGE_RUNNING);
+                } else if !can_discard {
                     small(ui, "No changes to discard.");
                 }
             }
@@ -243,7 +247,11 @@ impl DbPane {
             self.start_edit();
         }
         if cancel {
-            self.outbox.push(ToolCommand::CancelTransfer);
+            // Only this copy: other transfers of the device go on (I1).
+            self.outbox
+                .push(ToolCommand::CancelAction(aemu_core::keys::db_edit(
+                    &self.remote,
+                )));
         }
         if discard {
             self.discard();
@@ -260,7 +268,9 @@ impl DbPane {
         let n = self.changes.len();
         let mut answer = None;
         let modal = Modal::new(Id::unique(("db-edit-question", id))).show(ctx, |ui| {
-            if discarding {
+            if discarding && n == 0 {
+                ui.label("Discard this copy and take a fresh one from the device?");
+            } else if discarding {
                 ui.label(format!(
                     "Discard {n} {} and take a fresh copy from the device?",
                     if n == 1 { "change" } else { "changes" }
