@@ -1,6 +1,6 @@
 //! A database on its own thread, so the UI never waits for SQLite.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -402,6 +402,8 @@ struct Shared {
     /// The open database's search stop flag, set with every interrupt so a
     /// search ends between statements too.
     stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// The search running now, and searches cancelled before they started.
+    searches: Mutex<SearchCancels>,
     /// When the request running now started, and how long its answer may
     /// take.
     running: Mutex<Option<(Instant, Duration)>>,
@@ -429,6 +431,15 @@ impl Shared {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Per-ticket search cancels ([`DbWorker::cancel_search`]).
+#[derive(Default)]
+struct SearchCancels {
+    /// The ticket of the search running now.
+    running: Option<u64>,
+    /// Queued searches cancelled before they started.
+    early: HashSet<u64>,
 }
 
 /// Marks the thread's end, however it ends.
@@ -514,6 +525,7 @@ impl DbWorker {
         let shared = Arc::new(Shared {
             interrupt: Mutex::new(None),
             stop: Mutex::new(None),
+            searches: Mutex::new(SearchCancels::default()),
             running: Mutex::new(None),
             closed: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
@@ -650,6 +662,26 @@ impl DbWorker {
         self.shared.interrupt();
     }
 
+    /// Stops the search with this ticket: at once if it runs, or as soon as
+    /// it starts if it is still queued (it then answers `stopped` with no
+    /// hits). Never stops any other request.
+    pub fn cancel_search(&self, ticket: u64) {
+        let mut searches = lock(&self.shared.searches);
+        if searches.running == Some(ticket) {
+            // Under the lock: the thread clears `running` under it before
+            // the next request starts, so this reaches only this search.
+            self.shared.interrupt();
+            return;
+        }
+        let pending = lock(&self.pending);
+        let queued = |t: &u64| pending.iter().any(|(p, _)| p == t);
+        // Marks for tickets no longer queued are dropped, so they stay few.
+        searches.early.retain(|t| queued(t));
+        if queued(&ticket) {
+            searches.early.insert(ticket);
+        }
+    }
+
     #[cfg(test)]
     fn finished_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shared.finished)
@@ -710,13 +742,29 @@ fn serve(
         if let Ok(db) = &db {
             db.search_stop.store(false, Ordering::SeqCst);
         }
+        let ticket = req.ticket();
+        let is_search = matches!(req, DbRequest::Search { .. });
+        let cancelled_early = {
+            let mut searches = lock(&shared.searches);
+            searches.running = is_search.then_some(ticket);
+            searches.early.remove(&ticket)
+        };
         let response = {
             let _busy = Busy::start(&shared.running, deadline);
             match &db {
+                // Cancelled while queued: it ends at once, with nothing found.
+                Ok(_) if is_search && cancelled_early => DbResponse {
+                    ticket,
+                    reply: DbReply::Search(Ok(SearchOutcome {
+                        stopped: true,
+                        ..SearchOutcome::default()
+                    })),
+                },
                 Ok(db) => handler(db, values, req),
-                Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
+                Err(e) => error_answer(ticket, req.kind(), e.clone()),
             }
         };
+        lock(&shared.searches).running = None;
         if shared.closed.load(Ordering::SeqCst) || out.send(response).is_err() {
             break;
         }
@@ -1627,6 +1675,58 @@ mod tests {
             o.skipped.iter().all(|(_, why)| why == "took too long"),
             "{:?}",
             o.skipped
+        );
+    }
+
+    #[test]
+    fn early_cancel_stops_only_its_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('hit');")
+            .unwrap();
+        drop(conn);
+        let worker = DbWorker::spawn(path);
+        worker.send(DbRequest::Tables { ticket: 1 });
+        assert_eq!(wait_for(&worker, 1, Duration::from_secs(5)).len(), 1);
+        // A query that runs a while, then the search queued behind it.
+        worker.send(DbRequest::Query {
+            ticket: 2,
+            sql: "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                  WHERE x < 3000000) SELECT count(*) FROM c"
+                .into(),
+        });
+        worker.send(DbRequest::Search {
+            ticket: 3,
+            spec: search_for("hit"),
+            secret: no_secret,
+        });
+        worker.cancel_search(3);
+        // Unknown and finished tickets do nothing.
+        worker.cancel_search(1);
+        worker.cancel_search(99);
+        let got = wait_for(&worker, 2, Duration::from_secs(10));
+        assert!(
+            matches!(&got[0], DbResponse { ticket: 2, reply: DbReply::Rows(Ok(r)) }
+                if r.rows == vec![vec![crate::Cell::Int(3_000_000)]]),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], DbResponse { ticket: 3, reply: DbReply::Search(Ok(o)) }
+                if o.stopped && o.hits.is_empty()),
+            "{got:?}"
+        );
+        // The next search runs in full.
+        worker.send(DbRequest::Search {
+            ticket: 4,
+            spec: search_for("hit"),
+            secret: no_secret,
+        });
+        let got = wait_for(&worker, 1, Duration::from_secs(5));
+        assert!(
+            matches!(&got[..], [DbResponse { ticket: 4, reply: DbReply::Search(Ok(o)) }]
+                if !o.stopped && o.hits.len() == 1),
+            "{got:?}"
         );
     }
 }

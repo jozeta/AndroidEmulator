@@ -39,7 +39,7 @@ pub use schema::{
 };
 pub use search::{
     DbHit, EXCERPT_CHARS, MAX_DB_HITS, MAX_SEARCH_TEXT, SEARCH_CELL_SCAN, SEARCH_TOTAL_LIMIT,
-    SECRET_CONTEXT, SearchOutcome, SearchSpec, SecretCheck,
+    SECRET_MARGIN, SearchOutcome, SearchSpec, SecretCheck,
 };
 pub use worker::{DbReply, DbRequest, DbResponse, DbWorker, EditPaths};
 

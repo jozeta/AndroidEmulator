@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use regex::{Regex, RegexBuilder};
+use regex::bytes::{Regex, RegexBuilder};
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::limits::Limit;
@@ -44,12 +44,16 @@ pub const MAX_SEARCH_TEXT: usize = 1_000;
 /// (release): `LIKE` with a 1 000-character needle that almost matches takes
 /// about 63 ms on 64 KiB (180 ms on 256 KiB, 9.7 s on 16 MB).
 pub const SEARCH_CELL_SCAN: usize = 64 << 10;
-/// Bytes on each side of a match the secret check also sees (within the
-/// scanned part), so a secret cut by the excerpt's edge is still found.
-pub const SECRET_CONTEXT: usize = 4 << 10;
+/// Bytes on each side of the excerpt the secret check also sees (within
+/// the scanned part), so a secret cut by the excerpt's edge is still found.
+/// The checker's whole input is the excerpt's bytes (at most 480) plus this
+/// on each side: under 2 KiB, inside aemu-core's 4 KiB scan window.
+pub const SECRET_MARGIN: usize = 512;
 
 /// The caller's secret rule (aemu-core's `has_secret`): whether text holds
-/// something that looks like a secret.
+/// something that looks like a secret. It must examine the whole of its
+/// input (at most 2 KiB, see [`SECRET_MARGIN`]); a check that reads only a
+/// prefix fails open.
 pub type SecretCheck = fn(&str) -> bool;
 
 /// Columns one statement searches: each adds a term to the `OR` chain,
@@ -57,11 +61,16 @@ pub type SecretCheck = fn(&str) -> bool;
 const COLUMN_CHUNK: usize = 32;
 /// `size_limit` and `dfa_size_limit` of every compiled regex. Measured
 /// (release, random `x`/`y` text of [`SEARCH_CELL_SCAN`] bytes): the slowest
-/// `is_match` this allows, `[xy]{439}[^xy]`, takes about 104 ms per cell,
+/// `is_match` this allows, `[xy]{450}[^xy]` (bytes, Unicode off), takes
+/// about 95 ms per cell,
 /// and the slowest `find` (`(x|y){239}z`, whose lazy DFA gives up) about
 /// 177 ms; `x[xy]{1000}z` is refused. At 1 MiB those shapes took 0.7 s per
-/// 256 KiB, and 44 s per 16 MiB cell. Unicode classes such as `\w` and `\d`
-/// need more; `(?-u)` makes them ASCII-only and small.
+/// 256 KiB, and 44 s per 16 MiB cell. Patterns compile as bytes with
+/// Unicode off, so `\d`, `\w` and `\s` are ASCII and small, and non-ASCII
+/// literal text still matches as its UTF-8 bytes (a class with non-ASCII
+/// characters, such as `[éè]`, turns Unicode on for that pattern), and `.`
+/// is one byte; `(?u)` turns Unicode classes and a character-wide `.` on,
+/// and its classes are large.
 const REGEX_SIZE_LIMIT: usize = 32 << 10;
 /// Bytes of a `regexp` pattern: the longest search text in UTF-8 and the
 /// `(?i)` in front of it.
@@ -219,7 +228,18 @@ impl Finder {
                 .to_ascii_lowercase()
                 .find(needle.as_str())
                 .map(|i| i..i + needle.len()),
-            Finder::Pattern(re) => re.find(text).map(|m| m.range()),
+            // A byte match may end inside a character (`.` matches one
+            // byte): widen it to whole characters.
+            Finder::Pattern(re) => re.find(text.as_bytes()).map(|m| {
+                let (mut start, mut end) = (m.start(), m.end());
+                while !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                start..end
+            }),
         }
     }
 }
@@ -271,6 +291,7 @@ impl Plan {
 fn sized(pattern: &str) -> RegexBuilder {
     let mut builder = RegexBuilder::new(pattern);
     builder
+        .unicode(false)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT);
     builder
@@ -281,14 +302,23 @@ fn compile_regex(pattern: &str) -> Result<Regex, String> {
     if pattern.len() > MAX_PATTERN_BYTES {
         return Err("The regular expression is too long.".into());
     }
-    sized(pattern).build().map_err(|e| regex_message(&e))
+    match sized(pattern).build() {
+        Ok(re) => Ok(re),
+        // A class holding non-ASCII characters (`[éè]`) needs Unicode on;
+        // it then compiles as `(?u)` would, under the same limits.
+        Err(regex::Error::Syntax(text)) if text.contains("Unicode not allowed") => sized(pattern)
+            .unicode(true)
+            .build()
+            .map_err(|e| regex_message(&e)),
+        Err(e) => Err(regex_message(&e)),
+    }
 }
 
 /// A regex error as one plain line.
 fn regex_message(e: &regex::Error) -> String {
     match e {
         regex::Error::CompiledTooBig(_) => "The regular expression is too complex: use a \
-            smaller count, a narrower class, or (?-u) for ASCII-only classes such as \\w."
+            smaller count or a narrower class (Unicode classes, turned on with (?u), are large)."
             .into(),
         regex::Error::Syntax(text) => {
             let detail = text
@@ -327,7 +357,7 @@ pub(crate) fn register_regexp(conn: &Connection) -> rusqlite::Result<()> {
             };
             let text = match ctx.get_raw(1) {
                 ValueRef::Null => return Ok(None),
-                ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+                ValueRef::Text(bytes) => bytes,
                 _ => return Ok(Some(false)),
             };
             let mut cached = lock(&cache);
@@ -335,7 +365,7 @@ pub(crate) fn register_regexp(conn: &Connection) -> rusqlite::Result<()> {
                 *cached = Some((pattern.to_string(), compile_regex(pattern)));
             }
             match &*cached {
-                Some((_, Ok(re))) => Ok(Some(re.is_match(&text))),
+                Some((_, Ok(re))) => Ok(Some(re.is_match(text))),
                 Some((_, Err(message))) => Err(user_error(message)),
                 None => Ok(None),
             }
@@ -388,7 +418,7 @@ impl Database {
     /// with `Ok` and the hits so far. A table that fails or takes longer than
     /// the query limit is listed in `skipped` and the search goes on. Each
     /// cell is searched in its first [`SEARCH_CELL_SCAN`] bytes, and
-    /// `secret` is asked about the match and [`SECRET_CONTEXT`] bytes on
+    /// `secret` is asked about the excerpt and [`SECRET_MARGIN`] bytes on
     /// each side of it.
     pub fn search(
         &self,
@@ -705,21 +735,21 @@ fn scan_table(
 /// At most [`EXCERPT_CHARS`] characters of `value` around the first match
 /// `finder` sees (the start when it sees none), made plain on one line, the
 /// match's character range in it, and whether `secret` sees a secret in the
-/// match with [`SECRET_CONTEXT`] bytes on each side (so a secret the
-/// excerpt's edge cuts still counts).
+/// excerpt's bytes with [`SECRET_MARGIN`] bytes on each side (so a secret the
+/// excerpt's edge cuts still counts; the input stays under 2 KiB).
 fn excerpt(value: &[u8], finder: &Finder, secret: SecretCheck) -> (String, Range<usize>, bool) {
     let text = String::from_utf8_lossy(value);
     let found = finder.find(&text).unwrap_or(0..0);
-    let mut lo = found.start.saturating_sub(SECRET_CONTEXT);
+    let (start, end) = window(&text, &found);
+    let mut lo = start.saturating_sub(SECRET_MARGIN);
     while !text.is_char_boundary(lo) {
         lo -= 1;
     }
-    let mut hi = found.end.saturating_add(SECRET_CONTEXT).min(text.len());
+    let mut hi = end.saturating_add(SECRET_MARGIN).min(text.len());
     while !text.is_char_boundary(hi) {
         hi += 1;
     }
     let is_secret = secret(text.get(lo..hi).unwrap_or(""));
-    let (start, end) = window(&text, &found);
     let mut out = String::new();
     let mut shown = 0usize;
     let (mut at_start, mut at_end) = (None, None);
@@ -1220,15 +1250,29 @@ mod tests {
         } else {
             Duration::from_millis(250)
         };
-        let mut regex = spec("[xy]{430}[^xy]");
-        regex.regex = true;
-        regex.case = true;
+        // The largest counts the size limit lets through, of the two slowest
+        // shapes measured (a counted class, and one whose lazy DFA gives up).
+        let largest = |shape: fn(usize) -> String| {
+            (1..=40)
+                .rev()
+                .map(|k| {
+                    let mut s = spec(&shape(k * 50));
+                    s.regex = true;
+                    s.case = true;
+                    s
+                })
+                .find(|s| db.search(s, &AtomicBool::new(false), no_secret).is_ok())
+                .unwrap()
+        };
+        let regex = largest(|n| format!("[xy]{{{n}}}[^xy]"));
+        let thrash = largest(|n| format!("(x|y){{{n}}}z"));
+        eprintln!("worst patterns: {} and {}", regex.text, thrash.text);
         let like = spec(&format!("{}b", "a".repeat(MAX_SEARCH_TEXT - 1)));
         let note = format!(
             "Long cells were searched in their first {} KiB",
             SEARCH_CELL_SCAN >> 10
         );
-        for s in [regex, like] {
+        for s in [regex, thrash, like] {
             let start = Instant::now();
             let out = run(&db, &s);
             let took = start.elapsed();
@@ -1265,20 +1309,109 @@ mod tests {
             "(?-u)\\d{3}-\\d{4}",
             "https?://[^\\s\"']+",
             "(?-u)\\w{50}",
+            "\\w+@\\w+",
+            "\\d{3}-\\d{4}",
         ] {
             let mut s = spec(p);
             s.regex = true;
             let got = db.search(&s, &AtomicBool::new(false), no_secret);
             assert!(got.is_ok(), "{p}: {got:?}");
         }
-        // Unicode classes are too big under the limit; the message says how
-        // to make them ASCII-only.
-        let mut unicode = spec("\\w+@\\w+");
+        // Unicode classes, asked for with (?u), are large; past the limit
+        // the message names them.
+        let mut unicode = spec("(?u)\\w{100}");
         unicode.regex = true;
         let err = db
             .search(&unicode, &AtomicBool::new(false), no_secret)
             .unwrap_err();
-        assert!(err.to_string().contains("(?-u)"), "{err}");
+        assert!(err.to_string().contains("(?u)"), "{err}");
+    }
+
+    #[test]
+    fn ascii_classes_work_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a TEXT);
+             INSERT INTO t VALUES ('call 555-1234 now'), ('mail a.b@c.io'),
+               ('tab' || char(9) || 'here'), ('none');",
+        );
+        let db = Database::open(&path).unwrap();
+        for (pattern, found) in [
+            ("\\d{3}-\\d{4}", "555-1234"),
+            ("\\w+@\\w+", "b@c"),
+            ("tab\\sh", "tab\u{2409}h"),
+        ] {
+            let mut s = spec(pattern);
+            s.regex = true;
+            let out = run(&db, &s);
+            assert_eq!(out.hits.len(), 1, "{pattern}: {:?}", out.hits);
+            assert_eq!(marked(&out.hits[0]), found, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_literal_still_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a TEXT);
+             INSERT INTO t VALUES ('un café noir'), ('été 東京 2024'), ('kafe');",
+        );
+        let db = Database::open(&path).unwrap();
+        for (pattern, found) in [
+            ("café", "café"),
+            ("[éè]t[éè]", "été"),
+            ("東京 \\d+", "東京 2024"),
+            // `.` is one byte by default: the hit widens to the whole `é`.
+            ("caf.", "café"),
+            // (?u) makes `.` one character.
+            ("(?u)caf. n", "café n"),
+        ] {
+            let mut s = spec(pattern);
+            s.regex = true;
+            let out = run(&db, &s);
+            assert_eq!(out.hits.len(), 1, "{pattern}: {:?}", out.hits);
+            assert_eq!(marked(&out.hits[0]), found, "{pattern}");
+        }
+        // A large Unicode class asked for with (?u) is still held to the
+        // size limit.
+        let mut big = spec("(?u)caf\\w");
+        big.regex = true;
+        assert!(db.search(&big, &AtomicBool::new(false), no_secret).is_err());
+    }
+
+    #[test]
+    fn secret_window_fits_checker_limit() {
+        /// Like aemu-core's `has_secret`: reads only its first 4 096 bytes.
+        fn first_4k(text: &str) -> bool {
+            let mut end = text.len().min(4_096);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].contains("ghp_FAKETOKEN0123456789")
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "CREATE TABLE t(a TEXT);");
+        // A match of 20 000 characters after 5 000 of filler: the excerpt
+        // is its first 120 characters, with the token inside its edge.
+        let token = "ghp_FAKETOKEN0123456789"; // secret-scan:allow
+        let value = format!(
+            "{}x{}{token}{}z",
+            "y".repeat(5_000),
+            "a".repeat(90),
+            "a".repeat(20_000)
+        );
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("INSERT INTO t VALUES (?1)", [&value]).unwrap();
+        drop(conn);
+        let db = Database::open(&path).unwrap();
+        let mut s = spec("x[^z]*z");
+        s.regex = true;
+        let out = db.search(&s, &AtomicBool::new(false), first_4k).unwrap();
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].excerpt.chars().count(), EXCERPT_CHARS);
+        assert!(out.hits[0].secret);
     }
 
     #[test]
