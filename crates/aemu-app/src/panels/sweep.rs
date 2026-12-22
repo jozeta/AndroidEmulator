@@ -6,9 +6,10 @@
 //!
 //! The sheet lives in this window's memory only: nothing is logged or put
 //! in a workspace. "Save sheet…" writes it, when the user asks, into a new
-//! folder (never over anything): the PNGs and an `index.md`. Device text
-//! (a crash, a refusal's line) is plain text through `clean`, in the sheet
-//! and in the Markdown, which escapes it.
+//! owner-only folder (never over anything): the PNGs and an `index.md`.
+//! Device text (a crash, a refusal's line) is plain text through `clean`,
+//! in the sheet and in the Markdown, which escapes it; what looks secret is
+//! shown hidden until "Show secret text" and is always hidden on disk.
 
 use super::app_report::clean;
 use super::highlights::clock_now;
@@ -28,7 +29,9 @@ pub const THUMB_WIDTH: u32 = 360;
 /// The width a thumbnail is drawn at in the sheet.
 const CARD_WIDTH: f32 = 120.0;
 /// Shown with the consent and the sheet.
-pub const NOTE_SECRETS: &str = "Screenshots may show secrets that are on the screen. The sheet stays in this window's memory until you save or clear it.";
+pub const NOTE_SECRETS: &str = "Screenshots may show secrets that are on the screen, and crash or refusal text may hold them too (what looks secret is hidden until Show secret text, and a saved sheet keeps it hidden). The sheet stays in this window's memory until you save or clear it.";
+/// The switch that shows a row's device text as the device gave it.
+pub const SHOW_SECRET: &str = "Show secret text";
 /// Why the sweep can't start: nothing to sweep.
 pub const NO_ACTIVITIES: &str = "No exported activities match the filter.";
 /// Why Save sheet… is off while a sweep runs.
@@ -57,7 +60,28 @@ pub fn too_many(n: usize) -> String {
 pub struct SheetRow {
     pub name: String,
     pub result: SweepResult,
+    /// The result's device text with what looks secret hidden (the core's
+    /// redaction over the whole text, before any cut), when it has any.
+    pub hidden: Option<String>,
     pub png: Option<Vec<u8>>,
+}
+
+impl SheetRow {
+    /// The device text to show: as the device gave it only when `reveal`.
+    fn text(&self, reveal: bool) -> Option<&str> {
+        let raw = result_text(&self.result)?;
+        match (&self.hidden, reveal) {
+            (Some(h), false) => Some(h),
+            _ => Some(raw),
+        }
+    }
+
+    /// The device text a saved sheet writes: always with secrets hidden
+    /// (checked here again, should the core's form be missing).
+    fn saved_text(&self) -> Option<String> {
+        self.text(false)
+            .map(|t| aemu_core::redact_secrets(t).into_owned())
+    }
 }
 
 impl fmt::Debug for SheetRow {
@@ -65,6 +89,7 @@ impl fmt::Debug for SheetRow {
         f.debug_struct("SheetRow")
             .field("name_len", &self.name.len())
             .field("result", &self.result)
+            .field("hidden_len", &self.hidden.as_ref().map(String::len))
             .field("png_len", &self.png.as_ref().map(Vec::len))
             .finish()
     }
@@ -102,10 +127,38 @@ pub fn thumbnail_png(png: &[u8], width: u32) -> Option<Vec<u8>> {
 }
 
 /// Writes the sheet into the new folder `dir` (an error, and nothing
-/// written, when anything is there already): one PNG per row that has a
-/// thumbnail and `index.md`. Files are created new, never replaced.
+/// written, when anything is there already, a link included): one PNG per
+/// row that has a thumbnail and `index.md`, with device text only in its
+/// hidden form. The folder is owner-only (0700; on Windows a protected
+/// DACL for the current user) and so is every file (0600), each created
+/// new, never replaced. A save that fails part way removes the folder it
+/// made.
 pub fn save_sheet(dir: &Path, rows: &[SheetRow]) -> io::Result<()> {
+    write_sheet(dir, rows, write_new)
+}
+
+/// [`save_sheet`] with its file writer.
+fn write_sheet(
+    dir: &Path,
+    rows: &[SheetRow],
+    mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    // Made new here (never an existing folder or a link), then owner-only.
     std::fs::create_dir(dir)?;
+    let written =
+        aemu_core::ensure_owner_only_dir(dir).and_then(|()| fill_sheet(dir, rows, &mut write));
+    if written.is_err() {
+        // The folder is ours: made just now by this save.
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    written
+}
+
+fn fill_sheet(
+    dir: &Path,
+    rows: &[SheetRow],
+    write: &mut impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut md = String::from("# Exported activity sweep\n\n");
     md.push_str(&format!("{NOTE_SECRETS}\n\n"));
     md.push_str("| # | Activity | Result | Screenshot |\n|---|---|---|---|\n");
@@ -115,7 +168,7 @@ pub fn save_sheet(dir: &Path, rows: &[SheetRow]) -> io::Result<()> {
         let shot = match &row.png {
             Some(png) => {
                 let file = format!("{n:03}-{}.png", file_part(&row.name));
-                write_new(&dir.join(&file), png)?;
+                write(&dir.join(&file), png)?;
                 format!("![{n}]({file})")
             }
             None => "none".to_owned(),
@@ -125,14 +178,14 @@ pub fn save_sheet(dir: &Path, rows: &[SheetRow]) -> io::Result<()> {
             md_escape(&clean(&row.name, NAME_CHARS)),
             result_label(&row.result)
         ));
-        if let Some(text) = result_text(&row.result) {
+        if let Some(text) = row.saved_text() {
             details.push_str(&format!(
                 "\n## {n}. {}\n\n",
                 md_escape(&clean(&row.name, NAME_CHARS))
             ));
             // An indented block: shown as typed, and no line of it can end
             // the block.
-            for line in aemu_core::sanitize_text(text).lines() {
+            for line in aemu_core::sanitize_text(&text).lines() {
                 details.push_str("    ");
                 details.push_str(line);
                 details.push('\n');
@@ -143,14 +196,12 @@ pub fn save_sheet(dir: &Path, rows: &[SheetRow]) -> io::Result<()> {
         md.push_str("\n# Details\n");
         md.push_str(&details);
     }
-    write_new(&dir.join("index.md"), md.as_bytes())
+    write(&dir.join("index.md"), md.as_bytes())
 }
 
+/// A new owner-only file (an existing file or link is an error).
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut f = aemu_core::create_owner_only_file(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -234,6 +285,8 @@ pub struct SweepPane {
     textures: Vec<Option<TextureHandle>>,
     /// What the last save said.
     saved: Option<String>,
+    /// "Show secret text" (off at first, never saved).
+    pub reveal: bool,
 }
 
 impl fmt::Debug for SweepPane {
@@ -254,6 +307,7 @@ impl SweepPane {
             rows: Vec::new(),
             textures: Vec::new(),
             saved: None,
+            reveal: false,
         }
     }
 
@@ -277,13 +331,22 @@ impl SweepPane {
     pub fn update(&mut self, update: SweepUpdate) {
         match update {
             SweepUpdate::Row {
-                name, result, png, ..
+                name,
+                result,
+                hidden,
+                png,
+                ..
             } => {
                 if !self.running() {
                     return;
                 }
                 let png = png.and_then(|p| thumbnail_png(&p, THUMB_WIDTH));
-                self.rows.push(SheetRow { name, result, png });
+                self.rows.push(SheetRow {
+                    name,
+                    result,
+                    hidden,
+                    png,
+                });
                 self.textures.push(None);
             }
             SweepUpdate::Done { stopped } => {
@@ -452,6 +515,9 @@ pub fn show_sweep(
     if let Some(saved) = &pane.saved {
         small_note(ui, saved);
     }
+    if pane.rows.iter().any(|r| r.hidden.is_some()) {
+        ui.checkbox(&mut pane.reveal, SHOW_SECRET);
+    }
     sheet(ui, pane);
 }
 
@@ -470,7 +536,13 @@ fn summary(rows: &[SheetRow]) -> String {
 /// The contact sheet: a card per row (thumbnail, name, result and its
 /// device text), wrapped to the width.
 fn sheet(ui: &mut Ui, pane: &mut SweepPane) {
-    let SweepPane { rows, textures, .. } = pane;
+    let SweepPane {
+        rows,
+        textures,
+        reveal,
+        ..
+    } = pane;
+    let reveal = *reveal;
     ui.horizontal_wrapped(|ui| {
         for (i, row) in rows.iter().enumerate() {
             ui.allocate_ui(vec2(CARD_WIDTH + 12.0, 0.0), |ui| {
@@ -484,7 +556,7 @@ fn sheet(ui: &mut Ui, pane: &mut SweepPane) {
                     ui.label(clean(short, NAME_CHARS));
                     small_note(ui, &clean(&row.name, NAME_CHARS));
                     ui.label(result_label(&row.result));
-                    if let Some(text) = result_text(&row.result) {
+                    if let Some(text) = row.text(reveal) {
                         small_note(ui, &clean(text, DETAIL_CHARS));
                     }
                 });
@@ -575,6 +647,7 @@ mod tests {
             index: 0,
             name: format!("{PKG}.A0"),
             result: SweepResult::Shown,
+            hidden: None,
             png: Some(png(1080, 1920)),
         });
         let kept = pane.rows()[0].png.as_ref().unwrap();
@@ -588,6 +661,7 @@ mod tests {
             SheetRow {
                 name: format!("{PKG}.Main"),
                 result: SweepResult::Shown,
+                hidden: None,
                 png: Some(png(36, 80)),
             },
             SheetRow {
@@ -595,11 +669,13 @@ mod tests {
                 result: SweepResult::Crashed(
                     "FATAL EXCEPTION: main\n    ```\n# not a heading\u{202e}".into(),
                 ),
+                hidden: None,
                 png: None,
             },
             SheetRow {
                 name: format!("{PKG}.Locked"),
                 result: SweepResult::Refused("Error: <b>denied</b>".into()),
+                hidden: None,
                 png: Some(png(10, 10)),
             },
         ];
@@ -638,6 +714,127 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
     }
 
+    /// The sheet's folder is 0700 and its files 0600 (owner-only), made new.
+    #[cfg(unix)]
+    #[test]
+    fn saved_sheet_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sheet");
+        let rows = vec![SheetRow {
+            name: format!("{PKG}.Main"),
+            result: SweepResult::Shown,
+            hidden: None,
+            png: Some(png(8, 8)),
+        }];
+        save_sheet(&dir, &rows).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join("index.md")), 0o600);
+        assert_eq!(mode(&dir.join("001-Main.png")), 0o600);
+        // A link in its place is never followed or written through.
+        let target = tmp.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(save_sheet(&link, &rows).is_err());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// A save that fails part way removes the folder it made.
+    #[test]
+    fn failed_save_removes_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sheet");
+        let rows = vec![
+            SheetRow {
+                name: format!("{PKG}.A"),
+                result: SweepResult::Shown,
+                hidden: None,
+                png: Some(png(8, 8)),
+            },
+            SheetRow {
+                name: format!("{PKG}.B"),
+                result: SweepResult::Shown,
+                hidden: None,
+                png: Some(png(8, 8)),
+            },
+        ];
+        let mut calls = 0;
+        let err = write_sheet(&dir, &rows, |path, bytes| {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::other("disk full"));
+            }
+            write_new(path, bytes)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert!(!dir.exists());
+        // A refusal because the name is taken removes nothing.
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("mine"), b"x").unwrap();
+        assert!(save_sheet(&dir, &rows).is_err());
+        assert_eq!(std::fs::read(dir.join("mine")).unwrap(), b"x");
+    }
+
+    /// Secret-looking crash text shows masked until "Show secret text"
+    /// (per pane, off at first), and a saved sheet holds only the masked
+    /// form.
+    #[test]
+    fn secret_text_hidden_until_shown_and_never_saved() {
+        const GHP: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
+        let ctx = egui::Context::default();
+        let mut pane = SweepPane::new(PKG);
+        let list = activities(1);
+        let mut out = vec![];
+        pane.start(DEV, list.clone(), &mut out);
+        let raw = format!("java.lang.IllegalStateException: token={GHP}");
+        let hidden = aemu_core::redact_secrets(&raw).into_owned();
+        assert!(!hidden.contains("ghp_"));
+        pane.update(SweepUpdate::Row {
+            index: 0,
+            name: list[0].clone(),
+            result: SweepResult::Crashed(raw.clone()),
+            hidden: Some(hidden.clone()),
+            png: None,
+        });
+        pane.update(SweepUpdate::Done { stopped: false });
+        let shown = |pane: &mut SweepPane, out: &mut Vec<Command>| {
+            texts(&ctx, |ui| show_sweep(ui, pane, &list, Some(DEV), out)).join("\n")
+        };
+        let t = shown(&mut pane, &mut out);
+        assert!(!t.contains("ghp_"), "{t}");
+        assert!(t.contains("IllegalStateException"), "{t}");
+        assert!(t.contains(SHOW_SECRET), "{t}");
+        click(&ctx, SHOW_SECRET, |ui| {
+            show_sweep(ui, &mut pane, &list, Some(DEV), &mut out)
+        });
+        let t = shown(&mut pane, &mut out);
+        assert!(t.contains("ghp_abcdefghij"), "{t}");
+        // A new pane starts hidden again.
+        assert!(!SweepPane::new(PKG).reveal);
+        // The saved sheet has the masked form only, even while shown.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sheet");
+        save_sheet(&dir, pane.rows()).unwrap();
+        let md = std::fs::read_to_string(dir.join("index.md")).unwrap();
+        assert!(!md.contains("ghp_"), "{md}");
+        assert!(md.contains("IllegalStateException"), "{md}");
+        // A row whose core form missed nothing is still checked here.
+        let dir2 = tmp.path().join("sheet2");
+        let rows = vec![SheetRow {
+            name: "a.B".into(),
+            result: SweepResult::Refused(raw.clone()),
+            hidden: None,
+            png: None,
+        }];
+        save_sheet(&dir2, &rows).unwrap();
+        let md = std::fs::read_to_string(dir2.join("index.md")).unwrap();
+        assert!(!md.contains("ghp_"), "{md}");
+        assert!(NOTE_SECRETS.contains("crash"), "{NOTE_SECRETS}");
+    }
+
     #[test]
     fn note_screenshots_may_show_secrets() {
         let ctx = egui::Context::default();
@@ -668,6 +865,7 @@ mod tests {
             index: 0,
             name: list[0].clone(),
             result: SweepResult::Crashed("boom\u{1b}[31m".into()),
+            hidden: None,
             png: Some(png(720, 1280)),
         });
         out.clear();
@@ -748,6 +946,7 @@ mod tests {
         let row = SheetRow {
             name: "com.secret.Activity".into(),
             result: SweepResult::Crashed("token=abc".into()),
+            hidden: None,
             png: Some(vec![1, 2, 3]),
         };
         let s = format!("{row:?}");
@@ -761,6 +960,7 @@ mod tests {
             index: 0,
             name: "x".into(),
             result: SweepResult::Shown,
+            hidden: None,
             png: None,
         });
         assert!(pane.rows().is_empty());

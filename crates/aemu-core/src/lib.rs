@@ -134,7 +134,7 @@ pub use aemu_frida::{
 /// The Flutter TLS part's proxy note and the releases its patterns were
 /// checked on (F15, from `aemu-frida`).
 pub use aemu_frida::{NOTE_FLUTTER_PROXY, checked_range as flutter_checked_range};
-pub use aemu_platform::{AccelStatus, AppPaths};
+pub use aemu_platform::{AccelStatus, AppPaths, create_owner_only_file, ensure_owner_only_dir};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;
 /// The URL as the HAR "Export without credentials" writes it (for reports).

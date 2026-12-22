@@ -978,6 +978,7 @@ mod tests {
             index: 0,
             name: "com.example.notes.Main".into(),
             result: SweepResult::Shown,
+            hidden: None,
             png: None,
         });
         assert_eq!(v.detail.as_ref().unwrap().report.sweep.rows().len(), 1);

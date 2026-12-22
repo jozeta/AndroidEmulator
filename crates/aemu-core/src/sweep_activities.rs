@@ -36,6 +36,7 @@ use tokio::task::AbortHandle;
 
 use crate::launcher::{LAUNCH_TIMEOUT, LaunchAction, LaunchSpec, launch_argv};
 use crate::logevents::{CrashGroup, LineKind, crash_groups, is_package_process, started_pids};
+use crate::secrets::redact_secrets;
 use crate::state::{SharedCore, uerr};
 use crate::timeline::{DeviceClock, log_time_of};
 use crate::tools::{ToolUpdate, emit};
@@ -133,6 +134,10 @@ pub enum SweepUpdate {
         index: usize,
         name: String,
         result: SweepResult,
+        /// The result's device text with what looks like a secret hidden
+        /// (redacted before any cut), when it has any: shown until "Show
+        /// secret text", and the only form a saved sheet writes.
+        hidden: Option<String>,
         png: Option<Vec<u8>>,
     },
     /// The sweep ended: `stopped` when Stop, the device's stop, the window's
@@ -147,12 +152,14 @@ impl fmt::Debug for SweepUpdate {
                 index,
                 name,
                 result,
+                hidden,
                 png,
             } => f
                 .debug_struct("Row")
                 .field("index", index)
                 .field("name_len", &name.len())
                 .field("result", result)
+                .field("hidden_len", &hidden.as_ref().map(String::len))
                 .field("png_len", &png.as_ref().map(Vec::len))
                 .finish(),
             SweepUpdate::Done { stopped } => {
@@ -176,11 +183,28 @@ pub fn sweep_consent(n: usize, package: &str) -> String {
 /// `Process:` line names another process or pid isn't this launch's.
 /// `None` when there is none.
 pub fn crash_in(lines: &[LogLine], package: &str, pid: u32) -> Option<String> {
+    crash_full(lines, package, pid).map(|t| cut_crash(&t))
+}
+
+/// [`crash_in`] before its byte cut (at most [`CRASH_LINES`] lines), so
+/// secrets can be hidden in the whole text before it is cut.
+fn crash_full(lines: &[LogLine], package: &str, pid: u32) -> Option<String> {
     crash_groups(lines)
         .into_iter()
         .filter(|g| g.pid == pid)
         .find(|g| names_this_launch(lines, g, package, pid))
         .map(|g| crash_text(lines, &g))
+}
+
+/// A row's device text, cut by `cut`, and its form with secrets hidden:
+/// redacted over the whole text first, then cut, so a cut never keeps part
+/// of a secret. `None` when nothing looks secret.
+fn with_hidden(full: &str, cut: impl Fn(&str) -> String) -> (String, Option<String>) {
+    let hidden = match redact_secrets(full) {
+        std::borrow::Cow::Owned(r) => Some(cut(&r)),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    (cut(full), hidden)
 }
 
 /// A Java crash names its process in a `Process: <name>, PID: <pid>` line;
@@ -203,30 +227,37 @@ fn names_this_launch(lines: &[LogLine], g: &CrashGroup, package: &str, pid: u32)
     }
 }
 
-/// The group's lines as plain text, at most [`CRASH_LINES`] lines and
+/// The group's lines as plain text, at most [`CRASH_LINES`] lines (each
+/// already capped by the log parser); the caller cuts it to
 /// [`CRASH_TEXT`] bytes.
 fn crash_text(lines: &[LogLine], g: &CrashGroup) -> String {
-    let mut text = String::new();
-    for line in g
-        .lines
+    g.lines
         .iter()
         .filter_map(|&i| lines.get(i))
         .take(CRASH_LINES)
-    {
-        let plain = sanitize_line(&line.message, false);
-        let sep = usize::from(!text.is_empty());
-        if text.len() + sep + plain.len() > CRASH_TEXT {
-            if text.is_empty() {
-                text = cut_chars(&plain, CRASH_TEXT);
+        .map(|l| sanitize_line(&l.message, false))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The whole lines of `text` that fit in [`CRASH_TEXT`] bytes (the first
+/// one cut when it alone is longer).
+fn cut_crash(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + line.len() > CRASH_TEXT {
+            if out.is_empty() {
+                out = cut_chars(line, CRASH_TEXT);
             }
             break;
         }
         if sep == 1 {
-            text.push('\n');
+            out.push('\n');
         }
-        text.push_str(&plain);
+        out.push_str(line);
     }
-    text
+    out
 }
 
 /// `s` cut to at most `max` bytes, at a character boundary.
@@ -287,11 +318,12 @@ pub(crate) async fn run_sweep<D: SweepDevice>(
     mut send: impl FnMut(SweepUpdate) -> bool,
 ) {
     for (index, name) in plan.activities.iter().enumerate() {
-        let (result, png) = sweep_one(dev, plan, name).await;
+        let (result, hidden, png) = sweep_one(dev, plan, name).await;
         let row = SweepUpdate::Row {
             index,
             name: name.clone(),
             result,
+            hidden,
             png,
         };
         if !send(row) {
@@ -301,16 +333,23 @@ pub(crate) async fn run_sweep<D: SweepDevice>(
     dev.force_stop(&plan.package).await;
 }
 
+/// One activity's result, its device text with secrets hidden (if any)
+/// and its screenshot.
+type Swept = (SweepResult, Option<String>, Option<Vec<u8>>);
+
+/// A refusal of `line` (device text, whole): cut, with its hidden form.
+fn refused_row(line: &str) -> Swept {
+    let (text, hidden) = with_hidden(line, cut_line);
+    (SweepResult::Refused(text), hidden, None)
+}
+
 /// One activity: stop, launch, settle, screenshot, crash read.
-async fn sweep_one<D: SweepDevice>(
-    dev: &D,
-    plan: &Plan,
-    activity: &str,
-) -> (SweepResult, Option<Vec<u8>>) {
+async fn sweep_one<D: SweepDevice>(dev: &D, plan: &Plan, activity: &str) -> Swept {
     let spec = start_spec(&plan.package, activity);
     let argv = match launch_argv(&spec, &plan.report, plan.as_shell_user) {
         Ok(argv) => argv,
-        Err(e) => return (SweepResult::Refused(e.text()), None),
+        // Our own text: nothing to hide.
+        Err(e) => return (SweepResult::Refused(e.text()), None, None),
     };
     dev.force_stop(&plan.package).await;
     let since = dev.log_time_now();
@@ -322,7 +361,7 @@ async fn sweep_one<D: SweepDevice>(
             timed_out: true, ..
         }) => true,
         Ok(Launched::NotStarted { why, .. }) => {
-            return (SweepResult::Refused(one_line(&why)), None);
+            return refused_row(&first_line(&why));
         }
         Ok(Launched::Ran {
             output,
@@ -330,7 +369,7 @@ async fn sweep_one<D: SweepDevice>(
             timed_out,
         }) => {
             if !timed_out && let Some(line) = refusal_line(&output, exit) {
-                return (SweepResult::Refused(line), None);
+                return refused_row(&line);
             }
             timed_out
         }
@@ -342,18 +381,21 @@ async fn sweep_one<D: SweepDevice>(
     let lines = dev.log_lines(&since).await;
     let crash = started_pids(&lines, dev.system_pid(), &plan.package)
         .into_iter()
-        .find_map(|pid| crash_in(&lines, &plan.package, pid));
-    let result = match (crash, timed_out) {
-        (Some(text), _) => SweepResult::Crashed(text),
-        (None, true) => SweepResult::Timeout,
-        (None, false) => SweepResult::Shown,
-    };
-    (result, png)
+        .find_map(|pid| crash_full(&lines, &plan.package, pid));
+    match (crash, timed_out) {
+        (Some(full), _) => {
+            let (text, hidden) = with_hidden(&full, cut_crash);
+            (SweepResult::Crashed(text), hidden, png)
+        }
+        (None, true) => (SweepResult::Timeout, None, png),
+        (None, false) => (SweepResult::Shown, None, png),
+    }
 }
 
 /// The line of `am start`'s output that says why it refused, if it did:
 /// a permission denial first, then an `Error` line, then an exception; on
-/// a failing exit with none of those, its last line.
+/// a failing exit with none of those, its last line. Plain and whole (the
+/// caller cuts it).
 fn refusal_line(output: &str, exit: Option<i32>) -> Option<String> {
     let lines: Vec<&str> = output
         .lines()
@@ -370,27 +412,30 @@ fn refusal_line(output: &str, exit: Option<i32>) -> Option<String> {
                 .find(|l| l.contains("Exception") && !l.starts_with("at "))
         });
     if let Some(line) = pick {
-        return Some(one_line(line));
+        return Some(first_line(line));
     }
     match exit {
         Some(code) if code != 0 => Some(
             lines
                 .last()
-                .map(|l| one_line(l))
+                .map(|l| first_line(l))
                 .unwrap_or_else(|| format!("am ended with exit code {code}.")),
         ),
         _ => None,
     }
 }
 
-/// Device or our text as one plain line, cut to [`REFUSAL_LINE`]
-/// characters.
-fn one_line(text: &str) -> String {
+/// The first non-empty line of device or our text, plain and whole.
+fn first_line(text: &str) -> String {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty());
-    let plain = sanitize_line(first.unwrap_or_default(), false);
-    match plain.char_indices().nth(REFUSAL_LINE) {
-        Some((i, _)) => plain.get(..i).unwrap_or_default().to_owned(),
-        None => plain,
+    sanitize_line(first.unwrap_or_default(), false)
+}
+
+/// A refusal's line cut to [`REFUSAL_LINE`] characters.
+fn cut_line(line: &str) -> String {
+    match line.char_indices().nth(REFUSAL_LINE) {
+        Some((i, _)) => line.get(..i).unwrap_or_default().to_owned(),
+        None => line.to_owned(),
     }
 }
 
@@ -1102,6 +1147,7 @@ mod tests {
                 name,
                 result,
                 png,
+                ..
             } = u
             else {
                 panic!("{u:?}")
@@ -1458,5 +1504,74 @@ mod tests {
         assert_eq!(r, "Refused(8 bytes)");
         let c = format!("{:?}", start_cmd(&[MAIN, LINK]));
         assert!(!c.contains("example") && c.contains("activities: 2"), "{c}");
+    }
+
+    /// Secret-looking device text gets a hidden form, redacted over the
+    /// whole text before the cut (so a cut never keeps part of a secret);
+    /// the raw form stays for "Show secret text".
+    #[tokio::test]
+    async fn secret_text_hidden_before_any_cut() {
+        const GHP: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
+        let pid = 4242;
+        let crash = format!(
+            "12-15 10:23:45.678  {SYS}  1851 I ActivityManager: Start proc {pid}:{PKG}/u0a190 for next-top-activity {{{PKG}/{MAIN}}}\n\
+             12-15 10:23:46.120  {pid}  {pid} E AndroidRuntime: FATAL EXCEPTION: main\n\
+             12-15 10:23:46.121  {pid}  {pid} E AndroidRuntime: Process: {PKG}, PID: {pid}\n\
+             12-15 10:23:46.122  {pid}  {pid} E AndroidRuntime: java.lang.IllegalStateException: token={GHP}\n"
+        );
+        // The token starts 8 characters before the line's 512-character cut.
+        let straddle = format!("Error: {} {GHP}", "x".repeat(REFUSAL_LINE - 16));
+        let dev = FakeDevice {
+            logs: Mutex::new(vec![crash]),
+            launches: Mutex::new(vec![
+                ok_launch(),
+                Launched::Ran {
+                    output: straddle,
+                    exit: Some(1),
+                    timed_out: false,
+                },
+                Launched::NotStarted {
+                    why: format!("su: Authorization: Bearer {GHP}"),
+                    timed_out: false,
+                },
+            ]),
+            system_pid: Some(SYS),
+            ..FakeDevice::default()
+        };
+        let ups = collect(&dev, &plan(&[MAIN, LINK, MAIN, LINK])).await;
+        let rows: Vec<(SweepResult, Option<String>)> = ups
+            .iter()
+            .filter_map(|u| match u {
+                SweepUpdate::Row { result, hidden, .. } => Some((result.clone(), hidden.clone())),
+                SweepUpdate::Done { .. } => None,
+            })
+            .collect();
+        // A crash: raw keeps the token, the hidden form masks it.
+        let (SweepResult::Crashed(raw), Some(hidden)) = &rows[0] else {
+            panic!("{rows:?}")
+        };
+        assert!(raw.contains(GHP));
+        assert!(!hidden.contains("ghp_"), "{hidden}");
+        assert!(hidden.contains("IllegalStateException"));
+        // A refusal cut through the token: the raw cut keeps its start, the
+        // hidden form (redacted first) keeps none of it.
+        let (SweepResult::Refused(raw), Some(hidden)) = &rows[1] else {
+            panic!("{rows:?}")
+        };
+        assert!(raw.ends_with("ghp_abcd"), "{raw}");
+        assert!(
+            !hidden.contains("ghp_") && !hidden.contains("abcd"),
+            "{hidden}"
+        );
+        assert!(hidden.chars().count() <= REFUSAL_LINE);
+        // A launch that never started.
+        let (SweepResult::Refused(_), Some(hidden)) = &rows[2] else {
+            panic!("{rows:?}")
+        };
+        assert!(!hidden.contains("ghp_"), "{hidden}");
+        // Nothing secret: no hidden form.
+        assert_eq!(rows[3], (SweepResult::Shown, None));
+        // Debug never shows the text.
+        assert!(ups.iter().all(|u| !format!("{u:?}").contains("ghp_")));
     }
 }
