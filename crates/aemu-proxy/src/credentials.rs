@@ -139,18 +139,20 @@ pub fn redacted_path(path: &str, is_secret: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// [`redacted_path`] that also masks the values of query pairs whose
-/// (decoded, lower-case, `-` read as `_`) name `also` flags. The export
-/// uses [`redacted_path`]; the AI connection passes its wider name list.
+/// (decoded, case kept) name `also` flags, and every query value and
+/// fragment (raw, as sent) that `also_value` flags. The export uses
+/// [`redacted_path`]; the AI connection passes its wider checks.
 pub fn redacted_path_with(
     path: &str,
     is_secret: &dyn Fn(&str) -> bool,
     also: &dyn Fn(&str) -> bool,
+    also_value: &dyn Fn(&str) -> bool,
 ) -> String {
     Redactor {
         mode: CredentialMode::Redact,
         is_secret,
     }
-    .path_with(path, also)
+    .path_with(path, also, also_value)
 }
 
 /// A host as [`redacted_url`] writes it: without user info before `@`
@@ -170,6 +172,7 @@ pub fn redacted_header_value(
     h: &Header,
     is_secret: &dyn Fn(&str) -> bool,
     also: &dyn Fn(&str) -> bool,
+    also_value: &dyn Fn(&str) -> bool,
 ) -> String {
     let r = Redactor {
         mode: CredentialMode::Redact,
@@ -180,10 +183,10 @@ pub fn redacted_header_value(
         return value;
     }
     if is_one_url(&value) {
-        return redact_urls(&r, &value, also).unwrap_or(value);
+        return redact_urls(&r, &value, also, also_value).unwrap_or(value);
     }
-    let masked = r.path_with(&value, also);
-    redact_urls(&r, &masked, also).unwrap_or(masked)
+    let masked = r.path_with(&value, also, also_value);
+    redact_urls(&r, &masked, also, also_value).unwrap_or(masked)
 }
 
 /// Whether `value` is one absolute URL: `scheme://…` or `//…`, with no
@@ -215,7 +218,7 @@ pub fn redacted_form_body(
         is_secret,
     };
     text.split('&')
-        .map(|pair| r.pair_text(pair, also))
+        .map(|pair| r.pair_text(pair, also, &|_| false))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -226,7 +229,12 @@ pub fn redacted_form_body(
 /// [`Redactor::path_with`] masks them (URLs inside those too). A URL ends
 /// at whitespace, and at a quote or `>` only when that quote or `<` opened
 /// it. `None` when there is no URL.
-fn redact_urls(r: &Redactor<'_>, text: &str, also: &dyn Fn(&str) -> bool) -> Option<String> {
+fn redact_urls(
+    r: &Redactor<'_>,
+    text: &str,
+    also: &dyn Fn(&str) -> bool,
+    also_value: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut search = 0;
@@ -271,8 +279,8 @@ fn redact_urls(r: &Redactor<'_>, text: &str, also: &dyn Fn(&str) -> bool) -> Opt
         let auth_end = url.find(['/', '?', '#']).unwrap_or(url.len());
         let authority = url.get(..auth_end).unwrap_or_default();
         let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        let rest = r.path_with(url.get(auth_end..).unwrap_or_default(), also);
-        let rest = redact_urls(r, &rest, also).unwrap_or(rest);
+        let rest = r.path_with(url.get(auth_end..).unwrap_or_default(), also, also_value);
+        let rest = redact_urls(r, &rest, also, also_value).unwrap_or(rest);
         out.push_str(text.get(copied..body).unwrap_or_default());
         out.push_str(host);
         out.push_str(&rest);
@@ -499,22 +507,29 @@ impl Redactor<'_> {
 
     /// A path with its query and fragment as [`url`](Self::url) writes it.
     fn path(&self, path: &str) -> String {
-        self.path_with(path, &|_| false)
+        self.path_with(path, &|_| false, &|_| false)
     }
 
     /// One `name=value` pair (or bare name) of a query or form as Redact
     /// mode writes it, the value also masked when `also` flags the decoded
-    /// name. The name keeps its case and separators (`newPassword`,
-    /// `otp-code`): `also` judges them itself.
-    fn pair_text(&self, pair: &str, also: &dyn Fn(&str) -> bool) -> String {
+    /// name or `also_value` the raw value. The name keeps its case and
+    /// separators (`newPassword`, `otp-code`): `also` judges them itself.
+    fn pair_text(
+        &self,
+        pair: &str,
+        also: &dyn Fn(&str) -> bool,
+        also_value: &dyn Fn(&str) -> bool,
+    ) -> String {
         let (n, v) = match pair.split_once('=') {
             Some((n, v)) => (n, Some(v)),
             None => (pair, None),
         };
         let (mask_name, mask_value) = self.pair_mask(n, v);
         let named = || also(&percent_decode(n, true));
-        let mask_value =
-            mask_value || (self.redacting() && v.is_some_and(|v| !v.is_empty()) && named());
+        let mask_value = mask_value
+            || (self.redacting()
+                && v.is_some_and(|v| !v.is_empty())
+                && (named() || v.is_some_and(also_value)));
         match ((mask_name, mask_value), v) {
             ((true, _), Some(_)) => format!("{REDACTED}={REDACTED}"),
             ((true, _), None) => REDACTED.to_owned(),
@@ -524,8 +539,14 @@ impl Redactor<'_> {
     }
 
     /// [`path`](Self::path) with the values of query pairs whose name
-    /// `also` flags masked too.
-    fn path_with(&self, path: &str, also: &dyn Fn(&str) -> bool) -> String {
+    /// `also` flags masked too, and every query value and fragment that
+    /// `also_value` flags.
+    fn path_with(
+        &self,
+        path: &str,
+        also: &dyn Fn(&str) -> bool,
+        also_value: &dyn Fn(&str) -> bool,
+    ) -> String {
         if !self.redacting() {
             return path.to_owned();
         }
@@ -542,13 +563,17 @@ impl Redactor<'_> {
             out.push('?');
             let pairs: Vec<String> = q
                 .split('&')
-                .map(|pair| self.pair_text(pair, also))
+                .map(|pair| self.pair_text(pair, also, also_value))
                 .collect();
             out.push_str(&pairs.join("&"));
         }
         if let Some(f) = fragment {
             out.push('#');
-            out.push_str(&mask(f));
+            if also_value(f) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(&mask(f));
+            }
         }
         out
     }
@@ -739,15 +764,20 @@ pub(crate) mod tests {
             value: value.as_bytes().to_vec(),
         };
         assert_eq!(
-            redacted_header_value(&h("Location", "/next?sid=opaque&x=1"), &never, &never),
+            redacted_header_value(
+                &h("Location", "/next?sid=opaque&x=1"),
+                &never,
+                &never,
+                &never
+            ),
             "/next?sid=[redacted]&x=1"
         );
         assert_eq!(
-            redacted_header_value(&h("Authorization", "Bearer x"), &never, &never),
+            redacted_header_value(&h("Authorization", "Bearer x"), &never, &never, &never),
             REDACTED
         );
         assert_eq!(
-            redacted_header_value(&h("Accept", "text/html"), &never, &never),
+            redacted_header_value(&h("Accept", "text/html"), &never, &never, &never),
             "text/html"
         );
     }
@@ -776,7 +806,7 @@ pub(crate) mod tests {
             ("/relative/path", "/relative/path"),
         ] {
             assert_eq!(
-                redacted_header_value(&h(value), &never, &never),
+                redacted_header_value(&h(value), &never, &never, &never),
                 want,
                 "{value}"
             );
@@ -789,7 +819,7 @@ pub(crate) mod tests {
         // Not one URL: the whole value is masked as a path first, so the
         // query value takes the rest of the value with it.
         assert_eq!(
-            redacted_header_value(&link, &never, &never),
+            redacted_header_value(&link, &never, &never, &never),
             "<https://api.example.com/n?token=[redacted]"
         );
         // Masking between and around URLs (fix round 2, I1).
@@ -811,7 +841,7 @@ pub(crate) mod tests {
             ("'https://u:p@h/a' and more", "'https://h/a' and more"),
         ] {
             assert_eq!(
-                redacted_header_value(&h(value), &never, &never),
+                redacted_header_value(&h(value), &never, &never, &never),
                 want,
                 "{value}"
             );
@@ -819,11 +849,11 @@ pub(crate) mod tests {
         // Extra names (MCP's): masked in paths and header URLs alike.
         let also = |name: &str| name == "code" || name == "pin";
         assert_eq!(
-            redacted_path_with("/cb?code=c1&pin=1&q=2", &never, &also),
+            redacted_path_with("/cb?code=c1&pin=1&q=2", &never, &also, &never),
             "/cb?code=[redacted]&pin=[redacted]&q=2"
         );
         assert_eq!(
-            redacted_header_value(&h("https://h/cb?code=c1&x=1"), &never, &also),
+            redacted_header_value(&h("https://h/cb?code=c1&x=1"), &never, &also, &never),
             "https://h/cb?code=[redacted]&x=1"
         );
         assert_eq!(
@@ -831,10 +861,26 @@ pub(crate) mod tests {
             "/cb?code=c1",
             "the export's masking is unchanged"
         );
+        // A value check (MCP's): query values and fragments it flags.
+        let value = |v: &str| v.contains("%3D");
+        assert_eq!(
+            redacted_path_with("/cb?next=%2Fx%3Fp%3Dy&q=2#a%3Db", &never, &never, &value),
+            "/cb?next=[redacted]&q=2#[redacted]"
+        );
+        assert_eq!(
+            redacted_header_value(&h("https://h/cb?next=a%3Db&x=1"), &never, &never, &value),
+            "https://h/cb?next=[redacted]&x=1"
+        );
+        assert_eq!(
+            redacted_path("/cb?next=a%3Db", &never),
+            "/cb?next=a%3Db",
+            "the export's masking is unchanged"
+        );
         // A URL inside another's query loses its user info too.
         assert_eq!(
             redacted_header_value(
                 &h("https://a.example/x?next=https://u:p@b.example/"),
+                &never,
                 &never,
                 &never
             ),
@@ -854,7 +900,7 @@ pub(crate) mod tests {
             "https://u:p@",
             "//@//@//@",
         ] {
-            let _ = redacted_header_value(&h(odd), &never, &never);
+            let _ = redacted_header_value(&h(odd), &never, &never, &never);
         }
     }
 

@@ -1170,7 +1170,12 @@ fn shown_summary(s: &FlowSummary) -> FlowSummary {
         method: clean(&s.method),
         scheme: clean(&s.scheme),
         host: clean(crate::strip_user_info(&s.host)),
-        path: clean(&crate::redacted_path_with(&s.path, &flagged, &secret_field)),
+        path: clean(&crate::redacted_path_with(
+            &s.path,
+            &flagged,
+            &secret_field,
+            &holds_a_secret_name,
+        )),
         package: s.package.as_deref().map(clean),
         content_type: s.content_type.as_deref().map(clean),
         state: match &s.state {
@@ -1245,7 +1250,7 @@ fn traffic_flows(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError
 fn head_text(first: &str, headers: &[Header]) -> String {
     let mut out = String::from(first);
     for h in headers {
-        let value = crate::redacted_header_value(h, &flagged, &secret_field);
+        let value = crate::redacted_header_value(h, &flagged, &secret_field, &holds_a_secret_name);
         out.push('\n');
         out.push_str(&h.name);
         out.push_str(": ");
@@ -1328,8 +1333,8 @@ const CODE_PREFIXES: &[&str] = &[
     "activation",
 ];
 
-/// How many parts of a name [`secret_field`] judges; a longer name is
-/// judged by its first ones.
+/// How many parts of a name [`secret_field`] judges; a name with more is
+/// secret (fail closed, fix round 5).
 const MAX_NAME_PARTS: usize = 64;
 
 /// `name` split into lower-case parts: at every character that isn't a
@@ -1337,14 +1342,15 @@ const MAX_NAME_PARTS: usize = 64;
 /// case letter that follows a lower case one or a digit (`newPassword`),
 /// before the last upper case letter of a run when a lower case one
 /// follows (`OTPCode`), and between letters and digits (`password2`).
-fn name_parts(name: &str) -> Vec<String> {
+/// At most [`MAX_NAME_PARTS`] parts, and whether the name had more.
+fn name_parts(name: &str) -> (Vec<String>, bool) {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut chars = name.chars().peekable();
     let mut prev: Option<char> = None;
     while let Some(c) = chars.next() {
         if parts.len() >= MAX_NAME_PARTS {
-            return parts;
+            return (parts, true);
         }
         if !c.is_alphanumeric() {
             if !cur.is_empty() {
@@ -1365,40 +1371,96 @@ fn name_parts(name: &str) -> Vec<String> {
         cur.extend(c.to_lowercase());
         prev = Some(c);
     }
-    if !cur.is_empty() && parts.len() < MAX_NAME_PARTS {
-        parts.push(cur);
+    if cur.is_empty() {
+        return (parts, false);
     }
-    parts
+    if parts.len() >= MAX_NAME_PARTS {
+        return (parts, true);
+    }
+    parts.push(cur);
+    (parts, false)
+}
+
+/// A part without one trailing `s` (`codes` → `code`), for plurals.
+fn singular(part: &str) -> &str {
+    match part.strip_suffix('s') {
+        Some(stem) if !stem.is_empty() => stem,
+        _ => part,
+    }
+}
+
+/// Parents whose `.code`, `[code]` member is a status, not a secret.
+const BENIGN_CODE_PARENTS: &[&str] = &["error", "status", "response", "result", "err"];
+
+/// Whether a `[`, `]` or `.` delimited segment of `name` is `code` (or
+/// `codes`) under a parent that isn't one of [`BENIGN_CODE_PARENTS`]:
+/// `data[code]`, `oauth.code`.
+fn delimited_code(name: &str) -> bool {
+    let segments: Vec<&str> = name
+        .split(['[', ']', '.'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    segments.windows(2).any(|w| match w {
+        [parent, seg] => {
+            (seg.eq_ignore_ascii_case("code") || seg.eq_ignore_ascii_case("codes"))
+                && !BENIGN_CODE_PARENTS
+                    .iter()
+                    .any(|b| parent.eq_ignore_ascii_case(b))
+        }
+        _ => false,
+    })
 }
 
 /// Whether a field named `name` is masked: the one judge of a name in the
 /// MCP tools (JSON keys, form and query names, names in free text). By
-/// its parts ([`name_parts`], fix round 4):
-/// - a run of up to three parts, joined with `_` or with nothing, is a
-///   token or password parameter or one of [`BODY_SECRET_NAMES`] (`code`
-///   only as the whole name): `x-api-key`, `verificationCode`;
-/// - a part is one of [`SECRET_PARTS`]: `newPassword`, `userPin`;
+/// its parts ([`name_parts`], fix rounds 4 and 5), each also read without
+/// one trailing `s` ([`singular`]):
+/// - a name with more than [`MAX_NAME_PARTS`] parts;
+/// - a run of up to three parts, joined with `_` or with nothing (as
+///   written, its last part singular, or all singular), is a token or
+///   password parameter or one of [`BODY_SECRET_NAMES`] (`code` only as
+///   the whole name): `x-api-key`, `verificationCode`, `apiKeys`;
+/// - a part is one of [`SECRET_PARTS`]: `newPassword`, `userPin`, `tokens`;
 /// - a `code` part follows one of [`CODE_PREFIXES`] (one part, or two
-///   joined): `otpCode`, `one_time_code`.
+///   joined): `otpCode`, `one_time_code`, `backup_codes`;
+/// - a `code` segment delimited by `[`, `]` or `.` ([`delimited_code`]).
 fn secret_field(name: &str) -> bool {
-    let parts = name_parts(name);
-    if parts.len() == 1 && parts.first().is_some_and(|p| p == "code") {
+    let (parts, cut) = name_parts(name);
+    if cut || delimited_code(name) {
+        return true;
+    }
+    let is_code = |p: &str| p == "code" || singular(p) == "code";
+    if parts.len() == 1 && parts.first().is_some_and(|p| is_code(p)) {
         return true;
     }
     let listed =
         |n: &str| crate::is_token_param(n) || (n != "code" && BODY_SECRET_NAMES.contains(&n));
-    let runs = (1..=3).flat_map(|len| parts.windows(len));
-    for run in runs {
-        if listed(&run.join("_")) || listed(&run.concat()) {
-            return true;
+    let all_singular: Vec<&str> = parts.iter().map(|p| singular(p)).collect();
+    for len in 1..=3 {
+        for (run, run_s) in parts.windows(len).zip(all_singular.windows(len)) {
+            let mut last_s: Vec<&str> = run.iter().map(String::as_str).collect();
+            if let (Some(l), Some(s)) = (last_s.last_mut(), run_s.last()) {
+                *l = s;
+            }
+            for words in [
+                run.iter().map(String::as_str).collect(),
+                last_s,
+                run_s.to_vec(),
+            ] {
+                if listed(&words.join("_")) || listed(&words.concat()) {
+                    return true;
+                }
+            }
         }
     }
-    if parts.iter().any(|p| SECRET_PARTS.contains(&p.as_str())) {
+    let strong = |p: &str| SECRET_PARTS.contains(&p) || SECRET_PARTS.contains(&singular(p));
+    if parts.iter().any(|p| strong(p)) {
         return true;
     }
-    let prefix = |p: &str| CODE_PREFIXES.contains(&p);
+    let prefix = |p: &str| CODE_PREFIXES.contains(&p) || CODE_PREFIXES.contains(&singular(p));
     parts.iter().enumerate().any(|(i, p)| {
-        p == "code"
+        is_code(p)
             && (i
                 .checked_sub(1)
                 .and_then(|j| parts.get(j))
@@ -1425,36 +1487,52 @@ fn mask_json(v: &mut Value, depth: usize) -> bool {
     let marker = || Value::String(crate::REDACTED.to_owned());
     match v {
         Value::Object(m) => {
-            // A name/value object (`{"name":"password","value":"x"}`): the
-            // first string value that is itself a secret name is kept, every
-            // other scalar of the object is masked (fix round 4).
-            let keep = m
+            // A name/value object (`{"name":"password","value":"x"}`, fix
+            // rounds 4 and 5): when values (under keys that aren't secret)
+            // are themselves secret names, the name is kept only when there
+            // is exactly one, and every other value is masked whole, every
+            // scalar inside a container too.
+            let names: Vec<String> = m
                 .iter()
-                .find(|(k, val)| !secret_field(k) && is_secret_name_value(val))
-                .map(|(k, _)| k.clone());
+                .filter(|(k, val)| !secret_field(k) && is_secret_name_value(val))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let keep = match names.as_slice() {
+                [one] => Some(one.clone()),
+                _ => None,
+            };
             let mut changed = false;
             for (k, val) in m.iter_mut() {
-                let sibling = keep.as_ref().is_some_and(|kept| kept != k) && is_scalar(val);
-                if secret_field(k) || sibling {
+                if secret_field(k) {
                     *val = marker();
                     changed = true;
-                } else {
+                } else if names.is_empty() {
                     changed |= mask_json(val, depth);
+                } else if keep.as_ref() != Some(k) {
+                    changed |= mask_all(val);
                 }
             }
             changed
         }
         Value::Array(a) => {
             // The same for an array holding a secret name (`["pin","1234"]`).
-            let keep = a.iter().position(is_secret_name_value);
+            let names: Vec<usize> = a
+                .iter()
+                .enumerate()
+                .filter(|(_, val)| is_secret_name_value(val))
+                .map(|(i, _)| i)
+                .collect();
+            let keep = match names.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            };
             // Every item is visited (no short cut after the first change).
             let mut changed = false;
             for (i, val) in a.iter_mut().enumerate() {
-                if keep.is_some_and(|kept| kept != i) && is_scalar(val) {
-                    *val = marker();
-                    changed = true;
-                } else {
+                if names.is_empty() {
                     changed |= mask_json(val, depth);
+                } else if keep != Some(i) {
+                    changed |= mask_all(val);
                 }
             }
             changed
@@ -1664,9 +1742,19 @@ fn is_secret_name_value(v: &Value) -> bool {
             && secret_field(s))
 }
 
-/// Whether `v` is a string, number or boolean.
-fn is_scalar(v: &Value) -> bool {
-    matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
+/// `v` with every string, number and boolean in it (at any depth) set to
+/// the redaction marker; nulls and the shape are kept (serde_json's
+/// parser bounds the depth). Whether anything was masked.
+fn mask_all(v: &mut Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Object(m) => m.values_mut().fold(false, |c, val| mask_all(val) | c),
+        Value::Array(a) => a.iter_mut().fold(false, |c, val| mask_all(val) | c),
+        _ => {
+            *v = Value::String(crate::REDACTED.to_owned());
+            true
+        }
+    }
 }
 
 /// Whether any `name=` in `text` (the name the longest run of name
@@ -1727,6 +1815,10 @@ fn body_text(b: &BodyBytes, content_type: &str, has_credentials: bool) -> (Strin
         Value::String(s) => !json_text(s).starts_with(['{', '[']),
         _ => true,
     });
+    // A top-level string is judged decoded too (`\u` escapes hide a name
+    // or a token from the checks on the raw text, fix round 5).
+    let decoded_secret = matches!(&parsed, Some(Value::String(s))
+        if scalar && (holds_a_secret_name(s) || flagged(s)));
     let masked = if let Some(mut v) = parsed.filter(|_| !scalar) {
         mask_json(&mut v, 0);
         serde_json::to_string(&v).unwrap_or_default()
@@ -1739,7 +1831,7 @@ fn body_text(b: &BodyBytes, content_type: &str, has_credentials: bool) -> (Strin
             return size_only();
         }
         crate::redacted_form_body(trimmed, &flagged, &secret_field)
-    } else if has_credentials || holds_a_secret_name(text) {
+    } else if has_credentials || decoded_secret || holds_a_secret_name(text) {
         return size_only();
     } else {
         text.to_owned()
@@ -3706,7 +3798,6 @@ mod tests {
             "version_code",
             "zip_code",
             "author",
-            "data[code]",
         ] {
             assert!(!secret_field(name), "{name}");
         }
@@ -3726,7 +3817,107 @@ mod tests {
             let _ = secret_field(odd);
             let _ = holds_a_secret_name(odd);
         }
-        assert!(name_parts(&long).len() <= MAX_NAME_PARTS);
+        assert!(name_parts(&long).0.len() <= MAX_NAME_PARTS);
+    }
+
+    #[test]
+    fn plural_and_delimited_code_names_and_long_names() {
+        // Plurals (fix round 5).
+        for name in [
+            "backup_codes",
+            "recoveryCodes",
+            "passwords",
+            "tokens",
+            "secrets",
+            "pins",
+            "otps",
+            "apiKeys",
+            "access_tokens",
+        ] {
+            assert!(secret_field(name), "{name}");
+        }
+        for name in ["status_codes", "error_codes", "zip_codes", "passengers"] {
+            assert!(!secret_field(name), "{name}");
+        }
+        // A `code` segment after `[`, `]` or `.` is secret, unless its
+        // parent is a benign one.
+        for name in ["data[code]", "oauth.code", "user[code]", "a.b.code"] {
+            assert!(secret_field(name), "{name}");
+        }
+        for name in [
+            "error.code",
+            "status.code",
+            "response.code",
+            "result.code",
+            "err.code",
+            "Error.Code",
+            "status_code",
+            "statusCode",
+        ] {
+            assert!(!secret_field(name), "{name}");
+        }
+        // A name past the part cap is secret (fail closed).
+        let long = format!("{}x", "a_".repeat(MAX_NAME_PARTS + 6));
+        assert!(secret_field(&long));
+    }
+
+    #[tokio::test]
+    async fn plural_names_leak_nothing_in_bodies() {
+        let body = r#"{"backup_codes":["8f3k-2j9d"],"recoveryCodes":["r9q1"],
+            "passwords":["hunter2"],"tokens":["opq1"],"secrets":{"a":"sv77"},"pins":[1234],
+            "status_codes":[201],"u":"bob"}"#;
+        let text = flow_text(login_flow("application/json", body, false)).await;
+        for v in ["8f3k-2j9d", "r9q1", "hunter2", "opq1", "sv77", "1234"] {
+            assert!(!text.contains(v), "{v}: {text}");
+        }
+        assert!(text.contains("201") && text.contains("bob"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_top_level_json_string_is_checked_decoded() {
+        // A JSON `\u` escape, built so the source holds no real escape.
+        let esc = |hex: &str| format!("{}u{hex}", '\\');
+        let fake_token = "hp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
+        for body in [
+            "\"password=pw7q\"".to_owned(),
+            format!("\"{}assword=pw7q\"", esc("0070")),
+            format!("\"{}{fake_token}\"", esc("0067")),
+        ] {
+            assert!(!body.contains("password=") || body.starts_with("\"password"));
+            let body = body.as_str();
+            let text = flow_text(login_flow("application/json", body, false)).await;
+            assert!(
+                !text.contains("pw7q")
+                    && !text.contains("hp_abc")
+                    && text.contains(&format!("{} bytes", body.len())),
+                "{body}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_urls_and_headers_mask_values_holding_a_secret_name() {
+        let shown = shown_summary(&summary(
+            322,
+            "dev1",
+            "api.example.com",
+            "/cb?next=%2Fcb%3Fpassword%3Dpw7q&q=keep#x%3Dy%26pin%3D4711",
+            FlowState::Complete,
+        ));
+        assert!(
+            !shown.path.contains("pw7q") && !shown.path.contains("4711"),
+            "{}",
+            shown.path
+        );
+        assert!(shown.path.contains("q=keep"), "{}", shown.path);
+        let head = head_text(
+            "GET /",
+            &[Header {
+                name: "Referer".into(),
+                value: b"https://h/back?next=%2Fcb%3Fpin%3D4711&q=keep".to_vec(),
+            }],
+        );
+        assert!(!head.contains("4711") && head.contains("q=keep"), "{head}");
     }
 
     #[tokio::test]
@@ -3846,12 +4037,36 @@ mod tests {
     async fn name_value_objects_mask_their_values() {
         for body in [
             r#"[{"name":"password","value":"nv51"},{"name":"user","value":"bob"}]"#,
-            r#"{"key":"pin","val":"1234","n":5678,"u":{"x":"bob"}}"#,
-            r#"{"fields":["otpCode","1234"],"u":"bob"}"#,
+            // Fix round 5: every sibling is masked, inside containers too
+            // (so `bob` stands outside the name/value object), in either
+            // key order, and the same in arrays.
+            r#"{"f":{"key":"pin","val":"1234","n":5678,"u":{"x":"nv51"}},"u":"bob"}"#,
+            r#"{"fields":["otpCode","1234",{"x":"nv51"}],"u":"bob"}"#,
+            r#"{"f":{"name":"pin","value":["1234"]},"u":"bob"}"#,
+            r#"{"f":{"name":"password","value":{"v":"nv51"}},"u":"bob"}"#,
+            r#"{"f":{"a_val":"1234","key":"pin"},"u":"bob"}"#,
+            r#"{"f":{"key":"pin","val":"1234"},"u":"bob"}"#,
+            r#"{"f":{"answer":"Token99","key":"password"},"u":"bob"}"#,
+            r#"{"x":["pin",["1234"]],"u":"bob"}"#,
         ] {
             let text = flow_text(login_flow("application/json", body, false)).await;
             assert!(
-                !text.contains("nv51") && !text.contains("1234") && !text.contains("5678"),
+                !text.contains("nv51")
+                    && !text.contains("1234")
+                    && !text.contains("5678")
+                    && !text.contains("Token99"),
+                "{body}: {text}"
+            );
+            assert!(text.contains("bob"), "{body}: {text}");
+        }
+        // Two values that look like names: both masked, in either order.
+        for body in [
+            r#"{"f":{"name":"password","value":"token"},"u":"bob"}"#,
+            r#"{"f":{"a":"token","b":"password"},"u":"bob"}"#,
+        ] {
+            let text = flow_text(login_flow("application/json", body, false)).await;
+            assert!(
+                !text.contains("\"token\"") && !text.contains("\"password\""),
                 "{body}: {text}"
             );
             assert!(text.contains("bob"), "{body}: {text}");
