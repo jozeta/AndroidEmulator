@@ -5,6 +5,7 @@
 //! bidi characters made harmless, cut to a limit) and is drawn as plain text.
 //! Long lists draw only the rows on screen.
 
+use super::deeplinks::{DeepLinksPane, show_deep_links, try_form};
 use super::launcher::{LauncherForm, NO_DEVICE, action_buttons, show_launcher};
 use super::marks::{TextMarks, append_marked};
 use super::menu::small_note;
@@ -13,11 +14,11 @@ use crate::model::format_bytes;
 use crate::theme::palette_of;
 use crate::widgets::muted;
 use aemu_core::{
-    AppReport, ClassifiedPermission, Command, ComponentKind, Exported, ExportedComponent,
-    FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, Note,
-    NoteLevel, PackageFacts, PermissionClass, Protection, ProtectionBase, ReportSection,
-    ToolCommand, ToolUpdate, UserError, WorkbenchCommand, WorkbenchId, WorkbenchSource,
-    WorkbenchSummary, WorkbenchUpdate, sanitize_line,
+    AppLinkState, AppReport, ClassifiedPermission, Command, ComponentKind, DeepLinkRow, Exported,
+    ExportedComponent, FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, NOTE_INCOMPLETE,
+    NOTE_NSC_INCOMPLETE, Note, NoteLevel, PackageFacts, PermissionClass, Protection,
+    ProtectionBase, ReportSection, ToolCommand, ToolUpdate, UserError, WorkbenchCommand,
+    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, sanitize_line,
 };
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -125,6 +126,8 @@ pub struct ReportView {
     wb: WorkbenchProbe,
     /// "Open in workbench" was clicked: the app opens the window.
     wb_open: Option<WorkbenchSource>,
+    /// The Deep links section: the catalogue and the App Links state.
+    pub deep_links: DeepLinksPane,
 }
 
 impl ReportView {
@@ -179,6 +182,7 @@ impl ReportView {
             shell_user: false,
             wb: WorkbenchProbe::default(),
             wb_open: None,
+            deep_links: DeepLinksPane::default(),
         }
     }
 
@@ -218,6 +222,7 @@ impl ReportView {
     pub fn loaded(&mut self, id: u64, report: Arc<AppReport>) {
         if self.loading() && id == self.request {
             self.state = ReportState::Loaded(report);
+            self.deep_links = DeepLinksPane::default();
         }
     }
 
@@ -266,6 +271,26 @@ impl ReportView {
     /// The view goes: what its summary session leaves to clean up.
     pub fn abandon(&mut self) -> Leftover {
         self.wb.abandon()
+    }
+
+    /// An App Links answer for `package`: taken when this is that app's
+    /// report and it asked; false otherwise.
+    pub fn app_links_update(
+        &mut self,
+        package: &str,
+        result: &Result<Vec<(String, AppLinkState)>, String>,
+    ) -> bool {
+        matches!(&self.source, Source::App(p) if p == package)
+            && self.deep_links.take_answer(result)
+    }
+
+    /// "Try" on a deep link: the launcher's Open link form for its
+    /// activity, and the Exported components section opened on it.
+    fn try_deep_link(&mut self, report: &AppReport, row: &DeepLinkRow) {
+        if let Some(form) = try_form(report, row) {
+            self.launcher = Some(form);
+            self.pending_section = Some(ReportSection::Exported);
+        }
     }
 
     /// A launch's answer for this report's form; false when not its own.
@@ -981,6 +1006,21 @@ fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &mut Vec<Com
         .open(opened(ReportSection::Exported))
         .show(ui, |ui| components_section(ui, view, r, out));
     scroll(ReportSection::Exported, &h.header_response);
+    let count = view.deep_links.count(r);
+    let mut tried = None;
+    CollapsingHeader::new(format!("Deep links ({count})"))
+        .id_salt(("report-deeplinks", view.uid))
+        .default_open(false)
+        .show(ui, |ui| {
+            let check = match &view.source {
+                Source::App(package) => Some((view.device.as_str(), package.as_str())),
+                Source::File(_) => None,
+            };
+            tried = show_deep_links(ui, &mut view.deep_links, r, check, out);
+        });
+    if let Some(row) = tried {
+        view.try_deep_link(r, &row);
+    }
     CollapsingHeader::new("Workbench")
         .id_salt(("report-workbench", view.uid))
         .default_open(false)
@@ -1988,6 +2028,51 @@ pub(crate) mod tests {
                 .any(|t| t == crate::panels::launcher::NO_DEVICE),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn deep_link_try_opens_the_launcher_and_answers_route_by_package() {
+        use aemu_core::{DataSpec, IntentFilterInfo, LaunchAction, PathKind, PathSpec};
+        let mut r = report();
+        r.exported[0].component.filters = vec![IntentFilterInfo {
+            actions: vec!["android.intent.action.VIEW".into()],
+            categories: vec!["android.intent.category.BROWSABLE".into()],
+            data: vec![DataSpec {
+                scheme: Some("allsafe".into()),
+                host: Some("infosecadventures".into()),
+                port: None,
+                path: Some(PathSpec {
+                    kind: PathKind::Prefix,
+                    value: "/congrats".into(),
+                }),
+                mime_type: None,
+            }],
+            complete: true,
+            auto_verify: false,
+        }];
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.state = ReportState::Loaded(Arc::new(r.clone()));
+        let row = view.deep_links.rows(&r)[0].clone();
+        view.try_deep_link(&r, &row);
+        let form = view.launcher.as_ref().expect("the form");
+        assert_eq!(form.action, LaunchAction::OpenLink);
+        assert_eq!(form.data, "allsafe://infosecadventures/congrats");
+        assert_eq!(view.pending_section, Some(ReportSection::Exported));
+        // The header counts the rows.
+        let ctx = egui::Context::default();
+        let shown = run(&ctx, |ui| sections(ui, &mut view, &r, &mut vec![]));
+        assert!(shown.iter().any(|t| t == "Deep links (1)"), "{shown:?}");
+        // Answers: only this app's, and only when asked.
+        let ok = Ok(vec![]);
+        assert!(!view.app_links_update("com.example.app", &ok));
+        let mut out = vec![];
+        view.deep_links.check("d", "com.example.app", &mut out);
+        assert!(!view.app_links_update("com.other", &ok));
+        assert!(view.app_links_update("com.example.app", &ok));
+        // A file's report never takes one.
+        let mut file = ReportView::for_file("d", PathBuf::from("/x/a.apk"));
+        file.deep_links.check("d", "com.example.app", &mut out);
+        assert!(!file.app_links_update("com.example.app", &ok));
     }
 
     #[test]

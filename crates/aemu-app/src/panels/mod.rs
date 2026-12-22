@@ -19,6 +19,7 @@ pub mod certs;
 pub mod clipboard;
 pub mod compare;
 pub mod context;
+pub mod deeplinks;
 pub mod device;
 pub mod editor;
 pub mod endpoints;
@@ -1134,6 +1135,11 @@ impl Tools {
             ToolUpdate::Sim(update) => self.device.apply_sim(update),
             ToolUpdate::Net(reply) => self.net_answer(reply.cmd, Ok(reply.text)),
             ToolUpdate::NetFailed { cmd, error } => self.net_answer(cmd, Err(error)),
+            // The open App report asked; an answer for another app (or a
+            // report that's gone) is dropped.
+            ToolUpdate::AppLinks { package, result } => {
+                self.apps.app_links_update(&package, &result);
+            }
             ToolUpdate::FileReadFailed { path, error } => {
                 self.files.viewer_failed(&path, &error.title);
                 self.set_notice(Message::error(error));

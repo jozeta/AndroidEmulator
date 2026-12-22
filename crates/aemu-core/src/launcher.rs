@@ -811,7 +811,7 @@ pub(crate) async fn launch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aemu_apk::{
         ApkEntry, AppFlags, EffectiveNsc, EffectiveRules, Exported, ExportedComponent,
@@ -820,7 +820,7 @@ mod tests {
 
     const PKG: &str = "com.example.app";
 
-    fn component(kind: ComponentKind, name: &str, exported: bool) -> Component {
+    pub(crate) fn component(kind: ComponentKind, name: &str, exported: bool) -> Component {
         Component {
             kind,
             name: name.into(),
@@ -850,6 +850,7 @@ mod tests {
             categories: vec![BROWSABLE.into(), "android.intent.category.DEFAULT".into()],
             data: vec![],
             complete: true,
+            auto_verify: false,
         }];
         let mut provider = component(ComponentKind::Provider, "com.example.app.Data", true);
         provider.authorities = Some("com.example.data;com.example.other".into());
@@ -861,6 +862,11 @@ mod tests {
             provider,
             component(ComponentKind::Activity, "com.example.app.Hidden", false),
         ];
+        report_of(components)
+    }
+
+    /// A report of `components` (the exported ones listed as exported).
+    pub(crate) fn report_of(components: Vec<Component>) -> AppReport {
         let exported = components
             .iter()
             .filter(|c| c.exported.is_exported())

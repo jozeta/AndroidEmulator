@@ -365,6 +365,11 @@ pub struct IntentFilterInfo {
     /// or type; a left-out scheme or type narrows what it seems to match,
     /// so never treat its lists as the whole truth.
     pub complete: bool,
+    /// `android:autoVerify` (`getBoolean(autoVerify, false)`): the filter
+    /// asks Android to verify its hosts as App Links. True only when every
+    /// device reads true; any doubt reads false, the exposed reading (an
+    /// unverified link any app may also claim).
+    pub auto_verify: bool,
 }
 
 impl IntentFilterInfo {
@@ -1426,7 +1431,12 @@ impl Builder<'_> {
             categories: Vec::new(),
             data: Vec::new(),
             complete: true,
+            auto_verify: false,
         };
+        let auto = self
+            .r
+            .read(f, attrs::AUTO_VERIFY, |c| Some(get_boolean(c, false)));
+        info.auto_verify = auto.sure() == Some(&true);
         let mut has_action = false;
         let mut actions_cut = false;
         let mut categories_cut = false;
@@ -5149,7 +5159,35 @@ mod tests {
             categories: categories.iter().map(|c| c.to_string()).collect(),
             data,
             complete: true,
+            auto_verify: false,
         }
+    }
+
+    #[test]
+    fn auto_verify_is_read_per_filter() {
+        let verified = with(
+            filter(&[VIEW]).child(category(BROWSABLE)),
+            ("autoVerify", attrs::AUTO_VERIFY, TestVal::Bool(true)),
+        )
+        .child(data(&[scheme("https"), host("a.example")]));
+        let off = with(
+            filter(&[VIEW]).child(category(BROWSABLE)),
+            ("autoVerify", attrs::AUTO_VERIFY, TestVal::Bool(false)),
+        )
+        .child(data(&[scheme("https"), host("b.example")]));
+        let absent = filter(&[VIEW])
+            .child(category(BROWSABLE))
+            .child(data(&[scheme("https"), host("c.example")]));
+        let m = manifest(root().child(app(vec![with(
+            named("activity", ".L"),
+            exported(true),
+        )
+        .child(verified)
+        .child(off)
+        .child(absent)])));
+        let c = component(&m, "com.example.app.L");
+        let got: Vec<bool> = c.filters.iter().map(|f| f.auto_verify).collect();
+        assert_eq!(got, vec![true, false, false]);
     }
 
     #[test]

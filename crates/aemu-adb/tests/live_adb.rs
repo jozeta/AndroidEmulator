@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use aemu_adb::{Adb, parse_threadtime};
+use aemu_adb::{Adb, get_app_links_argv, has_app_links_header, parse_app_links, parse_threadtime};
 
 /// The adb binary, port and serial to use, or which variable is missing.
 fn settings() -> Result<(String, u16, String), &'static str> {
@@ -139,4 +139,36 @@ async fn live_standby_set_and_read() {
         active.lines().any(|l| l.trim() == "Idle=false"),
         "{active:?}"
     );
+}
+
+/// App Links (spec D17.2): `pm get-app-links` on an Android 12 or later
+/// image, with the command line the core sends, answers a "Domain
+/// verification state:" block the parser reads, or nothing for a package
+/// without web domains. Set `AEMU_LIVE_APP_LINKS_PACKAGE` to an installed
+/// app that declares links (such as Allsafe) to see states.
+#[tokio::test]
+#[ignore = "needs a running Android 12+ device; see the module docs"]
+async fn live_app_links_state() {
+    let (bin, port, serial) = match settings() {
+        Ok(s) => s,
+        Err(name) => {
+            eprintln!("live_app_links_state skipped: set {name}");
+            return;
+        }
+    };
+    let adb = Adb::new(bin.into(), port, Vec::new());
+    let pkg = std::env::var("AEMU_LIVE_APP_LINKS_PACKAGE")
+        .unwrap_or_else(|_| "com.android.settings".to_owned());
+    let argv = get_app_links_argv(&pkg).expect("a package name");
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let out = run(&adb, &serial, &words).await;
+    assert!(
+        out.trim().is_empty() || has_app_links_header(&out),
+        "{out:?}"
+    );
+    // Every state read is one the parser knows or keeps as plain text.
+    for (domain, state) in parse_app_links(&out) {
+        assert!(!domain.is_empty());
+        assert!(!state.explain().is_empty());
+    }
 }

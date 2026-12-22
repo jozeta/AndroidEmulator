@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod appinfo;
+mod applinks;
 mod execio;
 mod netquic;
 mod nettable;
@@ -14,6 +15,10 @@ mod procprops;
 mod pty;
 mod stream;
 pub use appinfo::*;
+pub use applinks::{
+    AppLinkState, FIRST_VERIFIER_CODE, MAX_APP_LINK_DOMAINS, MAX_APP_LINK_LINE, MAX_APP_LINK_LINES,
+    MAX_UNKNOWN_STATE, get_app_links_argv, has_app_links_header, parse_app_links, reverify_argv,
+};
 pub use execio::*;
 pub use netquic::{
     host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args, quic_block_args,

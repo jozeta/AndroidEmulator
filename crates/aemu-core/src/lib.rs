@@ -17,6 +17,7 @@ mod chrome_fix;
 mod commands;
 mod components;
 mod content;
+mod deeplinks;
 mod devices;
 mod diff;
 mod endpoints;
@@ -64,6 +65,10 @@ mod view;
 mod workbench;
 mod workspace;
 
+pub use aemu_adb::{
+    AppLinkState, FIRST_VERIFIER_CODE, MAX_APP_LINK_DOMAINS, get_app_links_argv, parse_app_links,
+    reverify_argv,
+};
 pub use aemu_adb::{
     LINE_LIMIT, LogBufferKind, escape_invisible, is_invisible_format, sanitize_line, sanitize_text,
 };
@@ -159,6 +164,10 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
+pub use deeplinks::{
+    D17_REVERIFY_NOTE, DeepLinkRow, MAX_DEEP_LINKS, NEEDS_ANDROID_12, PATTERN_NOTE,
+    app_links_answer, app_links_supported, catalogue, catalogue_complete, path_kind_name, try_link,
+};
 pub use diff::{
     Diff, DiffLine, DiffOp, MAX_DIFF_EDITS, MAX_DIFF_LINES, NO_NEWLINE_AT_END, flow_text,
     line_diff, response_text, stored_flow_text,

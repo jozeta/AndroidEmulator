@@ -50,6 +50,7 @@ pub(crate) const MAX_SDK: u32 = 0x0101_0271;
 pub(crate) const TEST_ONLY: u32 = 0x0101_0272;
 pub(crate) const ALLOW_BACKUP: u32 = 0x0101_0280;
 pub(crate) const USES_CLEARTEXT: u32 = 0x0101_04ec;
+pub(crate) const AUTO_VERIFY: u32 = 0x0101_04ee;
 pub(crate) const NETWORK_SECURITY_CONFIG: u32 = 0x0101_0527;
 pub(crate) const COMPILE_SDK: u32 = 0x0101_0572;
 
@@ -92,6 +93,7 @@ pub(crate) const KNOWN: &[(u32, &str)] = &[
     (TEST_ONLY, "testOnly"),
     (ALLOW_BACKUP, "allowBackup"),
     (USES_CLEARTEXT, "usesCleartextTraffic"),
+    (AUTO_VERIFY, "autoVerify"),
     (NETWORK_SECURITY_CONFIG, "networkSecurityConfig"),
     (COMPILE_SDK, "compileSdkVersion"),
 ];

@@ -119,6 +119,9 @@ pub struct LauncherForm {
     /// The Launch request on its way, if any.
     request: Option<u64>,
     outcome: Option<Outcome>,
+    /// A deep link's "Try" put a pattern in the link field: the note shown
+    /// under it while the field still holds that text.
+    link_note: Option<(&'static str, String)>,
 }
 
 impl fmt::Debug for LauncherForm {
@@ -139,6 +142,7 @@ impl fmt::Debug for LauncherForm {
             .field("shell_user", &self.shell_user)
             .field("request", &self.request)
             .field("outcome", &self.outcome)
+            .field("link_note", &self.link_note.is_some())
             .finish()
     }
 }
@@ -203,7 +207,30 @@ impl LauncherForm {
             links,
             request: None,
             outcome: None,
+            link_note: None,
         }
+    }
+
+    /// An Open link form on `c` with `link` in the link field (the deep-link
+    /// catalogue's "Try"), made plain; `note` (such as `PATTERN_NOTE`) is
+    /// shown under the field until the link is changed.
+    pub fn with_link(
+        c: &ExportedComponent,
+        link: &str,
+        note: Option<&'static str>,
+    ) -> LauncherForm {
+        let mut form = LauncherForm::new(c, LaunchAction::OpenLink);
+        form.data = sanitize_line(link, false);
+        form.link_note = note.map(|n| (n, form.data.clone()));
+        form
+    }
+
+    /// The note on the prefilled link, while the field still holds it.
+    pub fn link_note(&self) -> Option<&'static str> {
+        self.link_note
+            .as_ref()
+            .filter(|(_, text)| *text == self.data)
+            .map(|(note, _)| *note)
     }
 
     /// The spec the fields describe, for `package`: a provider query takes
@@ -505,6 +532,10 @@ fn link_fields(ui: &mut Ui, form: &mut LauncherForm) {
         "scheme://host/path",
         MAX_FIELD_TEXT,
     );
+    if let Some(note) = form.link_note() {
+        let warn = palette_of(ui).warn_text;
+        ui.add(Label::new(RichText::new(note).small().color(warn)).wrap());
+    }
     if form.links.is_empty() {
         small_note(ui, "Its filters give no example link: type one.");
         return;
@@ -739,6 +770,7 @@ mod tests {
             categories: categories.iter().map(|s| (*s).to_owned()).collect(),
             data,
             complete: true,
+            auto_verify: false,
         }
     }
 
@@ -879,6 +911,28 @@ mod tests {
             action_buttons(&service),
             [(LaunchAction::StartService, "Start service")]
         );
+    }
+
+    #[test]
+    fn with_link_prefills_plain_link_and_keeps_note_until_edited() {
+        let c = link_activity();
+        let mut form = LauncherForm::with_link(
+            &c,
+            "allsafe://infosecadventures/a.*\u{202e}",
+            Some(aemu_core::PATTERN_NOTE),
+        );
+        assert_eq!(form.action, LaunchAction::OpenLink);
+        assert_eq!(form.data, "allsafe://infosecadventures/a.*");
+        assert_eq!(form.link_note(), Some(aemu_core::PATTERN_NOTE));
+        let shown = draw(&mut form, &full_report(), Some("d"), &mut vec![]);
+        assert!(
+            shown.iter().any(|t| t == aemu_core::PATTERN_NOTE),
+            "{shown:?}"
+        );
+        form.data.push('x');
+        assert_eq!(form.link_note(), None);
+        let plain = LauncherForm::with_link(&c, "allsafe://infosecadventures/x", None);
+        assert_eq!(plain.link_note(), None);
     }
 
     #[test]

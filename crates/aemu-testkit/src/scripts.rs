@@ -403,6 +403,32 @@ pub const AM_GET_INACTIVE_IDLE: &str = "Idle=true\n";
 /// What `am get-inactive <package>` prints for an active app.
 pub const AM_GET_INACTIVE_ACTIVE: &str = "Idle=false\n";
 
+/// What `pm get-app-links <package>` prints on an Android 12 (API 31)
+/// image (for a [`scripted_adb`] rule).
+pub const PM_GET_APP_LINKS_API31: &str = "  com.example.links:
+    ID: 7c3e1d52-1f0a-4c6b-9a8e-2b5d4f6a0c11
+    Signatures: [5A:1F:0C:88:9B:42:7E:D3:61:AF:20:4C:95:E8:3B:07:D6:12:C4:7A:B9:0E:53:F1:28:6D:A4:1C:E7:39:80:BB]
+    Domain verification state:
+      links.example.com: verified
+      www.links.example.com: 1024
+";
+
+/// What `pm get-app-links <package>` prints on an Android 16 (API 36)
+/// image: a block per state, the user section after it.
+pub const PM_GET_APP_LINKS_API36: &str = "  com.example.links:
+    ID: 7c3e1d52-1f0a-4c6b-9a8e-2b5d4f6a0c11
+    Signatures: [5A:1F:0C:88:9B:42:7E:D3:61:AF:20:4C:95:E8:3B:07:D6:12:C4:7A:B9:0E:53:F1:28:6D:A4:1C:E7:39:80:BB]
+    Domain verification state:
+      links.example.com: verified
+      old.example.com: legacy_failure
+      new.example.com: none
+    User 0:
+      Verification link handling allowed: true
+      Selection state:
+        Disabled:
+          old.example.com
+";
+
 /// The lines a fake adb logged (empty if it never ran).
 pub fn argv(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)

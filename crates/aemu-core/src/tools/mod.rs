@@ -568,6 +568,12 @@ pub enum ToolCommand {
     /// A network condition, Doze or App Standby command (F7); answered by
     /// `Net`, or `NetFailed` when it was refused or failed (both name it).
     Net(crate::netcond::NetCommand),
+    /// Reads the package's App Links states (`pm get-app-links`, Android 12
+    /// and later); answered by `AppLinks`.
+    AppLinks(String),
+    /// Asks the device to verify the package's domains again (it contacts
+    /// each one), then reads the states; answered by `AppLinks`.
+    ReverifyAppLinks(String),
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
     ProcessDetail(u32),
@@ -1015,6 +1021,13 @@ pub enum ToolUpdate {
     NetFailed {
         cmd: crate::netcond::NetCommand,
         error: UserError,
+    },
+    /// The answer of `AppLinks` or `ReverifyAppLinks` for `package`: each
+    /// domain and its state, or why there are none (plain text, such as
+    /// `NEEDS_ANDROID_12`).
+    AppLinks {
+        package: String,
+        result: Result<Vec<(String, aemu_adb::AppLinkState)>, String>,
     },
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
@@ -2118,6 +2131,12 @@ async fn run(
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::Sim(c) => Ok(crate::sim::run(core, id, c).await),
         ToolCommand::Net(c) => Ok(crate::netcond::run(core, id, c).await),
+        ToolCommand::AppLinks(package) => {
+            Ok(vec![crate::deeplinks::run(core, id, &package, false).await])
+        }
+        ToolCommand::ReverifyAppLinks(package) => {
+            Ok(vec![crate::deeplinks::run(core, id, &package, true).await])
+        }
         ToolCommand::ClipboardGet => clipboard::get(core, id).await,
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,

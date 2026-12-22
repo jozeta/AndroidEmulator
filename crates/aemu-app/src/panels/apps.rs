@@ -337,6 +337,18 @@ impl AppsView {
         )
     }
 
+    /// An App Links answer for `package`: the open report takes it when it
+    /// is that app's and asked; false otherwise.
+    pub fn app_links_update(
+        &mut self,
+        package: &str,
+        result: &Result<Vec<(String, aemu_core::AppLinkState)>, String>,
+    ) -> bool {
+        self.detail
+            .as_mut()
+            .is_some_and(|d| d.report.app_links_update(package, result))
+    }
+
     /// A launch's answer: the open report's form takes its own; false when
     /// none does.
     pub fn launch_update(&mut self, update: &ToolUpdate) -> bool {

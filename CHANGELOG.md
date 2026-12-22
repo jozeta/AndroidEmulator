@@ -4,6 +4,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Deep links and App Links.** App analysis has a **Deep links** section listing every link form
+  the app's exported activities open (each scheme, host, port and path of their browsable VIEW
+  filters, at most 2 000), with the activity, the path kind and whether the filter asks for
+  verification (`autoVerify`). **Try** fills in the launcher's Open link for that activity; a path
+  pattern or wildcard host is put in as written with "Pattern: edit before Run".
+  **Check verification** shows each domain's App Links state from `pm get-app-links`, explained in
+  plain words ("Needs Android 12" on older images), and **Re-verify…** asks the device to verify
+  again after a note that the device contacts each domain's `/.well-known/assetlinks.json`.
 - **JNI registrations trace preset.** Trace… has a **JNI registrations** preset that records every
   native method an app registers with `RegisterNatives` (taken from the JNIEnv function table): its
   class, method name, JNI signature, library and offset, names and offsets only. With a call
