@@ -23,7 +23,7 @@ use crate::smali::{
 };
 
 use super::WriteError;
-use super::ir::{DexIr, FieldIdIr, MethodIdIr, ProtoIr, Val};
+use super::ir::{DexIr, FieldIdIr, MAX_PROTO_PARAMS, MethodIdIr, ProtoIr, Val};
 
 /// Most entries a type, proto, field or method table (and the method
 /// handles) may have: their indexes are 16-bit in code.
@@ -260,6 +260,33 @@ pub(crate) fn map(table: &[u32], i: u32) -> Result<u32, WriteError> {
 /// Sorts and merges `ir`'s id tables with what `needs` names, in place;
 /// type lists are remapped too (new protos add theirs). Every other part
 /// of `ir` still holds old indexes: `encode::remap` moves them.
+/// The rank of each type list in `used` (by pool index): equal lists
+/// share a rank, and ranks rise with the lists' order; an empty list ranks
+/// 0, as no list does. Each distinct pool index is compared only while
+/// sorting the distinct ones.
+fn list_ranks(lists: &[Vec<u32>], used: impl Iterator<Item = u32>) -> HashMap<u32, u32> {
+    let mut idx: Vec<u32> = used.collect();
+    idx.sort_unstable();
+    idx.dedup();
+    let list = |i: u32| lists.get(i as usize).map(Vec::as_slice).unwrap_or_default();
+    idx.sort_by(|&a, &b| {
+        let (la, lb) = (list(a), list(b));
+        super::work::add(la.len().min(lb.len()));
+        la.cmp(lb)
+    });
+    let mut ranks = HashMap::with_capacity(idx.len());
+    let (mut rank, mut prev): (u32, &[u32]) = (0, &[]);
+    for i in idx {
+        let l = list(i);
+        if l != prev {
+            rank = rank.saturating_add(1);
+            prev = l;
+        }
+        ranks.insert(i, rank);
+    }
+    ranks
+}
+
 pub(crate) fn intern(ir: &mut DexIr, needs: &Needs) -> Result<Interned, WriteError> {
     let mut out = Interned::default();
 
@@ -335,6 +362,9 @@ pub(crate) fn intern(ir: &mut DexIr, needs: &Needs) -> Result<Interned, WriteErr
     let mut new_protos: Vec<&ProtoKey> = needs.protos.iter().collect();
     new_protos.sort_by_key(|p| p.key());
     for p in &new_protos {
+        if p.params.len() > MAX_PROTO_PARAMS {
+            return Err(WriteError::TooLarge);
+        }
         let params = if p.params.is_empty() {
             None
         } else {
@@ -352,18 +382,21 @@ pub(crate) fn intern(ir: &mut DexIr, needs: &Needs) -> Result<Interned, WriteErr
             params,
         });
     }
-    let lists = &ir.type_lists;
-    let params_of = |p: Option<&ProtoIr>| -> &[u32] {
+    // Each distinct parameter list gets a rank once, in list order (no
+    // parameters ranks 0), so the sort compares two numbers: protos that
+    // share one long list never walk it again.
+    let rank = list_ranks(&ir.type_lists, protos.iter().filter_map(|p| p.params));
+    let rank_of = |p: Option<&ProtoIr>| {
         p.and_then(|p| p.params)
-            .and_then(|l| lists.get(l as usize))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            .and_then(|l| rank.get(&l).copied())
+            .unwrap_or(0)
     };
     let (table, new_of) = sorted_unique(protos.len(), |a, b| {
         let (pa, pb) = (protos.get(a), protos.get(b));
+        super::work::add(1);
         pa.map(|p| p.ret)
             .cmp(&pb.map(|p| p.ret))
-            .then_with(|| params_of(pa).cmp(params_of(pb)))
+            .then_with(|| rank_of(pa).cmp(&rank_of(pb)))
     });
     if table.len() > MAX_ID_TABLE {
         return Err(WriteError::Full);

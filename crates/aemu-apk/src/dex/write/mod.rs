@@ -25,6 +25,45 @@ mod intern;
 mod ir;
 mod layout;
 
+/// Steps of work, counted in tests so a test bounds what a crafted input
+/// costs without timing it; a no-op outside tests.
+pub(crate) mod work {
+    #[cfg(test)]
+    use std::cell::Cell;
+
+    #[cfg(test)]
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+        static LIMIT: Cell<u64> = const { Cell::new(u64::MAX) };
+    }
+
+    /// Counts `n` steps; in tests, panics past the limit `start` set.
+    #[inline]
+    pub(crate) fn add(n: usize) {
+        #[cfg(test)]
+        {
+            let v = STEPS.get().saturating_add(n as u64);
+            STEPS.set(v);
+            assert!(v <= LIMIT.get(), "work limit passed: {v}");
+        }
+        #[cfg(not(test))]
+        let _ = n;
+    }
+
+    /// Starts counting from zero with `limit` steps allowed.
+    #[cfg(test)]
+    pub(crate) fn start(limit: u64) {
+        STEPS.set(0);
+        LIMIT.set(limit);
+    }
+
+    /// The steps counted since `start`.
+    #[cfg(test)]
+    pub(crate) fn steps() -> u64 {
+        STEPS.get()
+    }
+}
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -251,7 +290,67 @@ fn self_check(
             _ => return Err(fail()),
         }
     }
+    let ir = read_ir(out).map_err(|_| fail())?;
+    let map = ir::read_map(out).map_err(|_| fail())?;
+    if !tables_in_order(&ir, &map) {
+        return Err(fail());
+    }
     Ok(())
+}
+
+/// The format's own rules on the whole file, which the model doesn't
+/// check: each id table sorted and unique, each shorty its proto's, each
+/// class's interfaces unique, and the map list in offset order with each
+/// type once. All linear in the file (plus the sorts' log).
+fn tables_in_order(ir: &DexIr, map: &[(u16, u32, u32)]) -> bool {
+    fn rising<T: Ord>(v: impl IntoIterator<Item = T>) -> bool {
+        let mut prev: Option<T> = None;
+        for x in v {
+            if prev.as_ref().is_some_and(|p| *p >= x) {
+                return false;
+            }
+            prev = Some(x);
+        }
+        true
+    }
+    let list = |l: Option<u32>| {
+        l.and_then(|l| ir.type_lists.get(l as usize))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    // A type's shorty letter: its descriptor's first unit, `L` for arrays.
+    let letter = |t: u32| {
+        let first = ir
+            .types
+            .get(t as usize)
+            .and_then(|&s| ir.strings.get(s as usize))
+            .and_then(|u| u.first().copied());
+        match first {
+            Some(0x5b) => Some(u16::from(b'L')),
+            other => other,
+        }
+    };
+    let shorty_ok = |p: &ProtoIr| {
+        let want: Option<Vec<u16>> = std::iter::once(p.ret)
+            .chain(list(p.params).iter().copied())
+            .map(letter)
+            .collect();
+        want.as_deref() == ir.strings.get(p.shorty as usize).map(Vec::as_slice)
+    };
+    let mut types_seen = std::collections::HashSet::new();
+    rising(&ir.strings)
+        && rising(&ir.types)
+        && rising(ir.protos.iter().map(|p| (p.ret, list(p.params))))
+        && ir.protos.iter().all(shorty_ok)
+        && rising(ir.fields.iter().map(|f| (f.class, f.name, f.ty)))
+        && rising(ir.methods.iter().map(|m| (m.class, m.name, m.proto)))
+        && ir.classes.iter().all(|c| {
+            let l = list(c.interfaces);
+            let mut seen = std::collections::HashSet::with_capacity(l.len());
+            l.iter().all(|t| seen.insert(*t))
+        })
+        && rising(map.iter().map(|e| e.2))
+        && map.iter().all(|e| types_seen.insert(e.0))
 }
 
 #[cfg(test)]

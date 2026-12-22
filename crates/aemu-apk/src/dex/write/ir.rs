@@ -41,6 +41,16 @@ pub const NONE: u32 = u32::MAX;
 /// [`WriteError::TooLarge`].
 pub const MAX_IR_ITEMS: usize = 1 << 24;
 
+/// Most call sites read: `invoke-custom` names one in 16 bits.
+pub(crate) const MAX_CALL_SITES: u32 = 1 << 16;
+
+/// Most method handles read: they are named in 16 bits.
+pub(crate) const MAX_METHOD_HANDLES: u32 = (1 << 16) - 1;
+
+/// Most parameters of a proto: Dalvik passes at most 255 argument words,
+/// so no runtime method takes more.
+pub(crate) const MAX_PROTO_PARAMS: usize = 255;
+
 const PART: &str = "DEX";
 const MAP_CALL_SITE_IDS: u16 = 0x0007;
 const MAP_METHOD_HANDLES: u16 = 0x0008;
@@ -222,6 +232,7 @@ impl DebugInfoIr {
     /// The `(address, line)` entries the state machine emits, as the model
     /// reads them (wrapping arithmetic).
     pub fn lines(&self) -> Vec<(u32, u32)> {
+        super::work::add(self.ops.len());
         let mut out = Vec::new();
         let (mut addr, mut line) = (0u32, self.line_start);
         for op in &self.ops {
@@ -401,7 +412,7 @@ fn version_of(bytes: &[u8]) -> Result<u16, WriteError> {
 }
 
 /// The map list's `(type, size, offset)` entries; none when `map_off` is 0.
-fn read_map(bytes: &[u8]) -> Result<Vec<(u16, u32, u32)>, WriteError> {
+pub(crate) fn read_map(bytes: &[u8]) -> Result<Vec<(u16, u32, u32)>, WriteError> {
     let r = Reader::new(bytes, PART);
     let map_off = r.at(0x34).and_then(|mut r| r.u32()).map_err(bad)?;
     if map_off == 0 {
@@ -465,6 +476,7 @@ impl<'a> Rd<'a> {
 
     /// Charges `n` elements against the budget.
     fn charge(&mut self, n: usize) -> Result<(), WriteError> {
+        super::work::add(n);
         self.left = self.left.checked_sub(n).ok_or(WriteError::TooLarge)?;
         Ok(())
     }
@@ -544,6 +556,12 @@ impl<'a> Rd<'a> {
             let ret = r.u32().map_err(bad)?;
             let off = r.u32().map_err(bad)?;
             let params = self.type_list(off)?;
+            let count = params
+                .and_then(|l| self.ir.type_lists.get(l as usize))
+                .map_or(0, Vec::len);
+            if count > MAX_PROTO_PARAMS {
+                return Err(WriteError::TooLarge);
+            }
             protos.push(ProtoIr {
                 shorty,
                 ret,
@@ -606,18 +624,31 @@ impl<'a> Rd<'a> {
     }
 
     fn read_call_sites(&mut self, n: u32, off: u32) -> Result<(), WriteError> {
+        if n > MAX_CALL_SITES {
+            return Err(WriteError::Full);
+        }
         let mut r = self.entries((n, off), 4)?;
+        self.charge(n as usize)?;
         let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let at = r.u32().map_err(bad)?;
-            out.push(self.array(at)?.ok_or(WriteError::Incomplete)?);
+            let a = self.array(at)?.ok_or(WriteError::Incomplete)?;
+            // Each call site is written with its own array, so an array
+            // shared by several ids is charged once per id.
+            let len = self.ir.arrays.get(a as usize).map_or(0, Vec::len);
+            self.charge(len)?;
+            out.push(a);
         }
         self.ir.call_sites = out;
         Ok(())
     }
 
     fn read_method_handles(&mut self, n: u32, off: u32) -> Result<(), WriteError> {
+        if n > MAX_METHOD_HANDLES {
+            return Err(WriteError::Full);
+        }
         let mut r = self.entries((n, off), 8)?;
+        self.charge(n as usize)?;
         let mut out = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let kind = r.u16().map_err(bad)?;

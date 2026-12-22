@@ -1096,3 +1096,198 @@ fn shared_string_and_code_bytes_are_charged() {
     assert!(one(&v).complete());
     assert_eq!(read_ir(&v).unwrap_err(), WriteError::TooLarge);
 }
+
+// ---- Fix round 1: work bounds on crafted input, and the self-check ----
+
+/// A DEX whose `ids` call site ids all point at one array of `len` NULLs.
+fn aliased_sites(ids: usize, len: u32) -> Vec<u8> {
+    let mut b = Names::default();
+    b.t(OBJECT);
+    let mut item = uleb(len);
+    item.extend(std::iter::repeat_n(0x1e, len as usize));
+    b.spec.version = 38;
+    b.spec.call_sites = vec![item];
+    b.spec.call_site_ids = vec![0; ids];
+    b.spec.write()
+}
+
+#[test]
+fn call_sites_over_65536_refused_before_reading_them() {
+    let src = aliased_sites(1 << 20, 65_536);
+    work::start(1 << 22);
+    assert_eq!(read_ir(&src).unwrap_err(), WriteError::Full);
+    assert!(work::steps() < 70_000, "{}", work::steps());
+}
+
+#[test]
+fn method_handles_over_65535_refused() {
+    let mut b = Names::default();
+    let f = b.f(MAIN, "x", "I") as u16;
+    b.spec.version = 38;
+    b.spec.method_handles = vec![(0, f); 65_536];
+    let src = b.spec.write();
+    work::start(1 << 22);
+    assert_eq!(read_ir(&src).unwrap_err(), WriteError::Full);
+    assert!(work::steps() < 1_000, "{}", work::steps());
+}
+
+#[test]
+fn aliased_call_site_arrays_charged_for_each_id() {
+    // 65 536 ids on one array of 300 values: about 19.7 M values to write.
+    let src = aliased_sites(65_536, 300);
+    work::start(1 << 26);
+    assert_eq!(read_ir(&src).unwrap_err(), WriteError::TooLarge);
+    assert!(work::steps() <= MAX_IR_ITEMS as u64 + 70_000);
+}
+
+#[test]
+fn shared_call_site_array_hashed_once() {
+    let src = aliased_sites(2_000, 2_000);
+    let mut ir = read_ir(&src).unwrap();
+    let needs = intern::Needs::default();
+    let ids = intern::intern(&mut ir, &needs).unwrap();
+    work::start(1 << 26);
+    encode::link_handles_and_sites(&mut ir, &needs, &ids).unwrap();
+    assert!(work::steps() <= 2 * 2_000 + 2_000, "{}", work::steps());
+}
+
+#[test]
+fn layout_count_stops_at_the_output_cap() {
+    let src = aliased_sites(1, 1);
+    let mut ir = read_ir(&src).unwrap();
+    let ids = intern::intern(&mut ir, &intern::Needs::default()).unwrap();
+    let overflow = encode::remap(&mut ir, &ids).unwrap();
+    // One array of 2^20 longs (9 bytes each) behind 65 536 call sites:
+    // about 600 GB to count without a stop.
+    let mut big = vec![Val::Array(1 << 20)];
+    big.extend(std::iter::repeat_n(Val::Long(i64::MIN), 1 << 20));
+    let a = ir.call_sites[0];
+    ir.arrays[a as usize] = big;
+    ir.call_sites = vec![a; 65_536];
+    work::start(1 << 26);
+    assert_eq!(
+        layout::write_dex(&ir, &overflow).unwrap_err(),
+        WriteError::TooLarge
+    );
+    assert!(work::steps() < 20 << 20, "{}", work::steps());
+}
+
+#[test]
+fn shared_debug_info_lines_read_once() {
+    let src = rich();
+    let mut text = smali_of(&src, MAIN);
+    for k in 0..2_000 {
+        text.push_str(&format!(
+            "\n.method public static z{k}()V\n    .registers 0\n\n    return-void\n.end method\n"
+        ));
+    }
+    let class = parse_class(&text, MAIN).unwrap();
+    let (out, _) = rebuild_with_class(&src, class.clone()).unwrap();
+    // Every code item without inputs then shares one debug info of
+    // 100 000 lines.
+    let mut ir = read_ir(&out).unwrap();
+    let shared = ir.debug_infos.len() as u32;
+    ir.debug_infos.push(DebugInfoIr {
+        line_start: 1,
+        params: Vec::new(),
+        ops: vec![DebugOp::Special(0x0f); 100_000],
+    });
+    let mut sharing = 0;
+    for c in &mut ir.codes {
+        if c.code.ins == 0 {
+            c.debug = Some(shared);
+            sharing += 1;
+        }
+    }
+    assert!(sharing >= 2_000);
+    let crafted = write_ir(&ir).unwrap();
+    work::start(20 << 20);
+    let (_, summary) = rebuild_with_class(&crafted, class).unwrap();
+    assert!(work::steps() < 3_000_000, "{}", work::steps());
+    assert!(!summary.changed.is_empty());
+}
+
+#[test]
+fn proto_over_255_parameters_refused() {
+    let mut b = Names::default();
+    b.proto("V", &["I"; 255]);
+    assert!(read_ir(&b.spec.write()).is_ok());
+    let mut b = Names::default();
+    b.proto("V", &["I"; 256]);
+    work::start(1 << 20);
+    assert_eq!(read_ir(&b.spec.write()).unwrap_err(), WriteError::TooLarge);
+    assert!(work::steps() < 1_000, "{}", work::steps());
+    // A new one never comes from the class text: the assembler refuses it
+    // first (`intern` refuses it again as `TooLarge`).
+    let src = rich();
+    let params = "I".repeat(256);
+    let text = smali_of(&src, MAIN).replacen(
+        "const/4 v0, 0x1",
+        &format!("invoke-static {{}}, Lcom/a/Main;->w({params})V\n    const/4 v0, 0x1"),
+        1,
+    );
+    assert!(parse_class(&text, MAIN).is_err());
+}
+
+#[test]
+fn protos_sharing_a_parameter_list_compare_by_rank() {
+    let mut b = Names::default();
+    b.proto("V", &["I"; 255]);
+    let mut ir = read_ir(&b.spec.write()).unwrap();
+    let p = ir.protos[0];
+    ir.protos.extend(std::iter::repeat_n(p, 20_000));
+    work::start(1 << 26);
+    intern::intern(&mut ir, &intern::Needs::default()).unwrap();
+    assert_eq!(ir.protos.len(), 1);
+    assert!(work::steps() < 100_000, "{}", work::steps());
+}
+
+fn u32_at(v: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(v[at..at + 4].try_into().unwrap()) as usize
+}
+
+#[test]
+fn self_check_refuses_unsorted_ids_wrong_shorty_and_map_order() {
+    let src = rich();
+    let class = edited(&src, MAIN, "const/4 v0, 0x1", "const/4 v0, 0x2");
+    assert!(rebuild(&src, &class, |_| {}).is_ok());
+    let err = WriteError::SelfCheck(MAIN.to_string());
+    // The first two type ids swapped (primitive types Main's code doesn't
+    // name).
+    let r = rebuild(&src, &class, |out| {
+        let at = u32_at(out, 0x44);
+        for k in 0..4 {
+            out.swap(at + k, at + 4 + k);
+        }
+    });
+    assert_eq!(r.unwrap_err(), err);
+    // The last string id repeating the one before it.
+    let r = rebuild(&src, &class, |out| {
+        let at = u32_at(out, 0x3C);
+        let last = (u32_at(out, 0x38) - 1) * 4;
+        let before: Vec<u8> = out[at + last - 4..at + last].to_vec();
+        out[at + last..at + last + 4].copy_from_slice(&before);
+    });
+    assert_eq!(r.unwrap_err(), err);
+    // A proto's shorty swapped for another proto's.
+    let r = rebuild(&src, &class, |out| {
+        let (n, at) = (u32_at(out, 0x48), u32_at(out, 0x4C));
+        let first = u32_at(out, at);
+        let other = (1..n)
+            .map(|k| u32_at(out, at + 12 * k))
+            .find(|&s| s != first)
+            .unwrap();
+        out[at..at + 4].copy_from_slice(&(other as u32).to_le_bytes());
+    });
+    assert_eq!(r.unwrap_err(), err);
+    // The last two map entries swapped.
+    let r = rebuild(&src, &class, |out| {
+        let map = u32_at(out, 0x34);
+        let n = u32_at(out, map);
+        let (a, b) = (map + 4 + 12 * (n - 2), map + 4 + 12 * (n - 1));
+        for k in 0..12 {
+            out.swap(a + k, b + k);
+        }
+    });
+    assert_eq!(r.unwrap_err(), err);
+}

@@ -187,6 +187,7 @@ fn right_value<S: Sink>(s: &mut S, kind: u8, v: u64, width: usize) {
 /// Value tokens in byte order; the first one (the array's or annotation's
 /// head) without its value header byte.
 fn vals<S: Sink>(s: &mut S, toks: &[Val]) {
+    super::work::add(toks.len());
     for (k, t) in toks.iter().enumerate() {
         match *t {
             Val::Array(n) if k == 0 => uleb(s, n),
@@ -544,7 +545,11 @@ struct Offs {
     mismatch: bool,
 }
 
+/// The position, as every item takes it: past the output cap the pass
+/// stops at once, so the counting pass never walks a huge plan through.
 fn pos32<S: Sink>(s: &S) -> Result<u32, WriteError> {
+    super::work::add(1);
+    check_total(s.pos())?;
     u32::try_from(s.pos()).map_err(|_| WriteError::TooLarge)
 }
 

@@ -267,12 +267,8 @@ pub(crate) fn link_handles_and_sites(
     if ir.method_handles.len() > MAX_ID_TABLE {
         return Err(WriteError::Full);
     }
-    let mut sites: HashMap<Vec<Val>, u32> = HashMap::new();
-    for (k, a) in ir.call_sites.iter().enumerate() {
-        if let Some(vals) = ir.arrays.get(*a as usize) {
-            sites.entry(vals.clone()).or_insert(k as u32);
-        }
-    }
+    // The new class's call sites, as tokens: only these are looked up.
+    let mut wanted: Vec<Vec<Val>> = Vec::with_capacity(needs.call_sites.len());
     for c in &needs.call_sites {
         let vals = Resolver {
             ids,
@@ -281,13 +277,47 @@ pub(crate) fn link_handles_and_sites(
         }
         .site_tokens(c)
         .ok_or(WriteError::Incomplete)?;
+        wanted.push(vals);
+    }
+    // Each distinct array is hashed once, by its pool index: call site ids
+    // that share an array cost one step each, never a copy of it.
+    let mut found: HashMap<usize, u32> = HashMap::new();
+    {
+        // The first of equal wanted sites; later ones reuse its id below.
+        let mut by_tokens: HashMap<&[Val], usize> = HashMap::new();
+        for (k, v) in wanted.iter().enumerate() {
+            by_tokens.entry(v.as_slice()).or_insert(k);
+        }
+        let mut seen_arrays: HashSet<u32> = HashSet::new();
+        for (id, a) in ir.call_sites.iter().enumerate() {
+            super::work::add(1);
+            if !seen_arrays.insert(*a) {
+                continue;
+            }
+            let Some(vals) = ir.arrays.get(*a as usize) else {
+                continue;
+            };
+            super::work::add(vals.len());
+            if let Some(&k) = by_tokens.get(vals.as_slice()) {
+                found.entry(k).or_insert(id as u32);
+            }
+        }
+    }
+    let mut sites: HashMap<Vec<Val>, u32> = HashMap::new();
+    for (k, vals) in wanted.into_iter().enumerate() {
         if sites.contains_key(&vals) {
             continue;
         }
-        let id = u32::try_from(ir.call_sites.len()).map_err(|_| WriteError::Full)?;
-        let array = u32::try_from(ir.arrays.len()).map_err(|_| WriteError::TooLarge)?;
-        ir.arrays.push(vals.clone());
-        ir.call_sites.push(array);
+        let id = match found.get(&k) {
+            Some(&id) => id,
+            None => {
+                let id = u32::try_from(ir.call_sites.len()).map_err(|_| WriteError::Full)?;
+                let array = u32::try_from(ir.arrays.len()).map_err(|_| WriteError::TooLarge)?;
+                ir.arrays.push(vals.clone());
+                ir.call_sites.push(array);
+                id
+            }
+        };
         sites.insert(vals, id);
     }
     // `invoke-custom` names a call site in 16 bits.
@@ -378,25 +408,58 @@ pub(crate) fn same_code(a: &CodeIr, b: &CodeIr) -> bool {
         && tries_of(a) == tries_of(b)
 }
 
+/// One old debug info, read once per rebuild however many methods share
+/// it: its `.line` entries and how many leading parameter slots it uses
+/// (the last named one's index plus one).
+struct OldDebug {
+    lines: Vec<(u32, u32)>,
+    named: usize,
+}
+
+/// Old debug infos by pool index, each read once ([`OldDebug`]).
+#[derive(Default)]
+struct DebugMemo(HashMap<u32, OldDebug>);
+
+impl DebugMemo {
+    fn get(&mut self, ir: &DexIr, d: u32) -> Option<&OldDebug> {
+        let info = ir.debug_infos.get(d as usize)?;
+        Some(self.0.entry(d).or_insert_with(|| {
+            OldDebug {
+                lines: info.lines(),
+                named: info
+                    .params
+                    .iter()
+                    .rposition(|&p| p != NONE)
+                    .map_or(0, |k| k + 1),
+            }
+        }))
+    }
+}
+
 /// Whether the old debug info gives the new method's `.line` entries and
-/// parameter names.
-fn same_debug(ir: &DexIr, old: Option<u32>, new: &CodeIr, res: &Resolver<'_>) -> bool {
-    let (lines, params) = match old.and_then(|d| ir.debug_infos.get(d as usize)) {
-        Some(d) => (d.lines(), d.params.as_slice()),
-        None => (Vec::new(), &[][..]),
+/// parameter names. The work is the new method's size: the old info's
+/// lines come from `memo`, and its names past the new ones are known to be
+/// unnamed from `named`.
+fn same_debug(
+    ir: &DexIr,
+    memo: &mut DebugMemo,
+    old: Option<u32>,
+    new: &CodeIr,
+    res: &Resolver<'_>,
+) -> bool {
+    let (lines, named, params) = match old {
+        Some(d) => match (memo.get(ir, d), ir.debug_infos.get(d as usize)) {
+            (Some(m), Some(info)) => (m.lines.as_slice(), m.named, info.params.as_slice()),
+            _ => return false,
+        },
+        None => (&[][..], 0, &[][..]),
     };
-    if lines != new.lines {
+    if lines != new.lines.as_slice() || named > new.params.len() {
         return false;
     }
-    let n = params.len().max(new.params.len());
-    (0..n).all(|k| {
+    new.params.iter().enumerate().all(|(k, new)| {
         let old = params.get(k).copied().filter(|&p| p != NONE);
-        let new = new
-            .params
-            .get(k)
-            .cloned()
-            .flatten()
-            .and_then(|s| res.string(&s));
+        let new = new.clone().and_then(|s| res.string(&s));
         old == new
     })
 }
@@ -478,6 +541,7 @@ pub(crate) fn build_class(
     let old = *ir.classes.get(ci).ok_or(WriteError::Incomplete)?;
     let ty = |d: &str| res.type_(d).ok_or(WriteError::Incomplete);
     let mut out = Outcome::default();
+    let mut debug_memo = DebugMemo::default();
 
     // Class order is never reshuffled: a new superclass or interface
     // defined later in this file is refused.
@@ -575,7 +639,7 @@ pub(crate) fn build_class(
                 Some(match reuse {
                     Some(c) => {
                         let old_debug = ir.codes.get(c as usize).and_then(|o| o.debug);
-                        if same_debug(ir, old_debug, &new, res) {
+                        if same_debug(ir, &mut debug_memo, old_debug, &new, res) {
                             c
                         } else {
                             let debug = match build_debug(&new, res) {
