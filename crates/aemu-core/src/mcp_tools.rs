@@ -922,6 +922,17 @@ fn level_name(l: LogLevel) -> &'static str {
     }
 }
 
+/// A log line as an answer shows it: its texts cleaned and redacted.
+fn shown_line(line: &LogLine) -> LogLine {
+    LogLine {
+        time: clean(&line.time),
+        tag: clean(&line.tag),
+        message: clean(&line.message),
+        process: line.process.as_deref().map(clean),
+        ..line.clone()
+    }
+}
+
 fn logcat(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
     let device = device_arg(q, args)?;
     let query = opt_text(args, "query")?;
@@ -945,8 +956,11 @@ fn logcat(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
         .unwrap_or(0);
     let mut annotator = Annotator::new(snap.system_pid);
     let mut pids = PidTracker::new();
-    let mut matched: Vec<&LogLine> = Vec::new();
+    let mut matched: Vec<LogLine> = Vec::new();
     for line in &snap.lines {
+        // Markers, processes and `is:secret` come from the raw line; the
+        // query's text tests see only what an answer shows (no oracle on
+        // hidden text).
         let annotation = annotator.annotate(line);
         pids.observe(&annotation);
         let info = LineInfo {
@@ -954,8 +968,9 @@ fn logcat(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
             annotation,
             line,
         };
-        if parsed.matches(line, &info, newest) {
-            matched.push(line);
+        let shown = shown_line(line);
+        if parsed.matches(&shown, &info, newest) {
+            matched.push(shown);
         }
     }
     // Paged from the newest end (a size cut keeps the newest), shown
@@ -1018,6 +1033,32 @@ fn state_name(s: &FlowState) -> String {
     }
 }
 
+/// Whether a secret rule flags `text` (the redaction's test).
+fn flagged(text: &str) -> bool {
+    crate::secrets::has_secret(text)
+}
+
+/// A flow's summary as an answer shows it: the path as the redacted URL
+/// shows it (token query values, flagged segments), the host without
+/// user info, every other text cleaned and redacted. Filters match this,
+/// never the raw summary, and rows are built from it.
+fn shown_summary(s: &FlowSummary) -> FlowSummary {
+    FlowSummary {
+        method: clean(&s.method),
+        scheme: clean(&s.scheme),
+        host: clean(crate::strip_user_info(&s.host)),
+        path: clean(&crate::redacted_path(&s.path, &flagged)),
+        package: s.package.as_deref().map(clean),
+        content_type: s.content_type.as_deref().map(clean),
+        state: match &s.state {
+            FlowState::Error(e) => FlowState::Error(clean(e)),
+            other => other.clone(),
+        },
+        ..s.clone()
+    }
+}
+
+/// One row; `s` is a [`shown_summary`].
 fn flow_row(s: &FlowSummary) -> Value {
     json!({
         "id": s.id.0,
@@ -1045,13 +1086,15 @@ fn traffic_flows(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError
     let snap = q.flows(&device.id);
     let (query, errors) = FlowQuery::parse(&filter);
     let facts = Tags(&snap);
-    let mut rows: Vec<&FlowSummary> = snap
+    let mut rows: Vec<FlowSummary> = snap
         .rows
         .iter()
-        .filter(|s| s.device == device.id && query.matches_with(s, &facts))
+        .filter(|s| s.device == device.id)
+        .map(shown_summary)
+        .filter(|s| query.matches_with(s, &facts))
         .collect();
     rows.sort_by_key(|s| std::cmp::Reverse(s.id));
-    let items: Vec<Value> = rows.into_iter().map(flow_row).collect();
+    let items: Vec<Value> = rows.iter().map(flow_row).collect();
     let mut head = Map::new();
     head.insert("device".into(), json!(device.id));
     head.insert(
@@ -1074,15 +1117,12 @@ fn traffic_flows(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError
     Ok(page(head, "flows", items, offset, size))
 }
 
-/// A head's lines as text: credential headers' values masked.
+/// A head's lines as text: credential headers and flagged values masked,
+/// and a URL in a value (`Location`, `Referer`) masked as the redacted URL.
 fn head_text(first: &str, headers: &[Header]) -> String {
     let mut out = String::from(first);
     for h in headers {
-        let value = if crate::is_credential_header(&h.name) {
-            crate::REDACTED.to_owned()
-        } else {
-            String::from_utf8_lossy(&h.value).into_owned()
-        };
+        let value = crate::redacted_header_value(h, &flagged);
         out.push('\n');
         out.push_str(&h.name);
         out.push_str(": ");
@@ -1131,8 +1171,9 @@ fn traffic_flow(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError>
     let f = q.flow(id, include_body).ok_or_else(|| {
         format!("No flow {id} in the traffic shown. Call traffic_flows for the ids.")
     })?;
-    let s = &f.summary;
-    let url = crate::redacted_url(s, &|t: &str| crate::secrets::has_secret(t));
+    let url = crate::redacted_url(&f.summary, &flagged);
+    let shown = shown_summary(&f.summary);
+    let s = &shown;
     let request_line = format!("{} {}", s.method, url);
     let status_line = match s.status {
         Some(code) => format!("HTTP {code}"),
@@ -1256,7 +1297,7 @@ fn findings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
                 "rule": f.rule,
                 "side": match f.side { crate::Side::Request => "request", crate::Side::Response => "response" },
                 "where": where_text(&f.at),
-                "host": host,
+                "host": crate::strip_user_info(&host),
                 "path": path,
                 "count": g.count,
                 "sample_flows": g.flows,
@@ -1299,7 +1340,7 @@ fn tls_rejections(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryErro
                 })
                 .map(|((host, count), reason)| {
                     json!({
-                        "host": host,
+                        "host": crate::strip_user_info(host),
                         "count": count,
                         "likely_reason": reason.map_or("Not analysed yet: the app's report isn't cached", |r| r.text()),
                         "masvs": reason.map(|r| masvs_value(masvs_for(MasvsSource::Reject(&r)))),
@@ -1421,8 +1462,13 @@ fn workbench_strings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryE
     let pattern = text_arg(args, "pattern")?;
     let offset = skip_count(args, STRINGS_PAGE)?;
     let (hits, more, notes) = q.workbench_strings(session, &pattern)?;
+    // The search matched the raw text; a hit whose shown text no longer
+    // holds the pattern (it matched inside hidden text) is dropped, so the
+    // answer is no oracle on what redaction hides.
+    let wanted = pattern.to_lowercase();
     let items: Vec<Value> = hits
         .into_iter()
+        .filter(|h| clean(&h.text).to_lowercase().contains(&wanted))
         .take(crate::workbench::MAX_CODE_HITS)
         .map(|h| json!({"kind": h.kind, "text": h.text, "place": h.place}))
         .collect();
@@ -2566,6 +2612,126 @@ mod tests {
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
         );
         assert_eq!(plain("a\nb\tc\rd\u{0}"), "a\nb\tc\u{240d}d\u{2400}");
+    }
+
+    /// A flow whose URL, host and a header carry what the redacted URL
+    /// hides: a session query value, user info and a Location URL.
+    fn leaky(id: u64) -> FlowSummary {
+        summary(
+            id,
+            "dev1",
+            "user:pw0rdX@api.example.com",
+            "/cb?code=abc123&session=opaque0paque#f",
+            FlowState::Complete,
+        )
+    }
+
+    #[tokio::test]
+    async fn opaque_query_values_never_leak() {
+        let mut fake = full();
+        fake.flows.rows.push(leaky(303));
+        fake.findings.rows.push(leaky(303));
+        fake.findings.by_flow.insert(
+            FlowId(303),
+            vec![Finding {
+                kind: FindingKind::TokenInUrl,
+                side: crate::Side::Request,
+                at: Where::Query("session".into()),
+                rule: "token-in-url",
+            }],
+        );
+        fake.flow = Some(FlowText {
+            summary: leaky(303),
+            req_headers: vec![Header {
+                name: "Referer".into(),
+                value: b"https://x.example/a?session=opaque0paque".to_vec(),
+            }],
+            res_headers: vec![Header {
+                name: "Location".into(),
+                value: b"/next?sid=opaque0paque&x=1".to_vec(),
+            }],
+            req_body: None,
+            res_body: None,
+        });
+        let (mcp, _) = tools_of(fake);
+        for (name, args) in [
+            ("traffic_flows", json!({"device": "dev1", "page_size": 5})),
+            ("traffic_flow", json!({"flow": 303, "include_body": true})),
+            ("findings", json!({"device": "dev1"})),
+        ] {
+            let r = call(&mcp, name, args).await;
+            assert!(!r.is_error, "{name}: {}", r.text);
+            let all = format!("{}{}", r.text, r.structured.unwrap());
+            assert!(!all.contains("opaque0paque"), "{name}: {all}");
+            assert!(!all.contains("pw0rdX"), "{name}: {all}");
+        }
+        // What isn't hidden stays.
+        let r = call(
+            &mcp,
+            "traffic_flows",
+            json!({"device": "dev1", "page_size": 1}),
+        )
+        .await;
+        assert_eq!(
+            structured(&r)["flows"][0]["path"],
+            "/cb?code=abc123&session=[redacted]#f"
+        );
+        assert_eq!(structured(&r)["flows"][0]["host"], "api.example.com");
+    }
+
+    #[tokio::test]
+    async fn filters_never_match_inside_hidden_text() {
+        let mut fake = full();
+        fake.flows.rows.push(leaky(303));
+        let (mcp, _) = tools_of(fake);
+        // Logcat: the token's middle matches only inside the hidden text.
+        let r = call(
+            &mcp,
+            "logcat",
+            json!({"device": "dev1", "query": "message:C3d4A1b2"}),
+        )
+        .await;
+        assert_eq!(structured(&r)["total"], 0, "{}", r.text);
+        // `is:secret` still finds the line (from the raw text).
+        let r = call(
+            &mcp,
+            "logcat",
+            json!({"device": "dev1", "query": "is:secret"}),
+        )
+        .await;
+        assert_eq!(structured(&r)["total"], 1, "{}", r.text);
+        // Traffic: hidden query values and user info don't match.
+        for filter in ["path:opaque0paque", "host:pw0rdX", "opaque0paque"] {
+            let r = call(
+                &mcp,
+                "traffic_flows",
+                json!({"device": "dev1", "filter": filter}),
+            )
+            .await;
+            assert_eq!(structured(&r)["total"], 0, "{filter}: {}", r.text);
+        }
+        let r = call(
+            &mcp,
+            "traffic_flows",
+            json!({"device": "dev1", "filter": "path:code=abc123"}),
+        )
+        .await;
+        assert_eq!(structured(&r)["total"], 1);
+        // Strings: a hit whose shown text lost the pattern is dropped.
+        let r = call(
+            &mcp,
+            "workbench_strings",
+            json!({"session": 3, "pattern": "C3d4A1b2"}),
+        )
+        .await;
+        assert_eq!(structured(&r)["total"], 0, "{}", r.text);
+        let r = call(
+            &mcp,
+            "workbench_strings",
+            json!({"session": 3, "pattern": "TEXT 1"}),
+        )
+        .await;
+        assert!(structured(&r)["total"].as_u64().unwrap() > 0);
     }
 
     #[tokio::test]

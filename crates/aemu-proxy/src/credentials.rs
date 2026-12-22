@@ -127,6 +127,40 @@ pub fn redacted_url(s: &FlowSummary, is_secret: &dyn Fn(&str) -> bool) -> String
     .url(s)
 }
 
+/// A flow's path (with its query and fragment) as [`redacted_url`] writes
+/// it: flagged segments, query values of token parameters and flagged
+/// pairs and fragments are `[redacted]`.
+pub fn redacted_path(path: &str, is_secret: &dyn Fn(&str) -> bool) -> String {
+    Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    }
+    .path(path)
+}
+
+/// A host as [`redacted_url`] writes it: without user info before `@`
+/// (a loaded session may keep it).
+pub fn strip_user_info(host: &str) -> &str {
+    host.rsplit_once('@').map_or(host, |(_, h)| h)
+}
+
+/// A header's value as "Export without credentials" writes it, and more:
+/// `[redacted]` for a credential header or a flagged value, and a value
+/// that holds a URL (`?` or `#`, as `Location` and `Referer` do) with its
+/// query and fragment masked as [`redacted_path`] masks them.
+pub fn redacted_header_value(h: &Header, is_secret: &dyn Fn(&str) -> bool) -> String {
+    let r = Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    };
+    let value = r.header_value(h);
+    if value.contains(['?', '#']) {
+        r.path(&value)
+    } else {
+        value
+    }
+}
+
 /// Query parameter names that carry a password or client secret (compared
 /// in lower case, with `-` read as `_`). The one list: Redact mode masks
 /// their values (they are token parameters too), and the findings report
@@ -329,7 +363,20 @@ impl Redactor<'_> {
         if !self.redacting() {
             return s.url();
         }
-        let (path, query, fragment) = split_path(&s.path);
+        let summary = FlowSummary {
+            path: self.path(&s.path),
+            host: strip_user_info(&s.host).to_owned(),
+            ..s.clone()
+        };
+        summary.url()
+    }
+
+    /// A path with its query and fragment as [`url`](Self::url) writes it.
+    fn path(&self, path: &str) -> String {
+        if !self.redacting() {
+            return path.to_owned();
+        }
+        let (path, query, fragment) = split_path(path);
         let mask = |part: &str| -> String {
             if self.flags(part) || self.flags(&percent_decode(part, false)) {
                 REDACTED.to_owned()
@@ -361,14 +408,7 @@ impl Redactor<'_> {
             out.push('#');
             out.push_str(&mask(f));
         }
-        // User info before the host (a loaded session may keep it) goes.
-        let host = s.host.rsplit_once('@').map_or(s.host.as_str(), |(_, h)| h);
-        let summary = FlowSummary {
-            path: out,
-            host: host.to_owned(),
-            ..s.clone()
-        };
-        summary.url()
+        out
     }
 
     /// The query's `(name, value)` pairs, percent-decoded (lossy); flagged
@@ -538,6 +578,36 @@ pub(crate) mod tests {
         for name in ["page", "q", "sidebar", "tokens_left"] {
             assert!(!is_token_param(name), "{name}");
         }
+    }
+
+    #[test]
+    fn path_host_and_header_parts_match_the_redacted_url() {
+        let never = |_: &str| false;
+        let path = "/cb?code=abc123&session=opaque#f";
+        assert_eq!(
+            redacted_path(path, &never),
+            "/cb?code=abc123&session=[redacted]#f"
+        );
+        let d = detail(path, &[], &[]);
+        assert!(redacted_url(&d.summary, &never).ends_with(&redacted_path(path, &never)));
+        assert_eq!(strip_user_info("u:pw@api.example.com"), "api.example.com");
+        assert_eq!(strip_user_info("api.example.com"), "api.example.com");
+        let h = |name: &str, value: &str| Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        };
+        assert_eq!(
+            redacted_header_value(&h("Location", "/next?sid=opaque&x=1"), &never),
+            "/next?sid=[redacted]&x=1"
+        );
+        assert_eq!(
+            redacted_header_value(&h("Authorization", "Bearer x"), &never),
+            REDACTED
+        );
+        assert_eq!(
+            redacted_header_value(&h("Accept", "text/html"), &never),
+            "text/html"
+        );
     }
 
     #[test]
