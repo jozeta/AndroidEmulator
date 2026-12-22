@@ -2217,6 +2217,40 @@ async fn annotations_kept_per_apk_and_refused_off_the_app() {
     );
 }
 
+/// A multi-line PEM key in a DEX string: a Strings hit whose window holds
+/// the key's last lines and END line, but not its BEGIN line, still shows
+/// none of the key (the real search, the real MCP tool).
+#[tokio::test]
+async fn mcp_strings_never_show_a_pem_body_cut_from_its_begin_line() {
+    use crate::mcp_tools::{CoreMcp, CoreReader};
+    use aemu_mcp::McpHandler;
+    const TAIL: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamts";
+    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n"); // fake fixture, secret-scan:allow
+    for _ in 0..10 {
+        pem.push_str("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n");
+    }
+    pem.push_str(TAIL);
+    pem.push_str("\n-----END PRIVATE KEY----- foundme");
+    let env = env();
+    let (id, _) = open(&env, &app_apk(&[pem]), 1).await;
+    // The window's own search builds the Strings index.
+    results(search(&env, id, text_search("hello", false), 2).await);
+    let mcp = CoreMcp::new(std::sync::Arc::new(CoreReader::new(
+        std::sync::Arc::downgrade(&env.core),
+    )));
+    let r = mcp
+        .call(
+            "workbench_strings",
+            serde_json::json!({"session": id.0, "pattern": "foundme"}),
+        )
+        .await;
+    assert!(!r.is_error, "{}", r.text);
+    let all = format!("{}{}", r.text, r.structured.unwrap());
+    assert!(all.contains("foundme"), "{all}");
+    assert!(!all.contains(&TAIL[..20]), "{all}");
+    assert!(!all.contains("MIIEvQ"), "{all}");
+}
+
 /// The AI connection's reads (D20.6): only built indexes, never a build;
 /// a method printed with its real names, never the user's renames.
 #[tokio::test]

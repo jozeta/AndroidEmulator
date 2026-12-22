@@ -182,7 +182,8 @@ pub use aemu_proxy::{
 };
 /// The URL as the HAR "Export without credentials" writes it (for reports).
 pub use aemu_proxy::{
-    redacted_form_body, redacted_header_value, redacted_path, redacted_url, strip_user_info,
+    redacted_form_body, redacted_header_value, redacted_path, redacted_path_with, redacted_url,
+    strip_user_info,
 };
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_VERSION,

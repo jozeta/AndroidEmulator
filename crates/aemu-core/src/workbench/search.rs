@@ -528,12 +528,28 @@ fn hit(e: &CodeEntry, first: &Range<usize>, matcher: &Matcher, keys: &mut usize)
         .unwrap_or(0);
     let hi = ceil_boundary(&e.text, win.end.saturating_add(SECRET_REACH));
     let around = e.text.get(lo..hi).unwrap_or_default();
-    let secrets_all: Vec<Range<usize>> = crate::secrets::scan_all(around, MAX_SCANNED_SECRETS)
+    let mut secrets_all: Vec<Range<usize>> = crate::secrets::scan_all(around, MAX_SCANNED_SECRETS)
         .0
         .into_iter()
         .map(|h| h.start + lo..h.end + lo)
         .collect();
-    let mut secrets = clip(&secrets_all, &win);
+    // What the redaction hides over the whole entry, a private key's PEM
+    // block included (no `SECRET_RULES` rule covers its body): a window
+    // that starts inside the body has no BEGIN line of its own.
+    secrets_all.extend(
+        crate::secrets::redaction_ranges(&e.text)
+            .into_iter()
+            .map(|(s, end)| s..end),
+    );
+    let mut clipped = clip(&secrets_all, &win);
+    clipped.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut secrets: Vec<Range<usize>> = Vec::new();
+    for r in clipped {
+        match secrets.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => secrets.push(r),
+        }
+    }
     secrets.truncate(MAX_RANGES);
     let matches = match matcher {
         Matcher::Regex(re) => {
