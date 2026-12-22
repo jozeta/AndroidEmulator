@@ -1510,6 +1510,17 @@ pub(crate) fn with_kept_copies(core: &SharedCore, id: &str, mut entry: Live) -> 
 /// Runs a tool command in the background and answers with `Event::Tool`.
 /// Stopping, closing and typing into the shell are done right here.
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
+    // Route playback is settled here, in arrival order: a Stop right
+    // after a Play finds it.
+    let cmd = match cmd {
+        ToolCommand::Sim(c) if c.kind().is_route() => {
+            for u in crate::sim::run_route(core, &id, c) {
+                emit(core, &id, u);
+            }
+            return;
+        }
+        cmd => cmd,
+    };
     let mut ticket = Ticket::default();
     match &cmd {
         ToolCommand::StartLogcat { .. } | ToolCommand::StartLogcatSince { .. } => {

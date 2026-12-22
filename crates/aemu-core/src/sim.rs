@@ -51,6 +51,13 @@ pub enum SimCommand {
     SetPosture(Posture),
     /// Asks whether the device has a hinge (`HingePresent`).
     ProbeHinge,
+    /// Plays a route (D1.5), replacing any playing on the device; its
+    /// progress comes as `RouteAt`.
+    PlayRoute(crate::geo::PlayPlan),
+    /// Pauses the playing route, or resumes it when paused.
+    PauseRoute,
+    /// Stops the route.
+    StopRoute,
 }
 
 /// Which [`SimCommand`] an update is about (pre-flight #33).
@@ -66,6 +73,19 @@ pub enum SimCommandKind {
     SetSensor,
     SetPosture,
     ProbeHinge,
+    PlayRoute,
+    PauseRoute,
+    StopRoute,
+}
+
+impl SimCommandKind {
+    /// Route playback, handled as it arrives (see `tools::handle`).
+    pub fn is_route(self) -> bool {
+        matches!(
+            self,
+            SimCommandKind::PlayRoute | SimCommandKind::PauseRoute | SimCommandKind::StopRoute
+        )
+    }
 }
 
 impl SimCommand {
@@ -81,6 +101,9 @@ impl SimCommand {
             SimCommand::SetSensor { .. } => SimCommandKind::SetSensor,
             SimCommand::SetPosture(_) => SimCommandKind::SetPosture,
             SimCommand::ProbeHinge => SimCommandKind::ProbeHinge,
+            SimCommand::PlayRoute(_) => SimCommandKind::PlayRoute,
+            SimCommand::PauseRoute => SimCommandKind::PauseRoute,
+            SimCommand::StopRoute => SimCommandKind::StopRoute,
         }
     }
 }
@@ -120,6 +143,10 @@ impl std::fmt::Debug for SimCommand {
                 .finish(),
             SimCommand::SetPosture(p) => f.debug_tuple("SetPosture").field(p).finish(),
             SimCommand::ProbeHinge => f.write_str("ProbeHinge"),
+            // The plan's `Debug` shows its point count, never a point.
+            SimCommand::PlayRoute(plan) => f.debug_tuple("PlayRoute").field(plan).finish(),
+            SimCommand::PauseRoute => f.write_str("PauseRoute"),
+            SimCommand::StopRoute => f.write_str("StopRoute"),
         }
     }
 }
@@ -139,6 +166,9 @@ pub enum SimUpdate {
     BatteryBaseline(BatteryState),
     /// Refused or failed; a plain sentence.
     Failed(UserError),
+    /// A route's progress: the index of the point last sent, and whether
+    /// it plays (false once paused, stopped or ended).
+    RouteAt { index: usize, playing: bool },
 }
 
 /// Latitude −90..90, longitude −180..180 (finite decimal degrees) and
@@ -234,13 +264,13 @@ pub fn check_sensor(target: SensorTarget, values: &[f32]) -> Result<(), &'static
 }
 
 /// A refusal at the field: nothing was sent.
-fn refused(why: &str) -> UserError {
+pub(crate) fn refused(why: &str) -> UserError {
     uerr(why, "Change the value and try again.", "")
 }
 
 /// A call that failed: the gRPC status name only, never the emulator's
 /// message (it could echo what was sent).
-fn failed(what: &str, e: &EmuError) -> UserError {
+pub(crate) fn failed(what: &str, e: &EmuError) -> UserError {
     uerr(
         format!("Couldn't {what}: {}", crate::tools::grpc_code(e)),
         "Try again.",
@@ -271,7 +301,33 @@ fn running(
 /// `Ok`.
 pub(crate) async fn run(core: &SharedCore, id: &str, cmd: SimCommand) -> Vec<ToolUpdate> {
     let kind = cmd.kind();
-    let updates = match run_inner(core, id, cmd).await {
+    let result = if kind.is_route() {
+        route(core, id, cmd)
+    } else {
+        run_inner(core, id, cmd).await
+    };
+    answers(kind, result)
+}
+
+/// Runs a route command at once (`PlayRoute` starts its task); answered as
+/// [`run`] answers.
+pub(crate) fn run_route(core: &SharedCore, id: &str, cmd: SimCommand) -> Vec<ToolUpdate> {
+    answers(cmd.kind(), route(core, id, cmd))
+}
+
+fn route(core: &SharedCore, id: &str, cmd: SimCommand) -> Result<Vec<SimUpdate>, UserError> {
+    use crate::geo::play;
+    match cmd {
+        SimCommand::PlayRoute(plan) => play::play(core, id, plan).map(|()| vec![]),
+        SimCommand::PauseRoute => play::pause(core, id).map(|u| vec![u]),
+        SimCommand::StopRoute => Ok(play::stop(core, id).into_iter().collect()),
+        _ => Ok(vec![]),
+    }
+}
+
+/// The updates of a command's result: `Done` after one that went through.
+fn answers(kind: SimCommandKind, result: Result<Vec<SimUpdate>, UserError>) -> Vec<ToolUpdate> {
+    let updates = match result {
         Ok(mut u) => {
             let refused_reply =
                 matches!(u.last(), Some(SimUpdate::PhoneReply(r)) if *r != PhoneResult::Ok);
@@ -390,6 +446,10 @@ async fn run_inner(
                 .await
                 .map_err(|e| failed("ask for the hinge", &e))?;
             Ok(vec![SimUpdate::HingePresent(hinge.is_some())])
+        }
+        // `run` sends these to `route`.
+        cmd @ (SimCommand::PlayRoute(_) | SimCommand::PauseRoute | SimCommand::StopRoute) => {
+            route(core, id, cmd)
         }
     }
 }
@@ -624,6 +684,17 @@ mod tests {
                 SimCommandKind::SetPosture,
             ),
             (SimCommand::ProbeHinge, SimCommandKind::ProbeHinge),
+            (
+                SimCommand::PlayRoute(crate::geo::PlayPlan {
+                    points: vec![],
+                    multiplier: 1,
+                    kmh: 50.0,
+                    repeat: crate::geo::Repeat::Off,
+                }),
+                SimCommandKind::PlayRoute,
+            ),
+            (SimCommand::PauseRoute, SimCommandKind::PauseRoute),
+            (SimCommand::StopRoute, SimCommandKind::StopRoute),
         ];
         for (cmd, kind) in pairs {
             assert_eq!(cmd.kind(), kind);

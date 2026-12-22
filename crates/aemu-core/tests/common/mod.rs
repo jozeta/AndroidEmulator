@@ -556,6 +556,12 @@ impl Attached {
         }
     }
 
+    /// Ends the "emulator" process: the core sees the device stop.
+    pub fn kill_emulator(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub fn end(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

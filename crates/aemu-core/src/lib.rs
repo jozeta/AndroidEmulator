@@ -27,6 +27,7 @@ mod flowquery;
 mod flowsearch;
 mod frames;
 mod frida;
+mod geo;
 mod h2view;
 mod hexdata;
 mod highlights;
@@ -185,6 +186,12 @@ pub use frida::{
     RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView, SAVED_OUTPUT,
     SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,
+};
+pub use geo::{
+    DEFAULT_KMH, KMH_RANGE, MAX_ATTR_BYTES, MAX_COORD_TEXT, MAX_INTERVAL, MAX_ROUTE_BYTES,
+    MAX_ROUTE_POINTS, MAX_TRACK_NAME, MAX_TRACKS, MAX_XML_DEPTH, MIN_INTERVAL, MULTIPLIERS,
+    PlayPlan, Repeat, RouteError, RouteKind, RoutePoint, Track, bearing_deg, check_play_plan,
+    fixes, great_circle_m, open_route, parse_route, sends,
 };
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
@@ -1211,6 +1218,7 @@ fn build_core(
         workspaces,
         open_workspaces: workspace::OpenWorkspaces::default(),
         workbenches: workbench::Workbenches::default(),
+        routes: geo::play::Playbacks::default(),
     });
     (core, devices_rx, certs_rx, warning)
 }
@@ -1373,6 +1381,8 @@ async fn run(
                 workbench::quit(&core).await;
                 // Devices are switched off the proxy, and their Frida
                 // servers stopped, before they stop (each within 3 s).
+                // A route playing stops sending.
+                geo::play::quit(&core);
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
@@ -1391,6 +1401,8 @@ async fn run(
                 // A reopen still running does nothing more.
                 workspace::quit(&core);
                 workbench::quit(&core).await;
+                // A route playing stops sending.
+                geo::play::quit(&core);
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;

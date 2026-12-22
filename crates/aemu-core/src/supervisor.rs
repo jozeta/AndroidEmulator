@@ -120,6 +120,7 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
     crate::frida::device_gone(core, id);
+    crate::geo::play::device_gone(core, id);
     crate::timeline::on_device_change(core, id);
     core.emit_devices();
     if relist {
@@ -163,6 +164,7 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
     crate::frida::device_gone(core, id);
+    crate::geo::play::device_gone(core, id);
     crate::timeline::on_device_change(core, id);
     core.error(err);
     if let Some(name) = lost {
@@ -844,6 +846,7 @@ pub(crate) fn request_stop(core: &SharedCore, id: &str) -> Option<oneshot::Recei
 
 /// Stop, then start again with a normal boot.
 pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserError> {
+    crate::geo::play::device_gone(&core, &id);
     tokio::join!(
         crate::proxy::off_bounded(&core, &id),
         crate::frida::off_bounded(&core, &id)

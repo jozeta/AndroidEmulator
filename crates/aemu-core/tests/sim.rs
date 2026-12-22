@@ -370,3 +370,139 @@ fn refused_when_device_not_running() {
         assert!(e.title.contains("isn't running"), "{e:?}");
     }
 }
+
+/// How many fixes the fake emulator got.
+fn gps_calls(a: &Attached) -> usize {
+    a.fake
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("set_gps"))
+        .count()
+}
+
+/// Waits until the fake got `n` fixes in all.
+fn wait_gps(a: &Attached, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while gps_calls(a) < n {
+        assert!(Instant::now() < deadline, "only {} fixes", gps_calls(a));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No fix arrives for 2.5 s (a running playback sends one a second).
+fn assert_quiet(a: &Attached) {
+    // A send already on its way may still land.
+    std::thread::sleep(Duration::from_millis(400));
+    let n = gps_calls(a);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(gps_calls(a), n, "fixes went on");
+}
+
+/// A small untimed loop: it plays until stopped.
+fn looping_route() -> PlayPlan {
+    let p = |lat, lon| RoutePoint {
+        lat,
+        lon,
+        ele: None,
+        time_ms: None,
+    };
+    PlayPlan {
+        points: vec![p(59.0, 18.0), p(59.0, 18.001), p(59.001, 18.001)],
+        multiplier: 1,
+        kmh: DEFAULT_KMH,
+        repeat: Repeat::Loop,
+    }
+}
+
+/// Starts the loop and waits for its first two fixes.
+fn play(a: &mut Attached) {
+    sim(a, SimCommand::PlayRoute(looping_route()));
+    let id = a.id.clone();
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::Done(SimCommandKind::PlayRoute))
+        )
+    });
+    wait_gps(a, 2);
+}
+
+#[test]
+fn route_plays_at_1_hz_pauses_resumes_and_stops() {
+    let mut a = Attached::new(&[]);
+    let started = Instant::now();
+    play(&mut a);
+    // Two fixes need at least a second between them.
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let id = a.id.clone();
+    a.h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::Sim(SimUpdate::RouteAt { playing: true, .. }))
+    });
+    // The fix is a moving one near the route.
+    let fix = a.fake.gps.lock().unwrap().expect("a fix");
+    assert!((fix.latitude - 59.0).abs() < 0.01 && (fix.longitude - 18.0).abs() < 0.01);
+    assert!(fix.speed > 0.0);
+
+    sim(&a, SimCommand::PauseRoute);
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::RouteAt { playing: false, .. })
+        )
+    });
+    assert_quiet(&a);
+    // Pause again resumes.
+    let before = gps_calls(&a);
+    sim(&a, SimCommand::PauseRoute);
+    wait_gps(&a, before + 1);
+
+    sim(&a, SimCommand::StopRoute);
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::Done(SimCommandKind::StopRoute))
+        )
+    });
+    assert_quiet(&a);
+    // Nothing plays now: Pause is refused.
+    sim(&a, SimCommand::PauseRoute);
+    a.h.wait_tool(&id, |u| matches!(u, ToolUpdate::Sim(SimUpdate::Failed(_))));
+    a.end();
+}
+
+#[test]
+fn bad_plan_is_refused_before_any_fix() {
+    let mut a = Attached::new(&[]);
+    let mut plan = looping_route();
+    plan.multiplier = 3;
+    sim(&a, SimCommand::PlayRoute(plan));
+    assert!(matches!(next(&mut a), SimUpdate::Failed(_)));
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(gps_calls(&a), 0);
+    a.end();
+}
+
+#[test]
+fn playback_stops_on_device_stop_window_close_and_quit() {
+    // The window closes.
+    let mut a = Attached::new(&[]);
+    play(&mut a);
+    a.h.send(Command::CloseStream(a.id.clone()));
+    assert_quiet(&a);
+    a.end();
+
+    // The device stops.
+    let mut a = Attached::new(&[]);
+    play(&mut a);
+    a.kill_emulator();
+    let id = a.id.clone();
+    a.h.wait_state(&id, |s| *s == RunState::Stopped);
+    assert_quiet(&a);
+    a.end();
+
+    // The app quits, leaving the device running.
+    let mut a = Attached::new(&[]);
+    play(&mut a);
+    a.h.quit(false);
+    assert_quiet(&a);
+}

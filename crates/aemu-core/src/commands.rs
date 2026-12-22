@@ -215,6 +215,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             // Held items are released before the device stops.
             crate::intercept::off(core, &id);
             crate::hsts::off(core, &id);
+            // A route playing stops sending before the device goes.
+            crate::geo::play::device_gone(core, &id);
             let proxy_on = crate::proxy::is_on(core, &id);
             if proxy_on || crate::frida::is_active(core, &id) {
                 // Off goes to the device before it stops (bounded), and
@@ -329,6 +331,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             supervisor::close_stream(core, &id);
             crate::proxy::window_closed(core, &id);
             crate::frida::window_closed(core, &id);
+            crate::geo::play::window_closed(core, &id);
         }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));

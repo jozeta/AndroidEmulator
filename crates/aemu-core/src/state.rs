@@ -496,6 +496,8 @@ pub(crate) struct Core {
     pub(crate) open_workspaces: crate::workspace::OpenWorkspaces,
     /// The APK workbench sessions (see `workbench`).
     pub(crate) workbenches: crate::workbench::Workbenches,
+    /// The route playing on each device (see `geo::play`).
+    pub(crate) routes: crate::geo::play::Playbacks,
 }
 
 impl Core {
