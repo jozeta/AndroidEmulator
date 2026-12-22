@@ -28,8 +28,8 @@ use crate::theme::palette_of;
 use aemu_core::{
     BuildPreview, CREATE_KEY_CONFIRM, DiffOp, EDIT_CAP, EditSource, Highlighter, InstallFacts,
     NEEDS_ANDROID_7, NO_KEY, OLDER_TICK, OffsetDateTime, PatchCommand, PatchUpdate,
-    REPLACE_KEY_CONFIRM, SmaliError, UserError, WorkbenchId, api_supported, create_confirm,
-    patched_name,
+    REPLACE_KEY_CONFIRM, SmaliError, UserError, WorkbenchId, WriteError, api_supported,
+    create_confirm, patched_name,
 };
 use egui::{Button, Id, Label, RichText, ScrollArea, Ui};
 use std::fmt;
@@ -93,8 +93,113 @@ pub fn error_text(e: &UserError) -> String {
     if e.next_step.is_empty() {
         title
     } else {
-        format!("{title}. {}", clean(&e.next_step, NOTE_LIMIT))
+        format!(
+            "{}. {}",
+            title.trim_end_matches('.'),
+            clean(&e.next_step, NOTE_LIMIT)
+        )
     }
+}
+
+/// Characters of an error's details shown (the device's answer, the
+/// system's error).
+pub const DETAIL_LIMIT: usize = 2_000;
+
+/// A failure as shown: its title and next step, and its details (the
+/// device's answer, the system's error), plain and capped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub text: String,
+    pub detail: Option<String>,
+}
+
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Failure(text: {} bytes, detail: {:?} bytes)",
+            self.text.len(),
+            self.detail.as_ref().map(String::len)
+        )
+    }
+}
+
+impl Failure {
+    pub fn of(e: &UserError) -> Failure {
+        let detail = e.details.trim();
+        Failure {
+            text: error_text(e),
+            detail: (!detail.is_empty()).then(|| clean(detail, DETAIL_LIMIT)),
+        }
+    }
+
+    /// Plain text, without details.
+    fn plain(text: impl Into<String>) -> Failure {
+        Failure {
+            text: text.into(),
+            detail: None,
+        }
+    }
+
+    /// The text in the warning colour, the details under it as small
+    /// selectable text.
+    pub fn ui(&self, ui: &mut Ui) {
+        ui.colored_label(palette_of(ui).warn_text, self.text.as_str());
+        if let Some(d) = &self.detail {
+            let muted = palette_of(ui).muted;
+            ui.add(
+                Label::new(RichText::new(format!("Details: {d}")).small().color(muted))
+                    .selectable(true)
+                    .wrap(),
+            );
+        }
+    }
+}
+
+/// Whether a build's refusal is one of the DEX writer's limits (its
+/// reason is in the title), which [`WRITER_LIMITS`] explains.
+fn is_limit(e: &UserError) -> bool {
+    [
+        WriteError::Full,
+        WriteError::TooLarge,
+        WriteError::StringsFull,
+    ]
+    .iter()
+    .any(|w| e.title.ends_with(&w.to_string()))
+}
+
+/// The heading of the prompt about unsaved smali edits.
+pub const SMALI_PROMPT_HEADING: &str = "Discard your smali edits?";
+/// Its note: what is lost.
+pub const SMALI_PROMPT_NOTE: &str = "These edits aren't in a patched APK. Build and Create      patched APK… keep them in a patched copy; closing drops them.";
+
+/// The prompt about unsaved smali edits (window close, quit): the
+/// classes with edits, Discard (labelled `discard`) and Cancel; the
+/// choice made in this pass. As the file viewer's prompt, with no Save:
+/// smali edits are kept only by creating a patched APK.
+pub fn smali_prompt_body(
+    ui: &mut Ui,
+    rows: &[String],
+    discard: &str,
+) -> Option<crate::panels::workspace::PromptChoice> {
+    use crate::panels::workspace::PromptChoice;
+    let mut choice = None;
+    ui.set_max_width(440.0);
+    ui.heading(SMALI_PROMPT_HEADING);
+    for r in rows {
+        ui.add(Label::new(clean(r, NAME_LIMIT)).wrap());
+    }
+    small_note(ui, SMALI_PROMPT_NOTE);
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(discard).clicked() {
+            choice = Some(PromptChoice::Discard);
+        }
+        if ui.button("Cancel").clicked() {
+            choice = Some(PromptChoice::Cancel);
+        }
+    });
+    choice
 }
 
 /// The Create confirm (D19.1): the app and the file it writes, named as
@@ -180,8 +285,8 @@ enum Built {
     },
     /// The assembler's errors, each with its line.
     Errors(Vec<SmaliError>),
-    /// The build was refused (the DEX writer's limits among others).
-    Failed(String),
+    /// The build was refused; `limit`: by one of the DEX writer's limits.
+    Failed { failure: Failure, limit: bool },
 }
 
 /// The diff rows shown: the changed lines with [`CONTEXT`] unchanged lines
@@ -276,7 +381,7 @@ pub struct PatchPane {
     class: Option<String>,
     source_ask: Option<u64>,
     source: Option<EditSource>,
-    load_failed: Option<String>,
+    load_failed: Option<Failure>,
     too_large: bool,
     editor: Option<TextEditor>,
     build_ask: Option<u64>,
@@ -289,7 +394,9 @@ pub struct PatchPane {
     /// The key is being made; Create goes again once it is there.
     awaiting_key: bool,
     created: Option<PathBuf>,
-    create_failed: Option<String>,
+    /// The editor version the created patched APK was built from.
+    created_version: Option<u64>,
+    create_failed: Option<Failure>,
     out: Vec<PatchCommand>,
     opens: Vec<PathBuf>,
     /// "Back to the code" with edits not in a patched APK: its confirm.
@@ -330,12 +437,25 @@ impl PatchPane {
     /// "Back to the code": closes the editor, or first asks when it holds
     /// edits no patched APK holds yet.
     pub fn ask_close(&mut self) {
-        let edited = self.editor.as_ref().is_some_and(TextEditor::is_dirty);
-        if edited && self.created.is_none() {
+        if self.unsaved() {
             self.discard_confirm = true;
         } else {
             self.close();
         }
+    }
+
+    /// Whether the text holds edits no patched APK holds: edited, and not
+    /// the text the last patched APK was built from.
+    pub fn unsaved(&self) -> bool {
+        let Some(e) = &self.editor else {
+            return false;
+        };
+        e.is_dirty() && self.created_version != Some(e.version())
+    }
+
+    /// The class being edited (its descriptor).
+    pub fn class(&self) -> Option<&str> {
+        self.class.as_deref()
     }
 
     /// The discard confirm's text, while shown.
@@ -438,7 +558,7 @@ impl PatchPane {
         let version = self.editor.as_ref().map(TextEditor::version);
         match &self.built {
             None => Some(BUILD_FIRST_REASON),
-            Some(Built::Errors(_) | Built::Failed(_)) => Some(FIX_ERRORS),
+            Some(Built::Errors(_) | Built::Failed { .. }) => Some(FIX_ERRORS),
             Some(Built::Ok { version: v, .. }) if Some(*v) != version => Some(BUILD_AGAIN),
             Some(Built::Ok { .. }) => None,
         }
@@ -498,14 +618,14 @@ impl PatchPane {
     /// A key step ended (`present`: the key is there; `why`: its failure):
     /// Create goes again when this pane waited for the key, or says why it
     /// can't.
-    pub fn key_ready(&mut self, present: bool, why: Option<String>) {
+    pub fn key_ready(&mut self, present: bool, why: Option<Failure>) {
         if !std::mem::take(&mut self.awaiting_key) {
             return;
         }
         if present {
             self.send_create();
         } else {
-            self.create_failed = Some(why.unwrap_or_else(|| NO_KEY.to_owned()));
+            self.create_failed = Some(why.unwrap_or_else(|| Failure::plain(NO_KEY)));
         }
     }
 
@@ -522,7 +642,7 @@ impl PatchPane {
                     }
                     self.source = Some(src);
                 }
-                PatchUpdate::Failed(e) => self.load_failed = Some(error_text(&e)),
+                PatchUpdate::Failed(e) => self.load_failed = Some(Failure::of(&e)),
                 _ => {}
             }
             return Ok(());
@@ -540,7 +660,10 @@ impl PatchPane {
                     })
                 }
                 PatchUpdate::Built(Err(errs)) => Some(Built::Errors(errs)),
-                PatchUpdate::Failed(e) => Some(Built::Failed(error_text(&e))),
+                PatchUpdate::Failed(e) => Some(Built::Failed {
+                    failure: Failure::of(&e),
+                    limit: is_limit(&e),
+                }),
                 _ => None,
             };
             return Ok(());
@@ -548,9 +671,15 @@ impl PatchPane {
         if request != 0 && self.create_ask == Some(request) {
             self.create_ask = None;
             match update {
-                PatchUpdate::Created(path) => self.created = Some(path),
+                PatchUpdate::Created(path) => {
+                    self.created_version = match &self.built {
+                        Some(Built::Ok { version, .. }) => Some(*version),
+                        _ => None,
+                    };
+                    self.created = Some(path);
+                }
                 PatchUpdate::Failed(e) if e.title == NO_KEY => self.key_confirm = true,
-                PatchUpdate::Failed(e) => self.create_failed = Some(error_text(&e)),
+                PatchUpdate::Failed(e) => self.create_failed = Some(Failure::of(&e)),
                 _ => {}
             }
             return Ok(());
@@ -620,7 +749,7 @@ impl PatchPane {
         }
         let warn = palette_of(ui).warn_text;
         if let Some(why) = &self.load_failed {
-            ui.colored_label(warn, why);
+            why.ui(ui);
             return true;
         }
         if self.too_large {
@@ -713,7 +842,7 @@ impl PatchPane {
             });
         }
         if let Some(why) = &self.create_failed {
-            ui.colored_label(palette_of(ui).warn_text, why);
+            why.ui(ui);
         }
         if let Some(path) = self.created.clone() {
             let mut open = false;
@@ -748,9 +877,11 @@ impl PatchPane {
         let mut go = None;
         match &self.built {
             None => {}
-            Some(Built::Failed(why)) => {
-                ui.colored_label(warn, why);
-                small_note(ui, WRITER_LIMITS);
+            Some(Built::Failed { failure, limit }) => {
+                failure.ui(ui);
+                if *limit {
+                    small_note(ui, WRITER_LIMITS);
+                }
             }
             Some(Built::Errors(errs)) => {
                 ui.colored_label(
@@ -854,7 +985,7 @@ struct InstallFlow {
     device: Option<String>,
     facts: Option<InstallFacts>,
     tick: bool,
-    failed: Option<String>,
+    failed: Option<Failure>,
     done: Option<String>,
 }
 
@@ -867,7 +998,7 @@ pub struct PatchShared {
     busy: Option<Busy>,
     /// The last step's outcome, and a failure.
     notice: Option<String>,
-    failed: Option<String>,
+    failed: Option<Failure>,
     delete_confirm: Option<PathBuf>,
     replace_confirm: bool,
     install: Option<InstallFlow>,
@@ -1026,7 +1157,17 @@ impl PatchShared {
     /// The install confirm's text, once the facts came.
     pub fn install_confirm_text(&self) -> Option<String> {
         let facts = self.install.as_ref()?.facts.as_ref()?;
-        Some(clean(&facts.confirm, NOTE_LIMIT))
+        // Whole: the core made it plain, and a cut could drop the
+        // uninstall and data-loss sentence or the tick's words.
+        Some(aemu_core::sanitize_line(&facts.confirm, false))
+    }
+
+    /// Replaces the install confirm's text (tests).
+    #[cfg(test)]
+    pub fn set_confirm_for_test(&mut self, text: String) {
+        if let Some(f) = self.install.as_mut().and_then(|f| f.facts.as_mut()) {
+            f.confirm = text;
+        }
     }
 
     /// Ticks (or not) "Install the older patched build".
@@ -1075,8 +1216,8 @@ impl PatchShared {
     }
 
     /// The last failure of the shared part, as shown.
-    pub fn failure(&self) -> Option<&str> {
-        self.failed.as_deref()
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failed.as_ref()
     }
 
     /// A request-0 answer. `Some(present)` when it was a key step's.
@@ -1133,7 +1274,7 @@ impl PatchShared {
                 }
             }
             PatchUpdate::Failed(e) => {
-                let text = error_text(&e);
+                let text = Failure::of(&e);
                 match (busy, &mut self.install) {
                     (Some(Busy::Facts | Busy::Install), Some(flow)) => {
                         flow.facts = None;
@@ -1175,7 +1316,6 @@ impl PatchShared {
         if !self.asked {
             self.refresh();
         }
-        let p = palette_of(ui);
         if let Some(busy) = self.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1194,7 +1334,7 @@ impl PatchShared {
             small_note(ui, n);
         }
         if let Some(why) = &self.failed {
-            ui.colored_label(p.warn_text, why);
+            why.ui(ui);
         }
         self.list_ui(ui);
         self.delete_ui(ui);
@@ -1267,7 +1407,6 @@ impl PatchShared {
         let Some(flow) = &self.install else {
             return;
         };
-        let warn = palette_of(ui).warn_text;
         let ok = palette_of(ui).ok_text;
         let apk = file_label(&flow.apk);
         let chosen = flow.device.clone();
@@ -1318,7 +1457,7 @@ impl PatchShared {
                 }
             }
             if let Some(why) = &failed {
-                ui.colored_label(warn, why);
+                why.ui(ui);
             }
             if let Some(done) = &done {
                 ui.colored_label(ok, done);

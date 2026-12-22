@@ -2,6 +2,7 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use super::*;
+use crate::panels::workspace::PromptChoice;
 use crate::workbench::{WorkbenchWindows, open_workbench};
 use aemu_core::{
     APP_CHANGED, Command, InstalledBuild, NOT_LOCAL_KEY, ReplaceSummary, UNINSTALLED_NOTE,
@@ -661,4 +662,173 @@ fn back_to_the_code_asks_before_dropping_edits() {
     assert!(has(&shown, "Discard edits") && has(&shown, "Keep editing"));
     pane.close();
     assert!(!pane.is_open());
+}
+
+fn uerr_d(title: &str, next: &str, details: &str) -> UserError {
+    UserError {
+        title: title.into(),
+        next_step: next.into(),
+        details: details.into(),
+    }
+}
+
+/// Fix round 1, Important 1: a failed step shows the error's details (the
+/// device's answer, the system's error), plain and capped.
+#[test]
+fn failed_steps_show_the_devices_answer() {
+    // A failed install after the uninstall, as the core makes it.
+    let mut shared = installing(Some(7), 7);
+    shared.confirm_install();
+    shared.take_commands();
+    let e = aemu_core::install_failure(
+        "com.a-7-20261229T090507.apk",
+        "INSTALL_FAILED_VERIFICATION_FAILURE: bad\u{202e} sig",
+        true,
+    );
+    assert_eq!(
+        e.next_step,
+        format!("{UNINSTALLED_NOTE} See Details for the device's answer.")
+    );
+    shared.answer(PatchUpdate::Failed(e));
+    let shown = draw(|ui| shared.ui(ui));
+    assert!(has(&shown, UNINSTALLED_NOTE), "{shown:?}");
+    assert!(
+        has(&shown, "INSTALL_FAILED_VERIFICATION_FAILURE: bad sig"),
+        "the device's answer, plain: {shown:?}"
+    );
+    // Save a copy, Delete and Export: the system's error.
+    let os = "Permission denied (os error 13)";
+    let d = PathBuf::from("/d/patched");
+    let save = |s: &mut PatchShared| s.save_copy(d.join("a.apk"), PathBuf::from("/x/a.apk"));
+    let delete = |s: &mut PatchShared| {
+        s.ask_delete(d.join("a.apk"));
+        s.confirm_delete();
+    };
+    let export = |s: &mut PatchShared| s.export_certificate(PathBuf::from("/x/c.der"));
+    let steps: [&dyn Fn(&mut PatchShared); 3] = [&save, &delete, &export];
+    for step in steps {
+        let mut shared = PatchShared::default();
+        listed(&mut shared, vec![(d.join("a.apk"), 3)], 3);
+        step(&mut shared);
+        assert_eq!(shared.take_commands().len(), 1);
+        shared.answer(PatchUpdate::Failed(uerr_d(
+            "Couldn't do it",
+            "Choose another place.",
+            os,
+        )));
+        let shown = draw(|ui| shared.ui(ui));
+        assert!(
+            has(&shown, "Couldn't do it. Choose another place."),
+            "{shown:?}"
+        );
+        assert!(has(&shown, os), "{shown:?}");
+    }
+    // A long answer is capped.
+    let long = "x".repeat(10_000);
+    let f = Failure::of(&uerr_d("T", "", &long));
+    assert!(f.detail.as_ref().unwrap().chars().count() <= DETAIL_LIMIT + 1);
+}
+
+#[test]
+fn error_text_has_no_double_period() {
+    assert_eq!(
+        error_text(&uerr(APP_CHANGED, "Nothing was uninstalled or installed.")),
+        "The app changed on the device. Check again. Nothing was uninstalled or installed."
+    );
+    assert_eq!(error_text(&uerr("A", "B")), "A. B");
+    assert_eq!(error_text(&uerr("A.", "")), "A.");
+}
+
+#[test]
+fn writer_limits_shown_only_for_a_limit() {
+    let mut shared = PatchShared::default();
+    let build = |e: aemu_core::WriteError| format!("Couldn't build the patched class: {e}");
+    for (title, limit) in [
+        (build(aemu_core::WriteError::TooLarge), true),
+        (build(aemu_core::WriteError::Full), true),
+        ("The build took too long".to_owned(), false),
+        ("The workbench was closed".to_owned(), false),
+    ] {
+        let mut pane = loaded();
+        pane.build();
+        let r = request_of(&pane.take_commands());
+        pane.answer(r, PatchUpdate::Failed(uerr(&title, "Nothing was changed.")))
+            .unwrap();
+        let shown = draw_pane(&mut pane, &mut shared);
+        assert!(has(&shown, &title), "{shown:?}");
+        assert_eq!(has(&shown, "255 parameters"), limit, "{title}");
+    }
+}
+
+#[test]
+fn install_confirm_kept_whole() {
+    let mut shared = installing(Some(7), 7);
+    let long_device = "D".repeat(900);
+    let (text, _) = install_confirm("com.a", &long_device, Some(9), 7);
+    shared.set_confirm_for_test(text);
+    let shown = shared.install_confirm_text().unwrap();
+    assert!(shown.contains("The app's data on the device is removed."));
+    assert!(shown.contains(OLDER_TICK));
+}
+
+/// Fix round 1, Minor 3: unsaved smali edits are asked about before the
+/// window closes or the app quits; the text after a Create is saved until
+/// it is edited again.
+#[test]
+fn unsaved_smali_asks_before_close_and_quit() {
+    let mut set = WorkbenchWindows::default();
+    opened(&mut set, 3);
+    set.sync();
+    set.with(0, |w| w.edit_smali(CLASS));
+    let r = match patch_commands(&set.sync()).as_slice() {
+        [PatchCommand::Source { request, .. }] => *request,
+        other => panic!("{other:?}"),
+    };
+    set.route_patch(r, PatchUpdate::Source(source()));
+    assert!(set.unsaved_smali().is_empty());
+    set.with(0, |w| w.patch().set_text("const/4 v0, 0x2"));
+    assert_eq!(set.unsaved_smali(), ["Lcom/a/B; in Workbench: com.a 1.0"]);
+    // The window's close asks; Cancel keeps it, Discard closes it.
+    set.with(0, |w| w.ask_close_window());
+    assert!(set.with(0, |w| w.close_prompt_shown()));
+    set.with(0, |w| w.close_prompt_choice(PromptChoice::Cancel));
+    assert!(!set.with(0, |w| w.close_prompt_shown()));
+    set.sync();
+    assert_eq!(set.len(), 1);
+    let shown = draw(|ui| {
+        smali_prompt_body(
+            ui,
+            &["Lcom/a/B; in Workbench: com.a 1.0".to_owned()],
+            "Close",
+        );
+    });
+    assert!(has(&shown, "Discard your smali edits?"), "{shown:?}");
+    assert!(
+        has(&shown, "Lcom/a/B; in Workbench: com.a 1.0"),
+        "{shown:?}"
+    );
+    assert!(has(&shown, SMALI_PROMPT_NOTE), "{shown:?}");
+    // Built and written: nothing unsaved, until the text changes again.
+    set.with(0, |w| w.patch().build());
+    let r = match patch_commands(&set.sync()).as_slice() {
+        [PatchCommand::Build { request, .. }] => *request,
+        other => panic!("{other:?}"),
+    };
+    set.route_patch(r, PatchUpdate::Built(Ok(preview())));
+    set.with(0, |w| {
+        w.patch().ask_create(OffsetDateTime::UNIX_EPOCH);
+        w.patch().confirm_create();
+    });
+    let r = match patch_commands(&set.sync()).as_slice() {
+        [PatchCommand::Create { request, .. }] => *request,
+        other => panic!("{other:?}"),
+    };
+    set.route_patch(r, PatchUpdate::Created(PathBuf::from("/d/patched/x.apk")));
+    assert!(set.unsaved_smali().is_empty());
+    set.with(0, |w| w.patch().set_text("const/4 v0, 0x3"));
+    assert_eq!(set.unsaved_smali().len(), 1);
+    set.with(0, |w| w.ask_close_window());
+    set.with(0, |w| w.close_prompt_choice(PromptChoice::Discard));
+    set.sync();
+    assert_eq!(set.len(), 0);
 }

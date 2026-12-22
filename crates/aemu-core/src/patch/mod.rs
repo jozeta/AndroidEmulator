@@ -29,7 +29,7 @@ mod tests;
 
 pub use install::{
     APP_CHANGED, INSTALLED_NEWER, InstallFacts, Installed, MIN_INSTALL_API, NEEDS_ANDROID_7,
-    OLDER_TICK, UNINSTALLED_NOTE, api_supported, install_confirm, parse_installed,
+    OLDER_TICK, UNINSTALLED_NOTE, api_supported, install_confirm, install_failure, parse_installed,
 };
 pub use signkey::{
     APK_SIGNING_ACCOUNT, CERT_FILE, CERT_YEARS, CREATE_KEY_CONFIRM, NO_KEY, PatchError,

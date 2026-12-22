@@ -111,7 +111,7 @@ pub use aemu_apk::{
 };
 /// What a patch build answers (M7 F19): an assembler error and the
 /// rebuild's summary.
-pub use aemu_apk::{ReplaceSummary, SmaliError};
+pub use aemu_apk::{ReplaceSummary, SmaliError, WriteError};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
@@ -322,7 +322,8 @@ pub use patch::{
     MAX_LISTED as MAX_PATCHED_LISTED, MAX_PATCHED_SPLITS, MIN_INSTALL_API, NEEDS_ANDROID_7, NO_KEY,
     NOT_LOCAL_KEY, OLDER_TICK, PatchCommand, PatchError, PatchUpdate, REPLACE_KEY_CONFIRM,
     SIGNING_CN, UNINSTALLED_NOTE, api_supported, create_confirm, create_signing_key,
-    install_confirm, parse_installed, patched_name, replace_signing_key, signing_cert_der,
+    install_confirm, install_failure, parse_installed, patched_name, replace_signing_key,
+    signing_cert_der,
 };
 pub use proxy::{
     CREDENTIALS_LEFT_OUT, DECODE_FAILED, ENDPOINTS_SAVE_FAILED, FINDINGS_SAVE_FAILED,

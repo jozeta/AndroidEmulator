@@ -217,11 +217,19 @@ pub(crate) async fn install_on(
         Err(AdbError::DeviceRefused { reason }) => reason,
         Err(e) => e.to_string(),
     };
-    let mut e = crate::tools::install_error(&file_name, &reason);
-    if installed.is_some() {
+    Err(install_failure(&file_name, &reason, installed.is_some()))
+}
+
+/// A failed install of `file_name` with the device's answer `reason`
+/// (mapped as Apps → Install APK maps it; the answer itself is the
+/// error's details), its next step starting with [`UNINSTALLED_NOTE`]
+/// when the original app was `uninstalled` first.
+pub fn install_failure(file_name: &str, reason: &str, uninstalled: bool) -> UserError {
+    let mut e = crate::tools::install_error(file_name, reason);
+    if uninstalled {
         e.next_step = format!("{UNINSTALLED_NOTE} {}", e.next_step);
     }
-    Err(e)
+    e
 }
 
 #[cfg(test)]

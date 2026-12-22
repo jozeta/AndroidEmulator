@@ -162,6 +162,10 @@ struct QuitGate {
     /// The database saves (or restores) running at quit: the quit waits
     /// until each has ended, or Cancel.
     writes: Option<Vec<EditRow>>,
+    /// The workbench windows' unsaved smali edits, asked about.
+    smali: Option<Vec<String>>,
+    /// They were asked about for this quit (discarded).
+    smali_checked: bool,
 }
 
 /// A file with unsaved edits in a device window, at quit.
@@ -424,6 +428,34 @@ impl QuitGate {
         }
     }
 
+    /// A quit request, after the files' edits: whether it goes on now.
+    /// `rows` lists the workbench windows with unsaved smali edits now; it
+    /// runs only when the gate asks.
+    fn allows_smali(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<String>) -> bool {
+        if self.smali.is_some() {
+            return false;
+        }
+        if self.smali_checked || self.checked || stopping {
+            return true;
+        }
+        let rows = rows();
+        if rows.is_empty() {
+            return true;
+        }
+        self.smali = Some(rows);
+        false
+    }
+
+    /// A choice in the smali prompt: whether the quit goes on now.
+    fn choose_smali(&mut self, choice: PromptChoice) -> bool {
+        if self.smali.take().is_none() {
+            return false;
+        }
+        let discard = choice == PromptChoice::Discard;
+        self.smali_checked = discard;
+        discard
+    }
+
     /// A quit request: whether it goes on now. `rows` counts each open
     /// workspace's unsaved items now; it runs only when the gate asks.
     fn allows(&mut self, stopping: bool, rows: impl FnOnce() -> Vec<QuitRow>) -> bool {
@@ -475,6 +507,7 @@ impl QuitGate {
                 self.prompt = None;
                 // The next quit asks about unsaved edits again.
                 self.edits_checked = false;
+                self.smali_checked = false;
                 false
             }
         }
@@ -1059,6 +1092,16 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             return;
         }
+        let workbenches = &self.workbenches;
+        if !self
+            .quit_gate
+            .allows_smali(stopping, || workbenches.unsaved_smali())
+        {
+            self.library_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            return;
+        }
         let probe = self.core.unsaved_probe();
         let links = &self.state.links;
         if !self
@@ -1175,6 +1218,26 @@ impl App {
             self.send(command);
         }
         if proceed {
+            self.request_quit(ctx);
+        }
+    }
+
+    /// The quit prompt about the workbench windows' unsaved smali edits.
+    fn show_smali_quit_prompt(&mut self, ctx: &egui::Context) {
+        let Some(rows) = &self.quit_gate.smali else {
+            return;
+        };
+        let mut choice = None;
+        let modal = Modal::new(Id::unique("wb-smali-quit")).show(ctx, |ui| {
+            choice = crate::panels::patch::smali_prompt_body(ui, rows, "Quit without saving");
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(PromptChoice::Cancel);
+        }
+        let Some(choice) = choice else {
+            return;
+        };
+        if self.quit_gate.choose_smali(choice) {
             self.request_quit(ctx);
         }
     }
@@ -1784,6 +1847,7 @@ impl eframe::App for App {
         self.show_quit_overlay(&ctx, &mut actions);
         self.show_writes_quit_prompt(&ctx);
         self.show_edits_quit_prompt(&ctx);
+        self.show_smali_quit_prompt(&ctx);
         self.show_quit_prompt(&ctx);
         for action in actions {
             self.apply(&ctx, action);
@@ -1919,6 +1983,30 @@ mod tests {
             device_name: "Pixel 9".into(),
             path: "/sdcard/a.txt".into(),
         }]
+    }
+
+    /// Fix round 1 of Task 37: a workbench's unsaved smali edits are asked
+    /// about at quit (Discard or Cancel), once per quit.
+    #[test]
+    fn quit_gate_asks_about_unsaved_smali() {
+        let mut gate = QuitGate::default();
+        assert!(gate.allows_smali(false, Vec::new));
+        let rows = || vec!["Lcom/a/B; in Workbench: com.a".to_owned()];
+        assert!(!gate.allows_smali(false, rows));
+        assert!(!gate.allows_smali(false, || panic!("asked once")));
+        // Cancel: no quit, and the next quit asks again.
+        assert!(!gate.choose_smali(PromptChoice::Cancel));
+        assert!(gate.smali.is_none());
+        assert!(!gate.allows_smali(false, rows));
+        // Discard: the quit goes on and doesn't ask again.
+        assert!(gate.choose_smali(PromptChoice::Discard));
+        assert!(gate.allows_smali(false, || panic!("discarded")));
+        // A cancelled workspace prompt asks again next time.
+        gate.step(PromptStep::Cancelled);
+        assert!(!gate.allows_smali(false, rows));
+        // Stopping: never asked.
+        let mut gate = QuitGate::default();
+        assert!(gate.allows_smali(true, || panic!("stopping")));
     }
 
     #[test]

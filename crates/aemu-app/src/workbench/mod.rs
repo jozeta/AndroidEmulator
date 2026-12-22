@@ -44,8 +44,9 @@ pub use nav::{Nav, Place};
 
 use crate::panels::app_report::clean;
 use crate::panels::menu::small_note;
-use crate::panels::patch::{PatchDevice, PatchPane, PatchShared};
+use crate::panels::patch::{PatchDevice, PatchPane, PatchShared, smali_prompt_body};
 use crate::panels::viewer::next_request;
+use crate::panels::workspace::PromptChoice;
 use crate::theme::palette_of;
 use aemu_core::{
     AnnotationSummary, Command, DisasmStart, HexFile, HookTemplate, MAX_RENAMES, MappingSummary,
@@ -313,6 +314,8 @@ pub struct WorkbenchWindow {
     tab: WbTab,
     nav: Nav,
     closed: bool,
+    /// The window's close waits for the answer about unsaved smali edits.
+    close_prompt: bool,
     /// The open's answers: progress, the title and APKs, or its failure.
     opened: Option<Opened>,
     open_progress: Option<String>,
@@ -468,6 +471,7 @@ impl WorkbenchWindow {
             tab: WbTab::Hex,
             nav: Nav::default(),
             closed: false,
+            close_prompt: false,
             opened: None,
             open_progress: None,
             open_failed: None,
@@ -585,6 +589,41 @@ impl WorkbenchWindow {
     /// The user closed the window.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    /// The window's close button: unsaved smali edits are asked about
+    /// first (Discard or Cancel); otherwise it closes. Whether the close
+    /// goes on now.
+    pub fn ask_close_window(&mut self) -> bool {
+        if self.closed || !self.patch.unsaved() {
+            self.close();
+            return true;
+        }
+        self.close_prompt = true;
+        false
+    }
+
+    #[cfg(test)]
+    pub fn close_prompt_shown(&self) -> bool {
+        self.close_prompt
+    }
+
+    /// The choice in the close prompt: Discard closes the window.
+    pub fn close_prompt_choice(&mut self, choice: PromptChoice) {
+        self.close_prompt = false;
+        if choice == PromptChoice::Discard {
+            self.close();
+        }
+    }
+
+    /// "<class> in <title>" while the smali editor holds edits no patched
+    /// APK holds (asked about at the window's close and at quit).
+    pub fn unsaved_smali(&self) -> Option<String> {
+        if self.closed || !self.patch.unsaved() {
+            return None;
+        }
+        let class = self.patch.class().unwrap_or_default();
+        Some(format!("{} in {}", clean(class, TITLE_LIMIT), self.title()))
     }
 
     /// The file the Hex tab shows.
@@ -1010,6 +1049,27 @@ impl WorkbenchWindow {
     }
 
     /// Draws the window.
+    /// The prompt about unsaved smali edits before the window closes.
+    fn close_prompt_ui(&mut self, ui: &mut Ui) {
+        if !self.close_prompt {
+            return;
+        }
+        let Some(row) = self.unsaved_smali() else {
+            self.close_prompt = false;
+            return;
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(Id::unique("wb-smali-close")).show(ui.ctx(), |ui| {
+            choice = smali_prompt_body(ui, &[row], "Close without saving");
+        });
+        if choice.is_none() && modal.should_close() {
+            choice = Some(PromptChoice::Cancel);
+        }
+        if let Some(c) = choice {
+            self.close_prompt_choice(c);
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         if let Some(e) = &self.open_failed {
             let (title, next) = (clean(&e.title, NOTE_LIMIT), clean(&e.next_step, NOTE_LIMIT));
@@ -1469,7 +1529,7 @@ impl WorkbenchWindows {
             let (key, why) = {
                 let mut shared = lock_shared(&self.patch);
                 let key = shared.answer(update);
-                (key, shared.failure().map(str::to_owned))
+                (key, shared.failure().cloned())
             };
             if let Some(present) = key {
                 for h in &self.windows {
@@ -1578,6 +1638,15 @@ impl WorkbenchWindows {
         }
     }
 
+    /// Each window's unsaved smali edits ("<class> in <title>"), asked
+    /// about at quit.
+    pub fn unsaved_smali(&self) -> Vec<String> {
+        self.windows
+            .iter()
+            .filter_map(|h| lock(&h.state).unsaved_smali())
+            .collect()
+    }
+
     /// Closes every window (at quit): their `Close` commands.
     pub fn close_all(&mut self) -> Vec<Command> {
         for h in &self.windows {
@@ -1599,10 +1668,13 @@ impl WorkbenchWindows {
             ctx.show_viewport_deferred(h.viewport, builder, move |ui, _class| {
                 let closing = ui.ctx().input(|i| i.viewport().close_requested());
                 let mut w = lock(&state);
-                if closing {
-                    w.close();
+                if closing && !w.ask_close_window() {
+                    // Unsaved smali edits: asked about first.
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
                 w.ui(ui);
+                w.close_prompt_ui(ui);
                 for c in w.take_commands() {
                     // A gone core is reported by the main window.
                     let _ = commands.send(Command::Workbench(c));

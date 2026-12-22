@@ -383,7 +383,8 @@ const D8_DEX: &[u8] = include_bytes!("fixtures/sample-d8.dex");
 const D8_CLASS: &str = "Lcom/example/Sample;";
 
 /// Each method's `(name, debug info)` of class `class` in `bytes`.
-fn debug_of(bytes: &[u8], class: &str) -> Vec<(String, aemu_apk::DebugInfo)> {
+#[allow(clippy::type_complexity)]
+fn debug_of(bytes: &[u8], class: &str) -> Vec<(String, aemu_apk::DebugInfo, (Vec<u8>, usize))> {
     let dex = aemu_apk::parse_dex(Arc::from(bytes))
         .unwrap()
         .pop()
@@ -401,9 +402,69 @@ fn debug_of(bytes: &[u8], class: &str) -> Vec<(String, aemu_apk::DebugInfo)> {
             continue;
         }
         let code = dex.code_item(m.code_off).unwrap();
-        out.push((name, dex.debug_info(code.debug_off, usize::MAX)));
+        let raw = raw_debug_info(bytes, code.debug_off);
+        out.push((name, dex.debug_info(code.debug_off, usize::MAX), raw));
     }
     out
+}
+
+/// The raw `debug_info_item` at `off` (empty for none), walked as the
+/// format defines it (test input, so indexing panics are fine), and how
+/// many local-variable entries (start, start extended, end, restart) it
+/// has.
+fn raw_debug_info(bytes: &[u8], off: u32) -> (Vec<u8>, usize) {
+    if off == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = off as usize;
+    let mut at = start;
+    let uleb = |at: &mut usize| {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let b = bytes[*at];
+            *at += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return v;
+            }
+        }
+    };
+    uleb(&mut at); // line_start
+    let params = uleb(&mut at);
+    for _ in 0..params {
+        uleb(&mut at);
+    }
+    let mut locals = 0;
+    loop {
+        let op = bytes[at];
+        at += 1;
+        match op {
+            0x00 => break,
+            0x01 | 0x02 | 0x09 => {
+                uleb(&mut at);
+            }
+            0x03 => {
+                (0..3).for_each(|_| {
+                    uleb(&mut at);
+                });
+                locals += 1;
+            }
+            0x04 => {
+                (0..4).for_each(|_| {
+                    uleb(&mut at);
+                });
+                locals += 1;
+            }
+            0x05 | 0x06 => {
+                uleb(&mut at);
+                locals += 1;
+            }
+            _ => {}
+        }
+    }
+    (bytes[start..at].to_vec(), locals)
 }
 
 /// Carried from T34: an unedited class of a real d8 DEX, as the editor
@@ -456,15 +517,28 @@ fn unedited_d8_class_reports_nothing_changed_and_keeps_debug_info() {
     let before = debug_of(D8_DEX, D8_CLASS);
     let after = debug_of(&rebuilt, D8_CLASS);
     assert!(
-        before.iter().any(|(_, d)| d.locals),
+        before.iter().any(|(_, d, _)| d.locals),
         "the fixture has local-variable entries"
+    );
+    let local_entries: usize = before.iter().map(|(_, _, (_, n))| n).sum();
+    assert!(
+        local_entries >= 10,
+        "{local_entries} local-variable entries"
     );
     assert!(
         before
             .iter()
-            .any(|(_, d)| d.params.iter().any(Option::is_some))
+            .any(|(_, d, _)| d.params.iter().any(Option::is_some))
     );
-    assert_eq!(before, after);
+    // Each unedited method's debug_info_item, byte for byte (no id was
+    // added, so every string and type index in it is the same).
+    assert_eq!(before.len(), after.len());
+    for ((name, d0, raw0), (name1, d1, raw1)) in before.iter().zip(&after) {
+        assert_eq!(name, name1);
+        assert_eq!(d0, d1, "{name}");
+        assert!(!raw0.0.is_empty(), "{name} has debug info");
+        assert_eq!(raw0, raw1, "{name}: the raw debug info differs");
+    }
 }
 
 // ---- create ----
