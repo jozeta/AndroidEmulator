@@ -2069,7 +2069,8 @@ fn emulator_native_hooks_leave_platform_callers_alone() {
     ] {
         assert!(code.contains(hook), "{hook}");
     }
-    assert_eq!(code.matches("fromPlatform(this.returnAddress)").count(), 3);
+    assert_eq!(code.matches("fromPlatform(this.returnAddress)").count(), 2);
+    assert_eq!(code.matches("fromPlatform(pending.caller)").count(), 1);
     assert_eq!(code.matches("attachNamed(report, ").count(), 3);
     let native = strip_comments(NATIVE.source);
     assert!(native.contains(
@@ -2160,4 +2161,28 @@ fn shared_native_helpers_live_once() {
     ] {
         assert!(native.contains(f), "{f}");
     }
+}
+
+#[test]
+fn unanswered_property_reads_never_reach_from_platform() {
+    // Fix round 2: a property read for a key we don't answer stays a plain
+    // string check; the caller lookup (a ModuleMap) runs only for ours.
+    let code = strip_comments(EMULATOR.source);
+    let get = js_function(&code, "hookPropertyGet");
+    assert!(get.contains(
+        "const answer = emulatorProp(args[0].readCString());\n          if (answer !== undefined && !fromPlatform(this.returnAddress)) {"
+    ));
+    assert_eq!(get.matches("fromPlatform(").count(), 1);
+    let read = js_function(&code, "hookPropertyReadCallback");
+    // onEnter only swaps the callback and keeps the caller for the wrapper.
+    assert!(read.contains(
+        "pendingRead.set(Process.getCurrentThreadId(), { original: original, caller: this.returnAddress });"
+    ));
+    assert!(read.contains("if (answer !== undefined && !fromPlatform(pending.caller)) {"));
+    assert_eq!(read.matches("fromPlatform(").count(), 1);
+    // The map and its observer are set up as the part loads, never first
+    // inside a hooked call.
+    assert!(code.contains("  watchPlatform();\n"));
+    let native = strip_comments(NATIVE.source);
+    assert!(native.contains("export function watchPlatform () {\n  platformModules();\n}"));
 }

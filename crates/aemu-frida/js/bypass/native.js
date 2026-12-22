@@ -66,6 +66,12 @@ let observed = false;
 let stale = true;
 let refreshed = 0;
 
+// Sets up the platform's module map and its observer now (a part calls it
+// once while it is evaluated, outside any hooked call).
+export function watchPlatform () {
+  platformModules();
+}
+
 function platformModules () {
   if (platform === null) {
     platform = new ModuleMap((m) => PLATFORM_DIRS.some((d) => m.path.startsWith(d)));

@@ -42,7 +42,7 @@
 import Java from 'frida-java-bridge';
 import { hookWhenLoaded, sendReport } from '../trace/common.js';
 import { fileExistsSpec, hideFiles } from './files.js';
-import { attachNamed, fromPlatform, hit, hookReport } from './native.js';
+import { attachNamed, fromPlatform, hit, hookReport, watchPlatform } from './native.js';
 import { answerProps, propsSpec } from './props.js';
 
 const PROFILE = {
@@ -139,6 +139,14 @@ const PROP_VALUE_MAX = 92;
 
 const report = hookReport();
 const placed = report.placed;
+
+// The platform's module map and its observer are set up here, on the
+// script's thread, never first inside a hooked call.
+try {
+  watchPlatform();
+} catch (e) {
+  // fromPlatform then treats every caller as the platform's.
+}
 const notPlaced = report.notPlaced;
 
 // What a hidden file's path is swapped for: a name that never exists, so
@@ -182,9 +190,14 @@ function hookPropertyGet () {
     onEnter (args) {
       this.answer = undefined;
       try {
-        if (!args[0].isNull() && !args[1].isNull() && !fromPlatform(this.returnAddress)) {
-          this.answer = emulatorProp(args[0].readCString());
-          this.value = args[1];
+        // The caller is looked up only for a key we answer: every other
+        // read stays a plain string check.
+        if (!args[0].isNull() && !args[1].isNull()) {
+          const answer = emulatorProp(args[0].readCString());
+          if (answer !== undefined && !fromPlatform(this.returnAddress)) {
+            this.answer = answer;
+            this.value = args[1];
+          }
         }
       } catch (e) {
         this.answer = undefined;
@@ -243,14 +256,15 @@ function threadValue (tid) {
 function hookPropertyReadCallback () {
   const wrapper = new NativeCallback((cookie, name, value, serial) => {
     const tid = Process.getCurrentThreadId();
-    const original = pendingRead.get(tid);
-    if (original === undefined) {
+    const pending = pendingRead.get(tid);
+    if (pending === undefined) {
       return;
     }
     let out = value;
     try {
+      // The caller is looked up only for a key we answer.
       const answer = name.isNull() ? undefined : emulatorProp(name.readCString());
-      if (answer !== undefined) {
+      if (answer !== undefined && !fromPlatform(pending.caller)) {
         out = threadValue(tid);
         writeProp(out, (answer === null) ? '' : answer);
         hit('libc.__system_property_read_callback');
@@ -258,20 +272,20 @@ function hookPropertyReadCallback () {
     } catch (e) {
       out = value;
     }
-    original(cookie, name, out, serial);
+    pending.original(cookie, name, out, serial);
   }, 'void', ['pointer', 'pointer', 'pointer', 'uint32']);
   attachNamed(report, 'libc.__system_property_read_callback', '__system_property_read_callback', {
     onEnter (args) {
       this.swapped = false;
       try {
-        if (args[1].isNull() || fromPlatform(this.returnAddress)) {
+        if (args[1].isNull()) {
           return;
         }
         const original = originalCallback(args[1]);
         if (original === null) {
           return;
         }
-        pendingRead.set(Process.getCurrentThreadId(), original);
+        pendingRead.set(Process.getCurrentThreadId(), { original: original, caller: this.returnAddress });
         args[1] = wrapper;
         this.swapped = true;
       } catch (e) {

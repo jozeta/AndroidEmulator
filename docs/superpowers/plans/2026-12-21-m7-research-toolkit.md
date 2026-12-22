@@ -841,6 +841,11 @@ git commit -m "Add the Device tab: location, routes, phone, fingerprint, battery
     3. Start time and smoothness with all five parts on (every `open` and property read goes
        through a JS hook), and `strstr` through cfabric on arm64.
     4. HOST against a real Pixel 8's `ro.build.host`.
+    5. No hang with the Emulator part: start a few apps that load native libraries late (a game,
+       a WebView app) with it on, and check that none freezes at start or while loading a library.
+       The caller lookup (`fromPlatform`, a `ModuleMap` refresh) runs only for keys and files we
+       answer, and the module observer is set up as the part loads, but a refresh inside a hooked
+       call could still meet the loader lock.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust
