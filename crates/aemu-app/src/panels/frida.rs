@@ -3041,13 +3041,29 @@ mod tests {
         assert_eq!(t.watch.calls(RunId(2)), 2);
         let events = t.view.as_ref().unwrap().runs[1].events;
         assert_eq!(events, 2);
-        src.end(RunId(2));
+        // The run's last batch is flushed, then the run ends, before the
+        // app pulls: the core keeps an ended run's calls, so the late pull
+        // still finds them and the row's count matches the calls shown.
+        src.add(RunId(2), vec![call(3, &["x"], None)]);
+        t.on_run(
+            RunId(2),
+            RunUpdate::Inspect(InspectUpdate::Watched { new: 1 }),
+        );
         t.on_run(
             RunId(2),
             RunUpdate::State(FridaRunState::Ended("Stopped".into())),
         );
         t.pull_inspect("d", &src);
-        assert_eq!(t.watch.calls(RunId(2)), 2, "kept after the stop");
+        let events = t.view.as_ref().unwrap().runs[1].events;
+        assert_eq!(events, 3);
+        assert_eq!(
+            t.watch.calls(RunId(2)) as u64,
+            events,
+            "rows match the row's count"
+        );
+        src.forget(RunId(2));
+        t.pull_inspect("d", &src);
+        assert_eq!(t.watch.calls(RunId(2)), 3, "kept after the core forgot");
         t.device_stopped();
         assert_eq!(t.watch.calls(RunId(2)), 0);
         assert!(t.classes.listing().is_none());

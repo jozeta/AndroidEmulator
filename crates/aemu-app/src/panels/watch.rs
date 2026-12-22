@@ -2,10 +2,11 @@
 //!
 //! A watch run's calls are pulled from the core's memory-only store
 //! (`CoreHandle::watch_calls`, through [`InspectSource`]) after each
-//! `InspectUpdate::Watched`. The core drops a run's calls when the run
-//! ends, so the view keeps the rows it pulled itself, in memory only, for
-//! as long as the tab lists the run (and drops them on a device stop and
-//! with the window). Nothing here is logged, saved, put in `ui_state` or a
+//! `InspectUpdate::Watched`. The core keeps an ended run's calls until the
+//! run leaves its run list, so a pull just after the end still gets the
+//! last batch. The view keeps the rows it pulled, in memory only, for as
+//! long as the tab lists the run (and drops them on a device stop and with
+//! the window). Nothing here is logged, saved, put in `ui_state` or a
 //! workspace, or exported; `Debug` shows counts and lengths only.
 //!
 //! Values are shown in full, always: secret-rule matches get the secret
@@ -284,31 +285,41 @@ impl WatchView {
             .map_or(0, |r| r.calls.len())
     }
 
+    /// The rows of the run asked for ("Calls" or the picker), else of the
+    /// newest one; `None` when the run asked for has none (another run's
+    /// rows are never shown in its place).
     fn shown_index(&self) -> Option<usize> {
-        self.shown
-            .and_then(|s| self.runs.iter().position(|r| r.run == s))
-            .or_else(|| self.runs.len().checked_sub(1))
+        match self.shown {
+            Some(s) => self.runs.iter().position(|r| r.run == s),
+            None => self.runs.len().checked_sub(1),
+        }
     }
 
     /// The calls of the run shown, a page at a time, each with its values
     /// in full and its "Copy call".
     pub fn ui(&mut self, ui: &mut Ui, hl: &Highlighter) {
-        let Some(at) = self.shown_index() else {
+        if self.runs.is_empty() && self.shown.is_none() {
             muted(
                 ui,
                 "No watched calls yet. Tick methods above and click Watch ticked methods.",
             );
             return;
-        };
-        if self.runs.len() > 1 {
+        }
+        let at = self.shown_index();
+        if self.runs.len() > 1 || (at.is_none() && !self.runs.is_empty()) {
             let mut chosen = None;
-            let current = &self.runs[at];
+            let current = at.and_then(|i| self.runs.get(i)).map(|r| r.run);
+            let selected = match (at.and_then(|i| self.runs.get(i)), self.shown) {
+                (Some(r), _) => run_name(r),
+                (None, Some(s)) => format!("Run {}", s.0),
+                (None, None) => String::new(),
+            };
             egui::ComboBox::from_id_salt("frida-watch-run")
-                .selected_text(run_name(current))
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
                     for r in self.runs.iter().rev() {
                         if ui
-                            .selectable_label(r.run == current.run, run_name(r))
+                            .selectable_label(Some(r.run) == current, run_name(r))
                             .clicked()
                         {
                             chosen = Some(r.run);
@@ -320,6 +331,9 @@ impl WatchView {
             }
         }
         let Some(at) = self.shown_index() else {
+            if let Some(s) = self.shown {
+                muted(ui, format!("No calls from run {} yet.", s.0));
+            }
             return;
         };
         let r = &self.runs[at];
@@ -494,8 +508,9 @@ pub mod testing {
             }
         }
 
-        /// The run ended: the core dropped its calls.
-        pub fn end(&self, run: RunId) {
+        /// The run left the core's run list: the core dropped its calls
+        /// (an ended run keeps them until then).
+        pub fn forget(&self, run: RunId) {
             self.calls.lock().unwrap().retain(|(r, _, _)| *r != run);
         }
     }
@@ -751,8 +766,8 @@ mod tests {
         v.watched(RunId(7), "com.example.app");
         v.pull("d", &src);
         assert_eq!(v.calls(RunId(7)), 3, "only the new call is added");
-        // The core dropped them at the run's end; the view keeps its own.
-        src.end(RunId(7));
+        // The run left the core's list: the view keeps its own rows.
+        src.forget(RunId(7));
         v.watched(RunId(7), "com.example.app");
         v.pull("d", &src);
         assert_eq!(v.calls(RunId(7)), 3);
@@ -780,6 +795,19 @@ mod tests {
             shown.iter().any(|t| t == aemu_core::OLDER_CALLS_REMOVED),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn calls_of_a_run_without_rows_never_shows_another_run() {
+        let mut v = pulled(vec![call(1, &["other run's value"], None)]);
+        v.show(RunId(9));
+        let mut b = Bench::new(v);
+        let (shown, _) = b.drawn();
+        assert!(
+            shown.iter().any(|t| t == "No calls from run 9 yet."),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|t| t == "other run's value"), "{shown:?}");
     }
 
     #[test]

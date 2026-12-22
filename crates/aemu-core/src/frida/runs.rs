@@ -62,7 +62,7 @@ const BATCH_MAX: usize = 500;
 /// How often trace events (and the drop count) go out.
 const BATCH_EVERY: Duration = Duration::from_millis(100);
 /// Ended runs kept in the view per device (the oldest go first).
-const MAX_ENDED_KEPT: usize = 8;
+pub(super) const MAX_ENDED_KEPT: usize = 8;
 /// The wait before a stop is asked again when the run's pid file named
 /// another process (right after a start the wrapper may not have written it
 /// yet, or is just turning into `aemu-fi`).
@@ -521,11 +521,12 @@ pub(super) fn reserve(
             r.tell(End::User);
         }
     }
-    // The oldest ended runs make room.
+    // The oldest ended runs make room, and a watch run's calls go with it.
     while d.runs.iter().filter(|r| !r.active()).count() >= MAX_ENDED_KEPT {
         match d.runs.iter().position(|r| !r.active()) {
             Some(i) => {
-                d.runs.remove(i);
+                let gone = d.runs.remove(i);
+                d.watch.remove_run(gone.view.run);
             }
             None => break,
         }
@@ -1322,8 +1323,9 @@ pub(super) async fn finish(core: &SharedCore, device: &str, run: RunId, text: St
         r.view.state = RunState::Ended(text.clone());
         r.stop = None;
     });
-    // A watch run's calls go with its end (§8.1).
-    super::inspect::drop_watch(core, device, run);
+    // A watch run's calls and state stay (memory only) until the run
+    // leaves the run list, so the view's pull after the end still finds
+    // the last batch flushed just before it (T15 fix round, option a).
     core.traces.end(device, run);
     emit_update(core, device, run, RunUpdate::State(RunState::Ended(text)));
     emit_view(core, device).await;

@@ -27,7 +27,7 @@ pub use watch::{
     MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
 };
-pub(crate) use watch::{WatchRequest, WatchStore, drop_run as drop_watch, watch, watch_calls};
+pub(crate) use watch::{WatchRequest, WatchStore, watch, watch_calls};
 
 /// No constructor is needed, so the only possible error is the missing `Serialize` (pre-flight #20):
 /// ```compile_fail

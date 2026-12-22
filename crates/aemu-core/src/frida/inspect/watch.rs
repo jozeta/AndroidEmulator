@@ -6,8 +6,11 @@
 //! The values are shown in full (owner decision 2): they are often tokens,
 //! keys and personal data, so they stay **in memory only**. Each is a
 //! [`WatchValue`], which has no `Serialize`, prints its length only and is
-//! wiped on drop; the calls live in the device's [`WatchStore`], dropped on
-//! the run's end, the window's close, the device's stop and quit, and
+//! wiped on drop; the calls live in the device's [`WatchStore`] (within its
+//! 64 MiB, ended runs included), kept past the run's end so the view can
+//! pull its last batch, and dropped when the run leaves the run list, on
+//! the window's close, the device's stop or exit and quit (T15 fix round,
+//! amending T14's "dropped on run end"); they are
 //! never logged, saved, exported, put in a workspace or answered over MCP.
 //! They leave the screen only through the user's own "Copy call".
 //!
@@ -611,16 +614,10 @@ pub(crate) fn store_batch(
     Some(InspectUpdate::Watched { new })
 }
 
-/// Forgets watch run `run`'s calls on `device` (its end).
-pub(crate) fn drop_run(core: &SharedCore, device: &str, run: RunId) {
-    if let Some(d) = core.frida.devices().get_mut(device) {
-        d.watch.remove_run(run);
-    }
-}
-
 /// Up to `n` of watch run `run`'s calls on `device` from call number
-/// `from` on, and the run's state (empty once the run ended, its window
-/// closed or the device stopped).
+/// `from` on, and the run's state. An ended run keeps them until it leaves
+/// the run list; empty after that, and once its window closed or the
+/// device stopped.
 pub(crate) fn watch_calls(
     core: &SharedCore,
     device: &str,
@@ -1174,7 +1171,7 @@ mod tests {
         assert!(store.page(b, 0, 1).1.removed_older);
         // Run a's calls, all older, went first.
         assert!(store.page(a, 0, 1).0.is_empty());
-        // A run's end takes its calls and their bytes.
+        // A run leaving the list takes its calls and their bytes.
         store.remove_run(b);
         assert_eq!(store.bytes(), 0);
         assert_eq!(store.page(b, 0, 10), (vec![], WatchMeta::default()));
@@ -1211,20 +1208,65 @@ mod tests {
         false
     }
 
+    /// The fix round's ruling (T15, option a): an ended run's calls and
+    /// state stay until the run leaves the run list, so the view's pull
+    /// after the end (its last batch was flushed just before `finish`)
+    /// still finds them.
     #[tokio::test]
-    async fn watch_store_dropped_on_run_end_window_close_device_stop_and_quit() {
-        // Review Focus 1: run end.
+    async fn pull_after_finish_returns_every_call_and_the_meta() {
         let (_dir, core) = core_with_device();
         let run = watched(&core);
+        // The run's last batch, flushed right before its end.
+        let mut last = batch(vec![sized_call(8), sized_call(8)]);
+        last.dropped = 3;
+        assert_eq!(
+            store_batch(&core, DEV, run, last),
+            Some(InspectUpdate::Watched { new: 2 })
+        );
         runs::finish(&core, DEV, run, "Stopped".into()).await;
-        assert!(watch_calls(&core, DEV, run, 0, 10).0.is_empty());
-        assert_eq!(watch_calls(&core, DEV, run, 0, 10).1, WatchMeta::default());
+        let (calls, meta) = watch_calls(&core, DEV, run, 0, 10);
+        assert_eq!(calls.len(), 3, "every call, the last batch too");
+        assert_eq!(meta.total, 3);
+        assert_eq!(meta.dropped, 3);
+        assert_eq!(meta.hooked, vec![KEY.to_owned()]);
         // A late batch of an ended run is not kept.
         assert_eq!(
             store_batch(&core, DEV, run, batch(vec![sized_call(8)])),
             None
         );
-        assert!(watch_calls(&core, DEV, run, 0, 10).0.is_empty());
+        assert_eq!(watch_calls(&core, DEV, run, 0, 10).0.len(), 3);
+    }
+
+    /// An ended run that leaves the run list (older ended runs make room
+    /// for new ones) takes its calls with it.
+    #[tokio::test]
+    async fn removing_the_run_drops_its_calls() {
+        let (_dir, core) = core_with_device();
+        let first = watched(&core);
+        runs::finish(&core, DEV, first, "Stopped".into()).await;
+        assert_eq!(watch_calls(&core, DEV, first, 0, 10).0.len(), 1);
+        let mut last = first;
+        for _ in 0..runs::MAX_ENDED_KEPT {
+            last = watched(&core);
+            runs::finish(&core, DEV, last, "Stopped".into()).await;
+        }
+        assert!(
+            !core.frida.devices()[DEV]
+                .runs
+                .iter()
+                .any(|r| r.view.run == first),
+            "the oldest ended run left the list"
+        );
+        assert_eq!(
+            watch_calls(&core, DEV, first, 0, 10),
+            (vec![], WatchMeta::default())
+        );
+        assert_eq!(watch_calls(&core, DEV, last, 0, 10).0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_store_dropped_on_window_close_device_stop_and_quit() {
+        let (_dir, core) = core_with_device();
         // Window close.
         let run = watched(&core);
         crate::frida::window_closed(&core, DEV);

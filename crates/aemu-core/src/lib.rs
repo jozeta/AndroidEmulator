@@ -1135,8 +1135,9 @@ impl CoreHandle {
 
     /// Up to `n` of watch run `run`'s calls on device `device` from call
     /// number `from` on (`WatchMeta::first` is the oldest kept), and the
-    /// run's state. Memory only: empty once the run ended, its window
-    /// closed, the device stopped, or the core is gone. Pull after
+    /// run's state. Memory only: an ended run keeps them until it leaves
+    /// the run list; empty after that, once its window closed, the device
+    /// stopped, or the core is gone. Pull after
     /// `RunUpdate::Inspect(InspectUpdate::Watched)`. The values are the
     /// app's, shown in full and never logged, saved or exported (§8.1).
     pub fn watch_calls(
