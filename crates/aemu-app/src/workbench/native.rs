@@ -13,12 +13,14 @@
 //! - **Disassembly** starts from a symbol row's Disassemble or an address
 //!   typed in hex. Branch and call targets are links: a click opens the
 //!   target (a step in the history). ARM32 isn't disassembled, and says so.
-//! - **Hook this** (export rows and the disassembly header) makes the Native
-//!   export hook through the core's `native_export_hook`, only when the
-//!   library's and the symbol's names are exact (not cut by the reader:
-//!   `name_cut`) and the library is for the device's ABI; otherwise it is
-//!   off with its reason as small text. The views check through
-//!   `native_hook_refusal`, which makes no template.
+//! - **Hook this** (every symbol row with a code address and the
+//!   disassembly header, M7 D4.2) asks the core for the Native hook of that
+//!   function by offset (`WorkbenchCommand::NativeHook`), exported or not.
+//!   The address is the row's or the disassembly's own, never a typed
+//!   one: the core reads the function's bytes from its copy of the library
+//!   and refuses an address outside its code. It is off, with its reason
+//!   as small text, for a library of another ABI than the device's and for
+//!   ARM32 (said once, in the header).
 //! - **"◀ All native libraries"** is a place (`Place::NativeLibs`), so Back
 //!   returns to the library.
 //!
@@ -32,7 +34,7 @@ use crate::panels::menu::small_note;
 use crate::theme::palette_of;
 use aemu_core::{
     ARM32_REFUSED, Arch, Disasm, DisasmStart, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
-    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, native_hook_refusal,
+    WorkbenchCommand, WorkbenchId, WorkbenchUpdate,
 };
 use egui::{Button, Grid, Label, RichText, ScrollArea, TextEdit, Ui};
 use std::fmt;
@@ -59,9 +61,6 @@ pub const STRINGS_UNREADABLE: &str = "The library's strings couldn't be read.";
 pub const PLT_UNREADABLE: &str =
     "The import stubs couldn't be read, so calls into the PLT aren't named.";
 pub const DISASM_NEEDS_START: &str = "Choose Disassemble on a symbol, or type an address below";
-pub const HOOK_NEEDS_SYMBOL: &str =
-    "Hook this needs a symbol: open the disassembly from a symbol row";
-pub const HOOK_NOT_CODE: &str = "An object is data, not code, so it can't be hooked";
 pub const NOT_CODE: &str = "Not code";
 pub const TYPE_AN_ADDRESS: &str = "Type an address in hex, such as 0x1a2c";
 pub const NOT_AN_ADDRESS: &str = "Not a hex address";
@@ -83,12 +82,13 @@ const PAGES: StepReasons = StepReasons {
 #[derive(Clone, PartialEq, Eq)]
 pub enum NativeAction {
     Go(Place),
-    /// "Hook this" on `symbol` of library `lib` (its entry key);
-    /// `name_cut` as the row or the disassembly said.
+    /// "Hook this" on the function at `vaddr` of library `lib` (its entry
+    /// key): an address from a row or the disassembly, never typed;
+    /// `label` names it in the script's output.
     Hook {
         lib: String,
-        symbol: String,
-        name_cut: bool,
+        vaddr: u64,
+        label: String,
     },
 }
 
@@ -96,15 +96,11 @@ impl fmt::Debug for NativeAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NativeAction::Go(p) => write!(f, "Go({p:?})"),
-            NativeAction::Hook {
-                lib,
-                symbol,
-                name_cut,
-            } => write!(
+            NativeAction::Hook { lib, vaddr, label } => write!(
                 f,
-                "Hook(lib: {} bytes, symbol: {} bytes, name_cut: {name_cut})",
+                "Hook(lib: {} bytes, {vaddr:#x}, label: {} bytes)",
                 lib.len(),
-                symbol.len()
+                label.len()
             ),
         }
     }
@@ -139,44 +135,55 @@ fn abi_reason(lib_abi: &str, device_abi: Option<&str>) -> Option<String> {
     })
 }
 
-/// Why "Hook this" on `symbol` of `lib` is off, if it is: another ABI
-/// than the device's, a name the reader cut (`name_cut`), or a name the
-/// template can't hold exactly. Only checks: no template is made.
-pub fn native_hook_problem(
-    lib: &NativeLibRow,
-    symbol: &str,
-    name_cut: bool,
-    device_abi: Option<&str>,
-) -> Option<String> {
+/// Why "Hook this" on a function of `lib` is off, if it is: another ABI
+/// than the device's, or ARM32. Only checks: the core checks the address
+/// and makes the template.
+pub fn native_hook_problem(lib: &NativeLibRow, device_abi: Option<&str>) -> Option<String> {
     if let Some(reason) = abi_reason(&lib.abi, device_abi) {
         return Some(reason);
     }
-    native_hook_refusal(&lib.key, symbol, name_cut).map(|r| super::code::refusal_text(r).to_owned())
+    is_arm32(&lib.abi).then(|| super::code::HOOK_ARM32.to_owned())
 }
 
-/// "Hook this" on the disassembly header: the symbol it started from.
-/// `symbol_cut` is the disassembly's `symbol_cut`, `None` until it is
-/// shown (until then the hook waits, since the name may be cut).
+/// The name a hook from the disassembly gives its function: the symbol it
+/// started from, else `sub_<address>`.
+fn hook_label(start: &DisasmStart, vaddr: u64) -> String {
+    match start {
+        DisasmStart::Symbol(s) => s.clone(),
+        DisasmStart::Address(_) => format!("sub_{vaddr:x}"),
+    }
+}
+
+/// "Hook this" on the disassembly header: the function at the address the
+/// disassembly shown starts at (`shown_start`, the core's answer, `None`
+/// until it is shown), never the typed text.
 pub fn disasm_hook(
     lib: &NativeLibRow,
     start: &DisasmStart,
-    symbol_cut: Option<bool>,
+    shown_start: Option<u64>,
     device_abi: Option<&str>,
 ) -> Result<NativeAction, String> {
-    let DisasmStart::Symbol(symbol) = start else {
-        return Err(HOOK_NEEDS_SYMBOL.to_owned());
-    };
-    let Some(name_cut) = symbol_cut else {
+    if let Some(reason) = native_hook_problem(lib, device_abi) {
+        return Err(reason);
+    }
+    let Some(vaddr) = shown_start else {
         return Err(HOOK_WAITS.to_owned());
     };
-    match native_hook_problem(lib, symbol, name_cut, device_abi) {
-        Some(reason) => Err(reason),
-        None => Ok(NativeAction::Hook {
-            lib: lib.key.clone(),
-            symbol: symbol.clone(),
-            name_cut,
-        }),
-    }
+    Ok(NativeAction::Hook {
+        lib: lib.key.clone(),
+        vaddr,
+        label: hook_label(start, vaddr),
+    })
+}
+
+/// "Hook this" on a symbol row: the function at the row's own address,
+/// for a defined function with one (`None` otherwise).
+pub fn row_hook(lib: &str, row: &NativeRow) -> Option<NativeAction> {
+    (is_code(row) && row.addr != 0).then(|| NativeAction::Hook {
+        lib: lib.to_owned(),
+        vaddr: row.addr,
+        label: row.name.clone(),
+    })
 }
 
 /// "◀ All native libraries": the list, as a step in the history.
@@ -808,9 +815,7 @@ impl NativePane {
         let symbols = matches!(kind, NativeViewKind::Symbols | NativeViewKind::Exports);
         let arm32 = is_arm32(&lib.abi);
         let lib_hook_reason = abi_reason(&lib.abi, device_abi);
-        if kind == NativeViewKind::Exports
-            && let Some(reason) = &lib_hook_reason
-        {
+        if symbols && let Some(reason) = &lib_hook_reason {
             small_note(ui, reason);
         }
         if visible.is_empty() {
@@ -886,32 +891,25 @@ impl NativePane {
                                 {
                                     action = Some(a);
                                 }
-                                if kind != NativeViewKind::Exports {
-                                    return;
-                                }
-                                let problem = if code {
-                                    lib_hook_reason.clone().or_else(|| {
-                                        native_hook_problem(lib, &r.name, r.name_cut, None)
-                                    })
-                                } else {
-                                    Some(HOOK_NOT_CODE.to_owned())
-                                };
-                                match problem {
-                                    None => {
+                                let hook = row_hook(&key, r);
+                                match (hook, &lib_hook_reason) {
+                                    (Some(a), None) if !arm32 => {
                                         if ui.button("Hook this").clicked() {
-                                            action = Some(NativeAction::Hook {
-                                                lib: key.clone(),
-                                                symbol: r.name.clone(),
-                                                name_cut: r.name_cut,
-                                            });
+                                            action = Some(a);
                                         }
                                     }
-                                    Some(reason) => {
+                                    (Some(_), _) => {
+                                        // The library-wide reason (ABI or
+                                        // ARM32) is said once above.
                                         ui.add_enabled(false, Button::new("Hook this"));
-                                        // The library-wide reason is said
-                                        // once above the table.
-                                        if lib_hook_reason.is_none() {
-                                            small_note(ui, if code { &reason } else { NOT_CODE });
+                                    }
+                                    (None, _) => {
+                                        // Only a defined function with an
+                                        // address is hooked; Exports says
+                                        // why for its other rows.
+                                        if kind == NativeViewKind::Exports {
+                                            ui.add_enabled(false, Button::new("Hook this"));
+                                            small_note(ui, NOT_CODE);
                                         }
                                     }
                                 }
@@ -939,7 +937,7 @@ impl NativePane {
             .filter(|(l, s, _)| *l == lib.key && s == start)
             .map(|(_, _, d)| d);
         let arch = shown.map(|d| arch_label(d.arch));
-        let symbol_cut = shown.map(|d| d.symbol_cut);
+        let shown_start = shown.map(|d| d.start);
         ui.horizontal_wrapped(|ui| {
             let what = match arch {
                 Some(a) => format!("Disassembly of {} ({a})", start_label(start)),
@@ -951,7 +949,7 @@ impl NativePane {
                 ui.add_enabled(false, Button::new("Hook this"));
                 return;
             }
-            match disasm_hook(lib, start, symbol_cut, device_abi) {
+            match disasm_hook(lib, start, shown_start, device_abi) {
                 Ok(a) => {
                     if ui.button("Hook this").clicked() {
                         action = Some(a);
@@ -1068,11 +1066,13 @@ fn lib_flags(lib: &NativeLibRow) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::code::HOOK_NAME_CUT;
+    use super::super::HOOK_MAKING;
     use super::super::code::tests::{draw, window};
+    use super::super::code::{HOOK_ARM32, HOOK_OUTSIDE_CODE};
     use super::super::{TEMPLATE_COPIED, TEMPLATE_SENT, WbTab, WorkbenchAction, WorkbenchWindow};
     use super::*;
     use aemu_core::{Arch, DisasmLine, NativeRow, WorkbenchSource};
+    use aemu_core::{HookRefusal, HookTemplate, UserError};
 
     const ID: WorkbenchId = WorkbenchId(5);
     const ARM: &str = "base.apk/lib/arm64-v8a/libnative.so";
@@ -1386,17 +1386,40 @@ mod tests {
         assert_eq!(w.nav().current(), Some(&Place::Disasm(ARM.into(), start)));
     }
 
+    /// The `NativeHook` request the window sent last.
+    fn hook_request(w: &WorkbenchWindow) -> Option<(String, u64, String, u64)> {
+        w.out.iter().rev().find_map(|c| match c {
+            WorkbenchCommand::NativeHook {
+                lib,
+                vaddr,
+                label,
+                request,
+                ..
+            } => Some((lib.clone(), *vaddr, label.clone(), *request)),
+            _ => None,
+        })
+    }
+
+    fn template(text: &str) -> WorkbenchUpdate {
+        WorkbenchUpdate::NativeHook {
+            template: Ok(HookTemplate {
+                name_hint: "hook-java-com-ex-native-check".into(),
+                text: text.into(),
+            }),
+            abi: "arm64-v8a".into(),
+        }
+    }
+
     #[test]
     fn hook_disabled_for_other_abi_with_reason() {
         let x86 = lib(X86, "x86_64");
         let reason = "This library is for x86_64; the device runs arm64-v8a";
         assert_eq!(
-            native_hook_problem(&x86, "Java_com_ex_Native_check", false, Some("arm64-v8a"))
-                .as_deref(),
+            native_hook_problem(&x86, Some("arm64-v8a")).as_deref(),
             Some(reason)
         );
         assert_eq!(
-            native_hook_problem(&x86, "Java_com_ex_Native_check", false, None),
+            native_hook_problem(&x86, None),
             None,
             "no device: nothing to compare"
         );
@@ -1405,24 +1428,39 @@ mod tests {
             w.native.ui(ui, ID, Some("arm64-v8a"), &mut vec![]);
         });
         assert!(shown.iter().any(|t| t == reason), "{shown:?}");
-        // Asked anyway, nothing is sent and the reason is said.
+        // Asked anyway, nothing is asked or sent and the reason is said.
         w.native_action(NativeAction::Hook {
             lib: X86.into(),
-            symbol: "Java_com_ex_Native_check".into(),
-            name_cut: false,
+            vaddr: 0x1000,
+            label: "Java_com_ex_Native_check".into(),
         });
         assert!(w.actions.is_empty());
+        assert_eq!(hook_request(&w), None);
         assert_eq!(w.notice.as_deref(), Some(reason));
     }
 
     #[test]
     fn hook_this_produces_native_template_action() {
         let mut w = window_on(app(), Some("arm64-v8a"), ARM);
-        w.native_action(NativeAction::Hook {
-            lib: ARM.into(),
-            symbol: "Java_com_ex_Native_check".into(),
-            name_cut: false,
-        });
+        // Every function row of the table offers Hook this, from its address.
+        assert_eq!(
+            row_hook(ARM, &exports()[0]),
+            Some(NativeAction::Hook {
+                lib: ARM.into(),
+                vaddr: 0x1000,
+                label: "Java_com_ex_Native_check".into(),
+            })
+        );
+        assert_eq!(row_hook(ARM, &exports()[2]), None, "an object isn't code");
+        w.native_action(row_hook(ARM, &exports()[0]).expect("a function"));
+        let (lib_key, vaddr, label, request) = hook_request(&w).expect("asked of the core");
+        assert_eq!(
+            (lib_key.as_str(), vaddr, label.as_str()),
+            (ARM, 0x1000, "Java_com_ex_Native_check")
+        );
+        assert_eq!(w.notice.as_deref(), Some(HOOK_MAKING));
+        assert!(w.actions.is_empty(), "nothing until the core answers");
+        w.apply(ID, request, template("const OFFSET = 0x1000;"));
         assert_eq!(w.notice.as_deref(), Some(TEMPLATE_SENT));
         let [
             WorkbenchAction::HookTemplate {
@@ -1436,57 +1474,133 @@ mod tests {
         };
         assert_eq!(name_hint, "hook-java-com-ex-native-check");
         assert_eq!(abi.as_deref(), Some("arm64-v8a"));
-        assert!(text.contains(r#"const LIB = "libnative.so";"#), "{text}");
-        assert!(
-            text.contains(r#"const SYMBOL = "Java_com_ex_Native_check";"#),
-            "{text}"
-        );
-        // The disassembly header hooks its symbol; an address has none.
+        assert_eq!(text, "const OFFSET = 0x1000;");
+        // The disassembly header hooks the address the core answered, from
+        // a symbol or an address start alike.
+        let arm = lib(ARM, "arm64-v8a");
         assert_eq!(
-            disasm_hook(
-                &lib(ARM, "arm64-v8a"),
-                &DisasmStart::Symbol("f".into()),
-                Some(false),
-                None
-            ),
+            disasm_hook(&arm, &DisasmStart::Symbol("f".into()), Some(0x1230), None),
             Ok(NativeAction::Hook {
                 lib: ARM.into(),
-                symbol: "f".into(),
-                name_cut: false,
+                vaddr: 0x1230,
+                label: "f".into(),
             })
         );
         assert_eq!(
-            disasm_hook(
-                &lib(ARM, "arm64-v8a"),
-                &DisasmStart::Address(0x10),
-                Some(false),
-                None
-            ),
-            Err(HOOK_NEEDS_SYMBOL.to_owned())
+            disasm_hook(&arm, &DisasmStart::Address(0x10), Some(0x10), None),
+            Ok(NativeAction::Hook {
+                lib: ARM.into(),
+                vaddr: 0x10,
+                label: "sub_10".into(),
+            })
+        );
+        assert_eq!(
+            disasm_hook(&arm, &DisasmStart::Address(0x10), None, None),
+            Err(HOOK_WAITS.to_owned())
         );
         // No device: copied.
         let mut w = window_on(WorkbenchSource::File("/x/a.apk".into()), None, ARM);
-        w.native_action(NativeAction::Hook {
-            lib: ARM.into(),
-            symbol: "JNI_OnLoad".into(),
-            name_cut: false,
-        });
+        w.native_action(row_hook(ARM, &exports()[1]).expect("a function"));
+        let (.., request) = hook_request(&w).expect("asked");
+        w.apply(ID, request, template("const LABEL = \"JNI_OnLoad\";"));
         assert!(w.actions.is_empty());
         assert_eq!(w.notice.as_deref(), Some(TEMPLATE_COPIED));
         assert!(
             w.clipboard
                 .as_deref()
-                .is_some_and(|t| t.contains(r#"const SYMBOL = "JNI_OnLoad";"#))
+                .is_some_and(|t| t.contains(r#"const LABEL = "JNI_OnLoad";"#))
         );
-        // A name that isn't exact makes no template, and says why.
+        // A refusal from the core makes no template, and says why.
+        w.clipboard = None;
+        w.native_action(row_hook(ARM, &exports()[1]).expect("a function"));
+        let (.., request) = hook_request(&w).expect("asked");
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::NativeHook {
+                template: Err(HookRefusal::OutsideCode),
+                abi: "arm64-v8a".into(),
+            },
+        );
+        assert_eq!(w.notice.as_deref(), Some(HOOK_OUTSIDE_CODE));
+        assert!(w.clipboard.is_none() && w.actions.is_empty());
+        // A failure (the library couldn't be read) is said too.
+        w.native_action(row_hook(ARM, &exports()[1]).expect("a function"));
+        let (.., request) = hook_request(&w).expect("asked");
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::Failed(UserError {
+                title: "Couldn't read this library".into(),
+                next_step: String::new(),
+                details: String::new(),
+            }),
+        );
+        assert_eq!(w.notice.as_deref(), Some("Couldn't read this library"));
+    }
+
+    /// The hooked address is always one the core gave (a row's or the
+    /// disassembly's), never the text typed in "Disassemble at".
+    #[test]
+    fn offset_never_typed_by_user() {
+        let mut w = window_on(app(), Some("arm64-v8a"), ARM);
+        w.native.address = "0x1004".into();
+        let typed = w.native.address_action().expect("a place");
+        assert!(
+            matches!(
+                typed,
+                NativeAction::Go(Place::Disasm(_, DisasmStart::Address(0x1004)))
+            ),
+            "typing only opens the disassembly: {typed:?}"
+        );
+        w.native_action(typed);
+        let (.., d) = requests(&w.out);
+        // The core answers the disassembly from where the function starts.
+        let WorkbenchUpdate::Disasm(mut answer) = disasm(vec![], false, vec![]) else {
+            unreachable!()
+        };
+        answer.start = 0x1000;
+        w.apply(ID, d.expect("asked"), WorkbenchUpdate::Disasm(answer));
+        w.out.clear();
+        let arm = lib(ARM, "arm64-v8a");
+        let start = DisasmStart::Address(0x1004);
+        let Ok(NativeAction::Hook { vaddr, .. }) = disasm_hook(&arm, &start, Some(0x1000), None)
+        else {
+            panic!("hookable");
+        };
+        assert_eq!(
+            vaddr, 0x1000,
+            "the shown disassembly's start, not the typed text"
+        );
+        // The window sends exactly the action's address.
         w.native_action(NativeAction::Hook {
             lib: ARM.into(),
-            symbol: "bad\u{fffd}name".into(),
-            name_cut: false,
+            vaddr,
+            label: "sub_1000".into(),
         });
+        assert_eq!(hook_request(&w).map(|h| h.1), Some(0x1000));
+    }
+
+    #[test]
+    fn arm32_lib_refused_with_reason() {
+        let v7 = lib(V7, "armeabi-v7a");
+        assert_eq!(native_hook_problem(&v7, None).as_deref(), Some(HOOK_ARM32));
         assert_eq!(
-            w.notice.as_deref(),
-            Some(super::super::code::HOOK_AMBIGUOUS)
+            disasm_hook(&v7, &DisasmStart::Address(0x10), Some(0x10), None),
+            Err(HOOK_ARM32.to_owned())
+        );
+        let mut w = window_on(app(), Some("armeabi-v7a"), V7);
+        w.native_action(NativeAction::Hook {
+            lib: V7.into(),
+            vaddr: 0x1000,
+            label: "f".into(),
+        });
+        assert_eq!(hook_request(&w), None);
+        assert_eq!(w.notice.as_deref(), Some(HOOK_ARM32));
+        // The core's refusal has its own words too.
+        assert_eq!(
+            super::super::code::refusal_text(HookRefusal::Arm32),
+            HOOK_ARM32
         );
     }
 
@@ -1638,8 +1752,8 @@ mod tests {
             "{p:?} {:?}",
             NativeAction::Hook {
                 lib: ARM.into(),
-                symbol: "secret_name".into(),
-                name_cut: false,
+                vaddr: 0x10,
+                label: "secret_name".into(),
             }
         );
         assert!(
@@ -1650,54 +1764,29 @@ mod tests {
 
     // ---- Fix round 1 (T19 review Minors 1, 2, 5 and 6) ----
 
+    /// A symbol whose name the reader cut is still hooked by its address;
+    /// the name only labels the output.
     #[test]
-    fn cut_name_disables_hook_with_reason() {
-        let arm = lib(ARM, "arm64-v8a");
-        assert_eq!(
-            native_hook_problem(&arm, "zapq", true, Some("arm64-v8a")).as_deref(),
-            Some(HOOK_NAME_CUT)
-        );
+    fn cut_name_still_hooked_by_address() {
         let mut cut = row(0x200, "zapq", "function, global");
         cut.name_cut = true;
+        assert_eq!(
+            row_hook(ARM, &cut),
+            Some(NativeAction::Hook {
+                lib: ARM.into(),
+                vaddr: 0x200,
+                label: "zapq".into(),
+            })
+        );
         let mut p = pane_on(
             ARM,
-            NativeViewKind::Exports,
-            rows(NativeViewKind::Exports, vec![cut]),
+            NativeViewKind::Symbols,
+            rows(NativeViewKind::Symbols, vec![cut]),
         );
         let (shown, _) = draw(|ui| {
             p.ui(ui, ID, Some("arm64-v8a"), &mut vec![]);
         });
-        assert!(shown.iter().any(|t| t == HOOK_NAME_CUT), "{shown:?}");
-        // The disassembly header: a cut start symbol, and one not shown yet.
-        let start = DisasmStart::Symbol("zapq".into());
-        assert_eq!(
-            disasm_hook(&arm, &start, Some(true), None),
-            Err(HOOK_NAME_CUT.to_owned())
-        );
-        assert_eq!(
-            disasm_hook(&arm, &start, None, None),
-            Err(HOOK_WAITS.to_owned())
-        );
-        let mut w = window_on(app(), Some("arm64-v8a"), ARM);
-        w.go(Place::Disasm(ARM.into(), start.clone()));
-        let (_, _, d) = requests(&w.out);
-        let WorkbenchUpdate::Disasm(mut answer) = disasm(vec![], false, vec![]) else {
-            unreachable!()
-        };
-        answer.symbol_cut = true;
-        w.apply(ID, d.expect("asked"), WorkbenchUpdate::Disasm(answer));
-        let (shown, _) = draw(|ui| {
-            w.native.ui(ui, ID, Some("arm64-v8a"), &mut vec![]);
-        });
-        assert!(shown.iter().any(|t| t == HOOK_NAME_CUT), "{shown:?}");
-        // Asked anyway: nothing is sent.
-        w.native_action(NativeAction::Hook {
-            lib: ARM.into(),
-            symbol: "zapq".into(),
-            name_cut: true,
-        });
-        assert!(w.actions.is_empty());
-        assert_eq!(w.notice.as_deref(), Some(HOOK_NAME_CUT));
+        assert!(shown.iter().any(|t| t == "Hook this"), "{shown:?}");
     }
 
     #[test]

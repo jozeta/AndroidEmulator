@@ -878,6 +878,55 @@ async fn disassemble_by_symbol_and_address() {
     assert!(matches!(bad, WorkbenchUpdate::Failed(_)), "{bad:?}");
 }
 
+/// M7 T9: "Hook this" by address answers the offset template from the
+/// session's own copy of the library, or the refusal.
+#[tokio::test]
+async fn native_hook_answers_offset_template_from_the_session() {
+    let env = env();
+    let (id, label) = open(&env, &app_apk(&[]), 1).await;
+    let lib = entry_key(&label, "lib/arm64-v8a/libfoo.so");
+    let hook = |vaddr, request| WorkbenchCommand::NativeHook {
+        id,
+        lib: lib.clone(),
+        vaddr,
+        label: "fn_a".into(),
+        request,
+    };
+    let WorkbenchUpdate::NativeHook { template, abi } =
+        ask(&env, hook(LIB_BASE + 0x100, 2), 2).await
+    else {
+        panic!("not a hook answer");
+    };
+    assert_eq!(abi, "arm64-v8a");
+    let t = template.expect("hookable");
+    let offset = LIB_BASE + 0x100 - (LIB_BASE & !0xfff);
+    assert!(
+        t.text.contains(&format!("const OFFSET = {offset:#x};")),
+        "{}",
+        t.text
+    );
+    assert!(t.text.contains(r#"const LIB = "libfoo.so";"#), "{}", t.text);
+    assert!(t.text.contains("const EXPECT = \""), "{}", t.text);
+    // Far outside every load: refused, not failed.
+    let WorkbenchUpdate::NativeHook { template, .. } = ask(&env, hook(0x10, 3), 3).await else {
+        panic!("not a hook answer");
+    };
+    assert_eq!(template, Err(HookRefusal::OutsideCode));
+    let missing = ask(
+        &env,
+        WorkbenchCommand::NativeHook {
+            id,
+            lib: "nope".into(),
+            vaddr: 0,
+            label: String::new(),
+            request: 4,
+        },
+        4,
+    )
+    .await;
+    assert_eq!(failed_title(&missing), "That library isn't in this app");
+}
+
 // ---- caches, summary, limits ----
 
 #[tokio::test]

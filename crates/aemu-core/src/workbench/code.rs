@@ -1307,6 +1307,7 @@ pub(super) async fn run(core: &SharedCore, cmd: super::WorkbenchCommand) {
         | C::NativeLibs { id, request }
         | C::NativeView { id, request, .. }
         | C::Disassemble { id, request, .. }
+        | C::NativeHook { id, request, .. }
         | C::Summary { id, request } => (*id, *request),
         // T10's requests are answered in mod.rs.
         C::Open { .. }
@@ -1387,6 +1388,9 @@ async fn answer(
             lib, view, from, n, ..
         } => super::native::view(core, &s, at, lib, view, from, n).await,
         C::Disassemble { lib, start, .. } => super::native::disasm(core, &s, at, lib, start).await,
+        C::NativeHook {
+            lib, vaddr, label, ..
+        } => super::native::hook(core, &s, at, lib, vaddr, label).await,
         C::Open { .. }
         | C::Close(_)
         | C::Tree { .. }

@@ -8,10 +8,20 @@
 //! lengths only. "Call this…" (M7 D5.2) makes the *Call on a live
 //! instance* template of a method the same way. Method keys are read by
 //! `aemu_frida`'s one descriptor parser (`parse_overload`, `java_params`).
+//!
+//! "Hook this" on a native function (M7 D4.2) hooks it by offset, exported
+//! or not: [`native_address_hook`] takes the function's address from a
+//! symbol row or the disassembly (never typed), checks it lies in an
+//! executable `PT_LOAD` of the library, and writes the *Native hook* with
+//! the library's file name, its ABI, the offset from the load base
+//! ([`hook_offset`]) and the function's first 8 bytes from the file
+//! ([`function_bytes`]), which the script checks on the device before it
+//! attaches.
 
+use aemu_apk::{ARM32_REFUSED, Arch, ElfInfo};
 use aemu_frida::{
-    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, Overload, ScriptError, call_instance_template,
-    java_hook_template, native_hook_template, parse_overload, valid_script_name,
+    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, Overload, ScriptError, call_instance_template, frida_arch,
+    java_hook_template, native_offset_template, parse_overload, valid_script_name,
 };
 use std::fmt;
 
@@ -43,15 +53,22 @@ pub enum HookRefusal {
     Ambiguous,
     /// A name is longer than the template takes whole.
     TooLong,
-    /// The reader cut the name (no NUL before its table's end), so it isn't
-    /// the name the library resolves.
-    Cut,
     /// A static initializer (`<clinit>`): it runs once, before a hook can be
     /// placed, and `Java.use` has no overload for it, so its template would
     /// always fail.
     StaticInitializer,
     /// A constructor (`<init>`): "Call this…" doesn't call one on its own.
     Constructor,
+    /// A 32-bit ARM library: not disassembled, so not hooked by offset.
+    Arm32,
+    /// An ABI Frida names no architecture for.
+    UnknownAbi,
+    /// The library's code is for another architecture than its ABI folder
+    /// says, so the template's ABI check would test the wrong thing.
+    AbiMismatch,
+    /// The address isn't 8 bytes of code in an executable `PT_LOAD` (or its
+    /// offset doesn't fit a JavaScript number exactly).
+    OutsideCode,
 }
 
 /// The Java method hook of method `key` (`Lcls;->name(params)ret`) for that
@@ -124,11 +141,6 @@ pub fn call_this(key: &str) -> Result<HookTemplate, HookRefusal> {
     })
 }
 
-/// The longest symbol name a native hook takes: the ELF reader keeps at
-/// most `MAX_SYMBOL_NAME` bytes and stops before a character that would
-/// pass it, so a name within 3 bytes of that cap may have been cut.
-pub const NATIVE_NAME_CAP: usize = aemu_apk::MAX_SYMBOL_NAME - 4;
-
 /// Whether `name` is text exactly as the APK holds it: nothing the readers
 /// replaced (U+FFFD), and no control or invisible character, which the
 /// readers replace or the views leave out.
@@ -138,53 +150,124 @@ fn exact_text(name: &str) -> bool {
     })
 }
 
-/// The file name of library `lib_key` (`<apk>/lib/<abi>/<file>`).
+/// The file name of library `lib_key` (`<apk>/lib/<abi>/<file>`): what
+/// Frida names the module, so it must be exact and whole.
 fn lib_file(lib_key: &str) -> Result<&str, HookRefusal> {
     let (_, entry) = super::split_entry_key(lib_key).ok_or(HookRefusal::Malformed)?;
-    Ok(entry.rsplit('/').next().unwrap_or(entry))
+    let file = entry.rsplit('/').next().unwrap_or(entry);
+    if file.is_empty() {
+        return Err(HookRefusal::Malformed);
+    }
+    if !exact_text(file) {
+        return Err(HookRefusal::Ambiguous);
+    }
+    if file.chars().count() > MAX_TEMPLATE_INPUT {
+        return Err(HookRefusal::TooLong);
+    }
+    Ok(file)
 }
 
-/// Why [`native_export_hook`] would refuse, without making the template
-/// (the views ask this for every row they show).
-pub fn native_hook_refusal(lib_key: &str, symbol: &str, name_cut: bool) -> Option<HookRefusal> {
-    let file = match lib_file(lib_key) {
-        Ok(f) => f,
-        Err(r) => return Some(r),
-    };
-    if file.is_empty() || symbol.is_empty() {
-        return Some(HookRefusal::Malformed);
-    }
-    if name_cut {
-        return Some(HookRefusal::Cut);
-    }
-    if !exact_text(file) || !exact_text(symbol) {
-        return Some(HookRefusal::Ambiguous);
-    }
-    if symbol.len() > NATIVE_NAME_CAP || file.chars().count() > MAX_TEMPLATE_INPUT {
-        return Some(HookRefusal::TooLong);
-    }
-    None
+/// The page every load bias is aligned down to.
+const PAGE: u64 = 4096;
+/// The largest integer a JavaScript number holds exactly: a larger offset
+/// would be rounded in the script.
+const MAX_JS_SAFE: u64 = (1 << 53) - 1;
+
+/// The load bias Frida's `module.base` reflects: the lowest `PT_LOAD`
+/// `p_vaddr`, page-aligned down. `None` without a load.
+fn load_bias(info: &ElfInfo) -> Option<u64> {
+    info.segments
+        .iter()
+        .map(|s| s.vaddr)
+        .min()
+        .map(|v| v & !(PAGE - 1))
 }
 
-/// The Native export hook of `symbol` in the library whose entry key is
-/// `lib_key` (`<apk>/lib/<abi>/<file>`): Frida finds a module by its file
-/// name, so the template names the key's last part. Both names must be
-/// exact (see [`exact_text`]) and whole: a symbol the ELF reader marked
-/// cut (`name_cut`), one that may have been cut at its length cap
-/// ([`NATIVE_NAME_CAP`]) or a file name the template would cut is refused,
-/// never shortened.
-pub fn native_export_hook(
+/// The runtime offset of `vaddr` from the library's base (D4.2):
+/// `vaddr` − the page-aligned lowest `PT_LOAD` `p_vaddr`. Pure: whether
+/// `vaddr` is code is [`native_address_hook`]'s check.
+pub fn hook_offset(info: &ElfInfo, vaddr: u64) -> Option<u64> {
+    vaddr.checked_sub(load_bias(info)?)
+}
+
+/// The address of runtime `offset` in the library's model: the inverse
+/// of [`hook_offset`] (a JNI registration's offset to the disassembly).
+pub fn vaddr_of_offset(info: &ElfInfo, offset: u64) -> Option<u64> {
+    offset.checked_add(load_bias(info)?)
+}
+
+/// The executable `PT_LOAD` holding 8 bytes from `vaddr`, if any.
+fn in_exec_load(info: &ElfInfo, vaddr: u64) -> bool {
+    info.segments.iter().any(|s| {
+        s.exec
+            && vaddr >= s.vaddr
+            && (vaddr - s.vaddr)
+                .checked_add(8)
+                .is_some_and(|end| end <= s.filesz)
+    })
+}
+
+/// The first 8 bytes of the function at `vaddr`, read from `bytes` (the
+/// library file) through the `PT_LOAD` that maps them, or `None` when no
+/// load maps all 8 or the file is shorter than the load claims.
+pub fn function_bytes(bytes: &[u8], info: &ElfInfo, vaddr: u64) -> Option<[u8; 8]> {
+    let seg = info.segments.iter().find(|s| {
+        vaddr >= s.vaddr
+            && (vaddr - s.vaddr)
+                .checked_add(8)
+                .is_some_and(|end| end <= s.filesz)
+    })?;
+    let start = usize::try_from(seg.offset.checked_add(vaddr - seg.vaddr)?).ok()?;
+    let got = bytes.get(start..start.checked_add(8)?)?;
+    got.try_into().ok()
+}
+
+/// The architecture Android ABI `abi` runs.
+fn abi_arch(abi: &str) -> Option<Arch> {
+    match abi {
+        "arm64-v8a" => Some(Arch::Arm64),
+        "x86_64" => Some(Arch::X86_64),
+        "x86" => Some(Arch::X86),
+        _ => None,
+    }
+}
+
+/// "Hook this" on the function at `vaddr` of library `lib_key`
+/// (`<apk>/lib/<abi>/<file>`, built for `abi`), whose model is `info` and
+/// whose file is `bytes`: the *Native hook* by offset (D4.2), named
+/// `label` in its output. Refused for an ARM32 library, an ABI Frida
+/// doesn't name, code for another architecture, a file name the template
+/// can't hold exactly, and an address that isn't 8 bytes of an executable
+/// `PT_LOAD` (or whose offset a JavaScript number can't hold exactly).
+pub fn native_address_hook(
     lib_key: &str,
-    symbol: &str,
-    name_cut: bool,
+    abi: &str,
+    vaddr: u64,
+    label: &str,
+    info: &ElfInfo,
+    bytes: &[u8],
 ) -> Result<HookTemplate, HookRefusal> {
-    if let Some(r) = native_hook_refusal(lib_key, symbol, name_cut) {
-        return Err(r);
-    }
     let file = lib_file(lib_key)?;
+    let elf_arch = aemu_apk::arch_of(info);
+    if abi.starts_with("armeabi") || elf_arch == Err(ARM32_REFUSED) {
+        return Err(HookRefusal::Arm32);
+    }
+    let want = abi_arch(abi)
+        .filter(|_| frida_arch(abi).is_some())
+        .ok_or(HookRefusal::UnknownAbi)?;
+    if elf_arch != Ok(want) {
+        return Err(HookRefusal::AbiMismatch);
+    }
+    if !in_exec_load(info, vaddr) {
+        return Err(HookRefusal::OutsideCode);
+    }
+    let offset = hook_offset(info, vaddr)
+        .filter(|o| *o <= MAX_JS_SAFE)
+        .ok_or(HookRefusal::OutsideCode)?;
+    let expect = function_bytes(bytes, info, vaddr).ok_or(HookRefusal::OutsideCode)?;
     Ok(HookTemplate {
-        name_hint: name_hint("hook", "", symbol),
-        text: native_hook_template(file, symbol),
+        name_hint: name_hint("hook", "", label),
+        text: native_offset_template(file, abi, offset, expect, label),
     })
 }
 
@@ -347,88 +430,6 @@ mod tests {
         );
     }
 
-    // ---- M6 T19: the native export hook ----
-
-    const LIB: &str = "base.apk/lib/arm64-v8a/libnative.so";
-
-    #[test]
-    fn native_hook_names_library_and_symbol_exactly() {
-        let t = native_export_hook(LIB, "Java_com_ex_Native_check", false).expect("plain names");
-        assert!(
-            t.text.contains(r#"const LIB = "libnative.so";"#),
-            "{}",
-            t.text
-        );
-        assert!(
-            t.text
-                .contains(r#"const SYMBOL = "Java_com_ex_Native_check";"#),
-            "{}",
-            t.text
-        );
-        assert_eq!(t.name_hint, "hook-java-com-ex-native-check");
-        assert!(valid_script_name(&t.name_hint));
-        // Hostile but exact text stays a literal.
-        let t = native_export_hook(LIB, "x\"+alert(1)+\"", false).expect("exact");
-        assert!(
-            t.text.contains(r#"const SYMBOL = "x\"+alert(1)+\"";"#),
-            "{}",
-            t.text
-        );
-        assert!(!format!("{t:?}").contains("alert"));
-    }
-
-    #[test]
-    fn native_hook_refuses_a_cut_name() {
-        assert_eq!(native_export_hook(LIB, "zapq", true), Err(HookRefusal::Cut));
-        assert_eq!(
-            native_hook_refusal(LIB, "zapq", true),
-            Some(HookRefusal::Cut)
-        );
-        assert_eq!(native_hook_refusal(LIB, "zapq", false), None);
-        assert_eq!(
-            native_hook_refusal(LIB, "a\u{fffd}", false),
-            Some(HookRefusal::Ambiguous)
-        );
-    }
-
-    #[test]
-    fn native_hook_refuses_what_it_cant_name_exactly() {
-        for symbol in ["a\u{fffd}b", "a\u{202e}b", "a\u{7}b", "a\nb"] {
-            assert_eq!(
-                native_export_hook(LIB, symbol, false),
-                Err(HookRefusal::Ambiguous),
-                "{symbol:?}"
-            );
-        }
-        assert_eq!(
-            native_export_hook("base.apk/lib/arm64-v8a/lib\u{fffd}.so", "f", false),
-            Err(HookRefusal::Ambiguous)
-        );
-        // A name the ELF reader may have cut at its cap.
-        let long = "a".repeat(aemu_apk::MAX_SYMBOL_NAME);
-        assert_eq!(
-            native_export_hook(LIB, &long, false),
-            Err(HookRefusal::TooLong)
-        );
-        let fits = "a".repeat(NATIVE_NAME_CAP);
-        assert!(native_export_hook(LIB, &fits, false).is_ok());
-        assert_eq!(
-            native_export_hook(LIB, &"a".repeat(NATIVE_NAME_CAP + 1), false),
-            Err(HookRefusal::TooLong)
-        );
-        for (lib, symbol) in [
-            ("base.apk", "f"),
-            ("base.apk/lib/arm64-v8a/", "f"),
-            (LIB, ""),
-        ] {
-            assert_eq!(
-                native_export_hook(lib, symbol, false),
-                Err(HookRefusal::Malformed),
-                "{lib:?} {symbol:?}"
-            );
-        }
-    }
-
     #[test]
     fn hook_refuses_cut_long_name() {
         let n = aemu_frida::MAX_TEMPLATE_INPUT;
@@ -501,5 +502,241 @@ mod tests {
         let long = format!("La;->{}()V", "m".repeat(MAX_TEMPLATE_INPUT + 1));
         assert_eq!(call_this(&long), Err(HookRefusal::TooLong));
         assert!(!format!("{:?}", call_this("La/Secret;->m()V")).contains("Secret"));
+    }
+
+    // ---- M7 T9: native offset hooks that wait and check (F4 D4.1-D4.4) ----
+
+    const LIB: &str = "base.apk/lib/arm64-v8a/libnative.so";
+    const EM_AARCH64: u16 = 183;
+    const EM_ARM: u16 = 40;
+    const EM_X86_64: u16 = 62;
+
+    /// An AArch64 library model with these `(p_vaddr, filesz)` loads, each
+    /// executable and mapped at the file offset equal to its address.
+    fn elf_with_loads(loads: &[(u64, u64)]) -> ElfInfo {
+        elf_on(EM_AARCH64, loads)
+    }
+
+    fn elf_on(machine: u16, loads: &[(u64, u64)]) -> ElfInfo {
+        ElfInfo {
+            class: aemu_apk::ElfClass::Elf64,
+            machine,
+            sections: vec![],
+            segments: loads
+                .iter()
+                .map(|&(vaddr, filesz)| aemu_apk::Segment {
+                    vaddr,
+                    offset: vaddr,
+                    filesz,
+                    exec: true,
+                })
+                .collect(),
+            symbols: vec![],
+            needed: vec![],
+            plt: vec![],
+            source: aemu_apk::SymbolSource::SectionHeaders,
+            notes: vec![],
+            truncated: false,
+            sections_unreadable: false,
+            symbols_unreadable: false,
+            plt_unreadable: false,
+        }
+    }
+
+    /// A file of `len` bytes with `code` at `at`.
+    fn file_with(len: usize, at: usize, code: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        if let Some(slot) = bytes.get_mut(at..at + code.len()) {
+            slot.copy_from_slice(code);
+        }
+        bytes
+    }
+
+    const PROLOGUE: [u8; 8] = [0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91];
+
+    #[test]
+    fn offset_is_vaddr_minus_page_aligned_lowest_load() {
+        // (p_vaddr, filesz); the address lies inside the first load (pre-flight #35)
+        let info = elf_with_loads(&[(0x1234, 0x8000), (0x20000, 0x8000)]);
+        assert_eq!(hook_offset(&info, 0x5678), Some(0x5678 - 0x1000));
+        // The lowest load counts, whatever the order of the headers.
+        let info = elf_with_loads(&[(0x20000, 0x8000), (0x1234, 0x8000)]);
+        assert_eq!(hook_offset(&info, 0x20010), Some(0x1f010));
+        // A library linked at 0 has offset == vaddr.
+        let info = elf_with_loads(&[(0, 0x8000)]);
+        assert_eq!(hook_offset(&info, 0x1a2b), Some(0x1a2b));
+        // No load: no offset; below the bias: none either (pure, no panic).
+        assert_eq!(hook_offset(&elf_with_loads(&[]), 0x10), None);
+        assert_eq!(hook_offset(&elf_with_loads(&[(0x5000, 0x10)]), 0x10), None);
+    }
+
+    #[test]
+    fn vaddr_of_offset_inverts_hook_offset() {
+        let info = elf_with_loads(&[(0x1234, 0x8000), (0x20000, 0x8000)]);
+        for vaddr in [0x1000u64, 0x1234, 0x5678, 0x20000, 0x27fff] {
+            let offset = hook_offset(&info, vaddr).expect("an offset");
+            assert_eq!(vaddr_of_offset(&info, offset), Some(vaddr));
+        }
+        assert_eq!(vaddr_of_offset(&info, 0x10), Some(0x1010));
+        assert_eq!(vaddr_of_offset(&elf_with_loads(&[]), 0x10), None);
+        assert_eq!(
+            vaddr_of_offset(&elf_with_loads(&[(0x1000, 0x10)]), u64::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn function_bytes_read_through_pt_load() {
+        // A load whose file offset differs from its address.
+        let mut info = elf_with_loads(&[(0x4000, 0x100)]);
+        if let Some(seg) = info.segments.first_mut() {
+            seg.offset = 0x80;
+        }
+        let bytes = file_with(0x200, 0x90, &PROLOGUE);
+        assert_eq!(function_bytes(&bytes, &info, 0x4010), Some(PROLOGUE));
+        // Fewer than 8 bytes left in the load, or outside it: none.
+        assert_eq!(function_bytes(&bytes, &info, 0x40f9), None);
+        assert_eq!(function_bytes(&bytes, &info, 0x3ff0), None);
+        assert_eq!(function_bytes(&bytes, &info, u64::MAX), None);
+        // A load that claims more than the file holds.
+        assert_eq!(
+            function_bytes(bytes.get(..0x94).unwrap_or_default(), &info, 0x4010),
+            None
+        );
+    }
+
+    #[test]
+    fn unexported_function_from_disassembly_hookable() {
+        // No symbols at all: the address from the disassembly is enough.
+        let info = elf_with_loads(&[(0, 0x8000)]);
+        let bytes = file_with(0x8000, 0x1a2b, &PROLOGUE);
+        let t = native_address_hook(LIB, "arm64-v8a", 0x1a2b, "sub_1a2b", &info, &bytes)
+            .expect("hookable");
+        assert!(
+            t.text.contains(r#"const LIB = "libnative.so";"#),
+            "{}",
+            t.text
+        );
+        assert!(t.text.contains(r#"const ABI = "arm64-v8a";"#), "{}", t.text);
+        assert!(t.text.contains("const OFFSET = 0x1a2b;"), "{}", t.text);
+        assert!(
+            t.text.contains(r#"const EXPECT = "fd7bbfa9fd030091";"#),
+            "{}",
+            t.text
+        );
+        assert!(
+            t.text.contains(r#"const LABEL = "sub_1a2b";"#),
+            "{}",
+            t.text
+        );
+        assert_eq!(t.name_hint, "hook-sub-1a2b");
+        assert!(valid_script_name(&t.name_hint));
+        // A library linked above 0: OFFSET is the rebased one.
+        let info = elf_with_loads(&[(0x10000, 0x8000)]);
+        let bytes = file_with(0x18000, 0x10400, &PROLOGUE);
+        let t =
+            native_address_hook(LIB, "arm64-v8a", 0x10400, "f", &info, &bytes).expect("hookable");
+        assert!(t.text.contains("const OFFSET = 0x400;"), "{}", t.text);
+        // A hostile label stays a literal and Debug shows lengths only.
+        let t = native_address_hook(LIB, "arm64-v8a", 0x10400, "x\"+alert(1)+\"", &info, &bytes)
+            .expect("hookable");
+        assert!(
+            t.text.contains(r#"const LABEL = "x\"+alert(1)+\"";"#),
+            "{}",
+            t.text
+        );
+        assert!(!format!("{t:?}").contains("alert"));
+    }
+
+    #[test]
+    fn address_outside_any_load_refused() {
+        let mut info = elf_with_loads(&[(0x1234, 0x1000), (0x20000, 0x100)]);
+        let bytes = file_with(0x21000, 0, &[]);
+        for vaddr in [0x0u64, 0x5678, 0x2234, 0x1fff0, 0x20100, 0x200f9, u64::MAX] {
+            assert_eq!(
+                native_address_hook(LIB, "arm64-v8a", vaddr, "f", &info, &bytes),
+                Err(HookRefusal::OutsideCode),
+                "{vaddr:#x}"
+            );
+        }
+        assert!(native_address_hook(LIB, "arm64-v8a", 0x20000, "f", &info, &bytes).is_ok());
+        // Data (a load that isn't executable) is no function either.
+        if let Some(seg) = info.segments.get_mut(1) {
+            seg.exec = false;
+        }
+        assert_eq!(
+            native_address_hook(LIB, "arm64-v8a", 0x20000, "f", &info, &bytes),
+            Err(HookRefusal::OutsideCode)
+        );
+        // An offset a JavaScript number can't hold exactly is refused.
+        let info = elf_with_loads(&[(1u64 << 60, 0x100)]);
+        assert_eq!(
+            native_address_hook(
+                LIB,
+                "arm64-v8a",
+                (1u64 << 60) + (1u64 << 54),
+                "f",
+                &info,
+                &bytes
+            ),
+            Err(HookRefusal::OutsideCode)
+        );
+    }
+
+    #[test]
+    fn arm32_lib_refused_with_reason() {
+        let info = elf_on(EM_ARM, &[(0, 0x1000)]);
+        let bytes = file_with(0x1000, 0, &[]);
+        let v7 = "base.apk/lib/armeabi-v7a/libold.so";
+        assert_eq!(
+            native_address_hook(v7, "armeabi-v7a", 0x100, "f", &info, &bytes),
+            Err(HookRefusal::Arm32)
+        );
+        // ARM32 code in another ABI's folder is refused as ARM32 too.
+        assert_eq!(
+            native_address_hook(LIB, "arm64-v8a", 0x100, "f", &info, &bytes),
+            Err(HookRefusal::Arm32)
+        );
+        // An ABI Frida has no name for, and code for another ABI.
+        let arm = elf_with_loads(&[(0, 0x1000)]);
+        assert_eq!(
+            native_address_hook(LIB, "mips", 0x100, "f", &arm, &bytes),
+            Err(HookRefusal::UnknownAbi)
+        );
+        let x64 = elf_on(EM_X86_64, &[(0, 0x1000)]);
+        assert_eq!(
+            native_address_hook(LIB, "arm64-v8a", 0x100, "f", &x64, &bytes),
+            Err(HookRefusal::AbiMismatch)
+        );
+        let x86_lib = "base.apk/lib/x86_64/libnative.so";
+        assert!(native_address_hook(x86_lib, "x86_64", 0x100, "f", &x64, &bytes).is_ok());
+    }
+
+    #[test]
+    fn native_address_hook_needs_the_exact_file_name() {
+        let info = elf_with_loads(&[(0, 0x1000)]);
+        let bytes = file_with(0x1000, 0, &[]);
+        assert_eq!(
+            native_address_hook(
+                "base.apk/lib/arm64-v8a/lib\u{fffd}.so",
+                "arm64-v8a",
+                0x10,
+                "f",
+                &info,
+                &bytes
+            ),
+            Err(HookRefusal::Ambiguous)
+        );
+        for lib in ["base.apk", "base.apk/lib/arm64-v8a/"] {
+            assert_eq!(
+                native_address_hook(lib, "arm64-v8a", 0x10, "f", &info, &bytes),
+                Err(HookRefusal::Malformed),
+                "{lib:?}"
+            );
+        }
+        // An odd label is fine: it only names the hook in the output.
+        assert!(native_address_hook(LIB, "arm64-v8a", 0x10, "a\u{fffd}b", &info, &bytes).is_ok());
+        let t = native_address_hook(LIB, "arm64-v8a", 0x10, "", &info, &bytes).expect("ok");
+        assert_eq!(t.name_hint, "hook-method");
     }
 }

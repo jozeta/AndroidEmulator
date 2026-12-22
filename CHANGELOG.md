@@ -4,6 +4,16 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Native "Hook this" by offset.** In the workbench's Native tab, Hook this is on every function
+  row of Symbols and Exports and on every disassembly header, exported or not (a symbol whose
+  name the reader cut too, and a disassembly started at an address). The template hooks the
+  function at its offset from the library's load base, taken from the analysed file, never typed.
+  It waits for the library with no time limit (already loaded, else Frida's module observer, else
+  a hook on `android_dlopen_ext`) instead of polling for 30 s, and before it attaches it checks
+  that the app runs the library's ABI ("This library is for …; the app runs as …") and that the
+  first 8 bytes at the offset are the analysed file's ("The code at this offset differs from the
+  analysed file"), so a wrong split, a packed library or an updated app is never hooked. ARM32
+  libraries aren't hooked.
 - **Frida and emulator detection bypasses.** The Frida tab has two more bypass buttons beside Root
   detection and Screenshots, which can also be ticked under a script's Run options.
   **Bypass Frida detection** hides Frida's threads and files from the app's reads of its own

@@ -20,8 +20,9 @@
 //! window as a [`WorkbenchAction`] (its Frida tab); one opened on a file
 //! has no device and copies it ("Template copied"). The Native tab
 //! (`native.rs`) lists the native libraries and shows a library's tables
-//! and disassembly; its "Hook this" makes the Native export hook the same
-//! way, only for a library of the device's ABI (the app tells each window
+//! and disassembly; its "Hook this" asks the core for the Native hook of
+//! a function by offset (M7 D4.2) and hands it off the same way, only for
+//! a library of the device's ABI (the app tells each window
 //! its device's ABI through `WorkbenchWindows::set_device_abis`).
 
 pub mod code;
@@ -40,7 +41,7 @@ use crate::theme::palette_of;
 use aemu_core::{
     Command, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
     WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, call_this, framework_note,
-    java_method_hook, native_export_hook, split_entry_key,
+    java_method_hook, split_entry_key,
 };
 use code::{CodeAction, CodePane};
 use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, Ui, ViewportId};
@@ -67,6 +68,8 @@ const MAX_ORPHANS: usize = 64;
 pub const TEMPLATE_COPIED: &str = "Template copied";
 /// Said when a hook template went to the device window's Frida tab.
 pub const TEMPLATE_SENT: &str = "The hook template is in the device window's Frida tab";
+/// Said while the core makes a native hook template.
+pub const HOOK_MAKING: &str = "Making the hook template…";
 /// Said when the device window that should take a template isn't open.
 pub const TEMPLATE_COPIED_NO_WINDOW: &str =
     "Template copied: the device's window isn't open, so it can't take the template";
@@ -307,6 +310,8 @@ pub struct WorkbenchWindow {
     gone: Option<String>,
     summary_ask: Ask,
     summary: Option<WorkbenchSummary>,
+    /// A native "Hook this" waiting for the core's template.
+    hook_ask: Ask,
     tree: TreeCache,
     hex: Option<HexPane>,
     manifest: ManifestView,
@@ -369,6 +374,7 @@ impl WorkbenchWindow {
             gone: None,
             summary_ask: Ask::default(),
             summary: None,
+            hook_ask: Ask::default(),
             tree: TreeCache::default(),
             hex: None,
             manifest: ManifestView::default(),
@@ -525,31 +531,35 @@ impl WorkbenchWindow {
     fn native_action(&mut self, action: NativeAction) {
         match action {
             NativeAction::Go(place) => self.go(place),
-            NativeAction::Hook {
-                lib,
-                symbol,
-                name_cut,
-            } => self.native_hook(&lib, &symbol, name_cut),
+            NativeAction::Hook { lib, vaddr, label } => self.native_hook(lib, vaddr, label),
         }
     }
 
-    /// "Hook this" on `symbol` of library `lib`: checked again here (the
-    /// device's ABI, the names), then handed off as a Java hook is.
-    fn native_hook(&mut self, lib: &str, symbol: &str, name_cut: bool) {
-        let Some(row) = self.native.lib(lib).cloned() else {
+    /// "Hook this" on the function at `vaddr` of library `lib`: checked
+    /// again here (the device's ABI), then asked of the core, which reads
+    /// the function's bytes and makes the offset template (M7 D4.2); its
+    /// answer is handed off as a Java hook is.
+    fn native_hook(&mut self, lib: String, vaddr: u64, label: String) {
+        let Some(row) = self.native.lib(&lib).cloned() else {
             self.notice = Some("That library isn't in this app".to_owned());
             return;
         };
-        if let Some(reason) =
-            native::native_hook_problem(&row, symbol, name_cut, self.device_abi.as_deref())
-        {
+        if let Some(reason) = native::native_hook_problem(&row, self.device_abi.as_deref()) {
             self.notice = Some(reason);
             return;
         }
-        match native_export_hook(lib, symbol, name_cut) {
-            Ok(t) => self.hand_off(t, Some(row.abi)),
-            Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
-        }
+        let Some(id) = self.id else {
+            return;
+        };
+        let request = self.hook_ask.begin();
+        self.out.push(WorkbenchCommand::NativeHook {
+            id,
+            lib,
+            vaddr,
+            label,
+            request,
+        });
+        self.notice = Some(HOOK_MAKING.to_owned());
     }
 
     /// A template goes to the device's window, or (no device) to the
@@ -689,6 +699,22 @@ impl WorkbenchWindow {
         };
         let Err(update) = self.native.answer(request, update) else {
             return;
+        };
+        let update = match self.hook_ask.take(request, update) {
+            Ok(Some(WorkbenchUpdate::NativeHook { template, abi })) => {
+                match template {
+                    Ok(t) => self.hand_off(t, Some(abi)),
+                    Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
+                }
+                return;
+            }
+            Ok(_) => {
+                if let Some(why) = self.hook_ask.failed.take() {
+                    self.notice = Some(why);
+                }
+                return;
+            }
+            Err(u) => u,
         };
         if let Ok(Some(WorkbenchUpdate::Summary(s))) = self.summary_ask.take(request, update) {
             self.summary = Some(s);

@@ -109,7 +109,7 @@ pub use aemu_frida::{
 };
 /// Custom scripts' templates (M6 decision 2), filled in by the workbench's
 /// "Hook this" (from `aemu-frida`).
-pub use aemu_frida::{EMPTY_TEMPLATE, java_hook_template, native_hook_template};
+pub use aemu_frida::{EMPTY_TEMPLATE, java_hook_template};
 /// The Frida-detection and Emulator parts' notes (F2, from `aemu-frida`).
 pub use aemu_frida::{
     NOTE_ATTESTATION, NOTE_BUILD_AT_START, NOTE_DEFAULT_PORT, NOTE_PROC_FILES, NOTE_STRING_CHECKS,
@@ -339,11 +339,12 @@ pub use workbench::{
     MAX_CODE_HITS, MAX_CODE_ROWS, MAX_HEX_ENTRY, MAX_HIT_KEY_BYTES, MAX_INDEXED_CLASSES,
     MAX_METHODS_PER_REQUEST, MAX_NATIVE_ROWS, MAX_PATTERN_BYTES, MAX_RESIDENT_DEX,
     MAX_RESOURCE_ROWS, MAX_SNIPPET_CHARS, MAX_TREE_ROWS, MAX_WORKBENCHES, MAX_XREF_INPUT,
-    MAX_XREF_RESULTS, NATIVE_NAME_CAP, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
+    MAX_XREF_RESULTS, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
     REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, ResourceRow, SearchKinds, SmaliText, TreeRow,
     WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId, WorkbenchSource,
     WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, call_this, entry_key,
-    java_method_hook, native_export_hook, native_hook_refusal, split_entry_key, xref_target,
+    function_bytes, hook_offset, java_method_hook, native_address_hook, split_entry_key,
+    vaddr_of_offset, xref_target,
 };
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,

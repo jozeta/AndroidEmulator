@@ -200,53 +200,146 @@ Java.perform(() => {{
     )
 }
 
-/// The *Native export hook* template: waits up to 30 s for the library to
-/// load, then attaches to the symbol (an export, else any symbol Frida
-/// finds) and logs each call and return value, with a commented
-/// `retval.replace(1)`. Frida 17's API only (no static `Module` lookups).
-pub fn native_hook_template(lib: &str, symbol: &str) -> String {
+/// Frida's `Process.arch` name for Android ABI `abi` (`arm64-v8a`,
+/// `x86_64`, `x86`), or `None` for an ABI the native hook doesn't take
+/// (ARM32 and anything else).
+pub fn frida_arch(abi: &str) -> Option<&'static str> {
+    match abi {
+        "arm64-v8a" => Some("arm64"),
+        "x86_64" => Some("x64"),
+        "x86" => Some("ia32"),
+        _ => None,
+    }
+}
+
+/// The *Native hook* template (M7 D4.2 to D4.4): hooks the function at
+/// `offset` from the load base of library `lib` (its file name), built
+/// for `abi`, whose first 8 bytes in the analysed file are `expect`;
+/// `label` names it in the output. It waits for the library without a
+/// time limit (a library already loaded first, then
+/// `Process.attachModuleObserver`, else a hook on `android_dlopen_ext`),
+/// then attaches only when `Process.arch` is the ABI's and the 8 bytes at
+/// `base + OFFSET` are `expect`; otherwise it says why and attaches
+/// nothing. `lib`, `abi` and `label` are JSON string literals; `offset`
+/// is a number written from our own `u64` (never from text), and
+/// `expect` hex from our own bytes, so neither can carry code. Frida 17's
+/// API only.
+pub fn native_offset_template(
+    lib: &str,
+    abi: &str,
+    offset: u64,
+    expect: [u8; 8],
+    label: &str,
+) -> String {
+    let arch = frida_arch(abi).map_or_else(|| String::from("null"), js_string);
     format!(
         "\
-// Native hook: waits up to 30 s for the library, then logs each call.
+// Native hook: waits for the library (no time limit; the run lasts until
+// you stop it), checks that the app runs the library's ABI and that the
+// code at the offset is the analysed file's, then logs each call.
+// LIB, ABI, ARCH and LABEL are string literals. OFFSET (from the library's
+// load base) is formatted from a 64-bit number by the app, never from text,
+// and EXPECT (the function's first 8 bytes, hex) from the file's bytes.
 const LIB = {lib};
-const SYMBOL = {symbol};
-const WAIT_MS = 30000;
-const started = Date.now();
+const ABI = {abi};
+const ARCH = {arch};
+const OFFSET = {offset:#x};
+const EXPECT = \"{expect}\";
+const LABEL = {label};
+let done = false;
+let observer = null;
+let dlopenHook = null;
 
-function attach () {{
-  const module = Process.findModuleByName(LIB);
-  if (module === null) {{
-    if (Date.now() - started < WAIT_MS) {{
-      setTimeout(attach, 200);
-    }} else {{
-      console.log(LIB + ' was not loaded within 30 s');
+function hex (buffer) {{
+  return Array.from(new Uint8Array(buffer), (b) => ('0' + b.toString(16)).slice(-2)).join('');
+}}
+
+function stopWaiting () {{
+  const o = observer;
+  const d = dlopenHook;
+  observer = null;
+  dlopenHook = null;
+  setTimeout(() => {{
+    if (o !== null) {{
+      o.detach();
     }}
+    if (d !== null) {{
+      d.detach();
+    }}
+  }}, 0);
+}}
+
+function hook (module) {{
+  if (done) {{
     return;
   }}
-  let address = module.findExportByName(SYMBOL);
-  if (address === null) {{
-    address = module.findSymbolByName(SYMBOL);
-  }}
-  if (address === null) {{
-    console.log(SYMBOL + ' was not found in ' + LIB);
+  done = true;
+  stopWaiting();
+  if (Process.arch !== ARCH) {{
+    console.log('This library is for ' + ABI + '; the app runs as ' + Process.arch);
     return;
   }}
-  Interceptor.attach(address, {{
+  const target = module.base.add(OFFSET);
+  let found = null;
+  try {{
+    found = hex(target.readByteArray(8));
+  }} catch (e) {{
+    found = null;
+  }}
+  if (found !== EXPECT) {{
+    console.log('The code at this offset differs from the analysed file (' + LIB + ' + 0x' +
+      OFFSET.toString(16) + '), so nothing was hooked');
+    return;
+  }}
+  Interceptor.attach(target, {{
     onEnter (args) {{
-      console.log(SYMBOL + ' called');
+      console.log(LABEL + ' called');
     }},
     onLeave (retval) {{
-      console.log(SYMBOL + ' returned ' + retval);
+      console.log(LABEL + ' returned ' + retval);
       // retval.replace(1);
     }}
   }});
-  console.log('Hooked ' + LIB + '!' + SYMBOL + ' at ' + address);
+  console.log('Hooked ' + LABEL + ' in ' + LIB + ' at ' + target);
 }}
 
-attach();
+const loaded = Process.findModuleByName(LIB);
+if (loaded !== null) {{
+  hook(loaded);
+}} else if (typeof Process.attachModuleObserver === 'function') {{
+  observer = Process.attachModuleObserver({{
+    onAdded (module) {{
+      if (module.name === LIB) {{
+        hook(module);
+      }}
+    }}
+  }});
+  if (done) {{
+    stopWaiting();
+  }}
+}} else {{
+  const dlopen = Module.findGlobalExportByName('android_dlopen_ext');
+  if (dlopen === null) {{
+    console.log('Can\\'t wait for ' + LIB + ': android_dlopen_ext was not found');
+  }} else {{
+    dlopenHook = Interceptor.attach(dlopen, {{
+      onLeave (retval) {{
+        const module = Process.findModuleByName(LIB);
+        if (module !== null) {{
+          hook(module);
+        }}
+      }}
+    }});
+  }}
+}}
+if (!done) {{
+  console.log('Waiting for ' + LIB + ' to load');
+}}
 ",
         lib = input(lib),
-        symbol = input(symbol),
+        abi = input(abi),
+        expect = hex::encode(expect),
+        label = input(label),
     )
 }
 

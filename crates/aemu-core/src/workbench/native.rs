@@ -595,6 +595,33 @@ pub(super) async fn disasm(
     .await
 }
 
+/// Answers `NativeHook`: the native hook of the function at `vaddr` of
+/// library `key` (D4.2), from the library's model and its bytes read again
+/// from the session's copy.
+pub(super) async fn hook(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    key: String,
+    vaddr: u64,
+    label: String,
+) -> Result<WorkbenchUpdate, UserError> {
+    let list = list(core, s, at).await?;
+    on_session(s, move |s| {
+        let (lib, info) = find_lib(&list, &key)?;
+        let _reading = reserve(s, read_estimate(lib))?;
+        let bytes = lib_bytes(s, lib)?;
+        let template = guarded(|| {
+            super::hook::native_address_hook(&key, &lib.abi, vaddr, &label, info, &bytes)
+        })?;
+        Ok(WorkbenchUpdate::NativeHook {
+            template,
+            abi: plain(&lib.abi),
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

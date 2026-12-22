@@ -21,8 +21,8 @@ mod code_tests;
 pub(crate) mod hex;
 mod hook;
 pub use hook::{
-    HookRefusal, HookTemplate, NATIVE_NAME_CAP, call_this, java_method_hook, native_export_hook,
-    native_hook_refusal,
+    HookRefusal, HookTemplate, call_this, function_bytes, hook_offset, java_method_hook,
+    native_address_hook, vaddr_of_offset,
 };
 mod native;
 mod search;
@@ -236,6 +236,16 @@ pub enum WorkbenchCommand {
     },
     /// The counts for the summary and the App report: `Summary`.
     Summary { id: WorkbenchId, request: u64 },
+    /// "Hook this" on the function at `vaddr` (an address from a symbol
+    /// row or the disassembly, never typed) of library `lib`, named
+    /// `label` in the script's output (M7 D4.2): `NativeHook`.
+    NativeHook {
+        id: WorkbenchId,
+        lib: String,
+        vaddr: u64,
+        label: String,
+        request: u64,
+    },
 }
 
 impl fmt::Debug for WorkbenchCommand {
@@ -368,6 +378,19 @@ impl fmt::Debug for WorkbenchCommand {
             WorkbenchCommand::Summary { id, request } => {
                 write!(f, "Summary({}, request: {request})", id.0)
             }
+            WorkbenchCommand::NativeHook {
+                id,
+                lib,
+                vaddr,
+                label,
+                request,
+            } => write!(
+                f,
+                "NativeHook({}, lib: {} bytes, {vaddr:#x}, label: {} bytes, request: {request})",
+                id.0,
+                lib.len(),
+                label.len()
+            ),
         }
     }
 }
@@ -492,6 +515,12 @@ pub enum WorkbenchUpdate {
     /// One function's disassembly (plain).
     Disasm(Disasm),
     Summary(WorkbenchSummary),
+    /// The native hook template (or why none was made) and the library's
+    /// ABI, for the device window's check.
+    NativeHook {
+        template: Result<HookTemplate, HookRefusal>,
+        abi: String,
+    },
 }
 
 impl fmt::Debug for WorkbenchUpdate {
@@ -581,6 +610,9 @@ impl fmt::Debug for WorkbenchUpdate {
                 d.notes.len()
             ),
             WorkbenchUpdate::Summary(s) => write!(f, "{s:?}"),
+            WorkbenchUpdate::NativeHook { template, abi } => {
+                write!(f, "NativeHook({template:?}, abi: {} bytes)", abi.len())
+            }
         }
     }
 }

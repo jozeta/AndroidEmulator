@@ -49,8 +49,12 @@ pub const COPIED_SMALI: &str =
     "Copied as smali (as printed: control characters shown as symbols, invisible ones left out)";
 pub const HOOK_AMBIGUOUS: &str = "This method's name can't be hooked exactly";
 pub const HOOK_TOO_LONG: &str = "A name is too long for a hook template";
-pub const HOOK_NAME_CUT: &str =
-    "This name was cut where the library ends it, so a hook couldn't name it exactly";
+/// Why a native function makes no hook template (M7 D4.2).
+pub const HOOK_ARM32: &str = "ARM32 libraries aren't hooked";
+pub const HOOK_UNKNOWN_ABI: &str = "Frida doesn't run this library's ABI";
+pub const HOOK_ABI_MISMATCH: &str =
+    "The library's code is for another ABI than its folder says, so it isn't hooked";
+pub const HOOK_OUTSIDE_CODE: &str = "That address isn't code the library loads";
 pub const COPIED: &str = "Copied";
 /// The method header's button that makes the call template (M7 D5.2).
 pub const CALL_THIS: &str = "Call this…";
@@ -251,9 +255,12 @@ pub fn refusal_text(r: HookRefusal) -> &'static str {
         HookRefusal::Malformed => NOT_HOOKABLE,
         HookRefusal::Ambiguous => HOOK_AMBIGUOUS,
         HookRefusal::TooLong => HOOK_TOO_LONG,
-        HookRefusal::Cut => HOOK_NAME_CUT,
         HookRefusal::StaticInitializer => CLINIT_NOT_HOOKABLE,
         HookRefusal::Constructor => CONSTRUCTOR_NOT_CALLABLE,
+        HookRefusal::Arm32 => HOOK_ARM32,
+        HookRefusal::UnknownAbi => HOOK_UNKNOWN_ABI,
+        HookRefusal::AbiMismatch => HOOK_ABI_MISMATCH,
+        HookRefusal::OutsideCode => HOOK_OUTSIDE_CODE,
     }
 }
 

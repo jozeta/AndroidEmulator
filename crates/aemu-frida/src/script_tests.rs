@@ -88,7 +88,9 @@ fn fixed_lines(t: &str) -> Vec<&str> {
                 || l.starts_with("const METHOD_NAME = ")
                 || l.starts_with("const PARAMS = ")
                 || l.starts_with("const LIB = ")
-                || l.starts_with("const SYMBOL = "))
+                || l.starts_with("const ABI = ")
+                || l.starts_with("const ARCH = ")
+                || l.starts_with("const LABEL = "))
         })
         .collect()
 }
@@ -104,7 +106,7 @@ fn templates_escape_their_inputs() {
         "\u{0}\u{1b}[31m\u{202e}",
     ];
     let java_plain = java_hook_template("a.B", "c", Some(&["int".to_owned()]));
-    let native_plain = native_hook_template("libx.so", "f");
+    let native_plain = native_offset_template("libx.so", "arm64-v8a", 0x10, [0; 8], "f");
     for h in HOSTILE {
         let params = vec![h.to_owned(), "int".to_owned()];
         for t in [
@@ -119,7 +121,7 @@ fn templates_escape_their_inputs() {
             // The structure never changes with the input.
             assert_eq!(fixed_lines(&t), fixed_lines(&java_plain), "{t}");
         }
-        let n = native_hook_template(h, h);
+        let n = native_offset_template(h, "arm64-v8a", 0x10, [0; 8], h);
         assert!(!n.contains('\u{2028}') && !n.contains('\u{2029}'), "{n:?}");
         assert!(!n.chars().any(|c| c.is_control() && c != '\n'), "{n:?}");
         assert!(!n.chars().any(aemu_adb::is_invisible_format), "{n:?}");
@@ -139,22 +141,30 @@ fn templates_escape_their_inputs() {
     let huge = "a".repeat(100_000);
     let many: Vec<String> = (0..1000).map(|i| format!("p{i}")).collect();
     assert!(java_hook_template(&huge, &huge, Some(&many)).len() < 64 * 1024);
-    assert!(native_hook_template(&huge, &huge).len() < 64 * 1024);
+    assert!(native_offset_template(&huge, &huge, 1, [0; 8], &huge).len() < 64 * 1024);
 }
 
 #[test]
 fn native_template_uses_frida_17_api() {
-    let t = native_hook_template("libnative-lib.so", "Java_com_x_Check_isRooted");
+    let t = native_offset_template(
+        "libnative-lib.so",
+        "x86_64",
+        0x2040,
+        [0x55, 0x48, 0x89, 0xe5, 0, 0, 0, 0],
+        "Java_com_x_Check_isRooted",
+    );
     assert!(t.contains("const LIB = \"libnative-lib.so\";"), "{t}");
     assert!(
-        t.contains("const SYMBOL = \"Java_com_x_Check_isRooted\";"),
+        t.contains("const LABEL = \"Java_com_x_Check_isRooted\";"),
         "{t}"
     );
     assert!(t.contains("Process.findModuleByName(LIB)"), "{t}");
-    assert!(t.contains("module.findExportByName(SYMBOL)"), "{t}");
+    assert!(
+        t.contains("Module.findGlobalExportByName('android_dlopen_ext')"),
+        "{t}"
+    );
     assert!(t.contains("Interceptor.attach("), "{t}");
     assert!(t.contains("// retval.replace(1);"), "{t}");
-    assert!(t.contains("const WAIT_MS = 30000;"), "{t}");
     for removed in [
         "Module.findExportByName(",
         "Module.getExportByName(",
@@ -162,10 +172,79 @@ fn native_template_uses_frida_17_api() {
         "Module.getBaseAddress(",
         "Module.enumerateExports",
         "Module.ensureInitialized(",
+        "setTimeout(attach",
     ] {
         assert!(!t.contains(removed), "uses Frida 16's {removed}");
     }
     assert!(crate::script_bundle("n", &t, &[], &test_nonce()).is_ok());
+}
+
+// ---- M7 T9: native offset hooks that wait and check (F4 D4.1-D4.4) ----
+
+#[test]
+fn template_checks_abi_and_bytes_and_has_no_timeout() {
+    let js = native_offset_template(
+        "libnative.so",
+        "arm64-v8a",
+        0x1a2b,
+        [0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91],
+        "sub_1a2b",
+    );
+    assert!(js.contains("const ABI = \"arm64-v8a\";") && js.contains("const OFFSET = 0x1a2b;"));
+    assert!(js.contains("const EXPECT = \"fd7bbfa9fd030091\";"));
+    assert!(js.contains("Process.attachModuleObserver") && js.contains("android_dlopen_ext"));
+    assert!(
+        js.contains("This library is for ")
+            && js.contains("The code at this offset differs from the analysed file")
+    );
+    assert!(!js.contains("WAIT_MS"));
+    assert!(!js.contains("setTimeout(attach"), "no polling: {js}");
+    // OFFSET is a number from our own u64, and the template says so.
+    assert!(js.contains("formatted from a 64-bit number"), "{js}");
+}
+
+#[test]
+fn abi_map_arm64_x64_ia32() {
+    assert_eq!(frida_arch("arm64-v8a"), Some("arm64"));
+    assert_eq!(frida_arch("x86_64"), Some("x64"));
+    assert_eq!(frida_arch("x86"), Some("ia32"));
+    for other in ["armeabi-v7a", "armeabi", "mips", "riscv64", "", "ARM64-V8A"] {
+        assert_eq!(frida_arch(other), None, "{other:?}");
+    }
+    let t = native_offset_template("l.so", "x86", 0, [0; 8], "f");
+    assert!(t.contains("const ARCH = \"ia32\";"), "{t}");
+    // An ABI Frida has no name for never matches Process.arch.
+    let t = native_offset_template("l.so", "mips", 0, [0; 8], "f");
+    assert!(t.contains("const ARCH = null;"), "{t}");
+    assert!(t.contains("Process.arch !== ARCH"), "{t}");
+}
+
+#[test]
+fn already_loaded_module_handled_first() {
+    let t = native_offset_template("libx.so", "arm64-v8a", 0x40, [1; 8], "f");
+    let first = t.find("const loaded = Process.findModuleByName(LIB);");
+    let observer = t.find("Process.attachModuleObserver({");
+    let dlopen = t.find("Module.findGlobalExportByName('android_dlopen_ext')");
+    assert!(
+        first.is_some() && observer.is_some() && dlopen.is_some(),
+        "{t}"
+    );
+    assert!(first < observer && observer < dlopen, "{t}");
+    // One hook at most, however many times the library is seen.
+    assert!(t.contains("if (done) {"), "{t}");
+    // The arch and the bytes are checked before anything is attached.
+    let arch = t.find("Process.arch !== ARCH");
+    let bytes = t.find("found !== EXPECT");
+    let attach = t.find("Interceptor.attach(target");
+    assert!(arch.is_some() && bytes.is_some() && attach.is_some(), "{t}");
+    assert!(arch < bytes && bytes < attach, "{t}");
+}
+
+#[test]
+fn offset_and_expect_are_formatted_from_numbers() {
+    let t = native_offset_template("l.so", "x86_64", u64::MAX, [0xab; 8], "f");
+    assert!(t.contains("const OFFSET = 0xffffffffffffffff;"), "{t}");
+    assert!(t.contains("const EXPECT = \"abababababababab\";"), "{t}");
 }
 
 // ---- M7 T3: method caller and try-every-value templates (F5) ----
