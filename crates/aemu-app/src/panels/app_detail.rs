@@ -1,13 +1,14 @@
 //! The app detail view of the Apps tab: an info card read from
 //! `dumpsys package`, then sections (Data links to Files, permissions, app
-//! ops, Backup of the app's data, App Standby, and on Research devices the
-//! Android Keystore). Everything in it
+//! ops, Backup of the app's data, App Standby, the proxy redirect (M7 F21)
+//! and on Research devices the Android Keystore). Everything in it
 //! comes from the device: shown as plain, truncated labels only.
 
 use super::app_report::{ReportView, show_report_sections};
 use super::context::{ContextLink, context_links};
 use super::device::{Note, WAITING, show_note};
 use super::keystore::{KeystoreInputs, KeystoreView};
+use super::redirect::{self, RedirectInputs};
 use crate::theme::palette_of;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
@@ -56,6 +57,8 @@ pub struct DetailView {
     pub keystore: KeystoreView,
     /// What the Keystore section needs this pass (the Apps tab sets it).
     pub keystore_in: Option<KeystoreInputs>,
+    /// What the proxy redirect section needs this pass (the panel sets it).
+    pub redirect_in: Option<RedirectInputs>,
     /// Where the change question was drawn last (tests check it stays in view).
     #[cfg(test)]
     bar_rect: Option<egui::Rect>,
@@ -72,6 +75,7 @@ impl DetailView {
             standby: StandbyView::default(),
             keystore: KeystoreView::new(package),
             keystore_in: None,
+            redirect_in: None,
             #[cfg(test)]
             bar_rect: None,
         }
@@ -103,6 +107,11 @@ pub struct DetailActions {
     pub standby: Option<bool>,
     /// Read whether the app is inactive.
     pub read_standby: bool,
+    /// The proxy redirect's switch: on (after the consent the panel asks)
+    /// or off.
+    pub redirect: Option<bool>,
+    /// A Traffic query to show (the redirect's jumps).
+    pub show_traffic: Option<String>,
 }
 
 /// The app's App Standby state (D7.4), read with `am get-inactive` when the
@@ -442,6 +451,9 @@ pub fn ui(
                     );
                     backup_section(ui, &detail.info, backup, &mut actions);
                     standby_section(ui, &mut view.standby, &mut actions);
+                    if let Some(inputs) = &view.redirect_in {
+                        redirect_section(ui, &view.package, inputs, &mut actions);
+                    }
                     // Research devices only (D11.1).
                     if device == DeviceKind::Research
                         && let Some(inputs) = &view.keystore_in
@@ -622,6 +634,72 @@ fn standby_section(ui: &mut Ui, s: &mut StandbyView, actions: &mut DetailActions
     }
 }
 
+/// The proxy redirect section (D21.1): the switch with its reason when it
+/// can't be used, what the redirect covers, its count of other ports, a
+/// failed entry's reason with Turn off, and the jumps to its traffic.
+fn redirect_section(
+    ui: &mut Ui,
+    package: &str,
+    inputs: &RedirectInputs,
+    actions: &mut DetailActions,
+) {
+    let row = redirect::row_of(&inputs.rows, package);
+    CollapsingHeader::new(redirect::SECTION)
+        .default_open(row.is_some())
+        .show(ui, |ui| {
+            let on = row.is_some_and(|r| !r.failed);
+            // Turning off is always possible; on needs the device's state.
+            let can = if on { Ok(()) } else { inputs.availability };
+            let mut checked = on;
+            let response = ui.add_enabled(
+                can.is_ok() && !inputs.waiting,
+                Checkbox::new(&mut checked, redirect::SWITCH_LABEL),
+            );
+            if response.changed() {
+                actions.redirect = Some(checked);
+            }
+            if inputs.waiting {
+                super::menu::small_note(ui, WAITING);
+            } else if let Err(why) = can {
+                super::menu::small_note(ui, why);
+            }
+            if let Some(row) = row {
+                ui.add(Label::new(redirect::shown_label(row)).wrap());
+                if row.packages.len() > 1 {
+                    super::menu::small_note(ui, redirect::NOTE_SHARED);
+                }
+                if row.failed {
+                    let bad = palette_of(ui).bad;
+                    ui.add(
+                        Label::new(RichText::new(aemu_core::REDIRECT_PARTIAL).color(bad)).wrap(),
+                    );
+                    if ui
+                        .add_enabled(!inputs.waiting, Button::new(redirect::TURN_OFF))
+                        .clicked()
+                    {
+                        actions.redirect = Some(false);
+                    }
+                } else {
+                    ui.label(redirect::other_ports_line(row.other_ports));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(redirect::SHOW_TRAFFIC).clicked() {
+                        actions.show_traffic = Some(redirect::traffic_query(row));
+                    }
+                    if ui.button(redirect::SHOW_REFUSED).clicked() {
+                        actions.show_traffic = Some(redirect::refused_query(row));
+                    }
+                });
+            }
+            super::menu::small_note(ui, redirect::NOTE_SCOPE);
+            super::menu::small_note(ui, redirect::NOTE_NO_SNI);
+            super::menu::small_note(ui, redirect::NOTE_HOST);
+            if let Some(note) = redirect::platform_note() {
+                super::menu::small_note(ui, note);
+            }
+        });
+}
+
 /// Asks to confirm the pending change; returns where the question was drawn.
 fn confirm_bar(
     ui: &mut Ui,
@@ -736,6 +814,7 @@ fn ops_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aemu_core::{Command, RedirectCommand};
 
     fn empty() -> AppInfo {
         AppInfo {
@@ -1157,6 +1236,253 @@ mod tests {
         assert_eq!(
             tools.apps.detail.as_ref().unwrap().standby.inactive,
             Some(true)
+        );
+    }
+
+    // M7 T29: the per-app redirect (F21).
+
+    const PKG: &str = "com.example.notes";
+
+    fn loaded_view(redirect: RedirectInputs) -> DetailView {
+        let detail = AppDetail {
+            info: empty(),
+            debuggable: None,
+            permissions: vec![],
+            ops: vec![],
+            cut: false,
+        };
+        DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            redirect_in: Some(redirect),
+            ..DetailView::new(PKG)
+        }
+    }
+
+    fn row(packages: &[&str], other_ports: u64, failed: bool) -> aemu_core::RedirectRow {
+        aemu_core::RedirectRow {
+            package: PKG.into(),
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            uid: 10_123,
+            other_ports,
+            failed,
+        }
+    }
+
+    /// The texts once the redirect section is open (and its animation
+    /// done), with the actions of every pass.
+    fn open_section(
+        ctx: &egui::Context,
+        view: &mut DetailView,
+        acts: &mut Vec<DetailActions>,
+    ) -> Vec<String> {
+        use crate::workspaces::testing::{click, texts};
+        let t = texts(ctx, |ui| acts.push(ui_actions(ui, view)));
+        if !t.iter().any(|t| t == redirect::SWITCH_LABEL) {
+            click(ctx, redirect::SECTION, |ui| acts.push(ui_actions(ui, view)));
+        }
+        for _ in 0..30 {
+            texts(ctx, |ui| acts.push(ui_actions(ui, view)));
+        }
+        texts(ctx, |ui| acts.push(ui_actions(ui, view)))
+    }
+
+    #[test]
+    fn switch_disabled_with_reason_on_play_store_and_proxy_off() {
+        use crate::workspaces::testing::click;
+        use aemu_core::{REDIRECT_NEEDS_PROXY, REDIRECT_NEEDS_ROOT};
+        assert_eq!(
+            redirect::availability(DeviceKind::PlayStore, true, true),
+            Err(REDIRECT_NEEDS_ROOT)
+        );
+        assert_eq!(
+            redirect::availability(DeviceKind::Research, true, false),
+            Err(REDIRECT_NEEDS_PROXY)
+        );
+        assert_eq!(
+            redirect::availability(DeviceKind::Research, false, false),
+            Err(redirect::NOT_RUNNING)
+        );
+        let on = redirect::availability(DeviceKind::Research, true, true);
+        if cfg!(target_os = "linux") {
+            assert_eq!(on, Err(redirect::NOT_ON_LINUX));
+        } else {
+            assert_eq!(on, Ok(()));
+        }
+        for why in [REDIRECT_NEEDS_ROOT, REDIRECT_NEEDS_PROXY] {
+            let ctx = egui::Context::default();
+            let mut view = loaded_view(RedirectInputs {
+                rows: vec![],
+                availability: Err(why),
+                waiting: false,
+            });
+            let mut acts = vec![];
+            let t = open_section(&ctx, &mut view, &mut acts);
+            // The switch shows, off, with its reason as text.
+            assert!(t.iter().any(|t| t == redirect::SWITCH_LABEL), "{t:?}");
+            assert!(t.iter().any(|t| t == why), "{t:?}");
+            click(&ctx, redirect::SWITCH_LABEL, |ui| {
+                acts.push(ui_actions(ui, &mut view))
+            });
+            assert!(acts.iter().all(|a| a.redirect.is_none()), "{why}");
+            assert!(view.outbox.is_empty());
+        }
+    }
+
+    #[test]
+    fn consent_every_switch_on() {
+        use crate::workspaces::testing::{click, texts};
+        let ctx = egui::Context::default();
+        let mut view = loaded_view(RedirectInputs {
+            rows: vec![],
+            availability: Ok(()),
+            waiting: false,
+        });
+        let mut acts = vec![];
+        open_section(&ctx, &mut view, &mut acts);
+        acts.clear();
+        click(&ctx, redirect::SWITCH_LABEL, |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        // The switch asks; it never sends anything itself.
+        assert_eq!(
+            acts.iter().filter_map(|a| a.redirect).collect::<Vec<_>>(),
+            [true]
+        );
+        assert!(view.outbox.is_empty());
+        let mut state = redirect::RedirectState::default();
+        state.device_name = "Pixel 9".into();
+        let consent = |state: &mut redirect::RedirectState, run: bool| {
+            let mut out = vec![];
+            let ctx = egui::Context::default();
+            let mut draw = |ui: &mut Ui| state.consent_ui(ui.ctx(), "dev_1", Ok(()), 0.0, &mut out);
+            // The dialog's first pass only sizes it.
+            texts(&ctx, &mut draw);
+            let t = texts(&ctx, &mut draw);
+            if run {
+                click(&ctx, redirect::CONSENT_RUN, &mut draw);
+            }
+            (t, out)
+        };
+        for _ in 0..2 {
+            let mut out = vec![];
+            state.request("dev_1", PKG, true, 0.0, &mut out);
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(state.asking(), Some(PKG));
+            let (t, out) = consent(&mut state, true);
+            let question = aemu_core::redirect_consent(PKG, "Pixel 9");
+            assert!(t.contains(&question), "{t:?}");
+            assert!(
+                matches!(out.as_slice(), [Command::Redirect(RedirectCommand::On { device, package })]
+                    if device == "dev_1" && package == PKG),
+                "{out:?}"
+            );
+            assert_eq!(state.asking(), None);
+            // On, then off (the app stopped): the next switch-on asks again.
+            state.set_rows(vec![row(&[PKG], 0, false)]);
+            state.set_rows(vec![]);
+        }
+        // A failed entry is switched on again through the consent too.
+        state.set_rows(vec![row(&[PKG], 0, true)]);
+        let mut out = vec![];
+        state.request("dev_1", PKG, true, 0.0, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(state.asking(), Some(PKG));
+        // Off needs no consent.
+        let mut state = redirect::RedirectState::default();
+        state.request("dev_1", PKG, false, 0.0, &mut out);
+        assert!(
+            matches!(out.as_slice(), [Command::Redirect(RedirectCommand::Off { package, .. })] if package == PKG),
+            "{out:?}"
+        );
+        assert_eq!(state.asking(), None);
+        // The on switch of a redirected app turns it off.
+        let ctx = egui::Context::default();
+        let mut view = loaded_view(RedirectInputs {
+            rows: vec![row(&[PKG], 0, false)],
+            availability: Ok(()),
+            waiting: false,
+        });
+        let mut acts = vec![];
+        open_section(&ctx, &mut view, &mut acts);
+        acts.clear();
+        click(&ctx, redirect::SWITCH_LABEL, |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        assert_eq!(
+            acts.iter().filter_map(|a| a.redirect).collect::<Vec<_>>(),
+            [false]
+        );
+    }
+
+    #[test]
+    fn other_ports_count_shown() {
+        assert_eq!(
+            redirect::other_ports_line(1),
+            "1 connection on other ports not captured"
+        );
+        assert_eq!(
+            redirect::other_ports_line(3),
+            "3 connections on other ports not captured"
+        );
+        let ctx = egui::Context::default();
+        let mut view = loaded_view(RedirectInputs {
+            rows: vec![row(&[PKG], 3, false)],
+            availability: Ok(()),
+            waiting: false,
+        });
+        let t = open_section(&ctx, &mut view, &mut vec![]);
+        assert!(
+            t.iter().any(|t| *t == redirect::other_ports_line(3)),
+            "{t:?}"
+        );
+        // Where the rows it couldn't redirect are (hidden by the default
+        // filter), said as text, with a jump to them.
+        assert!(t.iter().any(|t| t == redirect::NOTE_NO_SNI), "{t:?}");
+        assert!(t.iter().any(|t| t == redirect::SHOW_REFUSED), "{t:?}");
+    }
+
+    #[test]
+    fn shared_and_failed_rows_are_explained() {
+        use crate::workspaces::testing::click;
+        let ctx = egui::Context::default();
+        let mut view = loaded_view(RedirectInputs {
+            rows: vec![row(&[PKG, "com.example.helper\u{202e}"], 0, true)],
+            availability: Ok(()),
+            waiting: false,
+        });
+        let mut acts = vec![];
+        let t = open_section(&ctx, &mut view, &mut acts);
+        // A failed entry: its reason, the switch off, and Turn off.
+        assert!(t.iter().any(|t| t == aemu_core::REDIRECT_PARTIAL), "{t:?}");
+        assert!(t.iter().any(|t| t == redirect::TURN_OFF), "{t:?}");
+        // The shared uid's packages, plainly (device text made harmless).
+        assert!(t.iter().any(|t| t == redirect::NOTE_SHARED), "{t:?}");
+        assert!(
+            t.iter().any(
+                |t| t.starts_with("shared uid: com.example.notes, com.example.helper")
+                    && !t.contains('\u{202e}')
+            ),
+            "{t:?}"
+        );
+        acts.clear();
+        click(&ctx, redirect::TURN_OFF, |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        assert_eq!(
+            acts.iter().filter_map(|a| a.redirect).collect::<Vec<_>>(),
+            [false]
+        );
+        // The jump writes the flows' own label.
+        acts.clear();
+        click(&ctx, redirect::SHOW_REFUSED, |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        let q: Vec<_> = acts.iter().filter_map(|a| a.show_traffic.clone()).collect();
+        assert_eq!(
+            q,
+            [
+                "package:\"=shared uid: com.example.notes, com.example.helper\u{202e}\" method:connect is:error"
+            ]
         );
     }
 

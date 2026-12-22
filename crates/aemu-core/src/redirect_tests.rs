@@ -885,6 +885,20 @@ fn shared_packages_are_capped_with_the_app_kept() {
     assert!(packages.iter().any(|p| p == "com.z"));
 }
 
+#[test]
+fn row_label_is_the_flows_app_label() {
+    let mut row = RedirectRow {
+        package: PKG.into(),
+        packages: vec![PKG.into()],
+        uid: UID,
+        other_ports: 0,
+        failed: false,
+    };
+    assert_eq!(row.label(), PKG);
+    row.packages.push(HELPER.into());
+    assert_eq!(row.label(), format!("shared uid: {PKG}, {HELPER}"));
+}
+
 fn accepts(port: u16) -> bool {
     std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
 }

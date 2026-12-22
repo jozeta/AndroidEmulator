@@ -121,7 +121,7 @@ impl std::fmt::Debug for Pair {
 
 /// The app label of a redirected uid's flows: its package, or every package
 /// of a shared uid ("shared uid: a, b"; D21.8).
-pub(crate) fn label(packages: &[String]) -> String {
+pub fn redirect_label(packages: &[String]) -> String {
     match packages {
         [] => "unknown".to_owned(),
         [one] => one.clone(),
@@ -163,7 +163,7 @@ pub(crate) async fn bind_pair(
     let ctx = Arc::new(PairCtx {
         engine: Arc::clone(engine),
         device: device.to_owned(),
-        label: label(packages),
+        label: redirect_label(packages),
         token: token.clone(),
         active: Arc::new(AtomicUsize::new(0)),
     });
@@ -453,12 +453,12 @@ mod tests {
 
     #[test]
     fn shared_uid_label_names_all() {
-        assert_eq!(label(&["com.a".to_owned()]), "com.a");
+        assert_eq!(redirect_label(&["com.a".to_owned()]), "com.a");
         assert_eq!(
-            label(&["com.a".to_owned(), "com.b".to_owned()]),
+            redirect_label(&["com.a".to_owned(), "com.b".to_owned()]),
             "shared uid: com.a, com.b"
         );
-        assert_eq!(label(&[]), "unknown");
+        assert_eq!(redirect_label(&[]), "unknown");
     }
 
     #[test]

@@ -2290,6 +2290,17 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Unpinning covers Java-level checks only.** Flutter and other native TLS (BoringSSL inside the
   app, as in `libflutter.so`), Cronet's native pinning and custom native checks are not unpinned;
   such an app's card then says "Still rejected: <host>. The app may pin in native code."
+- **A redirected app's connections go by host name.** With "Send all web traffic through the
+  proxy" on (an app's detail view in Apps, Research devices, proxy on), the device's firewall sends
+  the app's TCP ports 80 and 443 to the proxy, but the emulator's network hides the address the app
+  was connecting to. The proxy therefore resolves the host name the app sent (the TLS hello's
+  server name, or the request's `Host`) itself, as for any proxied request, and may reach another
+  address than the app's own lookup would have. A TLS hello without a server name can't be
+  redirected: the connection is closed and listed as a failed CONNECT row, which the Flows list
+  hides until CONNECT is ticked under Filters ("Show connections it couldn't redirect" shows them).
+  Other ports pass through, counted; IPv6 to ports 80 and 443 is refused so the app uses IPv4. On
+  Linux the redirect is off, because the proxy can't tell that a redirected connection comes from
+  the emulator and would refuse every one; on Windows that check is untested.
 - **Traces are Java-level only.** The presets hook Java APIs; calls made in native code don't show.
 - **Frida on x86_64 images** (the usual Windows images) hooks Java code, but not the native code of
   arm64-only apps that run there under translation. Not yet checked live.

@@ -58,6 +58,11 @@ pub struct AppsView {
     pub known_debuggable: Vec<(String, bool)>,
     /// A folder of the app in the detail view that the Files tab is to open.
     pub open_in_files: Option<String>,
+    /// The detail view's proxy redirect switch (package, on); the panel
+    /// asks the consent for on.
+    pub redirect_request: Option<(String, bool)>,
+    /// A Traffic query the detail view asked to show.
+    pub show_traffic: Option<String>,
     /// The package whose running backup the device asked the user to
     /// confirm (`ToolUpdate::BackupWaiting`); cleared when the backup ends.
     pub backup_asked: Option<String>,
@@ -622,6 +627,12 @@ impl AppsView {
         let actions = app_detail::ui(ui, view, device, &backup, changing);
         out.append(&mut view.outbox);
         detail_commands(id, &package, &actions, out);
+        if let Some(on) = actions.redirect {
+            self.redirect_request = Some((package.clone(), on));
+        }
+        if let Some(query) = actions.show_traffic.clone() {
+            self.show_traffic = Some(query);
+        }
         if actions.back {
             self.close_detail();
         }

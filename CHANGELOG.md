@@ -4,6 +4,20 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Send an app's web traffic through the proxy, even when it ignores the proxy setting.** An
+  app's detail view in Apps has a **Proxy redirect** section with **Send all web traffic through
+  the proxy** (Research devices, while the proxy is on; otherwise off, with the reason under it).
+  Every switch-on asks first and names the app and the device. Firewall rules for the app's user
+  id then send its TCP ports 80 and 443 to the proxy; they go when you turn it off, the app stops,
+  the proxy goes off or the device stops. The App column names such an app for certain, without
+  "(inferred)" (other names now carry "(inferred)" in their cell). The section shows how many
+  connections went to other ports and weren't captured, names every package of a shared user
+  id, says when some rules may be missing ("Turn it on again, or turn it off"), and offers **Show
+  its traffic** and **Show connections it couldn't redirect** (a TLS hello without a server name
+  is a failed CONNECT row, which the Flows list hides by default). The Traffic tab lists the
+  redirected apps with the same jump. The Flutter bypass's proxy note, in the Frida tab and under
+  a script's Run options, has a button that opens the same question; it never turns the redirect
+  on by itself. Not available on Linux; untested on Windows.
 - **Flutter TLS bypass.** The Frida tab has **Bypass Flutter TLS checks** beside the other bypass
   buttons (Research devices only; it can also be ticked under a script's Run options). Flutter
   apps check certificates inside their own engine (`libflutter.so`), which Unpin doesn't reach.

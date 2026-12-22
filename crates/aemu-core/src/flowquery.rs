@@ -634,7 +634,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                 ),
                 "package" => (
                     "package:com.example  package:=com.example.app".into(),
-                    "text in the app's name (inferred: a best guess; unknown when not known); with = the whole name",
+                    "text in the app's name (inferred: a best guess, unless the app's redirect sent it; unknown when not known); with = the whole name",
                 ),
                 "type" => ("type:json".into(), "text in the response's content type"),
                 "is" => (

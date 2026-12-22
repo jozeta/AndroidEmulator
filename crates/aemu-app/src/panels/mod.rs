@@ -52,6 +52,7 @@ pub mod memsearch;
 pub mod menu;
 pub mod processes;
 pub mod rawedit;
+pub mod redirect;
 pub mod repeater;
 pub mod rules;
 pub mod scripts;
@@ -356,6 +357,8 @@ pub struct Tools {
     /// The workspace's suppressions and the "Not an issue…" and
     /// assessment report dialogs (M7 F10).
     pub assessment: assessment::AssessmentState,
+    /// The device's per-app redirects and their consent (M7 F21).
+    pub redirect: redirect::RedirectState,
 }
 
 /// The most Logcat lines matched with the highlight words per frame.
@@ -417,6 +420,7 @@ impl Default for Tools {
             reports_hl: highlights::Relisted::with_cap(highlights::MAX_REPORT_APPS),
             report_made: None,
             assessment: assessment::AssessmentState::default(),
+            redirect: redirect::RedirectState::default(),
         }
     }
 }
@@ -1707,6 +1711,35 @@ impl Tools {
         self.assessment.set(ws.as_deref(), list)
     }
 
+    /// The device's redirect rows (M7 F21) for every view that shows them;
+    /// true if they changed.
+    pub fn set_redirects(&mut self, rows: &[aemu_core::RedirectRow]) -> bool {
+        if self.redirect.rows == rows {
+            return false;
+        }
+        self.redirect.set_rows(rows.to_vec());
+        self.traffic.redirects = rows.to_vec();
+        self.frida.redirected = redirect::redirected(rows);
+        true
+    }
+
+    /// The redirect switches the app detail view and the Frida tab asked
+    /// for: on opens the consent (never switched on without it), off goes
+    /// at once; and the detail view's jumps to Traffic.
+    pub fn redirect_requests(&mut self, id: &str, now: f64, out: &mut Vec<Command>) {
+        if let Some((package, on)) = self.apps.redirect_request.take() {
+            self.redirect.request(id, &package, on, now, out);
+        }
+        if let Some(package) = self.frida.take_redirect_ask() {
+            self.redirect.request(id, &package, true, now, out);
+        }
+        if let Some(query) = self.apps.show_traffic.take() {
+            self.traffic.set_query(&query);
+            self.traffic.set_mode(TrafficMode::Flows);
+            self.open(PanelKind::Traffic);
+        }
+    }
+
     /// The assessment report of device `id` (M7 F10 D10.3): this window's
     /// findings and TLS rejections (the traffic shown), the App analysis
     /// reports analysed here, the workspace's suppressions and notes as
@@ -1960,11 +1993,16 @@ impl Tools {
             // The app choice is the Apps tab's list.
             self.apps.request(id, out);
         }
+        let redirect_ok =
+            redirect::availability(device, self.traffic.running, self.traffic.proxy.on);
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
         {
             let ui = &mut body;
             match kind {
                 PanelKind::Apps => {
+                    if let Some(d) = self.apps.detail.as_mut() {
+                        d.redirect_in = Some(self.redirect.inputs(&d.package, redirect_ok, now));
+                    }
                     // A keystore run the detail view took up (or still
                     // waits for) is asked for its result.
                     if let Some(d) = self.apps.detail.as_mut()
@@ -2058,6 +2096,12 @@ impl Tools {
         }
         self.workspace_requests(out);
         self.assessment_ui(ui.ctx(), id, device, out);
+        self.redirect_requests(id, now, out);
+        self.redirect
+            .device_name
+            .clone_from(&self.files.device_name);
+        self.redirect
+            .consent_ui(ui.ctx(), id, redirect_ok, now, out);
         if shell {
             self.notice_action(band_action.get(), id, out);
         }
@@ -5611,5 +5655,70 @@ mod tests {
             assert_eq!(d.input.items[0].what, REASON_NOT_KNOWN);
             assert_eq!(d.input.items[0].row.category, Masvs::Info);
         }
+    }
+
+    // M7 T29: the per-app redirect's rows and requests.
+
+    fn redirect_row(packages: &[&str], failed: bool) -> aemu_core::RedirectRow {
+        aemu_core::RedirectRow {
+            package: packages[0].into(),
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            uid: 10_123,
+            other_ports: 0,
+            failed,
+        }
+    }
+
+    #[test]
+    fn redirect_rows_reach_every_view() {
+        let mut t = Tools::default();
+        let rows = vec![
+            redirect_row(&["com.a", "com.b"], false),
+            redirect_row(&["com.c"], true),
+        ];
+        assert!(t.set_redirects(&rows));
+        assert!(!t.set_redirects(&rows), "the same rows change nothing");
+        // Every package of a working redirect's uid is redirected; a
+        // failed one's rules may be missing, so the Flutter note stays.
+        assert_eq!(
+            t.frida
+                .redirected
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["com.a", "com.b"]
+        );
+        assert_eq!(t.traffic.redirects, rows);
+        assert_eq!(t.redirect.rows, rows);
+        assert!(t.set_redirects(&[]));
+        assert!(t.frida.redirected.is_empty());
+    }
+
+    #[test]
+    fn redirect_requests_from_the_detail_view_and_frida_ask_first() {
+        let mut t = Tools::default();
+        let mut out = vec![];
+        t.apps.redirect_request = Some(("com.a".into(), true));
+        t.redirect_requests("d", 0.0, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(t.redirect.asking(), Some("com.a"));
+        t.redirect = redirect::RedirectState::default();
+        t.frida.ask_redirect = Some("com.b".into());
+        t.redirect_requests("d", 0.0, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(t.redirect.asking(), Some("com.b"));
+        // Off goes at once.
+        t.apps.redirect_request = Some(("com.a".into(), false));
+        t.redirect_requests("d", 0.0, &mut out);
+        assert!(
+            matches!(out.as_slice(), [Command::Redirect(aemu_core::RedirectCommand::Off { device, package })]
+                if device == "d" && package == "com.a"),
+            "{out:?}"
+        );
+        // A jump to the rows it couldn't redirect opens Traffic on them.
+        t.apps.show_traffic = Some("method:connect is:error".into());
+        t.redirect_requests("d", 0.0, &mut out);
+        assert_eq!(t.panel, Some(PanelKind::Traffic));
+        assert_eq!(t.traffic.query_text(), "method:connect is:error");
     }
 }

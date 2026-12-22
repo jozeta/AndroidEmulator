@@ -95,7 +95,7 @@ pub use session::{
 pub use sni::{HeadParse, HelloParse, MAX_HEAD, MAX_HELLO, client_hello_sni, request_host};
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
-pub use transparent::{NO_SNI_ROW, PeerCheck, TransparentPair};
+pub use transparent::{NO_SNI_ROW, PeerCheck, TransparentPair, redirect_label};
 pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};
 pub use ws::{
     MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WS_MAX_MESSAGE, WsDir, WsKind, WsMessage,

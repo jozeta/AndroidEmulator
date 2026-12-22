@@ -52,6 +52,16 @@ pub const DOWNLOAD_FRIDA_FIRST: &str = super::frida::NOT_DOWNLOADED;
 pub const OPEN_LIVE_DEVICE: &str = "Open a live device to unpin";
 /// Why Unpin is off: the group's app isn't known.
 pub const APP_NOT_KNOWN: &str = "The app isn't known for these connections";
+/// Why a shared uid's card (its redirect names every package, M7 D21.8)
+/// can't be unpinned from here: the restart needs one app.
+pub const SHARED_UID: &str =
+    "Several apps share this user id; unpin the one you want from the Frida tab";
+
+/// Whether `label` names one app, not a shared uid's packages
+/// ("shared uid: a, b", which no package name can be).
+fn one_app_label(label: &str) -> bool {
+    !label.starts_with("shared uid: ")
+}
 /// Why Unpin is off: Frida's state wasn't read yet.
 const CHECKING_FRIDA: &str = "Checking Frida…";
 /// Why Unpin is off: an Unpin from this card still runs.
@@ -124,7 +134,7 @@ impl TlsContext<'_> {
     /// Whether the app's facts of `g` can be asked for: a known app of
     /// this device's live traffic (the core reads them from there).
     fn can_ask(&self, g: &RejectGroup) -> bool {
-        self.live && g.device == self.id && g.package.is_some()
+        self.live && g.device == self.id && g.package.as_deref().is_some_and(one_app_label)
     }
 }
 
@@ -585,6 +595,9 @@ impl TlsRejectView {
         let Some(package) = g.package.as_deref() else {
             return because(APP_NOT_KNOWN);
         };
+        if !one_app_label(package) {
+            return because(SHARED_UID);
+        }
         let Some(view) = &self.frida else {
             return because(CHECKING_FRIDA);
         };
@@ -1329,6 +1342,18 @@ mod tests {
         let mut v = tab(&s);
         let (out, texts) = draw(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == APP_NOT_KNOWN), "{texts:?}");
+        assert!(facts_asked(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn shared_uid_card_is_not_unpinned_or_asked_about() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        rejected(&s, 1, "a1.test", 1);
+        s.set_package_for_conn("d", 1, "shared uid: com.a, com.b".into());
+        let mut v = tab(&s);
+        let (out, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == SHARED_UID), "{texts:?}");
         assert!(facts_asked(&out).is_empty(), "{out:?}");
     }
 

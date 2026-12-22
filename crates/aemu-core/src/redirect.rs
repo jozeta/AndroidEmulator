@@ -104,6 +104,14 @@ pub struct RedirectRow {
     pub failed: bool,
 }
 
+impl RedirectRow {
+    /// The App label its flows carry: the package, or "shared uid: a, b"
+    /// for a shared uid (D21.8; the transparent listeners' own label).
+    pub fn label(&self) -> String {
+        aemu_proxy::redirect_label(&self.packages)
+    }
+}
+
 impl fmt::Debug for RedirectRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedirectRow")

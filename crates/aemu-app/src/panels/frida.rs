@@ -48,6 +48,9 @@ pub const SCREENSHOTS_LABEL: &str = "Allow screenshots";
 pub const ANTIFRIDA_LABEL: &str = "Bypass Frida detection";
 pub const EMULATOR_LABEL: &str = "Bypass emulator detection";
 pub const FLUTTER_LABEL: &str = "Bypass Flutter TLS checks";
+/// The Flutter proxy note's button (D15.4): opens the app's redirect
+/// consent (M7 F21); never switches it on itself.
+pub const REDIRECT_BUTTON: &str = "Send all web traffic through the proxy…";
 /// What the bypass parts can't do, always shown as small text under their
 /// buttons (D2.2, D2.3).
 pub const BYPASS_NOTES: [&str; 3] = [NOTE_DEFAULT_PORT, NOTE_ATTESTATION, NOTE_PROC_FILES];
@@ -160,6 +163,9 @@ pub struct FridaTab {
     /// redirect fills it in, M7 F21). The Flutter part's proxy note is
     /// shown for the others.
     pub redirected: BTreeSet<String>,
+    /// The app whose redirect consent the Flutter note's button asked for
+    /// (the panel opens it).
+    pub ask_redirect: Option<String>,
 }
 
 /// The Flutter part's proxy note (D15.4): while `parts` holds the Flutter
@@ -326,6 +332,7 @@ impl Default for FridaTab {
             watch: WatchView::default(),
             dumps: DumpsView::default(),
             redirected: BTreeSet::new(),
+            ask_redirect: None,
         }
     }
 }
@@ -945,6 +952,18 @@ impl FridaTab {
         flutter_proxy_note(&parts, self.redirected.contains(package))
     }
 
+    /// The app whose redirect consent was asked for, once.
+    pub fn take_redirect_ask(&mut self) -> Option<String> {
+        self.ask_redirect.take()
+    }
+
+    /// Whether the chosen app's redirect is on.
+    fn redirect_on(&self) -> bool {
+        self.package
+            .as_deref()
+            .is_some_and(|p| self.redirected.contains(p))
+    }
+
     fn long_run_in_app(&self) -> bool {
         self.app_has_active(false)
     }
@@ -1016,8 +1035,12 @@ impl FridaTab {
             package: package.as_deref(),
             run: self.script_availability(device),
             device_abi: self.device_abi(),
+            redirect_on: self.redirect_on(),
         };
         self.scripts.ui(ui, &cx, pick, out);
+        if self.scripts.take_redirect_ask() {
+            self.ask_redirect.clone_from(&self.package);
+        }
     }
 
     /// The bypass buttons (Unpin, root detection, screenshots) in one row,
@@ -1089,6 +1112,9 @@ impl FridaTab {
         }
         if let Some(note) = self.flutter_note() {
             super::menu::small_note(ui, note);
+            if ui.button(REDIRECT_BUTTON).clicked() {
+                self.ask_redirect.clone_from(&self.package);
+            }
         }
         if let Some(Err(why)) = trace
             && bypass != Err(why)
@@ -1220,6 +1246,7 @@ impl FridaTab {
             package: package.as_deref(),
             run: self.script_availability(device),
             device_abi: self.device_abi(),
+            redirect_on: self.redirect_on(),
         };
         self.scripts.dialogs(ui, &cx, out);
         let inspect = InspectContext {
@@ -3180,6 +3207,53 @@ mod tests {
             )],
         ));
         assert!(!proxy_note_shown(&mut b));
+    }
+
+    #[test]
+    fn flutter_note_button_opens_consent_never_switches() {
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(
+                3,
+                RunKind::Bypass(vec![BypassPart::Flutter]),
+                FridaRunState::Running,
+            )],
+        ));
+        assert!(b.drawn().iter().any(|t| t == REDIRECT_BUTTON));
+        let out = b.click(REDIRECT_BUTTON);
+        // It asks for the redirect's own consent; nothing is switched on.
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Redirect(_))),
+            "{out:?}"
+        );
+        assert!(frida(&out).is_empty(), "{out:?}");
+        assert_eq!(
+            b.tab.take_redirect_ask().as_deref(),
+            Some("com.example.app")
+        );
+        assert_eq!(b.tab.take_redirect_ask(), None);
+        // Redirected: no note, no button.
+        b.tab.redirected.insert("com.example.app".into());
+        assert!(!b.drawn().iter().any(|t| t == REDIRECT_BUTTON));
+        // The script editor's Run options say it too, with the same button,
+        // while the Flutter part is ticked.
+        b.tab.redirected.clear();
+        b.tab
+            .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![]));
+        b.tab.scripts.also = vec![BypassPart::Flutter];
+        let note = super::super::scripts::run_options_note(&b.tab.scripts.also, false);
+        assert_eq!(note, Some(NOTE_FLUTTER_PROXY));
+        assert_eq!(
+            super::super::scripts::run_options_note(&b.tab.scripts.also, true),
+            None
+        );
+        assert_eq!(
+            super::super::scripts::run_options_note(&[BypassPart::Root], false),
+            None
+        );
     }
 
     #[test]

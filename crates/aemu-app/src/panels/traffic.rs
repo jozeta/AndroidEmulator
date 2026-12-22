@@ -31,10 +31,10 @@ use crate::model::{Availability, format_bytes};
 use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
-    BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingTag, FindingsSnapshot,
-    FlowFacts, FlowId, FlowKind, FlowPart, FlowQuery, FlowState, FlowStore, FlowSummary,
-    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, Highlighter, HostIsolation,
+    AppSource, BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode,
+    DECODE_FAILED, DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingTag,
+    FindingsSnapshot, FlowFacts, FlowId, FlowKind, FlowPart, FlowQuery, FlowState, FlowStore,
+    FlowSummary, HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, Highlighter, HostIsolation,
     InterceptCommand, InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings,
     Origin, ProxyCommand, QUIC_NEEDS_ROOT, QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR,
     SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot,
@@ -55,7 +55,7 @@ pub const APP_NAMES_PLAY: &str = "App names need root (Research devices)";
 /// the rest.
 pub const APP_PICKER_OFF: &str = "Needs root";
 /// Under the switches on a Research device.
-pub const APP_NAMES_GUESS: &str = "App names are a best guess from the device's connection table";
+pub const APP_NAMES_GUESS: &str = "App names are a best guess from the device's connection table, marked (inferred); an app whose web traffic is sent through the proxy (its detail view in Apps) is named for certain";
 /// Clear while a saved session is shown.
 pub const SESSION_NO_CLEAR: &str = "This is a saved session; close it to clear live traffic";
 /// Clear with nothing recorded.
@@ -295,9 +295,10 @@ pub fn columns() -> [Col<'static>; 15] {
             .priority(3)
             .hover("When the request started (local time)"),
         Col::new("Device", 100.0).priority(9),
-        Col::new("App (inferred)", 140.0)
-            .priority(2)
-            .hover("The app that probably opened the connection: a best guess, never certain"),
+        Col::new("App", 140.0).priority(2).hover(
+            "The app that opened the connection: (inferred) marks a best guess, never certain; \
+             a name without it came through the app's redirect, which is certain",
+        ),
         Col::new("Method", 64.0).priority(1),
         Col::new("Host", 160.0).priority(1),
         Col::new("⚑", 28.0).priority(1).hover(FINDINGS_COL_HOVER),
@@ -713,7 +714,7 @@ pub fn cell_text_marked(
     match col {
         0 => clock(s),
         1 => plain(&s.device),
-        2 => plain(s.package_label()),
+        2 => app_cell(s),
         3 => plain(&s.method),
         4 => plain(&s.host),
         FINDINGS_COL if mark == FindingMark::Flagged => "⚑".to_owned(),
@@ -734,11 +735,41 @@ pub fn cell_text_marked(
     }
 }
 
+/// The App cell: the name with "(inferred)" unless the app's redirect sent
+/// the connection (certain, D21.8); "unknown" makes no claim either way.
+pub fn app_cell(s: &FlowSummary) -> String {
+    match s.package.as_deref() {
+        None | Some("unknown") => "unknown".to_owned(),
+        Some(name) if s.app_source == AppSource::Redirect => plain(name),
+        Some(name) => format!("{} (inferred)", plain(name)),
+    }
+}
+
+/// The Traffic tab's line about the device's redirected apps: each one's
+/// label and its count of other ports (D21.4), plain.
+pub fn redirect_line(rows: &[aemu_core::RedirectRow]) -> String {
+    let apps: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{} ({})",
+                super::redirect::shown_label(r),
+                super::redirect::other_ports_line(r.other_ports)
+            )
+        })
+        .collect();
+    format!("Sent through the proxy: {}", apps.join("; "))
+}
+
 /// The hover text of a cell, where the cell may be cut or says more (the
 /// Findings cell's tip is [`findings_tip`]).
 fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Option<String> {
     let long = |t: &str| sanitize_line(&truncate(t, HOVER_CHARS), false);
     match col {
+        2 if s.app_source == AppSource::Redirect => Some(format!(
+            "{} (sent by the app's redirect: certain)",
+            long(s.package_label())
+        )),
         2 => Some(format!(
             "{} (inferred: a best guess)",
             long(s.package_label())
@@ -1257,6 +1288,8 @@ pub struct TrafficView {
     pub notice: Option<String>,
     /// The device runs.
     pub running: bool,
+    /// The device's per-app redirects (M7 F21), memory only.
+    pub redirects: Vec<aemu_core::RedirectRow>,
     /// The device's API level (for the TLS-rejected label).
     pub api: u32,
     /// The device trusts its certificate as a system CA.
@@ -1468,6 +1501,7 @@ impl Default for TrafficView {
             isolation: None,
             notice: None,
             running: false,
+            redirects: Vec::new(),
             api: 0,
             system_trusted: false,
             cert: CertSection::default(),
@@ -4432,6 +4466,27 @@ impl TrafficView {
         }
     }
 
+    /// The redirected apps' line while any is on (M7 F21), a failed one's
+    /// reason, and where the connections no redirect could take are: failed
+    /// CONNECT rows, which the default filter hides.
+    fn redirect_lines(&mut self, ui: &mut Ui) {
+        if self.redirects.is_empty() {
+            return;
+        }
+        let p = crate::theme::palette_of(ui);
+        let line = redirect_line(&self.redirects);
+        ui.add(Label::new(RichText::new(line).color(p.warn_text)).wrap());
+        if self.redirects.iter().any(|r| r.failed) {
+            let partial = RichText::new(aemu_core::REDIRECT_PARTIAL).color(p.bad_text);
+            ui.add(Label::new(partial).wrap());
+        }
+        super::menu::small_note(ui, super::redirect::NOTE_NO_SNI);
+        if ui.link(super::redirect::SHOW_REFUSED).clicked() {
+            self.set_query(super::redirect::REFUSED_QUERY);
+            self.set_mode(TrafficMode::Flows);
+        }
+    }
+
     /// The lines under the switches: active features, warnings, errors;
     /// with `notes` also the neutral notes (else in the section).
     fn switch_lines(&mut self, ui: &mut Ui, kind: DeviceKind, notes: bool) {
@@ -4472,6 +4527,7 @@ impl TrafficView {
         if let Some(e) = &self.hsts_error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
         }
+        self.redirect_lines(ui);
         match &self.isolation {
             // A warning: always in sight.
             Some(state @ HostIsolation::Unavailable(_)) => {
@@ -6193,8 +6249,8 @@ mod tests {
         assert!(texts.iter().any(|t| t == APP_PICKER_OFF), "{texts:?}");
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == APP_NAMES_GUESS), "{texts:?}");
-        // The App column says that it is inferred in its title.
-        assert_eq!(columns()[2].title, "App (inferred)");
+        // The App column's cells say when a name is inferred.
+        assert_eq!(columns()[2].title, "App");
     }
 
     #[test]
@@ -6692,6 +6748,91 @@ mod tests {
     }
 
     #[test]
+    fn redirect_rows_show_package_without_inferred() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 100);
+        begin(&s, "d", "a.test", 1);
+        let mut inferred = s.summaries_since(0, 10).rows.remove(0);
+        inferred.package = Some("com.a".into());
+        let mut redirected = inferred.clone();
+        redirected.app_source = aemu_core::AppSource::Redirect;
+        // The column's title names no source: each cell says its own.
+        assert_eq!(columns()[2].title, "App");
+        assert_eq!(cell_text(&inferred, 2, 34, false), "com.a (inferred)");
+        assert_eq!(cell_text(&redirected, 2, 34, false), "com.a");
+        let hover = cell_hover(&redirected, 2, 34, false).expect("hover");
+        assert!(!hover.contains("inferred"), "{hover}");
+        assert!(hover.contains("redirect"), "{hover}");
+        let hover = cell_hover(&inferred, 2, 34, false).expect("hover");
+        assert!(hover.contains("inferred"), "{hover}");
+        // A shared uid's label shows plainly, its device text made harmless.
+        redirected.package = Some("shared uid: com.a, com.b\u{202e}".into());
+        assert_eq!(
+            cell_text(&redirected, 2, 34, false),
+            sanitize_line("shared uid: com.a, com.b\u{202e}", false)
+        );
+        // Nothing named: no claim either way.
+        let mut unknown = inferred.clone();
+        unknown.package = None;
+        assert_eq!(cell_text(&unknown, 2, 34, false), "unknown");
+        // The inspector's row says the same.
+        assert_eq!(
+            super::super::inspector::app_row(&inferred).0,
+            "App (inferred)"
+        );
+        let (label, value) = super::super::inspector::app_row(&redirected);
+        assert_eq!(label, "App");
+        assert!(!value.contains("inferred"), "{value}");
+    }
+
+    #[test]
+    fn redirect_line_finds_the_rows_it_couldnt_redirect() {
+        let mut v = TrafficView {
+            running: true,
+            ..Default::default()
+        };
+        v.proxy.on = true;
+        let mut row = aemu_core::RedirectRow {
+            package: "com.a".into(),
+            packages: vec!["com.a".into()],
+            uid: 10_123,
+            other_ports: 2,
+            failed: false,
+        };
+        v.redirects = vec![row.clone()];
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let line = redirect_line(&v.redirects);
+        assert!(texts.contains(&line), "{texts:?}");
+        assert!(line.contains("com.a"), "{line}");
+        assert!(
+            line.contains(&super::super::redirect::other_ports_line(2)),
+            "{line}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == super::super::redirect::NOTE_NO_SNI),
+            "{texts:?}"
+        );
+        // The jump shows the rows the default filter hides.
+        click_text(
+            &mut v,
+            DeviceKind::Research,
+            super::super::redirect::SHOW_REFUSED,
+        );
+        assert_eq!(v.query_text, "method:connect is:error");
+        assert_eq!(v.mode, TrafficMode::Flows);
+        // A failed entry says so.
+        row.failed = true;
+        v.redirects = vec![row];
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t == aemu_core::REDIRECT_PARTIAL),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
     fn path_cell_marks_edited_and_sent_rows() {
         let dir = tempfile::tempdir().expect("dir");
         let s = store(&dir, 100);
@@ -6736,21 +6877,8 @@ mod tests {
         assert_eq!(
             titles,
             [
-                "Time",
-                "Device",
-                "App (inferred)",
-                "Method",
-                "Host",
-                "⚑",
-                "✎",
-                "Path",
-                "Status",
-                "Kind",
-                "Type",
-                "Proto",
-                "Req",
-                "Res",
-                "Duration"
+                "Time", "Device", "App", "Method", "Host", "⚑", "✎", "Path", "Status", "Kind",
+                "Type", "Proto", "Req", "Res", "Duration"
             ]
         );
         assert_eq!(COLUMN_NAMES.len(), cols.len());

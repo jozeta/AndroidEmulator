@@ -175,6 +175,9 @@ pub struct DeviceTraffic {
     /// A certificate error not yet taken by the device's window (plain
     /// text).
     pub cert_error: Option<String>,
+    /// The device's per-app redirects as last sent (M7 F21), by uid;
+    /// memory only.
+    pub redirects: Vec<aemu_core::RedirectRow>,
 }
 
 /// The certificate export answers the Certificates dialog shows.
@@ -203,9 +206,6 @@ pub struct ViewState {
     /// id; shown by the Findings, App analysis and TLS rejection views
     /// (each window takes its workspace's list, shared).
     pub suppressions: BTreeMap<String, std::sync::Arc<Vec<aemu_core::Suppression>>>,
-    /// Each device's per-app redirects as last sent (M7 F21), by AVD id;
-    /// memory only, shown by the device's window (T29).
-    pub redirects: BTreeMap<String, Vec<aemu_core::RedirectRow>>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -286,7 +286,6 @@ impl ViewState {
             restart_required: false,
             file_backups: None,
             suppressions: BTreeMap::new(),
-            redirects: BTreeMap::new(),
             view: None,
             refresh: Refresh::Loading,
             devices: vec![],
@@ -666,13 +665,11 @@ impl ViewState {
             Event::HostIsolation { device, state } => {
                 self.traffic.entry(device).or_default().isolation = Some(state);
             }
-            // Kept per device; the device's window shows them (M7 T29).
+            // Kept per device; the device's window takes them with its
+            // traffic state (the app detail view, Traffic and Frida show
+            // them).
             Event::Redirect { device, rows } => {
-                if rows.is_empty() {
-                    self.redirects.remove(&device);
-                } else {
-                    self.redirects.insert(device, rows);
-                }
+                self.traffic.entry(device).or_default().redirects = rows;
             }
             Event::ProxyNotice { device, message } => {
                 self.traffic.entry(device).or_default().notice =
@@ -1595,12 +1592,14 @@ mod tests {
             device: "dev_1".into(),
             rows: vec![row.clone()],
         });
-        assert_eq!(s.redirects["dev_1"], [row]);
+        // Kept with the device's traffic state, for its window (which may
+        // open later).
+        assert_eq!(s.traffic["dev_1"].redirects, [row]);
         s.apply(Event::Redirect {
             device: "dev_1".into(),
             rows: vec![],
         });
-        assert!(!s.redirects.contains_key("dev_1"));
+        assert!(s.traffic["dev_1"].redirects.is_empty());
     }
 
     #[test]

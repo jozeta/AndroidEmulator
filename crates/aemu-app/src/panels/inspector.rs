@@ -2804,6 +2804,17 @@ fn technologies_line(technologies: &[aemu_core::Finding]) -> Option<String> {
     Some(line)
 }
 
+/// The Overview's App row: inferred (a best guess) unless the app's
+/// redirect sent the connection, which names it for certain (M7 D21.8).
+pub fn app_row(s: &aemu_core::FlowSummary) -> (&'static str, String) {
+    let name = sanitize_line(&truncate(s.package_label(), ROW_CHARS), false);
+    if s.app_source == aemu_core::AppSource::Redirect {
+        ("App", name)
+    } else {
+        ("App (inferred)", format!("{name} (inferred)"))
+    }
+}
+
 fn overview(
     ui: &mut Ui,
     d: &FlowDetail,
@@ -2836,10 +2847,7 @@ fn overview(
     rows.extend([
         ("Protocol", protocol),
         ("Device", plain(&s.device)),
-        (
-            "App (inferred)",
-            format!("{} (inferred)", plain(s.package_label())),
-        ),
+        app_row(s),
         (
             "Content type",
             s.content_type.as_deref().map(plain).unwrap_or_default(),

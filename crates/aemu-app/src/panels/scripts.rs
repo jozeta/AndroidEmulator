@@ -183,6 +183,14 @@ pub struct RunContext<'a> {
     pub run: Result<(), &'static str>,
     /// The device's ABI as Android names it, once known.
     pub device_abi: Option<&'static str>,
+    /// The chosen app's transparent redirect is on (M7 F21).
+    pub redirect_on: bool,
+}
+
+/// The Flutter proxy note under Run options (D15.4), while the Flutter part
+/// is ticked and the app's redirect is off.
+pub fn run_options_note(also: &[BypassPart], redirect_on: bool) -> Option<&'static str> {
+    super::frida::flutter_proxy_note(also, redirect_on)
 }
 
 /// The Scripts section's state for one device window.
@@ -225,6 +233,8 @@ pub struct ScriptsPane {
     template_facts: Option<(String, TemplateFacts)>,
     /// The "From a template" form.
     pub form: TemplateForm,
+    /// The Flutter note's button asked for the app's redirect consent.
+    ask_redirect: bool,
 }
 
 impl Default for ScriptsPane {
@@ -235,6 +245,7 @@ impl Default for ScriptsPane {
             spawn: true,
             also: Vec::new(),
             consent: None,
+            ask_redirect: false,
             listed: false,
             loading: None,
             restore: None,
@@ -1116,6 +1127,20 @@ impl ScriptsPane {
                     }
                 });
             });
+        // Outside the collapsed header: the note stays in sight while the
+        // part is ticked.
+        if let Some(note) = run_options_note(&self.also, cx.redirect_on) {
+            super::menu::small_note(ui, note);
+            if ui.button(super::frida::REDIRECT_BUTTON).clicked() {
+                self.ask_redirect = true;
+            }
+        }
+    }
+
+    /// Whether the Flutter note's button asked for the app's redirect
+    /// consent (once).
+    pub fn take_redirect_ask(&mut self) -> bool {
+        std::mem::take(&mut self.ask_redirect)
     }
 
     /// The consent, discard and delete questions.
@@ -1348,6 +1373,7 @@ mod tests {
         package: Option<String>,
         run: Result<(), &'static str>,
         device_abi: Option<&'static str>,
+        redirect_on: bool,
         pick: Option<Pick>,
     }
 
@@ -1359,6 +1385,7 @@ mod tests {
                 package: Some("com.example.app".into()),
                 run: Ok(()),
                 device_abi: Some("arm64-v8a"),
+                redirect_on: false,
                 pick: None,
             }
         }
@@ -1371,6 +1398,7 @@ mod tests {
                 package: self.package.as_deref(),
                 run: self.run,
                 device_abi: self.device_abi,
+                redirect_on: self.redirect_on,
             };
             let mut output = self
                 .ctx
@@ -1539,6 +1567,38 @@ mod tests {
         assert!(b.pane.consent.is_none());
         complete(&mut b, &out, "probe", "x();");
         assert!(b.pane.consent.is_some());
+    }
+
+    #[test]
+    fn run_options_show_the_flutter_proxy_note_with_its_button() {
+        let mut b = Bench::new();
+        with_probe(&mut b, "x();");
+        b.pane.also = vec![BypassPart::Flutter];
+        b.click(RUN_OPTIONS);
+        for _ in 0..30 {
+            b.pass(vec![]);
+        }
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| aemu_core::NOTE_FLUTTER_PROXY.starts_with(t.as_str()) && t.len() > 10),
+            "{shown:?}"
+        );
+        let out = b.click(super::super::frida::REDIRECT_BUTTON);
+        // It opens the redirect's consent; it switches nothing on.
+        assert!(out.is_empty(), "{out:?}");
+        assert!(b.pane.take_redirect_ask());
+        assert!(!b.pane.take_redirect_ask());
+        // Redirected already: no note.
+        b.redirect_on = true;
+        let shown = b.drawn();
+        assert!(
+            !shown
+                .iter()
+                .any(|t| t == super::super::frida::REDIRECT_BUTTON),
+            "{shown:?}"
+        );
     }
 
     #[test]

@@ -1378,6 +1378,10 @@ impl DeviceWindow {
             t.isolation.clone_from(&info.isolation);
             changed = true;
         }
+        if st.tools.set_redirects(&info.redirects) {
+            changed = true;
+        }
+        let t = &mut st.tools.traffic;
         if t.system_trusted != info.system_trusted {
             t.system_trusted = info.system_trusted;
             changed = true;
