@@ -46,6 +46,7 @@ pub mod logbuffer;
 pub mod logcat;
 pub mod logquery_bar;
 pub mod marks;
+pub mod memsearch;
 pub mod menu;
 pub mod processes;
 pub mod rawedit;
@@ -291,6 +292,8 @@ pub struct Tools {
     pub adb: AdbView,
     pub traffic: TrafficView,
     pub frida: FridaTab,
+    /// The Processes tab's Search memory window (its hits in memory only).
+    pub memsearch: memsearch::MemSearchView,
     pub workspace: WorkspaceTab,
     pub device: device::DeviceTab,
     /// The user's own actions on the device, for the Timeline (the core's,
@@ -381,6 +384,7 @@ impl Default for Tools {
             adb: AdbView::default(),
             traffic: TrafficView::default(),
             frida: FridaTab::default(),
+            memsearch: memsearch::MemSearchView::default(),
             workspace: WorkspaceTab::default(),
             device: device::DeviceTab::default(),
             markers: Vec::new(),
@@ -1493,6 +1497,7 @@ impl Tools {
         self.adb.device_stopped();
         self.traffic.device_stopped();
         self.frida.device_stopped();
+        self.memsearch.device_stopped();
         self.device.device_stopped();
     }
 
@@ -1713,6 +1718,14 @@ impl Tools {
     ) {
         // Whatever the tab: the workspace open on the device and its Save.
         workspace::workspace_header(ui, &mut self.workspace, out);
+        // The Search memory window stays while another tab shows.
+        let runs = self
+            .frida
+            .view
+            .as_ref()
+            .map_or(&[][..], |v| v.runs.as_slice());
+        let frida = self.frida.memory_availability().map_or(Ok(()), Err);
+        self.memsearch.ui(ui.ctx(), id, runs, frida, now, out);
         let pill = highlights::pill_text(self.highlights_count(id));
         ui.horizontal_wrapped(|ui| {
             for kind in PanelKind::ALL {
@@ -1868,7 +1881,13 @@ impl Tools {
                         out,
                     );
                 }
-                PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
+                PanelKind::Processes => {
+                    self.processes.memory_frida = self.frida.memory_availability();
+                    self.processes.ui(ui, id, device, now, &busy, out);
+                    if let Some((pid, name)) = self.processes.search_memory.take() {
+                        self.memsearch.open(pid, &name);
+                    }
+                }
                 PanelKind::Device => {
                     self.device.running = self.traffic.running;
                     self.device.ui(ui, id, &mut self.pick, out);

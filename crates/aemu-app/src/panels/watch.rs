@@ -56,6 +56,8 @@ pub trait InspectSource {
     ) -> (Vec<WatchCall>, WatchMeta);
     /// DEX dump run `run`'s rows and counts (memory only).
     fn dumps(&self, device: &str, run: RunId) -> (Vec<DumpRow>, DumpMeta);
+    /// Memory search run `run`'s result (memory only), once it ended.
+    fn memory_hits(&self, device: &str, run: RunId) -> Option<aemu_core::MemorySearch>;
 }
 
 impl InspectSource for aemu_core::InspectProbe {
@@ -78,6 +80,10 @@ impl InspectSource for aemu_core::InspectProbe {
             aemu_core::InspectProbe::dumps(self, device, run),
             aemu_core::InspectProbe::dump_meta(self, device, run),
         )
+    }
+
+    fn memory_hits(&self, device: &str, run: RunId) -> Option<aemu_core::MemorySearch> {
+        aemu_core::InspectProbe::memory_hits(self, device, run)
     }
 }
 
@@ -492,6 +498,7 @@ pub mod testing {
         listings: Vec<(String, ClassListing)>,
         calls: Mutex<Vec<(RunId, Vec<WatchCall>, WatchMeta)>>,
         dumps: Mutex<Vec<(RunId, Vec<DumpRow>, DumpMeta)>>,
+        memory: Mutex<Vec<(RunId, aemu_core::MemorySearch)>>,
     }
 
     impl FakeInspect {
@@ -523,6 +530,14 @@ pub mod testing {
         pub fn forget(&self, run: RunId) {
             self.calls.lock().unwrap().retain(|(r, _, _)| *r != run);
             self.dumps.lock().unwrap().retain(|(r, _, _)| *r != run);
+            self.memory.lock().unwrap().retain(|(r, _)| *r != run);
+        }
+
+        /// Memory search run `run` ended with `result`.
+        pub fn set_memory(&self, run: RunId, result: aemu_core::MemorySearch) {
+            let mut all = self.memory.lock().unwrap();
+            all.retain(|(r, _)| *r != run);
+            all.push((run, result));
         }
 
         /// DEX dump run `run`'s list is now `rows` with `meta`.
@@ -566,6 +581,15 @@ pub mod testing {
                 .find(|(r, _, _)| *r == run)
                 .map(|(_, rows, meta)| (rows.clone(), meta.clone()))
                 .unwrap_or_default()
+        }
+
+        fn memory_hits(&self, _device: &str, run: RunId) -> Option<aemu_core::MemorySearch> {
+            self.memory
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(r, _)| *r == run)
+                .map(|(_, m)| m.clone())
         }
     }
 

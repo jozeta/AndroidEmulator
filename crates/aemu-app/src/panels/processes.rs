@@ -6,6 +6,7 @@
 use super::highlights::{self, ListedRow, RowLister, RowSource};
 use super::listnav::ListNav;
 use super::marks::{TextMarks, append_marked, marked_text};
+use super::memsearch;
 #[cfg(test)]
 use super::menu::MenuItem;
 use super::menu::{MenuLog, menu_item, small_note};
@@ -268,6 +269,12 @@ pub struct ProcessesView {
     /// Where the chevrons and the tree buttons were drawn (tests click them).
     #[cfg(test)]
     pub chevrons: Vec<(u32, egui::Rect)>,
+    /// Why Frida can't run a memory search now (the panel sets it each
+    /// pass from the Frida tab); `None` when it can.
+    pub memory_frida: Option<&'static str>,
+    /// "Search memory…" was picked for this process (pid and name): the
+    /// panel opens its window.
+    pub search_memory: Option<(u32, String)>,
     #[cfg(test)]
     pub toolbar: Vec<(&'static str, egui::Rect)>,
     /// Where the Properties window and its buttons were drawn.
@@ -489,6 +496,7 @@ pub enum MenuAction {
     ShowDetails,
     StopApp,
     Kill,
+    SearchMemory,
 }
 
 /// Why a row menu's items are off when its process is gone (or its pid
@@ -504,6 +512,8 @@ struct MenuFacts {
     kill: Result<(), &'static str>,
     killing: bool,
     stopping: bool,
+    /// Whether "Search memory…" can be used, or why not.
+    memory: Result<(), &'static str>,
 }
 
 /// A row's context menu; returns the item picked.
@@ -547,6 +557,12 @@ fn row_menu(ui: &mut Ui, f: &MenuFacts, items: &mut MenuLog) -> Option<MenuActio
     });
     item(ui, "Show in Logcat", Ok(()), MenuAction::ShowInLogcat);
     item(ui, "Show details", Ok(()), MenuAction::ShowDetails);
+    item(
+        ui,
+        memsearch::MENU_LABEL,
+        f.memory,
+        MenuAction::SearchMemory,
+    );
     ui.separator();
     let stop = match &f.verdict {
         Verdict::Verified { .. } if f.stopping => Err("The app is being stopped."),
@@ -1348,6 +1364,13 @@ impl ProcessesView {
                     self.confirm_stop_uid = uid;
                 }
             }
+            MenuAction::SearchMemory => {
+                if let Some(p) = listed
+                    && memsearch::search_availability(device, &p, self.memory_reason()).is_ok()
+                {
+                    self.search_memory = Some((pid, p.name));
+                }
+            }
             MenuAction::Kill => {
                 if let Some(p) = listed
                     && kill_allowed(device, pid).is_ok()
@@ -1357,6 +1380,11 @@ impl ProcessesView {
                 }
             }
         }
+    }
+
+    /// Whether Frida can run a memory search now.
+    fn memory_reason(&self) -> Result<(), &'static str> {
+        self.memory_frida.map_or(Ok(()), Err)
     }
 
     /// The device stopped: what was listed is gone.
@@ -1788,6 +1816,7 @@ impl ProcessesView {
                 .max(60.0),
         );
         let checked = &self.checked;
+        let memory_frida = self.memory_reason();
         let hl = Arc::clone(self.rows_hl.hl());
         let marks = &mut self.marks;
         let mut picked = None;
@@ -1821,6 +1850,9 @@ impl ProcessesView {
                 kill: kill_allowed(device, pid),
                 killing: busy.is(&aemu_core::keys::kill(pid)),
                 stopping: app_package(&name).is_some_and(|a| busy.is(&aemu_core::keys::app(a))),
+                memory: listed.map_or(Ok(()), |p| {
+                    memsearch::search_availability(device, p, memory_frida)
+                }),
             };
             if let Some(action) = row_menu(ui, &facts, &mut items) {
                 picked = Some((pid, action));
@@ -4243,6 +4275,7 @@ mod tests {
                 "Properties…",
                 "Show in Logcat",
                 "Show details",
+                "Search memory…",
                 "Stop app…",
                 "Kill…",
                 "Go to",
@@ -4423,6 +4456,44 @@ mod tests {
         let kill = menu_item(&v, "Kill…");
         assert!(!kill.enabled);
         assert_eq!(kill.reason, Some(NO_ROOT));
+    }
+
+    #[test]
+    fn search_memory_item_only_for_app_processes() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        // A system process: off, with its reason as small text.
+        open_menu(&ctx, &mut v, DeviceKind::Research, 1700);
+        let item = menu_item(&v, memsearch::MENU_LABEL);
+        assert!(!item.enabled);
+        assert_eq!(item.reason, Some(memsearch::ONLY_APPS));
+        // Play Store devices: Frida's root reason.
+        let mut v = loaded();
+        open_menu(&ctx, &mut v, DeviceKind::PlayStore, 4021);
+        let item = menu_item(&v, memsearch::MENU_LABEL);
+        assert_eq!(item.reason, Some(aemu_core::FRIDA_NEEDS_ROOT));
+        // Frida's own reason, then an app process: picked, the panel opens
+        // the window.
+        let mut v = loaded();
+        v.memory_frida = Some("Frida isn't downloaded");
+        open_menu(&ctx, &mut v, DeviceKind::Research, 4021);
+        let item = menu_item(&v, memsearch::MENU_LABEL);
+        assert_eq!(item.reason, Some("Frida isn't downloaded"));
+        let mut v = loaded();
+        let ctx = egui::Context::default();
+        open_menu(&ctx, &mut v, DeviceKind::Research, 4021);
+        assert!(menu_item(&v, memsearch::MENU_LABEL).enabled);
+        click_item(
+            &ctx,
+            &mut v,
+            DeviceKind::Research,
+            None,
+            memsearch::MENU_LABEL,
+        );
+        assert_eq!(
+            v.search_memory,
+            Some((4021, "com.example.notes".to_owned()))
+        );
     }
 
     #[test]

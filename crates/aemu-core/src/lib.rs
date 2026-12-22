@@ -211,6 +211,11 @@ pub use frida::{
     memory_dump_path, pullable_path,
 };
 pub use frida::{
+    EXCERPT_AFTER, EXCERPT_BEFORE, MAX_REGEX_BYTES, MEM_HITS_MAX, MEM_LIMIT, MEM_RANGE_MAX,
+    MEM_TOTAL_MAX, MIN_PREFIX_BYTES, MemHit, MemPattern, MemorySearch, REGEX_SIZE_LIMIT,
+    is_app_process, uid_of_user,
+};
+pub use frida::{
     MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
 };
@@ -948,6 +953,11 @@ impl InspectProbe {
             None => DumpMeta::default(),
         }
     }
+
+    /// As [`CoreHandle::memory_hits`].
+    pub fn memory_hits(&self, device: &str, run: RunId) -> Option<MemorySearch> {
+        frida::memory_hits(&self.0.upgrade()?, device, run)
+    }
 }
 
 impl std::fmt::Debug for InspectProbe {
@@ -1185,6 +1195,17 @@ impl CoreHandle {
             Some(core) => frida::dumps(&core, device, run),
             None => Vec::new(),
         }
+    }
+
+    /// Memory search run `run`'s result on device `device` (D9.4): its
+    /// hits, what was left out ("Partial: …") and notes. Memory only: an
+    /// ended run keeps it until it leaves the run list; `None` before the
+    /// search ended, after that, once its window closed, the device
+    /// stopped, or the core is gone. Pull after
+    /// `RunUpdate::Inspect(InspectUpdate::Memory)`. The excerpts are the
+    /// app's memory: never logged, saved or exported (§8.2).
+    pub fn memory_hits(&self, device: &str, run: RunId) -> Option<MemorySearch> {
+        frida::memory_hits(&self.core.upgrade()?, device, run)
     }
 
     /// DEX dump run `run`'s counts on device `device` (refused and lost

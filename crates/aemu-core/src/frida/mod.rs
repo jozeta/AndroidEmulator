@@ -32,7 +32,14 @@ pub use inspect::{
     DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
     memory_dump_path, pullable_path,
 };
-pub(crate) use inspect::{DUMP_HOST_PREFIX, class_listing, dump_meta, dumps, watch_calls};
+pub(crate) use inspect::{
+    DUMP_HOST_PREFIX, class_listing, dump_meta, dumps, memory_hits, watch_calls,
+};
+pub use inspect::{
+    EXCERPT_AFTER, EXCERPT_BEFORE, MAX_REGEX_BYTES, MEM_HITS_MAX, MEM_LIMIT, MEM_RANGE_MAX,
+    MEM_TOTAL_MAX, MIN_PREFIX_BYTES, MemHit, MemPattern, MemorySearch, REGEX_SIZE_LIMIT,
+    is_app_process, uid_of_user,
+};
 pub use output::{
     OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,
@@ -194,6 +201,19 @@ pub enum FridaCommand {
         spawn: bool,
         also: Vec<aemu_frida::BypassPart>,
     },
+    /// "Search memory…" (D9.3), after the user's consent (`consent_text`
+    /// with the process and pid, every run): a short attach-only run in
+    /// exactly process `pid`, once the device confirmed it still runs
+    /// `process` and is an app's (Research devices only). The result is
+    /// pulled with `CoreHandle::memory_hits` after
+    /// `RunUpdate::Inspect(InspectUpdate::Memory)`; it is kept in memory
+    /// only. `Debug` shows the pattern's lengths only.
+    SearchMemory {
+        device: String,
+        pid: u32,
+        process: String,
+        pattern: MemPattern,
+    },
     /// "Save as text…" of run `run`'s Output panel: its kept output lines
     /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
     /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
@@ -219,6 +239,7 @@ impl FridaCommand {
             | FridaCommand::ListClasses { device, .. }
             | FridaCommand::Watch { device, .. }
             | FridaCommand::DexDump { device, .. }
+            | FridaCommand::SearchMemory { device, .. }
             | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
@@ -324,6 +345,9 @@ struct DeviceFrida {
     /// DEX dump runs' lists and their copies on this computer (D6.4):
     /// memory only, gone with their run, the window, the device and quit.
     dumps: inspect::DumpStore,
+    /// Memory searches' hits (D9.4): memory only, gone with their run, the
+    /// window, the device and quit (§8.2).
+    memory: inspect::MemStore,
 }
 
 impl Default for DeviceFrida {
@@ -339,6 +363,7 @@ impl Default for DeviceFrida {
             classes: Vec::new(),
             watch: inspect::WatchStore::default(),
             dumps: inspect::DumpStore::default(),
+            memory: inspect::MemStore::default(),
         }
     }
 }
@@ -468,6 +493,14 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 spawn,
                 also,
             } => inspect::dexdump(&c, &device, package, spawn, also)
+                .await
+                .map(|_| ()),
+            FridaCommand::SearchMemory {
+                device,
+                pid,
+                process,
+                pattern,
+            } => inspect::search_memory(&c, &device, pid, process, pattern)
                 .await
                 .map(|_| ()),
             FridaCommand::SaveOutput {
@@ -1253,6 +1286,7 @@ fn forget_all(core: &SharedCore, device: &str, generation: u64) {
         d.classes.clear();
         d.watch = inspect::WatchStore::default();
         d.dumps = inspect::DumpStore::default();
+        d.memory = inspect::MemStore::default();
     }
 }
 

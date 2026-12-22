@@ -554,6 +554,11 @@ impl FridaTab {
                 r.events = u64::from(rows);
                 self.dumps.dumped(run, &r.package);
             }
+            // The Search memory window pulls the hits (memory only); the
+            // run counts them.
+            RunUpdate::Inspect(InspectUpdate::Memory { hits, .. }) => {
+                r.events = u64::from(hits);
+            }
         }
         self.relist();
     }
@@ -833,6 +838,19 @@ impl FridaTab {
             Err(TOO_MANY)
         } else {
             Ok(())
+        }
+    }
+
+    /// Why a memory search can't start now (the Processes tab's "Search
+    /// memory…"), or `None` when it can; the device kind and the process
+    /// are checked there.
+    pub fn memory_availability(&self) -> Option<&'static str> {
+        if !self.installed() {
+            Some(NOT_DOWNLOADED)
+        } else if self.active_runs() >= MAX_RUNS_PER_DEVICE {
+            Some(TOO_MANY)
+        } else {
+            None
         }
     }
 

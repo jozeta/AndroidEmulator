@@ -85,6 +85,8 @@ const END_APP_CLOSED: &str = "The app closed";
 const END_DEVICE_STOPPED: &str = "The device stopped";
 /// A short run whose script said it was done.
 const END_DONE: &str = "Done";
+/// A run the host ended at its time limit (a memory search's).
+pub(super) const END_TIMED_OUT: &str = "Stopped at its time limit";
 /// How the end text of a run that couldn't start begins (the UI shows
 /// such runs in red).
 pub const COULDNT_START: &str = "Frida couldn't start";
@@ -307,11 +309,14 @@ pub(super) enum Outcome {
     ScriptFailed(String),
     /// A short run's script sent `done`.
     Done,
+    /// The host's time limit of the run passed without its `done`.
+    TimedOut,
 }
 
 impl Outcome {
     fn text(&self) -> String {
         match self {
+            Outcome::TimedOut => END_TIMED_OUT.to_owned(),
             Outcome::User => END_STOPPED.to_owned(),
             Outcome::Hook(text) => (*text).to_owned(),
             Outcome::Gone => END_DEVICE_STOPPED.to_owned(),
@@ -332,6 +337,7 @@ impl Outcome {
                 | Outcome::Failed(_)
                 | Outcome::ScriptFailed(_)
                 | Outcome::Done
+                | Outcome::TimedOut
         )
     }
 }
@@ -528,6 +534,7 @@ pub(super) fn reserve(
                 let gone = d.runs.remove(i);
                 d.watch.remove_run(gone.view.run);
                 d.dumps.remove_run(gone.view.run);
+                d.memory.remove_run(gone.view.run);
             }
             None => break,
         }
@@ -1424,6 +1431,31 @@ impl Pump {
         self.inspect.as_ref().and_then(InspectMode::dump_folder)
     }
 
+    /// The host's time limit of the run, if it has one (a memory search's).
+    pub(super) fn limit(&self) -> Option<Duration> {
+        self.inspect.as_ref().and_then(InspectMode::limit)
+    }
+
+    /// The run's time limit passed: what its handler keeps says so.
+    fn timed_out(&mut self) -> Outcome {
+        if let Some(m) = self.inspect.as_mut() {
+            m.on_timeout();
+        }
+        Outcome::TimedOut
+    }
+
+    /// The run ended: a handler that is still gathering (no `done` came)
+    /// keeps what it has, Partial, and says so.
+    fn end_inspect(&mut self, core: &SharedCore, device: &str, run: RunId) {
+        if let Some(update) = self
+            .inspect
+            .as_mut()
+            .and_then(|m| m.on_end(core, device, run))
+        {
+            emit_update(core, device, run, RunUpdate::Inspect(update));
+        }
+    }
+
     /// An inspection run's pump.
     pub(super) fn inspect(mode: InspectMode) -> Pump {
         let mut pump = Pump::new(None);
@@ -1636,7 +1668,11 @@ impl Pump {
                 self.seen_event = true;
                 // What the script gathered is kept now (a long run's
                 // handler has nothing to keep at its done).
-                if let Some(update) = self.inspect.as_mut().and_then(|m| m.on_done(core, device)) {
+                if let Some(update) = self
+                    .inspect
+                    .as_mut()
+                    .and_then(|m| m.on_done(core, device, run))
+                {
                     emit_update(core, device, run, RunUpdate::Inspect(update));
                 }
                 if self.inspect.as_ref().is_some_and(|m| m.short) {
@@ -1886,7 +1922,7 @@ async fn drain_tail(
 /// and always the local adb child. `pump` reads the lines (a custom script
 /// run's holds its nonce).
 #[allow(clippy::too_many_arguments)]
-async fn run_task(
+pub(super) async fn run_task(
     core: SharedCore,
     device: String,
     run: RunId,
@@ -1898,8 +1934,12 @@ async fn run_task(
 ) {
     let mut tick = tokio::time::interval(BATCH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A run with a time limit (a memory search) ends at it even when its
+    // script never says `done`.
+    let deadline = pump.limit().map(|limit| Instant::now() + limit);
     let outcome = loop {
         tokio::select! {
+            () = until(deadline) => break pump.timed_out(),
             end = &mut stop_rx => break match end {
                 Ok(End::User) => Outcome::User,
                 Ok(End::Hook(text)) => Outcome::Hook(text),
@@ -1930,6 +1970,7 @@ async fn run_task(
         if restart {
             restart_server(&core, &device);
         }
+        pump.end_inspect(&core, &device, run);
         finish(&core, &device, run, outcome.text()).await;
         end_dumps(&core, &device, run, &t, &pump).await;
         return;
@@ -1940,6 +1981,7 @@ async fn run_task(
         drain_tail(&mut pump, &core, &device, run, &mut stream).await;
     }
     stream.kill().await;
+    pump.end_inspect(&core, &device, run);
     finish(&core, &device, run, outcome.text()).await;
     if matches!(outcome, Outcome::Hook(_)) {
         // The hook stopped the device side already; once more, late, in
@@ -1947,6 +1989,14 @@ async fn run_task(
         stop_run_on_device(&t, &device, run).await;
     }
     end_dumps(&core, &device, run, &t, &pump).await;
+}
+
+/// Waits until `deadline`; forever without one.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A DEX dump run's device folder goes with the run (D6.3), once its

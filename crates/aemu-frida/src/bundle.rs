@@ -244,6 +244,8 @@ pub(crate) const INSPECT_CLASSES: JsAsset = js!("inspect/classes.js");
 pub(crate) const INSPECT_WATCH: JsAsset = js!("inspect/watch.js");
 /// Code the app loads at runtime (M7 D6.1–D6.3).
 pub(crate) const INSPECT_DEXDUMP: JsAsset = js!("inspect/dexdump.js");
+/// The process memory search (M7 D9.2, D9.3).
+pub(crate) const INSPECT_MEMORY: JsAsset = js!("inspect/memory.js");
 
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {

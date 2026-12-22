@@ -1057,9 +1057,18 @@ impl DeviceWindow {
             crate::view_state::FridaUpdate::View(view) => st.tools.frida.on_view(view),
             crate::view_state::FridaUpdate::Run(run, update) => {
                 let inspect = matches!(update, aemu_core::RunUpdate::Inspect(_));
+                let memory = matches!(
+                    update,
+                    aemu_core::RunUpdate::Inspect(aemu_core::InspectUpdate::Memory { .. })
+                );
                 st.tools.frida.on_run(run, update);
                 if inspect && let Some(source) = st.tools.inspect.clone() {
                     st.tools.frida.pull_inspect(&self.id, &*source.0);
+                    // A memory search's hits go to its window (memory only).
+                    if memory {
+                        let result = source.0.memory_hits(&self.id, run);
+                        st.tools.memsearch.result_ready(run, result);
+                    }
                 }
             }
         }

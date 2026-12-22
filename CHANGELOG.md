@@ -4,6 +4,17 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Search an app process's memory (Research devices).** The Processes tab's row menu has
+  **Search memory…** for app processes (others say "Only app processes"). Search for text (UTF-8,
+  and UTF-16LE unless unticked), hex bytes with `??`, or "Text, then regex" (a prefix of at least
+  3 bytes is searched on the device; the regex runs on this computer only). Each search asks for
+  consent naming the process and its pid, and runs in exactly that process once the device
+  confirms it is still the same app process. Ranges over 512 MiB, more than 4 GiB, 1 000 hits and
+  60 s are the limits; what they left out is said as "Partial: …", and a search that runs past
+  60 s is stopped. Each hit shows its address, module and offset or "anonymous", the protection
+  and 64 bytes before and 192 after as hex and text; hits that look like secrets stay hidden
+  until **Show secret text**, and **Copy hit** copies a row as shown. Hits are kept in memory only
+  and go with the run, the window and the device's stop.
 - **Loaded code into the workbench (Research devices).** The Frida tab has a **Loaded code**
   section: **Record loaded code** (after a consent each time; it restarts the app by default)
   records every DEX file the app loads at runtime, from a file (`DexClassLoader`, `PathClassLoader`,

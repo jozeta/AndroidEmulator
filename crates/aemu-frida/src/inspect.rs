@@ -14,8 +14,8 @@
 //!   `Debug` shows lengths only.
 
 use crate::bundle::{
-    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_DEXDUMP, INSPECT_PENDING, INSPECT_RUNTIME,
-    INSPECT_WATCH, JsAsset, pack_sources, part_assets, with_runtime,
+    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_DEXDUMP, INSPECT_MEMORY, INSPECT_PENDING,
+    INSPECT_RUNTIME, INSPECT_WATCH, JsAsset, pack_sources, part_assets, with_runtime,
 };
 use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
 use crate::script::{MAX_BUNDLE_BYTES, RunNonce, ScriptError, js_string};
@@ -53,6 +53,22 @@ pub const MAX_DUMPS_PER_RUN: usize = 16;
 pub const MAX_DUMP_BYTES_PER_RUN: u64 = 512 << 20;
 /// Most frames of a dump's stack (D6.2).
 pub const DUMP_STACK_FRAMES: usize = 16;
+/// A memory search skips (and counts) a range larger than this (D9.3).
+pub const MEM_RANGE_MAX: u64 = 512 << 20;
+/// Most bytes one memory search scans in all (D9.3).
+pub const MEM_TOTAL_MAX: u64 = 4 << 30;
+/// Most hits one memory search keeps (D9.3).
+pub const MEM_HITS_MAX: usize = 1_000;
+/// A memory search's time limit (D9.3): its script stops scanning in time
+/// to send its hits within it, and the host ends the run at it.
+pub const MEM_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bytes of a memory hit's excerpt before it (D9.3).
+pub const EXCERPT_BEFORE: usize = 64;
+/// Bytes of a memory hit's excerpt from it on (D9.3).
+pub const EXCERPT_AFTER: usize = 192;
+/// The memory search's own script (`/inspect/memory.js`), for checks of
+/// its text (never of a packed bundle, pre-flight #26).
+pub const MEMORY_SCRIPT: JsAsset = INSPECT_MEMORY;
 /// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
@@ -94,7 +110,8 @@ impl InspectKind {
             InspectKind::Classes => INSPECT_CLASSES,
             InspectKind::Watch => INSPECT_WATCH,
             InspectKind::DexDump => INSPECT_DEXDUMP,
-            InspectKind::Memory | InspectKind::Keystore => INSPECT_PENDING,
+            InspectKind::Memory => INSPECT_MEMORY,
+            InspectKind::Keystore => INSPECT_PENDING,
         }
     }
 }
@@ -580,6 +597,7 @@ mod tests {
             ("inspect/classes.js", crate::bundle::INSPECT_CLASSES.source),
             ("inspect/watch.js", crate::bundle::INSPECT_WATCH.source),
             ("inspect/dexdump.js", crate::bundle::INSPECT_DEXDUMP.source),
+            ("inspect/memory.js", MEMORY_SCRIPT.source),
         ] {
             assert!(!src.contains("console."), "{name}");
             assert!(!src.contains("eval("), "{name}");
@@ -674,6 +692,29 @@ mod tests {
         assert!(main_module(InspectKind::DexDump, &[]).contains("import run from './dexdump.js';"));
         let bundle = inspect_bundle(InspectKind::DexDump, "{}", &[], &n).unwrap();
         assert!(bundle.contains("/inspect/dexdump.js"));
+    }
+
+    #[test]
+    fn memory_kind_runs_memory_js() {
+        // Our asset's text (pre-flight #26): the scan, and no regex.
+        let js = MEMORY_SCRIPT.source;
+        assert!(js.contains("Memory.scanSync(start, span, p.matcher)"));
+        assert!(js.contains("Process.enumerateRanges('r--')"));
+        assert!(!js.contains("RegExp") && !js.contains(".match("));
+        // Every payload stays under adb's cut, paced under the event cap.
+        assert!(js.contains("const PAYLOAD_MAX = 3584;"));
+        assert!(js.contains("const PER_TICK = 15;") && js.contains("const TICK_MS = 100;"));
+        let n = nonce();
+        assert!(main_module(InspectKind::Memory, &[]).contains("import run from './memory.js';"));
+        let bundle = inspect_bundle(InspectKind::Memory, r#"{"patterns":[]}"#, &[], &n).unwrap();
+        assert!(bundle.contains("/inspect/memory.js"));
+        assert_eq!(MEMORY_SCRIPT.path, "/inspect/memory.js");
+        // The caps in seconds and bytes the host shows.
+        assert_eq!(MEM_LIMIT, std::time::Duration::from_secs(60));
+        assert_eq!(MEM_RANGE_MAX, 512 << 20);
+        assert_eq!(MEM_TOTAL_MAX, 4 << 30);
+        assert_eq!(MEM_HITS_MAX, 1_000);
+        assert_eq!((EXCERPT_BEFORE, EXCERPT_AFTER), (64, 192));
     }
 
     struct Rng(u64);

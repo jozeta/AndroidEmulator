@@ -23,6 +23,7 @@ use aemu_sdk::UserError;
 use serde_json::Value;
 
 mod dexdump;
+mod memory;
 mod watch;
 pub use dexdump::{
     DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
@@ -33,6 +34,12 @@ pub(crate) use dexdump::{
     DumpStore, HOST_DIR_PREFIX as DUMP_HOST_PREFIX, dexdump, dump_meta, dumps,
     run_ended as dump_run_ended, sweep_device as sweep_dumps,
 };
+pub use memory::{
+    EXCERPT_AFTER, EXCERPT_BEFORE, MAX_REGEX_BYTES, MEM_HITS_MAX, MEM_LIMIT, MEM_RANGE_MAX,
+    MEM_TOTAL_MAX, MIN_PREFIX_BYTES, MemHit, MemPattern, MemorySearch, REGEX_SIZE_LIMIT,
+    is_app_process, uid_of_user,
+};
+pub(crate) use memory::{MemStore, memory_hits, search_memory};
 pub use watch::{
     MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
@@ -93,6 +100,13 @@ pub enum InspectUpdate {
         /// Something was refused or lost: the list says "Partial: …".
         partial: bool,
     },
+    /// A memory search's result is kept (at its end): pull it with
+    /// `CoreHandle::memory_hits`. Counts only.
+    Memory {
+        hits: u32,
+        /// The result says "Partial: …".
+        partial: bool,
+    },
 }
 
 impl std::fmt::Debug for InspectUpdate {
@@ -117,6 +131,11 @@ impl std::fmt::Debug for InspectUpdate {
                 .debug_struct("Dumped")
                 .field("rows", rows)
                 .field("pulling", pulling)
+                .field("partial", partial)
+                .finish(),
+            InspectUpdate::Memory { hits, partial } => f
+                .debug_struct("Memory")
+                .field("hits", hits)
                 .field("partial", partial)
                 .finish(),
         }
@@ -834,6 +853,8 @@ pub(super) enum Handler {
     Watch(Box<watch::WatchCollector>),
     /// A DEX dump run's dumps (D6.1).
     DexDump(Box<dexdump::DumpCollector>),
+    /// A memory search's hits (D9.3).
+    Memory(Box<memory::MemCollector>),
 }
 
 /// How a Watch, DEX dump or Inspect run's output is read: with its nonce,
@@ -844,6 +865,9 @@ pub(super) struct InspectMode {
     pub(super) kind: InspectKind,
     /// The run ends after its script's `done`.
     pub(super) short: bool,
+    /// The host ends the run at this time limit if it is still going (a
+    /// memory search's [`MEM_LIMIT`]).
+    limit: Option<std::time::Duration>,
     handler: Handler,
 }
 
@@ -861,8 +885,32 @@ impl InspectMode {
             nonce,
             kind: inspect,
             short: kind.is_short(),
+            limit: matches!(kind, RunKind::Inspect(Inspect::Memory)).then_some(MEM_LIMIT),
             handler: Handler::None,
         })
+    }
+
+    /// The host's time limit of the run, if it has one.
+    pub(super) fn limit(&self) -> Option<std::time::Duration> {
+        self.limit
+    }
+
+    /// This mode with the time limit `limit` (tests).
+    #[cfg(test)]
+    pub(super) fn with_limit(mut self, limit: std::time::Duration) -> InspectMode {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// A memory search with `nonce`, its hits gathered by `collector`.
+    pub(super) fn memory_search(nonce: RunNonce, collector: memory::MemCollector) -> InspectMode {
+        InspectMode {
+            nonce,
+            kind: InspectKind::Memory,
+            short: true,
+            limit: Some(MEM_LIMIT),
+            handler: Handler::Memory(Box::new(collector)),
+        }
     }
 
     /// This mode with `handler`, if it is the handler of its kind (or
@@ -873,6 +921,7 @@ impl InspectMode {
             Handler::Classes(_) => self.kind == InspectKind::Classes,
             Handler::Watch(_) => self.kind == InspectKind::Watch,
             Handler::DexDump(_) => self.kind == InspectKind::DexDump,
+            Handler::Memory(_) => self.kind == InspectKind::Memory,
         };
         fits.then(|| {
             self.handler = handler;
@@ -926,6 +975,10 @@ impl InspectMode {
                 d.payload(value);
                 None
             }
+            Handler::Memory(m) => {
+                m.payload(value);
+                None
+            }
             Handler::None => None,
         }
     }
@@ -936,6 +989,7 @@ impl InspectMode {
             Handler::Classes(c) => c.lost(n),
             Handler::Watch(w) => w.lost(n),
             Handler::DexDump(d) => d.lost(n),
+            Handler::Memory(m) => m.lost(n),
             Handler::None => {}
         }
     }
@@ -952,7 +1006,7 @@ impl InspectMode {
         match &mut self.handler {
             Handler::Watch(w) => watch::store_batch(core, device, run, w.take()),
             Handler::DexDump(d) => dexdump::store_batch(core, device, run, d),
-            Handler::Classes(_) | Handler::None => None,
+            Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
         }
     }
 
@@ -962,7 +1016,7 @@ impl InspectMode {
         match &self.handler {
             Handler::Watch(w) => Some(w.calls()),
             Handler::DexDump(d) => Some(d.dumps()),
-            Handler::Classes(_) | Handler::None => None,
+            Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
         }
     }
 
@@ -973,19 +1027,57 @@ impl InspectMode {
                 let (package, dir) = d.device_folder();
                 Some((package.to_owned(), dir.to_owned()))
             }
-            Handler::Watch(_) | Handler::Classes(_) | Handler::None => None,
+            Handler::Watch(_) | Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
         }
     }
 
-    /// The script said it is done: what it gathered is kept on `device`.
-    pub(super) fn on_done(&mut self, core: &SharedCore, device: &str) -> Option<InspectUpdate> {
+    /// The script said it is done: what it gathered is kept on `device`
+    /// (a memory search's as run `run`'s).
+    pub(super) fn on_done(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+    ) -> Option<InspectUpdate> {
         match &mut self.handler {
-            Handler::Classes(_) => match std::mem::replace(&mut self.handler, Handler::None) {
-                Handler::Classes(c) => store_listing(core, device, *c),
-                Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
-            },
+            Handler::Classes(_) | Handler::Memory(_) => {
+                match std::mem::replace(&mut self.handler, Handler::None) {
+                    Handler::Classes(c) => store_listing(core, device, *c),
+                    Handler::Memory(m) => {
+                        memory::store_result(core, device, run, m.finish(memory::Ending::Done))
+                    }
+                    Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
+                }
+            }
             // A long run keeps going after a `done`.
             Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
+        }
+    }
+
+    /// The host's time limit ended the run: a memory search's result says
+    /// so, whatever still arrives after.
+    pub(super) fn on_timeout(&mut self) {
+        if let Handler::Memory(m) = &mut self.handler {
+            m.timed_out();
+        }
+    }
+
+    /// The run ended without its `done` (stopped, the app closed, the time
+    /// limit): a memory search keeps what came, Partial.
+    pub(super) fn on_end(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+    ) -> Option<InspectUpdate> {
+        match std::mem::replace(&mut self.handler, Handler::None) {
+            Handler::Memory(m) => {
+                memory::store_result(core, device, run, m.finish(memory::Ending::Early))
+            }
+            other => {
+                self.handler = other;
+                None
+            }
         }
     }
 }
