@@ -39,8 +39,8 @@ use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
     Command, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
-    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, java_method_hook,
-    native_export_hook, split_entry_key,
+    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, framework_note,
+    java_method_hook, native_export_hook, split_entry_key,
 };
 use code::{CodeAction, CodePane};
 use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, Ui, ViewportId};
@@ -805,6 +805,10 @@ impl WorkbenchWindow {
                 s.dex_files, s.classes, s.methods, s.libs, s.jni_exports, s.likely_secrets
             ),
         );
+        // Our fixed wording; a Hermes version is only a number from the file.
+        for f in &s.frameworks {
+            small_note(ui, &framework_note(f));
+        }
         if !s.not_loaded.is_empty() {
             ui.colored_label(
                 palette_of(ui).warn_text,
@@ -1411,10 +1415,25 @@ mod tests {
                 jni_exports: 3,
                 likely_secrets: 4,
                 not_loaded: vec!["base.apk!/assets/hidden\u{202e}.dex".into()],
+                frameworks: vec![
+                    aemu_core::Framework::Flutter,
+                    aemu_core::Framework::ReactNativeHermes { version: 96 },
+                ],
             }),
             &mut out,
         );
         let shown = draw(&set, 0);
+        for f in [
+            aemu_core::Framework::Flutter,
+            aemu_core::Framework::ReactNativeHermes { version: 96 },
+        ] {
+            let note = aemu_core::framework_note(&f);
+            assert!(shown.iter().any(|t| t.contains(&note)), "{note}: {shown:?}");
+        }
+        assert!(
+            shown.iter().any(|t| t.contains("Hermes bytecode v96")),
+            "{shown:?}"
+        );
         assert!(
             shown.iter().any(|t| t.contains("not loaded by Android")),
             "{shown:?}"

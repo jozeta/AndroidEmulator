@@ -26,7 +26,10 @@ use super::code::{
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate};
 use crate::state::{SharedCore, uerr};
-use aemu_apk::{CodeEntry, CodeKind, MAX_STR_KEY_TEXT, XrefTarget, build_code_index};
+use aemu_apk::{
+    CodeEntry, CodeKind, Framework, MAX_STR_KEY_TEXT, XrefTarget, build_code_index,
+    detect_frameworks_in,
+};
 use aemu_sdk::UserError;
 use regex::{Regex, RegexBuilder};
 use std::fmt;
@@ -190,6 +193,9 @@ pub struct WorkbenchSummary {
     /// past a gap in `classesN.dex`), as plain `<apk>!/<name>` places.
     /// Searchable and openable, but not in the class list.
     pub not_loaded: Vec<String>,
+    /// The frameworks the session's APKs, taken together, were built with
+    /// (F3); `framework_note` gives each one's note.
+    pub frameworks: Vec<Framework>,
 }
 
 impl fmt::Debug for WorkbenchSummary {
@@ -202,6 +208,7 @@ impl fmt::Debug for WorkbenchSummary {
             .field("jni_exports", &self.jni_exports)
             .field("likely_secrets", &self.likely_secrets)
             .field("not_loaded", &self.not_loaded.len())
+            .field("frameworks", &self.frameworks)
             .finish()
     }
 }
@@ -644,6 +651,17 @@ pub(super) async fn summary(
         .filter_map(|l| l.info.as_ref().ok())
         .map(|info| info.exports().filter(|s| s.jni.is_some()).count())
         .sum::<usize>();
+    // Each copy was opened when the session was built; one that no longer
+    // opens adds no evidence.
+    let frameworks = on_session(s, |s| {
+        let apks: Vec<aemu_apk::Apk> = s
+            .apk_files()
+            .iter()
+            .filter_map(|(_, path)| aemu_apk::open_apk(path).ok())
+            .collect();
+        Ok(detect_frameworks_in(&apks))
+    })
+    .await?;
     Ok(WorkbenchUpdate::Summary(WorkbenchSummary {
         // As Android loads them (the search index also reads
         // `classesN.dex` past a gap, so its own counts aren't used).
@@ -654,6 +672,7 @@ pub(super) async fn summary(
         jni_exports: u32::try_from(jni).unwrap_or(u32::MAX),
         likely_secrets: index.likely_secrets,
         not_loaded: s.unloaded_dex_places().iter().map(|p| plain(p)).collect(),
+        frameworks,
     }))
 }
 

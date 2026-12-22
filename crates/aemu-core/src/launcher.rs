@@ -899,6 +899,7 @@ mod tests {
                 complete: true,
             },
             notes: vec![],
+            frameworks: vec![],
             package: PackageFacts {
                 size: 1,
                 sha256: "ab".repeat(32),

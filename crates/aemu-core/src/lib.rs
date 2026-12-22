@@ -69,8 +69,8 @@ pub use aemu_adb::{
 pub use aemu_apk::{
     Apk, ApkEntry, ApkError, AppFlags, AppReport, AttrValue, ClassifiedPermission, Component,
     ComponentKind, DefinedPermission, DomainConfig, DomainRules, EffectiveDomain, EffectiveNsc,
-    EffectiveRules, Exported, ExportedComponent, FLAG_PRIVILEGED, MAX_ACTIONS, MAX_APK_BYTES,
-    MAX_ARSC_BYTES, MAX_ATTRS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_DEPTH,
+    EffectiveRules, Exported, ExportedComponent, FLAG_PRIVILEGED, Framework, MAX_ACTIONS,
+    MAX_APK_BYTES, MAX_ARSC_BYTES, MAX_ATTRS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_DEPTH,
     MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_EFFECTIVE_DOMAINS, MAX_ELEMENT_TEXT,
     MAX_ELEMENTS, MAX_HOST_LEN, MAX_INTENT_FILTERS, MAX_MANIFEST_BYTES, MAX_MANIFEST_TEXT,
     MAX_NOTES, MAX_NSC_CANDIDATES, MAX_PATH_PERMISSIONS, MAX_SPLITS, MAX_STRING_CHARS, MAX_STRINGS,
@@ -80,8 +80,8 @@ pub use aemu_apk::{
     NOTE_ORDER, NOTE_READS_OPEN, NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, NOTE_WRITES_OPEN,
     NetworkSecurityConfig, Note, NoteLevel, PackageFacts, PathPermission, PermissionClass, PinSet,
     Protection, ProtectionBase, ResourceTable, SigningSchemes, UsesPermission, XmlAttr, XmlElement,
-    analyze_apks, classify, classify_permissions, manifest_from_xml, open_apk, package_facts,
-    parse_arsc, parse_axml, parse_nsc, platform_protection, render_xml,
+    analyze_apks, classify, classify_permissions, framework_note, manifest_from_xml, open_apk,
+    package_facts, parse_arsc, parse_axml, parse_nsc, platform_protection, render_xml,
 };
 /// The intent-filter model the launcher's "Open link…" is prefilled from.
 pub use aemu_apk::{

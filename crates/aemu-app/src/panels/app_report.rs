@@ -1713,6 +1713,7 @@ pub(crate) mod tests {
                 level: NoteLevel::Warn,
                 text: "Debuggable".into(),
             }],
+            frameworks: vec![],
             package: facts(),
             splits: vec![],
             manifest_text: "<manifest/>".into(),
@@ -1875,6 +1876,8 @@ pub(crate) mod tests {
             jni_exports: 5,
             likely_secrets: 4,
             not_loaded: vec!["base.apk!/assets/\u{202e}x.dex".into()],
+            // Shown once, in the report's notes above, not here again.
+            frameworks: vec![aemu_core::Framework::Cordova],
         };
         let cmds = view
             .workbench_update(id, ask, WorkbenchUpdate::Summary(summary))
@@ -1896,6 +1899,7 @@ pub(crate) mod tests {
             assert!(shown.contains(part), "{part}: {shown}");
         }
         assert!(!shown.contains('\u{202e}'), "{shown:?}");
+        assert!(!shown.contains("Cordova:"), "{shown:?}");
         assert!(more.is_empty(), "{more:?}");
         // Nothing is left to close.
         assert_eq!(view.abandon(), Leftover::default());

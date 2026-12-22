@@ -4,6 +4,12 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Framework detection.** App analysis and the workbench's summary name the framework an app was
+  built with (Flutter, React Native with Hermes bytecode and its version or plain JS, Xamarin /
+  .NET MAUI, Unity IL2CPP or Mono, Cordova, Capacitor), each with a short note on where its logic
+  lives. Found from entry names and the first 16 bytes of the React Native bundle only, across the
+  base APK and its splits.
+
 ## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
 
 The tools still missing to solve an app-security exercise such as Allsafe with this app alone, and

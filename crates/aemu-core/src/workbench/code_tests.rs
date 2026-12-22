@@ -924,6 +924,36 @@ async fn summary_counts() {
     assert_eq!(sum.likely_secrets, 1);
 }
 
+#[tokio::test]
+async fn report_and_summary_carry_frameworks() {
+    use aemu_apk::testxml::{TestEl, axml, s};
+    let env = env();
+    let mut hermes = aemu_apk::HERMES_MAGIC.to_le_bytes().to_vec();
+    hermes.extend_from_slice(&96u32.to_le_bytes());
+    let manifest = axml(&TestEl::new("manifest").attr("package", s("com.example.app")));
+    let apk = zip_bytes(&[
+        ("AndroidManifest.xml", &manifest),
+        ("classes.dex", &main_dex(&[])),
+        ("lib/arm64-v8a/libflutter.so", &lib_so()),
+        ("lib/arm64-v8a/libapp.so", &lib_so()),
+        ("assets/index.android.bundle", &hermes),
+    ]);
+    let want = vec![
+        aemu_apk::Framework::Flutter,
+        aemu_apk::Framework::ReactNativeHermes { version: 96 },
+    ];
+    let (id, _) = open(&env, &apk, 1).await;
+    let sum = summary_of(&env, id, 2).await;
+    assert_eq!(sum.frameworks, want);
+    let path = write_file(env.dir.path(), "report.apk", &apk);
+    let report = aemu_apk::analyze_apks(&path, &[]).unwrap();
+    assert_eq!(report.frameworks, want);
+    for f in &want {
+        let note = aemu_apk::framework_note(f);
+        assert!(report.notes.iter().any(|n| n.text == note), "{note}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn busy_build_answers_busy() {
     let env = env();

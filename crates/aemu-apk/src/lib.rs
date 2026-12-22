@@ -20,6 +20,7 @@ mod codeindex;
 mod dex;
 mod disasm;
 mod elf;
+mod frameworks;
 mod manifest;
 mod native;
 mod nsc;
@@ -77,6 +78,10 @@ pub use elf::{
     MAX_NATIVE_STRING_BYTES, MAX_NATIVE_STRING_LEN, MAX_NATIVE_STRINGS, MAX_NEEDED, MAX_SECTIONS,
     MAX_SO_BYTES, MAX_SYMBOL_NAME, MAX_SYMBOLS, NativeStrings, PltSlot, Section, Segment, SymKind,
     Symbol, SymbolSource, decode_jni, native_strings, parse_elf,
+};
+pub use frameworks::{
+    FRAMEWORK_HEAD_BYTES, Framework, HERMES_MAGIC, detect_frameworks, detect_frameworks_in,
+    framework_note,
 };
 pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,

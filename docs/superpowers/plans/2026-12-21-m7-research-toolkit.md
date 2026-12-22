@@ -409,6 +409,7 @@ git commit -m "Add typed simulation RPCs and console network commands with fakes
   - `WorkbenchSummary.frameworks: Vec<Framework>`.
 
 - [ ] **Step 1 (probe):** Read `include/hermes/BCGen/HBC/BytecodeFileFormat.h` in facebook/hermes (MIT) and confirm two facts: the magic is `0x1F1903C103BC1FC6` (u64 LE), and the version is a u32 LE at offset 8. Record the file's commit and the date under this task. If either differs, use the header's values (the spec says the builder checks).
+  - **Probe result (2026-12-22):** confirmed. The header at facebook/hermes commit `b2c1d76337585e8194850f95b24bbca37065d9e4` (its last change, 2026-10-23; `main` was at `30a3e65a`) states `const static uint64_t MAGIC = 0x1F1903C103BC1FC6;` and `struct BytecodeFileHeader { uint64_t magic; uint32_t version; … }` (packed), so the version is the u32 at offset 8, little-endian as the files are written.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::apk::quoted;
+use crate::frameworks::{Evidence, Framework, framework_note};
 use crate::manifest::{Component, ComponentKind, Manifest, NOTE_NSC_INCOMPLETE};
 use crate::permissions::{
     ClassifiedPermission, PermissionClass, classify, classify_permissions, guards,
@@ -157,8 +158,12 @@ pub struct AppReport {
     /// The verdict over every candidate file. Everything that judges trust,
     /// cleartext or pins (the Apps tab, TLS rejection reasons) uses this.
     pub nsc_effective: EffectiveNsc,
-    /// Warnings first, then information, then the manifest's own notes.
+    /// Warnings first, then information (each framework's note first),
+    /// then the manifest's own notes.
     pub notes: Vec<Note>,
+    /// The frameworks the app was built with, from the base and its
+    /// splits together (F3).
+    pub frameworks: Vec<Framework>,
     pub package: PackageFacts,
     pub splits: Vec<PackageFacts>,
     pub manifest_text: String,
@@ -708,9 +713,10 @@ type SplitRead = (PackageFacts, Result<XmlElement, ApkError>, bool);
 /// most permissive).
 pub const NOTE_SPLIT_RESOURCES: &str = "This app has configuration splits with their own resources; values that depend on them were not checked.";
 
-fn read_split(path: &Path) -> Result<SplitRead, ApkError> {
+fn read_split(path: &Path, evidence: &mut Evidence) -> Result<SplitRead, ApkError> {
     let mut apk = open_apk(path)?;
     let facts = package_facts(&apk, path)?;
+    evidence.add(&apk);
     let has_resources = apk.entries().iter().any(|e| e.name == "resources.arsc");
     let root = apk
         .read_entry("AndroidManifest.xml", MAX_MANIFEST_BYTES)
@@ -735,6 +741,8 @@ pub fn analyze_apks(base: &Path, splits: &[PathBuf]) -> Result<AppReport, ApkErr
 fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport, ApkError> {
     let mut apk = open_apk(base)?;
     let package = package_facts(&apk, base)?;
+    let mut evidence = Evidence::default();
+    evidence.add(&apk);
     let root = parse_axml(&apk.read_entry("AndroidManifest.xml", MAX_MANIFEST_BYTES)?)?;
     let mut extra = Vec::new();
     let res = match apk
@@ -768,7 +776,7 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let name = quoted(&name);
-        match read_split(path) {
+        match read_split(path, &mut evidence) {
             Ok((facts, root, has_resources)) => {
                 split_facts.push(facts);
                 split_resources |= has_resources;
@@ -843,12 +851,21 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
         extra,
     );
     drop(load);
+    let frameworks = evidence.frameworks();
+    let mut notes = a.notes;
+    // Information, so right after the last warning.
+    let at = notes
+        .iter()
+        .rposition(|n| n.level == NoteLevel::Warn)
+        .map_or(0, |i| i + 1);
+    notes.splice(at..at, frameworks.iter().map(|f| info(framework_note(f))));
     Ok(AppReport {
         permissions: a.permissions,
         exported: a.exported,
         nsc,
         nsc_effective: a.nsc_effective,
-        notes: a.notes,
+        notes,
+        frameworks,
         package,
         splits: split_facts,
         manifest_text,
@@ -1806,6 +1823,55 @@ mod tests {
             "{t:?}"
         );
         assert_eq!(r.notes[0].text, NOTE_INCOMPLETE);
+    }
+
+    #[test]
+    fn report_carries_framework_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write(
+            dir.path(),
+            "base.apk",
+            &[
+                ("AndroidManifest.xml", axml(&app_manifest())),
+                ("assets/www/cordova.js", b"".to_vec()),
+            ],
+        );
+        // Flutter's libraries sit in the ABI split.
+        let config = write(
+            dir.path(),
+            "split_config.arm64_v8a.apk",
+            &[
+                (
+                    "AndroidManifest.xml",
+                    axml(
+                        &TestEl::new("manifest")
+                            .attr("package", s("com.example.app"))
+                            .attr("split", s("config.arm64_v8a"))
+                            .child(TestEl::new("application")),
+                    ),
+                ),
+                ("lib/arm64-v8a/libflutter.so", b"".to_vec()),
+                ("lib/arm64-v8a/libapp.so", b"".to_vec()),
+            ],
+        );
+        let r = analyze_apks(&base, std::slice::from_ref(&config)).unwrap();
+        assert_eq!(r.frameworks, vec![Framework::Flutter, Framework::Cordova]);
+        let notes: Vec<&Note> = r
+            .notes
+            .iter()
+            .filter(|n| r.frameworks.iter().any(|f| n.text == framework_note(f)))
+            .collect();
+        assert_eq!(notes.len(), 2, "{:?}", texts(&r.notes));
+        assert!(notes.iter().all(|n| n.level == NoteLevel::Info));
+        // Information after every warning.
+        let first_info = r.notes.iter().position(|n| n.level == NoteLevel::Info);
+        let last_warn = r.notes.iter().rposition(|n| n.level == NoteLevel::Warn);
+        if let (Some(i), Some(w)) = (first_info, last_warn) {
+            assert!(w < i, "{:?}", texts(&r.notes));
+        }
+        // Without the split, Flutter isn't there.
+        let r = analyze_apks(&base, &[]).unwrap();
+        assert_eq!(r.frameworks, vec![Framework::Cordova]);
     }
 
     #[test]
