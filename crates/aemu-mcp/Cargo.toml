@@ -1,0 +1,27 @@
+[package]
+name = "aemu-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The AI connection's transport (F20): MCP over HTTP on 127.0.0.1 only.
+# UI-free, holds no app state and depends on none of our crates (plan
+# call 13): the tools come from an `McpHandler` the core implements.
+[dependencies]
+aws-lc-rs = { workspace = true }
+hex = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

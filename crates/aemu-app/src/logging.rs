@@ -31,7 +31,7 @@ pub use redact::{Locked, RedactingMakeWriter};
 /// Older log files kept next to the current one.
 const KEEP_OLD: u32 = 4;
 /// The app's crates, logged from INFO.
-const OWN_CRATES: [&str; 12] = [
+const OWN_CRATES: [&str; 13] = [
     "aemu_app",
     "aemu_core",
     "aemu_sdk",
@@ -44,6 +44,7 @@ const OWN_CRATES: [&str; 12] = [
     "aemu_certs",
     "aemu_proxy",
     "aemu_capture",
+    "aemu_mcp",
 ];
 
 fn log_file(dir: &Path, n: u32) -> PathBuf {
@@ -113,6 +114,14 @@ mod tests {
 
     fn read(p: PathBuf) -> String {
         std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn own_crates_lists_aemu_mcp() {
+        // The AI connection's refusals (by class) are INFO lines: they reach
+        // the log only when the crate is one of ours (pre-flight #15).
+        assert!(OWN_CRATES.contains(&"aemu_mcp"));
+        assert!(targets().would_enable("aemu_mcp::http", &tracing::Level::INFO));
     }
 
     #[test]

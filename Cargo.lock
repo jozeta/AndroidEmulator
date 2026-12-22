@@ -309,6 +309,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aemu-mcp"
+version = "1.4.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "aemu-platform"
 version = "1.4.0"
 dependencies = [

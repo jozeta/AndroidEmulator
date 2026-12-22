@@ -1329,6 +1329,21 @@ mod tests {
         ws.sort();
         assert!(ws.len() >= 8, "{ws:?}");
         files.extend(ws);
+        // MCP (§8.1, D20.7): the transport crate and, once T39 adds it,
+        // the core's tools. The transport's files are scanned whole up to
+        // a test module where they have one.
+        let mut mcp: Vec<_> = std::fs::read_dir(core_src.join("../../aemu-mcp/src"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .collect();
+        mcp.sort();
+        assert!(mcp.len() >= 5, "{mcp:?}");
+        let tools = core_src.join("mcp_tools.rs");
+        if tools.exists() {
+            files.push(tools);
+        }
+        let banned = ["WatchValue", "WatchCall", "WatchOutcome", "watch_calls"];
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
             let scanned = before_test_module(&text)
@@ -1338,7 +1353,19 @@ mod tests {
                 "{} is too short to scan",
                 file.display()
             );
-            for banned in ["WatchValue", "WatchCall", "WatchOutcome", "watch_calls"] {
+            for banned in banned {
+                assert!(
+                    !scanned.contains(banned),
+                    "{} names {banned}",
+                    file.display()
+                );
+            }
+        }
+        for file in mcp {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let scanned = before_test_module(&text).unwrap_or(&text);
+            assert!(scanned.len() > 1000, "{} is too short", file.display());
+            for banned in banned {
                 assert!(
                     !scanned.contains(banned),
                     "{} names {banned}",
