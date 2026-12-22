@@ -46,18 +46,30 @@ const MACHINES = { 'arm64-v8a': 183, 'x86_64': 62 };
 // Matches counted per pattern (several already mean "not recognised").
 const MAX_HITS = 16;
 const CANT_WAIT = "Can't wait for libflutter.so to load";
+const CANT_READ = "Couldn't read libflutter.so; nothing was changed";
 
 const ABI = ABIS[Process.arch];
 const report = hookReport();
 let done = false;
 let observer = null;
 let dlopenHook = null;
+let reported = false;
 
-// Kept referenced for the script's life: the replacement's code.
-const verifyOk = new NativeCallback(() => {
-  hit('libflutter.so ssl_verify_peer_cert');
-  return SSL_VERIFY_OK;
-}, 'int', ['pointer']);
+// The replacement's code (null when it can't be made: then nothing is
+// replaced).
+function makeVerifyOk () {
+  try {
+    return new NativeCallback(() => {
+      hit('libflutter.so ssl_verify_peer_cert');
+      return SSL_VERIFY_OK;
+    }, 'int', ['pointer']);
+  } catch (e) {
+    return null;
+  }
+}
+
+// Kept referenced for the script's life.
+const verifyOk = makeVerifyOk();
 
 // Whether the loaded library is a 64-bit ELF file for the app's ABI.
 function abiMatches (module) {
@@ -75,21 +87,27 @@ function abiMatches (module) {
   }
 }
 
-// The library's executable ranges (an empty list when they can't be read).
+// The library's executable ranges (null when they can't be read).
 function codeRanges (module) {
   try {
     return module.enumerateRanges('r-x');
   } catch (e) {
-    return [];
+    return null;
   }
 }
 
 // Every distinct address where one of this ABI's patterns matches, with the
-// pattern that matched it.
+// pattern that matched it, and whether any range couldn't be read (then
+// the hits are incomplete: a look-alike may be the only one seen, so
+// nothing is replaced).
 function scan (module) {
   const hits = [];
   const seen = new Set();
   const ranges = codeRanges(module);
+  if (ranges === null) {
+    return { hits, failed: true };
+  }
+  let failed = false;
   for (const p of PATTERNS.filter((p) => p.abi === ABI)) {
     let count = 0;
     for (const range of ranges) {
@@ -97,7 +115,8 @@ function scan (module) {
       try {
         found = Memory.scanSync(range.base, range.size, p.hex);
       } catch (e) {
-        found = [];
+        failed = true;
+        break;
       }
       for (const m of found) {
         const key = m.address.toString();
@@ -115,19 +134,23 @@ function scan (module) {
       }
     }
   }
-  return hits;
+  return { hits, failed };
 }
 
 // What the scan means: the one function to replace, or the report's
-// reason for changing nothing.
-function outcome (hits) {
-  if (hits.length === 0) {
+// reason for changing nothing (a range that couldn't be read first: one
+// hit elsewhere may be a look-alike).
+function outcome (found) {
+  if (found.failed) {
+    return { missing: CANT_READ };
+  }
+  if (found.hits.length === 0) {
     return { missing: NOT_SUPPORTED };
   }
-  if (hits.length > 1) {
-    return { missing: NOT_RECOGNISED.replace('{n}', String(hits.length)) };
+  if (found.hits.length > 1) {
+    return { missing: NOT_RECOGNISED.replace('{n}', String(found.hits.length)) };
   }
-  return { hit: hits[0] };
+  return { hit: found.hits[0] };
 }
 
 // Whether the bytes at `target` still match `hex` (`??` matches any byte).
@@ -146,6 +169,10 @@ function bytesMatch (target, hex) {
 }
 
 function patch (module) {
+  if (verifyOk === null) {
+    report.notPlaced.push(CANT_READ);
+    return;
+  }
   if (!abiMatches(module)) {
     report.notPlaced.push(NOT_SUPPORTED);
     return;
@@ -176,11 +203,15 @@ function stopWaiting () {
   observer = null;
   dlopenHook = null;
   setTimeout(() => {
-    if (o !== null) {
-      o.detach();
-    }
-    if (d !== null) {
-      d.detach();
+    try {
+      if (o !== null) {
+        o.detach();
+      }
+      if (d !== null) {
+        d.detach();
+      }
+    } catch (e) {
+      // Already gone with the script.
     }
   }, 0);
 }
@@ -197,36 +228,51 @@ function loaded (module) {
 
 // The part's one report.
 function sendHooks () {
+  if (reported) {
+    return;
+  }
+  reported = true;
   sendReport({ kind: 'hooks', part: 'flutter', hooked: report.placed, missing: report.notPlaced });
 }
 
-const already = Process.findModuleByName(LIB);
-if (already !== null) {
-  loaded(already);
-} else if (typeof Process.attachModuleObserver === 'function') {
-  observer = Process.attachModuleObserver({
-    onAdded (module) {
-      if (module.name === LIB) {
-        loaded(module);
+// Waits for the library (each step in a try: a throw here says it can't
+// wait, and never ends the other bypass parts).
+function wait () {
+  try {
+    const already = Process.findModuleByName(LIB);
+    if (already !== null) {
+      loaded(already);
+    } else if (typeof Process.attachModuleObserver === 'function') {
+      observer = Process.attachModuleObserver({
+        onAdded (module) {
+          if (module.name === LIB) {
+            loaded(module);
+          }
+        }
+      });
+      if (done) {
+        stopWaiting();
+      }
+    } else {
+      const dlopen = Module.findGlobalExportByName('android_dlopen_ext');
+      if (dlopen === null) {
+        report.notPlaced.push(CANT_WAIT);
+        sendHooks();
+      } else {
+        dlopenHook = Interceptor.attach(dlopen, {
+          onLeave () {
+            const module = Process.findModuleByName(LIB);
+            if (module !== null) {
+              loaded(module);
+            }
+          }
+        });
       }
     }
-  });
-  if (done) {
-    stopWaiting();
-  }
-} else {
-  const dlopen = Module.findGlobalExportByName('android_dlopen_ext');
-  if (dlopen === null) {
+  } catch (e) {
     report.notPlaced.push(CANT_WAIT);
     sendHooks();
-  } else {
-    dlopenHook = Interceptor.attach(dlopen, {
-      onLeave () {
-        const module = Process.findModuleByName(LIB);
-        if (module !== null) {
-          loaded(module);
-        }
-      }
-    });
   }
 }
+
+wait();

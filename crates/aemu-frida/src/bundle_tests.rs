@@ -2240,7 +2240,7 @@ fn flutter_js_waits_with_module_observer_and_uses_interceptor_replace() {
     assert!(code.contains("const LIB = 'libflutter.so';"));
     assert!(code.contains("Process.findModuleByName(LIB)"));
     assert!(code.contains("Process.attachModuleObserver({"));
-    assert!(code.contains("onAdded (module) {\n      if (module.name === LIB) {"));
+    assert!(code.contains("onAdded (module) {\n          if (module.name === LIB) {"));
     assert!(code.contains("Module.findGlobalExportByName('android_dlopen_ext')"));
     // The ABI: the process's, and the library's own ELF header.
     assert!(code.contains("const ABI = ABIS[Process.arch];"));
@@ -2254,7 +2254,7 @@ fn flutter_js_waits_with_module_observer_and_uses_interceptor_replace() {
     // function that answers ssl_verify_ok.
     assert!(code.contains("const SSL_VERIFY_OK = 0;"));
     assert!(code.contains("new NativeCallback(() => {"));
-    assert!(code.contains("return SSL_VERIFY_OK;\n}, 'int', ['pointer']);"));
+    assert!(code.contains("return SSL_VERIFY_OK;\n    }, 'int', ['pointer']);"));
     assert_eq!(code.matches("Interceptor.replace(").count(), 1);
     // The only attach is the fallback wait on android_dlopen_ext.
     assert_eq!(code.matches("Interceptor.attach(").count(), 1);
@@ -2282,6 +2282,45 @@ fn flutter_js_waits_with_module_observer_and_uses_interceptor_replace() {
     assert!(!imported.contains(&"frida-java-bridge".to_owned()));
 }
 
+/// Final review item 3: a range whose scan throws is never taken for "no
+/// match" (another range's look-alike would be patched); nothing is
+/// replaced and the reason is said. Each throwing setup step (the
+/// replacement's callback, the observer, the dlopen wait) is in a `try`,
+/// so one throw never ends the other bypass parts.
+#[test]
+fn flutter_scan_failure_refuses_and_setup_is_guarded() {
+    let code = strip_comments(FLUTTER.source);
+    assert!(code.contains("const CANT_READ = \"Couldn't read libflutter.so; nothing was changed\";"));
+    let scan = js_function(&code, "scan");
+    assert!(
+        scan.contains("} catch (e) {\n        failed = true;\n        break;"),
+        "{scan}"
+    );
+    assert!(scan.contains("return { hits, failed };"), "{scan}");
+    let ranges = js_function(&code, "codeRanges");
+    assert!(ranges.contains("return null;"), "{ranges}");
+    let outcome = js_function(&code, "outcome");
+    let failed = outcome.find("if (found.failed) {\n    return { missing: CANT_READ };");
+    let none = outcome.find("if (found.hits.length === 0) {");
+    assert!(failed.is_some() && none.is_some() && failed < none, "{outcome}");
+    // The callback is made in a try; without it nothing is replaced.
+    let make = js_function(&code, "makeVerifyOk");
+    assert!(make.contains("try {\n    return new NativeCallback(() => {"), "{make}");
+    assert!(make.contains("} catch (e) {\n    return null;"), "{make}");
+    let patch = js_function(&code, "patch");
+    assert!(
+        patch.contains("if (verifyOk === null) {\n    report.notPlaced.push(CANT_READ);"),
+        "{patch}"
+    );
+    // The waits: a throw says it can't wait, and reports.
+    let wait = js_function(&code, "wait");
+    assert!(wait.contains("try {"), "{wait}");
+    assert!(
+        wait.contains("} catch (e) {\n    report.notPlaced.push(CANT_WAIT);\n    sendHooks();"),
+        "{wait}"
+    );
+}
+
 #[test]
 fn zero_matches_reports_not_supported_with_range() {
     let code = strip_comments(FLUTTER.source);
@@ -2292,11 +2331,11 @@ fn zero_matches_reports_not_supported_with_range() {
     // Zero: not supported, naming the versions checked; several: not
     // recognised with their count; one: that pattern.
     assert!(
-        outcome.contains("if (hits.length === 0) {\n    return { missing: NOT_SUPPORTED };"),
+        outcome.contains("if (found.hits.length === 0) {\n    return { missing: NOT_SUPPORTED };"),
         "{outcome}"
     );
     assert!(outcome.contains(
-        "if (hits.length > 1) {\n    return { missing: NOT_RECOGNISED.replace('{n}', String(hits.length)) };"
+        "if (found.hits.length > 1) {\n    return { missing: NOT_RECOGNISED.replace('{n}', String(found.hits.length)) };"
     ));
     // The wrong ABI (or no library header) is not supported either.
     let patch = js_function(&code, "patch");
