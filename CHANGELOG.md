@@ -17,6 +17,19 @@ All notable changes to AndroidEmulator are listed here, newest first.
   is still what the template made, the editor and the run's consent say "Calls `<Class.method>` up
   to N times, about R a second." **Call this…** in the workbench's Code tab opens the call template
   of the method shown, prefilled.
+- **Device tab.** A new tab after Processes, on both kinds of device while the device runs, with
+  collapsible groups (only Location open at first): **Location** (a point by latitude, longitude
+  and altitude, up to 50 saved points, and a GPX or KML route played back at 1×, 2×, 5× or 10×,
+  once, in a loop or back and forth, its points listed with the current one marked; no map),
+  **Phone** (an incoming call with Answer, Hold, Resume, End and Busy turned on by the last answer,
+  an incoming SMS with the last 10 senders kept for reuse and the text never saved, the device's
+  own number), **Biometrics** (touch the fingerprint sensor with finger 1 to 10), **Battery and
+  power** (level, charger, status, health and presence, Reset battery, Enter and Leave Doze),
+  **Sensors and pose** (temperature, proximity, light, pressure, humidity, rotation, and a
+  foldable's posture) and **Network** (speed, delay, cellular data, voice and signal). Every answer
+  and every reason a control is off shows as small text. The app detail has an **App Standby**
+  section (Make inactive, Make active, its state), and the Traffic tab's Timeline shows these
+  actions with their 24-hour times.
 
 ## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
 

@@ -666,6 +666,21 @@ fn detail_commands(id: &str, package: &str, actions: &DetailActions, out: &mut V
             },
         });
     }
+    if let Some(inactive) = actions.standby {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::Net(aemu_core::NetCommand::SetInactive {
+                package: package.to_owned(),
+                inactive,
+            }),
+        });
+    }
+    if actions.read_standby {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::Net(aemu_core::NetCommand::GetInactive(package.to_owned())),
+        });
+    }
     if let Some((op, mode)) = &actions.set_op {
         out.push(Command::Tool {
             id: id.to_owned(),

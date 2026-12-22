@@ -1,7 +1,8 @@
 //! Device simulation (F1): location, phone and SMS, fingerprint, battery,
 //! sensors and posture, through the emulator's gRPC (`aemu-emulator`'s
 //! typed calls). The UI sends `ToolCommand::Sim` and gets
-//! `ToolUpdate::Sim` back; every refusal is a `SimUpdate::Failed`.
+//! `ToolUpdate::Sim` back; every refusal is a `SimUpdate::Failed` naming
+//! the command it answers.
 //!
 //! Phone numbers and SMS text are user data (D1.6): the types that hold them
 //! show only lengths in `Debug`, refusals never quote them, and nothing here
@@ -108,17 +109,13 @@ impl SimCommand {
     }
 }
 
-// Numbers and SMS text are user data (D1.6): lengths only.
+// Numbers and SMS text are user data (D1.6): lengths only. A location is
+// personal data too: none of its coordinates.
 impl std::fmt::Debug for SimCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let len = |s: &str| s.chars().count();
         match self {
-            SimCommand::SetLocation { lat, lon, alt_m } => f
-                .debug_struct("SetLocation")
-                .field("lat", lat)
-                .field("lon", lon)
-                .field("alt_m", alt_m)
-                .finish(),
+            SimCommand::SetLocation { .. } => f.write_str("SetLocation"),
             SimCommand::Phone { op, number } => f
                 .debug_struct("Phone")
                 .field("op", op)
@@ -164,8 +161,12 @@ pub enum SimUpdate {
     /// The battery state this run's first change replaced (what
     /// `ResetBattery` restores).
     BatteryBaseline(BatteryState),
-    /// Refused or failed; a plain sentence.
-    Failed(UserError),
+    /// The command `kind` was refused or failed (a route's playback that
+    /// failed later names `PlayRoute`); a plain sentence.
+    Failed {
+        kind: SimCommandKind,
+        error: UserError,
+    },
     /// A route's progress: the index of the point last sent, and whether
     /// it plays (false once paused, stopped or ended).
     RouteAt { index: usize, playing: bool },
@@ -336,7 +337,7 @@ fn answers(kind: SimCommandKind, result: Result<Vec<SimUpdate>, UserError>) -> V
             }
             u
         }
-        Err(e) => vec![SimUpdate::Failed(e)],
+        Err(error) => vec![SimUpdate::Failed { kind, error }],
     };
     updates.into_iter().map(ToolUpdate::Sim).collect()
 }
@@ -468,7 +469,10 @@ fn lift_later(core: &SharedCore, id: &str, finger: u8) {
             crate::tools::emit(
                 &core,
                 &id,
-                ToolUpdate::Sim(SimUpdate::Failed(failed("lift the finger", &e))),
+                ToolUpdate::Sim(SimUpdate::Failed {
+                    kind: SimCommandKind::Fingerprint,
+                    error: failed("lift the finger", &e),
+                }),
             );
         }
     });
@@ -614,15 +618,6 @@ mod tests {
             "{sms}"
         );
         // Commands without user text still show their values.
-        let fix = format!(
-            "{:?}",
-            SimCommand::SetLocation {
-                lat: 1.5,
-                lon: 2.5,
-                alt_m: 3.0
-            }
-        );
-        assert!(fix.contains("1.5") && fix.contains("2.5"), "{fix}");
         assert_eq!(
             format!("{:?}", SimCommand::Fingerprint(3)),
             "Fingerprint(3)"
@@ -630,6 +625,40 @@ mod tests {
         // No update carries a number or SMS text.
         let u = SimUpdate::PhoneReply(PhoneResult::BadNumber);
         assert_eq!(format!("{u:?}"), "PhoneReply(BadNumber)");
+    }
+
+    #[test]
+    fn set_location_debug_shows_no_coordinates() {
+        let cmd = SimCommand::SetLocation {
+            lat: 59.329_323,
+            lon: 18.068_581,
+            alt_m: 28.5,
+        };
+        for shown in [
+            format!("{cmd:?}"),
+            format!("{cmd:#?}"),
+            format!("{:?}", crate::ToolCommand::Sim(cmd.clone())),
+        ] {
+            for exact in ["59.3", "18.06", "28.5", "329323", "068581"] {
+                assert!(!shown.contains(exact), "{exact} in {shown}");
+            }
+            assert!(shown.contains("SetLocation"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_failure_names_its_command() {
+        let e = refused("The finger is 1 to 10");
+        let updates = answers(SimCommandKind::Fingerprint, Err(e.clone()));
+        assert_eq!(updates.len(), 1);
+        assert!(
+            matches!(
+                &updates[0],
+                ToolUpdate::Sim(SimUpdate::Failed { kind: SimCommandKind::Fingerprint, error })
+                    if *error == e
+            ),
+            "{updates:?}"
+        );
     }
 
     #[test]

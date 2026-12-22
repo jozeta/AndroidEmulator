@@ -1,5 +1,5 @@
 //! The developer tools panel on the right of a device window: one tab at a
-//! time (Apps, Logcat, Traffic, Frida, Processes, Files, Shell, adb, Workspace), a notice for the last tool
+//! time (Apps, Logcat, Traffic, Frida, Processes, Device, Files, Shell, adb, Workspace), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
 //! The panel's width is the window's width beyond the screen and the toolbar.
@@ -19,6 +19,7 @@ pub mod certs;
 pub mod clipboard;
 pub mod compare;
 pub mod context;
+pub mod device;
 pub mod editor;
 pub mod endpoints;
 pub mod files;
@@ -110,6 +111,7 @@ pub enum PanelKind {
     Traffic,
     Frida,
     Processes,
+    Device,
     Files,
     Shell,
     Adb,
@@ -118,12 +120,13 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 10] = [
+    pub const ALL: [PanelKind; 11] = [
         PanelKind::Apps,
         PanelKind::Logcat,
         PanelKind::Traffic,
         PanelKind::Frida,
         PanelKind::Processes,
+        PanelKind::Device,
         PanelKind::Files,
         PanelKind::Shell,
         PanelKind::Adb,
@@ -138,6 +141,7 @@ impl PanelKind {
             PanelKind::Traffic => "Traffic",
             PanelKind::Frida => "Frida",
             PanelKind::Processes => "Processes",
+            PanelKind::Device => device::TAB,
             PanelKind::Files => "Files",
             PanelKind::Shell => "Shell",
             PanelKind::Adb => "adb",
@@ -285,6 +289,10 @@ pub struct Tools {
     pub traffic: TrafficView,
     pub frida: FridaTab,
     pub workspace: WorkspaceTab,
+    pub device: device::DeviceTab,
+    /// The user's own actions on the device, for the Timeline (the core's,
+    /// in memory only).
+    pub markers: Vec<aemu_core::Marker>,
     /// The Frida traces (the core's store), for the Frida tab and the
     /// Traffic tab's Save session.
     pub traces: Option<traces::SharedTraces>,
@@ -368,6 +376,8 @@ impl Default for Tools {
             traffic: TrafficView::default(),
             frida: FridaTab::default(),
             workspace: WorkspaceTab::default(),
+            device: device::DeviceTab::default(),
+            markers: Vec::new(),
             traces: None,
             output: None,
             context: None,
@@ -414,6 +424,7 @@ impl Tools {
             processes: self.processes.ui_state(),
             files: self.files.ui_state(),
             frida: self.frida.ui_state(),
+            device: self.device.ui_state(),
         }
     }
 
@@ -431,6 +442,7 @@ impl Tools {
         self.processes.restore_ui(&s.processes);
         self.files.restore_ui(&s.files);
         self.frida.restore_ui(&s.frida);
+        self.device.restore_ui(&s.device);
     }
 
     /// Opens the panel on its last tab, or closes it.
@@ -608,6 +620,10 @@ impl Tools {
         t.logcat_running = self.logcat.running;
         t.clock = self.clock;
         t.clock_failed = self.clock_failed;
+        let newest = |m: &[aemu_core::Marker]| (m.len(), m.last().map(|m| m.id));
+        if newest(&t.actions) != newest(&self.markers) {
+            t.actions.clone_from(&self.markers);
+        }
         let buffer = &self.logcat.buffer;
         t.offer_logs(std::time::Instant::now(), buffer.version(), || {
             buffer.markers()
@@ -1115,10 +1131,9 @@ impl Tools {
                 self.set_notice(Message::error(error));
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
-            // The Device tab (M7 Task 7) shows these; nothing sends them yet.
-            ToolUpdate::Sim(_) => {}
-            // The Device tab and app detail (M7 Task 7) show these.
-            ToolUpdate::Net(_) => {}
+            ToolUpdate::Sim(update) => self.device.apply_sim(update),
+            ToolUpdate::Net(reply) => self.net_answer(reply.cmd, Ok(reply.text)),
+            ToolUpdate::NetFailed { cmd, error } => self.net_answer(cmd, Err(error)),
             ToolUpdate::FileReadFailed { path, error } => {
                 self.files.viewer_failed(&path, &error.title);
                 self.set_notice(Message::error(error));
@@ -1466,6 +1481,29 @@ impl Tools {
         self.adb.device_stopped();
         self.traffic.device_stopped();
         self.frida.device_stopped();
+        self.device.device_stopped();
+    }
+
+    /// The device's markers of the user's own actions (all of them, oldest
+    /// first), for the Timeline.
+    pub fn set_markers(&mut self, markers: Vec<aemu_core::Marker>) {
+        self.markers = markers;
+    }
+
+    /// The answer to a network, Doze or App Standby command: App Standby's
+    /// go to the app detail, the rest to the Device tab.
+    fn net_answer(&mut self, cmd: aemu_core::NetCommand, result: Result<String, UserError>) {
+        match &cmd {
+            aemu_core::NetCommand::SetInactive { package, .. }
+            | aemu_core::NetCommand::GetInactive(package) => {
+                if let Some(view) = self.apps.detail.as_mut()
+                    && view.package == *package
+                {
+                    view.standby.answer(&cmd, result);
+                }
+            }
+            _ => self.device.apply_net(cmd, result),
+        }
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -1814,6 +1852,10 @@ impl Tools {
                     );
                 }
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
+                PanelKind::Device => {
+                    self.device.running = self.traffic.running;
+                    self.device.ui(ui, id, &mut self.pick, out);
+                }
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Shell => {
                     let mut band = |ui: &mut Ui| {
@@ -2547,6 +2589,7 @@ mod tests {
                 "Traffic",
                 "Frida",
                 "Processes",
+                "Device",
                 "Files",
                 "Shell",
                 "adb",

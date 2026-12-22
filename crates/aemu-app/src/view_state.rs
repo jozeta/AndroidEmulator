@@ -724,8 +724,11 @@ impl ViewState {
             Event::DeviceClock { .. } => {
                 self.window_events.push(WindowEvent::Traffic(event));
             }
-            // The Timeline draws these from M7 Task 7.
-            Event::TimelineMarkers { .. } => {}
+            // For the device's window: its Timeline shows the user's own
+            // actions.
+            Event::TimelineMarkers { .. } => {
+                self.window_events.push(WindowEvent::Traffic(event));
+            }
             Event::Workspaces(list) => {
                 // A rename shows in the device's header too.
                 for link in self.links.values_mut() {

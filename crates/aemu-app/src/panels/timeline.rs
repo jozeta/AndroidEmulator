@@ -1,6 +1,7 @@
 //! Traffic and Logcat together: the Timeline view of the Traffic tab (one
-//! app's flows and its Logcat app events in time order), and the filters
-//! "Show Logcat around this" and "Show traffic before this crash" set.
+//! app's flows, its Logcat app events and the user's own actions from the
+//! Device tab and app detail, in time order), and the filters "Show Logcat
+//! around this" and "Show traffic before this crash" set.
 //!
 //! Each tab keeps its own clock: Logcat times are the device's local time,
 //! flow times this computer's. The device's clock (`DeviceClock`, read once
@@ -93,6 +94,57 @@ pub enum TimelineRow {
         time: String,
         text: String,
     },
+    /// One of the user's own actions (D7.5): Doze, App Standby, a network
+    /// change, a route started or stopped.
+    Action {
+        id: u64,
+        /// `HH:MM:SS.mmm`, this computer's local time.
+        time: String,
+        text: String,
+    },
+}
+
+/// The word an action row shows before its text.
+pub const ACTION_WORD: &str = "Action";
+
+/// What a marker of ours says.
+pub fn action_text(what: &aemu_core::MarkerKind) -> String {
+    use aemu_core::MarkerKind as K;
+    match what {
+        K::DozeOn => "Entered Doze".into(),
+        K::DozeOff => "Left Doze".into(),
+        K::StandbyOn(pkg) => format!(
+            "Made {} inactive (App Standby)",
+            sanitize_line(&truncate(pkg, ROW_TEXT), false)
+        ),
+        K::StandbyOff(pkg) => format!(
+            "Made {} active",
+            sanitize_line(&truncate(pkg, ROW_TEXT), false)
+        ),
+        K::NetSpeed => "Network speed changed".into(),
+        K::NetDelay => "Network delay changed".into(),
+        K::RouteStarted => "Route started".into(),
+        K::RouteStopped => "Route stopped".into(),
+    }
+}
+
+/// Whether the action `what` belongs on `app`'s timeline: App Standby
+/// only on its own app's, the rest (they change the whole device) on
+/// every app's.
+fn action_for(what: &aemu_core::MarkerKind, app: &str) -> bool {
+    use aemu_core::MarkerKind as K;
+    match what {
+        K::StandbyOn(pkg) | K::StandbyOff(pkg) => pkg == app,
+        _ => true,
+    }
+}
+
+/// The time of day of `at_ms` (Unix milliseconds) in this computer's local
+/// time, `HH:MM:SS.mmm` (24-hour).
+fn time_of_ms(at_ms: i64) -> String {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(at_ms) * 1_000_000)
+        .map(time_of_day)
+        .unwrap_or_default()
 }
 
 /// What the Timeline view asks for.
@@ -210,17 +262,20 @@ pub fn build_rows(
     clock: Option<DeviceClock>,
     now: OffsetDateTime,
 ) -> Vec<TimelineRow> {
-    build_rows_where(flows, &|_| true, device, app, markers, clock, now)
+    build_rows_where(flows, &|_| true, device, app, markers, &[], clock, now)
 }
 
-/// [`build_rows`] with only the flows `keep` takes (the Flows filter); the
-/// app events are never filtered.
+/// [`build_rows`] with only the flows `keep` takes (the Flows filter) and
+/// the device's own `actions`; the app events and actions are never
+/// filtered.
+#[allow(clippy::too_many_arguments)]
 fn build_rows_where(
     flows: &[FlowSummary],
     keep: &dyn Fn(&FlowSummary) -> bool,
     device: &str,
     app: &str,
     markers: &[LogMarker],
+    actions: &[aemu_core::Marker],
     clock: Option<DeviceClock>,
     now: OffsetDateTime,
 ) -> Vec<TimelineRow> {
@@ -260,7 +315,17 @@ fn build_rows_where(
         .map(|(seq, (_, t))| (*seq, unix_ms(*t).saturating_neg()))
         .collect();
     line_times.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-    let mut items = merge_timeline(&flow_times, &line_times, &[], MAX_TIMELINE);
+    let by_action: HashMap<u64, &aemu_core::Marker> = actions
+        .iter()
+        .filter(|m| action_for(&m.what, app))
+        .map(|m| (m.id, m))
+        .collect();
+    let mut action_times: Vec<(u64, i64)> = by_action
+        .values()
+        .map(|m| (m.id, m.at_ms.saturating_neg()))
+        .collect();
+    action_times.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+    let mut items = merge_timeline(&flow_times, &line_times, &action_times, MAX_TIMELINE);
     items.reverse();
     items
         .into_iter()
@@ -284,8 +349,14 @@ fn build_rows_where(
                     text: sanitize_line(&truncate(&m.text, ROW_TEXT), false),
                 })
             }
-            // None are passed yet: M7 Task 7 draws our actions' markers.
-            TimelineItem::Marker(_) => None,
+            TimelineItem::Marker(id) => {
+                let m = by_action.get(&id)?;
+                Some(TimelineRow::Action {
+                    id,
+                    time: time_of_ms(m.at_ms),
+                    text: action_text(&m.what),
+                })
+            }
         })
         .collect()
 }
@@ -300,6 +371,8 @@ struct BuildKey {
     device: String,
     app: Option<String>,
     clock: Option<DeviceClock>,
+    /// The device's actions: how many, and the newest id.
+    actions: (usize, Option<u64>),
 }
 
 /// The Timeline view.
@@ -314,6 +387,8 @@ pub struct TimelineView {
     /// The device's clock, and whether reading it failed (set by the panel).
     pub clock: Option<DeviceClock>,
     pub clock_failed: bool,
+    /// The user's own actions on the device (set by the panel).
+    pub actions: Vec<aemu_core::Marker>,
     /// The apps with flows on the device, sorted.
     apps: Vec<String>,
     /// The app shown.
@@ -375,6 +450,7 @@ impl TimelineView {
             device: device.to_owned(),
             app: self.picked.clone().or_else(|| self.context.clone()),
             clock: self.clock,
+            actions: (self.actions.len(), self.actions.last().map(|m| m.id)),
         };
         if self.key.as_ref() == Some(&key) {
             return None;
@@ -401,9 +477,16 @@ impl TimelineView {
             .or_else(|| known(&self.context))
             .or_else(|| self.apps.first().cloned());
         self.rows = match &app {
-            Some(app) => {
-                build_rows_where(flows, keep, device, app, &self.markers, self.clock, wall)
-            }
+            Some(app) => build_rows_where(
+                flows,
+                keep,
+                device,
+                app,
+                &self.markers,
+                &self.actions,
+                self.clock,
+                wall,
+            ),
             None => vec![],
         };
         if app != self.app {
@@ -502,7 +585,7 @@ impl TimelineView {
             action = match self.rows.get(i) {
                 Some(TimelineRow::Flow { id, .. }) => Some(TimelineAction::ShowFlow(*id)),
                 Some(TimelineRow::Marker { seq, .. }) => Some(TimelineAction::ShowLine(*seq)),
-                None => action,
+                Some(TimelineRow::Action { .. }) | None => action,
             };
         }
         action
@@ -544,6 +627,17 @@ fn draw_row(ui: &mut Ui, row: &TimelineRow, p: &crate::theme::Palette) {
                         .background_color(kind.color(p)),
                 );
                 ui.add(Label::new(RichText::new(text.as_str()).color(p.muted)).truncate());
+            }
+            TimelineRow::Action { time, text, .. } => {
+                ui.label(RichText::new(time.as_str()).monospace().color(p.muted));
+                ui.label(
+                    RichText::new(ACTION_WORD)
+                        .small()
+                        .strong()
+                        .color(p.on_accent)
+                        .background_color(p.accent),
+                );
+                ui.add(Label::new(RichText::new(text.as_str())).truncate());
             }
         }
     });
@@ -762,8 +856,86 @@ mod tests {
             .map(|r| match r {
                 TimelineRow::Flow { path, .. } => path.clone(),
                 TimelineRow::Marker { kind, .. } => kind.word().to_owned(),
+                TimelineRow::Action { text, .. } => text.clone(),
             })
             .collect()
+    }
+
+    fn action(id: u64, at_ms: i64, what: aemu_core::MarkerKind) -> aemu_core::Marker {
+        aemu_core::Marker { id, at_ms, what }
+    }
+
+    #[test]
+    fn timeline_shows_markers_with_24_hour_times() {
+        use aemu_core::MarkerKind as K;
+        let local_hour = |ms: i64| {
+            let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).unwrap();
+            time_of_day(t)[..2].parse::<u8>().unwrap()
+        };
+        // A moment whose local hour is past noon, wherever the tests run.
+        let base_ms = 1_800_000_000_000_i64;
+        let pm_ms = (0..24)
+            .map(|h| base_ms + h * 3_600_000)
+            .find(|ms| local_hour(*ms) >= 13)
+            .unwrap();
+        let flows = [flow(1, pm_ms / 1000 - 1_800_000_000 + 1, Some("com.a"))];
+        let actions = [
+            action(1, pm_ms, K::DozeOn),
+            action(2, pm_ms + 2_000, K::StandbyOn("com.b".into())),
+            action(3, pm_ms + 3_000, K::StandbyOff("com.a".into())),
+            action(4, pm_ms + 4_000, K::RouteStarted),
+        ];
+        let rows = build_rows_where(
+            &flows,
+            &|_| true,
+            "d",
+            "com.a",
+            &[],
+            &actions,
+            None,
+            at(1_800_000_100),
+        );
+        // In time order with the flow; another app's Standby left out.
+        assert_eq!(
+            kinds(&rows),
+            [
+                "Entered Doze",
+                "/item/1",
+                "Made com.a active",
+                "Route started"
+            ]
+        );
+        let TimelineRow::Action { time, .. } = &rows[0] else {
+            panic!("an action first: {rows:?}");
+        };
+        let t = OffsetDateTime::from_unix_timestamp_nanos(i128::from(pm_ms) * 1_000_000).unwrap();
+        let local = query_time(t);
+        assert!(local.ends_with(time.as_str()), "{local} {time}");
+        // 24-hour: the hour is 13 or later, and there's no AM or PM.
+        assert!(time[..2].parse::<u8>().unwrap() >= 13, "{time}");
+        assert_eq!(time.len(), "HH:MM:SS.mmm".len(), "{time}");
+        assert!(!time.contains("AM") && !time.contains("PM"));
+        // Drawn with their word and time.
+        let mut view = TimelineView {
+            actions: actions.to_vec(),
+            ..TimelineView::default()
+        };
+        view.refresh(
+            Instant::now(),
+            at(1_800_000_100),
+            "d",
+            &flows,
+            1,
+            (0, &|_| true),
+        );
+        assert_eq!(view.rows().len(), 4);
+        let ctx = egui::Context::default();
+        let texts = crate::workspaces::testing::texts(&ctx, |ui| {
+            view.ui(ui);
+        });
+        assert!(texts.iter().any(|t| t == ACTION_WORD), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Entered Doze"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == time), "{texts:?}");
     }
 
     #[test]

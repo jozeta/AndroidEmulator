@@ -55,6 +55,7 @@ pub struct DeviceUiState {
     pub processes: ProcessesUi,
     pub files: FilesUi,
     pub frida: FridaUi,
+    pub device: DeviceTabUi,
 }
 
 impl Default for DeviceUiState {
@@ -68,6 +69,7 @@ impl Default for DeviceUiState {
             processes: ProcessesUi::default(),
             files: FilesUi::default(),
             frida: FridaUi::default(),
+            device: DeviceTabUi::default(),
         }
     }
 }
@@ -280,6 +282,63 @@ pub struct FridaUi {
     pub script: Option<String>,
 }
 
+/// The most saved points per device (D1.3).
+pub const MAX_SAVED_POINTS: usize = 50;
+/// The longest name of a saved point, in characters.
+pub const MAX_POINT_NAME: usize = 60;
+/// The most SMS senders kept for reuse (D1.6).
+pub const MAX_SENDERS: usize = 10;
+
+/// The Device tab's choices: its saved points, the last SMS senders (never
+/// an SMS text) and which groups are open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceTabUi {
+    /// Saved locations, at most [`MAX_SAVED_POINTS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<SavedPoint>,
+    /// The last SMS senders, newest first, at most [`MAX_SENDERS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub senders: Vec<String>,
+    /// The open groups, by id (`"location"`, `"phone"`, ...). Location only
+    /// until the user changes it.
+    pub open: Vec<String>,
+}
+
+impl Default for DeviceTabUi {
+    fn default() -> Self {
+        DeviceTabUi {
+            points: Vec::new(),
+            senders: Vec::new(),
+            open: vec!["location".to_owned()],
+        }
+    }
+}
+
+/// One saved location: a name of 1 to [`MAX_POINT_NAME`] characters,
+/// decimal degrees and metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedPoint {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub alt_m: f64,
+}
+
+impl SavedPoint {
+    /// A name of 1 to 60 characters and a location `check_location` takes.
+    pub fn is_valid(&self) -> bool {
+        (1..=MAX_POINT_NAME).contains(&self.name.chars().count())
+            && crate::sim::check_location(self.lat, self.lon, self.alt_m).is_ok()
+    }
+}
+
+/// Whether `t` holds a secret (a match of any secret rule).
+fn looks_secret(t: &str) -> bool {
+    matches!(crate::secrets::redact_secrets(t), Cow::Owned(_))
+}
+
 /// `s` cut to at most `max` bytes on a character boundary.
 fn cut(s: &mut String, max: usize) {
     if s.len() > max {
@@ -312,9 +371,7 @@ fn finite(v: &mut Option<f32>) {
 /// Drops a text that holds a secret (a match of any secret rule, or a PEM
 /// private key): a filter with a pasted token just isn't remembered.
 fn without_secret(s: &mut Option<String>) {
-    if s.as_deref()
-        .is_some_and(|t| matches!(crate::secrets::redact_secrets(t), Cow::Owned(_)))
-    {
+    if s.as_deref().is_some_and(looks_secret) {
         *s = None;
     }
 }
@@ -386,6 +443,13 @@ impl DeviceUiState {
         {
             self.frida.script = None;
         }
+        let d = &mut self.device;
+        d.points.retain(|p| p.is_valid() && !looks_secret(&p.name));
+        d.points.truncate(MAX_SAVED_POINTS);
+        d.senders
+            .retain(|s| crate::sim::check_sms_sender(s).is_ok() && !looks_secret(s));
+        d.senders.truncate(MAX_SENDERS);
+        cut_list(&mut d.open);
         self
     }
 }
@@ -888,6 +952,78 @@ mod tests {
         let store = UiStateStore::new(dir.path());
         let mut s = sample();
         s.traffic.map_grouping = Some(MapGrouping::SiteApp);
+        store.save("Pixel_9", &s).unwrap();
+        assert_eq!(store.load("Pixel_9"), s);
+    }
+
+    #[test]
+    fn device_tab_opens_location_by_default() {
+        assert_eq!(DeviceUiState::default().device.open, vec!["location"]);
+        let loaded: DeviceUiState = serde_json::from_str("{}").unwrap();
+        assert_eq!(loaded.device.open, vec!["location"]);
+        let loaded: DeviceUiState = serde_json::from_str(r#"{"device": {"points": []}}"#).unwrap();
+        assert_eq!(loaded.device.open, vec!["location"]);
+        // Every group closed is kept as such.
+        let loaded: DeviceUiState = serde_json::from_str(r#"{"device": {"open": []}}"#).unwrap();
+        assert!(loaded.device.open.is_empty());
+    }
+
+    fn point(name: &str, lat: f64) -> SavedPoint {
+        SavedPoint {
+            name: name.into(),
+            lat,
+            lon: 18.0,
+            alt_m: 0.0,
+        }
+    }
+
+    #[test]
+    fn device_tab_points_and_senders_are_bounded() {
+        let mut s = DeviceUiState::default();
+        s.device.points = (0..60).map(|i| point(&format!("P{i}"), 59.0)).collect();
+        s.device.senders = (0..15).map(|i| format!("BANK{i}")).collect();
+        let b = s.bounded();
+        assert_eq!(b.device.points.len(), MAX_SAVED_POINTS);
+        assert_eq!(b.device.points[0].name, "P0");
+        assert_eq!(b.device.senders.len(), MAX_SENDERS);
+        assert_eq!(b.device.senders[0], "BANK0");
+
+        let mut s = DeviceUiState::default();
+        s.device.points = vec![
+            point("", 1.0),
+            point(&"x".repeat(61), 1.0),
+            point(&"é".repeat(60), 1.0),
+            point("Far north", 91.0),
+            point("Not a number", f64::NAN),
+            point(&format!("key {FAKE_KEY}"), 1.0),
+            SavedPoint {
+                alt_m: 9_001.0,
+                ..point("Too high", 1.0)
+            },
+            point("Office", -33.5),
+        ];
+        s.device.senders = vec![
+            "BANK OTP".into(),
+            "x;y".into(),
+            String::new(),
+            "a".repeat(21),
+            FAKE_KEY.into(),
+            "+46701234567".into(),
+        ];
+        let b = s.bounded();
+        let names: Vec<&str> = b.device.points.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["é".repeat(60).as_str(), "Office"]);
+        assert_eq!(b.device.senders, ["BANK OTP", "+46701234567"]);
+    }
+
+    #[test]
+    fn device_tab_round_trips_through_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = sample();
+        s.device.points = vec![point("Office", 59.33)];
+        s.device.senders = vec!["BANK OTP".into()];
+        s.device.open = vec!["location".into(), "network".into()];
         store.save("Pixel_9", &s).unwrap();
         assert_eq!(store.load("Pixel_9"), s);
     }

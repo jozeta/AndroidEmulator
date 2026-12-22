@@ -1220,6 +1220,13 @@ impl DeviceWindow {
             }
             return;
         }
+        if let aemu_core::Event::TimelineMarkers { device, markers } = event {
+            // Only this device's actions.
+            if device == id {
+                state.tools.set_markers(markers.clone());
+            }
+            return;
+        }
         state.tools.traffic.on_event(id, event);
     }
 
@@ -1405,6 +1412,19 @@ impl DeviceWindow {
                 }
                 if let Some(path) = pickers::db_cell_file(&pick, &paths) {
                     lock(&state).tools.files.db_cell_file(path);
+                }
+                if let Some(path) = pickers::route_file(&pick, &paths) {
+                    // Read here, outside the window's lock: at most 8 MiB.
+                    let tracks = aemu_core::open_route(&path);
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    lock(&state)
+                        .tools
+                        .device
+                        .location
+                        .route_opened(&name, tracks);
                 }
                 if let Some(path) = pickers::analyze_apk(&pick, &paths) {
                     lock(&state)

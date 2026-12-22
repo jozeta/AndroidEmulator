@@ -1,15 +1,16 @@
 //! The app detail view of the Apps tab: an info card read from
 //! `dumpsys package`, then sections (Data links to Files, permissions, app
-//! ops, Backup of the app's data). Everything in it
+//! ops, Backup of the app's data, App Standby). Everything in it
 //! comes from the device: shown as plain, truncated labels only.
 
 use super::app_report::{ReportView, show_report_sections};
 use super::context::{ContextLink, context_links};
+use super::device::{Note, WAITING, show_note};
 use crate::theme::palette_of;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppDetail, AppInfo, AppOp, AppOpMode, DeviceKind, PermKind, Permission, UserError,
-    valid_app_op, valid_permission,
+    AppDetail, AppInfo, AppOp, AppOpMode, DeviceKind, NetCommand, PermKind, Permission, UserError,
+    parse_inactive, valid_app_op, valid_permission,
 };
 use egui::{
     Button, Checkbox, CollapsingHeader, Color32, ComboBox, Frame, Grid, Label, Margin, RichText, Ui,
@@ -47,6 +48,8 @@ pub struct DetailView {
     pub report: ReportView,
     /// Commands the view asked for while drawing; the tab sends them.
     pub outbox: Vec<aemu_core::Command>,
+    /// The app's App Standby state.
+    pub standby: StandbyView,
     /// Where the change question was drawn last (tests check it stays in view).
     #[cfg(test)]
     bar_rect: Option<egui::Rect>,
@@ -60,6 +63,7 @@ impl DetailView {
             pending: None,
             report: ReportView::for_app("", package),
             outbox: Vec::new(),
+            standby: StandbyView::default(),
             #[cfg(test)]
             bar_rect: None,
         }
@@ -87,6 +91,62 @@ pub struct DetailActions {
     pub backup: bool,
     /// Stop the running backup of this app.
     pub stop_backup: bool,
+    /// Make the app inactive (`Some(true)`) or active (App Standby).
+    pub standby: Option<bool>,
+    /// Read whether the app is inactive.
+    pub read_standby: bool,
+}
+
+/// The app's App Standby state (D7.4), read with `am get-inactive` when the
+/// section first opens and after each change's answer.
+#[derive(Debug, Default)]
+pub struct StandbyView {
+    /// Whether the app is inactive, as last read or set.
+    pub inactive: Option<bool>,
+    /// A command for it waits for its answer.
+    pub waiting: bool,
+    /// The state was asked for once (when the section opened).
+    asked: bool,
+    pub note: Option<Note>,
+}
+
+/// The line that says the app's App Standby state.
+pub fn standby_line(s: &StandbyView) -> &'static str {
+    match s.inactive {
+        Some(true) => "Inactive: the app is in App Standby.",
+        Some(false) => "Active: the app isn't in App Standby.",
+        None => "Not read yet.",
+    }
+}
+
+impl StandbyView {
+    /// The answer to `cmd` (an App Standby command of this app).
+    pub fn answer(&mut self, cmd: &NetCommand, result: Result<String, UserError>) {
+        self.waiting = false;
+        match (cmd, result) {
+            (_, Err(e)) => self.note = Some(Note::failed(&e)),
+            (NetCommand::GetInactive(_), Ok(text)) => match parse_inactive(&text) {
+                Some(inactive) => {
+                    self.inactive = Some(inactive);
+                    self.note = None;
+                }
+                None => {
+                    self.note = Some(Note::bad(
+                        "Couldn't read the state from the device's answer.",
+                    ));
+                }
+            },
+            (NetCommand::SetInactive { inactive, .. }, Ok(_)) => {
+                self.inactive = Some(*inactive);
+                self.note = Some(Note::ok(if *inactive {
+                    "Made inactive."
+                } else {
+                    "Made active."
+                }));
+            }
+            (_, Ok(_)) => {}
+        }
+    }
 }
 
 /// Why a permission's switch is disabled, or `Ok` when it can be changed.
@@ -373,6 +433,7 @@ pub fn ui(
                         &mut actions,
                     );
                     backup_section(ui, &detail.info, backup, &mut actions);
+                    standby_section(ui, &mut view.standby, &mut actions);
                     show_report_sections(ui, &mut view.report, &mut view.outbox);
                 })
                 .inner
@@ -504,6 +565,47 @@ fn backup_section(ui: &mut Ui, info: &AppInfo, backup: &BackupState, actions: &m
 The device asks you to confirm on its screen. Android 12 and later leave out the data of most apps that aren't debuggable.",
             );
         });
+}
+
+/// The App Standby section: the state, Make inactive and Make active. The
+/// state is read the first time the section opens.
+fn standby_section(ui: &mut Ui, s: &mut StandbyView, actions: &mut DetailActions) {
+    let shown = CollapsingHeader::new("App Standby")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(standby_line(s));
+            let can = !s.waiting;
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(can, Button::new("Make inactive")).clicked() {
+                    s.waiting = true;
+                    s.note = None;
+                    actions.standby = Some(true);
+                }
+                if ui.add_enabled(can, Button::new("Make active")).clicked() {
+                    s.waiting = true;
+                    s.note = None;
+                    actions.standby = Some(false);
+                }
+                if ui.add_enabled(can, Button::new("Check again")).clicked() {
+                    s.waiting = true;
+                    actions.read_standby = true;
+                }
+            });
+            if s.waiting {
+                super::menu::small_note(ui, WAITING);
+            }
+            super::menu::small_note(
+                ui,
+                "Make inactive unplugs the battery first, as App Standby needs; Leave Doze on \
+                 the Device tab plugs it back in.",
+            );
+            show_note(ui, s.note.as_ref());
+        });
+    if shown.body_returned.is_some() && !s.asked {
+        s.asked = true;
+        s.waiting = true;
+        actions.read_standby = true;
+    }
 }
 
 /// Asks to confirm the pending change; returns where the question was drawn.
@@ -955,6 +1057,93 @@ mod tests {
             assert_eq!(actions, DetailActions::default());
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn app_detail_standby_buttons_and_state() {
+        use crate::workspaces::testing::{click, texts};
+        let ctx = egui::Context::default();
+        let detail = AppDetail {
+            info: empty(),
+            debuggable: None,
+            permissions: vec![],
+            ops: vec![],
+            cut: false,
+        };
+        let mut view = DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            ..DetailView::new("com.example.notes")
+        };
+        let mut acts = vec![];
+        // Closed at first: nothing is read.
+        let t = texts(&ctx, |ui| acts.push(ui_actions(ui, &mut view)));
+        assert!(t.iter().any(|t| t == "App Standby"), "{t:?}");
+        assert!(!t.iter().any(|t| t == "Make inactive"));
+        assert!(acts.iter().all(|a| *a == DetailActions::default()));
+        // Opened: the state is read once.
+        click(&ctx, "App Standby", |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        assert_eq!(acts.iter().filter(|a| a.read_standby).count(), 1);
+        assert!(view.standby.waiting);
+        // The section's opening animation runs its course.
+        for _ in 0..30 {
+            texts(&ctx, |ui| acts.push(ui_actions(ui, &mut view)));
+        }
+        let t = texts(&ctx, |ui| acts.push(ui_actions(ui, &mut view)));
+        assert!(t.iter().any(|t| t == WAITING), "{t:?}");
+        assert!(t.iter().any(|t| t == "Not read yet."));
+        assert_eq!(acts.iter().filter(|a| a.read_standby).count(), 1);
+        // The answer: the state shows, and the buttons are on.
+        view.standby.answer(
+            &NetCommand::GetInactive("com.example.notes".into()),
+            Ok("Idle=true".into()),
+        );
+        let t = texts(&ctx, |ui| acts.push(ui_actions(ui, &mut view)));
+        assert!(
+            t.iter()
+                .any(|t| t == "Inactive: the app is in App Standby.")
+        );
+        assert!(!t.iter().any(|t| t == WAITING));
+        acts.clear();
+        click(&ctx, "Make active", |ui| {
+            acts.push(ui_actions(ui, &mut view))
+        });
+        assert_eq!(
+            acts.iter().filter_map(|a| a.standby).collect::<Vec<_>>(),
+            [false]
+        );
+        view.standby.answer(
+            &NetCommand::SetInactive {
+                package: "com.example.notes".into(),
+                inactive: false,
+            },
+            Ok(String::new()),
+        );
+        assert_eq!(view.standby.inactive, Some(false));
+        let t = texts(&ctx, |ui| acts.push(ui_actions(ui, &mut view)));
+        assert!(t.iter().any(|t| t == "Made active."), "{t:?}");
+        // Through the panel: an answer for this app reaches its detail view.
+        let mut tools = crate::panels::Tools::default();
+        tools.apps.detail = Some(view);
+        tools.apply(aemu_core::ToolUpdate::Net(aemu_core::NetReply {
+            cmd: NetCommand::SetInactive {
+                package: "com.example.notes".into(),
+                inactive: true,
+            },
+            text: String::new(),
+        }));
+        let view = tools.apps.detail.as_ref().unwrap();
+        assert_eq!(view.standby.inactive, Some(true));
+        // Another app's answer is not this one's.
+        tools.apply(aemu_core::ToolUpdate::Net(aemu_core::NetReply {
+            cmd: NetCommand::GetInactive("com.other".into()),
+            text: "Idle=false".into(),
+        }));
+        assert_eq!(
+            tools.apps.detail.as_ref().unwrap().standby.inactive,
+            Some(true)
+        );
     }
 
     #[test]

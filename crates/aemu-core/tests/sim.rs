@@ -81,7 +81,7 @@ fn out_of_range_location_is_refused_before_any_call() {
             alt_m: 0.0,
         },
     );
-    let SimUpdate::Failed(e) = next(&mut a) else {
+    let SimUpdate::Failed { error: e, .. } = next(&mut a) else {
         panic!("expected a refusal");
     };
     assert!(e.title.contains("latitude"), "{e:?}");
@@ -127,7 +127,7 @@ fn fingers_1_to_10_only() {
     let mut a = Attached::new(&[]);
     for finger in [0u8, 11, 255] {
         sim(&a, SimCommand::Fingerprint(finger));
-        let SimUpdate::Failed(e) = next(&mut a) else {
+        let SimUpdate::Failed { error: e, .. } = next(&mut a) else {
             panic!("finger {finger} should be refused");
         };
         assert!(e.title.contains("1 to 10"), "{e:?}");
@@ -227,7 +227,7 @@ fn rotation_degrees_minus_180_to_180() {
             },
         );
         assert!(
-            matches!(next(&mut a), SimUpdate::Failed(_)),
+            matches!(next(&mut a), SimUpdate::Failed { .. }),
             "{bad:?} should be refused"
         );
     }
@@ -338,7 +338,7 @@ fn phone_reply_from_fake_bad_number() {
             number: "12".into(),
         },
     );
-    assert!(matches!(next(&mut a), SimUpdate::Failed(_)));
+    assert!(matches!(next(&mut a), SimUpdate::Failed { .. }));
     assert_eq!(phones(&a), before);
     a.end();
 }
@@ -364,7 +364,7 @@ fn refused_when_device_not_running() {
             cmd: ToolCommand::Sim(cmd),
         });
         let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Sim(_)));
-        let ToolUpdate::Sim(SimUpdate::Failed(e)) = u else {
+        let ToolUpdate::Sim(SimUpdate::Failed { error: e, .. }) = u else {
             panic!("expected a refusal, got {u:?}");
         };
         assert!(e.title.contains("isn't running"), "{e:?}");
@@ -466,7 +466,15 @@ fn route_plays_at_1_hz_pauses_resumes_and_stops() {
     assert_quiet(&a);
     // Nothing plays now: Pause is refused.
     sim(&a, SimCommand::PauseRoute);
-    a.h.wait_tool(&id, |u| matches!(u, ToolUpdate::Sim(SimUpdate::Failed(_))));
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::Failed {
+                kind: SimCommandKind::PauseRoute,
+                ..
+            })
+        )
+    });
     a.end();
 }
 
@@ -476,7 +484,13 @@ fn bad_plan_is_refused_before_any_fix() {
     let mut plan = looping_route();
     plan.multiplier = 3;
     sim(&a, SimCommand::PlayRoute(plan));
-    assert!(matches!(next(&mut a), SimUpdate::Failed(_)));
+    assert!(matches!(
+        next(&mut a),
+        SimUpdate::Failed {
+            kind: SimCommandKind::PlayRoute,
+            ..
+        }
+    ));
     std::thread::sleep(Duration::from_millis(1_500));
     assert_eq!(gps_calls(&a), 0);
     a.end();
@@ -557,7 +571,7 @@ fn route_start_and_stop_mark() {
     let mut bad = looping_route();
     bad.multiplier = 3;
     sim(&a, SimCommand::PlayRoute(bad));
-    assert!(matches!(next(&mut a), SimUpdate::Failed(_)));
+    assert!(matches!(next(&mut a), SimUpdate::Failed { .. }));
     sim(&a, SimCommand::StopRoute);
     a.h.wait_tool(&id, |u| {
         matches!(

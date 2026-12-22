@@ -92,6 +92,10 @@ pub enum Pick {
         run: aemu_core::RunId,
         filter: aemu_core::OutputFilter,
     },
+    /// A GPX or KML route for the Device tab's Location group ("Open
+    /// route…"). The app reads it at once (`open_route`: capped, a plain
+    /// file only) and hands the tracks to the tab; nothing is sent.
+    OpenRoute,
 }
 
 impl Pick {
@@ -190,6 +194,11 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
         Pick::OpenScriptFile { .. } => dialog
             .set_title("Open a script file")
             .add_filter("JavaScript", &["js"])
+            .pick_file()
+            .map(|p| vec![p]),
+        Pick::OpenRoute => dialog
+            .set_title("Open route")
+            .add_filter("Route (GPX or KML)", &["gpx", "kml", "kmz"])
             .pick_file()
             .map(|p| vec![p]),
         Pick::SaveFridaOutput { .. } => dialog
@@ -386,7 +395,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             .collect(),
         // The Apps tab opens the report's window and sends the command
         // (`analyze_apk`).
-        Pick::AnalyzeApk => vec![],
+        Pick::AnalyzeApk | Pick::OpenRoute => vec![],
         // The chosen path goes to the tab (`payload_file`), not to a command.
         Pick::PayloadFile { .. } => vec![],
         // The chosen path goes to the Database view (`db_cell_file`).
@@ -476,6 +485,15 @@ fn safe_name(name: &str, fallback: &str) -> String {
 pub fn payload_file(pick: &Pick, paths: &[PathBuf]) -> Option<(u64, Option<PathBuf>)> {
     match pick {
         Pick::PayloadFile { tab } => Some((*tab, paths.first().cloned())),
+        _ => None,
+    }
+}
+
+/// The route file chosen in `pick`, or `None` (cancelled, or another
+/// picker).
+pub fn route_file(pick: &Pick, paths: &[PathBuf]) -> Option<PathBuf> {
+    match pick {
+        Pick::OpenRoute => paths.first().cloned(),
         _ => None,
     }
 }

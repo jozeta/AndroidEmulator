@@ -566,7 +566,7 @@ pub enum ToolCommand {
     /// A device simulation command (F1); answered only by `Sim`.
     Sim(crate::sim::SimCommand),
     /// A network condition, Doze or App Standby command (F7); answered by
-    /// `Net`, or `Failed` when it was refused or failed.
+    /// `Net`, or `NetFailed` when it was refused or failed (both name it).
     Net(crate::netcond::NetCommand),
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
@@ -1011,6 +1011,11 @@ pub enum ToolUpdate {
     Sim(crate::sim::SimUpdate),
     /// The answer of a `ToolCommand::Net` that went through.
     Net(crate::netcond::NetReply),
+    /// A `ToolCommand::Net` (`cmd`) was refused or failed.
+    NetFailed {
+        cmd: crate::netcond::NetCommand,
+        error: UserError,
+    },
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),
@@ -2112,7 +2117,7 @@ async fn run(
         ToolCommand::Download { items, dest } => files::download(core, id, &items, &dest).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::Sim(c) => Ok(crate::sim::run(core, id, c).await),
-        ToolCommand::Net(c) => crate::netcond::run(core, id, c).await,
+        ToolCommand::Net(c) => Ok(crate::netcond::run(core, id, c).await),
         ToolCommand::ClipboardGet => clipboard::get(core, id).await,
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,

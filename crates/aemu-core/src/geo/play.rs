@@ -686,10 +686,10 @@ async fn run(
         }
         if let Err(e) = client.set_gps(&fix).await {
             core.routes.ended(&id, generation);
-            emit(SimUpdate::Failed(crate::sim::failed(
-                "set the location",
-                &e,
-            )));
+            emit(SimUpdate::Failed {
+                kind: crate::sim::SimCommandKind::PlayRoute,
+                error: crate::sim::failed("set the location", &e),
+            });
             emit(SimUpdate::RouteAt {
                 index: at.load(Ordering::SeqCst),
                 playing: false,

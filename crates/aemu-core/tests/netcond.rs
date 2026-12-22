@@ -18,11 +18,16 @@ fn net(h: &Harness, id: &str, cmd: NetCommand) {
 
 /// The next answer to a `NetCommand`: its reply, or the failure.
 fn answer(h: &mut Harness, id: &str) -> Result<String, UserError> {
+    answer_naming(h, id).1
+}
+
+/// The next answer to a `NetCommand`, with the command it names.
+fn answer_naming(h: &mut Harness, id: &str) -> (NetCommand, Result<String, UserError>) {
     match h.wait_tool(id, |u| {
-        matches!(u, ToolUpdate::Net(_) | ToolUpdate::Failed(_))
+        matches!(u, ToolUpdate::Net(_) | ToolUpdate::NetFailed { .. })
     }) {
-        ToolUpdate::Net(r) => Ok(r.text),
-        ToolUpdate::Failed(e) => Err(e),
+        ToolUpdate::Net(r) => (r.cmd, Ok(r.text)),
+        ToolUpdate::NetFailed { cmd, error } => (cmd, Err(error)),
         _ => unreachable!(),
     }
 }
@@ -61,7 +66,10 @@ fn console_line_reaches_fake_console() {
     // Reads and the cellular state: the reply comes back plain, and nothing
     // is marked.
     net(&h, &id, NetCommand::Status);
-    let status = answer(&mut h, &id).unwrap();
+    // Every answer names the command it answers.
+    let (cmd, status) = answer_naming(&mut h, &id);
+    assert_eq!(cmd, NetCommand::Status);
+    let status = status.unwrap();
     assert!(status.contains("download speed:"), "{status}");
     assert!(!status.contains('\r'));
     net(&h, &id, NetCommand::GsmData(GsmState::Roaming));
@@ -112,7 +120,12 @@ fn console_line_reaches_fake_console() {
         &id,
         NetCommand::Delay(NetDelay::MinMax { min: 100, max: 40 }),
     );
-    assert!(answer(&mut h, &id).is_err());
+    let (cmd, refused) = answer_naming(&mut h, &id);
+    assert_eq!(
+        cmd,
+        NetCommand::Delay(NetDelay::MinMax { min: 100, max: 40 })
+    );
+    assert!(refused.is_err());
     h.drain(Duration::from_millis(200));
     assert_eq!(fake_console.commands().len(), lines);
     assert_eq!(markers_of(&h, &id).len(), 2);

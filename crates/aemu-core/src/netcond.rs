@@ -65,17 +65,18 @@ pub enum NetCommand {
     GetInactive(String),
 }
 
-/// The answer to a [`NetCommand`] that went through: the console's or the
-/// device's reply, plain and capped (often empty).
+/// The answer to a [`NetCommand`] that went through: the command, and the
+/// console's or the device's reply, plain and capped (often empty).
 #[derive(Clone, PartialEq, Eq)]
 pub struct NetReply {
+    pub cmd: NetCommand,
     pub text: String,
 }
 
 // Device text: its length only.
 impl std::fmt::Debug for NetReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "NetReply({} bytes)", self.text.len())
+        write!(f, "NetReply({:?}, {} bytes)", self.cmd, self.text.len())
     }
 }
 
@@ -234,13 +235,17 @@ pub(crate) fn mark(core: &SharedCore, device: &str, what: MarkerKind) {
 /// How long one device command may take.
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Runs `cmd` on device `id`; its answer is one `ToolUpdate::Net`. A marker
-/// is recorded only after the command went through.
-pub(crate) async fn run(
-    core: &SharedCore,
-    id: &str,
-    cmd: NetCommand,
-) -> Result<Vec<ToolUpdate>, UserError> {
+/// Runs `cmd` on device `id`; its answer is one `ToolUpdate::Net`, or one
+/// `ToolUpdate::NetFailed` naming it. A marker is recorded only after the
+/// command went through.
+pub(crate) async fn run(core: &SharedCore, id: &str, cmd: NetCommand) -> Vec<ToolUpdate> {
+    match run_inner(core, id, cmd.clone()).await {
+        Ok(text) => vec![ToolUpdate::Net(NetReply { cmd, text })],
+        Err(error) => vec![ToolUpdate::NetFailed { cmd, error }],
+    }
+}
+
+async fn run_inner(core: &SharedCore, id: &str, cmd: NetCommand) -> Result<String, UserError> {
     let marker = marker_for(&cmd);
     let text = match cmd {
         NetCommand::Speed(s) => console_run(core, id, ConsoleCommand::NetworkSpeed(s)).await?,
@@ -268,7 +273,7 @@ pub(crate) async fn run(
     if let Some(what) = marker {
         mark(core, id, what);
     }
-    Ok(vec![ToolUpdate::Net(NetReply { text })])
+    Ok(text)
 }
 
 fn refused(e: LaunchError) -> UserError {
@@ -546,10 +551,11 @@ mod tests {
             format!(
                 "{:?}",
                 NetReply {
+                    cmd: NetCommand::Status,
                     text: "secret".into()
                 }
             ),
-            "NetReply(6 bytes)"
+            "NetReply(Status, 6 bytes)"
         );
     }
 }

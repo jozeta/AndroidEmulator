@@ -322,9 +322,9 @@ pub use traces::{
 };
 pub use transform::{DecodeKind, Decoded, MAX_DECODED, decode};
 pub use ui_state::{
-    AppsUi, DeviceUiState, FilesSearchUi, FilesUi, FridaUi, LogcatUi, MAX_UI_STATE_BYTES,
-    ProcessesUi, TrafficUi, UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver,
-    UiStateStore, WindowUi,
+    AppsUi, DeviceTabUi, DeviceUiState, FilesSearchUi, FilesUi, FridaUi, LogcatUi, MAX_POINT_NAME,
+    MAX_SAVED_POINTS, MAX_SENDERS, MAX_UI_STATE_BYTES, ProcessesUi, SavedPoint, TrafficUi,
+    UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
