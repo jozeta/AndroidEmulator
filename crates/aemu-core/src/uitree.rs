@@ -562,9 +562,6 @@ fn adb_failure(e: &AdbError, limit: Duration) -> String {
 /// Said once, instead of any window's facts, when the window list's
 /// structure shows an app's title wrote lines into it.
 pub const TAMPERED_NOTE: &str = "Window list looks altered by an app title; facts not trusted";
-/// Said when `dumpsys window windows` was cut at its byte cap.
-pub const WINDOWS_CUT: &str =
-    "The window list was cut at 4 MiB; windows after the cut weren't read.";
 /// Said when appops couldn't be read.
 pub const OVERLAY_APPS_UNKNOWN: &str =
     "Apps allowed to draw over other apps: Unknown (appops didn't answer)";
@@ -573,19 +570,46 @@ const APPOPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most packages named in one note.
 const NOTE_APPS: usize = 20;
 
+/// Which cap cut the window list before its end. A cut list is never
+/// trusted: the cut is what would keep forged lines away from the checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCut {
+    /// `dumpsys` output past [`aemu_adb::MAX_DUMPSYS_BYTES`] (4 MiB).
+    Bytes,
+    /// More lines than the reader reads.
+    Lines,
+    /// This many window headers past [`aemu_adb::MAX_WINDOWS`].
+    Windows(usize),
+}
+
+impl WindowCut {
+    /// The one warning said for it.
+    pub fn text(self) -> String {
+        let why = match self {
+            Self::Bytes => "over 4 MiB".to_owned(),
+            Self::Lines => format!("over {} lines", aemu_adb::MAX_WINDOW_LINES),
+            Self::Windows(n) => format!(
+                "{n} {} past the limit of {}",
+                if n == 1 { "window" } else { "windows" },
+                aemu_adb::MAX_WINDOWS
+            ),
+        };
+        format!("The window list was cut before its end ({why}), so its facts aren't trusted.")
+    }
+}
+
 /// The windows of one Inspect screen, and what checks them (D14.3, fix
-/// round 1 I1): whether the list was altered, what the caps left out, and
-/// the apps appops allows to draw over other apps (validated package names
-/// no window title can write).
+/// rounds 1 and 2 of I1): whether the list was altered or cut, and the apps
+/// appops allows to draw over other apps (validated package names no window
+/// title can write).
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct WindowReport {
-    /// One entry per window read; every fact unknown when `tampered`.
+    /// One entry per window read; every fact unknown unless
+    /// [`WindowReport::trusted`].
     pub windows: Vec<WindowFacts>,
     pub tampered: bool,
-    /// Windows past the window cap, counted, not read.
-    pub left_out: usize,
-    /// The output was cut (its byte or line cap): later windows weren't read.
-    pub cut: bool,
+    /// The cap that cut the list, if one did.
+    pub cut: Option<WindowCut>,
     /// `appops query-op SYSTEM_ALERT_WINDOW allow`; `None`: unknown.
     pub overlay_apps: Option<Vec<String>>,
 }
@@ -596,7 +620,6 @@ impl fmt::Debug for WindowReport {
         f.debug_struct("WindowReport")
             .field("windows", &self.windows.len())
             .field("tampered", &self.tampered)
-            .field("left_out", &self.left_out)
             .field("cut", &self.cut)
             .field("overlay_apps", &self.overlay_apps.as_ref().map(Vec::len))
             .finish()
@@ -632,31 +655,22 @@ fn app_list(apps: &[String]) -> String {
 }
 
 impl WindowReport {
-    /// What to say under the windows, in order: the list altered, windows
-    /// not read, the apps allowed to draw over other apps, and each way
-    /// the window list and appops disagree.
+    /// Whether the window facts can be trusted: read to the end, within
+    /// every cap, and not altered.
+    pub fn trusted(&self) -> bool {
+        !self.tampered && self.cut.is_none()
+    }
+
+    /// What to say under the windows, in order: the list altered, the list
+    /// cut, the apps allowed to draw over other apps, and each way the
+    /// window list and appops disagree.
     pub fn notes(&self) -> Vec<WindowNote> {
         let mut out = Vec::new();
         if self.tampered {
             out.push(note(TAMPERED_NOTE, true));
         }
-        if self.left_out > 0 {
-            out.push(note(
-                format!(
-                    "{} {} not read: the list is over its limit of {}.",
-                    self.left_out,
-                    if self.left_out == 1 {
-                        "window"
-                    } else {
-                        "windows"
-                    },
-                    aemu_adb::MAX_WINDOWS
-                ),
-                false,
-            ));
-        }
-        if self.cut {
-            out.push(note(WINDOWS_CUT, false));
+        if let Some(cut) = self.cut {
+            out.push(note(cut.text(), true));
         }
         let Some(allowed) = &self.overlay_apps else {
             out.push(note(OVERLAY_APPS_UNKNOWN, false));
@@ -673,11 +687,9 @@ impl WindowReport {
             },
             false,
         ));
-        if self.tampered {
-            return out;
-        }
+        let trusted = self.trusted();
         let mut overlays: Vec<String> = Vec::new();
-        for w in &self.windows {
+        for w in self.windows.iter().filter(|_| trusted) {
             if w.overlay == Some(true)
                 && let Some(p) = &w.package
                 && !overlays.contains(p)
@@ -699,22 +711,26 @@ impl WindowReport {
                 true,
             ));
         }
-        // An allowed app with no overlay window in the list: drawing
-        // nothing now, or a window a title disguised.
-        let complete = self.left_out == 0 && !self.cut;
+        // An allowed app with no overlay window in the list: always said,
+        // so appops still shows an overlay a title hid.
         let unseen: Vec<String> = allowed
             .iter()
             .filter(|p| !overlays.contains(p))
             .cloned()
             .collect();
-        if complete && !unseen.is_empty() {
-            out.push(note(
+        if !unseen.is_empty() {
+            let text = if trusted {
                 format!(
                     "Warning: appops allows {} to draw over other apps, but the window list shows no overlay from it. It may draw nothing now, or a window title may hide its overlay.",
                     app_list(&unseen)
-                ),
-                true,
-            ));
+                )
+            } else {
+                format!(
+                    "Warning: appops allows {} to draw over other apps, and the window list is incomplete or altered, so it can't show whether an overlay from it is on the screen now.",
+                    app_list(&unseen)
+                )
+            };
+            out.push(note(text, true));
         }
         out
     }
@@ -769,9 +785,9 @@ pub(crate) fn appops_argv(as_shell_user: bool) -> Vec<String> {
 }
 
 /// `dumpsys window windows` read and checked, and appops' overlay list;
-/// one "Unknown" window when the list can't be read or lists nothing. Cut
-/// output says so and leaves its last window's flags unknown (its block
-/// may be cut).
+/// one "Unknown" window when the list can't be read or lists nothing. A
+/// list cut by any cap is untrusted: every window Unknown, and the cap
+/// named.
 async fn read_windows(t: &Target, su: bool) -> WindowReport {
     let argv = windows_argv(su);
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -786,19 +802,32 @@ async fn read_windows(t: &Target, su: bool) -> WindowReport {
         .await
     {
         Ok(out) => {
-            let list = aemu_adb::read_window_list(&String::from_utf8_lossy(&out.bytes));
+            let text = String::from_utf8_lossy(&out.bytes);
+            let list = if out.truncated {
+                aemu_adb::read_cut_window_list(&text)
+            } else {
+                aemu_adb::read_window_list(&text)
+            };
+            let cut = if out.truncated {
+                Some(WindowCut::Bytes)
+            } else if list.cut {
+                Some(WindowCut::Lines)
+            } else if list.left_out > 0 {
+                Some(WindowCut::Windows(list.left_out))
+            } else {
+                None
+            };
             let mut report = WindowReport {
                 windows: list.windows,
                 tampered: list.tampered,
-                left_out: list.left_out,
-                cut: list.cut || out.truncated,
+                cut,
                 overlay_apps: None,
             };
-            if out.truncated
-                && let Some(last) = report.windows.last_mut()
-            {
-                last.secure = None;
-                last.overlay = None;
+            if !report.trusted() {
+                // Already so from the reader; never trust a cut list here.
+                for w in &mut report.windows {
+                    *w = WindowFacts::default();
+                }
             }
             report
         }

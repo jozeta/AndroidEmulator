@@ -390,7 +390,7 @@ pub use uitree::{
     NOT_SECURE_LABEL, NOTHING_BACK, NOTHING_BACK_SU, OVERLAY_APPS_UNKNOWN, OVERLAY_LABEL,
     OVERLAY_UNKNOWN, PASSWORD_HIDDEN, SECURE_LABEL, SECURE_UNKNOWN, TAMPERED_NOTE, TOO_DEEP,
     TOO_LARGE_XML, TOO_MANY_NODES, UI_DUMP_TIMEOUT, UNKNOWN_PACKAGE, UiNode, UiTreeError,
-    WINDOWS_CUT, WindowNote, WindowReport, map_bounds, parse_ui_tree, window_label,
+    WindowCut, WindowNote, WindowReport, map_bounds, parse_ui_tree, window_label,
 };
 pub use view::*;
 pub use workbench::{

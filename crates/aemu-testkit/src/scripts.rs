@@ -498,7 +498,9 @@ pub const DUMPSYS_WINDOW_API30: &str = "WINDOW MANAGER WINDOWS (dumpsys window w
       fitSides=LEFT TOP RIGHT BOTTOM}
     Requested w=1080 h=2400 mLayoutSeq=61
   Window #3 Window{c4d2e10 u0 Something}:
-    this block was cut and has no fields
+    mDisplayId=0 stackId=0 mSession=Session{1d2e3f4 4100:u0a10160} mClient=android.os.BinderProxy@2a3b4c5
+    mOwnerUid=10160 mShowForAllUsers=false appop=NONE
+    mAttrs={(0,0)(fillxfill) fmt=TRANSLUCENT
   mGlobalConfiguration={1.0 ?mcc?mnc [en_US] ldltr sw411dp w411dp h842dp 420dpi nrml long port finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2400)} s.6}
   mHasPermanentDpad=false
   mTopFocusedDisplayId=0

@@ -452,22 +452,88 @@ fn tampered_list_says_so_once_and_nothing_else_is_trusted() {
 }
 
 #[test]
-fn left_out_and_cut_windows_are_counted() {
-    let mut r = report(vec![]);
-    r.left_out = 88;
-    assert!(
-        texts(&r)
+fn a_cut_list_is_untrusted_with_one_warning_naming_its_cap() {
+    let cases = [
+        (
+            WindowCut::Windows(88),
+            "The window list was cut before its end (88 windows past the limit of 512), so its facts aren't trusted.",
+        ),
+        (
+            WindowCut::Lines,
+            "The window list was cut before its end (over 200000 lines), so its facts aren't trusted.",
+        ),
+        (
+            WindowCut::Bytes,
+            "The window list was cut before its end (over 4 MiB), so its facts aren't trusted.",
+        ),
+    ];
+    for (cut, want) in cases {
+        let mut r = report(vec![]);
+        r.cut = Some(cut);
+        assert!(!r.trusted());
+        let notes = r.notes();
+        let cut_notes: Vec<_> = notes
             .iter()
-            .any(|t| t == "88 windows not read: the list is over its limit of 512."),
-        "{:?}",
-        texts(&r)
+            .filter(|n| n.text.starts_with("The window list was cut"))
+            .collect();
+        assert_eq!(cut_notes.len(), 1, "{notes:?}");
+        assert_eq!(cut_notes[0].text, want);
+        assert!(cut_notes[0].warn);
+    }
+}
+
+#[test]
+fn appops_warning_shown_on_a_cut_or_altered_list() {
+    for (cut, tampered) in [(Some(WindowCut::Lines), false), (None, true)] {
+        let mut r = report(vec![aemu_adb::WindowFacts::default()]);
+        r.cut = cut;
+        r.tampered = tampered;
+        r.overlay_apps = Some(vec!["com.evil.overlay".into()]);
+        let warn = r
+            .notes()
+            .into_iter()
+            .find(|n| n.warn && n.text.contains("com.evil.overlay"))
+            .expect("the appops warning");
+        assert!(warn.text.contains("incomplete or altered"), "{}", warn.text);
+    }
+}
+
+#[tokio::test]
+async fn a_list_cut_at_the_line_cap_reaches_the_report_untrusted() {
+    let mut forged = String::from(
+        "  Window #0 Window{1 u0 x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}
+  z}:
+",
     );
-    r.left_out = 0;
-    r.cut = true;
+    forged.push_str(&"\n".repeat(200_000));
+    forged.push_str("    mOwnerUid=10150 package=com.evil.overlay appop=NONE\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let (t, _) = target(
+        tmp.path(),
+        DeviceKind::PlayStore,
+        false,
+        &[
+            AdbRule::ok(r#"*"uiautomator dump"*"#, UIAUTOMATOR_DUMP_LOGIN),
+            AdbRule::ok(r#"*"'dumpsys' 'window' 'windows'"*"#, &forged),
+            AdbRule::ok(r#"*"'appops'"*"#, "com.evil.overlay\n"),
+        ],
+    );
+    let (_, report) = inspect_on(&t).await.expect("inspected");
+    assert_eq!(report.cut, Some(WindowCut::Lines));
     assert!(
-        texts(&r).iter().any(|t| t == WINDOWS_CUT),
-        "{:?}",
-        texts(&r)
+        report
+            .windows
+            .iter()
+            .all(|w| *w == aemu_adb::WindowFacts::default())
+    );
+    assert!(
+        report
+            .notes()
+            .iter()
+            .any(|n| n.warn && n.text.contains("com.evil.overlay"))
     );
 }
 

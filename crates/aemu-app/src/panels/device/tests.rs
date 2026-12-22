@@ -791,7 +791,7 @@ fn hidden_count_is_worked_out_once_per_answer() {
 }
 
 #[test]
-fn window_notes_shown_tampered_left_out_and_appops() {
+fn window_notes_shown_tampered_cut_and_appops() {
     let ctx = egui::Context::default();
     let mut tab = running_with(Group::Screen);
     click(&ctx, &mut tab, screen::INSPECT);
@@ -801,8 +801,7 @@ fn window_notes_shown_tampered_left_out_and_appops() {
         aemu_core::WindowReport {
             windows: vec![aemu_core::WindowFacts::default(); 2],
             tampered: true,
-            left_out: 3,
-            cut: false,
+            cut: Some(aemu_core::WindowCut::Windows(3)),
             overlay_apps: Some(vec!["com.evil.overlay".into()]),
         },
     )));
@@ -818,7 +817,7 @@ fn window_notes_shown_tampered_left_out_and_appops() {
     assert!(
         texts
             .iter()
-            .any(|t| t == "3 windows not read: the list is over its limit of 512."),
+            .any(|t| t == "The window list was cut before its end (3 windows past the limit of 512), so its facts aren't trusted."),
         "{texts:?}"
     );
     assert!(

@@ -67,7 +67,7 @@ pub const MAX_WINDOWS: usize = 512;
 /// become unknown).
 pub const MAX_WINDOW_LINE: usize = 4096;
 /// Lines read in all.
-const MAX_LINES: usize = 200_000;
+pub const MAX_WINDOW_LINES: usize = 200_000;
 /// `FLAG_SECURE`.
 const FLAG_SECURE: u32 = 0x2000;
 /// `TYPE_APPLICATION_OVERLAY`.
@@ -102,15 +102,23 @@ impl fmt::Debug for WindowFacts {
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct WindowList {
     /// One entry per window read, in the order listed (at most
-    /// [`MAX_WINDOWS`]); every fact `None` when `tampered`.
+    /// [`MAX_WINDOWS`]); every fact `None` unless [`WindowList::trusted`].
     pub windows: Vec<WindowFacts>,
     /// The list's structure is broken in a way only text inside it (an
     /// app's window title) can cause: no fact of it is trusted.
     pub tampered: bool,
     /// Window headers past [`MAX_WINDOWS`], counted, not read.
     pub left_out: usize,
-    /// The output had more than [`MAX_LINES`] lines; the rest wasn't read.
+    /// The output had more than [`MAX_WINDOW_LINES`] lines; the rest wasn't read.
     pub cut: bool,
+}
+
+impl WindowList {
+    /// Whether the list's facts can be trusted: read to its end, within
+    /// every cap, and not altered.
+    pub fn trusted(&self) -> bool {
+        !self.tampered && !self.cut && self.left_out == 0
+    }
 }
 
 impl fmt::Debug for WindowList {
@@ -243,14 +251,19 @@ struct ListReader {
     next_index: usize,
     /// A non-header line at header indent ended the list.
     ended: bool,
-    /// The line just after the list's end is still to come.
-    just_ended: bool,
 }
+
+/// The lines the framework prints in every window block, which only a
+/// block holds: one outside a block was moved there by a title.
+const FRAMEWORK_LINES: [&str; 3] = ["mOwnerUid=", "mAttrs=", "mDisplayId="];
 
 impl ListReader {
     fn close_block(&mut self) {
         if let Some(b) = self.block.take() {
-            if b.repeated {
+            // The framework prints exactly one owner line and one
+            // attribute span per window; a title can add lines, never
+            // remove the real ones.
+            if b.repeated || !b.owner_seen || !b.attrs_seen {
                 self.list.tampered = true;
             }
             if b.kept {
@@ -297,23 +310,21 @@ impl ListReader {
         if trimmed.is_empty() {
             return;
         }
-        if self.just_ended {
-            // What follows the list is at header indent or above; a deeper
-            // line right after it is the rest of a block a title cut short.
-            self.just_ended = false;
-            if self.header_indent.is_some_and(|h| indent > h) {
-                self.list.tampered = true;
-            }
-        }
         let ends = self.block.as_ref().is_some_and(|b| indent <= b.indent);
         if ends {
             self.close_block();
             self.ended = true;
-            self.just_ended = true;
-            return;
         }
-        if let Some(b) = self.block.as_mut() {
-            b.line(line);
+        match self.block.as_mut() {
+            Some(b) => b.line(line),
+            // Before the first header or after the list's end: every line
+            // is checked, not only the first (a title can end in several
+            // lines at header indent).
+            None => {
+                if FRAMEWORK_LINES.iter().any(|f| trimmed.starts_with(f)) {
+                    self.list.tampered = true;
+                }
+            }
         }
     }
 }
@@ -322,18 +333,47 @@ impl ListReader {
 /// `Window #<n>` block, in the order listed. Any window's title is app text
 /// that can hold line breaks, so the list's structure is checked (headers
 /// of one shape at one indent, indexes from 0 without gaps or repeats, no
-/// header after the list's end, one owner line and one attribute span per
-/// block); when any check fails the whole list is `tampered` and every fact
-/// is unknown. A fact the block doesn't give is `None`.
+/// header after the list's end, exactly one owner line and one attribute
+/// span per block, no framework line outside a block); when any check fails
+/// the whole list is `tampered` and every fact is unknown. A list cut by a
+/// cap (lines or windows) is not trusted either: the cut is what would keep
+/// forged lines away from those checks. A fact the block doesn't give is
+/// `None`.
 pub fn read_window_list(dumpsys: &str) -> WindowList {
+    read_list(dumpsys, false)
+}
+
+/// [`read_window_list`] for output the byte cap cut ([`MAX_DUMPSYS_BYTES`]):
+/// its last line may be partial and its last block unfinished, so that
+/// block isn't checked; the caller says the list was cut and trusts none
+/// of it.
+pub fn read_cut_window_list(dumpsys: &str) -> WindowList {
+    let text = match dumpsys.rfind('\n') {
+        Some(end) => dumpsys.get(..end).unwrap_or_default(),
+        None => "",
+    };
+    read_list(text, true)
+}
+
+fn read_list(dumpsys: &str, bytes_cut: bool) -> WindowList {
     let mut r = ListReader::default();
     let mut lines = dumpsys.lines();
-    for line in lines.by_ref().take(MAX_LINES) {
+    for line in lines.by_ref().take(MAX_WINDOW_LINES) {
         r.line(line);
     }
     r.list.cut = lines.next().is_some();
-    r.close_block();
-    if r.list.tampered {
+    if r.list.cut || bytes_cut {
+        // The last block's end wasn't read: no structure check on it (the
+        // list is untrusted anyway).
+        if let Some(b) = r.block.take()
+            && b.kept
+        {
+            r.list.windows.push(b.finish());
+        }
+    } else {
+        r.close_block();
+    }
+    if !r.list.trusted() || bytes_cut {
         for w in &mut r.list.windows {
             *w = WindowFacts::default();
         }
@@ -491,10 +531,12 @@ mod tests {
 
     #[test]
     fn unparsable_block_unknown_not_guessed() {
-        // No attributes at all: every fact is unknown.
-        let w = parse_windows("  Window #0 Window{1 u0 x}:\n    garbage\n");
+        // No owner line or attributes at all: the framework always prints
+        // them, so the list is altered and every fact is unknown.
+        let list = read_window_list("  Window #0 Window{1 u0 x}:\n    garbage\n");
+        assert!(list.tampered);
         assert_eq!(
-            w,
+            list.windows,
             vec![WindowFacts {
                 package: None,
                 secure: None,
@@ -512,14 +554,21 @@ mod tests {
         assert_eq!(w[0].overlay, Some(false));
         assert_eq!(w[0].package.as_deref(), Some("com.a"));
         // A package that isn't a package name is unknown.
-        let odd = "  Window #0 Window{1 u0 x}:\n    package=$(reboot) ty=X\n";
-        assert_eq!(parse_windows(odd)[0].package, None);
+        let odd = "  Window #0 Window{1 u0 x}:
+    mOwnerUid=1 package=$(reboot) appop=NONE
+    mAttrs={(0,0) ty=X}
+";
+        let list = read_window_list(odd);
+        assert!(!list.tampered);
+        assert_eq!(list.windows[0].package, None);
         // A skipped (too long) line in the block makes absence unreadable.
         let long = format!(
-            "  Window #0 Window{{1 u0 x}}:\n    mAttrs={{(0,0) ty=BASE_APPLICATION {}\n      pfl=X}}\n",
+            "  Window #0 Window{{1 u0 x}}:\n    mOwnerUid=1 package=com.a appop=NONE\n    mAttrs={{(0,0) ty=BASE_APPLICATION\n      fl=X {}\n      pfl=X}}\n",
             "a".repeat(MAX_WINDOW_LINE)
         );
-        assert_eq!(parse_windows(&long)[0].secure, None);
+        let list = read_window_list(&long);
+        assert!(!list.tampered);
+        assert_eq!(list.windows[0].secure, None);
         // An empty or headerless output has no windows.
         assert!(parse_windows("").is_empty());
         assert!(parse_windows("Can't find service: window\n").is_empty());
@@ -541,15 +590,117 @@ mod tests {
     fn windows_capped() {
         let mut text = String::new();
         for i in 0..(MAX_WINDOWS + 10) {
-            text.push_str(&format!(
-                "  Window #{i} Window{{1 u0 x}}:\n    package=com.a ty=X\n"
-            ));
+            text.push_str(&block(i, "x", "com.a", "BASE_APPLICATION", "SECURE"));
         }
         assert_eq!(parse_windows(&text).len(), MAX_WINDOWS);
-        // The ones past the cap are counted, never dropped silently.
+        // The ones past the cap are counted, never dropped silently, and a
+        // list cut short is not trusted: every fact unknown.
         let list = read_window_list(&text);
         assert_eq!((list.windows.len(), list.left_out), (MAX_WINDOWS, 10));
         assert!(!list.tampered && !list.cut);
+        assert!(!list.trusted());
+        assert!(list.windows.iter().all(|w| *w == WindowFacts::default()));
+    }
+
+    // ---- Fix round 2: a cut list and lines outside a block --------------
+
+    #[test]
+    fn forged_block_then_blank_lines_to_the_line_cap_is_not_trusted() {
+        // The reviewer's title, padded with blank lines up to the line cap:
+        // no repeat or index check is reached, so the cut itself must
+        // untrust the list.
+        let pad = "\n".repeat(MAX_WINDOW_LINES);
+        for title in [
+            format!("{FORGED_TITLE}{pad}"),
+            // A forged bare `#2` header after a forged block: resetting only
+            // the last window would leave the forged `#1` standing.
+            format!(
+                "x}}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={{(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}}
+  Window #2 Window{{f u0 y}}:{pad}"
+            ),
+        ] {
+            let list = read_window_list(&with_overlay_at(1, &title, 2));
+            assert!(list.cut, "the line cap was hit");
+            assert!(!list.trusted());
+            assert!(
+                list.windows.iter().all(|w| *w == WindowFacts::default()),
+                "{:?}",
+                list.windows
+            );
+        }
+    }
+
+    #[test]
+    fn a_byte_cut_list_is_untrusted_but_not_called_altered() {
+        // An honest list cut mid-block (and mid-line) by the byte cap.
+        let full = with_overlay_at(1, "t", 2);
+        let cut_at = full
+            .find("      fl=SPLIT_TOUCH\n      pfl")
+            .expect("a victim's flags")
+            + 9;
+        let list = read_cut_window_list(full.get(..cut_at).expect("ascii"));
+        assert!(!list.tampered, "a cut isn't tampering");
+        assert!(!list.windows.is_empty());
+        assert!(list.windows.iter().all(|w| *w == WindowFacts::default()));
+        // Forged lines in it are still caught.
+        let forged = with_overlay_at(1, FORGED_TITLE, 2);
+        assert!(read_cut_window_list(&forged[..forged.len() - 3]).tampered);
+        assert!(read_cut_window_list("").windows.is_empty());
+    }
+
+    #[test]
+    fn header_indent_lines_ending_a_title_are_caught() {
+        // `  z` ends the block and `  q` (also at header indent) used to
+        // clear the one-line check; the real lines then fell outside any
+        // block. On the last window and mid-list.
+        let title = "x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}
+  z
+  q
+  r";
+        for after in [0, 2] {
+            let list = read_window_list(&with_overlay_at(1, title, after));
+            assert!(list.tampered, "after {after}");
+            assert!(list.windows.iter().all(|w| *w == WindowFacts::default()));
+        }
+    }
+
+    #[test]
+    fn framework_lines_outside_a_block_are_tampered() {
+        for line in [
+            "    mOwnerUid=10150 package=com.evil appop=NONE",
+            "    mAttrs={(0,0) ty=APPLICATION_OVERLAY}",
+            "    mDisplayId=0 rootTaskId=1",
+            "mOwnerUid=1 package=com.evil appop=NONE",
+        ] {
+            // After the list, and before its first header.
+            let after = format!("{}  mX=1\n{line}\n", with_overlay_at(1, "t", 1));
+            assert!(read_window_list(&after).tampered, "{line}");
+            let before = format!("{line}\n{}", with_overlay_at(1, "t", 1));
+            assert!(read_window_list(&before).tampered, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_block_needs_one_owner_line_and_one_attrs_span() {
+        let good = with_overlay_at(1, "t", 1);
+        assert!(!read_window_list(&good).tampered);
+        let no_owner = good.replace(
+            "    mOwnerUid=10002 showForAllUsers=false package=com.victim appop=NONE\n",
+            "",
+        );
+        assert_ne!(no_owner, good);
+        assert!(read_window_list(&no_owner).tampered);
+        let no_attrs = good.replace(
+            "    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION",
+            "    xAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION",
+        );
+        assert!(read_window_list(&no_attrs).tampered);
     }
 
     // ---- Fix round 1, I1: a window title that forges the list ----------
@@ -723,11 +874,15 @@ mod tests {
     }
 
     #[test]
-    fn last_window_title_can_add_a_block_but_not_change_real_facts() {
-        // Known limit: on the last window a title can write one whole
-        // well-formed block (next index, its own header end) that no
-        // structural check can tell apart. The real lines still follow
-        // and keep their facts: the overlay stays an overlay, named.
+    fn last_window_title_can_only_append_whole_blocks() {
+        // Known limit: on the last window a title can append whole
+        // well-formed blocks (next index, its own header end) that no
+        // structural check can tell apart. It can't drop or move the real
+        // lines: the framework prints them after the title, a framework
+        // line outside a block is tampering, and every block needs exactly
+        // one of each, so they land in the last appended block, under the
+        // app's own (forged) header. The overlay stays an overlay, named.
+        // Mid-list the index check catches the same.
         let title = "x}:
     mOwnerUid=10099 package=com.android.systemui appop=NONE
     mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
@@ -749,7 +904,7 @@ mod tests {
     #[test]
     fn line_cap_is_said() {
         let mut text = String::from("  Window #0 Window{1 u0 x}:\n");
-        for _ in 0..(MAX_LINES + 5) {
+        for _ in 0..(MAX_WINDOW_LINES + 5) {
             text.push_str("    x\n");
         }
         assert!(read_window_list(&text).cut);
