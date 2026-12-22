@@ -8,18 +8,125 @@
 /// amended in its fix round).
 const TEST_MODULE: &str = "\n#[cfg(test)]\nmod tests {";
 
-/// The tools' source before its test module; a missing file or a file the
-/// scan can't cut is a failure.
+/// The tools' source before its test module; a missing file, a file the
+/// scan can't cut, or code after the test module (which the cut would
+/// skip) is a failure, and so is an import that hides a banned path.
 fn scanned() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp_tools.rs");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{} must exist: {e}", path.display()));
-    let at = text
-        .find(TEST_MODULE)
-        .unwrap_or_else(|| panic!("{} has no test module to cut at", path.display()));
-    let cut = text.get(..at).unwrap_or_default().to_owned();
+    let cut = cut_checked(&text).unwrap_or_else(|e| panic!("mcp_tools.rs: {e}"));
     assert!(cut.len() > 10_000, "mcp_tools.rs is too short to scan");
+    let hidden = use_violations(&cut);
+    assert!(hidden.is_empty(), "mcp_tools.rs imports: {hidden:?}");
     cut
+}
+
+/// `text` before its top-level test module, which must be the file's last
+/// item: every line after its start is indented, empty, or the one `}`
+/// that closes it (rustfmt puts any later item at column 0).
+fn cut_checked(text: &str) -> Result<String, String> {
+    let at = text.find(TEST_MODULE).ok_or("no test module to cut at")?;
+    let rest = text.get(at + TEST_MODULE.len()..).unwrap_or_default();
+    let mut closes = 0;
+    for line in rest.lines() {
+        if line == "}" {
+            closes += 1;
+        } else if !(line.is_empty() || line.starts_with(char::is_whitespace)) || closes > 0 {
+            return Err(format!("code after the test module: {line:?}"));
+        }
+    }
+    if closes != 1 {
+        return Err("the test module isn't the last item".into());
+    }
+    Ok(text.get(..at).unwrap_or_default().to_owned())
+}
+
+/// Module paths no import may reach, by their segments (a brace import such
+/// as `use crate::tools::{target}` names them apart).
+const BANNED_PATHS: &[&[&str]] = &[
+    &["tools", "target"],
+    &["proxy"],
+    &["rules"],
+    &["redirect"],
+    &["netcond"],
+    &["sim"],
+    &["geo"],
+    &["lab"],
+    &["workspace"],
+    &["frida"],
+    &["intercept"],
+    &["repeater"],
+    &["intruder"],
+    &["patch"],
+    &["keystore"],
+    &["highlights"],
+    &["scripts"],
+];
+
+/// The `use` items of `src` that alias a name (`as`) or name a banned
+/// path's segments.
+fn use_violations(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(at) = rest.find("use ") {
+        let before = rest.get(..at).unwrap_or_default();
+        let starts_item = before.is_empty() || before.ends_with(['\n', ' ', '(', ')']);
+        let tail = rest.get(at..).unwrap_or_default();
+        let end = tail.find(';').map_or(tail.len(), |e| e + 1);
+        let item = tail.get(..end).unwrap_or_default();
+        rest = tail.get(end..).unwrap_or_default();
+        // Only items (`use`, `pub use`, `pub(crate) use` at a line start).
+        let line_start = before.rsplit('\n').next().unwrap_or_default().trim();
+        if !starts_item || !matches!(line_start, "" | "pub" | "pub(crate)" | "pub(super)") {
+            continue;
+        }
+        let words: Vec<&str> = item
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.contains(&"as") {
+            out.push(item.to_owned());
+            continue;
+        }
+        if BANNED_PATHS
+            .iter()
+            .any(|path| path.iter().all(|seg| words.contains(seg)))
+        {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
+#[test]
+fn the_scan_refuses_code_after_tests_and_hidden_imports() {
+    let tests = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+    assert_eq!(cut_checked(tests).unwrap(), "fn a() {}");
+    for bad in [
+        format!("{tests}fn evil() {{}}\n"),
+        format!("{tests}}}\n"),
+        "fn a() {}\n#[cfg(test)]\nmod tests {\n}\nmod more {\n}\n".to_owned(),
+        "fn a() {}\n".to_owned(),
+    ] {
+        assert!(cut_checked(&bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        "use crate::tools::{self, target};",
+        "use crate::{\n    tools::{plain_target, target},\n};",
+        "use crate::secrets::redact_secrets as clean_it;",
+        "pub(crate) use crate::proxy as p;",
+        "use crate::rules::RuleSet;",
+    ] {
+        assert_eq!(use_violations(bad).len(), 1, "{bad}");
+    }
+    for fine in [
+        "use crate::secrets::redact_secrets;",
+        "use crate::{FlowId, FlowState};",
+        "let x = c as u32; // not an import, and \"use these\" in text",
+    ] {
+        assert!(use_violations(fine).is_empty(), "{fine}");
+    }
 }
 
 #[test]
@@ -108,6 +215,14 @@ fn mcp_tools_never_change_state() {
         "WorkspaceStore::",
         "suppress(",
         "unsuppress",
+        // Changes through the core's own fields, and device commands.
+        "get_mut",
+        ".take()",
+        ".replace(",
+        "shell(",
+        "exec_out",
+        "exec_in",
+        "Adb::",
     ] {
         assert!(!src.contains(banned), "mcp_tools.rs names {banned}");
     }

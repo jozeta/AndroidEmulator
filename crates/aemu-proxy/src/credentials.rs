@@ -145,20 +145,119 @@ pub fn strip_user_info(host: &str) -> &str {
 }
 
 /// A header's value as "Export without credentials" writes it, and more:
-/// `[redacted]` for a credential header or a flagged value, and a value
-/// that holds a URL (`?` or `#`, as `Location` and `Referer` do) with its
-/// query and fragment masked as [`redacted_path`] masks them.
+/// `[redacted]` for a credential header or a flagged value; every URL in
+/// it (`scheme://…` or `//…`, as `Location`, `Referer` and `Link` hold
+/// them) without user info and with its path, query and fragment masked
+/// as [`redacted_path`] masks them; and a value with no URL but a `?` or
+/// `#` (a relative URL) masked as a path.
 pub fn redacted_header_value(h: &Header, is_secret: &dyn Fn(&str) -> bool) -> String {
     let r = Redactor {
         mode: CredentialMode::Redact,
         is_secret,
     };
     let value = r.header_value(h);
-    if value.contains(['?', '#']) {
+    if let Some(v) = redact_urls(&r, &value) {
+        v
+    } else if value.contains(['?', '#']) {
         r.path(&value)
     } else {
         value
     }
+}
+
+/// A form-urlencoded body with its pairs masked as [`redacted_path`] masks
+/// a query, and the value of any pair whose (decoded) name `also` flags.
+pub fn redacted_form_body(
+    text: &str,
+    is_secret: &dyn Fn(&str) -> bool,
+    also: &dyn Fn(&str) -> bool,
+) -> String {
+    let r = Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    };
+    text.split('&')
+        .map(|pair| {
+            let (n, v) = match pair.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (pair, None),
+            };
+            let (mask_name, mask_value) = r.pair_mask(n, v);
+            let named = || {
+                let name = percent_decode(n, true).to_lowercase().replace('-', "_");
+                also(&name)
+            };
+            let mask_value = mask_value || (v.is_some_and(|v| !v.is_empty()) && named());
+            match ((mask_name, mask_value), v) {
+                ((true, _), Some(_)) => format!("{REDACTED}={REDACTED}"),
+                ((true, _), None) => REDACTED.to_owned(),
+                ((false, true), _) => format!("{n}={REDACTED}"),
+                _ => pair.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// `text` with every URL in it (`scheme://…` or a `//…` at a word's
+/// start) rewritten: everything up to the last `@` of its authority
+/// dropped, and its path, query and fragment masked as
+/// [`Redactor::path`] masks them (URLs inside those too). A URL ends at
+/// whitespace, a quote or an angle bracket. `None` when there is no URL.
+fn redact_urls(r: &Redactor<'_>, text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search = 0;
+    let mut found = false;
+    while let Some(rel) = text.get(search..).and_then(|t| t.find("//")) {
+        let at = search + rel;
+        let before = text.get(..at).unwrap_or_default();
+        let start = if let Some(s) = before.strip_suffix(':') {
+            let begin = s
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+                .map_or(0, |p| p + 1);
+            let scheme = s.get(begin..).unwrap_or_default();
+            scheme
+                .starts_with(|c: char| c.is_ascii_alphabetic())
+                .then_some(begin)
+        } else if before.is_empty()
+            || before
+                .ends_with(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'' | '=' | '('))
+        {
+            Some(at)
+        } else {
+            None
+        };
+        // Not a URL's start (`a//b`, `1a://`): look further on.
+        if start.is_none() {
+            search = at + 2;
+            continue;
+        }
+        let body = at + 2;
+        let end = text
+            .get(body..)
+            .and_then(|t| {
+                t.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            })
+            .map_or(text.len(), |e| body + e);
+        let url = text.get(body..end).unwrap_or_default();
+        let auth_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let authority = url.get(..auth_end).unwrap_or_default();
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let rest = r.path(url.get(auth_end..).unwrap_or_default());
+        let rest = redact_urls(r, &rest).unwrap_or(rest);
+        out.push_str(text.get(copied..body).unwrap_or_default());
+        out.push_str(host);
+        out.push_str(&rest);
+        copied = end;
+        search = end;
+        found = true;
+    }
+    if !found {
+        return None;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    Some(out)
 }
 
 /// Query parameter names that carry a password or client secret (compared
@@ -607,6 +706,89 @@ pub(crate) mod tests {
         assert_eq!(
             redacted_header_value(&h("Accept", "text/html"), &never),
             "text/html"
+        );
+    }
+
+    #[test]
+    fn header_urls_lose_user_info_with_or_without_a_query() {
+        let never = |_: &str| false;
+        let h = |value: &str| Header {
+            name: "Location".into(),
+            value: value.as_bytes().to_vec(),
+        };
+        for (value, want) in [
+            ("https://user:pa55@10.0.2.2/next", "https://10.0.2.2/next"),
+            ("http://admin:pw@localhost:8080/", "http://localhost:8080/"),
+            (
+                "https://me:x@intranet/a?sid=s1&q=1",
+                "https://intranet/a?sid=[redacted]&q=1",
+            ),
+            (
+                "ftp://alice@files.example.com/f",
+                "ftp://files.example.com/f",
+            ),
+            ("//u:p@cdn.example.com/x#y", "//cdn.example.com/x#y"),
+            ("https://a@b:c@host/", "https://host/"),
+            ("https://example.com/plain", "https://example.com/plain"),
+            ("/relative/path", "/relative/path"),
+        ] {
+            assert_eq!(redacted_header_value(&h(value), &never), want, "{value}");
+        }
+        // A URL inside a longer value (`Link`, `Refresh`).
+        let link = Header {
+            name: "Link".into(),
+            value: b"<https://u:pw@api.example.com/n?token=t1>; rel=next".to_vec(),
+        };
+        assert_eq!(
+            redacted_header_value(&link, &never),
+            "<https://api.example.com/n?token=[redacted]>; rel=next"
+        );
+        // A URL inside another's query loses its user info too.
+        assert_eq!(
+            redacted_header_value(
+                &h("https://a.example/x?next=https://u:p@b.example/"),
+                &never
+            ),
+            "https://a.example/x?next=https://b.example/"
+        );
+        // Odd values never panic.
+        for odd in [
+            "://",
+            "a://",
+            "//",
+            "x:// @",
+            "1a://b",
+            "é://ü@ö/ä?ß#",
+            "<//>",
+            "h://@",
+            "h://a@",
+            "https://u:p@",
+            "//@//@//@",
+        ] {
+            let _ = redacted_header_value(&h(odd), &never);
+        }
+    }
+
+    #[test]
+    fn form_bodies_are_masked_by_name() {
+        let never = |_: &str| false;
+        let extra = |name: &str| name == "pin" || name == "code";
+        assert_eq!(
+            redacted_form_body(
+                "user=bob&pass=abc12&pwd=p&pin=1&code=c&session=s&sid=d&n=%2F",
+                &never,
+                &extra
+            ),
+            "user=bob&pass=[redacted]&pwd=[redacted]&pin=[redacted]&code=[redacted]\
+             &session=[redacted]&sid=[redacted]&n=%2F"
+        );
+        assert_eq!(
+            redacted_form_body("Pass+Word=x&a", &never, &extra),
+            "Pass+Word=x&a"
+        );
+        assert_eq!(
+            redacted_form_body("pass%77ord=x", &never, &extra),
+            "pass%77ord=[redacted]"
         );
     }
 

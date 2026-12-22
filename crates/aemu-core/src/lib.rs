@@ -151,6 +151,8 @@ pub use aemu_mcp::{
 pub use aemu_platform::{AccelStatus, AppPaths, create_owner_only_file, ensure_owner_only_dir};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;
+/// Whether a query or form field name carries a token, key or password.
+pub use aemu_proxy::is_token_param;
 pub use aemu_proxy::{
     AppSource, BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode,
     DEFAULT_AUTO_FORWARD, DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState,
@@ -179,7 +181,9 @@ pub use aemu_proxy::{
     WsPage,
 };
 /// The URL as the HAR "Export without credentials" writes it (for reports).
-pub use aemu_proxy::{redacted_header_value, redacted_path, redacted_url, strip_user_info};
+pub use aemu_proxy::{
+    redacted_form_body, redacted_header_value, redacted_path, redacted_url, strip_user_info,
+};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_VERSION,
     FridaAbi, FridaTool, InstalledComponent, License, Phase, Revision, UserError,

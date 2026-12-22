@@ -66,6 +66,9 @@ const FRAMING: usize = 1024;
 const STRINGS_LIMIT: Duration = Duration::from_secs(7);
 /// Sample flows named per finding.
 const FINDING_SAMPLES: usize = 5;
+/// How much past [`MAX_BODY_TEXT`] a body is read, so a secret the cut
+/// splits is still seen whole by the redaction before the cut.
+const BODY_REACH: usize = 4 * 1024;
 
 /// What the answer is when a lookup fails: the message to show.
 pub type QueryError = String;
@@ -122,6 +125,10 @@ pub struct FlowText {
     pub res_headers: Vec<Header>,
     pub req_body: Option<BodyBytes>,
     pub res_body: Option<BodyBytes>,
+    /// Whether "Export without credentials" would change the flow
+    /// (`flow_has_credentials`): a body that is neither a form nor JSON
+    /// is then shown as its size only.
+    pub has_credentials: bool,
 }
 
 /// One device's findings in the traffic shown and the open workspace's
@@ -166,8 +173,15 @@ pub struct XrefUseRow {
 #[derive(Clone, PartialEq, Eq)]
 pub struct StringHit {
     pub kind: String,
+    /// The snippet as the search cut it (raw).
     pub text: String,
     pub place: String,
+    /// The match's byte ranges in `text`.
+    pub matches: Vec<std::ops::Range<usize>>,
+    /// The secret ranges in `text`, found on the text around the cut window
+    /// (so a secret that the cut splits, or a PEM body without its BEGIN
+    /// line, is still a range).
+    pub secrets: Vec<std::ops::Range<usize>>,
 }
 
 /// Read-only snapshots, one per tool. None of these changes anything; the
@@ -583,6 +597,41 @@ fn finish_text(mut structured: Map<String, Value>, text: &str, cut_before: bool)
     }
 }
 
+/// `text` with each byte range of `ranges` (widened to whole characters,
+/// overlapping ones merged) shown as the redaction marker.
+fn mask_ranges(text: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|r| (floor_char(text, r.start), ceil_char(text, r.end)))
+        .filter(|(s, e)| s < e)
+        .collect();
+    sorted.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (s, e) in sorted {
+        if e <= done {
+            continue;
+        }
+        let s = s.max(done);
+        if s > done || done == 0 {
+            out.push_str(text.get(done..s).unwrap_or_default());
+            out.push_str(crate::REDACTED);
+        }
+        done = e;
+    }
+    out.push_str(text.get(done..).unwrap_or_default());
+    out
+}
+
+/// The smallest char boundary of `text` at or above `i`.
+fn ceil_char(text: &str, i: usize) -> usize {
+    let mut i = i.min(text.len());
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// The largest char boundary of `text` at or below `i`.
 fn floor_char(text: &str, i: usize) -> usize {
     let mut i = i.min(text.len());
@@ -922,6 +971,41 @@ fn level_name(l: LogLevel) -> &'static str {
     }
 }
 
+/// The processes (by pid) whose log is inside a private key's PEM block:
+/// the secret rules see one line at a time, so the base64 lines after a
+/// BEGIN line would otherwise come through.
+#[derive(Default)]
+struct KeyLines(HashMap<u32, bool>);
+
+impl KeyLines {
+    /// Whether `line` (raw, in order) is part of a logged private key: its
+    /// BEGIN line, base64 or PEM header lines after it, or its END line.
+    /// A line of any other kind ends the block for that process.
+    fn hides(&mut self, line: &LogLine) -> bool {
+        let m = line.message.trim();
+        if m.contains("-----BEGIN") && m.contains("PRIVATE KEY") {
+            self.0.insert(line.pid, true);
+            return true;
+        }
+        if self.0.get(&line.pid) != Some(&true) {
+            return false;
+        }
+        if m.contains("-----END") {
+            self.0.insert(line.pid, false);
+            return true;
+        }
+        let body = !m.is_empty()
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
+        let header = m.starts_with("Proc-Type:") || m.starts_with("DEK-Info:") || m.is_empty();
+        if body || header {
+            return true;
+        }
+        self.0.insert(line.pid, false);
+        false
+    }
+}
+
 /// A log line as an answer shows it: its texts cleaned and redacted.
 fn shown_line(line: &LogLine) -> LogLine {
     LogLine {
@@ -957,6 +1041,7 @@ fn logcat(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
     let mut annotator = Annotator::new(snap.system_pid);
     let mut pids = PidTracker::new();
     let mut matched: Vec<LogLine> = Vec::new();
+    let mut keys = KeyLines::default();
     for line in &snap.lines {
         // Markers, processes and `is:secret` come from the raw line; the
         // query's text tests see only what an answer shows (no oracle on
@@ -968,7 +1053,10 @@ fn logcat(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
             annotation,
             line,
         };
-        let shown = shown_line(line);
+        let mut shown = shown_line(line);
+        if keys.hides(line) {
+            shown.message = crate::REDACTED.to_owned();
+        }
         if parsed.matches(&shown, &info, newest) {
             matched.push(shown);
         }
@@ -1132,11 +1220,131 @@ fn head_text(first: &str, headers: &[Header]) -> String {
 }
 
 /// A body as text, or `binary, N bytes`.
-fn body_text(b: &BodyBytes) -> (String, bool) {
-    if b.encoded {
-        return (format!("binary, {} bytes (encoded)", b.stored), false);
+/// Field names a body is masked by beyond the URL's token and password
+/// parameters: one-time and PIN codes (compared in lower case, `-` read as
+/// `_`).
+const BODY_SECRET_NAMES: &[&str] = &[
+    "pin",
+    "otp",
+    "code",
+    "passcode",
+    "totp",
+    "mfa_code",
+    "auth_code",
+    "verification_code",
+    "security_code",
+    "one_time_code",
+    "cvv",
+    "cvc",
+];
+
+/// `name` in lower case with `-` read as `_`.
+fn field_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Whether a body field named `name` is masked: a token or password
+/// parameter, or one of [`BODY_SECRET_NAMES`].
+fn secret_field(name: &str) -> bool {
+    let name = field_name(name);
+    crate::is_token_param(&name) || BODY_SECRET_NAMES.contains(&name.as_str())
+}
+
+/// A JSON member whose value is a string (closed or cut at the end), a
+/// number or a boolean: the key and the value's range.
+static JSON_MEMBER: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#""((?:[^"\\\n]|\\.){1,128})"\s*:\s*("(?:[^"\\]|\\.)*(?:"|\z)|-?[0-9][0-9.eE+\-]*|true|false)"#,
+    )
+    .ok()
+});
+
+/// A JSON text (whole or cut) with the values of secret-named members
+/// masked, the rest as it was. `None` when the pattern can't be built (then
+/// the caller shows the size only).
+fn json_masked(text: &str) -> Option<String> {
+    let re = JSON_MEMBER.as_ref()?;
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for caps in re.captures_iter(text) {
+        let (Some(key), Some(value)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        if !secret_field(key.as_str()) {
+            continue;
+        }
+        out.push_str(text.get(done..value.start()).unwrap_or_default());
+        out.push('"');
+        out.push_str(crate::REDACTED);
+        out.push('"');
+        done = value.end();
     }
-    let shown = &b.bytes[..b.bytes.len().min(MAX_BODY_TEXT)];
+    out.push_str(text.get(done..).unwrap_or_default());
+    Some(out)
+}
+
+/// The `Content-Type` of `headers`, in lower case.
+fn content_type(headers: &[Header]) -> String {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| String::from_utf8_lossy(&h.value).to_lowercase())
+        .unwrap_or_default()
+}
+
+/// A body as shown: masked by name (a form's pairs as the URL's query, a
+/// JSON body's secret-named members), or only its size when the flow has
+/// credentials and the body is neither; cleaned and redacted whole, then
+/// cut to [`MAX_BODY_TEXT`]. Binary bodies are their size.
+fn body_text(b: &BodyBytes, headers: &[Header], has_credentials: bool) -> (String, bool) {
+    let (text, cut) = raw_body_text(b);
+    let Some(text) = text else {
+        return (binary_size(b), false);
+    };
+    let ct = content_type(headers);
+    let trimmed = text.trim_start();
+    let masked = if ct.contains("x-www-form-urlencoded") {
+        crate::redacted_form_body(text, &flagged, &secret_field)
+    } else if ct.contains("json") || trimmed.starts_with(['{', '[']) {
+        match json_masked(text) {
+            Some(t) => t,
+            None => return (format!("{}, {} bytes", crate::REDACTED, b.stored), false),
+        }
+    } else if has_credentials {
+        return (format!("{}, {} bytes", crate::REDACTED, b.stored), false);
+    } else {
+        text.to_owned()
+    };
+    let masked = clean(&masked);
+    let end = floor_char(&masked, MAX_BODY_TEXT);
+    let cut = cut || end < masked.len();
+    (masked.get(..end).unwrap_or_default().to_owned(), cut)
+}
+
+/// What a binary or encoded body shows.
+fn binary_size(b: &BodyBytes) -> String {
+    if b.encoded {
+        format!("binary, {} bytes (encoded)", b.stored)
+    } else {
+        format!("binary, {} bytes", b.stored)
+    }
+}
+
+/// A body's text as read (up to [`MAX_BODY_TEXT`] plus [`BODY_REACH`]),
+/// `None` when it is binary or encoded; and whether more was stored.
+fn raw_body_text(b: &BodyBytes) -> (Option<&str>, bool) {
+    if b.encoded {
+        return (None, false);
+    }
+    let shown = b.bytes.as_slice();
     let text = match std::str::from_utf8(shown) {
         Ok(t) => Some(t),
         // Cut inside a character at the end: the whole characters before.
@@ -1153,11 +1361,8 @@ fn body_text(b: &BodyBytes) -> (String, bool) {
             > t.chars().count().max(1)
     };
     match text {
-        Some(t) if !t.contains('\0') && !binary(t) => {
-            let cut = (t.len() as u64) < b.stored;
-            (t.to_owned(), cut)
-        }
-        _ => (format!("binary, {} bytes", b.stored), false),
+        Some(t) if !t.contains('\0') && !binary(t) => (Some(t), (t.len() as u64) < b.stored),
+        _ => (None, false),
     }
 }
 
@@ -1183,7 +1388,7 @@ fn traffic_flow(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError>
     let mut cut = false;
     let mut facts = Map::new();
     if let Some(b) = &f.req_body {
-        let (body, c) = body_text(b);
+        let (body, c) = body_text(b, &f.req_headers, f.has_credentials);
         cut |= c;
         facts.insert("request_body_bytes".into(), json!(b.stored));
         text.push('\n');
@@ -1194,7 +1399,7 @@ fn traffic_flow(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError>
     text.push_str(&head_text(&status_line, &f.res_headers));
     text.push('\n');
     if let Some(b) = &f.res_body {
-        let (body, c) = body_text(b);
+        let (body, c) = body_text(b, &f.res_headers, f.has_credentials);
         cut |= c;
         facts.insert("response_body_bytes".into(), json!(b.stored));
         text.push('\n');
@@ -1231,6 +1436,8 @@ struct Group {
     finding: Finding,
     count: usize,
     flows: Vec<u64>,
+    /// A member matched a suppression saved on its raw host.
+    raw_hidden: bool,
 }
 
 fn findings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
@@ -1250,13 +1457,19 @@ fn findings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
     for id in ids {
         let Some(s) = rows.get(id) else { continue };
         for f in data.by_flow.get(id).into_iter().flatten() {
-            let key = SuppressKey::finding(f.kind, &s.host, &s.path);
+            // Grouped and sorted by what is shown (no user info), so two
+            // groups never tell hidden user info apart; a suppression saved
+            // on the raw host still counts.
+            let key = SuppressKey::finding(f.kind, crate::strip_user_info(&s.host), &s.path);
+            let raw_hidden = hidden_set.contains(&SuppressKey::finding(f.kind, &s.host, &s.path));
             let g = groups.entry(key).or_insert_with(|| Group {
                 finding: f.clone(),
                 count: 0,
                 flows: Vec::new(),
+                raw_hidden: false,
             });
             g.count += 1;
+            g.raw_hidden |= raw_hidden;
             if f.severity() > g.finding.severity() {
                 g.finding = f.clone();
             }
@@ -1268,7 +1481,7 @@ fn findings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError> {
     let mut suppressed = 0usize;
     let mut kept: Vec<(SuppressKey, Group)> = Vec::new();
     for (key, g) in groups {
-        if hidden_set.contains(&key) {
+        if g.raw_hidden || hidden_set.contains(&key) {
             suppressed += 1;
         } else {
             kept.push((key, g));
@@ -1410,6 +1623,8 @@ fn workbench_method(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryEr
         _ => return Err("“view” must be smali or javalike.".into()),
     };
     let code = q.workbench_method(session, &key, javalike)?;
+    // Redacted whole before the cut, so a secret the cut splits is hidden.
+    let code = clean(&code);
     let cut = code.len() > MAX_METHOD_TEXT;
     let code = code
         .get(..floor_char(&code, MAX_METHOD_TEXT))
@@ -1428,14 +1643,14 @@ fn workbench_method(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryEr
 /// The query `key` names: a method or field (`->`), a class descriptor, or
 /// `string:<text>`.
 fn xref_target(key: &str) -> aemu_apk::XrefTarget {
-    use aemu_apk::XrefTarget as T;
+    use aemu_apk::XrefTarget;
     if let Some(text) = key.strip_prefix("string:") {
-        return T::Str(text.to_owned());
+        return XrefTarget::Str(text.to_owned());
     }
     match key.split_once("->") {
-        Some((_, rest)) if rest.contains('(') => T::Method(key.to_owned()),
-        Some(_) => T::Field(key.to_owned()),
-        None => T::Class(key.to_owned()),
+        Some((_, rest)) if rest.contains('(') => XrefTarget::Method(key.to_owned()),
+        Some(_) => XrefTarget::Field(key.to_owned()),
+        None => XrefTarget::Class(key.to_owned()),
     }
 }
 
@@ -1468,9 +1683,24 @@ fn workbench_strings(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryE
     let wanted = pattern.to_lowercase();
     let items: Vec<Value> = hits
         .into_iter()
-        .filter(|h| clean(&h.text).to_lowercase().contains(&wanted))
+        .filter_map(|h| {
+            // A match inside a secret is no hit (it would tell the hidden
+            // text); the secret ranges, found around the cut, are masked
+            // before anything else, then the text is cleaned.
+            let overlaps = h
+                .matches
+                .iter()
+                .any(|m| h.secrets.iter().any(|s| m.start < s.end && s.start < m.end));
+            if overlaps {
+                return None;
+            }
+            let shown = clean(&mask_ranges(&h.text, &h.secrets));
+            shown
+                .to_lowercase()
+                .contains(&wanted)
+                .then(|| json!({"kind": h.kind, "text": shown, "place": h.place}))
+        })
         .take(crate::workbench::MAX_CODE_HITS)
-        .map(|h| json!({"kind": h.kind, "text": h.text, "place": h.place}))
         .collect();
     let mut head = Map::new();
     head.insert("session".into(), json!(session));
@@ -1631,7 +1861,7 @@ impl McpQuery for CoreReader {
                 crate::BodyForm::Raw
             };
             let stored = info.decoded.map_or(info.len, |(n, _)| n);
-            let bytes = store.body(FlowId(id), side, form, 0, MAX_BODY_TEXT + 1)?;
+            let bytes = store.body(FlowId(id), side, form, 0, MAX_BODY_TEXT + BODY_REACH)?;
             Some(BodyBytes {
                 bytes,
                 stored,
@@ -1645,6 +1875,8 @@ impl McpQuery for CoreReader {
             summary: d.summary,
             req_headers: d.req_headers,
             res_headers: d.res_headers,
+            has_credentials: include_body
+                && crate::flow_has_credentials(&store, FlowId(id), &flagged),
         })
     }
 
@@ -1804,6 +2036,8 @@ impl McpQuery for CoreReader {
                 kind: format!("{:?}", h.kind),
                 text: h.snippet,
                 place: h.place,
+                matches: h.matches,
+                secrets: h.secrets,
             })
             .collect();
         Ok((hits, found.more, found.notes))
@@ -1812,6 +2046,8 @@ impl McpQuery for CoreReader {
 
 #[cfg(test)]
 mod tests {
+    // Fixtures give one match or secret range per hit.
+    #![allow(clippy::single_range_in_vec_init)]
     use super::*;
     use crate::findings::FindingKind;
     use aemu_proxy::{AppSource, EditMark, Origin, Transport};
@@ -2094,6 +2330,7 @@ mod tests {
                     decoded: false,
                     encoded: false,
                 }),
+                has_credentials: false,
             }),
             flows,
             findings: FindingsData {
@@ -2133,14 +2370,19 @@ mod tests {
                 })
                 .collect(),
             strings: (0..2_100)
-                .map(|i| StringHit {
-                    kind: "String".into(),
-                    text: if i == 0 {
+                .map(|i| {
+                    let text = if i == 0 {
                         secret.clone()
                     } else {
                         format!("text {i}")
-                    },
-                    place: "classes.dex".into(),
+                    };
+                    StringHit {
+                        kind: "String".into(),
+                        matches: vec![0..4],
+                        secrets: if i == 0 { vec![0..text.len()] } else { vec![] },
+                        text,
+                        place: "classes.dex".into(),
+                    }
                 })
                 .collect(),
             asked: Mutex::new(Vec::new()),
@@ -2652,6 +2894,7 @@ mod tests {
             }],
             req_body: None,
             res_body: None,
+            has_credentials: false,
         });
         let (mcp, _) = tools_of(fake);
         for (name, args) in [
@@ -2732,6 +2975,203 @@ mod tests {
         )
         .await;
         assert!(structured(&r)["total"].as_u64().unwrap() > 0);
+    }
+
+    /// Base64 key material as a PEM body holds it (64-character lines).
+    const KEY_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+
+    fn hit(
+        text: &str,
+        matches: Vec<std::ops::Range<usize>>,
+        secrets: Vec<std::ops::Range<usize>>,
+    ) -> StringHit {
+        StringHit {
+            kind: "String".into(),
+            text: text.into(),
+            place: "classes.dex".into(),
+            matches,
+            secrets,
+        }
+    }
+
+    #[tokio::test]
+    async fn strings_snippets_are_masked_before_the_cut() {
+        let tail = &token()[8..];
+        // A window that starts inside a PEM body (no BEGIN line), one that
+        // starts inside a token, and one whose match lies in a secret.
+        let pem = format!("keep {KEY_LINE}");
+        let cut = format!("keep {tail}");
+        let inside = "xx keepsecretvalue";
+        let (mcp, _) = tools_of(Fake {
+            strings: vec![
+                hit(&pem, vec![0..4], vec![5..pem.len()]),
+                hit(&cut, vec![0..4], vec![5..cut.len()]),
+                hit(inside, vec![3..7], vec![3..inside.len()]),
+                hit("keep plain", vec![0..4], vec![]),
+            ],
+            ..full()
+        });
+        let r = call(
+            &mcp,
+            "workbench_strings",
+            json!({"session": 3, "pattern": "keep"}),
+        )
+        .await;
+        let all = format!("{}{}", r.text, r.structured.clone().unwrap());
+        assert!(!all.contains("MIIEvQ"), "{all}");
+        assert!(!all.contains(&tail[..12]), "{all}");
+        assert!(!all.contains("secretvalue"), "{all}");
+        let s = structured(&r);
+        assert_eq!(s["total"], 3, "{all}");
+        assert_eq!(s["hits"][2]["text"], "keep plain");
+    }
+
+    #[tokio::test]
+    async fn body_and_method_are_redacted_before_the_cut() {
+        let secret = token();
+        let mut fake = full();
+        let mut body = "x".repeat(MAX_BODY_TEXT - 10).into_bytes();
+        body.extend_from_slice(secret.as_bytes());
+        body.extend_from_slice(b" tail");
+        let stored = body.len() as u64;
+        if let Some(f) = fake.flow.as_mut() {
+            f.req_body = Some(BodyBytes {
+                bytes: body,
+                stored,
+                decoded: false,
+                encoded: false,
+            });
+        }
+        fake.method = format!("{}{secret} tail", "x".repeat(MAX_METHOD_TEXT - 10));
+        let (mcp, _) = tools_of(fake);
+        let r = call(
+            &mcp,
+            "traffic_flow",
+            json!({"flow": 301, "include_body": true}),
+        )
+        .await;
+        assert!(!r.text.contains(&secret[..10]), "a token prefix leaked");
+        let r = call(
+            &mcp,
+            "workbench_method",
+            json!({"session": 3, "method": "La;->b()V"}),
+        )
+        .await;
+        assert!(!r.text.contains(&secret[..10]), "a token prefix leaked");
+    }
+
+    fn login_flow(content_type: &str, body: &str, has_credentials: bool) -> FlowText {
+        FlowText {
+            summary: summary(
+                310,
+                "dev1",
+                "api.example.com",
+                "/login",
+                FlowState::Complete,
+            ),
+            req_headers: vec![Header {
+                name: "Content-Type".into(),
+                value: content_type.as_bytes().to_vec(),
+            }],
+            res_headers: vec![],
+            req_body: Some(BodyBytes {
+                bytes: body.as_bytes().to_vec(),
+                stored: body.len() as u64,
+                decoded: false,
+                encoded: false,
+            }),
+            res_body: None,
+            has_credentials,
+        }
+    }
+
+    async fn flow_text(f: FlowText) -> String {
+        let (mcp, _) = tools_of(Fake {
+            flow: Some(f),
+            ..full()
+        });
+        call(
+            &mcp,
+            "traffic_flow",
+            json!({"flow": 310, "include_body": true}),
+        )
+        .await
+        .text
+    }
+
+    #[tokio::test]
+    async fn bodies_mask_login_fields_by_name() {
+        let values = [
+            "abc12", "pwdv9", "4711", "sessv5", "sidv3", "codev1", "pwv0",
+        ];
+        let form = "user=bob&pass=abc12&pwd=pwdv9&pin=4711&session=sessv5&sid=sidv3&code=codev1\
+                    &Password=pwv0&next=%2Fhome";
+        let text = flow_text(login_flow("application/x-www-form-urlencoded", form, false)).await;
+        for v in values {
+            assert!(!text.contains(v), "form {v}: {text}");
+        }
+        assert!(
+            text.contains("user=bob") && text.contains("next=%2Fhome"),
+            "{text}"
+        );
+        let json_body = r#"{"user":"bob","pass":"abc12","pwd":"pwdv9","pin":4711,"session":"sessv5",
+            "sid":"sidv3","code":"codev1","nested":{"Password":"pwv0"},"note":"hi"}"#;
+        let text = flow_text(login_flow(
+            "application/json; charset=utf-8",
+            json_body,
+            false,
+        ))
+        .await;
+        for v in values {
+            assert!(!text.contains(v), "json {v}: {text}");
+        }
+        assert!(
+            text.contains(r#""user":"bob""#) && text.contains(r#""note":"hi""#),
+            "{text}"
+        );
+        // A cut JSON body is still masked by name.
+        let cut = r#"{"user":"bob","password":"pwv0"#;
+        let text = flow_text(login_flow("application/json", cut, false)).await;
+        assert!(!text.contains("pwv0"), "{text}");
+        // A body that is neither, in a flow with credentials: only its size.
+        let blob = "opaque blob qwerty";
+        let text = flow_text(login_flow("text/plain", blob, true)).await;
+        assert!(!text.contains("qwerty"), "{text}");
+        assert!(text.contains(&format!("{} bytes", blob.len())), "{text}");
+        let text = flow_text(login_flow("text/plain", blob, false)).await;
+        assert!(text.contains("qwerty"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn logged_private_keys_are_masked_across_lines() {
+        let line = |pid: u32, message: &str| LogLine {
+            pid,
+            ..log(0, "Keys", message)
+        };
+        let mut fake = full();
+        fake.log = Some(LogSnapshot {
+            lines: vec![
+                line(77, "-----BEGIN PRIVATE KEY-----"), // fake fixture, secret-scan:allow
+                line(77, KEY_LINE),
+                line(88, "hello from another process"),
+                line(77, &KEY_LINE[..40]),
+                line(77, "-----END PRIVATE KEY-----"),
+                line(77, "after the key"),
+            ],
+            system_pid: None,
+        });
+        let (mcp, _) = tools_of(fake);
+        let r = call(&mcp, "logcat", json!({"device": "dev1"})).await;
+        let all = format!("{}{}", r.text, r.structured.clone().unwrap());
+        assert!(!all.contains("MIIEvQ"), "{all}");
+        assert!(all.contains("hello from another process") && all.contains("after the key"));
+        let r = call(
+            &mcp,
+            "logcat",
+            json!({"device": "dev1", "query": "message:MIIEvQ"}),
+        )
+        .await;
+        assert_eq!(structured(&r)["total"], 0);
     }
 
     #[tokio::test]

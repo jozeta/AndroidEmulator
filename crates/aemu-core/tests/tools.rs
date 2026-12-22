@@ -1664,9 +1664,14 @@ fn the_logcat_tool_reads_the_ring_of_the_running_stream() {
     let notes = ask("tag:NotesApp");
     assert_eq!(notes["total"], 2, "{notes}");
     assert_eq!(notes["lines"][0]["process"], "com.example.notes");
-    // The count of logcat processes started is still one.
+    // The stop goes through the command loop: wait (bounded) for it.
     tool(&h, &id, ToolCommand::StopLogcat);
-    let stopped = ask("");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut stopped = ask("");
+    while stopped["status"] != aemu_core::NO_LOG_LINES && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stopped = ask("");
+    }
     assert_eq!(stopped["status"], aemu_core::NO_LOG_LINES, "{stopped}");
     let logcats = argv(&h.adb_log)
         .iter()

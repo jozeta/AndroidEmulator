@@ -48,7 +48,8 @@ pub use body::BodySink;
 pub use check::CHECK_HOST;
 pub use credentials::{
     CredentialMode, REDACTED, has_credentials, is_credential_header, is_password_param,
-    is_token_param, redacted_header_value, redacted_path, redacted_url, strip_user_info,
+    is_token_param, redacted_form_body, redacted_header_value, redacted_path, redacted_url,
+    strip_user_info,
 };
 pub use curl::{MAX_CURL_BODY, is_invisible_format, shell_quote, to_curl, to_curl_checked};
 pub use engine::{
