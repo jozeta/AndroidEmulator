@@ -5,25 +5,32 @@
 // method is called. The host checks every name and cap again.
 //
 // Payloads (each at most PAYLOAD_MAX bytes of JSON, sent at most
-// PER_TICK every TICK_MS, under the event rate cap):
+// PER_TICK every TICK_MS, under the event rate cap). Nothing is left out
+// uncounted: a name or method that can't be read or sent is in the
+// summary, and so are the classes a time limit left unread.
 //   { names: [class name, ...] }                        at most `batch` names
 //   { classes: [{ c: class name, m: [[name, [param type names], return type name], ...], more: n }] }
-//   { summary: { matched, namesOver, skipped, failed, classesOver, methodsOver, totalOver } }
+//   { summary: { matched, namesOver, skipped, failed, classesOver, methodsOver, totalOver,
+//                methodsSkipped, timedOut } }
 // then `done`.
 
 import Java from 'frida-java-bridge';
 import { payload, done } from './runtime.js';
 
-// A payload's JSON, counted as UTF-8 at worst six bytes a non-ASCII unit
-// (an escape), stays well under the host's 64 KiB line.
-const PAYLOAD_MAX = 40 * 1024;
-// Longest class, method or type name sent, in UTF-16 units.
-const NAME_MAX = 1024;
+// A payload's JSON, counted at worst six bytes a non-ASCII unit (an
+// escape): with Frida's send wrapper and the nonce around it, the line
+// stays under the 4 KiB at which adb cuts the run's output.
+const PAYLOAD_MAX = 3584;
+// Longest class, method or type name sent, counted as above.
+const NAME_BYTES = 1024;
 // Largest one method's entry; a larger one is skipped and counted.
-const METHOD_MAX = 8 * 1024;
-// 100 payloads a second, half the event rate cap: nothing is dropped.
-const PER_TICK = 10;
+const METHOD_MAX = 2048;
+// 150 payloads a second, under the event rate cap of 200: nothing is
+// dropped.
+const PER_TICK = 15;
 const TICK_MS = 100;
+// The methods of classes still unread after this are left out (counted).
+const DEADLINE_MS = 60000;
 
 // A whole number from the config within [0, max]; `fallback` otherwise.
 function count (value, fallback, max) {
@@ -41,9 +48,10 @@ function size (json) {
   return n;
 }
 
-// Whether `name` can be sent whole: a non-empty string within NAME_MAX.
+// Whether `name` can be sent whole: a non-empty string within NAME_BYTES.
 function sendable (name) {
-  return typeof name === 'string' && name.length > 0 && name.length <= NAME_MAX;
+  return typeof name === 'string' && name.length > 0 && name.length <= NAME_BYTES &&
+    size(JSON.stringify(name)) <= NAME_BYTES;
 }
 
 // The name of a java.lang.Class wrapper, or null.
@@ -121,7 +129,18 @@ function collect (config) {
   const maxPerClass = count(config.maxPerClass, 200, 200);
   const maxTotal = count(config.maxTotal, 100000, 100000);
   const batch = count(config.batch, 500, 500);
-  const summary = { matched: 0, namesOver: 0, skipped: 0, failed: 0, classesOver: 0, methodsOver: 0, totalOver: 0 };
+  const summary = {
+    matched: 0,
+    namesOver: 0,
+    skipped: 0,
+    failed: 0,
+    classesOver: 0,
+    methodsOver: 0,
+    totalOver: 0,
+    methodsSkipped: 0,
+    timedOut: 0
+  };
+  const deadline = Date.now() + DEADLINE_MS;
   const out = [];
   let names = [];
   Java.performNow(() => {
@@ -165,6 +184,10 @@ function collect (config) {
         summary.classesOver = names.length - maxClasses;
         break;
       }
+      if (Date.now() > deadline) {
+        summary.timedOut = Math.min(names.length, maxClasses) - i;
+        break;
+      }
       const cls = find(ClassClass, loaders, names[i]);
       if (cls === null) {
         summary.failed++;
@@ -178,6 +201,8 @@ function collect (config) {
           const e = entry('<init>', ctors[k].getParameterTypes(), 'void');
           if (e !== null) {
             methods.push(e);
+          } else {
+            summary.methodsSkipped++;
           }
         }
         const ms = cls.getDeclaredMethods();
@@ -186,6 +211,8 @@ function collect (config) {
           const e = entry(m.getName(), m.getParameterTypes(), typeName(m.getReturnType()));
           if (e !== null) {
             methods.push(e);
+          } else {
+            summary.methodsSkipped++;
           }
         }
       } catch (e) {
@@ -212,7 +239,7 @@ function collect (config) {
       let bytes = size(JSON.stringify(r.c)) + 64;
       for (const m of r.m) {
         const n = size(JSON.stringify(m)) + 1;
-        if (group.length > 0 && bytes + n > PAYLOAD_MAX / 2) {
+        if (group.length > 0 && bytes + n > PAYLOAD_MAX - 128) {
           parts.push({ c: r.c, m: group, more: 0 });
           group = [];
           bytes = size(JSON.stringify(r.c)) + 64;

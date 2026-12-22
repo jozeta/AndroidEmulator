@@ -524,8 +524,17 @@ mod tests {
         assert!(js.contains("ClassClass.forName(name, false, loaders[i])"));
         assert!(!js.contains("toString()") && !js.contains(".$new("));
         // Paced under the event cap, each payload well under the line cap.
-        assert!(js.contains("const PER_TICK = 10;") && js.contains("const TICK_MS = 100;"));
-        assert!(js.contains("const PAYLOAD_MAX = 40 * 1024;"));
+        assert!(js.contains("const PER_TICK = 15;") && js.contains("const TICK_MS = 100;"));
+        // adb cuts run output at 4 KiB a line: a payload, with the send
+        // wrapper and the nonce around it, stays under that.
+        assert!(js.contains("const PAYLOAD_MAX = 3584;"));
+        const { assert!(3584 + 256 < aemu_adb::MAX_LINE_BYTES) };
+        assert!(js.contains("const NAME_BYTES = 1024;") && js.contains("const METHOD_MAX = 2048;"));
+        // Nothing is left out uncounted: every unsendable entry, and a
+        // listing that hits its time limit, is in the summary.
+        assert_eq!(js.matches("summary.methodsSkipped++;").count(), 2);
+        assert!(js.contains("const DEADLINE_MS = 60000;"));
+        assert!(js.contains("summary.timedOut = Math.min(names.length, maxClasses) - i;"));
         // The caps come from the config, never above ours.
         for cap in [
             format!("count(config.maxNames, {MAX_CLASS_NAMES}, {MAX_CLASS_NAMES})"),

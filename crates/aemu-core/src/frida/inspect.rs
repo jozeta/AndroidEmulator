@@ -195,9 +195,12 @@ fn keyable(name: &str, method: bool) -> bool {
     }
     !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
-        && !name
-            .chars()
-            .any(|c| matches!(c, ';' | '/' | '[' | '(' | ')' | '<' | '>') || c.is_whitespace())
+        && !name.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '/' | '[' | '(' | ')' | '<' | '>' | ',' | '\u{fffd}'
+            ) || c.is_whitespace()
+        })
         && !(method && name.contains('.'))
         && !name.starts_with('.')
         && !name.ends_with('.')
@@ -309,6 +312,9 @@ fn overload(class: &str, entry: &Value) -> Option<LiveOverload> {
     } else {
         format!("{ret_java} {name}({args})")
     };
+    if display.chars().count() > aemu_adb::LINE_LIMIT {
+        return None;
+    }
     Some(LiveOverload { key, display })
 }
 
@@ -537,7 +543,7 @@ impl ClassCollector {
                 counted(classes_over, "class", "classes")
             ));
         }
-        let per_class = self.per_class_over;
+        let per_class = self.per_class_over.max(claimed(&summary, "methodsOver"));
         if per_class > 0 {
             partial.push(format!(
                 "Partial: {} past {} in a class aren't listed.",
@@ -551,6 +557,20 @@ impl ClassCollector {
                 "Partial: {} past {} in all aren't listed.",
                 counted(total_over, "method", "methods"),
                 grouped(MAX_METHODS_TOTAL as u64)
+            ));
+        }
+        let timed_out = claimed(&summary, "timedOut");
+        if timed_out > 0 {
+            partial.push(format!(
+                "Partial: the listing reached its time limit; the methods of {} weren't read.",
+                counted(timed_out, "class", "classes")
+            ));
+        }
+        let skipped = claimed(&summary, "methodsSkipped");
+        if skipped > 0 {
+            partial.push(format!(
+                "Partial: {} couldn't be read on the device and were left out.",
+                counted(skipped, "method", "methods")
             ));
         }
         let failed = claimed(&summary, "failed");
@@ -1267,6 +1287,120 @@ mod tests {
             "{:?}",
             l.partial
         );
+    }
+
+    #[test]
+    fn dropped_method_entries_are_counted() {
+        // Entries the script couldn't read or send are counted there and
+        // said here.
+        let mut c = collector("");
+        c.payload(methods_of("a.B", 2));
+        c.payload(json!({ "summary": { "methodsSkipped": 3 } }));
+        let l = c.finish(None);
+        assert!(
+            l.partial
+                .iter()
+                .any(|p| p.starts_with("Partial: 3 methods couldn't be read")),
+            "{:?}",
+            l.partial
+        );
+        // The script's count of methods past the per-class cap is used
+        // when it is the larger.
+        let mut c = collector("");
+        c.payload(methods_of("a.B", 2));
+        c.payload(json!({ "summary": { "methodsOver": 7 } }));
+        let l = c.finish(None);
+        assert!(
+            l.partial.iter().any(|p| p.contains("7 methods past 200")),
+            "{:?}",
+            l.partial
+        );
+        // A listing stopped by the script's time limit says so.
+        let mut c = collector("");
+        c.payload(json!({ "summary": { "timedOut": 12 } }));
+        let l = c.finish(None);
+        assert!(
+            l.partial.iter().any(|p| p.contains("12 classes")),
+            "{:?}",
+            l.partial
+        );
+        // A name the parser had to repair (a lone surrogate became U+FFFD)
+        // isn't the real name: left out, counted.
+        let mut c = collector("");
+        feed_names(&mut c, &["a.B\u{fffd}".into()]);
+        c.payload(
+            json!({ "classes": [{ "c": "a.C", "m": [["f\u{fffd}", [], "void"]], "more": 0 }] }),
+        );
+        let l = c.finish(None);
+        assert_eq!(l.classes.len(), 1);
+        assert!(l.classes[0].methods.is_empty());
+        assert!(
+            l.partial.iter().any(|p| p.contains("2 names")),
+            "{:?}",
+            l.partial
+        );
+    }
+
+    /// A classes run's pump with its nonce.
+    fn listing_pump() -> (super::super::runs::Pump, RunNonce) {
+        let nonce = RunNonce::new_random().unwrap();
+        let mode = InspectMode::classes(nonce.clone(), PKG.into(), "a".into());
+        (super::super::runs::Pump::inspect(mode), nonce)
+    }
+
+    #[test]
+    fn cut_payload_line_marks_partial() {
+        let (_dir, core) = core_with_device();
+        let run = RunId(9);
+        let (mut pump, nonce) = listing_pump();
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"ready""#));
+        // adb cut a payload line at its limit: unreadable, so the listing
+        // is missing a part.
+        let long = ours(
+            &nonce,
+            &format!(
+                r#""kind":"payload","data":{{"names":["a.{}"]}}"#,
+                "x".repeat(aemu_adb::MAX_LINE_BYTES)
+            ),
+        );
+        let cut = format!("{}…", &long[..aemu_adb::MAX_LINE_BYTES]);
+        assert!(pump.line(&core, DEV, run, &cut).is_none());
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#));
+        let l = class_listing(&core, DEV, PKG).unwrap();
+        assert!(
+            l.partial.iter().any(|p| p.contains("1 part ")),
+            "{:?}",
+            l.partial
+        );
+    }
+
+    #[test]
+    fn over_cap_line_marks_partial() {
+        let (_dir, core) = core_with_device();
+        let run = RunId(9);
+        let (mut pump, nonce) = listing_pump();
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"ready""#));
+        // An event line longer than the parser reads (not cut by adb).
+        let huge = ours(
+            &nonce,
+            &format!(
+                r#""kind":"payload","data":{{"names":["a.{}"]}}"#,
+                "x".repeat(aemu_frida::MAX_LINE)
+            ),
+        );
+        assert!(pump.line(&core, DEV, run, &huge).is_none());
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#));
+        let l = class_listing(&core, DEV, PKG).unwrap();
+        assert!(
+            l.partial.iter().any(|p| p.contains("1 part ")),
+            "{:?}",
+            l.partial
+        );
+        // Long console text that isn't event-shaped counts nothing.
+        let (mut pump, nonce) = listing_pump();
+        pump.line(&core, DEV, run, &"y".repeat(aemu_frida::MAX_LINE + 10));
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#));
+        assert!(class_listing(&core, DEV, PKG).unwrap().partial.is_empty());
     }
 
     struct Rng(u64);

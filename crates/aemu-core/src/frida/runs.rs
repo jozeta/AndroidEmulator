@@ -1454,10 +1454,18 @@ impl Pump {
         {
             return Some(Outcome::Failed(why.to_owned()));
         }
-        if is_cut_output(line) {
+        // An inspection's event line longer than the parser reads (adb
+        // cuts lines first, so this is a backstop): lost, and its handler
+        // knows.
+        let over_cap =
+            self.inspect.is_some() && line.starts_with('{') && line.len() > aemu_frida::MAX_LINE;
+        if over_cap || is_cut_output(line) {
             // Script output adb cut at its line limit: unreadable, counted.
             self.too_long = self.too_long.saturating_add(1);
             self.drop_some(1);
+            if let Some(m) = self.inspect.as_mut() {
+                m.on_lost(1);
+            }
             if !self.seen_event && line.contains(r#""type":"error""#) {
                 let why = ERROR_TOO_LONG.to_owned();
                 return Some(if self.nonce.is_some() {
