@@ -357,8 +357,12 @@ impl fmt::Debug for WorkbenchWindow {
 
 impl WorkbenchWindow {
     fn new(source: WorkbenchSource, open_request: u64) -> WorkbenchWindow {
+        // A dump's workbench hands its hook templates to the device window
+        // it was recorded in, as an installed app's does.
         let device = match &source {
-            WorkbenchSource::App { device, .. } => Some(device.clone()),
+            WorkbenchSource::App { device, .. } | WorkbenchSource::Dumped { device, .. } => {
+                Some(device.clone())
+            }
             WorkbenchSource::File(_) => None,
         };
         WorkbenchWindow {
@@ -402,6 +406,7 @@ impl WorkbenchWindow {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             (None, WorkbenchSource::App { package, .. }) => package.clone(),
+            (None, WorkbenchSource::Dumped { package, .. }) => format!("{package} · loaded code"),
         };
         format!("Workbench: {}", clean(&name, TITLE_LIMIT))
     }

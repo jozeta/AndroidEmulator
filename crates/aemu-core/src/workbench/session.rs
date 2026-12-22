@@ -127,26 +127,18 @@ fn copy_failed(e: &std::io::Error) -> UserError {
     )
 }
 
-/// Copies the local file `src` into the new owner-only file `dest` in
-/// pieces, looking at `stop` between them, never reading more than
-/// `MAX_APK_BYTES` (one more byte is refused), and only with its size plus
-/// `MIN_FREE_DISK` free. The file is opened first (non-blocking on Unix, so
-/// a FIFO can't hang it) and refused unless that handle is a plain file.
-/// Blocking.
-pub(crate) fn copy_local(
-    src: &Path,
-    dest: &Path,
-    free: super::hex::FreeSpace<'_>,
-    stop: &CancellationToken,
-) -> Result<(), UserError> {
-    use std::io::{Read, Write};
-    let unreadable = |e: &std::io::Error| {
-        uerr(
-            "Couldn't read that file",
-            "Check that it still exists.",
-            e.to_string(),
-        )
-    };
+fn unreadable(e: &std::io::Error) -> UserError {
+    uerr(
+        "Couldn't read that file",
+        "Check that it still exists.",
+        e.to_string(),
+    )
+}
+
+/// Opens the local file `src` for reading (non-blocking on Unix, so a FIFO
+/// can't hang it): the handle and its size, or `None` when that handle
+/// isn't a plain file.
+fn open_plain(src: &Path) -> std::io::Result<Option<(std::fs::File, u64)>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -154,34 +146,40 @@ pub(crate) fn copy_local(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let f = options.open(src).map_err(|e| unreadable(&e))?;
-    let meta = f.metadata().map_err(|e| unreadable(&e))?;
-    if !meta.is_file() {
-        return Err(uerr("That isn't a file", "Choose an APK file.", ""));
-    }
-    if meta.len() > MAX_APK_BYTES {
-        return Err(too_big());
-    }
+    let f = options.open(src)?;
+    let meta = f.metadata()?;
+    Ok(meta.is_file().then_some((f, meta.len())))
+}
+
+/// Whether the folder of `dest` has `size` plus `MIN_FREE_DISK` free.
+fn check_room(dest: &Path, size: u64, free: super::hex::FreeSpace<'_>) -> Result<(), UserError> {
     let dir = dest.parent().unwrap_or(dest);
     match free(dir) {
-        Ok(n) if n >= MIN_FREE_DISK.saturating_add(meta.len()) => {}
-        Ok(_) => {
-            return Err(uerr(
-                "Not enough free disk space to copy the APK",
-                "Free some disk space and try again.",
-                "",
-            ));
-        }
-        Err(e) => {
-            return Err(uerr(
-                "Couldn't read the free disk space",
-                "Nothing was copied. Check the disk and try again.",
-                e.to_string(),
-            ));
-        }
+        Ok(n) if n >= MIN_FREE_DISK.saturating_add(size) => Ok(()),
+        Ok(_) => Err(uerr(
+            "Not enough free disk space to copy the APK",
+            "Free some disk space and try again.",
+            "",
+        )),
+        Err(e) => Err(uerr(
+            "Couldn't read the free disk space",
+            "Nothing was copied. Check the disk and try again.",
+            e.to_string(),
+        )),
     }
-    let mut out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
-    let mut src = f.take(MAX_APK_BYTES + 1);
+}
+
+/// Copies all of `src` into `out` in pieces, looking at `stop` between
+/// them; more than `cap` bytes is `over`.
+fn copy_pieces(
+    src: std::fs::File,
+    out: &mut impl std::io::Write,
+    cap: u64,
+    over: fn() -> UserError,
+    stop: &CancellationToken,
+) -> Result<(), UserError> {
+    use std::io::Read;
+    let mut src = src.take(cap.saturating_add(1));
     let mut buf = vec![0u8; COPY_PIECE];
     let mut total = 0u64;
     loop {
@@ -197,11 +195,167 @@ pub(crate) fn copy_local(
             break;
         };
         total = total.saturating_add(n as u64);
-        if total > MAX_APK_BYTES {
-            return Err(too_big());
+        if total > cap {
+            return Err(over());
         }
         out.write_all(piece).map_err(|e| copy_failed(&e))?;
     }
+    Ok(())
+}
+
+/// Copies the local file `src` into the new owner-only file `dest` in
+/// pieces, looking at `stop` between them, never reading more than
+/// `MAX_APK_BYTES` (one more byte is refused), and only with its size plus
+/// `MIN_FREE_DISK` free. The file is opened first (non-blocking on Unix, so
+/// a FIFO can't hang it) and refused unless that handle is a plain file.
+/// Blocking.
+pub(crate) fn copy_local(
+    src: &Path,
+    dest: &Path,
+    free: super::hex::FreeSpace<'_>,
+    stop: &CancellationToken,
+) -> Result<(), UserError> {
+    let Some((f, len)) = open_plain(src).map_err(|e| unreadable(&e))? else {
+        return Err(uerr("That isn't a file", "Choose an APK file.", ""));
+    };
+    if len > MAX_APK_BYTES {
+        return Err(too_big());
+    }
+    check_room(dest, len, free)?;
+    let mut out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
+    copy_pieces(f, &mut out, MAX_APK_BYTES, too_big, stop)
+}
+
+// ---- dumped files (M7 D6.4) ----
+
+/// What a dumped file is: a DEX opened directly, or a `.jar`, `.zip` or
+/// `.apk` (any ZIP archive) opened like an APK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpKind {
+    Dex,
+    Archive,
+}
+
+/// How a dump that fails [`check_dump`] starts its reason.
+pub const NOT_A_DEX: &str = "Not a DEX we can read";
+/// The entry a dump that isn't a DEX we can read is shown as, in hex only.
+pub const DUMP_ENTRY: &str = "dump.bin";
+/// The entry a raw DEX dump is shown as (the name Android loads first).
+const DEX_ENTRY: &str = "classes.dex";
+/// Longest reason text kept from a parser's error.
+const REASON_CHARS: usize = 300;
+
+fn dump_too_big() -> UserError {
+    uerr(
+        "The dumped file is larger than 128 MiB",
+        "Look at it with another tool.",
+        "",
+    )
+}
+
+/// Checks the dumped file at `path` with the DEX model (hostile input, at
+/// most `MAX_DEX_BYTES`): a DEX that parses is [`DumpKind::Dex`]; a ZIP
+/// archive whose `classes.dex` parses is [`DumpKind::Archive`]. Anything
+/// else is "Not a DEX we can read: <reason>" (plain, our own words and the
+/// parser's). Blocking.
+pub fn check_dump(path: &Path) -> Result<DumpKind, String> {
+    use std::io::Read;
+    let fail = |why: &str| {
+        let cut: String = why.chars().take(REASON_CHARS).collect();
+        format!("{NOT_A_DEX}: {}", aemu_adb::sanitize_line(&cut, false))
+    };
+    let max = aemu_apk::MAX_DEX_BYTES as u64;
+    let (f, len) = match open_plain(path) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return Err(fail("it isn't a plain file")),
+        Err(_) => return Err(fail("it couldn't be read")),
+    };
+    if len == 0 {
+        return Err(fail("it is empty"));
+    }
+    if len > max {
+        return Err(fail("it is over 128 MiB"));
+    }
+    let mut bytes = Vec::new();
+    if f.take(max + 1).read_to_end(&mut bytes).is_err() {
+        return Err(fail("it couldn't be read"));
+    }
+    if bytes.len() as u64 > max {
+        return Err(fail("it is over 128 MiB"));
+    }
+    let head = bytes.get(..8).unwrap_or_default();
+    if aemu_apk::has_dex_magic(head) {
+        return parse_model(bytes)
+            .map(|()| DumpKind::Dex)
+            .map_err(|e| fail(&e));
+    }
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(fail(
+            "it starts with neither the DEX magic nor a ZIP header",
+        ));
+    }
+    drop(bytes);
+    let mut apk =
+        aemu_apk::open_apk(path).map_err(|e| fail(&format!("its archive can't be read ({e})")))?;
+    if !apk.entries().iter().any(|e| e.name == DEX_ENTRY) {
+        return Err(fail("its archive holds no classes.dex"));
+    }
+    let dex = apk
+        .read_entry(DEX_ENTRY, aemu_apk::MAX_DEX_BYTES)
+        .map_err(|e| fail(&format!("its classes.dex: {e}")))?;
+    parse_model(dex)
+        .map(|()| DumpKind::Archive)
+        .map_err(|e| fail(&format!("its classes.dex: {e}")))
+}
+
+/// Parses `bytes` with the DEX model (a panic is a refusal too).
+fn parse_model(bytes: Vec<u8>) -> Result<(), String> {
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aemu_apk::parse_dex(Arc::from(bytes))
+    }));
+    match parsed {
+        Ok(Ok(dexes)) if !dexes.is_empty() => Ok(()),
+        Ok(Ok(_)) => Err("it holds no DEX file".to_owned()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("its DEX model couldn't be read".to_owned()),
+    }
+}
+
+/// Copies dump `src` into the session as the new owner-only file `dest`:
+/// an archive as it is; a DEX as the one stored entry `classes.dex` of a
+/// ZIP, and anything else as the stored entry [`DUMP_ENTRY`] (hex only), so
+/// the session reads every dump as it reads an APK. Checked here again
+/// ([`check_dump`]): the kind comes from the bytes, never from the name.
+/// At most `MAX_DEX_BYTES`, with its size plus `MIN_FREE_DISK` free.
+/// Blocking.
+pub(crate) fn copy_dump(
+    src: &Path,
+    dest: &Path,
+    free: super::hex::FreeSpace<'_>,
+    stop: &CancellationToken,
+) -> Result<(), UserError> {
+    let entry = match check_dump(src) {
+        Ok(DumpKind::Archive) => return copy_local(src, dest, free, stop),
+        Ok(DumpKind::Dex) => DEX_ENTRY,
+        Err(_) => DUMP_ENTRY,
+    };
+    let Some((f, len)) = open_plain(src).map_err(|e| unreadable(&e))? else {
+        return Err(uerr("That isn't a file", "", ""));
+    };
+    let max = aemu_apk::MAX_DEX_BYTES as u64;
+    if len > max {
+        return Err(dump_too_big());
+    }
+    check_room(dest, len, free)?;
+    let zip_failed = |e: zip::result::ZipError| copy_failed(&std::io::Error::other(e));
+    let out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
+    let mut w = zip::ZipWriter::new(out);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(false);
+    w.start_file(entry, options).map_err(zip_failed)?;
+    copy_pieces(f, &mut w, max, dump_too_big, stop)?;
+    w.finish().map_err(zip_failed)?;
     Ok(())
 }
 

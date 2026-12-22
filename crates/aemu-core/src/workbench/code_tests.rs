@@ -1576,3 +1576,280 @@ async fn summary_methods_from_loaded_dex_only() {
     let sum = summary_of(&env, id, 2).await;
     assert_eq!(sum.methods, 1);
 }
+
+// ---- dumped DEX files (M7 D6.4) ----
+
+const DUMP_PKG: &str = "com.example.app";
+
+fn dumped(files: Vec<PathBuf>) -> WorkbenchSource {
+    WorkbenchSource::Dumped {
+        device: "emu-77".into(),
+        package: DUMP_PKG.into(),
+        files,
+    }
+}
+
+/// Opens `files` as one dump session: its id and its first answer that
+/// isn't `Progress`.
+async fn open_dumped(
+    env: &Env,
+    files: Vec<PathBuf>,
+    request: u64,
+) -> (WorkbenchId, WorkbenchUpdate) {
+    run(
+        &env.core,
+        WorkbenchCommand::Open {
+            source: dumped(files),
+            request,
+        },
+    )
+    .await;
+    loop {
+        if let Event::Workbench {
+            id,
+            request: r,
+            update,
+        } = env.rx.recv_timeout(Duration::from_secs(30)).unwrap()
+            && r == request
+        {
+            match update {
+                WorkbenchUpdate::Progress(_) => {}
+                other => return (id, other),
+            }
+        }
+    }
+}
+
+fn opened_apks(u: WorkbenchUpdate) -> (String, Vec<String>) {
+    match u {
+        WorkbenchUpdate::Opened { title, apks, .. } => (title, apks),
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+async fn tree_of(env: &Env, id: WorkbenchId, request: u64) -> Vec<TreeRow> {
+    let cmd = WorkbenchCommand::Tree {
+        id,
+        from: 0,
+        n: 100,
+        request,
+    };
+    match ask(env, cmd, request).await {
+        WorkbenchUpdate::Tree(rows) => rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Opens entry `key` in hex and reads its first page.
+async fn entry_bytes(env: &Env, id: WorkbenchId, key: &str, request: u64) -> (u64, Vec<u8>) {
+    let open = WorkbenchCommand::HexOpen {
+        id,
+        entry: key.to_owned(),
+        request,
+    };
+    let size = match ask(env, open, request).await {
+        WorkbenchUpdate::EntryReady { size, .. } => size,
+        other => panic!("{other:?}"),
+    };
+    let page = WorkbenchCommand::HexPage {
+        id,
+        file: HexFile::Entry(key.to_owned()),
+        page: 0,
+        request: request + 1,
+    };
+    match ask(env, page, request + 1).await {
+        WorkbenchUpdate::Page { bytes, .. } => (size, bytes),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn dump_packages(env: &Env, id: WorkbenchId, request: u64) -> Vec<(String, u32)> {
+    match ask(env, WorkbenchCommand::Packages { id, request }, request).await {
+        WorkbenchUpdate::Packages { packages, .. } => packages,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every file and folder under `root`, `root` too.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        if p.is_dir() {
+            for e in std::fs::read_dir(&p).unwrap().flatten() {
+                todo.push(e.path());
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+#[tokio::test]
+async fn dumped_session_copies_files_owner_only() {
+    let env = env();
+    let dex = main_dex(&[]);
+    let src = write_file(env.dir.path(), "d-0.dex", &dex);
+    assert_eq!(check_dump(&src), Ok(DumpKind::Dex));
+    let (id, update) = open_dumped(&env, vec![src.clone()], 1).await;
+    let (title, apks) = opened_apks(update);
+    assert_eq!(apks, vec!["d-0.dex".to_string()]);
+    assert!(title.contains(DUMP_PKG), "{title}");
+    // The dump itself is untouched; the session works on its own copy.
+    assert_eq!(std::fs::read(&src).unwrap(), dex);
+    let s = session(&env.core, id).unwrap();
+    assert!(!s.root.starts_with(env.dir.path().join("d-0.dex")));
+    // A raw DEX opens directly: its classes are listed and its bytes are
+    // paged exactly as they were dumped.
+    let packages = dump_packages(&env, id, 2).await;
+    assert!(
+        packages.contains(&("com.example.app".to_string(), 2)),
+        "{packages:?}"
+    );
+    let rows = tree_of(&env, id, 3).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].name, "classes.dex");
+    assert!(rows[0].dex);
+    let (size, bytes) = entry_bytes(&env, id, &rows[0].key, 4).await;
+    assert_eq!(size, dex.len() as u64);
+    assert_eq!(bytes, dex);
+    // Everything in the session's folder is owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let all = walk(&s.root);
+        assert!(all.len() >= 4, "{all:?}");
+        for p in all {
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            let want = if p.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, want, "{}", p.display());
+        }
+    }
+    // Close removes the copies, never the dump.
+    let root = s.root.clone();
+    drop(s);
+    run(&env.core, WorkbenchCommand::Close(id)).await;
+    assert!(!root.exists());
+    assert!(src.exists());
+    // At most 16 files a session; none is dropped silently.
+    let many: Vec<PathBuf> = (0..=MAX_DUMPED_FILES).map(|_| src.clone()).collect();
+    let (_, update) = open_dumped(&env, many, 6).await;
+    assert!(failed_title(&update).contains("16"), "{update:?}");
+    let (_, update) = open_dumped(&env, vec![], 7).await;
+    assert!(matches!(update, WorkbenchUpdate::Failed(_)), "{update:?}");
+    // Debug shows lengths only.
+    let shown = format!("{:?}", dumped(vec![src.clone()]));
+    assert!(!shown.contains(DUMP_PKG) && !shown.contains("d-0") && !shown.contains("emu-77"));
+}
+
+#[tokio::test]
+async fn unreadable_dump_says_not_a_dex_we_can_read() {
+    let env = env();
+    let prefix = format!("{NOT_A_DEX}: ");
+    assert_eq!(NOT_A_DEX, "Not a DEX we can read");
+    // The DEX magic, then a cut file.
+    let mut cut = main_dex(&[]);
+    cut.truncate(0x40);
+    let cut = write_file(env.dir.path(), "d-0.dex", &cut);
+    let why = check_dump(&cut).unwrap_err();
+    assert!(
+        why.starts_with(&prefix) && why.len() > prefix.len(),
+        "{why}"
+    );
+    // Neither a DEX nor an archive.
+    let junk_bytes = b"hello, not a dex file".to_vec();
+    let junk = write_file(env.dir.path(), "d-1.dex", &junk_bytes);
+    assert_eq!(
+        check_dump(&junk).unwrap_err(),
+        format!("{prefix}it starts with neither the DEX magic nor a ZIP header")
+    );
+    let empty = write_file(env.dir.path(), "d-2.dex", b"");
+    assert_eq!(
+        check_dump(&empty).unwrap_err(),
+        format!("{prefix}it is empty")
+    );
+    let folder = env.dir.path().join("d-3.dex");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(check_dump(&folder).unwrap_err().starts_with(&prefix));
+    let gone = env.dir.path().join("d-4.dex");
+    assert!(check_dump(&gone).unwrap_err().starts_with(&prefix));
+    // Its hex stays available: the session opens it as one plain entry.
+    let (id, update) = open_dumped(&env, vec![junk.clone()], 1).await;
+    let (_, apks) = opened_apks(update);
+    assert_eq!(apks, vec!["d-1.dex".to_string()]);
+    let rows = tree_of(&env, id, 2).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].name, DUMP_ENTRY);
+    assert!(!rows[0].dex);
+    let (size, bytes) = entry_bytes(&env, id, &rows[0].key, 3).await;
+    assert_eq!(size, junk_bytes.len() as u64);
+    assert_eq!(bytes, junk_bytes);
+    // No code is read from it.
+    assert!(dump_packages(&env, id, 5).await.is_empty());
+}
+
+#[tokio::test]
+async fn jar_zip_apk_dump_opens_like_apk() {
+    let env = env();
+    let archive = zip_bytes(&[
+        ("classes.dex", &main_dex(&[])),
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+    ]);
+    for ext in ["jar", "zip", "apk"] {
+        let p = write_file(env.dir.path(), &format!("d-0.{ext}"), &archive);
+        assert_eq!(check_dump(&p), Ok(DumpKind::Archive), "{ext}");
+    }
+    let prefix = format!("{NOT_A_DEX}: ");
+    let no_dex = write_file(
+        env.dir.path(),
+        "d-5.jar",
+        &zip_bytes(&[("a.txt", b"x".as_slice())]),
+    );
+    assert_eq!(
+        check_dump(&no_dex).unwrap_err(),
+        format!("{prefix}its archive holds no classes.dex")
+    );
+    let bad_dex = write_file(
+        env.dir.path(),
+        "d-6.jar",
+        &zip_bytes(&[("classes.dex", b"dex\n035\0 and then nothing".as_slice())]),
+    );
+    let why = check_dump(&bad_dex).unwrap_err();
+    assert!(
+        why.starts_with(&format!("{prefix}its classes.dex: ")),
+        "{why}"
+    );
+    let mut broken = archive.clone();
+    broken.truncate(archive.len() / 2);
+    let broken = write_file(env.dir.path(), "d-7.zip", &broken);
+    assert!(check_dump(&broken).unwrap_err().starts_with(&prefix));
+    // A jar and a raw DEX in one session: the jar's entries as an APK's,
+    // and the classes of both.
+    let jar = env.dir.path().join("d-0.jar");
+    let raw = write_file(env.dir.path(), "d-1.dex", &second_dex());
+    let (id, update) = open_dumped(&env, vec![jar, raw], 1).await;
+    let (_, apks) = opened_apks(update);
+    assert_eq!(apks, vec!["d-0.jar".to_string(), "d-1.dex".to_string()]);
+    let rows = tree_of(&env, id, 2).await;
+    let names: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.apk.as_str(), r.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("d-0.jar", "classes.dex"),
+            ("d-0.jar", "META-INF/MANIFEST.MF"),
+            ("d-1.dex", "classes.dex"),
+        ]
+    );
+    let packages = dump_packages(&env, id, 3).await;
+    assert!(
+        packages.contains(&("com.example.app".to_string(), 2)),
+        "{packages:?}"
+    );
+    assert!(
+        packages.contains(&("com.other".to_string(), 1)),
+        "{packages:?}"
+    );
+}

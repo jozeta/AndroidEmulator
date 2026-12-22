@@ -966,7 +966,11 @@ impl DeviceWindow {
     /// The workbench windows this window's reports asked for, and the
     /// workbench commands they left to send (the app does both).
     pub fn take_workbench(&self) -> (Vec<aemu_core::WorkbenchSource>, Vec<Command>) {
-        lock(&self.state).tools.apps.take_workbench()
+        let mut st = lock(&self.state);
+        let (mut opens, commands) = st.tools.apps.take_workbench();
+        // The Frida tab's "Open in workbench" of a dumped DEX file.
+        opens.extend(st.tools.frida.take_workbench_opens());
+        (opens, commands)
     }
 
     /// The window closes: its reports' summary sessions to close now, and
@@ -8289,6 +8293,20 @@ mod tests {
         let st = lock(&windows["d"].state);
         let open = st.tools.frida.scripts.open.as_ref().expect("opened");
         assert_eq!(open.abi.as_deref(), Some("x86_64"));
+    }
+
+    #[test]
+    fn dumped_files_open_from_the_frida_tab() {
+        let w = DeviceWindow::new(device("dev-1", RunState::Running), None);
+        let source = aemu_core::WorkbenchSource::Dumped {
+            device: "dev-1".into(),
+            package: "com.ex".into(),
+            files: vec!["/tmp/dexdump-1/d-0.dex".into()],
+        };
+        lock(&w.state).tools.frida.ask_workbench(source.clone());
+        let (opens, _) = w.take_workbench();
+        assert_eq!(opens, vec![source]);
+        assert!(w.take_workbench().0.is_empty(), "taken once");
     }
 
     #[test]

@@ -22,14 +22,16 @@ use crate::model::Availability;
 use crate::pickers::Pick;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
-    BypassPart, Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT,
-    FRIDA_VERSION, FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource,
-    Highlighter, InspectUpdate, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION,
-    NOTE_DEFAULT_PORT, NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind,
-    RunUpdate, RunView, ServerHealth,
+    BypassPart, Command, ConsentFacts, DUMP_OUTSIDE, DeviceKind, DumpKind, DumpMeta, DumpRow,
+    DumpSource, DumpState, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
+    FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource, Highlighter,
+    InspectUpdate, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION, NOTE_DEFAULT_PORT,
+    NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView,
+    ServerHealth, WorkbenchSource, consent_text,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The license dialog's accept button.
@@ -150,6 +152,9 @@ pub struct FridaTab {
     pub classes: ClassesView,
     /// The watch runs' calls, as pulled (memory only).
     pub watch: WatchView,
+    /// The DEX dump runs' lists, as pulled (memory only), and the
+    /// workbenches asked for.
+    pub dumps: DumpsView,
 }
 
 /// The help's steps: a title and its plain text (never Markdown), naming
@@ -300,6 +305,7 @@ impl Default for FridaTab {
             output: OutputView::default(),
             classes: ClassesView::default(),
             watch: WatchView::default(),
+            dumps: DumpsView::default(),
         }
     }
 }
@@ -468,6 +474,8 @@ impl FridaTab {
         // A watch's rows stay while the tab lists its run.
         self.watch
             .retain(|run| view.runs.iter().any(|r| r.run == run));
+        self.dumps
+            .retain(|run| view.runs.iter().any(|r| r.run == run));
         if let Some(run) = self.output.run
             && !view.runs.iter().any(|r| r.run == run)
         {
@@ -540,20 +548,34 @@ impl FridaTab {
                 r.events = r.events.saturating_add(u64::from(new));
                 self.watch.watched(run, &r.package);
             }
-            // The dump list has no view yet (T17 pulls it with
-            // `CoreHandle::dumps`): its count is the run's events.
+            // The list is pulled under Loaded code; its count is the run's
+            // events.
             RunUpdate::Inspect(InspectUpdate::Dumped { rows, .. }) => {
                 r.events = u64::from(rows);
+                self.dumps.dumped(run, &r.package);
             }
         }
         self.relist();
     }
 
     /// Pulls what the inspection runs reported from the core's memory-only
-    /// stores: a ready class listing and new watched calls.
+    /// stores: a ready class listing, new watched calls and changed dump
+    /// lists.
     pub fn pull_inspect(&mut self, device: &str, src: &dyn InspectSource) {
         self.classes.pull(device, src);
         self.watch.pull(device, src);
+        self.dumps.pull(device, src);
+    }
+
+    /// The workbenches "Open in workbench" asked for (the app opens them).
+    pub fn take_workbench_opens(&mut self) -> Vec<WorkbenchSource> {
+        std::mem::take(&mut self.dumps.opens)
+    }
+
+    /// As a click on "Open in workbench" (tests of the device window).
+    #[cfg(test)]
+    pub fn ask_workbench(&mut self, source: WorkbenchSource) {
+        self.dumps.opens.push(source);
     }
 
     /// The highlight words changed: the rows are marked and listed with
@@ -717,6 +739,7 @@ impl FridaTab {
         self.scripts.consent = None;
         self.classes.device_stopped();
         self.watch.clear();
+        self.dumps.clear();
         self.relist();
     }
 
@@ -1103,6 +1126,7 @@ impl FridaTab {
                         section(ui, id, "Runs", |ui| self.runs(ui, id, out));
                         section(ui, id, "Classes", |ui| self.inspect_ui(ui, id, device));
                         section(ui, id, "Watched calls", |ui| self.watch_rows_ui(ui));
+                        section(ui, id, "Loaded code", |ui| self.dumps_ui(ui, id, device));
                         section(ui, id, "Scripts", |ui| {
                             self.scripts_ui(ui, id, device, pick, out);
                         });
@@ -1142,6 +1166,69 @@ impl FridaTab {
             watch: self.watch_availability(device),
         };
         self.classes.dialogs(ui, &inspect, out);
+        self.dumps_consent(ui, id, out);
+    }
+
+    /// Loaded code: "Record loaded code" with its spawn choice (and why it
+    /// can't run, as text), then the lists.
+    fn dumps_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind) {
+        let available = self.script_availability(device);
+        ui.horizontal_wrapped(|ui| {
+            if widgets::action_button(ui, RECORD_DUMPS_LABEL, available)
+                && let Some(package) = self.package.clone()
+            {
+                self.dumps.consent = Some((package, self.dumps.spawn));
+            }
+            ui.checkbox(&mut self.dumps.spawn, DUMP_SPAWN_LABEL);
+        });
+        if let Err(why) = available {
+            super::menu::small_note(ui, why);
+        }
+        super::menu::small_note(ui, DUMPS_NOTE);
+        self.dumps.ui(ui, id);
+    }
+
+    /// The DEX dump run's consent (every run; no "don't ask again"): the
+    /// run goes only from "Run as root", and the consent is used once.
+    fn dumps_consent(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let Some((package, spawn)) = self.dumps.consent.clone() else {
+            return;
+        };
+        let kind = RunKind::DexDump { also: vec![] };
+        let question = consent_text(&kind, &package, &ConsentFacts::default());
+        let mut close = false;
+        let response = Modal::new(Id::unique(("frida-dump-consent", id))).show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            ui.heading("Record loaded code as root?");
+            ui.add_space(4.0);
+            ui.add(Label::new(question.as_str()).wrap());
+            muted(
+                ui,
+                if spawn {
+                    "The app is force-stopped and started again with the recording."
+                } else {
+                    "The recording is put into the app as it runs now."
+                },
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(super::classes::CONSENT_RUN).clicked() {
+                    out.push(Command::Frida(FridaCommand::DexDump {
+                        device: id.to_owned(),
+                        package: package.clone(),
+                        spawn,
+                        also: vec![],
+                    }));
+                    close = true;
+                }
+                if primary_button(ui, true, super::scripts::CANCEL_LABEL).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || response.should_close() {
+            self.dumps.consent = None;
+        }
     }
 
     /// "How to use Frida": closed until clicked, kept open or shut while
@@ -1615,6 +1702,290 @@ impl FridaTab {
         if close || response.should_close() {
             self.confirm_copy = false;
         }
+    }
+}
+
+// ---- loaded code (M7 F6, D6.4) ----
+
+/// The button that starts a DEX dump run (after its consent).
+pub const RECORD_DUMPS_LABEL: &str = "Record loaded code";
+/// A dump row's button: a workbench of that copy.
+pub const OPEN_DUMP_LABEL: &str = "Open in workbench";
+/// One workbench of every copy that can open.
+pub const OPEN_ALL_DUMPS_LABEL: &str = "Open all in workbench";
+/// Why a copy doesn't open yet: the DEX model checks it first.
+pub const DUMP_CHECKING: &str = "Checking it with the DEX model…";
+/// Why a dump doesn't open yet: its copy runs.
+pub const DUMP_COPYING: &str = "Being copied from the device…";
+/// Why a dump has no copy of its own.
+pub const DUMP_SAME: &str = "The same file as an earlier dump, listed once";
+/// The run's spawn or attach choice.
+pub const DUMP_SPAWN_LABEL: &str = "Restart the app recorded";
+/// What the section's runs do, always shown.
+const DUMPS_NOTE: &str = "Each DEX file the app loads is copied to this computer, owner-only, and \
+                          removed with the run's list. The list itself is memory only: never saved.";
+/// Most characters of a path, a loader or a frame.
+const PATH_CHARS: usize = 600;
+const FRAME_CHARS: usize = 512;
+/// DEX dump runs whose lists are kept (the tab lists at most 12 runs).
+const MAX_DUMP_RUNS: usize = 12;
+
+/// Whether "Open in workbench" can open dump `row`, or why not: only a
+/// copy, and only once the DEX model has checked it (D6.4). A copy that
+/// failed the check opens too, for its hex.
+pub fn dump_open_state(row: &DumpRow) -> Result<(), String> {
+    match &row.state {
+        DumpState::Pulled(_) if row.checked.is_some() => Ok(()),
+        DumpState::Pulled(_) => Err(DUMP_CHECKING.to_owned()),
+        DumpState::Pulling => Err(DUMP_COPYING.to_owned()),
+        DumpState::Outside => Err(DUMP_OUTSIDE.to_owned()),
+        DumpState::Duplicate => Err(DUMP_SAME.to_owned()),
+        DumpState::Failed(why) => Err(plain(why, ERROR_CHARS)),
+    }
+}
+
+/// `n` bytes as "70 000 bytes (0.07 MiB)".
+fn dump_size(n: u64) -> String {
+    format!(
+        "{} bytes ({:.2} MiB)",
+        super::viewer::db::group_digits(n),
+        n as f64 / (1024.0 * 1024.0)
+    )
+}
+
+/// Where a dump came from, as shown: "in memory" or its path (plain).
+fn dump_place(row: &DumpRow) -> String {
+    match &row.source {
+        DumpSource::Memory { .. } => "in memory".to_owned(),
+        DumpSource::File { path, .. } => plain(path, PATH_CHARS),
+    }
+}
+
+/// One DEX dump run's list, as pulled.
+struct DumpRun {
+    run: RunId,
+    package: String,
+    rows: Vec<DumpRow>,
+    meta: DumpMeta,
+    /// New rows or states wait in the core.
+    dirty: bool,
+}
+
+/// The Loaded code section: each DEX dump run's list (memory only, kept
+/// while the tab lists the run), the record button's consent, and the
+/// workbenches asked for.
+pub struct DumpsView {
+    runs: Vec<DumpRun>,
+    /// Restart the app recorded (the default) or attach to it.
+    pub spawn: bool,
+    /// The app and spawn choice a consent is asked for.
+    consent: Option<(String, bool)>,
+    /// Workbenches asked for, taken by the app.
+    opens: Vec<WorkbenchSource>,
+}
+
+impl Default for DumpsView {
+    fn default() -> Self {
+        DumpsView {
+            runs: Vec::new(),
+            spawn: true,
+            consent: None,
+            opens: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DumpsView {
+    /// Counts only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DumpsView")
+            .field("runs", &self.runs.len())
+            .field(
+                "rows",
+                &self.runs.iter().map(|r| r.rows.len()).sum::<usize>(),
+            )
+            .field("consent", &self.consent.is_some())
+            .field("opens", &self.opens.len())
+            .finish()
+    }
+}
+
+impl DumpsView {
+    /// DEX dump run `run` in `package` changed: pulled at the next
+    /// [`DumpsView::pull`].
+    fn dumped(&mut self, run: RunId, package: &str) {
+        if let Some(r) = self.runs.iter_mut().find(|r| r.run == run) {
+            r.dirty = true;
+            return;
+        }
+        if self.runs.len() >= MAX_DUMP_RUNS {
+            self.runs.remove(0);
+        }
+        self.runs.push(DumpRun {
+            run,
+            package: package.to_owned(),
+            rows: Vec::new(),
+            meta: DumpMeta::default(),
+            dirty: true,
+        });
+    }
+
+    /// Pulls the lists that changed (at most 16 rows a run). A list the
+    /// core already dropped keeps what was pulled last.
+    fn pull(&mut self, device: &str, src: &dyn InspectSource) {
+        for r in self.runs.iter_mut().filter(|r| r.dirty) {
+            r.dirty = false;
+            let (rows, meta) = src.dumps(device, r.run);
+            if rows.is_empty() && meta == DumpMeta::default() {
+                continue;
+            }
+            r.rows = rows;
+            r.meta = meta;
+        }
+    }
+
+    fn retain(&mut self, listed: impl Fn(RunId) -> bool) {
+        self.runs.retain(|r| listed(r.run));
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.consent = None;
+    }
+
+    /// The lists, newest run first, each row with its place, size, time,
+    /// SHA-256, check, "Open in workbench" and stack.
+    fn ui(&mut self, ui: &mut Ui, id: &str) {
+        if self.runs.is_empty() {
+            muted(ui, "No loaded code recorded yet.");
+            return;
+        }
+        let p = crate::theme::palette_of(ui);
+        let mut opens = Vec::new();
+        for r in self.runs.iter().rev() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Run {} · {}",
+                        r.run.0,
+                        plain(&r.package, NAME_CHARS)
+                    ))
+                    .strong(),
+                );
+                muted(ui, count(r.rows.len() as u64, "file", "files"));
+            });
+            if r.meta.partial() {
+                ui.label(
+                    RichText::new(format!(
+                        "Partial: {} refused, {} lost",
+                        r.meta.refused, r.meta.lost
+                    ))
+                    .color(p.warn_text),
+                );
+                super::menu::small_note(
+                    ui,
+                    "Loads past 16 a run, or reports lost on the way, aren't listed.",
+                );
+            }
+            if !r.meta.missing.is_empty() {
+                super::menu::small_note(
+                    ui,
+                    &format!(
+                        "Not hooked: {}",
+                        plain(&r.meta.missing.join(", "), ERROR_CHARS)
+                    ),
+                );
+            }
+            let openable: Vec<PathBuf> = r
+                .rows
+                .iter()
+                .filter(|row| dump_open_state(row).is_ok())
+                .filter_map(|row| match &row.state {
+                    DumpState::Pulled(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            if openable.len() > 1 && ui.button(OPEN_ALL_DUMPS_LABEL).clicked() {
+                opens.push(WorkbenchSource::Dumped {
+                    device: id.to_owned(),
+                    package: r.package.clone(),
+                    files: openable,
+                });
+            }
+            for (i, row) in r.rows.iter().enumerate() {
+                if let Some(path) = dump_row_ui(ui, r.run, i, row) {
+                    opens.push(WorkbenchSource::Dumped {
+                        device: id.to_owned(),
+                        package: r.package.clone(),
+                        files: vec![path],
+                    });
+                }
+                ui.separator();
+            }
+        }
+        self.opens.extend(opens);
+    }
+}
+
+/// One dump's row; the copy to open when "Open in workbench" was clicked.
+fn dump_row_ui(ui: &mut Ui, run: RunId, i: usize, row: &DumpRow) -> Option<PathBuf> {
+    let p = crate::theme::palette_of(ui);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(RichText::new(dump_place(row)).strong()).wrap());
+        muted(ui, dump_size(row.size));
+        muted(ui, super::watch::call_time(row.at_ms));
+    });
+    if let DumpSource::File { loader, .. } = &row.source {
+        super::menu::small_note(ui, &format!("Loader: {}", plain(loader, PATH_CHARS)));
+    }
+    if !row.sha256.is_empty() {
+        ui.add(
+            Label::new(
+                RichText::new(format!("SHA-256 {}", plain(&row.sha256, 64)))
+                    .monospace()
+                    .small(),
+            )
+            .wrap(),
+        );
+    }
+    match &row.checked {
+        Some(Ok(DumpKind::Dex)) => super::menu::small_note(ui, "A DEX file"),
+        Some(Ok(DumpKind::Archive)) => {
+            super::menu::small_note(ui, "An archive with a DEX file; it opens like an APK")
+        }
+        Some(Err(why)) => {
+            ui.label(RichText::new(plain(why, ERROR_CHARS)).color(p.warn_text));
+        }
+        None => {}
+    }
+    let open = dump_open_state(row);
+    let clicked = ui
+        .add_enabled(open.is_ok(), egui::Button::new(OPEN_DUMP_LABEL))
+        .clicked();
+    if let Err(why) = &open {
+        super::menu::small_note(ui, why);
+    }
+    if !row.stack.is_empty() {
+        egui::CollapsingHeader::new(format!("Stack ({} frames)", row.stack.len()))
+            .id_salt(("frida-dump-stack", run.0, i))
+            .default_open(false)
+            .show(ui, |ui| {
+                for frame in &row.stack {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("at {}", plain(frame, FRAME_CHARS)))
+                                .monospace()
+                                .small(),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
+    match (&row.state, clicked && open.is_ok()) {
+        (DumpState::Pulled(path), true) => Some(path.clone()),
+        _ => None,
     }
 }
 
@@ -3072,5 +3443,247 @@ mod tests {
         t.device_stopped();
         assert_eq!(t.watch.calls(RunId(2)), 0);
         assert!(t.classes.listing().is_none());
+    }
+
+    // ---- loaded code (M7 F6, D6.4) ----
+
+    const COPY: &str = "/data/tmp/dexdump-1/d-0.dex";
+
+    fn dump(
+        source: DumpSource,
+        state: DumpState,
+        checked: Option<Result<DumpKind, String>>,
+    ) -> DumpRow {
+        DumpRow {
+            source,
+            size: 70_000,
+            sha256: "ab".repeat(32),
+            at_ms: 1_700_000_000_123,
+            stack: vec![
+                "com.example.app.Loader.load(Loader.java:12)".into(),
+                "com.example.app.Main.onCreate(Main.java:3)".into(),
+            ],
+            state,
+            checked,
+        }
+    }
+
+    fn pulled(checked: Option<Result<DumpKind, String>>) -> DumpRow {
+        dump(
+            DumpSource::Memory { n: 0 },
+            DumpState::Pulled(COPY.into()),
+            checked,
+        )
+    }
+
+    /// A research tab with DEX dump run 5 of `com.example.app`, its rows
+    /// `rows` pulled from a fake core.
+    fn dump_bench(rows: Vec<DumpRow>, meta: DumpMeta) -> Bench {
+        use super::super::watch::testing::FakeInspect;
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            running(),
+            vec![run(
+                5,
+                RunKind::DexDump { also: vec![] },
+                FridaRunState::Running,
+            )],
+        ));
+        let src = FakeInspect::default();
+        let n = u32::try_from(rows.len()).unwrap();
+        src.set_dumps(RunId(5), rows, meta);
+        b.tab.on_run(
+            RunId(5),
+            RunUpdate::Inspect(InspectUpdate::Dumped {
+                rows: n,
+                pulling: 0,
+                partial: false,
+            }),
+        );
+        b.tab.pull_inspect("d", &src);
+        b
+    }
+
+    #[test]
+    fn open_in_workbench_disabled_until_checked() {
+        // Each state's reason, or open.
+        assert_eq!(
+            dump_open_state(&pulled(None)),
+            Err(DUMP_CHECKING.to_owned())
+        );
+        assert_eq!(dump_open_state(&pulled(Some(Ok(DumpKind::Dex)))), Ok(()));
+        assert_eq!(
+            dump_open_state(&pulled(Some(Ok(DumpKind::Archive)))),
+            Ok(())
+        );
+        // A file that fails the check still opens, for its hex (D6.4).
+        let failed = pulled(Some(Err("Not a DEX we can read: damaged header".into())));
+        assert_eq!(dump_open_state(&failed), Ok(()));
+        let memory = DumpSource::Memory { n: 1 };
+        assert_eq!(
+            dump_open_state(&dump(memory.clone(), DumpState::Pulling, None)),
+            Err(DUMP_COPYING.to_owned())
+        );
+        assert_eq!(
+            dump_open_state(&dump(memory.clone(), DumpState::Outside, None)),
+            Err(aemu_core::DUMP_OUTSIDE.to_owned())
+        );
+        assert_eq!(
+            dump_open_state(&dump(memory.clone(), DumpState::Duplicate, None)),
+            Err(DUMP_SAME.to_owned())
+        );
+        assert_eq!(
+            dump_open_state(&dump(
+                memory,
+                DumpState::Failed("Over 128 MiB\u{202e}, so".into()),
+                None
+            )),
+            Err("Over 128 MiB, so".to_owned())
+        );
+        // In the tab: the button with its reason as text, and a click
+        // that opens nothing.
+        let mut b = dump_bench(vec![pulled(None)], DumpMeta::default());
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == OPEN_DUMP_LABEL), "{shown:?}");
+        assert!(shown.iter().any(|t| t == DUMP_CHECKING), "{shown:?}");
+        b.click(OPEN_DUMP_LABEL);
+        assert!(b.tab.take_workbench_opens().is_empty());
+        // Checked: the click asks for a workbench of exactly that copy.
+        let mut b = dump_bench(vec![pulled(Some(Ok(DumpKind::Dex)))], DumpMeta::default());
+        assert!(!b.drawn().iter().any(|t| t == DUMP_CHECKING));
+        b.click(OPEN_DUMP_LABEL);
+        assert_eq!(
+            b.tab.take_workbench_opens(),
+            vec![aemu_core::WorkbenchSource::Dumped {
+                device: "d".into(),
+                package: "com.example.app".into(),
+                files: vec![COPY.into()],
+            }]
+        );
+        assert!(b.tab.take_workbench_opens().is_empty(), "asked once");
+        // A failed check says why, as text, and still opens for its hex.
+        let mut b = dump_bench(vec![failed], DumpMeta::default());
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Not a DEX we can read: damaged header"),
+            "{shown:?}"
+        );
+        b.click(OPEN_DUMP_LABEL);
+        assert_eq!(b.tab.take_workbench_opens().len(), 1);
+        // Two checked copies: "Open all" opens both in one workbench.
+        let second = dump(
+            DumpSource::Memory { n: 1 },
+            DumpState::Pulled("/data/tmp/dexdump-1/d-1.dex".into()),
+            Some(Ok(DumpKind::Dex)),
+        );
+        let mut b = dump_bench(
+            vec![pulled(Some(Ok(DumpKind::Dex))), second, pulled(None)],
+            DumpMeta::default(),
+        );
+        b.click(OPEN_ALL_DUMPS_LABEL);
+        match b.tab.take_workbench_opens().as_slice() {
+            [aemu_core::WorkbenchSource::Dumped { files, .. }] => assert_eq!(files.len(), 2),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dump_list_shows_in_memory_size_sha_time_stack() {
+        let file = dump(
+            DumpSource::File {
+                path: "/data/data/com.example.app/files/\u{202e}p\u{7}.jar".into(),
+                loader: "dalvik.system.DexClassLoader".into(),
+            },
+            DumpState::Pulled("/data/tmp/dexdump-1/d-1.jar".into()),
+            Some(Ok(DumpKind::Archive)),
+        );
+        let meta = DumpMeta {
+            refused: 2,
+            lost: 1,
+            ..DumpMeta::default()
+        };
+        let mut b = dump_bench(vec![pulled(Some(Ok(DumpKind::Dex))), file], meta);
+        let shown = b.drawn();
+        let has = |part: &str| shown.iter().any(|t| t.contains(part));
+        assert!(shown.iter().any(|t| t == "in memory"), "{shown:?}");
+        assert!(
+            has("/data/data/com.example.app/files/p\u{2407}.jar"),
+            "{shown:?}"
+        );
+        assert!(!has("\u{202e}") && !has("\u{7}"), "device text made plain");
+        assert!(has("dalvik.system.DexClassLoader"), "{shown:?}");
+        assert!(has("70 000 bytes"), "{shown:?}");
+        assert!(has(&"ab".repeat(32)), "{shown:?}");
+        // The host time, on the 24-hour clock.
+        let time = aemu_core::output_clock(1_700_000_000_123);
+        assert!(has(&time), "{shown:?}");
+        let hour: u32 = time[..2].parse().unwrap();
+        assert!(hour < 24 && !time.contains('M'));
+        // Partial counts said as text.
+        assert!(has("Partial: 2 refused, 1 lost"), "{shown:?}");
+        // The stack is text, one frame a line, behind a click (never a
+        // hover).
+        assert!(!has("Loader.load"));
+        b.click("Stack (2 frames)");
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.contains("com.example.app.Loader.load(Loader.java:12)")),
+            "{shown:?}"
+        );
+        // Memory only: the view's Debug has counts, never the rows' text.
+        let debug = format!("{:?}", b.tab);
+        assert!(
+            !debug.contains("in memory") && !debug.contains("Loader") && !debug.contains("abab")
+        );
+        // Gone with the device.
+        b.tab.device_stopped();
+        assert!(format!("{:?}", b.tab.dumps).contains("runs: 0, rows: 0"));
+    }
+
+    #[test]
+    fn record_loaded_code_asks_consent_every_time() {
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        assert!(
+            frida(&b.click(RECORD_DUMPS_LABEL)).is_empty(),
+            "nothing before consent"
+        );
+        let question = aemu_core::consent_text(
+            &RunKind::DexDump { also: vec![] },
+            "com.example.app",
+            &aemu_core::ConsentFacts::default(),
+        );
+        assert!(b.drawn().contains(&question));
+        let out = b.click(super::super::classes::CONSENT_RUN);
+        match frida(&out).as_slice() {
+            [
+                FridaCommand::DexDump {
+                    device,
+                    package,
+                    spawn,
+                    also,
+                },
+            ] => {
+                assert_eq!(
+                    (device.as_str(), package.as_str()),
+                    ("d", "com.example.app")
+                );
+                assert!(*spawn, "spawned by default");
+                assert!(also.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!b.drawn().contains(&question), "a consent is used once");
+        // Without an app the button says why, as text.
+        let mut b = Bench::research();
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == RECORD_DUMPS_LABEL));
+        assert!(shown.iter().any(|t| t == NO_APP));
     }
 }

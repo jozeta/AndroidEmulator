@@ -19,8 +19,8 @@ use super::marks::TextMarks;
 use super::traces::plain;
 use crate::widgets::muted;
 use aemu_core::{
-    ClassListing, Highlighter, OLDER_CALLS_REMOVED, RunId, WATCH_CALLS_KEPT, WATCH_DEVICE_BYTES,
-    WatchCall, WatchMeta, WatchOutcome,
+    ClassListing, DumpMeta, DumpRow, Highlighter, OLDER_CALLS_REMOVED, RunId, WATCH_CALLS_KEPT,
+    WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome,
 };
 use egui::{Label, RichText, ScrollArea, Ui};
 use std::collections::VecDeque;
@@ -54,6 +54,8 @@ pub trait InspectSource {
         from: u64,
         n: usize,
     ) -> (Vec<WatchCall>, WatchMeta);
+    /// DEX dump run `run`'s rows and counts (memory only).
+    fn dumps(&self, device: &str, run: RunId) -> (Vec<DumpRow>, DumpMeta);
 }
 
 impl InspectSource for aemu_core::InspectProbe {
@@ -69,6 +71,13 @@ impl InspectSource for aemu_core::InspectProbe {
         n: usize,
     ) -> (Vec<WatchCall>, WatchMeta) {
         aemu_core::InspectProbe::watch_calls(self, device, run, from, n)
+    }
+
+    fn dumps(&self, device: &str, run: RunId) -> (Vec<DumpRow>, DumpMeta) {
+        (
+            aemu_core::InspectProbe::dumps(self, device, run),
+            aemu_core::InspectProbe::dump_meta(self, device, run),
+        )
     }
 }
 
@@ -482,6 +491,7 @@ pub mod testing {
     pub struct FakeInspect {
         listings: Vec<(String, ClassListing)>,
         calls: Mutex<Vec<(RunId, Vec<WatchCall>, WatchMeta)>>,
+        dumps: Mutex<Vec<(RunId, Vec<DumpRow>, DumpMeta)>>,
     }
 
     impl FakeInspect {
@@ -512,6 +522,14 @@ pub mod testing {
         /// (an ended run keeps them until then).
         pub fn forget(&self, run: RunId) {
             self.calls.lock().unwrap().retain(|(r, _, _)| *r != run);
+            self.dumps.lock().unwrap().retain(|(r, _, _)| *r != run);
+        }
+
+        /// DEX dump run `run`'s list is now `rows` with `meta`.
+        pub fn set_dumps(&self, run: RunId, rows: Vec<DumpRow>, meta: DumpMeta) {
+            let mut all = self.dumps.lock().unwrap();
+            all.retain(|(r, _, _)| *r != run);
+            all.push((run, rows, meta));
         }
     }
 
@@ -538,6 +556,16 @@ pub mod testing {
             meta.first = meta.total - calls.len() as u64;
             let skip = from.saturating_sub(meta.first) as usize;
             (calls.iter().skip(skip).take(n).cloned().collect(), meta)
+        }
+
+        fn dumps(&self, _device: &str, run: RunId) -> (Vec<DumpRow>, DumpMeta) {
+            self.dumps
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(r, _, _)| *r == run)
+                .map(|(_, rows, meta)| (rows.clone(), meta.clone()))
+                .unwrap_or_default()
         }
     }
 

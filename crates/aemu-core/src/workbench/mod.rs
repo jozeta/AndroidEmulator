@@ -27,6 +27,7 @@ pub use hook::{
 mod native;
 mod search;
 mod session;
+pub use session::{DUMP_ENTRY, DumpKind, NOT_A_DEX, check_dump};
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +64,8 @@ pub use search::{
 
 /// The most workbenches open at once.
 pub const MAX_WORKBENCHES: usize = 4;
+/// The most dumped files one workbench opens (a DEX dump run's cap).
+pub const MAX_DUMPED_FILES: usize = aemu_frida::MAX_DUMPS_PER_RUN;
 /// The title of the `Failed` (request 0) a workbench of an installed app
 /// gets when the app's report is refreshed for another install: its folder
 /// is gone (decision 16).
@@ -94,6 +97,15 @@ pub enum WorkbenchSource {
     App { device: String, package: String },
     /// A local APK file, copied (never read in place).
     File(PathBuf),
+    /// Files a DEX dump run of `package` on `device` copied (M7 D6.4), at
+    /// most [`MAX_DUMPED_FILES`]: each is copied into the session and
+    /// checked there ([`check_dump`]); a DEX opens directly, an archive
+    /// like an APK, anything else in hex only.
+    Dumped {
+        device: String,
+        package: String,
+        files: Vec<PathBuf>,
+    },
 }
 
 impl fmt::Debug for WorkbenchSource {
@@ -108,6 +120,17 @@ impl fmt::Debug for WorkbenchSource {
             WorkbenchSource::File(p) => {
                 write!(f, "WorkbenchSource::File({} bytes)", p.as_os_str().len())
             }
+            WorkbenchSource::Dumped {
+                device,
+                package,
+                files,
+            } => write!(
+                f,
+                "WorkbenchSource::Dumped(device: {} bytes, package: {} bytes, files: {})",
+                device.len(),
+                package.len(),
+                files.len()
+            ),
         }
     }
 }
@@ -1068,6 +1091,9 @@ async fn open(core: &SharedCore, source: WorkbenchSource, request: u64) {
             }
         }
         WorkbenchSource::File(path) => open_file(core, path, id, request, &stop).await,
+        WorkbenchSource::Dumped { package, files, .. } => {
+            open_dumped(core, &package, files, id, request, &stop).await
+        }
     };
     finish_open(core, id, request, result).await;
 }
@@ -1148,19 +1174,12 @@ async fn open_app(
     .await
 }
 
-async fn open_file(
+/// A new owner-only session folder `<data>/tmp/apk-<hex>/` (removed when
+/// the guard drops, recorded for quit) and its `apk/` folder.
+fn new_folder(
     core: &SharedCore,
-    path: PathBuf,
     id: WorkbenchId,
-    request: u64,
-    stop: &CancellationToken,
-) -> Result<Session, UserError> {
-    send(
-        core,
-        id,
-        request,
-        WorkbenchUpdate::Progress("Copying the APK file".into()),
-    );
+) -> Result<(RemoveOnDrop, PathBuf, PathBuf), UserError> {
     let temp = |e: &std::io::Error| {
         uerr(
             "Couldn't make a temporary folder",
@@ -1183,6 +1202,77 @@ async fn open_file(
     set_root(core, id, &root);
     let apk_dir = root.join(crate::apkscan::PULLED_APK_DIR);
     crate::tools::create_private_dir(&apk_dir).map_err(|e| temp(&e))?;
+    Ok((folder, root, apk_dir))
+}
+
+/// `Open` of the files a DEX dump run of `package` copied (M7 D6.4): each
+/// is copied into the session's folder and checked there
+/// ([`session::copy_dump`]), labelled by its file name.
+async fn open_dumped(
+    core: &SharedCore,
+    package: &str,
+    files: Vec<PathBuf>,
+    id: WorkbenchId,
+    request: u64,
+    stop: &CancellationToken,
+) -> Result<Session, UserError> {
+    if files.is_empty() {
+        return Err(uerr("No dumped file to open", "Choose a copied dump.", ""));
+    }
+    if files.len() > MAX_DUMPED_FILES {
+        return Err(uerr(
+            format!("At most {MAX_DUMPED_FILES} dumped files open in one workbench"),
+            "Open fewer at once.",
+            "",
+        ));
+    }
+    send(
+        core,
+        id,
+        request,
+        WorkbenchUpdate::Progress("Copying the dumped files".into()),
+    );
+    let (folder, root, apk_dir) = new_folder(core, id)?;
+    let title = format!("{package} · loaded code");
+    #[cfg(test)]
+    let hook = open_hook(core);
+    let job_stop = stop.clone();
+    run_open_job(core, stop, move || {
+        #[cfg(test)]
+        if let Some(h) = hook {
+            h(&job_stop);
+        }
+        let mut apks: Vec<SessionApk> = Vec::new();
+        for (n, path) in files.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let label = session::unique_label(&name, &apks);
+            let dest = apk_dir.join(format!("{n}.apk"));
+            session::copy_dump(path, &dest, &aemu_platform::free_space, &job_stop)?;
+            apks.push(SessionApk { label, path: dest });
+        }
+        let caps = session::TreeCaps::DEFAULT;
+        Session::build(folder, root, title, apks, caps, &job_stop)
+    })
+    .await
+}
+
+async fn open_file(
+    core: &SharedCore,
+    path: PathBuf,
+    id: WorkbenchId,
+    request: u64,
+    stop: &CancellationToken,
+) -> Result<Session, UserError> {
+    send(
+        core,
+        id,
+        request,
+        WorkbenchUpdate::Progress("Copying the APK file".into()),
+    );
+    let (folder, root, apk_dir) = new_folder(core, id)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

@@ -4,6 +4,20 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Loaded code into the workbench (Research devices).** The Frida tab has a **Loaded code**
+  section: **Record loaded code** (after a consent each time; it restarts the app by default)
+  records every DEX file the app loads at runtime, from a file (`DexClassLoader`, `PathClassLoader`,
+  `DexFile` and the like) or from memory (`InMemoryDexClassLoader`), and copies it to this
+  computer. A file is copied only from the app's own folders, `/data/app/` or `/data/local/tmp/`;
+  any other is listed as "Outside the app's folders". At most 16 dumps and 512 MiB a run, 128 MiB
+  each, with free space checked on the device and here; past that, or when a report is lost, the
+  list says "Partial: …". Each row shows the path or "in memory", the size, the SHA-256, the time
+  (24-hour clock), the loader and its stack; a file loaded twice is listed once. Each copy is
+  checked with the DEX model before **Open in workbench** is offered: a DEX opens directly, a
+  `.jar`, `.zip` or `.apk` like an APK, and a file that fails says "Not a DEX we can read: …" and
+  still opens for its hex. **Open all in workbench** opens a run's copies in one window. The list
+  is memory only, and the copies are owner-only and removed with the run's list, the window, the
+  device's stop and quit.
 - **Live classes and watched calls (Research devices).** The Frida tab has a **Classes** section:
   **List classes** lists the classes the chosen app has loaded under a prefix (its package by
   default, editable), with every constructor and method overload as its own row, a filter, a

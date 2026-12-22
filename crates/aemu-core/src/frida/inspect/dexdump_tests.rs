@@ -348,6 +348,7 @@ fn row_waiting() -> DumpRow {
         at_ms: 0,
         stack: vec![],
         state: DumpState::Pulling,
+        checked: None,
     }
 }
 
@@ -394,6 +395,37 @@ fn duplicates_by_sha256_listed_once() {
         .collect();
     assert_eq!(pulled, ["ab", "cd"]);
     assert_eq!(r.meta.bytes, 6);
+}
+
+#[test]
+fn pulled_copies_are_checked_with_the_dex_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("d-0.dex");
+    std::fs::write(&good, aemu_apk::testdex::DexSpec::default().write()).unwrap();
+    let bad = dir.path().join("d-1.dex");
+    std::fs::write(&bad, b"dex\n035\0cut short").unwrap();
+    let mut r = run_dumps(vec![row_waiting(), row_waiting(), row_waiting()]);
+    apply_pull(&mut r, 0, &good, Ok((9, "aa".into())));
+    apply_pull(&mut r, 1, &bad, Ok((9, "bb".into())));
+    // Copied but not checked yet.
+    assert_eq!(r.rows[0].checked, None);
+    assert_eq!(r.rows[1].checked, None);
+    apply_check(&mut r, 0, &good, crate::workbench::check_dump(&good));
+    apply_check(&mut r, 1, &bad, crate::workbench::check_dump(&bad));
+    assert_eq!(r.rows[0].checked, Some(Ok(crate::workbench::DumpKind::Dex)));
+    assert!(
+        matches!(&r.rows[1].checked, Some(Err(why)) if why.starts_with("Not a DEX we can read: ")),
+        "{:?}",
+        r.rows[1].checked
+    );
+    // A check of a file the row doesn't hold (any more) is dropped.
+    apply_check(&mut r, 2, &good, Ok(crate::workbench::DumpKind::Dex));
+    assert_eq!(r.rows[2].checked, None);
+    apply_check(&mut r, 0, &bad, Err("Not a DEX we can read: x".into()));
+    assert_eq!(r.rows[0].checked, Some(Ok(crate::workbench::DumpKind::Dex)));
+    // The reason stays out of Debug.
+    let shown = format!("{:?}", r.rows[1]);
+    assert!(!shown.contains("Not a DEX"), "{shown}");
 }
 
 #[tokio::test]

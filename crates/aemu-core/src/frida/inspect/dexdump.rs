@@ -28,6 +28,7 @@ use super::super::runs::{self, AttachFor, Packed, RunKind};
 use super::{Handler, InspectMode, InspectUpdate};
 use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
+use crate::workbench::DumpKind;
 use aemu_adb::{AdbError, TransferLimits};
 use aemu_frida::{BypassPart, InspectKind, RunId, RunNonce};
 pub use aemu_frida::{DUMP_STACK_FRAMES, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN};
@@ -145,16 +146,26 @@ pub struct DumpRow {
     /// Up to 16 frames of the loading thread, plain.
     pub stack: Vec<String>,
     pub state: DumpState,
+    /// A copy's check with the DEX model (D6.4): `None` until it is done
+    /// (the workbench isn't offered until then), then its kind or
+    /// "Not a DEX we can read: <reason>" (plain).
+    pub checked: Option<Result<DumpKind, String>>,
 }
 
 impl std::fmt::Debug for DumpRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let checked = match &self.checked {
+            None => "pending".to_owned(),
+            Some(Ok(kind)) => format!("{kind:?}"),
+            Some(Err(why)) => format!("failed ({} bytes)", why.len()),
+        };
         f.debug_struct("DumpRow")
             .field("source", &self.source)
             .field("size", &self.size)
             .field("sha256_len", &self.sha256.len())
             .field("stack", &self.stack.len())
             .field("state", &self.state)
+            .field("checked", &checked)
             .finish()
     }
 }
@@ -407,6 +418,7 @@ impl DumpCollector {
                 at_ms,
                 stack,
                 state,
+                checked: None,
             });
         }
         let n = u32::try_from(map.get("n")?.as_u64()?).ok()?;
@@ -433,6 +445,7 @@ impl DumpCollector {
             at_ms,
             stack,
             state,
+            checked: None,
         })
     }
 
@@ -752,8 +765,52 @@ async fn pull_worker(core: SharedCore, device: String, run: RunId) {
             Ok(t) => pull_one(&t, &job, &aemu_platform::free_space).await,
             Err(_) => Err(COPY_FAILED.to_owned()),
         };
-        settle(&core, &device, run, job, result);
+        let index = job.index;
+        if let Some(copy) = settle(&core, &device, run, job, result) {
+            // Shown as copied and being checked; the workbench waits for
+            // the check (D6.4).
+            emit(&core, &device, run);
+            let file = copy.clone();
+            let checked = tokio::task::spawn_blocking(move || crate::workbench::check_dump(&file))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!(
+                        "{}: the check stopped",
+                        crate::workbench::NOT_A_DEX
+                    ))
+                });
+            record_check(&core, &device, run, index, &copy, checked);
+        }
         emit(&core, &device, run);
+    }
+}
+
+/// Records copy `copy`'s check on row `index` of run `run`, while the list
+/// is still there.
+fn record_check(
+    core: &SharedCore,
+    device: &str,
+    run: RunId,
+    index: usize,
+    copy: &Path,
+    checked: Result<DumpKind, String>,
+) {
+    let mut devices = core.frida.devices();
+    if let Some(r) = devices
+        .get_mut(device)
+        .and_then(|d| d.dumps.runs.get_mut(&run))
+    {
+        apply_check(r, index, copy, checked);
+    }
+}
+
+/// [`record_check`] on one run's list: kept only on the row that holds
+/// exactly that copy.
+fn apply_check(r: &mut RunDumps, index: usize, copy: &Path, checked: Result<DumpKind, String>) {
+    if let Some(row) = r.rows.get_mut(index)
+        && matches!(&row.state, DumpState::Pulled(p) if p == copy)
+    {
+        row.checked = Some(checked);
     }
 }
 
@@ -770,23 +827,27 @@ fn emit(core: &SharedCore, device: &str, run: RunId) {
 
 /// Records how `job`'s copy went: a copy with the bytes of an earlier one
 /// of the run is a [`DumpState::Duplicate`] and its file goes. A list that
-/// went meanwhile takes the file with it.
+/// went meanwhile takes the file with it. The copy kept, if any, to check.
 fn settle(
     core: &SharedCore,
     device: &str,
     run: RunId,
     job: PullJob,
     result: Result<(u64, String), String>,
-) {
+) -> Option<PathBuf> {
     let mut devices = core.frida.devices();
     let Some(r) = devices
         .get_mut(device)
         .and_then(|d| d.dumps.runs.get_mut(&run))
     else {
         let _ = std::fs::remove_file(&job.dest);
-        return;
+        return None;
     };
     apply_pull(r, job.index, &job.dest, result);
+    match &r.rows.get(job.index)?.state {
+        DumpState::Pulled(p) => Some(p.clone()),
+        _ => None,
+    }
 }
 
 /// [`settle`] on one run's list.
