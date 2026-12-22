@@ -47,6 +47,8 @@ pub const TRAVERSAL_NOTE: &str =
     "Each row reads one URI when you click its Run; nothing runs by itself.";
 /// Under hidden output.
 pub const OUTPUT_HIDDEN: &str = "Parts that look like secrets are hidden.";
+/// Under a delete's consent when its Where is empty.
+pub const NOTE_DELETE_ALL: &str = "No where clause: this may delete every row.";
 /// The consent's button.
 pub const CONSENT_YES: &str = "Change data";
 /// Characters of a name, example or action shown.
@@ -469,12 +471,19 @@ impl LauncherForm {
                 exit,
                 cut,
                 binary,
+                hidden,
                 ..
             } => {
                 let output = sanitize_text(&output.0);
-                let redacted = match redact_secrets(&output) {
-                    std::borrow::Cow::Owned(r) => Some(r),
-                    std::borrow::Cow::Borrowed(_) => None,
+                // The core's hidden form (a hex dump's secret bytes masked in
+                // both columns, which no text rule could find), else the
+                // text rules over the plain text here.
+                let redacted = match hidden {
+                    Some(h) => Some(sanitize_text(&h.0)),
+                    None => match redact_secrets(&output) {
+                        std::borrow::Cow::Owned(r) => Some(r),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    },
                 };
                 Outcome::Ran {
                     line: clean(&line.0, MAX_LAUNCH_LINE),
@@ -674,6 +683,10 @@ fn consent_ui(
         ui.add(Label::new(RichText::new(clean(&question, NOTE_LIMIT)).strong()).wrap());
         ui.label("It sends:");
         ui.add(Label::new(RichText::new(line).monospace().small()).wrap());
+        if form.action == LaunchAction::DeleteProvider && form.selection.is_empty() {
+            let warn = palette_of(ui).warn_text;
+            ui.add(Label::new(RichText::new(NOTE_DELETE_ALL).small().color(warn)).wrap());
+        }
         ui.horizontal(|ui| {
             if ui.button(CONSENT_YES).clicked() {
                 form.confirm(report, device, out);
@@ -1443,6 +1456,7 @@ mod tests {
             exit: Some(0),
             cut: false,
             binary: false,
+            hidden: None,
         };
         assert!(!form.take_update(&other));
         assert!(form.running());
@@ -1453,6 +1467,7 @@ mod tests {
             exit: Some(0),
             cut: false,
             binary: false,
+            hidden: None,
         };
         assert!(form.take_update(&mine));
         assert!(!form.running());
@@ -1526,6 +1541,7 @@ mod tests {
             exit: Some(0),
             cut: true,
             binary: false,
+            hidden: None,
         };
         assert!(form.take_update(&update));
         let shown = draw(&mut form, &r, Some("d"), &mut out);
@@ -1786,7 +1802,13 @@ mod tests {
         assert!(why.starts_with("Column:"), "{why}");
     }
 
-    fn ran(form: &mut LauncherForm, output: &str, exit: Option<i32>, binary: bool) {
+    fn ran(
+        form: &mut LauncherForm,
+        output: &str,
+        exit: Option<i32>,
+        binary: bool,
+        hidden: Option<&str>,
+    ) {
         let r = full_report();
         let mut out = vec![];
         form.path = "f".into();
@@ -1799,6 +1821,7 @@ mod tests {
             exit,
             cut: false,
             binary,
+            hidden: hidden.map(|h| LaunchText(h.into())),
         }));
     }
 
@@ -1806,7 +1829,7 @@ mod tests {
     fn binary_read_shows_hex_note_and_no_exit_note() {
         let r = full_report();
         let mut form = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
-        ran(&mut form, "00000000  00 01  |..|", None, true);
+        ran(&mut form, "00000000  00 01  |..|", None, true, None);
         let shown = draw(&mut form, &r, Some("d"), &mut vec![]);
         assert!(shown.iter().any(|t| t == NOTE_BINARY), "{shown:?}");
         assert!(shown.iter().any(|t| t == NOTE_READ_NO_EXIT), "{shown:?}");
@@ -1818,11 +1841,14 @@ mod tests {
         const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
         let r = full_report();
         let mut form = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        // The core sends the hidden form (redacted text, or a hex dump with
+        // the secret's bytes masked); the app shows it until Show secret text.
         ran(
             &mut form,
             &format!("<string name=\"t\">{TOKEN}</string>"),
             None,
             false,
+            Some("<string name=\"t\">[redacted]</string>"),
         );
         let shown = draw(&mut form, &r, Some("d"), &mut vec![]).join("\n");
         assert!(!shown.contains(TOKEN), "{shown}");
@@ -1831,9 +1857,45 @@ mod tests {
         form.reveal = true;
         let shown = draw(&mut form, &r, Some("d"), &mut vec![]).join("\n");
         assert!(shown.contains(TOKEN), "{shown}");
+        // A binary read's masked dump is what shows while hidden.
+        let mut bin = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        ran(
+            &mut bin,
+            "00000000  67 68 70 5f  |ghp_|",
+            None,
+            true,
+            Some("00000000  ** ** ** **  |****|"),
+        );
+        let shown = draw(&mut bin, &r, Some("d"), &mut vec![]).join("\n");
+        assert!(
+            shown.contains("** ** ** **") && !shown.contains("67 68 70 5f"),
+            "{shown}"
+        );
+        // Nothing hidden: no switch.
+        let mut plain = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        ran(&mut plain, "plain", None, false, None);
+        let shown = draw(&mut plain, &r, Some("d"), &mut vec![]).join("\n");
+        assert!(!shown.contains(SHOW_SECRET), "{shown}");
         // The form's Debug never shows output or bindings.
         let mut f = insert_form();
         f.bindings[0].value = TOKEN.into();
         assert!(!format!("{f:?} {form:?}").contains("ghp_"));
+    }
+
+    #[test]
+    fn delete_without_where_says_every_row() {
+        let r = full_report();
+        let mut form = LauncherForm::new(&provider(), LaunchAction::DeleteProvider);
+        form.path = "note".into();
+        let mut out = vec![];
+        assert!(!form.run(&r, Some("d"), &mut out));
+        let shown = draw(&mut form, &r, Some("d"), &mut out);
+        assert!(shown.iter().any(|t| t == NOTE_DELETE_ALL), "{shown:?}");
+        form.selection = "_id=1".into();
+        form.run(&r, Some("d"), &mut out);
+        let shown = draw(&mut form, &r, Some("d"), &mut out);
+        assert!(form.consent(&r).is_some());
+        assert!(!shown.iter().any(|t| t == NOTE_DELETE_ALL), "{shown:?}");
+        assert!(out.is_empty());
     }
 }

@@ -29,6 +29,7 @@ use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use tokio::time::Instant;
 
+use crate::secrets::redact_secrets;
 use crate::state::{SharedCore, uerr};
 use crate::tools::ToolUpdate;
 
@@ -79,6 +80,11 @@ pub const NOTE_TIMED_OUT: &str = "Stopped: the command ran longer than 20 s.";
 /// Shown with a read's result: `exec-out` carries no exit code.
 pub const NOTE_READ_NO_EXIT: &str =
     "A read reports no exit code: its bytes come through adb exec-out, which carries none.";
+/// Why an authority is refused: `content` resolves the provider by
+/// `Uri.getAuthority()`, which percent-decodes (`%73ettings` is
+/// `settings`), so only plain characters are ever sent.
+pub const AUTHORITY_RULE: &str =
+    "can't be used safely in a content URI: only letters, digits, '.', '_' and '-' are sent";
 /// Shown over output shown in hex.
 pub const NOTE_BINARY: &str = "Binary output, shown in hex.";
 
@@ -750,13 +756,16 @@ fn provider_args(
     if q.authority.is_empty() || !known {
         return Err(LaunchError::UnknownAuthority);
     }
-    // The authority is the APK's text: it must also fit a content URI.
+    // The authority is the APK's text, and `content` percent-decodes it
+    // (`Uri.getAuthority()`): only plain characters, so the provider reached
+    // is the one named.
     if q.authority.len() > MAX_INTENT_NAME
-        || q.authority
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+        || !q
+            .authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(refuse("Authority", "can't be used in a content URI"));
+        return Err(refuse("Authority", AUTHORITY_RULE));
     }
     if !valid_provider_path(&q.path) {
         return Err(refuse(
@@ -948,6 +957,9 @@ pub(crate) struct LaunchRun {
     pub cut: bool,
     /// The output is a hex dump of bytes that weren't text.
     pub binary: bool,
+    /// The output with what looks like a secret hidden, when it has any
+    /// (shown until "Show secret text").
+    pub hidden: Option<LaunchText>,
 }
 
 /// Runs `argv` on the device through one `adb shell` line, for at most
@@ -1006,6 +1018,7 @@ pub(crate) async fn run_launch(
             .flatten()
     };
     Ok(LaunchRun {
+        hidden: hidden_text(&out.text),
         output: LaunchText(out.text),
         exit,
         cut: out.cut,
@@ -1053,7 +1066,6 @@ pub(crate) async fn run_read(
     as_shell_user: bool,
     timeout: Duration,
 ) -> Result<LaunchRun, UserError> {
-    use tokio::io::AsyncReadExt;
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut stream = adb.exec_out_stream(serial, &words).await.map_err(|e| {
         uerr(
@@ -1065,23 +1077,19 @@ pub(crate) async fn run_read(
     let token = format!("{SHELL_USER_TOKEN}\n");
     let cap = MAX_LAUNCH_OUTPUT + if as_shell_user { token.len() } else { 0 };
     let mut bytes: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
     let deadline = Instant::now() + timeout;
-    let mut over = false;
-    let timed_out = loop {
-        tokio::select! {
-            n = stream.read(&mut chunk) => match n {
-                Ok(0) | Err(_) => break false,
-                Ok(n) => {
-                    let room = cap - bytes.len();
-                    bytes.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
-                    if n > room {
-                        over = true;
-                        break false;
-                    }
-                }
-            },
-            () = tokio::time::sleep_until(deadline) => break true,
+    let (timed_out, over) = match read_body(&mut stream, &mut bytes, cap, deadline).await {
+        ReadEnd::Done => (false, false),
+        ReadEnd::Over => (false, true),
+        ReadEnd::TimedOut => (true, false),
+        // A broken stream is no end of file: what came may be cut anywhere.
+        ReadEnd::Failed(e) => {
+            drop(stream);
+            return Err(uerr(
+                "The read stopped early",
+                "Reading the device's output failed, so the file may be incomplete. Try again.",
+                e,
+            ));
         }
     };
     // A cut or a time limit ends adb at once (dropping the stream kills
@@ -1117,10 +1125,12 @@ pub(crate) async fn run_read(
     };
     let binary = looks_binary(body);
     let mut out = Output::default();
+    let mut masked = None;
     if binary {
         let (text, cut) = hex_dump(body, MAX_LAUNCH_OUTPUT);
         out.text = text;
         out.cut = cut;
+        masked = hidden_dump(body, MAX_LAUNCH_OUTPUT);
     } else {
         // Valid UTF-8 here (`looks_binary` said so).
         for line in String::from_utf8_lossy(body).lines() {
@@ -1136,12 +1146,104 @@ pub(crate) async fn run_read(
     if timed_out {
         out.note(NOTE_TIMED_OUT);
     }
+    let hidden = match masked {
+        // The masked dump has the plain dump's layout byte for byte (both
+        // are ASCII); what follows it (adb's errors, our note) is redacted
+        // as text.
+        Some(dump) => {
+            let end = dump.len().min(out.text.len());
+            let rest = out.text.get(end..).unwrap_or_default();
+            let mut h = dump.get(..end).unwrap_or_default().to_owned();
+            h.push_str(&redact_secrets(rest));
+            Some(LaunchText(h))
+        }
+        None => hidden_text(&out.text),
+    };
     Ok(LaunchRun {
         output: LaunchText(out.text),
         exit,
         cut: out.cut,
         binary,
+        hidden,
     })
+}
+
+/// How [`read_body`] ended.
+#[derive(Debug)]
+pub(crate) enum ReadEnd {
+    /// The stream ended.
+    Done,
+    /// More than the cap came; reading stopped there.
+    Over,
+    /// The deadline passed.
+    TimedOut,
+    /// Reading failed (the error's text): not an end of file.
+    Failed(String),
+}
+
+/// Reads `reader` into `bytes`, keeping at most `cap` bytes, until it ends,
+/// passes the cap or `deadline`, or fails.
+pub(crate) async fn read_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    cap: usize,
+    deadline: Instant,
+) -> ReadEnd {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        tokio::select! {
+            n = reader.read(&mut chunk) => match n {
+                Ok(0) => return ReadEnd::Done,
+                Err(e) => return ReadEnd::Failed(e.to_string()),
+                Ok(n) => {
+                    let room = cap.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+                    if n > room {
+                        return ReadEnd::Over;
+                    }
+                }
+            },
+            () = tokio::time::sleep_until(deadline) => return ReadEnd::TimedOut,
+        }
+    }
+}
+
+/// `text` with what looks like a secret replaced, when it has any.
+fn hidden_text(text: &str) -> Option<LaunchText> {
+    match redact_secrets(text) {
+        std::borrow::Cow::Owned(h) => Some(LaunchText(h)),
+        std::borrow::Cow::Borrowed(_) => None,
+    }
+}
+
+/// The hex dump of `bytes` with every byte of what looks like a secret
+/// masked (`**` in the hex column, `*` in the text column), when there is
+/// any. The secret rules run over a one-byte-per-byte projection (printable
+/// ASCII, line breaks and tabs kept, anything else a NUL), so a token is
+/// found whatever the dump's 16-byte rows and the bytes around it.
+pub(crate) fn hidden_dump(bytes: &[u8], max: usize) -> Option<String> {
+    let projection: String = bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                char::from(b)
+            } else {
+                '\0'
+            }
+        })
+        .collect();
+    let ranges = crate::secrets::redaction_ranges(&projection);
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut mask = vec![false; bytes.len()];
+    for (start, end) in ranges {
+        for m in mask.iter_mut().take(end).skip(start) {
+            *m = true;
+        }
+    }
+    Some(hex_dump_with(bytes, Some(&mask), max).0)
 }
 
 /// Whether `bytes` aren't plain text: not UTF-8, or a control character
@@ -1159,7 +1261,13 @@ pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
 /// a `.` for anything but printable ASCII), of as many whole lines as fit in
 /// `max` bytes; true when lines were left out.
 pub(crate) fn hex_dump(bytes: &[u8], max: usize) -> (String, bool) {
+    hex_dump_with(bytes, None, max)
+}
+
+/// [`hex_dump`], with the bytes `mask` marks shown as `**` and `*`.
+fn hex_dump_with(bytes: &[u8], mask: Option<&[bool]>, max: usize) -> (String, bool) {
     use std::fmt::Write as _;
+    let masked = |i: usize| mask.is_some_and(|m| m.get(i).copied().unwrap_or(false));
     let mut text = String::new();
     for (n, row) in bytes.chunks(16).enumerate() {
         let mut line = String::with_capacity(80);
@@ -1169,6 +1277,7 @@ pub(crate) fn hex_dump(bytes: &[u8], max: usize) -> (String, bool) {
                 line.push(' ');
             }
             match row.get(i) {
+                Some(_) if masked(n * 16 + i) => line.push_str("** "),
                 Some(b) => {
                     let _ = write!(line, "{b:02x} ");
                 }
@@ -1177,8 +1286,10 @@ pub(crate) fn hex_dump(bytes: &[u8], max: usize) -> (String, bool) {
         }
         line.push(' ');
         line.push('|');
-        line.extend(row.iter().map(|&b| {
-            if b.is_ascii_graphic() || b == b' ' {
+        line.extend(row.iter().enumerate().map(|(i, &b)| {
+            if masked(n * 16 + i) {
+                '*'
+            } else if b.is_ascii_graphic() || b == b' ' {
                 char::from(b)
             } else {
                 '.'
@@ -1290,6 +1401,7 @@ pub(crate) async fn launch(
         exit: run.exit,
         cut: run.cut,
         binary: run.binary,
+        hidden: run.hidden,
     })
 }
 
@@ -2890,5 +3002,158 @@ pub(crate) mod tests {
                 "where with {c:?}"
             );
         }
+    }
+
+    // ---- Fix round 1 ----
+
+    const GHP: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
+
+    #[test]
+    fn authority_must_be_plain_for_a_content_uri() {
+        // `content` resolves the provider by `Uri.getAuthority()`, which
+        // percent-decodes: `%73ettings` would reach `settings`. Only
+        // `[A-Za-z0-9._-]` is sent, whatever the APK declares.
+        let mut p = component(ComponentKind::Provider, "com.example.app.P", true);
+        p.authorities = Some("%73ettings;a\\b;a:1;10%40settings;ok.auth-1_x".into());
+        let r = report_of(vec![p]);
+        for action in [
+            LaunchAction::QueryProvider,
+            LaunchAction::InsertProvider,
+            LaunchAction::UpdateProvider,
+            LaunchAction::DeleteProvider,
+            LaunchAction::ReadProviderFile,
+        ] {
+            for bad in ["%73ettings", "a\\b", "a:1", "10%40settings"] {
+                let mut s = spec(action, "com.example.app.P");
+                let binds = matches!(
+                    action,
+                    LaunchAction::InsertProvider | LaunchAction::UpdateProvider
+                );
+                s.provider = Some(ProviderQuery {
+                    authority: bad.into(),
+                    bindings: if binds {
+                        vec![bind("c", BindType::String, "v")]
+                    } else {
+                        vec![]
+                    },
+                    ..ProviderQuery::default()
+                });
+                match launch_argv(&s, &r, false) {
+                    Err(LaunchError::Field { field, why }) => {
+                        assert_eq!(field, "Authority", "{action:?} {bad}");
+                        assert_eq!(why, AUTHORITY_RULE);
+                    }
+                    other => panic!("{action:?} {bad}: {other:?}"),
+                }
+                if let Some(q) = s.provider.as_mut() {
+                    q.authority = "ok.auth-1_x".into();
+                }
+                assert!(launch_argv(&s, &r, false).is_ok(), "{action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn secret_bytes_masked_in_hidden_hex_dump() {
+        let mut body = vec![0u8, 1];
+        body.extend_from_slice(GHP.as_bytes());
+        body.extend_from_slice(b"\x00tail");
+        let (plain, cut) = hex_dump(&body, MAX_LAUNCH_OUTPUT);
+        assert!(!cut);
+        let hidden = hidden_dump(&body, MAX_LAUNCH_OUTPUT).expect("a secret");
+        // Same layout, every byte of the token masked in both columns.
+        assert_eq!(hidden.lines().count(), plain.lines().count());
+        assert!(plain.contains("67 68 70 5f"), "{plain}");
+        assert!(!hidden.contains("67 68 70 5f"), "{hidden}");
+        assert!(
+            !hidden.contains("ghp_") && !hidden.contains("abcdefghij"),
+            "{hidden}"
+        );
+        let ascii: String = hidden
+            .lines()
+            .filter_map(|l| l.split_once('|').map(|(_, a)| a.trim_end_matches('|')))
+            .collect();
+        assert_eq!(ascii, format!("..{}.tail", "*".repeat(GHP.len())));
+        assert!(hidden.contains("00 01 ** **"), "{hidden}");
+        // Nothing secret: no hidden form.
+        assert_eq!(hidden_dump(b"\x00\x01plain bytes", MAX_LAUNCH_OUTPUT), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binary_read_with_a_token_has_a_hidden_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, _) = aemu_testkit::scripts::fake_adb(
+            dir.path(),
+            &format!("printf '\\000{GHP}\\001'; exit 0"),
+        );
+        let adb = Adb::new(bin, 5137, vec![]);
+        let run = run_read(&adb, "emulator-5554", &words(&["x"]), false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(run.binary);
+        let hidden = run.hidden.expect("hidden form").0;
+        assert!(!hidden.contains("ghp_"), "{hidden}");
+        assert!(!hidden.contains("67 68 70 5f"), "{hidden}");
+        // A text read is redacted the same way as any launch's output.
+        let (bin, _) =
+            aemu_testkit::scripts::fake_adb(dir.path(), &format!("printf 'k={GHP}\\n'; exit 0"));
+        let adb = Adb::new(bin, 5137, vec![]);
+        let run = run_read(&adb, "emulator-5554", &words(&["x"]), false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(!run.binary);
+        let hidden = run.hidden.expect("hidden form").0;
+        assert!(
+            !hidden.contains(GHP) && hidden.starts_with("k="),
+            "{hidden}"
+        );
+        // A launch's output too.
+        let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), &format!("echo '{GHP}'"));
+        let adb = Adb::new(bin, 5137, vec![]);
+        let run = run_launch(&adb, "emulator-5554", &words(&["x"]), false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(!run.hidden.expect("hidden form").0.contains(GHP));
+        let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), "echo plain");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let run = run_launch(&adb, "emulator-5554", &words(&["x"]), false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(run.hidden, None);
+    }
+
+    /// A reader that gives some bytes, then fails.
+    struct Failing(bool);
+
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.0 {
+                return std::task::Poll::Ready(Err(std::io::Error::other("pipe broke")));
+            }
+            self.0 = true;
+            buf.put_slice(b"partial");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_error_is_an_error_not_the_end() {
+        let deadline = Instant::now() + LAUNCH_TIMEOUT;
+        let mut bytes = Vec::new();
+        let end = read_body(&mut Failing(false), &mut bytes, 1024, deadline).await;
+        assert!(matches!(end, ReadEnd::Failed(_)), "{end:?}");
+        assert_eq!(bytes, b"partial");
+        let mut bytes = Vec::new();
+        let end = read_body(&mut &b"all of it"[..], &mut bytes, 1024, deadline).await;
+        assert!(matches!(end, ReadEnd::Done), "{end:?}");
+        let mut bytes = Vec::new();
+        let end = read_body(&mut &b"0123456789"[..], &mut bytes, 4, deadline).await;
+        assert!(matches!(end, ReadEnd::Over), "{end:?}");
+        assert_eq!(bytes, b"0123");
     }
 }

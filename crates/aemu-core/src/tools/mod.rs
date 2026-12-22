@@ -993,7 +993,9 @@ pub enum ToolUpdate {
     /// when more was dropped), `exit` its exit code (`None` when it was
     /// stopped after `LAUNCH_TIMEOUT`, which the output's last line says, or
     /// ended without one, as a provider file read always does). `binary`:
-    /// the output is a hex dump of bytes that weren't text.
+    /// the output is a hex dump of bytes that weren't text. `hidden`: the
+    /// output with what looks like a secret hidden (redacted text, or the
+    /// secret's bytes masked in both columns of a hex dump), when it has any.
     LaunchResult {
         request: u64,
         line: crate::LaunchText,
@@ -1001,6 +1003,7 @@ pub enum ToolUpdate {
         exit: Option<i32>,
         cut: bool,
         binary: bool,
+        hidden: Option<crate::LaunchText>,
     },
     /// `Launch` `request` was refused (a field, the component, or su
     /// couldn't switch to the shell user) or couldn't start: nothing ran.

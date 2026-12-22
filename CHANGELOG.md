@@ -14,8 +14,11 @@ All notable changes to AndroidEmulator are listed here, newest first.
   **Read file** shows a file's text, or a hex dump when it isn't text, and its collapsed **Try path
   traversal** list has 32 URIs (`../`, `..%2F`, `%2e%2e%2f` and `..%252f` at depths 1 to 8, toward
   `shared_prefs/` or a target you type), each with its own Run: nothing runs by itself. On Research
-  devices every probe runs as the shell user, never as root. Output is capped at 256 KiB, and
-  launcher output that looks like a secret stays hidden until **Show secret text**.
+  devices every probe runs as the shell user, never as root. A delete without a where clause says
+  it may delete every row. Only authorities of letters, digits, `.`, `_` and `-` are used (the
+  device decodes `%` escapes, so anything else could reach another provider). Output is capped at
+  256 KiB, and launcher output that looks like a secret stays hidden until **Show secret text**:
+  in text it is replaced by `[redacted]`, in a hex dump its bytes show as `**` and `*`.
 - **See an app's Android Keystore entries (Research devices).** The app detail view has a
   collapsed **Keystore** section. **Read keys** asks for consent on every run, then lists up to
   500 entries: each key's type, algorithm, size, purposes, block modes, paddings, digests, user
