@@ -7,7 +7,7 @@ use super::verify::{Scheme, cert_spki, check_scheme};
 use super::*;
 use crate::apk::{block_pairs, walk_pairs};
 use crate::zipwrite::tests::{repack_bytes, repack_fixture};
-use crate::zipwrite::testzip::{build, entry, with_block};
+use crate::zipwrite::testzip::{build, entry, pair_bytes, with_block, with_block_body};
 
 /// A 2048-bit test key (PKCS#8) and its self-signed certificate, made once.
 fn key() -> &'static (Vec<u8>, Vec<u8>) {
@@ -102,8 +102,9 @@ fn top_digest(bytes: &[u8]) -> [u8; 32] {
 fn block_value(bytes: &[u8], id: u32) -> Option<Vec<u8>> {
     let d = Dir::new();
     let apk = open_apk(&d.put("x.apk", bytes)).unwrap();
-    let (_, pairs) = block_pairs(apk.file(), apk.layout().cd_offset)?;
-    walk_pairs(&pairs)
+    let block = block_pairs(apk.file(), apk.layout().cd_offset)?;
+    walk_pairs(&block.bytes)
+        .0
         .into_iter()
         .find(|(i, _)| *i == id)
         .map(|(_, v)| v.to_vec())
@@ -379,6 +380,58 @@ fn a_v31_block_is_refused() {
         verify_bytes(&with_v31),
         Err(VerifyError::Unsupported("v3.1"))
     );
+}
+
+/// The fixture's unsigned APK and its valid v2 and v3 values.
+fn unsigned_with_values() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let signed = sign_fixture();
+    let v2 = block_value(&signed, V2_BLOCK_ID).unwrap();
+    let v3 = block_value(&signed, V3_BLOCK_ID).unwrap();
+    let l = layout_of(&signed);
+    let mut unsigned = signed[..l.section1_end as usize].to_vec();
+    unsigned.extend_from_slice(&signed[l.cd_offset as usize..]);
+    let e = unsigned.len() - 22;
+    unsigned[e + 16..e + 20].copy_from_slice(&(l.section1_end as u32).to_le_bytes());
+    (unsigned, v2, v3)
+}
+
+#[test]
+fn a_v31_block_behind_a_pair_over_16_mib_is_malformed() {
+    let (unsigned, v2, v3) = unsigned_with_values();
+    let padding = vec![0u8; (16 << 20) + 1];
+    let apk = with_block(
+        &unsigned,
+        &[
+            (V2_BLOCK_ID, &v2),
+            (V3_BLOCK_ID, &v3),
+            (0x4272_6577, &padding),
+            (V31_BLOCK_ID, &v3),
+        ],
+    );
+    assert_eq!(verify_bytes(&apk), Err(VerifyError::Malformed("APK")));
+}
+
+#[test]
+fn trailing_bytes_after_the_last_pair_are_malformed() {
+    let (unsigned, v2, v3) = unsigned_with_values();
+    let pairs = pair_bytes(&[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3)]);
+    // Good as is.
+    assert!(verify_bytes(&with_block_body(&unsigned, &pairs)).is_ok());
+    // A pair cut short, a pair whose length runs past the block, and junk
+    // shorter than a pair header.
+    let mut cut = pairs.clone();
+    cut.extend_from_slice(&pair_bytes(&[(V31_BLOCK_ID, &v3)])[..40]);
+    let mut over = pairs.clone();
+    over.extend_from_slice(&u64::MAX.to_le_bytes());
+    over.extend_from_slice(&V31_BLOCK_ID.to_le_bytes());
+    let mut junk = pairs.clone();
+    junk.extend_from_slice(&[1, 2, 3, 4, 5]);
+    for body in [cut, over, junk] {
+        assert_eq!(
+            verify_bytes(&with_block_body(&unsigned, &body)),
+            Err(VerifyError::Malformed("APK"))
+        );
+    }
 }
 
 /// The signer of a scheme value: (signed data, the bytes after it).

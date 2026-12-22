@@ -92,6 +92,10 @@ pub struct SigningSchemes {
     pub v2: bool,
     pub v3: bool,
     pub v31: bool,
+    /// The signing block's pairs couldn't all be read (over 16 MiB of them,
+    /// or a damaged pair or bytes after the last): a scheme shown as absent
+    /// may be there.
+    pub incomplete: bool,
 }
 
 /// Facts about the package file itself.
@@ -220,7 +224,7 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
         return Err(ApkError::TooLarge("APK"));
     }
     let eocd = read_eocd(&file, size)?;
-    let ((v2, v3, v31), section1_end) = signing_block(&file, eocd.cd_offset);
+    let (signing, section1_end) = signing_block(&file, eocd.cd_offset);
     let mut cd = vec![0u8; usize::try_from(eocd.cd_size).unwrap_or(0)];
     read_at(&file, eocd.cd_offset, &mut cd)?;
     let (entries, records, names) = read_directory(&cd, eocd.cd_offset, eocd.entries)?;
@@ -241,7 +245,7 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
         records,
         names,
         raw_names,
-        signing: SigningSchemes { v1, v2, v3, v31 },
+        signing: SigningSchemes { v1, ..signing },
     })
 }
 
@@ -677,42 +681,61 @@ fn read_eocd(file: &File, size: u64) -> Result<Eocd, ApkError> {
     })
 }
 
-/// The (v2, v3, v3.1) ids in the APK Signing Block that ends where the
-/// central directory starts, and where that block starts (`cd_offset` when
-/// there is none). Like the framework's `findApkSignatureSchemeBlock`, pairs
-/// are walked in order and a scheme counts when its id comes before the
-/// first damaged pair. A block whose sizes disagree or reach outside the
+/// The schemes in the APK Signing Block that ends where the central
+/// directory starts (v1 left false), and where that block starts
+/// (`cd_offset` when there is none). Like the framework's
+/// `findApkSignatureSchemeBlock`, pairs are walked in order and a scheme
+/// counts when its id comes before the first damaged pair; a walk that
+/// couldn't reach the block's end (pairs over 16 MiB, a damaged pair, bytes
+/// after the last) is marked `incomplete`, since a scheme past that point
+/// would show as absent. A block whose sizes disagree or reach outside the
 /// file shows nothing.
-fn signing_block(file: &File, cd_offset: u64) -> ((bool, bool, bool), u64) {
-    let mut found = (false, false, false);
-    let Some((start, pairs)) = block_pairs(file, cd_offset) else {
+fn signing_block(file: &File, cd_offset: u64) -> (SigningSchemes, u64) {
+    let mut found = SigningSchemes::default();
+    let Some(block) = block_pairs(file, cd_offset) else {
         return (found, cd_offset);
     };
-    for (id, _) in walk_pairs(&pairs) {
+    let (pairs, whole) = walk_pairs(&block.bytes);
+    for (id, _) in pairs {
         match id {
-            V2_ID => found.0 = true,
-            V3_ID => found.1 = true,
-            V31_ID => found.2 = true,
+            V2_ID => found.v2 = true,
+            V3_ID => found.v3 = true,
+            V31_ID => found.v31 = true,
             _ => {}
         }
     }
-    (found, start)
+    found.incomplete = block.cut || !whole;
+    (found, block.start)
 }
 
-/// The signing block that ends at `cd_offset`: where it starts and its pair
-/// bytes (at most `MAX_SIG_PAIR_BYTES` of them; pairs past that are not
-/// seen), when its footer, magic and both sizes agree.
-pub(crate) fn block_pairs(file: &File, cd_offset: u64) -> Option<(u64, Vec<u8>)> {
+/// A signing block's pairs as read.
+pub(crate) struct BlockPairs {
+    /// Where the block starts (its first size field).
+    pub(crate) start: u64,
+    /// The pair bytes, at most `MAX_SIG_PAIR_BYTES` of them.
+    pub(crate) bytes: Vec<u8>,
+    /// The block holds more pair bytes than were read.
+    pub(crate) cut: bool,
+}
+
+/// The signing block that ends at `cd_offset`, when its footer, magic and
+/// both sizes agree.
+pub(crate) fn block_pairs(file: &File, cd_offset: u64) -> Option<BlockPairs> {
     let (start, pairs_len) = block_bounds(file, cd_offset)?;
     let len = usize::try_from(pairs_len.min(MAX_SIG_PAIR_BYTES)).ok()?;
-    let mut pairs = vec![0u8; len];
-    read_at(file, start + 8, &mut pairs).ok()?;
-    Some((start, pairs))
+    let mut bytes = vec![0u8; len];
+    read_at(file, start + 8, &mut bytes).ok()?;
+    Some(BlockPairs {
+        start,
+        bytes,
+        cut: pairs_len > MAX_SIG_PAIR_BYTES,
+    })
 }
 
 /// A signing block's (id, value) pairs in order, up to the first damaged
-/// pair.
-pub(crate) fn walk_pairs(pairs: &[u8]) -> Vec<(u32, &[u8])> {
+/// pair, and whether the walk used up `pairs` exactly (no damaged pair and
+/// no bytes after the last).
+pub(crate) fn walk_pairs(pairs: &[u8]) -> (Vec<(u32, &[u8])>, bool) {
     let mut out = Vec::new();
     let mut r = Reader::new(pairs, "signing block");
     while r.remaining() > 0 {
@@ -722,18 +745,20 @@ pub(crate) fn walk_pairs(pairs: &[u8]) -> Vec<(u32, &[u8])> {
             .and_then(|b| <[u8; 8]>::try_from(b).ok())
             .map(u64::from_le_bytes)
         else {
-            break;
+            return (out, false);
         };
         if pair_len < 4 || pair_len > r.remaining() as u64 {
-            break;
+            return (out, false);
         }
-        let Ok(id) = r.u32() else { break };
+        let Ok(id) = r.u32() else {
+            return (out, false);
+        };
         let Ok(value) = r.slice(pair_len as usize - 4) else {
-            break;
+            return (out, false);
         };
         out.push((id, value));
     }
-    out
+    (out, true)
 }
 
 /// Where the signing block before `cd_offset` starts and how many bytes of
@@ -1443,6 +1468,41 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_read_signing_block_is_incomplete() {
+        let base = minimal();
+        // A pair over 16 MiB hides the v3.1 pair after it.
+        let pad = vec![0u8; (16 << 20) + 1];
+        let zip = with_signing_block(
+            &base,
+            &[
+                (0x7109_871a, b"v2"),
+                (0x4272_6577, &pad),
+                (0x1b93_ad61, b"v31"),
+            ],
+        );
+        let (_w, apk) = open(&zip);
+        let s = apk.unwrap().signing();
+        assert!(s.v2 && !s.v31 && s.incomplete, "{s:?}");
+        // Bytes after the last pair that aren't a pair.
+        let mut block = Vec::new();
+        block.extend_from_slice(&10u64.to_le_bytes());
+        block.extend_from_slice(&0x7109_871au32.to_le_bytes());
+        block.extend_from_slice(b"v2v2v2");
+        block.extend_from_slice(&[1, 2, 3]);
+        let size = (block.len() + 24) as u64;
+        let mut whole = size.to_le_bytes().to_vec();
+        whole.extend_from_slice(&block);
+        whole.extend_from_slice(&size.to_le_bytes());
+        whole.extend_from_slice(b"APK Sig Block 42");
+        let (_w, apk) = open(&insert_before_cd(&base, &whole));
+        let s = apk.unwrap().signing();
+        assert!(s.v2 && s.incomplete, "{s:?}");
+        // A whole block is complete.
+        let (_w, apk) = open(&with_signing_block(&base, &[(0x7109_871a, b"v2")]));
+        assert!(!apk.unwrap().signing().incomplete);
+    }
+
+    #[test]
     fn signing_block_with_bad_size_is_ignored_not_fatal() {
         let base = minimal();
         let good = with_signing_block(&base, &[(0x7109_871a, b"v2")]);
@@ -1479,11 +1539,17 @@ mod tests {
         v[second..second + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         let (_w, apk) = open(&v);
         let s = apk.unwrap().signing();
-        assert!(s.v2 && !s.v3, "{s:?}");
+        assert!(s.v2 && !s.v3 && s.incomplete, "{s:?}");
         for (i, zip) in cases.iter().enumerate() {
             let (_w, apk) = open(zip);
             let mut apk = apk.unwrap_or_else(|e| panic!("case {i}: {e}"));
-            assert_eq!(apk.signing(), SigningSchemes::default(), "case {i}");
+            // A block that isn't read shows nothing; a damaged pair (cases
+            // 3 and 4) shows nothing found so far, marked incomplete.
+            let want = SigningSchemes {
+                incomplete: i >= 3,
+                ..SigningSchemes::default()
+            };
+            assert_eq!(apk.signing(), want, "case {i}");
             assert!(apk.read_entry("classes.dex", 100).is_ok(), "case {i}");
         }
         // Many tiny pairs are walked in memory, quickly.

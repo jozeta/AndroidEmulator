@@ -2,7 +2,10 @@
 //! steps describe them (see `sign/mod.rs`), over a hostile file:
 //!
 //! 1. the file opens with [`open_apk`] (end record, directory, no zip64) and
-//!    has a well-formed signing block right before the central directory;
+//!    has a well-formed signing block right before the central directory,
+//!    whose pairs are read whole: over 16 MiB of pairs, a damaged pair or
+//!    bytes after the last is `Malformed`, since Android walks the whole
+//!    block and could find a v3.1 pair where our walk stopped;
 //! 2. for each of the first v2 and v3 blocks: every signer's `0x0103`
 //!    signature checks against its public key over the signed data, which
 //!    is only then parsed; the digest and signature algorithm lists match;
@@ -103,10 +106,16 @@ pub(super) struct SchemeFacts<'a> {
 pub fn verify_apk(path: &Path) -> Result<Verified, VerifyError> {
     let apk = open_apk(path).map_err(VerifyError::Read)?;
     let layout = apk.layout();
-    let (_, pairs) = block_pairs(apk.file(), layout.cd_offset).ok_or(VerifyError::NotSigned)?;
+    let block = block_pairs(apk.file(), layout.cd_offset).ok_or(VerifyError::NotSigned)?;
+    let (pairs, whole) = walk_pairs(&block.bytes);
+    // Android walks the whole block: a pair we couldn't reach (past 16 MiB
+    // of pairs, behind a damaged pair) could be a v3.1 block it prefers.
+    if block.cut || !whole {
+        return Err(VerifyError::Malformed("APK"));
+    }
     let mut v2 = None;
     let mut v3 = None;
-    for (id, value) in walk_pairs(&pairs) {
+    for (id, value) in pairs {
         match id {
             V2_BLOCK_ID if v2.is_none() => v2 = Some(value),
             V3_BLOCK_ID if v3.is_none() => v3 = Some(value),

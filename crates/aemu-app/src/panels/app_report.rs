@@ -778,18 +778,23 @@ pub fn manifest_rows(r: &AppReport) -> Vec<(&'static str, String)> {
     rows
 }
 
-/// "v1, v2, v3" or "none found".
+/// "v1, v2, v3" or "none found", with a note when the signing block was
+/// only partly read (a scheme shown as absent may be there).
 pub fn signing_text(p: &PackageFacts) -> String {
     let s = &p.signing;
     let names: Vec<&str> = [("v1", s.v1), ("v2", s.v2), ("v3", s.v3), ("v3.1", s.v31)]
         .into_iter()
         .filter_map(|(n, on)| on.then_some(n))
         .collect();
-    if names.is_empty() {
+    let mut text = if names.is_empty() {
         "none found".to_owned()
     } else {
         names.join(", ")
+    };
+    if s.incomplete {
+        text.push_str(" (signing block only partly read; there may be more)");
     }
+    text
 }
 
 /// The manifest's text as plain lines: each line cleaned, long ones cut, the
@@ -1778,8 +1783,7 @@ pub(crate) mod tests {
             signing: SigningSchemes {
                 v1: true,
                 v2: true,
-                v3: false,
-                v31: false,
+                ..SigningSchemes::default()
             },
             largest: vec![ApkEntry {
                 name: "classes.dex".into(),
@@ -2326,6 +2330,20 @@ pub(crate) mod tests {
         assert_eq!(filter_components(&list, "other").len(), 1);
         assert_eq!(filter_components(&list, "activity").len(), 2);
         assert_eq!(signing_text(&facts()), "v1, v2");
+        let mut partly = facts();
+        partly.signing.incomplete = true;
+        assert_eq!(
+            signing_text(&partly),
+            "v1, v2 (signing block only partly read; there may be more)"
+        );
+        partly.signing = SigningSchemes {
+            incomplete: true,
+            ..SigningSchemes::default()
+        };
+        assert_eq!(
+            signing_text(&partly),
+            "none found (signing block only partly read; there may be more)"
+        );
         assert_eq!(
             protection_label(Some(Protection {
                 base: ProtectionBase::Signature,

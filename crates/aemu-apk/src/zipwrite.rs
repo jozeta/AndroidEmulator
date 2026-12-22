@@ -521,15 +521,25 @@ pub(crate) mod testzip {
     /// An APK Signing Block holding `pairs`, inserted before the central
     /// directory of a comment-less zip (the end record's offset moved).
     pub(crate) fn with_block(zip: &[u8], pairs: &[(u32, &[u8])]) -> Vec<u8> {
+        with_block_body(zip, &pair_bytes(pairs))
+    }
+
+    /// The pair bytes of a signing block holding `pairs`.
+    pub(crate) fn pair_bytes(pairs: &[(u32, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
         for (id, value) in pairs {
             body.extend_from_slice(&((4 + value.len()) as u64).to_le_bytes());
             body.extend_from_slice(&id.to_le_bytes());
             body.extend_from_slice(value);
         }
+        body
+    }
+
+    /// As [`with_block`], with the block's pair bytes given raw.
+    pub(crate) fn with_block_body(zip: &[u8], body: &[u8]) -> Vec<u8> {
         let size = (body.len() + 8 + 16) as u64;
         let mut block = size.to_le_bytes().to_vec();
-        block.extend(body);
+        block.extend_from_slice(body);
         block.extend_from_slice(&size.to_le_bytes());
         block.extend_from_slice(b"APK Sig Block 42");
         let e = zip.len() - 22;

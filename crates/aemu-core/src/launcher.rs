@@ -1516,9 +1516,7 @@ pub(crate) mod tests {
                 native_abis: vec![],
                 signing: SigningSchemes {
                     v1: true,
-                    v2: false,
-                    v3: false,
-                    v31: false,
+                    ..SigningSchemes::default()
                 },
                 largest: vec![ApkEntry {
                     name: "classes.dex".into(),
