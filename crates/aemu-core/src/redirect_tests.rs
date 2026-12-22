@@ -142,8 +142,15 @@ impl Fx {
         lock(&self.log).clone()
     }
 
+    /// Whether the uid's rules were removed: its own removal, or the
+    /// sweep that removes every rule of ours (the proxy-off paths).
     fn off_ran_for(&self, uid: u32) -> bool {
-        self.calls().contains(&DevCall::Off(uid))
+        let calls = self.calls();
+        calls.contains(&DevCall::Off(uid)) || calls.contains(&DevCall::Sweep)
+    }
+
+    fn dirty(&self) -> bool {
+        self.core.proxy.redirects.rules_may_remain(DEV)
     }
 
     fn alive_checks(&self) -> usize {
@@ -249,7 +256,7 @@ async fn rules_removed_on_every_way_out() {
         })
         .await;
         until(&format!("{way:?} state"), || f.rows().is_empty()).await;
-        assert!(f.core.proxy.redirects.transparent_ports(DEV).is_empty());
+        assert!(f.core.proxy.redirects.owned_ports(DEV).is_empty());
     }
 }
 
@@ -416,16 +423,16 @@ async fn our_restart_holds_redirect() {
         http: 50_001,
         other_ports: 0,
         seen_alive: true,
-        hold_until: Some(now + RESTART_HOLD),
+        hold: Some(Hold::new(now)),
         epoch: 1,
     };
     assert_eq!(verdict(&mut e, Some(0), now), Verdict::Keep);
     // The new process seen: the hold ends, and a later stop removes.
     assert_eq!(verdict(&mut e, Some(1), now), Verdict::Keep);
-    assert_eq!(e.hold_until, None);
+    assert!(e.hold.is_none());
     assert_eq!(verdict(&mut e, Some(0), now), Verdict::Remove);
     // Never respawned: the hold runs out after 30 s.
-    e.hold_until = Some(now + RESTART_HOLD);
+    e.hold = Some(Hold::new(now));
     assert_eq!(
         verdict(&mut e, Some(0), now + Duration::from_secs(29)),
         Verdict::Keep
@@ -466,25 +473,36 @@ async fn other_ports_counter_read_every_5_s() {
 async fn host_isolation_allows_transparent_ports() {
     let f = redirect_on_with_scripted_adb().await;
     assert_eq!(
-        crate::proxy::allow_ports(&f.core, DEV, &[LISTENER]),
-        [LISTENER, 50_000, 50_001]
+        f.core.proxy.redirects.owned_ports(DEV),
+        [(UID, 50_000), (UID, 50_001)]
     );
     on(&f.core, DEV, "com.other").await.unwrap();
     assert_eq!(
-        crate::proxy::allow_ports(&f.core, DEV, &[LISTENER, 42_000]),
-        [LISTENER, 42_000, 50_000, 50_001, 50_002, 50_003]
+        f.core.proxy.redirects.owned_ports(DEV),
+        [
+            (UID, 50_000),
+            (UID, 50_001),
+            (10_200, 50_002),
+            (10_200, 50_003)
+        ]
     );
     off(&f.core, DEV, PKG).await.unwrap();
     assert_eq!(
-        crate::proxy::allow_ports(&f.core, DEV, &[LISTENER]),
-        [LISTENER, 50_002, 50_003]
+        f.core.proxy.redirects.owned_ports(DEV),
+        [(10_200, 50_002), (10_200, 50_003)]
     );
-    // The most ports the rules can carry still make a short script.
-    let mut ports = vec![LISTENER, 42_000];
-    ports.extend((0..2 * MAX_REDIRECTS as u16).map(|n| 60_000 + n));
-    let args = aemu_adb::host_isolation_args(5137, &[(5554, 5683), (8554, 8682)], Some(&ports));
+    // The most pairs the rules can carry still make a short script.
+    let owned: Vec<(u32, u16)> = (0..2 * MAX_REDIRECTS as u16)
+        .map(|n| (19_990 + u32::from(n / 2), 60_000 + n))
+        .collect();
+    let args = aemu_adb::host_isolation_owned_args(
+        5137,
+        &[(5554, 5683), (8554, 8682)],
+        Some(&[LISTENER, 42_000]),
+        &owned,
+    );
     assert!(args[2].len() < 2048, "{}", args[2].len());
-    assert!(args[2].contains("60015"));
+    assert!(args[2].contains("19997:60015"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,7 +555,7 @@ async fn a_failed_rule_script_undoes_everything() {
     assert!(f.off_ran_for(UID));
     assert_eq!(*lock(&f.ports.stopped), [UID]);
     assert!(f.rows().is_empty());
-    assert!(f.core.proxy.redirects.transparent_ports(DEV).is_empty());
+    assert!(f.core.proxy.redirects.owned_ports(DEV).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -573,4 +591,164 @@ async fn redirect_state_memory_only() {
     );
     assert!(!debug.contains(PKG), "{debug}");
     assert!(!debug.contains(HELPER), "{debug}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_survives_the_off_limit() {
+    let f = redirect_on_with_scripted_adb().await;
+    f.core
+        .proxy
+        .redirects
+        .set_slow(Some(Duration::from_secs(4)));
+    let start = Instant::now();
+    crate::proxy::off_bounded(&f.core, DEV).await;
+    assert!(start.elapsed() < Duration::from_secs(4), "bounded");
+    // The pair stops at once, while the device's answer is still slow.
+    until("pair", || lock(&f.ports.stopped).contains(&UID)).await;
+    assert!(f.rows().is_empty());
+    assert!(f.dirty(), "rules may remain until the sweep is done");
+    // The sweep wasn't cut off by the limit.
+    until("sweep done", || !f.dirty()).await;
+    assert!(f.calls().contains(&DevCall::Sweep));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sweep_is_retried_and_said() {
+    let f = redirect_on_with_scripted_adb().await;
+    let sweeps = Arc::new(AtomicU32::new(0));
+    let (l, n) = (f.log.clone(), sweeps.clone());
+    f.core
+        .proxy
+        .redirects
+        .set_fake(Arc::new(move |call: &DevCall| {
+            lock(&l).push(call.clone());
+            match call {
+                DevCall::Sweep if n.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    Err(uerr("x", "", "busy"))
+                }
+                DevCall::Probe => Ok("aemu-redir-probe: ok\n".into()),
+                DevCall::Packages => Ok(PM.into()),
+                DevCall::Alive(_) => Ok("aemu-redir-alive: 1\n".into()),
+                DevCall::Off(_) => Err(uerr("x", "", "busy")),
+                _ => Ok(String::new()),
+            }
+        }));
+    crate::proxy::handle(&f.core, ProxyCommand::Disable(DEV.into()));
+    until("first sweep", || sweeps.load(Ordering::SeqCst) == 1).await;
+    until("pair", || lock(&f.ports.stopped).contains(&UID)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(f.dirty());
+    let notices: Vec<Event> = f.events.try_iter().collect();
+    assert!(
+        notices
+            .iter()
+            .any(|e| matches!(e, Event::ProxyNotice { device, .. } if device == DEV)),
+        "{notices:?}"
+    );
+    // The next switch-on sweeps first.
+    crate::proxy::test_on(&f.core, DEV, LISTENER);
+    on(&f.core, DEV, PKG).await.unwrap();
+    assert_eq!(sweeps.load(Ordering::SeqCst), 2);
+    assert!(!f.dirty());
+    let calls = f.calls();
+    let sweep = calls.iter().rposition(|c| *c == DevCall::Sweep).unwrap();
+    let add = calls
+        .iter()
+        .rposition(|c| matches!(c, DevCall::On { .. }))
+        .unwrap();
+    assert!(sweep < add, "{calls:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_rollback_keeps_the_entry_and_pair() {
+    let f = fx(DeviceKind::Research, true);
+    let l = f.log.clone();
+    f.core
+        .proxy
+        .redirects
+        .set_fake(Arc::new(move |call: &DevCall| {
+            lock(&l).push(call.clone());
+            match call {
+                DevCall::Probe => Ok("aemu-redir-probe: ok\n".into()),
+                DevCall::Packages => Ok(PM.into()),
+                DevCall::On { .. } | DevCall::Off(_) => Err(uerr("x", "", "iptables failed")),
+                _ => Ok(String::new()),
+            }
+        }));
+    let e = on(&f.core, DEV, PKG).await.unwrap_err();
+    assert!(e.next_step.contains("Turn it off"), "{}", e.next_step);
+    // Rules may be on the device: the entry and its pair stay, so a
+    // switch-off (or the proxy's off) can remove them.
+    assert_eq!(f.rows().len(), 1);
+    assert!(lock(&f.ports.stopped).is_empty());
+    assert_eq!(f.core.proxy.redirects.owned_ports(DEV).len(), 2);
+}
+
+#[test]
+fn restart_hold_survives_the_old_process() {
+    let now = Instant::now();
+    let mut e = Entry {
+        package: PKG.into(),
+        packages: vec![PKG.into()],
+        tls: 50_000,
+        http: 50_001,
+        other_ports: 0,
+        seen_alive: true,
+        hold: None,
+        epoch: 1,
+    };
+    e.hold = Some(Hold::new(now));
+    // The old process, still there before the forced stop ends, keeps
+    // the hold.
+    assert_eq!(verdict(&mut e, Some(1), now), Verdict::Keep);
+    assert!(e.hold.is_some());
+    // The stop, then the new process: the hold ends.
+    assert_eq!(verdict(&mut e, Some(0), now), Verdict::Keep);
+    assert!(e.hold.is_some());
+    assert_eq!(verdict(&mut e, Some(1), now), Verdict::Keep);
+    assert!(e.hold.is_none());
+    assert_eq!(verdict(&mut e, Some(0), now), Verdict::Remove);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_process_count_is_read_under_the_lock() {
+    let f = redirect_on_with_scripted_adb().await;
+    let lock_ = f.core.proxy.op_lock(DEV);
+    let held = lock_.lock().await;
+    on_log_lines(&f.core, DEV, &[death(PKG)]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.alive_checks(), 1, "no read while another change runs");
+    drop(held);
+    until("the check", || f.alive_checks() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_up_says_whether_it_dropped_state() {
+    let f = redirect_on_with_scripted_adb().await;
+    assert!(device_up(&f.core, DEV).await);
+    assert!(!device_up(&f.core, DEV).await);
+    assert!(!f.dirty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_on_sweeps_a_marked_device_only() {
+    let f = fx(DeviceKind::Research, true);
+    sweep_if_marked(&f.core, DEV).await;
+    assert!(!f.calls().contains(&DevCall::Sweep));
+    mark_dirty(&f.core, DEV);
+    sweep_if_marked(&f.core, DEV).await;
+    assert!(f.calls().contains(&DevCall::Sweep));
+    assert!(!f.dirty());
+}
+
+#[test]
+fn shared_packages_are_capped_with_the_app_kept() {
+    let listing: String = (0..20)
+        .map(|n| format!("package:com.a{n:02} uid:10500\n"))
+        .chain(std::iter::once("package:com.z uid:10500\n".to_owned()))
+        .collect();
+    let (uid, packages) = uid_of(&listing, "com.z").unwrap();
+    assert_eq!(uid, 10_500);
+    assert_eq!(packages.len(), MAX_SHARED);
+    assert!(packages.iter().any(|p| p == "com.z"));
 }

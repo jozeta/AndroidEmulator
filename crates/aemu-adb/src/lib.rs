@@ -24,7 +24,7 @@ pub use applinks::{
 pub use execio::*;
 pub use netquic::{
     EPHEMERAL_PORTS, host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args,
-    quic_block_args,
+    host_isolation_owned_args, quic_block_args,
 };
 pub use netredir::{
     MAX_REDIR_LINES, REDIR_ALIVE_SH, REDIR_COUNT_SH, REDIR_OFF_SH, REDIR_ON_SH, REDIR_PROBE_SH,

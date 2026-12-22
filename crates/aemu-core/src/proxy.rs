@@ -1271,6 +1271,10 @@ async fn enable(core: &SharedCore, device: &str) -> Result<bool, UserError> {
         return Err(not_running(device));
     }
     let kind = devices::find_avd(core, device)?.meta.kind;
+    // Redirect rules an earlier cleanup may have left go first.
+    if kind == DeviceKind::Research {
+        crate::redirect::sweep_if_marked(core, device).await;
+    }
     let identity = certs::ensure_identity(core, device).await?;
     if kind == DeviceKind::Research {
         // A just-made identity must be trusted before the first flow.
@@ -1384,17 +1388,29 @@ async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserE
     let mut error = None;
     if adb && running(core, device) {
         let title = "Couldn't turn the proxy off on the device";
-        let (adb, serial, _) = crate::tools::plain_target(core, device)
-            .await
-            .map_err(|e| uerr(title, "Turn the proxy off again.", e.details))?;
-        let ours = match &was {
-            Some(_) => true,
-            None => marked_value(core, &adb, &serial, device).await,
-        };
-        if ours {
-            clear_proxy(core, &adb, &serial, device)
+        let cleared = async {
+            let (adb, serial, _) = crate::tools::plain_target(core, device)
                 .await
-                .map_err(|e| uerr(title, "Turn the proxy off again.", e))?;
+                .map_err(|e| uerr(title, "Turn the proxy off again.", e.details))?;
+            let ours = match &was {
+                Some(_) => true,
+                None => marked_value(core, &adb, &serial, device).await,
+            };
+            if ours {
+                clear_proxy(core, &adb, &serial, device)
+                    .await
+                    .map_err(|e| uerr(title, "Turn the proxy off again.", e))?;
+            }
+            Ok::<(), UserError>(())
+        }
+        .await;
+        if let Err(e) = cleared {
+            // The proxy stays on, but its redirects are gone: the host
+            // isolation no longer lets their pairs through.
+            if let Err(why) = reisolate(core, device).await {
+                tracing::info!(device, "host isolation not narrowed: {why}");
+            }
+            return Err(e);
         }
         if was.is_some() {
             isolate(core, device, None).await;
@@ -1524,14 +1540,17 @@ async fn isolation_rules(
         .await
         .map_err(|e| IsoError::NotReady(format!("{}: {}", e.title, e.details)))?;
     t.require_root().map_err(|e| IsoError::NotReady(e.title))?;
-    let allow = allow_only.map(|ports| allow_ports(core, device, ports));
-    let args = aemu_adb::host_isolation_args(
+    // Each redirected uid's transparent pair is let through for that uid
+    // only (D21.3, D21.8).
+    let owned = core.proxy.redirects.owned_ports(device);
+    let args = aemu_adb::host_isolation_owned_args(
         t.adb.port(),
         &[
             aemu_emulator::CONSOLE_PORT_RANGE,
             aemu_emulator::GRPC_PORT_RANGE,
         ],
-        allow.as_deref(),
+        allow_only,
+        &owned,
     );
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     t.adb
@@ -1547,18 +1566,6 @@ async fn isolation_rules(
             }
             e => IsoError::NotReady(e.to_string()),
         })
-}
-
-/// What the host isolation lets through while the proxy is on: the
-/// listener `ports`, then each redirected uid's transparent pair (D21.3).
-pub(crate) fn allow_ports(core: &SharedCore, device: &str, ports: &[u16]) -> Vec<u16> {
-    let mut all = ports.to_vec();
-    for p in core.proxy.redirects.transparent_ports(device) {
-        if !all.contains(&p) {
-            all.push(p);
-        }
-    }
-    all
 }
 
 /// Sets the host isolation rules again for the device's proxy and redirects
@@ -1898,12 +1905,16 @@ async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), 
     }
     // Redirect rules of a crash or a snapshot go, and so does any redirect
     // state of the device's earlier run (D21.6).
-    if devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research) {
-        crate::redirect::device_up(core, device).await;
-    }
+    let dropped = devices::find_avd(core, device)
+        .is_ok_and(|a| a.meta.kind == DeviceKind::Research)
+        && crate::redirect::device_up(core, device).await;
     let on = core.proxy.devices().get(device).cloned();
     if on.is_some() && !was_on {
-        // Switched on while booting: its rules were set then.
+        // Switched on while booting: its rules were set then, with any
+        // redirect's pair, which is gone now.
+        if dropped && let Err(why) = reisolate(core, device).await {
+            tracing::info!(device, "host isolation not narrowed: {why}");
+        }
         return Ok(());
     }
     if research {

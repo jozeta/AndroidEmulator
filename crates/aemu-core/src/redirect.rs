@@ -170,10 +170,29 @@ struct Entry {
     /// A process of the uid was seen since the switch-on: only then does
     /// none mean the app stopped.
     seen_alive: bool,
-    /// One of our own restarts holds the redirect until then.
-    hold_until: Option<Instant>,
+    /// One of our own restarts holds the redirect.
+    hold: Option<Hold>,
     /// Tells a check's answer from one for an earlier redirect of the uid.
     epoch: u64,
+}
+
+/// One of our own restarts of the app: its redirect stays until a fresh
+/// process is seen (none, then one), for at most [`RESTART_HOLD`]. A
+/// process seen before none is the old one, which the forced stop may
+/// not have ended yet.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Hold {
+    until: Instant,
+    seen_gone: bool,
+}
+
+impl Hold {
+    pub(crate) fn new(now: Instant) -> Self {
+        Hold {
+            until: now + RESTART_HOLD,
+            seen_gone: false,
+        }
+    }
 }
 
 /// A device's redirects.
@@ -207,18 +226,27 @@ pub(crate) type FakeDevice = Arc<dyn Fn(&DevCall) -> Result<String, UserError> +
 /// Every device's redirects (memory only), and the listener pairs.
 pub(crate) struct Redirects {
     devices: Mutex<HashMap<String, DeviceState>>,
+    /// Devices where rules of ours may remain (a cleanup not finished or
+    /// failed), with the mark's number: the next switch-on, proxy-off or
+    /// device-up sweeps first.
+    dirty: Mutex<HashMap<String, u64>>,
     ports: Mutex<Arc<dyn RedirectPorts>>,
     #[cfg(test)]
     fake: Mutex<Option<FakeDevice>>,
+    #[cfg(test)]
+    slow: Mutex<Option<Duration>>,
 }
 
 impl Default for Redirects {
     fn default() -> Self {
         Redirects {
             devices: Mutex::default(),
+            dirty: Mutex::default(),
             ports: Mutex::new(Arc::new(NoListeners)),
             #[cfg(test)]
             fake: Mutex::default(),
+            #[cfg(test)]
+            slow: Mutex::default(),
         }
     }
 }
@@ -238,13 +266,23 @@ impl Redirects {
         Arc::clone(&lock(&self.ports))
     }
 
-    /// Every transparent port of `device`'s redirected uids (for the host
-    /// isolation rules' `allow_only`).
-    pub(crate) fn transparent_ports(&self, device: &str) -> Vec<u16> {
+    /// Each redirected uid's transparent ports, as `(uid, port)` (the host
+    /// isolation lets each through for its own uid only).
+    pub(crate) fn owned_ports(&self, device: &str) -> Vec<(u32, u16)> {
         lock(&self.devices)
             .get(device)
-            .map(|d| d.uids.values().flat_map(|e| [e.tls, e.http]).collect())
+            .map(|d| {
+                d.uids
+                    .iter()
+                    .flat_map(|(uid, e)| [(*uid, e.tls), (*uid, e.http)])
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// Whether rules of ours may remain on `device`.
+    pub(crate) fn rules_may_remain(&self, device: &str) -> bool {
+        lock(&self.dirty).contains_key(device)
     }
 
     /// The device's rows, by uid.
@@ -269,6 +307,12 @@ impl Redirects {
     pub(crate) fn set_fake(&self, fake: FakeDevice) {
         *lock(&self.fake) = Some(fake);
     }
+
+    /// Makes every answer of the test device this late.
+    #[cfg(test)]
+    pub(crate) fn set_slow(&self, slow: Option<Duration>) {
+        *lock(&self.slow) = slow;
+    }
 }
 
 fn emit(core: &SharedCore, device: &str) {
@@ -284,6 +328,10 @@ async fn run(core: &SharedCore, device: &str, call: &DevCall) -> Result<String, 
     {
         let fake = lock(&core.proxy.redirects.fake).clone();
         if let Some(f) = fake {
+            let slow = *lock(&core.proxy.redirects.slow);
+            if let Some(d) = slow {
+                tokio::time::sleep(d).await;
+            }
             return f(call);
         }
     }
@@ -352,17 +400,17 @@ fn uid_of(listing: &str, package: &str) -> Option<(u32, Vec<String>)> {
         .iter()
         .find(|(p, u)| p == package && user0(u))
         .map(|(_, u)| *u)?;
+    // The app itself and at most MAX_SHARED - 1 others of its uid.
     let mut packages: Vec<String> = all
         .into_iter()
-        .filter(|(_, u)| *u == uid)
+        .filter(|(p, u)| *u == uid && p != package)
         .map(|(p, _)| p)
         .collect();
     packages.sort();
     packages.dedup();
-    packages.truncate(MAX_SHARED);
-    if !packages.iter().any(|p| p == package) {
-        packages.push(package.to_owned());
-    }
+    packages.truncate(MAX_SHARED - 1);
+    packages.push(package.to_owned());
+    packages.sort();
     Some((uid, packages))
 }
 
@@ -382,6 +430,15 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
     let _one = lock_.lock().await;
     if core.proxy.closing() || !crate::proxy::is_on(core, device) {
         return Err(uerr(REDIRECT_ON_FAILED, REDIRECT_NEEDS_PROXY, ""));
+    }
+    // Rules of an unfinished cleanup go first (no redirect of the device
+    // is on then: its state went with them).
+    if core.proxy.redirects.rules_may_remain(device)
+        && lock(&core.proxy.redirects.devices).get(device).is_none()
+    {
+        sweep_now(core, device)
+            .await
+            .map_err(|e| uerr(REDIRECT_ON_FAILED, "Try again.", e.details))?;
     }
     let probe = run(core, device, &DevCall::Probe).await?;
     if let Err(missing) = aemu_adb::parse_probe(&probe) {
@@ -440,7 +497,7 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
                 http,
                 other_ports: 0,
                 seen_alive: false,
-                hold_until: None,
+                hold: None,
                 epoch,
             },
         );
@@ -452,10 +509,22 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
         Err(why) => Err(uerr(REDIRECT_ON_FAILED, "Try again.", why)),
     };
     if let Err(e) = added {
-        let _ = run(core, device, &DevCall::Off(uid)).await;
+        if run(core, device, &DevCall::Off(uid)).await.is_err() {
+            // Some rules may be on the device and point at the pair: the
+            // entry and the pair stay, so a switch-off, the app's stop or
+            // the proxy's off removes them.
+            ensure_monitor(core, device);
+            emit(core, device);
+            return Err(uerr(
+                REDIRECT_ON_FAILED,
+                "Some rules may have been added. Turn it off to remove them, then try again.",
+                e.details,
+            ));
+        }
         forget_uid(core, device, uid);
-        ports.stop(device, uid).await;
+        // Narrowed before the pair stops.
         let _ = crate::proxy::reisolate(core, device).await;
+        ports.stop(device, uid).await;
         emit(core, device);
         return Err(e);
     }
@@ -515,7 +584,7 @@ async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), Use
         return Err(uerr(REDIRECT_OFF_FAILED, "Try again.", e.details));
     }
     forget_uid(core, device, uid);
-    core.proxy.redirects.ports().stop(device, uid).await;
+    // The isolation is narrowed before the pair's ports close.
     if crate::proxy::is_on(core, device)
         && let Err(why) = crate::proxy::reisolate(core, device).await
     {
@@ -524,48 +593,105 @@ async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), Use
             "host isolation not narrowed after a redirect: {why}"
         );
     }
+    core.proxy.redirects.ports().stop(device, uid).await;
     tracing::info!(device, "redirect off");
     emit(core, device);
     Ok(())
 }
 
 /// The device's proxy goes off (its lock held): every redirect of the
-/// device ends. With `adb` (the device runs) each uid's rules are removed,
-/// and when one removal fails the sweep removes them all; without it only
-/// the state and the pairs go.
+/// device ends. Its state goes and its pairs stop at once; with `adb` (the
+/// device runs) the device is marked "rules may remain" and one sweep of
+/// every rule of ours runs in a task of its own, which a time limit on the
+/// caller can't cut off. The mark stays when the sweep fails (the user is
+/// told), so the next switch-on, proxy-off or device-up sweeps again.
 pub(crate) async fn proxy_off(core: &SharedCore, device: &str, adb: bool) {
-    let Some(mut state) = lock(&core.proxy.redirects.devices).remove(device) else {
+    let state = lock(&core.proxy.redirects.devices).remove(device);
+    if let Some(mut state) = state {
+        if let Some(m) = state.monitor.take() {
+            m.abort();
+        }
+        if adb {
+            mark_dirty(core, device);
+        }
+        let ports = core.proxy.redirects.ports();
+        for uid in state.uids.keys() {
+            ports.stop(device, *uid).await;
+        }
+        tracing::info!(device, "redirects off");
+        emit(core, device);
+    }
+    if adb && let Some(mark) = lock(&core.proxy.redirects.dirty).get(device).copied() {
+        let (c, d) = (core.clone(), device.to_owned());
+        tokio::spawn(async move { sweep_later(&c, &d, mark).await });
+    }
+}
+
+/// Marks `device` "rules may remain"; the mark's number.
+fn mark_dirty(core: &SharedCore, device: &str) -> u64 {
+    let mark = crate::state::next_epoch();
+    lock(&core.proxy.redirects.dirty).insert(device.to_owned(), mark);
+    mark
+}
+
+/// The detached sweep of [`proxy_off`]: under the device's lock (taken
+/// once the caller lets go of it), and only while its mark is the latest
+/// (a switch-on or device-up that swept meanwhile cleared it).
+async fn sweep_later(core: &SharedCore, device: &str, mark: u64) {
+    let lock_ = core.proxy.op_lock(device);
+    let _one = lock_.lock().await;
+    if lock(&core.proxy.redirects.dirty).get(device) != Some(&mark) {
         return;
-    };
-    if let Some(m) = state.monitor.take() {
-        m.abort();
     }
-    let uids: Vec<u32> = state.uids.keys().copied().collect();
-    if adb {
-        let mut all = true;
-        for uid in &uids {
-            all &= run(core, device, &DevCall::Off(*uid)).await.is_ok();
-        }
-        if !all && let Err(e) = run(core, device, &DevCall::Sweep).await {
-            tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
-        }
+    if core.state_of(device) != RunState::Running {
+        // Swept at its next device-up.
+        return;
     }
-    let ports = core.proxy.redirects.ports();
-    for uid in uids {
-        ports.stop(device, uid).await;
+    if let Err(e) = sweep_now(core, device).await {
+        tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
+        core.emit(Event::ProxyNotice {
+            device: device.to_owned(),
+            message: "Some redirect rules may still be on the device. They are removed when you turn the proxy on or off again, or when the device starts.".to_owned(),
+        });
     }
-    tracing::info!(device, "redirects off");
-    emit(core, device);
+}
+
+/// The proxy goes on (its lock held): a device marked "rules may remain"
+/// is swept (a failure keeps the mark and is only logged: the proxy itself
+/// doesn't need the sweep).
+pub(crate) async fn sweep_if_marked(core: &SharedCore, device: &str) {
+    if core.proxy.redirects.rules_may_remain(device)
+        && let Err(e) = sweep_now(core, device).await
+    {
+        tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
+    }
+}
+
+/// Sweeps every rule of ours from `device` (its lock held); the mark goes
+/// when the sweep worked.
+async fn sweep_now(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let mark = lock(&core.proxy.redirects.dirty).get(device).copied();
+    run(core, device, &DevCall::Sweep).await?;
+    let mut dirty = lock(&core.proxy.redirects.dirty);
+    if mark.is_none() || dirty.get(device).copied() == mark {
+        dirty.remove(device);
+    }
+    Ok(())
 }
 
 /// A device came up (start, attach, snapshot load; the device's proxy lock
 /// held): any redirect state of an earlier run is dropped and every rule of
 /// ours on the device is swept (a crash or a snapshot can leave them).
-pub(crate) async fn device_up(core: &SharedCore, device: &str) {
+/// Whether any redirect state was dropped (the host isolation then needs
+/// narrowing).
+pub(crate) async fn device_up(core: &SharedCore, device: &str) -> bool {
+    let had = lock(&core.proxy.redirects.devices).contains_key(device);
     proxy_off(core, device, false).await;
-    if let Err(e) = run(core, device, &DevCall::Sweep).await {
+    if let Err(e) = sweep_now(core, device).await {
+        mark_dirty(core, device);
         tracing::warn!(device, details = %e.details, "stale redirect rules not swept");
     }
+    had
 }
 
 /// One of our own restarts of `package` (a Frida spawn): its redirect is
@@ -577,7 +703,7 @@ pub(crate) fn hold_for_restart(core: &SharedCore, device: &str, package: &str) {
     };
     for e in d.uids.values_mut() {
         if e.packages.iter().any(|p| p == package) {
-            e.hold_until = Some(Instant::now() + RESTART_HOLD);
+            e.hold = Some(Hold::new(Instant::now()));
         }
     }
 }
@@ -688,17 +814,28 @@ pub(crate) enum Verdict {
 /// The check's answer (`None`: unreadable or failed, which removes
 /// nothing) for one redirect at `now`.
 fn verdict(e: &mut Entry, processes: Option<u32>, now: Instant) -> Verdict {
-    match processes {
-        None => Verdict::Keep,
-        Some(n) if n > 0 => {
+    let held = e.hold.as_mut().filter(|h| now < h.until);
+    match (processes, held) {
+        (None, _) => Verdict::Keep,
+        (Some(n), Some(h)) if n > 0 => {
+            // The old process (before the stop) keeps the hold; a process
+            // after one with none is the new one.
             e.seen_alive = true;
-            e.hold_until = None;
+            if h.seen_gone {
+                e.hold = None;
+            }
             Verdict::Keep
         }
-        Some(_) if e.hold_until.is_some_and(|h| now < h) => Verdict::Keep,
-        Some(_) => {
-            e.hold_until = None;
-            if e.seen_alive {
+        (Some(_), Some(h)) => {
+            h.seen_gone = true;
+            Verdict::Keep
+        }
+        (Some(n), None) => {
+            e.hold = None;
+            if n > 0 {
+                e.seen_alive = true;
+                Verdict::Keep
+            } else if e.seen_alive {
                 Verdict::Remove
             } else {
                 Verdict::Keep
@@ -784,20 +921,29 @@ async fn read_counts(core: &SharedCore, device: &str) {
 }
 
 /// Checks each redirected uid's processes; a uid whose app stopped loses
-/// its rules (under the device's proxy lock, only when the redirect is
-/// still the one checked).
+/// its rules. Each read and its verdict run under the device's proxy lock,
+/// only while the redirect is still the one checked.
 async fn check_alive(core: &SharedCore, device: &str) {
     let uids: Vec<(u32, u64)> = lock(&core.proxy.redirects.devices)
         .get(device)
         .map(|d| d.uids.iter().map(|(u, e)| (*u, e.epoch)).collect())
         .unwrap_or_default();
     for (uid, epoch) in uids {
+        let lock_ = core.proxy.op_lock(device);
+        let _one = lock_.lock().await;
+        let current = |core: &SharedCore| {
+            lock(&core.proxy.redirects.devices)
+                .get(device)
+                .and_then(|d| d.uids.get(&uid))
+                .is_some_and(|e| e.epoch == epoch)
+        };
+        if !current(core) {
+            continue;
+        }
         let processes = run(core, device, &DevCall::Alive(uid))
             .await
             .ok()
             .and_then(|out| aemu_adb::parse_alive(&out));
-        let lock_ = core.proxy.op_lock(device);
-        let _one = lock_.lock().await;
         let remove = lock(&core.proxy.redirects.devices)
             .get_mut(device)
             .and_then(|d| d.uids.get_mut(&uid))

@@ -53,8 +53,11 @@ if [ $r = ok ]; then
 fi
 echo "aemu-redir-probe: $r""#;
 
-/// The rules for uid `$1`: the chains and hooks (idempotent), then each
-/// rule checked with `-C` before it is appended. `$2` is the uid's TLS port
+/// The rules for uid `$1`: the chains and hooks (idempotent); any rule of
+/// the uid already in `AEMU_REDIR` (an earlier pair's ports) is deleted
+/// first, from the chain's own listing; then each rule is checked with
+/// `-C` before it is appended, and the listing must then hold exactly the
+/// uid's five rules (a stale one that stayed would win). `$2` is the uid's TLS port
 /// and `$3` its HTTP port. Exits non-zero, naming the table on stderr, when
 /// anything can't be added.
 pub const REDIR_ON_SH: &str = r#"[ "$(id -u)" = 0 ] || { echo "not root" >&2; exit 1; }
@@ -62,7 +65,12 @@ for a in "$1" "$2" "$3"; do case "$a" in ''|*[!0-9]*) echo "not a number" >&2; e
 fail() { echo "$1" >&2; exit 1; }
 set -f
 u=$1
+mine() { case " $1 " in *" --uid-owner $u "*) return 0 ;; esac; return 1; }
 iptables -w -t nat -N AEMU_REDIR 2>/dev/null
+l=$(iptables -w -t nat -S AEMU_REDIR 2>/dev/null)
+printf '%s\n' "$l" | while read -r a c rest; do
+  if [ "$a" = -A ] && [ "$c" = AEMU_REDIR ] && mine "$rest"; then iptables -w -t nat -D AEMU_REDIR $rest; fi
+done
 iptables -w -t nat -C OUTPUT -j AEMU_REDIR 2>/dev/null ||
   iptables -w -t nat -I OUTPUT -j AEMU_REDIR || fail "iptables: the chain can't be hooked into OUTPUT"
 for r in "-d 10.0.2.0/24 -j RETURN" "-d 127.0.0.0/8 -j RETURN" \
@@ -71,6 +79,10 @@ for r in "-d 10.0.2.0/24 -j RETURN" "-d 127.0.0.0/8 -j RETURN" \
   iptables -w -t nat -C AEMU_REDIR -m owner --uid-owner $u $r 2>/dev/null ||
     iptables -w -t nat -A AEMU_REDIR -m owner --uid-owner $u $r || fail "iptables: a rule can't be added"
 done
+c=$(iptables -w -t nat -S AEMU_REDIR 2>/dev/null | while read -r a c rest; do
+  if [ "$a" = -A ] && mine "$rest"; then echo x; fi
+done | wc -l)
+[ $((c)) -eq 5 ] || fail "iptables: an earlier rule of the app is still there"
 ip6tables -w -N AEMU_REDIR6 2>/dev/null
 ip6tables -w -C OUTPUT -j AEMU_REDIR6 2>/dev/null ||
   ip6tables -w -I OUTPUT -j AEMU_REDIR6 || fail "ip6tables: the chain can't be hooked into OUTPUT"
@@ -85,8 +97,8 @@ done"#;
 /// told) and deleted one by one; the fixed ones are then checked with
 /// `-C`, and the listing again holds no rule of the uid. The IPv6 rules are
 /// deleted (every copy, at most 8) and checked with `-C`. A chain is
-/// unhooked (every copy, at most 8) and removed only when it is empty, as
-/// the QUIC block's removal does. Exits non-zero, naming the table, when a
+/// unhooked (every copy, at most 8) and removed only when its listing
+/// worked and shows it empty, as the QUIC block's removal does. Exits non-zero, naming the table, when a
 /// rule of the uid or a hook of an empty chain stays.
 pub const REDIR_OFF_SH: &str = r#"[ "$(id -u)" = 0 ] || { echo "not root" >&2; exit 1; }
 case "$1" in ''|*[!0-9]*) echo "not a number" >&2; exit 2 ;; esac
@@ -101,14 +113,16 @@ done
 for r in "-d 10.0.2.0/24 -j RETURN" "-d 127.0.0.0/8 -j RETURN" "-p tcp -j RETURN"; do
   if iptables -w -t nat -C AEMU_REDIR -m owner --uid-owner $u $r 2>/dev/null; then fail "iptables: a rule of the app is still there"; fi
 done
-l=$(iptables -w -t nat -S AEMU_REDIR 2>/dev/null)
-n=0
-for x in $(printf '%s\n' "$l" | while read -r a c rest; do
-  if [ "$a" = -A ]; then if mine "$rest"; then echo mine; else echo other; fi; fi
-done); do
-  [ "$x" = mine ] && fail "iptables: a rule of the app is still there"
-  n=$((n + 1))
-done
+n=-1
+if l=$(iptables -w -t nat -S AEMU_REDIR 2>/dev/null) && printf '%s\n' "$l" | grep -qx -- '-N AEMU_REDIR'; then
+  n=0
+  for x in $(printf '%s\n' "$l" | while read -r a c rest; do
+    if [ "$a" = -A ]; then if mine "$rest"; then echo mine; else echo other; fi; fi
+  done); do
+    [ "$x" = mine ] && fail "iptables: a rule of the app is still there"
+    n=$((n + 1))
+  done
+fi
 if [ "$n" = 0 ]; then
   k=0
   while [ "$k" -lt 8 ] && iptables -w -t nat -D OUTPUT -j AEMU_REDIR 2>/dev/null; do k=$((k + 1)); done
@@ -120,8 +134,8 @@ for p in 443 80; do
   while [ "$k" -lt 8 ] && ip6tables -w -D AEMU_REDIR6 -m owner --uid-owner $u -p tcp --dport $p -j REJECT --reject-with tcp-reset 2>/dev/null; do k=$((k + 1)); done
   if ip6tables -w -C AEMU_REDIR6 -m owner --uid-owner $u -p tcp --dport $p -j REJECT --reject-with tcp-reset 2>/dev/null; then fail "ip6tables: a rule of the app is still there"; fi
 done
-l=$(ip6tables -w -S AEMU_REDIR6 2>/dev/null)
-if [ -n "$l" ] && ! printf '%s\n' "$l" | grep -q '^-A '; then
+if l=$(ip6tables -w -S AEMU_REDIR6 2>/dev/null) && printf '%s\n' "$l" | grep -qx -- '-N AEMU_REDIR6' &&
+  ! printf '%s\n' "$l" | grep -q '^-A '; then
   k=0
   while [ "$k" -lt 8 ] && ip6tables -w -D OUTPUT -j AEMU_REDIR6 2>/dev/null; do k=$((k + 1)); done
   ip6tables -w -X AEMU_REDIR6 2>/dev/null
@@ -546,6 +560,98 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn on_replaces_stale_rules_of_the_uid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        assert!(run(
+            &redirect_on_args(U, 50_000, 50_001).unwrap(),
+            &bin,
+            state
+        ));
+        assert!(run(
+            &redirect_on_args(10_200, 50_020, 50_021).unwrap(),
+            &bin,
+            state
+        ));
+        assert!(run(
+            &redirect_on_args(U, 50_010, 50_011).unwrap(),
+            &bin,
+            state
+        ));
+        let rules = nat(state);
+        let mine = rules
+            .iter()
+            .filter(|r| r.contains("--uid-owner 10123 "))
+            .count();
+        assert_eq!(mine, 5, "{rules:?}");
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains(":50000") || r.contains(":50001")),
+            "{rules:?}"
+        );
+        assert!(rules.iter().any(|r| r.ends_with("10.0.2.2:50010")));
+        // The other uid's rules are untouched.
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| r.contains("--uid-owner 10200 "))
+                .count(),
+            5
+        );
+    }
+
+    /// Runs `args` with an `iptables` and `ip6tables` first on `PATH`
+    /// whose `-S` fails.
+    #[cfg(unix)]
+    fn run_listing_fails(args: &[String], bin: &std::path::Path, state: &std::path::Path) -> bool {
+        let first = state.join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        for name in ["iptables", "ip6tables"] {
+            aemu_testkit::scripts::write_script(
+                &first,
+                name,
+                &format!(
+                    r#"case " $* " in *" -S "*) exit 1 ;; esac
+exec '{}/{name}' "$@""#,
+                    bin.display()
+                ),
+            );
+        }
+        std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", first.display(), bin.display()),
+            )
+            .env("STATE", state)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn off_keeps_the_hooks_when_the_listing_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        assert!(run(
+            &redirect_on_args(10_200, 50_020, 50_021).unwrap(),
+            &bin,
+            state
+        ));
+        // Off for a uid without rules while the listing fails: another
+        // app's rules stay hooked in.
+        run_listing_fails(&redirect_off_args(U).unwrap(), &bin, state);
+        assert!(nat(state).contains(&"OUTPUT -j AEMU_REDIR".to_owned()));
+        assert!(redir6(state).contains(&"OUTPUT -j AEMU_REDIR6".to_owned()));
+        assert_eq!(nat(state).len(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn off_fails_when_a_rule_stays() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = fake_bin(tmp.path());
@@ -569,6 +675,45 @@ exec '{}/iptables' "$@""#,
             ),
         );
         let a = redirect_off_args(U).unwrap();
+        let out = std::process::Command::new(&a[0])
+            .args(&a[1..])
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", first.display(), bin.display()),
+            )
+            .env("STATE", state)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("iptables: "), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_fails_when_a_stale_rule_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        assert!(run(
+            &redirect_on_args(U, 50_000, 50_001).unwrap(),
+            &bin,
+            state
+        ));
+        // The old pair's TLS rule can't be deleted: the new rules would
+        // sit behind it, so the switch-on fails.
+        let first = tmp.path().join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        aemu_testkit::scripts::write_script(
+            &first,
+            "iptables",
+            &format!(
+                r#"case "$*" in *"-D AEMU_REDIR"*"10.0.2.2:50000"*) exit 1 ;; esac
+exec '{}/iptables' "$@""#,
+                bin.display()
+            ),
+        );
+        let a = redirect_on_args(U, 50_010, 50_011).unwrap();
         let out = std::process::Command::new(&a[0])
             .args(&a[1..])
             .env(

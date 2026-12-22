@@ -91,6 +91,19 @@ pub fn host_isolation_args(
     blocked: &[(u16, u16)],
     allow_only: Option<&[u16]>,
 ) -> Vec<String> {
+    host_isolation_owned_args(adb_port, blocked, allow_only, &[])
+}
+
+/// [`host_isolation_args`] that, while the proxy is on (`allow_only` set),
+/// also lets each `(uid, port)` of `owned` through, for that uid only
+/// (`-m owner --uid-owner`): a redirected app reaches its own pair of
+/// transparent listeners and no other app does (D21.8).
+pub fn host_isolation_owned_args(
+    adb_port: u16,
+    blocked: &[(u16, u16)],
+    allow_only: Option<&[u16]>,
+    owned: &[(u32, u16)],
+) -> Vec<String> {
     let mut ranges = vec![(adb_port, adb_port), (USER_ADB_PORT, USER_ADB_PORT)];
     ranges.extend(blocked.iter().map(|&(lo, hi)| (lo.min(hi), lo.max(hi))));
     ranges.push(EPHEMERAL_PORTS);
@@ -116,10 +129,15 @@ pub fn host_isolation_args(
         ),
         None => ("base", String::new()),
     };
+    let owned_list = owned
+        .iter()
+        .map(|(uid, port)| format!("{uid}:{port}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     // Short on purpose (one adb argument): the rules are made by loops
     // over these lists, which hold only numbers.
     let script = format!(
-        r#"mode="{mode}" allow="{allow}" private="{private}" dns="{dns}"
+        r#"mode="{mode}" allow="{allow}" private="{private}" dns="{dns}" owned="{owned}"
 [ "$(id -u)" = 0 ] || {{ echo "not root" >&2; exit 1; }}
 fail() {{ echo "$t: $1" >&2; exit 1; }}
 add() {{ "$t" -w -A AEMU_HOST_NEXT "$@" || fail "a rule can't be added"; }}
@@ -129,6 +147,7 @@ for t in iptables ip6tables; do
   "$t" -w -F AEMU_HOST_NEXT || fail "the new chain can't be made"
   if [ "$mode" = allow ]; then
     for p in $allow; do add -d "$h" -p tcp --dport "$p" -j RETURN; done
+    for o in $owned; do add -d "$h" -m owner --uid-owner "${{o%%:*}}" -p tcp --dport "${{o#*:}}" -j RETURN; done
     add -d "$h" -p tcp -j REJECT; add -d "$h" -p udp -j REJECT
   else
     for s in $private; do for p in tcp udp; do add -d "$h" -p "$p" --dport "$s" -j REJECT; done; done
@@ -143,6 +162,7 @@ for t in iptables ip6tables; do
 done"#,
         private = specs.join(" "),
         dns = DNS_V4.join(" "),
+        owned = owned_list,
     );
     ["sh".to_owned(), "-c".to_owned(), script].to_vec()
 }
@@ -544,6 +564,53 @@ esac"#;
 
     #[cfg(unix)]
     #[test]
+    fn host_isolation_lets_each_pair_through_for_its_uid_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        let owned = [(10_123, 50_000), (10_123, 50_001), (10_200, 50_002)];
+        assert!(run(
+            &host_isolation_owned_args(PRIVATE, &RANGES, Some(&[41000]), &owned),
+            &bin,
+            state
+        ));
+        assert_eq!(
+            rules_for(state, "iptables", "10.0.2.2"),
+            [
+                "-p tcp --dport 41000 -j RETURN",
+                "-m owner --uid-owner 10123 -p tcp --dport 50000 -j RETURN",
+                "-m owner --uid-owner 10123 -p tcp --dport 50001 -j RETURN",
+                "-m owner --uid-owner 10200 -p tcp --dport 50002 -j RETURN",
+                "-p tcp -j REJECT",
+                "-p udp -j REJECT",
+            ]
+        );
+        assert_eq!(
+            rules_for(state, "ip6tables", "fec0::2"),
+            rules_for(state, "iptables", "10.0.2.2")
+        );
+        // Without the proxy (base mode) no pair is let through.
+        assert!(run(
+            &host_isolation_owned_args(PRIVATE, &RANGES, None, &owned),
+            &bin,
+            state
+        ));
+        assert!(
+            !rules_for(state, "iptables", "10.0.2.2")
+                .iter()
+                .any(|r| r.contains("owner"))
+        );
+        // Eight uids' pairs and two listener ports still make one short
+        // adb argument.
+        let many: Vec<(u32, u16)> = (0..16u16)
+            .map(|n| (19_990 + u32::from(n / 2), 65_000 + n))
+            .collect();
+        let s = &host_isolation_owned_args(PRIVATE, &RANGES, Some(&[41000, 42000]), &many)[2];
+        assert!(s.len() < 2048, "{}", s.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn host_isolation_is_removed_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = fake_bin(tmp.path());
@@ -567,7 +634,7 @@ esac"#;
         // A reversed range is put in order; the lists hold numbers only.
         assert_eq!(
             first,
-            r#"mode="allow" allow="41000" private="5137 5037 5554:5683 49152:65535" dns="10.0.2.3 10.0.2.4 10.0.2.5 10.0.2.6""#
+            r#"mode="allow" allow="41000" private="5137 5037 5554:5683 49152:65535" dns="10.0.2.3 10.0.2.4 10.0.2.5 10.0.2.6" owned="""#
         );
     }
 }
