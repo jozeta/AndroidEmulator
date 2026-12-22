@@ -191,7 +191,7 @@ pub fn redacted_header_value(
 
 /// Whether `value` is one absolute URL: `scheme://…` or `//…`, with no
 /// whitespace.
-fn is_one_url(value: &str) -> bool {
+pub fn is_one_url(value: &str) -> bool {
     if value.is_empty() || value.contains(char::is_whitespace) {
         return false;
     }
@@ -530,9 +530,15 @@ impl Redactor<'_> {
             || (self.redacting()
                 && v.is_some_and(|v| !v.is_empty())
                 && (named() || v.is_some_and(also_value)));
-        // A bare name that `also_value` flags (an encoded pair such as
-        // `password%3Dx`) is masked whole.
-        let mask_name = mask_name || (self.redacting() && v.is_none() && also_value(n));
+        // A name that `also_value` flags is masked whole when it is bare or
+        // more than a plain field name (an encoded pair such as
+        // `password%3Dx`, with a value or without). A plain name
+        // (`error.code`, `user[pin]`) is judged by `also` alone.
+        let plain_name = n
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        let mask_name =
+            mask_name || (self.redacting() && (v.is_none() || !plain_name) && also_value(n));
         match ((mask_name, mask_value), v) {
             ((true, _), Some(_)) => format!("{REDACTED}={REDACTED}"),
             ((true, _), None) => REDACTED.to_owned(),

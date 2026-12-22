@@ -47,7 +47,7 @@ mod ws;
 pub use body::BodySink;
 pub use check::CHECK_HOST;
 pub use credentials::{
-    CredentialMode, REDACTED, has_credentials, is_credential_header, is_password_param,
+    CredentialMode, REDACTED, has_credentials, is_credential_header, is_one_url, is_password_param,
     is_token_param, redacted_form_body, redacted_header_value, redacted_path, redacted_path_with,
     redacted_url, strip_user_info,
 };

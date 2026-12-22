@@ -1288,14 +1288,14 @@ fn traffic_flows(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError
 
 /// A head's lines as text: credential headers, headers with a secret name
 /// ([`secret_field`]: `X-Api-Key`, `X-Session`) and flagged values masked;
-/// a value that isn't a URL is masked whole when it holds a secret name
-/// ([`holds_a_secret_name`]); a URL in a value (`Location`, `Referer`) is
-/// masked as the redacted URL.
+/// a value that isn't one absolute URL ([`crate::is_one_url`]) is masked
+/// whole when it holds a secret name ([`holds_a_secret_name`]); a URL in a
+/// value (`Location`, `Referer`) is masked as the redacted URL.
 fn head_text(first: &str, headers: &[Header]) -> String {
     let mut out = String::from(first);
     for h in headers {
         let raw = String::from_utf8_lossy(&h.value);
-        let url = raw.contains("://") || raw.trim_start().starts_with("//");
+        let url = crate::is_one_url(raw.trim());
         let value = if secret_field(&h.name) || (!url && holds_a_secret_name(&raw)) {
             crate::REDACTED.to_owned()
         } else {
@@ -1668,7 +1668,13 @@ fn form_hides_a_secret(text: &str) -> bool {
             found |= holds_a_secret_name(pair);
             continue;
         };
-        if secret_field(&percent_decoded(name)) {
+        // So may a name with a value (`pin%3D4711=1`).
+        let decoded = percent_decoded(name);
+        if decoded.contains(['=', '&']) || holds_a_secret_name(name) {
+            found = true;
+            continue;
+        }
+        if secret_field(&decoded) {
             continue;
         }
         found |= holds_a_secret_name(value);
@@ -4409,6 +4415,72 @@ mod tests {
         let text = flow_text(login_flow("application/x-www-form-urlencoded", form, false)).await;
         assert!(!text.contains("pw7q"), "{text}");
         assert!(text.contains(&format!("{} bytes", form.len())), "{text}");
+    }
+
+    /// Review of the fix wave, item 1: an encoded pair hidden in a name
+    /// that also has a value is masked whole.
+    #[test]
+    fn encoded_pairs_in_named_query_pairs_are_masked() {
+        for q in [
+            "password%3Dpw7q=",
+            "password%3Dpw7q=1",
+            "password%3DcHc3cQ==",
+        ] {
+            let shown = shown_summary(&summary(
+                324,
+                "dev1",
+                "api.example.com",
+                &format!("/x?{q}&q=keep"),
+                FlowState::Complete,
+            ));
+            assert!(
+                !shown.path.contains("pw7q") && !shown.path.contains("cHc3cQ"),
+                "{q}: {}",
+                shown.path
+            );
+            assert!(shown.path.contains("q=keep"), "{q}: {}", shown.path);
+        }
+    }
+
+    /// Review of the fix wave, item 2: only a value that is one absolute
+    /// URL is spared whole-value masking.
+    #[test]
+    fn header_values_with_a_url_and_a_secret_name_are_masked_whole() {
+        let head = head_text(
+            "GET /",
+            &[
+                Header {
+                    name: "X-Note".into(),
+                    value: b"see https://h/x password=pw77q".to_vec(),
+                },
+                Header {
+                    name: "Link".into(),
+                    value: b"<https://h/x>; token=tk88z".to_vec(),
+                },
+                Header {
+                    name: "Referer".into(),
+                    value: b"https://h/back?q=keep".to_vec(),
+                },
+            ],
+        );
+        assert!(!head.contains("pw77q") && !head.contains("tk88z"), "{head}");
+        assert!(head.contains("X-Note: [redacted]"), "{head}");
+        assert!(head.contains("q=keep"), "{head}");
+    }
+
+    /// Review of the fix wave, item 3: a form whose name hides a secret
+    /// pair is only its size.
+    #[tokio::test]
+    async fn form_names_hiding_a_secret_pair_are_size_only() {
+        for form in ["u=bob&pin%3D4711=", "u=bob&pin%3D4711=1"] {
+            let text =
+                flow_text(login_flow("application/x-www-form-urlencoded", form, false)).await;
+            assert!(!text.contains("4711"), "{form}: {text}");
+            assert!(
+                text.contains(&format!("{} bytes", form.len())),
+                "{form}: {text}"
+            );
+        }
     }
 
     #[tokio::test]
