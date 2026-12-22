@@ -249,6 +249,8 @@ pub(crate) async fn update_settings(
     settings.highlights = live.highlights.clone();
     settings.default_identity = live.default_identity.clone();
     settings.device_identities = live.device_identities.clone();
+    // The AI connection's port changes only through `McpCommand`.
+    settings.mcp = live.mcp.clone();
     // Reads the upstream CA file, if one is set: off the runtime.
     let check = settings.clone();
     tokio::task::spawn_blocking(move || check.validate())

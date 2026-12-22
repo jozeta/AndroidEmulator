@@ -359,6 +359,32 @@ pub struct Settings {
     /// Highlights tab, so the settings dialog carries them through. Words
     /// that look like secrets live in memory only.
     pub highlights: crate::HighlightSettings,
+    /// The AI connection's kept choices (`[mcp]`): only its port. Whether it
+    /// is on is never saved: it is off at every start (M7 D20.2). Changed
+    /// only through `McpCommand::SetPort` and its first use (and kept from
+    /// the live settings by `UpdateSettings`).
+    pub mcp: McpSettings,
+}
+
+/// The AI connection's saved choices (Settings › AI connection). There is
+/// no switch here, on purpose: the connection starts off every run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpSettings {
+    /// The loopback port, chosen at random from [`MCP_PORT_RANGE`] the
+    /// first time it is needed and then kept (default none yet); at least
+    /// [`MIN_MCP_PORT`] when set.
+    pub port: Option<u16>,
+}
+
+/// Where the AI connection's first port is picked (the dynamic ports).
+pub const MCP_PORT_RANGE: std::ops::RangeInclusive<u16> = 49152..=65535;
+/// The lowest port the AI connection may be given.
+pub const MIN_MCP_PORT: u16 = 1024;
+
+/// Why `port` can't be the AI connection's port, if it can't.
+pub fn mcp_port_problem(port: u16) -> Option<String> {
+    (port < MIN_MCP_PORT)
+        .then(|| format!("The AI connection's port must be {MIN_MCP_PORT} or higher, not {port}."))
 }
 
 impl Default for Settings {
@@ -377,6 +403,7 @@ impl Default for Settings {
             intercept: InterceptSettings::default(),
             match_replace: crate::rules::MatchReplaceSettings::default(),
             highlights: crate::HighlightSettings::default(),
+            mcp: McpSettings::default(),
         }
     }
 }
@@ -399,6 +426,14 @@ struct SettingsFile {
     match_replace: Option<MatchReplaceFile>,
     /// Read by `HighlightSettings::from_file`, which keeps a newer table.
     highlights: Option<toml::Value>,
+    mcp: Option<McpFile>,
+}
+
+/// On-disk form of [`McpSettings`] (`[mcp]`). There is no key for on: the
+/// AI connection starts off every run (D20.2).
+#[derive(Serialize, Deserialize, Default)]
+struct McpFile {
+    port: Option<u16>,
 }
 
 /// On-disk form of [`MatchReplaceSettings`](crate::rules::MatchReplaceSettings)
@@ -494,6 +529,9 @@ impl Settings {
             return Err(problem);
         }
         if let Some(problem) = self.match_replace.problem() {
+            return Err(problem);
+        }
+        if let Some(problem) = self.mcp.port.and_then(mcp_port_problem) {
             return Err(problem);
         }
         if let Some(path) = &self.proxy.upstream_ca {
@@ -617,7 +655,15 @@ impl Settings {
             intercept: InterceptSettings::default(),
             match_replace: crate::rules::MatchReplaceSettings::default(),
             highlights: crate::HighlightSettings::default(),
+            mcp: McpSettings::default(),
         };
+        // A hand-edited port that can't be used is dropped: a new one is
+        // picked the next time the connection is turned on.
+        match file.mcp.and_then(|m| m.port) {
+            Some(port) if mcp_port_problem(port).is_none() => settings.mcp.port = Some(port),
+            Some(_) => warnings.push("ignored an invalid AI connection port".into()),
+            None => {}
+        }
         settings.highlights = crate::HighlightSettings::from_file(file.highlights, &mut warnings);
         if let Some(m) = file.match_replace {
             settings.match_replace.rules =
@@ -750,6 +796,9 @@ impl Settings {
                 ),
             }),
             highlights: self.highlights.to_file().map_err(io::Error::other)?,
+            mcp: Some(McpFile {
+                port: self.mcp.port,
+            }),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -803,6 +852,52 @@ pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `[mcp]` table holds the port and nothing else: there is no
+    /// "Turn on when the app starts" key, and the switch is never written
+    /// (M7 D20.2). A hand-edited `on` is ignored.
+    #[test]
+    fn no_start_with_app_option_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            mcp: McpSettings { port: Some(50123) },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: toml::Value = toml::from_str(&text).unwrap();
+        let mcp = file
+            .get("mcp")
+            .and_then(toml::Value::as_table)
+            .expect("an [mcp] table");
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["port"], "{text}");
+        assert_eq!(mcp["port"].as_integer(), Some(50123));
+        assert_eq!(Settings::load(&path).0, s);
+        // A key for on, written by hand, changes nothing.
+        std::fs::write(
+            &path,
+            "[mcp]\nport = 50123\non = true\nstart_with_app = true\n",
+        )
+        .unwrap();
+        let (loaded, warning) = Settings::load(&path);
+        assert_eq!(loaded.mcp, McpSettings { port: Some(50123) });
+        assert_eq!(warning, None);
+        // A port that can't be used is dropped with a warning.
+        std::fs::write(&path, "[mcp]\nport = 80\n").unwrap();
+        let (loaded, warning) = Settings::load(&path);
+        assert_eq!(loaded.mcp.port, None);
+        assert!(warning.unwrap().contains("AI connection port"));
+        assert!(
+            Settings {
+                mcp: McpSettings { port: Some(80) },
+                ..Settings::default()
+            }
+            .validate()
+            .unwrap_err()
+            .contains("80")
+        );
+    }
 
     /// A link (or a leftover file) under the temporary name is never written
     /// through: it is removed and the file made anew.

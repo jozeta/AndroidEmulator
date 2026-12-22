@@ -1121,47 +1121,10 @@ async fn closed_session_answers_failed() {
 
 // ---- nothing from results reaches the log ----
 
-/// Every field of every event and span, as text.
-struct Capture(Arc<Mutex<String>>);
-
-struct Fields<'a>(&'a mut String);
-
-impl tracing::field::Visit for Fields<'_> {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write as _;
-        let _ = write!(self.0, "{}={value:?} ", field.name());
-    }
-}
-
-impl tracing::Subscriber for Capture {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        span.record(&mut Fields(&mut self.0.lock().unwrap()));
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        values.record(&mut Fields(&mut self.0.lock().unwrap()));
-    }
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut Fields(&mut self.0.lock().unwrap()));
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// The one process-wide capture (the requests run on blocking threads, so
-/// it must be global); any test that needs the log shares it.
+/// it must be global), shared with every test that needs the log.
 fn captured_log() -> Arc<Mutex<String>> {
-    static LOG: std::sync::OnceLock<Arc<Mutex<String>>> = std::sync::OnceLock::new();
-    LOG.get_or_init(|| {
-        let log = Arc::new(Mutex::new(String::new()));
-        let _ = tracing::subscriber::set_global_default(Capture(Arc::clone(&log)));
-        log
-    })
-    .clone()
+    crate::test_log::all()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

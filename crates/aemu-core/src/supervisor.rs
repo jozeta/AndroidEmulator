@@ -871,6 +871,9 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
 /// Quit: stop every device of this app (in parallel; also those found
 /// running at startup) or detach from them, cancel installs and stop adb.
 pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
+    // The AI connection stops listening first (its sessions end, calls in
+    // flight get an error) and never turns on again (M7 D20.2).
+    crate::mcp::quit(core).await;
     // Devices left running must not keep adb streams or transfers of ours
     // open.
     let shells: Vec<tokio::task::AbortHandle> = core

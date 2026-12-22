@@ -210,6 +210,12 @@ pub struct SettingsDraft {
     /// Not edited here either (the Traffic tab's Match & Replace); carried
     /// so the draft is the whole settings.
     pub match_replace: aemu_core::MatchReplaceSettings,
+    /// Not edited here either (the AI connection section sends its own
+    /// commands; the core keeps the live port); carried so the draft is
+    /// the whole settings.
+    pub mcp: aemu_core::McpSettings,
+    /// The AI connection section's own state (not a setting).
+    pub mcp_ui: crate::mcp_settings::McpDraft,
     /// The settings last checked and the answer (checking reads the
     /// upstream CA file, so it runs only when the draft changed).
     checked: Option<(Settings, Result<(), String>)>,
@@ -235,6 +241,8 @@ impl SettingsDraft {
             traffic: s.traffic.clone(),
             intercept: s.intercept.clone(),
             match_replace: s.match_replace.clone(),
+            mcp: s.mcp.clone(),
+            mcp_ui: crate::mcp_settings::McpDraft::default(),
             checked: None,
             confirm_delete_backups: false,
             #[cfg(test)]
@@ -280,6 +288,7 @@ impl SettingsDraft {
             match_replace: self.match_replace.clone(),
             // Not edited here: the core keeps the live list.
             highlights: aemu_core::HighlightSettings::default(),
+            mcp: self.mcp.clone(),
         }
     }
 }
@@ -308,6 +317,7 @@ pub fn show(
     certs: &CertsData,
     restart_required: bool,
     backups: Option<(u64, u64)>,
+    mcp: &crate::mcp_settings::McpView,
     devices: &[DeviceSummary],
     actions: &mut Vec<Action>,
 ) -> bool {
@@ -322,7 +332,7 @@ pub fn show(
         ui.set_width(width);
         match dialog {
             Dialog::Certificates(s) => certs_settings::show(ui, s, certs, actions),
-            Dialog::Settings(draft) => settings(ui, draft, restart_required, backups, actions),
+            Dialog::Settings(draft) => settings(ui, draft, restart_required, backups, mcp, actions),
             Dialog::About => about(ui, actions),
             Dialog::Licenses => licenses(ui, actions),
             Dialog::Components => components_view::show(ui, components, actions),
@@ -360,6 +370,7 @@ fn settings(
     draft: &mut SettingsDraft,
     restart_required: bool,
     backups: Option<(u64, u64)>,
+    mcp: &crate::mcp_settings::McpView,
     actions: &mut Vec<Action>,
 ) -> bool {
     ui.heading("Settings");
@@ -447,6 +458,8 @@ fn settings(
     backups_section(ui, draft, backups, actions);
     ui.add_space(8.0);
     proxy_section(ui, &mut draft.proxy);
+    ui.add_space(8.0);
+    crate::mcp_settings::section(ui, &mut draft.mcp_ui, mcp, actions);
     let check = draft.check();
     if let Err(reason) = &check {
         let p = theme::palette_of(ui);
@@ -880,7 +893,14 @@ mod tests {
             let mut actions = vec![];
             let mut close = false;
             let mut output = ctx.run_ui(input((600.0, 1600.0), events), |ui| {
-                close = settings(ui, &mut draft, false, None, &mut actions);
+                close = settings(
+                    ui,
+                    &mut draft,
+                    false,
+                    None,
+                    &Default::default(),
+                    &mut actions,
+                );
             });
             output.textures_delta.clear();
             let at = output.shapes.iter().find_map(|c| match &c.shape {
@@ -936,7 +956,7 @@ mod tests {
         for _ in 0..2 {
             let mut actions = vec![];
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                settings(ui, draft, false, None, &mut actions);
+                settings(ui, draft, false, None, &Default::default(), &mut actions);
             });
             output.textures_delta.clear();
             texts = output
@@ -958,27 +978,62 @@ mod tests {
         let mut draft = SettingsDraft::from_settings(&Settings::default());
         // Asked when Settings opens: waiting for the answer.
         let t = texts(&ctx, |ui| {
-            settings(ui, &mut draft, false, None, &mut vec![]);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                None,
+                &Default::default(),
+                &mut vec![],
+            );
         });
         assert!(t.iter().any(|s| s == BACKUPS_TITLE), "{t:?}");
         assert!(t.iter().any(|s| s == "Counting…"), "{t:?}");
         let usage = Some((3 * 1024 * 1024, 4));
         let t = texts(&ctx, |ui| {
-            settings(ui, &mut draft, false, usage, &mut vec![]);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                usage,
+                &Default::default(),
+                &mut vec![],
+            );
         });
         assert!(t.iter().any(|s| s == "3.0 MB in 4 files"), "{t:?}");
         // Delete all… asks first.
         let mut actions = vec![];
         click(&ctx, "Delete all…", |ui| {
-            settings(ui, &mut draft, false, usage, &mut actions);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                usage,
+                &Default::default(),
+                &mut actions,
+            );
         });
         assert!(actions.is_empty());
         let t = texts(&ctx, |ui| {
-            settings(ui, &mut draft, false, usage, &mut vec![]);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                usage,
+                &Default::default(),
+                &mut vec![],
+            );
         });
         assert!(t.iter().any(|s| s == DELETE_BACKUPS_QUESTION), "{t:?}");
         click(&ctx, "Delete all", |ui| {
-            settings(ui, &mut draft, false, usage, &mut actions);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                usage,
+                &Default::default(),
+                &mut actions,
+            );
         });
         assert!(matches!(
             actions.as_slice(),
@@ -988,7 +1043,14 @@ mod tests {
         ));
         // No backups: nothing to delete.
         let t = texts(&ctx, |ui| {
-            settings(ui, &mut draft, false, Some((0, 0)), &mut vec![]);
+            settings(
+                ui,
+                &mut draft,
+                false,
+                Some((0, 0)),
+                &Default::default(),
+                &mut vec![],
+            );
         });
         assert!(t.iter().any(|s| s == "No backups"), "{t:?}");
     }

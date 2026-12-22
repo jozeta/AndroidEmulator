@@ -4,6 +4,19 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **AI connection: a read-only MCP server for an assistant on this computer.** Settings has an
+  **AI connection** section. **Turn on the AI connection** listens on `127.0.0.1` only, at a port
+  picked at random from 49152–65535 the first time and then kept (change it under **Port** while
+  the connection is off). A port in use is an error that names it; the app never moves to another
+  port. The switch is off every time the app starts and is never saved, and turning it off or
+  quitting stops the listener and ends every session. **Copy connection details…** says first
+  that anyone with the token can read your devices, apps, traffic and code while the connection
+  is on, then puts `http://127.0.0.1:<port>/mcp` and the `Authorization: Bearer` line on the
+  clipboard; the token is never shown and never logged, and it is kept in an owner-only file in
+  the app's data folder (not in the settings). **Replace token…** asks, then makes a new token
+  and ends the open sessions. **Activity** lists the last 200 calls of this run (time in 24-hour
+  form, tool, answer size, ok or error), in memory only. The log records only that the
+  connection went on or off and refused requests by class (401, 403, 429).
 - **Patch an app's smali, then sign and install the patched build.** In the workbench's Code tab,
   a class's bar and its right-click menu have **Edit smali…**, which opens the whole class in an
   editor (every method, real names even when you renamed them, no comments or annotations).

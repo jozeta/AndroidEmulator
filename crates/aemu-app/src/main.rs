@@ -14,6 +14,7 @@ mod export_dialog;
 mod first_run;
 mod library;
 mod logging;
+mod mcp_settings;
 mod model;
 mod notices;
 mod panels;

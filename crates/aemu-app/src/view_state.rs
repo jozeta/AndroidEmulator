@@ -204,6 +204,9 @@ pub struct ViewState {
     /// The backups of edited files: total bytes and count, once Settings
     /// asked (`None` while it waits).
     pub file_backups: Option<(u64, u64)>,
+    /// Settings › AI connection: the switch, port, last error and activity
+    /// as the core last said (memory only).
+    pub mcp: crate::mcp_settings::McpView,
     /// Each workspace's suppressions as last sent (M7 F10), by workspace
     /// id; shown by the Findings, App analysis and TLS rejection views
     /// (each window takes its workspace's list, shared).
@@ -294,6 +297,7 @@ impl ViewState {
             settings: None,
             restart_required: false,
             file_backups: None,
+            mcp: crate::mcp_settings::McpView::default(),
             suppressions: BTreeMap::new(),
             labs: BTreeMap::new(),
             view: None,
@@ -813,6 +817,13 @@ impl ViewState {
             }
             // The Settings backups row.
             Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
+            // Settings › AI connection (the activity stays across states).
+            Event::McpState { on, port, error } => {
+                self.mcp.on = on;
+                self.mcp.port = port;
+                self.mcp.error = error;
+            }
+            Event::McpActivity(list) => self.mcp.activity = list,
             // Kept per workspace; the window of the device it is open on
             // hands them to its views (M7 T22).
             Event::Suppressions { id, list } => {

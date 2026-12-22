@@ -43,6 +43,7 @@ mod launcher;
 mod logevents;
 mod logquery;
 mod masvs;
+mod mcp;
 mod mcp_tools;
 #[cfg(test)]
 mod mcp_tools_scan;
@@ -62,6 +63,8 @@ mod supervisor;
 mod sweep;
 mod sweep_activities;
 mod technology;
+#[cfg(test)]
+mod test_log;
 mod textcodec;
 mod textfind;
 mod timeline;
@@ -326,6 +329,11 @@ pub use logquery::{
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
 pub use masvs::{MASTG_CHECKED, Masvs, MasvsRow, MasvsSource, mastg_id, masvs_for};
+/// The AI connection's switch, token and port (F20, D20.2 and D20.3).
+pub use mcp::{
+    COPY_CONFIRM, DETAILS_COPIED as MCP_DETAILS_COPIED, MAX_ACTIVITY as MCP_MAX_ACTIVITY,
+    MCP_TOKEN_ACCOUNT, McpCommand, PORT_WHILE_ON as MCP_PORT_WHILE_ON, TOKEN_REPLACED,
+};
 pub use mcp_tools::{
     BodyBytes, CLASS_PAGE, CachedReport, CoreMcp, CoreReader, DeviceRow, FindingsData, FlowText,
     FlowsSnapshot, LogSnapshot, MAX_BODY_TEXT, MAX_LOG_LINES, MAX_METHOD_TEXT, MAX_PAGE_SIZE,
@@ -372,8 +380,8 @@ pub use scripts::{
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, InterceptSettings, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS,
-    MAX_TRAFFIC_COLUMNS, MIN_PANEL_WIDTH, ProxySettings, SavedFilter, Settings, TrafficPrefs,
-    clamp_panel_width,
+    MAX_TRAFFIC_COLUMNS, MCP_PORT_RANGE, MIN_MCP_PORT, MIN_PANEL_WIDTH, McpSettings, ProxySettings,
+    SavedFilter, Settings, TrafficPrefs, clamp_panel_width, mcp_port_problem,
 };
 pub use sim::{
     BatteryHealth, BatteryState, BatteryStatus, Charger, FINGER_HOLD, PhoneOp, PhoneResult,
@@ -628,11 +636,22 @@ pub enum Event {
     /// Text for the clipboard.
     Clipboard(String),
     /// Text for the clipboard only, never shown or logged (a Frida server
-    /// token); the app shows `note` instead.
+    /// token, the AI connection's details); the app shows `note` instead.
     CopySecret {
         text: SecretText,
         note: String,
     },
+    /// The AI connection (F20): whether it listens, its kept port (0: none
+    /// picked yet) and why the last command failed. Sent at start (off)
+    /// and after every `Command::Mcp`.
+    McpState {
+        on: bool,
+        port: u16,
+        error: Option<String>,
+    },
+    /// The AI connection's last calls, oldest first (at most
+    /// `MCP_MAX_ACTIVITY`, memory only), after each new one.
+    McpActivity(Vec<McpActivity>),
     /// The answer to `Command::DeviceClock`.
     DeviceClock {
         device: String,
@@ -1528,6 +1547,7 @@ fn build_core(
         routes: geo::play::Playbacks::default(),
         sweeps: sweep_activities::Sweeps::default(),
         markers: netcond::Markers::default(),
+        mcp: mcp::McpConn::default(),
     });
     proxy::wire_redirects(&core);
     (core, devices_rx, certs_rx, warning)
@@ -1648,6 +1668,8 @@ async fn run(
         settings: core.settings(),
         restart_required: false,
     });
+    // The AI connection is off at every start (D20.2).
+    mcp::emit_initial(&core);
     highlights::publish_initial(&core).await;
     // The upstream (its CA file read off the runtime) before any listener.
     proxy::apply_upstream(&core).await;

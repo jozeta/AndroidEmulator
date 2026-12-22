@@ -1554,6 +1554,7 @@ impl App {
             &certs,
             restart_required,
             self.state.file_backups,
+            &self.state.mcp,
             &self.state.devices,
             actions,
         ) {

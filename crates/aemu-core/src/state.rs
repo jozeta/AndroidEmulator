@@ -507,6 +507,9 @@ pub(crate) struct Core {
     pub(crate) sweeps: crate::sweep_activities::Sweeps,
     /// Each device's Timeline markers, in memory only (see `netcond`).
     pub(crate) markers: crate::netcond::Markers,
+    /// The AI connection's listener and activity, this run only (see
+    /// `mcp`).
+    pub(crate) mcp: crate::mcp::McpConn,
 }
 
 impl Core {

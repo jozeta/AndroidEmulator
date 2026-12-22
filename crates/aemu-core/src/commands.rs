@@ -170,6 +170,9 @@ pub enum Command {
     /// A Settings command for the host backups of edited device files;
     /// answered with `Event::FileBackups`.
     FileBackups(crate::BackupsCommand),
+    /// A Settings › AI connection command (see [`crate::McpCommand`]),
+    /// answered by `Event::McpState`.
+    Mcp(crate::McpCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -393,6 +396,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Workbench(cmd) => crate::workbench::handle(core, cmd),
         Command::Patch(cmd) => crate::patch::handle(core, cmd),
         Command::FileBackups(cmd) => crate::filebackup::handle(core, cmd),
+        Command::Mcp(cmd) => crate::mcp::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }
