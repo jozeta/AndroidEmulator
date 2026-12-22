@@ -1538,6 +1538,19 @@ impl Pump {
         }
     }
 
+    /// Whether `raw`, which didn't read as one of an inspection's events,
+    /// was one of ours: JSON that doesn't parse (a payload a script sent
+    /// broken) or a line carrying the run's nonce. A well-formed line
+    /// without the nonce is someone else's and stays console text.
+    fn unreadable_ours(&self, raw: &str) -> bool {
+        let Some(mode) = &self.inspect else {
+            return false;
+        };
+        raw.starts_with('{')
+            && (raw.contains(mode.nonce.expose())
+                || serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err())
+    }
+
     fn drop_some(&mut self, n: u64) {
         self.dropped = self.dropped.saturating_add(n);
         self.dirty = true;
@@ -1611,7 +1624,7 @@ impl Pump {
         }
         if let Some(mode) = &self.inspect {
             let parsed = parse_inspect_line(line, &mode.nonce);
-            return self.inspect_line(core, device, run, parsed);
+            return self.inspect_line(core, device, run, line, parsed);
         }
         match parse_inject_line(line) {
             InjectLine::Event(event) => {
@@ -1707,12 +1720,14 @@ impl Pump {
     /// as in a bypass run. A short run ends after its `done`; an error
     /// before the script sent anything means Frida couldn't start it.
     /// Payloads, later errors and console text count toward the host's
-    /// cap; our other events don't.
+    /// cap; our other events don't. A line of ours (`raw`) that can't be
+    /// read once the script has spoken is a lost result, counted.
     fn inspect_line(
         &mut self,
         core: &SharedCore,
         device: &str,
         run: RunId,
+        raw: &str,
         parsed: InspectLine,
     ) -> Option<Outcome> {
         match parsed {
@@ -1774,6 +1789,12 @@ impl Pump {
                 self.dirty = true;
                 if let Some(update) = self.inspect.as_mut().and_then(|m| m.on_payload(value)) {
                     emit_update(core, device, run, RunUpdate::Inspect(update));
+                }
+            }
+            InspectLine::Console(_) if self.seen_event && self.unreadable_ours(raw) => {
+                self.drop_some(1);
+                if let Some(m) = self.inspect.as_mut() {
+                    m.on_lost(1);
                 }
             }
             _ if !self.admit(Instant::now()) => {}

@@ -874,7 +874,8 @@ pub fn consent_text(kind: &RunKind, package: &str, extra: &ConsentFacts) -> Stri
             };
             format!(
                 "Read the Android Keystore entries of `{pkg}` as root? Key attributes are shown \
-                 on screen and kept in memory only; key material is never read.{watch}"
+                 on screen and kept in memory only; key material is never read. If the app \
+                 isn't running, it is started.{watch}"
             )
         }
     }

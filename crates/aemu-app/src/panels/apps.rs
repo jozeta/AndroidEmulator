@@ -303,7 +303,6 @@ impl AppsView {
             .find(|v| v.request == id)
     }
 
-    /// Back to the list.
     /// A keystore run's result changed: the open detail view takes it if
     /// it is its app's run.
     pub fn keystore_ready(
@@ -316,6 +315,7 @@ impl AppsView {
         }
     }
 
+    /// Back to the list.
     pub fn close_detail(&mut self) {
         if let Some(old) = self.detail.take() {
             self.retire(old.report);

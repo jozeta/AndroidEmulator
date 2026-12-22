@@ -363,7 +363,8 @@ fn consent_names_the_app_and_the_watch() {
     assert_eq!(
         read,
         "Read the Android Keystore entries of `com.example.app` as root? Key attributes are \
-         shown on screen and kept in memory only; key material is never read."
+         shown on screen and kept in memory only; key material is never read. If the app \
+         isn't running, it is started."
     );
     let watch = crate::frida::consent_text(
         &RunKind::Inspect(Inspect::Keystore),
@@ -776,4 +777,79 @@ async fn failed_attach_keeps_its_reason() {
     let r = keystore(&core, DEV, run).expect("the failure is kept");
     let why = r.not_started.expect("not started");
     assert!(why.contains("unable to access process"), "{why}");
+}
+
+/// One payload line of a keystore run, as Frida prints it.
+fn payload_line(nonce: &RunNonce, data: &str) -> String {
+    format!(
+        r#"{{"type":"send","payload":{{"aemu":1,"kind":"payload","data":{data},"nonce":"{}"}}}}"#,
+        nonce.expose()
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_line_is_lost_and_partial() {
+    // Fix round 1: an alias with a lone surrogate still arrives (as
+    // U+FFFD), and a line of ours that still can't be read counts as lost
+    // and makes the read Partial.
+    let (dir, core) = core_with_device();
+    let nonce = RunNonce::new_random().unwrap();
+    let lone = payload_line(
+        &nonce,
+        r#"{"k":{"a":"key\ud800","t":"certificate","at":[],"c":[]}}"#,
+    );
+    let broken = payload_line(&nonce, r#"{"k":{"a":"gone","t":"secret","at":[]"#);
+    let summary = payload_line(
+        &nonce,
+        r#"{"summary":{"aliases":2,"over":0,"failed":0,"cut":0,"unsent":0,"timedOut":0,"watch":false,"hooksFailed":0,"sdk":34}}"#,
+    );
+    let done = format!(
+        r#"{{"type":"send","payload":{{"aemu":1,"kind":"done","nonce":"{}"}}}}"#,
+        nonce.expose()
+    );
+    let (t, _log) = fake_target(
+        dir.path(),
+        &format!(
+            "case \"$_match\" in *lines*) printf '%s\\n' '{}' '{}' '{}' '{}' '{}';; esac; exit 0",
+            ready_line(&nonce),
+            lone,
+            broken,
+            summary,
+            done
+        ),
+    );
+    let (run, stop_rx, _) =
+        runs::reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Keystore), false).unwrap();
+    let mode = InspectMode::keystore(nonce, collector(false));
+    let stream = t
+        .adb
+        .shell_lines(&t.serial, &["lines"], false)
+        .await
+        .unwrap();
+    runs::run_task(
+        core.clone(),
+        DEV.to_owned(),
+        run,
+        t,
+        stream,
+        stop_rx,
+        false,
+        runs::Pump::inspect(mode),
+    )
+    .await;
+    let r = keystore(&core, DEV, run).expect("kept");
+    assert!(
+        r.entries.iter().any(|e| e.alias == "key\u{FFFD}"),
+        "{:?}",
+        r.entries
+            .iter()
+            .map(|e| e.alias.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        r.partial.iter().any(|p| p.contains("didn't arrive")),
+        "{:?}",
+        r.partial
+    );
 }

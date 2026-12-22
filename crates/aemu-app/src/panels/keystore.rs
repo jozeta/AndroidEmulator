@@ -30,6 +30,11 @@ pub const CONSENT_RUN: &str = "Run as root";
 pub const COPY_MARKDOWN: &str = "Copy as Markdown";
 /// The stop button of a watch.
 pub const STOP_LABEL: &str = "Stop watching";
+/// The stop button of a read still on its way.
+pub const STOP_READ: &str = "Stop";
+/// Why "Read keys" is off while a keystore run of the app is active (the
+/// core runs one inspection per app).
+pub const RUNS_REASON: &str = "A keystore read runs in this app";
 /// Said under the button, always.
 pub const NOTE: &str =
     "Shows key attributes only; key material is never read. Kept in memory only.";
@@ -37,6 +42,9 @@ pub const NOTE: &str =
 const START_WAIT: f64 = 15.0;
 /// How long an ended run's result may take to arrive (seconds).
 const RESULT_WAIT: f64 = 3.0;
+/// How often a followed run's result is asked for before it shows
+/// (seconds).
+const PULL_EVERY: f64 = 1.0;
 /// Most key uses drawn (the newest).
 const USES_SHOWN: usize = 200;
 
@@ -67,6 +75,8 @@ pub struct KeystoreView {
     pub watch_use: bool,
     consent: bool,
     phase: Phase,
+    /// When the followed run's result was last asked for (window time).
+    last_pull: Option<f64>,
 }
 
 /// What the section needs of its window each pass.
@@ -131,7 +141,33 @@ impl KeystoreView {
             watch_use: false,
             consent: false,
             phase: Phase::Idle,
+            last_pull: None,
         }
+    }
+
+    /// The app's active keystore run in `runs`, if any.
+    fn app_run(&self, runs: &[RunView]) -> Option<RunId> {
+        runs.iter()
+            .find(|r| {
+                r.kind == RunKind::Inspect(Inspect::Keystore)
+                    && r.package == self.package
+                    && !matches!(r.state, FridaRunState::Ended(_))
+            })
+            .map(|r| r.run)
+    }
+
+    /// The run whose result the section should ask the core for now, at
+    /// most once every [`PULL_EVERY`] while it waits for one (a run taken
+    /// up after the view was left has no event on its way).
+    pub fn take_pull(&mut self, now: f64) -> Option<RunId> {
+        let Phase::Waiting { run: Some(run), .. } = &self.phase else {
+            return None;
+        };
+        if self.last_pull.is_some_and(|at| now - at < PULL_EVERY) {
+            return None;
+        }
+        self.last_pull = Some(now);
+        Some(*run)
     }
 
     /// The run this section follows, if any.
@@ -187,8 +223,21 @@ impl KeystoreView {
         };
     }
 
-    /// Follows the run list while a read is on its way.
+    /// Follows the run list while a read is on its way. With nothing
+    /// followed, the app's active keystore run (a watch started before the
+    /// view was left) is taken up: shown, asked for and stoppable.
     fn follow(&mut self, runs: &[RunView], now: f64) {
+        if matches!(self.phase, Phase::Idle | Phase::Failed(_))
+            && let Some(run) = self.app_run(runs)
+        {
+            self.phase = Phase::Waiting {
+                since: now,
+                before: Vec::new(),
+                run: Some(run),
+                ended: None,
+            };
+            self.last_pull = None;
+        }
         let package = self.package.clone();
         let Phase::Waiting {
             since,
@@ -245,10 +294,18 @@ impl KeystoreView {
         if let Err(why) = ctx.frida {
             return Some(why);
         }
-        if matches!(self.phase, Phase::Waiting { .. }) || self.active(ctx.runs).is_some() {
-            return Some("A read runs in this app");
+        if matches!(self.phase, Phase::Waiting { .. })
+            || self.active(ctx.runs).is_some()
+            || self.app_run(ctx.runs).is_some()
+        {
+            return Some(RUNS_REASON);
         }
         None
+    }
+
+    /// Whether Stop is offered: the followed run is still active.
+    pub fn stop_offered(&self, ctx: &KeystoreCtx) -> bool {
+        self.active(ctx.runs).is_some()
     }
 
     /// The consent's question for this app and tick.
@@ -286,9 +343,14 @@ impl KeystoreView {
             if primary_button(ui, why.is_none(), READ_LABEL).clicked() && why.is_none() {
                 self.consent = true;
             }
-            if let Some(run) = self.active(ctx.runs)
-                && matches!(&self.phase, Phase::Shown { read, .. } if read.watching)
-                && ui.button(STOP_LABEL).clicked()
+            let label = if matches!(&self.phase, Phase::Shown { read, .. } if read.watching) {
+                STOP_LABEL
+            } else {
+                STOP_READ
+            };
+            if self.stop_offered(ctx)
+                && let Some(run) = self.active(ctx.runs)
+                && ui.button(label).clicked()
             {
                 out.push(Command::Frida(FridaCommand::StopRun {
                     device: ctx.device.to_owned(),
@@ -373,6 +435,7 @@ impl KeystoreView {
             run: None,
             ended: None,
         };
+        self.last_pull = None;
     }
 }
 
@@ -524,10 +587,7 @@ mod tests {
                 if device == DEV && package == PKG
         ));
         // Another read waits for this one.
-        assert_eq!(
-            v.read_reason(&ctx(&[], 1.0)),
-            Some("A read runs in this app")
-        );
+        assert_eq!(v.read_reason(&ctx(&[], 1.0)), Some(RUNS_REASON));
         let runs = [run_view(7, FridaRunState::Running)];
         v.follow(&runs, 1.0);
         assert_eq!(v.run(), Some(RunId(7)));
@@ -576,6 +636,44 @@ mod tests {
             v.failure(),
             Some("The read ended without a result: Stopped.")
         );
+    }
+
+    #[test]
+    fn section_adopts_the_apps_active_keystore_run() {
+        // Fix round 1: a watch left running when the detail view closed is
+        // taken up again when the section opens: shown, pulled and
+        // stoppable, with "Read keys" off while it runs.
+        let mut other = run_view(9, FridaRunState::Running);
+        other.package = "com.other".into();
+        let mut classes = run_view(8, FridaRunState::Running);
+        classes.kind = RunKind::Inspect(Inspect::Classes);
+        let runs = [other, classes, run_view(7, FridaRunState::Running)];
+        let mut v = KeystoreView::new(PKG);
+        assert_eq!(v.read_reason(&ctx(&runs, 0.0)), Some(RUNS_REASON));
+        v.follow(&runs, 0.0);
+        assert_eq!(v.run(), Some(RunId(7)));
+        assert_eq!(v.active(&runs), Some(RunId(7)));
+        // Its result is asked for at once, then at most once a second.
+        assert_eq!(v.take_pull(0.0), Some(RunId(7)));
+        assert_eq!(v.take_pull(0.5), None);
+        assert_eq!(v.take_pull(1.5), Some(RunId(7)));
+        v.result_ready(RunId(7), Some(read(true)));
+        assert!(v.shown().is_some());
+        assert_eq!(v.take_pull(9.0), None, "shown: updates come by event");
+        // Stop is offered and sends the run's stop.
+        let ctx_e = egui::Context::default();
+        let mut out = Vec::new();
+        let mut o = ctx_e.run_ui(egui::RawInput::default(), |ui| {
+            v.body(ui, &ctx(&runs, 2.0), &mut out);
+        });
+        o.textures_delta.clear();
+        assert!(v.stop_offered(&ctx(&runs, 2.0)));
+        // An ended run is not taken up.
+        let ended = [run_view(5, FridaRunState::Ended("Stopped".into()))];
+        let mut v = KeystoreView::new(PKG);
+        v.follow(&ended, 0.0);
+        assert_eq!(v.run(), None);
+        assert_eq!(v.read_reason(&ctx(&ended, 0.0)), None);
     }
 
     #[test]

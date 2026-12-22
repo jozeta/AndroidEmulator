@@ -1854,6 +1854,15 @@ impl Tools {
             let ui = &mut body;
             match kind {
                 PanelKind::Apps => {
+                    // A keystore run the detail view took up (or still
+                    // waits for) is asked for its result.
+                    if let Some(d) = self.apps.detail.as_mut()
+                        && let Some(run) = d.keystore.take_pull(now)
+                        && let Some(source) = &self.inspect
+                    {
+                        let result = source.0.keystore(id, run);
+                        d.keystore.result_ready(run, result);
+                    }
                     if self.apps.detail.is_some() {
                         self.apps.keystore_in = keystore::KeystoreInputs {
                             device: id.to_owned(),

@@ -742,10 +742,8 @@ mod tests {
         assert!(js.contains("factory.getKeySpec(key, KeyInfo.class)"));
         assert!(js.contains("'javax.crypto.SecretKeyFactory'"));
         assert!(js.contains("'java.security.KeyFactory'"));
-        assert!(js.contains(".call(null, alg, 'AndroidKeyStore')"));
         // Only framework objects are called.
         assert!(js.contains("'java.lang.BootClassLoader'"));
-        assert!(js.contains("if (!boot(ks.getProvider()))"));
         assert_eq!(KEYSTORE_SCRIPT.path, "/inspect/keystore.js");
         let n = nonce();
         assert!(
@@ -753,6 +751,51 @@ mod tests {
         );
         let bundle = inspect_bundle(InspectKind::Keystore, r#"{"watch":false}"#, &[], &n).unwrap();
         assert!(bundle.contains("/inspect/keystore.js"));
+    }
+
+    #[test]
+    fn keystore_provider_picked_before_any_lookup() {
+        // Fix round 1: the framework's AndroidKeyStore provider is taken
+        // from Security.getProviders() by its class loader before anything
+        // is asked of it, and every lookup goes to that provider object: no
+        // lookup by name walks the providers (an app's provider ahead of it
+        // would run first).
+        let js = KEYSTORE_SCRIPT.source;
+        assert!(js.contains("Java.use('java.security.Security').getProviders()"));
+        assert!(js.contains("if (boot(p) && read(() => p.getName()) === 'AndroidKeyStore')"));
+        let by_provider = ".overload('java.lang.String', 'java.security.Provider')";
+        assert_eq!(
+            js.matches(by_provider).count(),
+            3,
+            "KeyStore and both factories"
+        );
+        assert!(!js.contains(".overload('java.lang.String', 'java.lang.String')"));
+        assert!(!js.contains(".overload('java.lang.String').call(null, 'AndroidKeyStore')"));
+    }
+
+    #[test]
+    fn keystore_texts_never_split_a_surrogate_pair() {
+        // Fix round 1: every text sent goes through common.js `cut`, which
+        // replaces a lone surrogate (the host's JSON parser refuses one)
+        // and never cuts between a pair.
+        let js = KEYSTORE_SCRIPT.source;
+        assert!(js.contains("import { cut } from '../trace/common.js';"));
+        assert!(js.contains("const whole = cut(s, s.length);"));
+        assert!(!js.contains("s.charAt(i)"));
+    }
+
+    #[test]
+    fn keystore_use_reported_once_per_call() {
+        // Fix round 1: Cipher.init(int, Key) calls the hooked
+        // init(int, Key, SecureRandom); a per-thread depth means only the
+        // outermost hooked call reports, after it returned.
+        let js = KEYSTORE_SCRIPT.source;
+        assert!(js.contains("const depth = new Map();"));
+        assert!(js.contains("const outer = level === 0;"));
+        assert!(js.contains("if (outer) {"));
+        let apply = js.find("const result = ov.apply(this, args);").unwrap();
+        let note = js.find("note(this, args);").unwrap();
+        assert!(apply < note, "reported only after init returned");
     }
 
     #[test]

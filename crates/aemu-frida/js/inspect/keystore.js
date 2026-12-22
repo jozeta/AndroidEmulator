@@ -12,7 +12,14 @@
 // output is read or sent.
 //
 // Only framework objects are called (their class comes from the boot class
-// loader, checked first): no method of an app class runs.
+// loader, checked first): no method of an app class runs. The provider is
+// picked from Security.getProviders() before anything is asked of it, and
+// every lookup goes to that provider object, so an app's provider placed
+// ahead of AndroidKeyStore never runs. A key use is reported once per call
+// of the app (the outermost hooked call on its thread), after it returned.
+//
+// Every text sent goes through common.js `cut`: a lone surrogate becomes
+// U+FFFD (the host's JSON parser refuses one) and a pair is never split.
 //
 // Payloads (each at most PAYLOAD_MAX bytes of JSON, non-ASCII counted six
 // bytes, sent at most PER_TICK every TICK_MS):
@@ -25,6 +32,7 @@
 
 import Java from 'frida-java-bridge';
 import { payload, done } from './runtime.js';
+import { cut } from '../trace/common.js';
 
 const PAYLOAD_MAX = 3584;
 // Longest alias, algorithm, mode or padding name sent; a longer one is cut
@@ -58,22 +66,32 @@ function size (json) {
   return n;
 }
 
-// `s` cut to at most `max` bytes as `size` counts them; `cut()` is told.
-function capped (s, max, cut) {
+// `s` with every lone surrogate made U+FFFD and cut to at most `max` bytes
+// as `size` counts them, never between a surrogate pair; `onCut()` is told
+// of either change.
+function capped (s, max, onCut) {
   if (typeof s !== 'string') {
     return null;
   }
-  if (size(JSON.stringify(s)) <= max) {
-    return s;
+  const whole = cut(s, s.length);
+  if (size(JSON.stringify(whole)) <= max) {
+    if (whole !== s) {
+      onCut();
+    }
+    return whole;
   }
-  cut();
+  onCut();
   let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const next = out + s.charAt(i);
+  for (let i = 0; i < whole.length;) {
+    const c = whole.charCodeAt(i);
+    // `whole` has no lone surrogate: a high one starts a pair.
+    const n = (c >= 0xd800 && c <= 0xdbff) ? 2 : 1;
+    const next = out + whole.slice(i, i + n);
     if (size(JSON.stringify(next)) > max - 8) {
       break;
     }
     out = next;
+    i += n;
   }
   return out;
 }
@@ -127,22 +145,39 @@ function millis (d) {
 }
 
 // A String[] as at most LIST_MAX names.
-function names (arr, cut) {
+function names (arr, onCut) {
   if (arr === null || arr === undefined) {
     return undefined;
   }
   const out = [];
   for (let i = 0; i < arr.length; i++) {
     if (out.length >= LIST_MAX) {
-      cut();
+      onCut();
       break;
     }
-    const s = capped(arr[i], NAME_BYTES, cut);
+    const s = capped(arr[i], NAME_BYTES, onCut);
     if (s !== null) {
       out.push(s);
     }
   }
   return out;
+}
+
+// The framework's AndroidKeyStore provider (set by `collect`).
+let ksProvider = null;
+
+// The framework's AndroidKeyStore provider, picked from the installed list
+// by its class loader before anything is asked of it, or null. Listing the
+// providers runs no provider's code.
+function provider () {
+  const all = Java.use('java.security.Security').getProviders();
+  for (let i = 0; i < all.length; i++) {
+    const p = all[i];
+    if (boot(p) && read(() => p.getName()) === 'AndroidKeyStore') {
+      return p;
+    }
+  }
+  return null;
 }
 
 // The KeyInfo of framework key `key`, through the provider's own factory.
@@ -151,12 +186,9 @@ function keyInfo (key, secret) {
   const KeyInfo = Java.use('android.security.keystore.KeyInfo');
   const factory = secret
     ? Java.use('javax.crypto.SecretKeyFactory').getInstance
-      .overload('java.lang.String', 'java.lang.String').call(null, alg, 'AndroidKeyStore')
+      .overload('java.lang.String', 'java.security.Provider').call(null, alg, ksProvider)
     : Java.use('java.security.KeyFactory').getInstance
-      .overload('java.lang.String', 'java.lang.String').call(null, alg, 'AndroidKeyStore');
-  if (!boot(factory.getProvider())) {
-    return null;
-  }
+      .overload('java.lang.String', 'java.security.Provider').call(null, alg, ksProvider);
   const spec = factory.getKeySpec(key, KeyInfo.class);
   if (!boot(spec)) {
     return null;
@@ -166,24 +198,24 @@ function keyInfo (key, secret) {
 
 // A key's attributes (D11.2) as [name, value] pairs; API-level ones only
 // where they exist.
-function attributes (key, secret, sdk, cut) {
+function attributes (key, secret, sdk, onCut) {
   const at = [];
   const put = (name, value) => {
     if (value !== undefined) {
       at.push([name, value]);
     }
   };
-  put('algorithm', capped(read(() => key.getAlgorithm()), NAME_BYTES, cut));
+  put('algorithm', capped(read(() => key.getAlgorithm()), NAME_BYTES, onCut));
   const info = keyInfo(key, secret);
   if (info === null) {
     return null;
   }
   put('size', read(() => info.getKeySize()));
   put('purposes', read(() => info.getPurposes()));
-  put('blockModes', names(read(() => info.getBlockModes()), cut));
-  put('encryptionPaddings', names(read(() => info.getEncryptionPaddings()), cut));
-  put('signaturePaddings', names(read(() => info.getSignaturePaddings()), cut));
-  put('digests', names(read(() => info.getDigests()), cut));
+  put('blockModes', names(read(() => info.getBlockModes()), onCut));
+  put('encryptionPaddings', names(read(() => info.getEncryptionPaddings()), onCut));
+  put('signaturePaddings', names(read(() => info.getSignaturePaddings()), onCut));
+  put('digests', names(read(() => info.getDigests()), onCut));
   put('userAuthRequired', read(() => info.isUserAuthenticationRequired()));
   put('authValiditySeconds', read(() => info.getUserAuthenticationValidityDurationSeconds()));
   if (sdk >= 30) {
@@ -207,14 +239,14 @@ function attributes (key, secret, sdk, cut) {
 }
 
 // A certificate as [subject, issuer, notAfterMs], or null.
-function certificate (cert, cut) {
+function certificate (cert, onCut) {
   if (!boot(cert)) {
     return null;
   }
   const X509 = Java.use('java.security.cert.X509Certificate');
   const x = Java.cast(cert, X509);
-  const subject = capped(read(() => x.getSubjectX500Principal().getName()), DN_BYTES, cut);
-  const issuer = capped(read(() => x.getIssuerX500Principal().getName()), DN_BYTES, cut);
+  const subject = capped(read(() => x.getSubjectX500Principal().getName()), DN_BYTES, onCut);
+  const issuer = capped(read(() => x.getIssuerX500Principal().getName()), DN_BYTES, onCut);
   const notAfter = millis(read(() => x.getNotAfter()));
   if (subject === null || issuer === null || notAfter === undefined) {
     return null;
@@ -224,7 +256,7 @@ function certificate (cert, cut) {
 
 // One alias: its type, attributes and chain.
 function entry (ks, alias, sdk, summary) {
-  const cut = () => { summary.cut++; };
+  const onCut = () => { summary.cut++; };
   const KS = 'java.security.KeyStore$';
   const is = (c) => read(() => ks.entryInstanceOf(alias, Java.use(KS + c).class)) === true;
   let type = 'unknown';
@@ -242,7 +274,7 @@ function entry (ks, alias, sdk, summary) {
       summary.failed++;
       return null;
     }
-    const read_ = read(() => attributes(key, type === 'secret', sdk, cut));
+    const read_ = read(() => attributes(key, type === 'secret', sdk, onCut));
     if (read_ === null || read_ === undefined) {
       summary.failed++;
       return null;
@@ -260,10 +292,10 @@ function entry (ks, alias, sdk, summary) {
   if (certs !== null && certs !== undefined) {
     for (let i = 0; i < certs.length; i++) {
       if (chain.length >= CHAIN_MAX) {
-        cut();
+        onCut();
         break;
       }
-      const c = read(() => certificate(certs[i], cut));
+      const c = read(() => certificate(certs[i], onCut));
       if (c === null || c === undefined) {
         summary.failed++;
       } else {
@@ -316,13 +348,10 @@ function sdkInt () {
   return (typeof v === 'number') ? v : 0;
 }
 
-// The app's AndroidKeyStore, loaded, or null when it isn't the framework's.
-function keystore () {
+// The app's AndroidKeyStore from the framework's provider `p`, loaded.
+function keystore (p) {
   const ks = Java.use('java.security.KeyStore').getInstance
-    .overload('java.lang.String').call(null, 'AndroidKeyStore');
-  if (!boot(ks.getProvider())) {
-    return null;
-  }
+    .overload('java.lang.String', 'java.security.Provider').call(null, 'AndroidKeyStore', p);
   ks.load.overload('java.security.KeyStore$LoadStoreParameter').call(ks, null);
   return ks;
 }
@@ -335,11 +364,12 @@ function collect (config, summary) {
   const deadline = Date.now() + LIST_MS;
   const sdk = sdkInt();
   summary.sdk = sdk;
-  const ks = keystore();
-  if (ks === null) {
+  ksProvider = provider();
+  if (ksProvider === null) {
     summary.error = true;
     return out;
   }
+  const ks = keystore(ksProvider);
   let all = [];
   const en = ks.aliases();
   while (en.hasMoreElements()) {
@@ -460,8 +490,14 @@ function used (self, op, key) {
   payload({ use: { op: op, tf: (typeof tf === 'string') ? tf : '', a: aliasOf(key) } });
 }
 
+// Hooked calls running on each thread: init(int, Key) calls the hooked
+// init(int, Key, SecureRandom), and one call of the app is one use.
+const depth = new Map();
+
 // Hooks every overload of `method` of class `cls` whose argument `at` is of
-// type `type`; `note(self, args)` sees only the opmode and the key.
+// type `type`; `note(self, args)` sees only the opmode and the key, and only
+// for the outermost hooked call on its thread, once it returned (an init
+// that threw is no use).
 function hookAll (cls, method, at, type, note, summary) {
   let C;
   try {
@@ -477,12 +513,27 @@ function hookAll (cls, method, at, type, note, summary) {
     }
     try {
       ov.implementation = function (...args) {
+        const tid = Process.getCurrentThreadId();
+        const level = depth.get(tid) || 0;
+        const outer = level === 0;
+        depth.set(tid, level + 1);
         try {
-          note(this, args);
-        } catch (e) {
-          // Never in the app's way.
+          const result = ov.apply(this, args);
+          if (outer) {
+            try {
+              note(this, args);
+            } catch (e) {
+              // Never in the app's way.
+            }
+          }
+          return result;
+        } finally {
+          if (outer) {
+            depth.delete(tid);
+          } else {
+            depth.set(tid, level);
+          }
         }
-        return ov.apply(this, args);
       };
     } catch (e) {
       summary.hooksFailed++;
