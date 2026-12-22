@@ -31,8 +31,9 @@ fn groups_closed_except_location_by_default() {
     assert!(texts.iter().any(|t| t == "Battery and power"));
     assert!(!texts.iter().any(|t| t == "Send SMS"));
     assert!(!texts.iter().any(|t| t == "Touch sensor"));
-    // Screen has nothing to show yet.
-    assert!(!texts.iter().any(|t| t == "Screen"));
+    // Screen (F14) is listed, closed.
+    assert!(texts.iter().any(|t| t == "Screen"));
+    assert!(!texts.iter().any(|t| t == screen::INSPECT));
     assert!(out.is_empty());
 
     // A click on a group's header opens it, and that is kept.
@@ -552,4 +553,222 @@ fn failed_hinge_probe_is_not_sent_again_until_asked() {
     tab.device_stopped();
     let (_, out) = draw(&ctx, &mut tab);
     assert_eq!(sims(&out), vec![SimCommand::ProbeHinge]);
+}
+
+// ---- Screen (F14) ----------------------------------------------------------
+
+const LOGIN: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" enabled="true"><node text="alice" resource-id="com.example.bank:id/user" class="android.widget.EditText" content-desc="User name" clickable="true" enabled="true" bounds="[64,500][1016,640]" /><node text="hunter2-s3cret" resource-id="com.example.bank:id/password" class="android.widget.EditText" clickable="true" enabled="true" focused="true" password="true" bounds="[100,200][300,600]" /></node></hierarchy>"#;
+
+fn windows() -> Vec<aemu_core::WindowFacts> {
+    vec![
+        aemu_core::WindowFacts {
+            package: Some("com.example.bank".into()),
+            secure: Some(true),
+            overlay: Some(false),
+        },
+        aemu_core::WindowFacts {
+            package: Some("com.example.overlay".into()),
+            secure: Some(false),
+            overlay: Some(true),
+        },
+        aemu_core::WindowFacts::default(),
+    ]
+}
+
+/// A running tab with Screen open, a dump asked for at a 1000×2000
+/// portrait display and answered with [`LOGIN`].
+fn inspected() -> DeviceTab {
+    let mut tab = running_with(Group::Screen);
+    let ctx = egui::Context::default();
+    tab.screen.display = (1000, 2000);
+    click(&ctx, &mut tab, screen::INSPECT);
+    let nodes = aemu_core::parse_ui_tree(LOGIN.as_bytes()).expect("parsed");
+    tab.screen.answer(Ok((nodes, windows())));
+    tab
+}
+
+fn inspects(out: &[Command]) -> usize {
+    out.iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::InspectScreen,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[test]
+fn inspect_screen_sends_one_command_and_waits_with_reason() {
+    let ctx = egui::Context::default();
+    let mut tab = running_with(Group::Screen);
+    let (texts, out) = draw(&ctx, &mut tab);
+    assert!(
+        texts.iter().any(|t| t == aemu_core::INSPECT_NOTE),
+        "{texts:?}"
+    );
+    assert!(out.is_empty());
+    let out = click(&ctx, &mut tab, screen::INSPECT);
+    assert_eq!((inspects(&out), out.len()), (1, 1), "{out:?}");
+    assert!(tab.screen.waiting());
+    // Off while it waits, with the reason as text.
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(texts.iter().any(|t| t == WAITING), "{texts:?}");
+    let out = click(&ctx, &mut tab, screen::INSPECT);
+    assert_eq!(inspects(&out), 0);
+    // A failure is shown as returned, plain.
+    tab.screen
+        .answer(Err("ERROR: could not get idle state.\u{1b}[2J".into()));
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("ERROR: could not get idle state.") && !t.contains('\u{1b}')),
+        "{texts:?}"
+    );
+    assert!(!tab.screen.waiting());
+}
+
+#[test]
+fn password_and_secure_marked() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "com.example.bank · Secure (FLAG_SECURE)"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("EditText") && t.contains("password")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t.starts_with("3 nodes")), "{texts:?}");
+}
+
+#[test]
+fn overlay_labelled_tapjacking_relevant() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "com.example.overlay · Not secure · Overlay (tapjacking relevant)"),
+        "{texts:?}"
+    );
+    // A block that didn't parse says Unknown, never a guess.
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Unknown package · Secure: Unknown · Overlay: Unknown"),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn text_and_desc_redacted_until_show_secret_text() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(!texts.iter().any(|t| t.contains("hunter2")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains(aemu_core::PASSWORD_HIDDEN)),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("1 node hidden")),
+        "{texts:?}"
+    );
+    // Copy node copies the text as shown: hidden too.
+    tab.screen.select(2);
+    assert!(
+        !tab.screen
+            .copy_text()
+            .expect("selected")
+            .contains("hunter2")
+    );
+    click(&ctx, &mut tab, crate::panels::highlights::SHOW_SECRET);
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(
+        texts.iter().any(|t| t.contains("hunter2-s3cret")),
+        "{texts:?}"
+    );
+    assert!(
+        tab.screen
+            .copy_text()
+            .expect("selected")
+            .contains("hunter2")
+    );
+    // Never saved: the tab's view settings don't hold it.
+    let saved = format!("{:?}", tab.ui_state());
+    assert!(
+        !saved.contains("secret") && !saved.contains("hunter2"),
+        "{saved}"
+    );
+}
+
+#[test]
+fn no_input_sent() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    assert_eq!(tab.screen.outline((1000, 2000)), None);
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(texts.iter().any(|t| t == screen::SELECT_NODE), "{texts:?}");
+    let row = texts
+        .iter()
+        .find(|t| t.starts_with("EditText") && t.contains("password"))
+        .expect("the password row")
+        .clone();
+    // Selecting a node sends nothing to the device: no touch, no key, no
+    // command at all.
+    let out = click(&ctx, &mut tab, &row);
+    assert!(out.is_empty(), "{out:?}");
+    assert!(tab.screen.outline((1000, 2000)).is_some());
+    let (texts, out) = draw(&ctx, &mut tab);
+    assert!(out.is_empty());
+    assert!(texts.iter().any(|t| t == screen::COPY_NODE), "{texts:?}");
+}
+
+#[test]
+fn bounds_mapped_at_every_rotation() {
+    let mut tab = inspected();
+    tab.screen.select(2);
+    // Taken in portrait (1000×2000), bounds [100,200][300,600].
+    assert_eq!(tab.screen.outline((1000, 2000)), Some([0.1, 0.1, 0.3, 0.3]));
+    // Shown now in landscape: turned a quarter.
+    assert_eq!(tab.screen.outline((2000, 1000)), Some([0.1, 0.7, 0.3, 0.9]));
+}
+
+#[test]
+fn a_device_stop_drops_the_dump_and_a_late_answer() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    tab.screen.select(1);
+    tab.device_stopped();
+    assert_eq!(tab.screen.outline((1000, 2000)), None);
+    assert!(tab.screen.copy_text().is_none());
+    // Asked again, then stopped before the answer: the answer is dropped.
+    tab.running = true;
+    click(&ctx, &mut tab, screen::INSPECT);
+    tab.device_stopped();
+    let nodes = aemu_core::parse_ui_tree(LOGIN.as_bytes()).expect("parsed");
+    tab.screen.answer(Ok((nodes, windows())));
+    assert!(tab.screen.copy_text().is_none());
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(!texts.iter().any(|t| t.starts_with("3 nodes")));
+}
+
+#[test]
+fn screen_group_debug_shows_counts_only() {
+    let mut tab = inspected();
+    tab.screen.select(2);
+    let d = format!("{:?}", tab.screen);
+    assert!(!d.contains("hunter2") && !d.contains("bank"), "{d}");
 }

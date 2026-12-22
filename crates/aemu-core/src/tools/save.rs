@@ -185,12 +185,17 @@ done; printf %s "$2""#;
 /// sweep that failed runs again later, while other saves of the device may
 /// run), and of Upload's `aemu-upload-` folders after a day untouched (they
 /// are touched only at their handover, a push may run long, and the copy's
-/// limit is at most 12 hours; fix round 1, m-3); prints the marker `$1`.
+/// limit is at most 12 hours; fix round 1, m-3), and of the UI dump's
+/// `aemu-ui-<hex>.xml` files a cut-off "Inspect screen" left (F14), after
+/// ten minutes untouched (a dump's limit is 30 s); prints the marker `$1`.
 pub(crate) const SWEEP_SCRIPT: &str = r#"for d in /data/local/tmp/aemu-edit-*; do
 [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
 done
 for d in /data/local/tmp/aemu-upload-*; do
 [ -n "$(find "$d" -maxdepth 0 -mmin +1440 2>/dev/null)" ] && rm -rf -- "$d"
+done
+for f in /data/local/tmp/aemu-ui-*.xml; do
+[ -n "$(find "$f" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rm -f -- "$f"
 done; printf %s "$1""#;
 
 /// A request to write `bytes` to `path` (see `ToolCommand::SaveFile`).
@@ -2543,6 +2548,28 @@ printf '%s  %s\n%s' "$h" "$p" "$m""#
         assert_eq!(sh_out(&script, &["MK"]), "MK");
         assert!(pushing.exists(), "a five-hour push stays");
         assert!(!leftover.exists(), "a day-old leftover goes");
+    }
+
+    /// F14: the device-up sweep takes a UI dump file an "Inspect screen"
+    /// left (cut off past its cap or time limit) after ten minutes, and
+    /// keeps a dump that may still be running.
+    #[test]
+    fn the_device_up_sweep_takes_old_ui_dumps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let script = SWEEP_SCRIPT.replace(TMP_STAGING_ROOT, root.to_str().unwrap());
+        let running = root.join("aemu-ui-00000000000000a1.xml");
+        let leftover = root.join("aemu-ui-00000000000000b2.xml");
+        let other = root.join("aemu-other.xml");
+        for f in [&running, &leftover, &other] {
+            std::fs::write(f, b"<hierarchy/>").unwrap();
+        }
+        age(&leftover, 11);
+        age(&other, 600);
+        assert_eq!(sh_out(&script, &["MK"]), "MK");
+        assert!(running.exists(), "a dump that may still run stays");
+        assert!(!leftover.exists(), "an old dump file goes");
+        assert!(other.exists(), "only dump files go");
     }
 
     /// When `su 2000` can't drop to the shell user (the guard refuses, or

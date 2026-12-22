@@ -1,6 +1,6 @@
-//! The Device tab (F1 and F7): simulated location and routes, phone calls
-//! and SMS, the fingerprint sensor, battery and Doze, sensors and posture,
-//! and network conditions. It works on both kinds of device, only while the
+//! The Device tab (F1, F7 and F14): simulated location and routes, phone
+//! calls and SMS, the fingerprint sensor, battery and Doze, sensors and
+//! posture, network conditions, and the screen's UI hierarchy. It works on both kinds of device, only while the
 //! device runs; its groups are collapsible, all closed except Location
 //! until the user changes it (kept in the device's view settings).
 //!
@@ -80,12 +80,6 @@ impl Group {
 
     fn from_id(id: &str) -> Option<Group> {
         Group::ALL.into_iter().find(|g| g.id() == id)
-    }
-
-    /// Whether the group has anything to show yet (Screen comes with the UI
-    /// hierarchy dump).
-    fn shown(self) -> bool {
-        self != Group::Screen
     }
 }
 
@@ -174,6 +168,15 @@ impl Cx<'_> {
         });
     }
 
+    /// Sends a tool command whose answer the group waits for itself (the
+    /// Screen group's `InspectScreen`).
+    pub fn tool(&mut self, cmd: ToolCommand) {
+        self.out.push(Command::Tool {
+            id: self.id.to_owned(),
+            cmd,
+        });
+    }
+
     /// Whether a command of `kind` waits for its answer.
     pub fn sim_waiting(&self, kinds: &[SimCommandKind]) -> bool {
         self.sim_wait.iter().any(|k| kinds.contains(k))
@@ -197,6 +200,7 @@ pub struct DeviceTab {
     pub power: power::PowerGroup,
     pub sensors: sensors::SensorsGroup,
     pub network: network::NetworkGroup,
+    pub screen: screen::ScreenGroup,
     /// The simulation commands sent and not yet answered, by kind.
     sim_wait: Vec<SimCommandKind>,
     /// The network commands sent and not yet answered.
@@ -214,6 +218,7 @@ impl Default for DeviceTab {
             power: Default::default(),
             sensors: Default::default(),
             network: Default::default(),
+            screen: Default::default(),
             sim_wait: vec![],
             net_wait: vec![],
         };
@@ -278,6 +283,7 @@ impl DeviceTab {
         self.phone.device_stopped();
         self.power.device_stopped();
         self.sensors.device_stopped();
+        self.screen.device_stopped();
     }
 
     /// One answer `kind` waited for came.
@@ -371,7 +377,7 @@ impl DeviceTab {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_enabled_ui(running, |ui| {
-                    for group in Group::ALL.into_iter().filter(|g| g.shown()) {
+                    for group in Group::ALL {
                         let open = self.is_open(group);
                         let r = CollapsingHeader::new(RichText::new(group.label()).strong())
                             .id_salt(("device-group", group.id()))
@@ -391,7 +397,7 @@ impl DeviceTab {
                                     Group::Power => self.power.ui(ui, &mut cx),
                                     Group::Sensors => self.sensors.ui(ui, &mut cx),
                                     Group::Network => self.network.ui(ui, &mut cx),
-                                    Group::Screen => screen::ui(ui),
+                                    Group::Screen => self.screen.ui(ui, &mut cx),
                                 }
                             });
                         if r.header_response.clicked() {

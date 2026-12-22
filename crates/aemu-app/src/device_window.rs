@@ -2668,6 +2668,12 @@ fn screen_ui(
     if let (Some(texture), Some(size)) = (&st.texture, st.frame_size) {
         paint_screen(ui.painter(), texture.id(), fit_rect(area, size));
     }
+    // The Screen group's selected node (F14): outlined, mapped through the
+    // current rotation. Drawing only: nothing goes to the device.
+    st.tools.device.screen.display = display;
+    if let (Some(size), Some(f)) = (st.frame_size, st.tools.device.screen.outline(display)) {
+        paint_outline(ui, fit_rect(area, size), f);
+    }
 
     let screen_off = st.device.state == RunState::Running && st.device.screen_on == Some(false);
     if pointer_blocked || screen_off {
@@ -2714,6 +2720,21 @@ fn screen_ui(
     } else if st.wait.waiting() {
         status_pill(ui, area, "Waiting for the screen…");
     }
+}
+
+/// The outline of a selected UI node: `f` is `[left, top, right, bottom]`
+/// as fractions of `picture` (the screen as drawn).
+fn paint_outline(ui: &Ui, picture: Rect, f: [f32; 4]) {
+    let at = |x: f32, y: f32| picture.min + vec2(x * picture.width(), y * picture.height());
+    let [left, top, right, bottom] = f;
+    let rect = Rect::from_min_max(at(left, top), at(right, bottom));
+    let accent = crate::theme::palette_of(ui).accent;
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(2.0, accent),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// Draws the screen texture into `rect`, unturned.
@@ -5004,6 +5025,48 @@ mod tests {
         assert!(
             out.is_empty() && inner_sizes(&viewport).is_empty(),
             "{out:?} {viewport:?}"
+        );
+    }
+
+    /// F14: the Screen group's selected node is outlined on the screen as
+    /// drawn, and drawing it sends nothing to the device.
+    #[test]
+    fn selected_ui_node_outlined_and_no_input_sent() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let xml = br#"<hierarchy><node class="a.B" bounds="[108,240][540,1200]"/></hierarchy>"#;
+        let nodes = aemu_core::parse_ui_tree(xml).expect("parsed");
+        {
+            let mut st = lock(&w.state);
+            st.tools.device.screen.answered((1080, 2400), nodes, vec![]);
+            st.tools.device.screen.select(0);
+        }
+        let (out, output) = run_pass(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        assert!(
+            !out.iter().any(|c| matches!(
+                c,
+                Command::Touch { .. } | Command::Key { .. } | Command::Scroll { .. }
+            )),
+            "{out:?}"
+        );
+        assert_eq!(lock(&w.state).tools.device.screen.display, (1080, 2400));
+        let mesh = screen_mesh(&w, &output).expect("the screen is drawn");
+        let picture = mesh.calc_bounds();
+        let outline = output
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.stroke.width == 2.0 => Some(r.rect),
+                _ => None,
+            })
+            .expect("an outline");
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+        assert!(
+            near(outline.left(), picture.left() + 0.1 * picture.width())
+                && near(outline.top(), picture.top() + 0.1 * picture.height())
+                && near(outline.right(), picture.left() + 0.5 * picture.width())
+                && near(outline.bottom(), picture.top() + 0.5 * picture.height()),
+            "{outline:?} in {picture:?}"
         );
     }
 

@@ -574,6 +574,9 @@ pub enum ToolCommand {
     /// Asks the device to verify the package's domains again (it contacts
     /// each one), then reads the states; answered by `AppLinks`.
     ReverifyAppLinks(String),
+    /// Dumps the screen's UI hierarchy and reads the window flags (F14),
+    /// as the shell user; sends nothing to the screen. Answered by `Screen`.
+    InspectScreen,
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
     ProcessDetail(u32),
@@ -1034,6 +1037,10 @@ pub enum ToolUpdate {
         package: String,
         result: Result<Vec<(String, aemu_adb::AppLinkState)>, String>,
     },
+    /// The answer of `InspectScreen`: the nodes in document order and each
+    /// window's facts, or why not (plain text, such as `uiautomator`'s
+    /// failure as returned).
+    Screen(Result<(Vec<crate::UiNode>, Vec<aemu_adb::WindowFacts>), String>),
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),
@@ -2142,6 +2149,9 @@ async fn run(
         ToolCommand::ReverifyAppLinks(package) => {
             Ok(vec![crate::deeplinks::run(core, id, &package, true).await])
         }
+        ToolCommand::InspectScreen => Ok(vec![ToolUpdate::Screen(
+            crate::uitree::inspect(core, id).await,
+        )]),
         ToolCommand::ClipboardGet => clipboard::get(core, id).await,
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,

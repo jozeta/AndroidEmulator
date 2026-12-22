@@ -1776,6 +1776,17 @@ git commit -m "Rename, comment and bookmark code in the workbench"
   - `pub fn map_bounds(b: [i32; 4], screen: (u32, u32), o: Orientation) -> egui-free [f32; 4]`.
 
 - [ ] **Step 1 (probe):** On API 30 and API 36 images, run `uiautomator dump /data/local/tmp/x.xml`, as the shell user and through `su 2000` on Research. Record the result and the output on failure. Capture `dumpsys window windows` fixtures from API 30, 34 and 36 into `aemu-testkit`.
+  - **Probe result (2026-12-22):** not run on a device: no API 30, 34 or 36 image was reachable
+    from the build machine (as in Tasks 11 and 20), and no emulator was attached to a private adb
+    server for this. The `dumpsys window windows` fixtures (`DUMPSYS_WINDOW_API30`, `_API34`,
+    `_API36` in `aemu-testkit` `scripts.rs`) were written from AOSP's `LayoutParams.toString`
+    (types and flags named by `ViewDebug`: `ty=APPLICATION_OVERLAY`, `fl=… SECURE …`, no `fl=`
+    line for flags 0) and `WindowState.dump` at android-11.0.0_r48, 14.0.0_r1 and 16.0.0_r1, not
+    captured. The dump's failure text ("ERROR: could not get idle state.", "null root node
+    returned by UiTestAutomationBridge.") is shown as returned. Owed live (L14): `live_ui_dump`
+    (`aemu-adb` `tests/live_adb.rs`, ignored; `AEMU_LIVE_UI_SHELL_USER=1` sends the `su 2000`
+    guard) on API 30 and 36, Play Store and Research, and the fixtures replaced by captures if
+    they differ.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

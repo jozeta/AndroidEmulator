@@ -464,6 +464,133 @@ pub const PM_GET_APP_LINKS_API36: &str = "  com.example.links:
           old.example.com
 ";
 
+/// What `dumpsys window windows` prints on an Android 11 (API 30) image,
+/// cut to four windows: the keyboard, an app's overlay
+/// (`TYPE_APPLICATION_OVERLAY`), a login screen with `FLAG_SECURE`, and a
+/// block that doesn't parse. Written from AOSP's
+/// `WindowManager.LayoutParams.toString` and `WindowState.dump` at
+/// android-11.0.0_r48 (types and flags named by `ViewDebug`); no API 30
+/// image was reachable to capture it (M7 Task 25's probe).
+pub const DUMPSYS_WINDOW_API30: &str = "WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{9a1c2f1 u0 InputMethod}:
+    mDisplayId=0 stackId=0 mSession=Session{4b8e0a3 1234:u0a10120} mClient=android.os.BinderProxy@6f0e1d8
+    mOwnerUid=10120 mShowForAllUsers=false package=com.android.inputmethod.latin appop=NONE
+    mAttrs={(0,0)(fillxwrap) gr=BOTTOM CENTER_VERTICAL sim={adjust=pan} ty=INPUT_METHOD fmt=TRANSPARENT wanim=0x1030056
+      fl=NOT_FOCUSABLE LAYOUT_IN_SCREEN SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=WILL_NOT_REPLACE_ON_RELAUNCH
+      fitTypes=STATUS_BARS NAVIGATION_BARS
+      fitSides=LEFT RIGHT BOTTOM}
+    Requested w=1080 h=1132 mLayoutSeq=58
+    mHasSurface=false isReadyForDisplay()=false mWindowRemovalAllowed=false
+  Window #1 Window{3e5d7a2 u0 com.example.overlay}:
+    mDisplayId=0 stackId=0 mSession=Session{77d1a20 4021:u0a10150} mClient=android.os.BinderProxy@1c2b3a4
+    mOwnerUid=10150 mShowForAllUsers=false package=com.example.overlay appop=SYSTEM_ALERT_WINDOW
+    mAttrs={(0,0)(wrapxwrap) gr=TOP START CENTER sim={adjust=pan} ty=APPLICATION_OVERLAY fmt=TRANSLUCENT
+      fl=NOT_FOCUSABLE LAYOUT_NO_LIMITS HARDWARE_ACCELERATED}
+    Requested w=400 h=200 mLayoutSeq=60
+  Window #2 Window{b0e14c9 u0 com.example.bank/com.example.bank.LoginActivity}:
+    mDisplayId=0 stackId=12 mSession=Session{a9e0c11 4077:u0a10151} mClient=android.os.BinderProxy@55e6f70
+    mOwnerUid=10151 mShowForAllUsers=false package=com.example.bank appop=NONE
+    mAttrs={(0,0)(fillxfill) sim={adjust=resize forwardNavigation} ty=BASE_APPLICATION wanim=0x10302fe
+      fl=LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SECURE SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=FORCE_DRAW_STATUS_BAR_BACKGROUND
+      fitTypes=STATUS_BARS NAVIGATION_BARS
+      fitSides=LEFT TOP RIGHT BOTTOM}
+    Requested w=1080 h=2400 mLayoutSeq=61
+  Window #3 Window{c4d2e10 u0 Something}:
+    this block was cut and has no fields
+  mGlobalConfiguration={1.0 ?mcc?mnc [en_US] ldltr sw411dp w411dp h842dp 420dpi nrml long port finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2400)} s.6}
+  mHasPermanentDpad=false
+  mTopFocusedDisplayId=0
+  mCurrentFocus=Window{b0e14c9 u0 com.example.bank/com.example.bank.LoginActivity}
+";
+
+/// What `dumpsys window windows` prints on an Android 14 (API 34) image,
+/// cut to three windows: the status bar, a secure app window and an overlay
+/// named by its full type. Written from AOSP's `LayoutParams.toString` at
+/// android-14.0.0_r1 (no API 34 image was reachable; see
+/// [`DUMPSYS_WINDOW_API30`]).
+pub const DUMPSYS_WINDOW_API34: &str = "WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{e1f2a3b u0 StatusBar}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{3c4d5e6 1488:u0a10104} mClient=android.os.BinderProxy@8a9b0c1
+    mOwnerUid=10104 showForAllUsers=true package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillx136) gr=TOP CENTER_VERTICAL sim={adjust=pan} layoutInDisplayCutoutMode=always ty=STATUS_BAR fmt=TRANSLUCENT
+      fl=NOT_FOCUSABLE SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=COLOR_SPACE_AGNOSTIC USE_BLAST FIT_INSETS_CONTROLLED
+      bhv=DEFAULT
+      fitTypes=0
+      frameRateBoostOnTouch=true}
+    Requested w=1080 h=136 mLayoutSeq=113
+  Window #1 Window{5d6e7f8 u0 com.example.notes/com.example.notes.VaultActivity}:
+    mDisplayId=0 rootTaskId=27 mSession=Session{9f0a1b2 6120:u0a10188} mClient=android.os.BinderProxy@2c3d4e5
+    mOwnerUid=10188 showForAllUsers=false package=com.example.notes appop=NONE
+    mAttrs={(0,0)(fillxfill) sim={adjust=resize forwardNavigation} ty=BASE_APPLICATION fmt=TRANSPARENT wanim=0x10302fe
+      fl=LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SECURE SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=USE_BLAST FIT_INSETS_CONTROLLED
+      bhv=DEFAULT
+      fitTypes=STATUS_BARS NAVIGATION_BARS CAPTION_BAR
+      frameRateBoostOnTouch=true}
+    Requested w=1080 h=2400 mLayoutSeq=118
+  Window #2 Window{0a1b2c3 u0 com.example.bubble}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{6e7f8a9 6311:u0a10190} mClient=android.os.BinderProxy@4f5a6b7
+    mOwnerUid=10190 showForAllUsers=false package=com.example.bubble appop=SYSTEM_ALERT_WINDOW
+    mAttrs={(0,240)(180x180) gr=TOP START sim={adjust=pan} ty=TYPE_APPLICATION_OVERLAY fmt=TRANSLUCENT
+      fl=NOT_FOCUSABLE LAYOUT_NO_LIMITS HARDWARE_ACCELERATED
+      pfl=USE_BLAST
+      bhv=DEFAULT
+      fitTypes=STATUS_BARS NAVIGATION_BARS CAPTION_BAR}
+    Requested w=180 h=180 mLayoutSeq=119
+  mGlobalConfiguration={1.0 ?mcc0mnc [en_US] ldltr sw411dp w411dp h890dp 420dpi nrml long port finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2400)} s.12}
+  mHasPermanentDpad=false
+";
+
+/// What `dumpsys window windows` prints on an Android 16 (API 36) image,
+/// cut to three windows: a wallpaper with flags 0 (no `fl=` line), a secure
+/// window and the navigation bar. Written from AOSP's `LayoutParams.toString`
+/// at android-16.0.0_r1 (no API 36 image was reachable; see
+/// [`DUMPSYS_WINDOW_API30`]).
+pub const DUMPSYS_WINDOW_API36: &str = "WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{7a8b9c0 u0 com.android.systemui.wallpapers.ImageWallpaper}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{1d2e3f4 1502:u0a10104} mClient=android.os.BinderProxy@0b1c2d3
+    mOwnerUid=10104 showForAllUsers=true package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(2520x2520) gr=TOP START CENTER sim={adjust=pan} ty=WALLPAPER fmt=RGBX_8888 wanim=0x10302f9
+      pfl=USE_BLAST}
+    Requested w=2520 h=2520 mLayoutSeq=31
+    mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+  Window #1 Window{4e5f6a7 u0 com.example.wallet/com.example.wallet.PinActivity}:
+    mDisplayId=0 rootTaskId=41 mSession=Session{8b9c0d1 7344:u0a10211} mClient=android.os.BinderProxy@3e4f5a6
+    mOwnerUid=10211 showForAllUsers=false package=com.example.wallet appop=NONE
+    mAttrs={(0,0)(fillxfill) sim={adjust=resize forwardNavigation} layoutInDisplayCutoutMode=always ty=BASE_APPLICATION fmt=TRANSPARENT wanim=0x10302fe
+      fl=LAYOUT_IN_SCREEN LAYOUT_INSET_DECOR SECURE SPLIT_TOUCH HARDWARE_ACCELERATED DRAWS_SYSTEM_BAR_BACKGROUNDS
+      pfl=USE_BLAST FIT_INSETS_CONTROLLED EDGE_TO_EDGE_ENFORCED
+      bhv=DEFAULT
+      fitTypes=STATUS_BARS NAVIGATION_BARS CAPTION_BAR
+      frameRateBoostOnTouch=true
+      dvrrWindowFrameRateHint=true}
+    Requested w=1080 h=2400 mLayoutSeq=36
+    mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+  Window #2 Window{2b3c4d5 u0 NavigationBar0}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{1d2e3f4 1502:u0a10104} mClient=android.os.BinderProxy@6a7b8c9
+    mOwnerUid=10104 showForAllUsers=true package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillx63) gr=BOTTOM CENTER_VERTICAL sim={adjust=pan} ty=NAVIGATION_BAR fmt=TRANSLUCENT
+      fl=NOT_FOCUSABLE NOT_TOUCH_MODAL TOUCHABLE_WHEN_WAKING WATCH_OUTSIDE_TOUCH SPLIT_TOUCH HARDWARE_ACCELERATED FLAG_SLIPPERY
+      pfl=COLOR_SPACE_AGNOSTIC USE_BLAST FIT_INSETS_CONTROLLED
+      bhv=DEFAULT
+      fitTypes=0}
+    Requested w=1080 h=63 mLayoutSeq=36
+  mGlobalConfiguration={1.0 ?mcc0mnc [en_US] ldltr sw411dp w411dp h914dp 420dpi nrml long port finger -keyb/v/h -nav/h winConfig={ mBounds=Rect(0, 0 - 1080, 2400)} s.3}
+";
+
+/// `uiautomator dump`'s file for a login screen (its shape from Android 11
+/// to 16), as our dump script prints it (the XML only): a title, a user
+/// name field, a password field holding a typed password, and a disabled
+/// Sign in button.
+pub const UIAUTOMATOR_DUMP_LOGIN: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.bank" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,2400]"><node index="0" text="Sign in &amp; pay" resource-id="com.example.bank:id/title" class="android.widget.TextView" package="com.example.bank" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[64,300][1016,420]" /><node index="1" text="alice" resource-id="com.example.bank:id/user" class="android.widget.EditText" package="com.example.bank" content-desc="User name" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="true" password="false" selected="false" bounds="[64,500][1016,640]" /><node index="2" text="hunter2-s3cret" resource-id="com.example.bank:id/password" class="android.widget.EditText" package="com.example.bank" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="true" scrollable="false" long-clickable="true" password="true" selected="false" bounds="[64,680][1016,820]" /><node index="3" text="Sign in" resource-id="com.example.bank:id/go" class="android.widget.Button" package="com.example.bank" content-desc="" checkable="false" checked="false" clickable="true" enabled="false" focusable="true" focused="false" scrollable="true" long-clickable="false" password="false" selected="false" bounds="[64,900][1016,1040]" /></node></hierarchy>"#;
+
+/// What our dump script prints when `uiautomator` couldn't dump (the
+/// screen kept changing).
+pub const UIAUTOMATOR_FAIL_IDLE: &str = "aemu-ui-fail:ERROR: could not get idle state.\n";
+
 /// The lines a fake adb logged (empty if it never ran).
 pub fn argv(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)

@@ -1156,6 +1156,7 @@ impl Tools {
             ToolUpdate::AppLinks { package, result } => {
                 self.apps.app_links_update(&package, &result);
             }
+            ToolUpdate::Screen(result) => self.device.screen.answer(result),
             ToolUpdate::FileReadFailed { path, error } => {
                 self.files.viewer_failed(&path, &error.title);
                 self.set_notice(Message::error(error));

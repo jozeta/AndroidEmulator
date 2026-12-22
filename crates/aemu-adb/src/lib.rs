@@ -14,6 +14,7 @@ mod procdetail;
 mod procprops;
 mod pty;
 mod stream;
+mod uidump;
 pub use appinfo::*;
 pub use applinks::{
     AppLinkState, FIRST_VERIFIER_CODE, MAX_APP_LINK_DOMAINS, MAX_APP_LINK_LINE, MAX_APP_LINK_LINES,
@@ -34,6 +35,10 @@ pub use procdetail::*;
 pub use procprops::*;
 pub use pty::{MAX_COLS, MAX_ROWS, MAX_WRITE, PtySession, WriteStatus, wait_for_reapers};
 pub use stream::*;
+pub use uidump::{
+    DUMPSYS_WINDOWS_ARGV, MAX_DUMPSYS_BYTES, MAX_WINDOW_LINE, MAX_WINDOWS, UI_DUMP_SH,
+    UI_FAIL_MARKER, WindowFacts, dump_result, parse_windows, ui_dump_argv,
+};
 
 use std::ffi::OsString;
 use std::path::PathBuf;

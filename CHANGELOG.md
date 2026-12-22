@@ -4,6 +4,18 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Inspect any app's screen.** The Device tab's **Screen** group has **Inspect screen**, which
+  reads the UI hierarchy on the screen now (`uiautomator dump`, as the shell user; on Research
+  devices through `su 2000`, never as root) and lists it as a tree: each node's class, text,
+  description, id and flags (clickable, password, scrollable, focused, disabled). Selecting a node
+  outlines it on the device screen, in either orientation; nothing is tapped or typed. **Copy
+  node** copies its details as shown. Each window is listed with its package and whether it is
+  **Secure (FLAG_SECURE)**, and overlays are labelled **Overlay (tapjacking relevant)**; what the
+  device didn't say shows as Unknown. Password fields and text that looks like a secret stay
+  hidden until **Show secret text** (this window only, never saved). A failure such as "could not
+  get idle state" is shown as the device returned it. Dumps are capped (8 MiB, 20 000 nodes, 128
+  levels, 8 KiB per value), the dump file is removed in the same command, and a leftover one goes
+  at the device's next sweep.
 - **Rename, comment and bookmark code in the workbench.** In the Code tab, **Rename…** (beside a
   class or method, or on a name's right-click menu) gives a class, method or field your own name;
   **Comment…** adds a `// note:` line to a class, method or instruction; **Bookmark…** keeps a

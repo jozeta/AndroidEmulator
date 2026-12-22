@@ -8,7 +8,10 @@
 
 use std::time::Duration;
 
-use aemu_adb::{Adb, get_app_links_argv, has_app_links_header, parse_app_links, parse_threadtime};
+use aemu_adb::{
+    Adb, DUMPSYS_WINDOWS_ARGV, dump_result, get_app_links_argv, has_app_links_header,
+    parse_app_links, parse_threadtime, parse_windows, shell_user_prefix, ui_dump_argv,
+};
 
 /// The adb binary, port and serial to use, or which variable is missing.
 fn settings() -> Result<(String, u16, String), &'static str> {
@@ -171,4 +174,50 @@ async fn live_app_links_state() {
         assert!(!domain.is_empty());
         assert!(!state.explain().is_empty());
     }
+}
+
+/// The UI dump (spec D14.1, L14): the dump script with the command line the
+/// core sends prints the screen's XML (or `uiautomator`'s failure after the
+/// marker), leaves no file behind, and `dumpsys window windows` lists
+/// window blocks. On a Research device the core adds the `su 2000` guard;
+/// set `AEMU_LIVE_UI_SHELL_USER=1` to send it here too.
+#[tokio::test]
+#[ignore = "needs a running device; see the module docs"]
+async fn live_ui_dump() {
+    let (bin, port, serial) = match settings() {
+        Ok(s) => s,
+        Err(name) => {
+            eprintln!("live_ui_dump skipped: set {name}");
+            return;
+        }
+    };
+    let adb = Adb::new(bin.into(), port, Vec::new());
+    let mut argv: Vec<String> = if std::env::var_os("AEMU_LIVE_UI_SHELL_USER").is_some() {
+        shell_user_prefix()
+    } else {
+        Vec::new()
+    };
+    let hex = "00000000000000a5";
+    argv.extend(ui_dump_argv(hex).expect("hex"));
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let out = adb
+        .exec_out_bytes(&serial, &words, 8 << 20, Duration::from_secs(30))
+        .await
+        .expect("exec-out");
+    let text = String::from_utf8_lossy(&out.bytes);
+    match dump_result(&text) {
+        Ok(xml) => assert!(xml.trim_start().starts_with("<?xml"), "{xml:?}"),
+        Err(why) => eprintln!("uiautomator failed (shown as returned): {why}"),
+    }
+    let file = format!("/data/local/tmp/aemu-ui-{hex}.xml");
+    let left = adb
+        .shell(
+            &serial,
+            &["sh", "-c", "[ -e \"$1\" ] && echo left", "sh", &file],
+        )
+        .await
+        .unwrap_or_default();
+    assert!(!left.contains("left"), "the dump file was left behind");
+    let windows = run(&adb, &serial, &DUMPSYS_WINDOWS_ARGV).await;
+    assert!(!parse_windows(&windows).is_empty(), "no window blocks read");
 }

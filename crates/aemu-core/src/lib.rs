@@ -64,6 +64,7 @@ mod traces;
 mod transform;
 mod ui_state;
 mod uidmap;
+mod uitree;
 mod view;
 mod workbench;
 mod workspace;
@@ -75,6 +76,7 @@ pub use aemu_adb::{
 pub use aemu_adb::{
     LINE_LIMIT, LogBufferKind, escape_invisible, is_invisible_format, sanitize_line, sanitize_text,
 };
+pub use aemu_adb::{MAX_DUMPSYS_BYTES, WindowFacts};
 pub use aemu_apk::{
     ANNOTATE_WORK, MAX_MAPPING_BYTES, MAX_MAPPING_ENTRIES, MAX_MAPPING_KEPT_BYTES,
     MAX_MAPPING_LINE, MAX_MAPPING_LINES, MAX_RENAME_CHARS, NOTE_LEAD, RENAMES_STOPPED,
@@ -113,7 +115,7 @@ pub use aemu_certs::{
 };
 /// The typed console values of the network controls (F7).
 pub use aemu_emulator::{DelayPreset, GsmState, NetDelay, NetSpeed, SpeedPreset};
-pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
+pub use aemu_emulator::{Frame, KeyPress, Orientation, RunState, map_view_to_device};
 /// Where a line of a custom script's output came from (from `aemu-frida`).
 pub use aemu_frida::OutputKind;
 /// Frida's device side as the UI sees it (from `aemu-frida`).
@@ -383,6 +385,12 @@ pub use ui_state::{
     UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
+pub use uitree::{
+    DUMPSYS_TIMEOUT, INSPECT_NOTE, MAX_UI_ATTR, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_XML,
+    NOT_SECURE_LABEL, NOTHING_BACK, NOTHING_BACK_SU, OVERLAY_LABEL, OVERLAY_UNKNOWN,
+    PASSWORD_HIDDEN, SECURE_LABEL, SECURE_UNKNOWN, TOO_DEEP, TOO_LARGE_XML, TOO_MANY_NODES,
+    UI_DUMP_TIMEOUT, UNKNOWN_PACKAGE, UiNode, UiTreeError, map_bounds, parse_ui_tree, window_label,
+};
 pub use view::*;
 pub use workbench::{
     ARM32_REFUSED, AnnotationSummary, Arch, BUILD_LIMIT as WORKBENCH_BUILD_LIMIT, Bookmark,
