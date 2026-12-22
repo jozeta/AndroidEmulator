@@ -1,0 +1,600 @@
+//! Inspection runs (M7 §9): short runs that list classes, search memory or
+//! read the keystore, and the long Watch and DEX dump runs. Each is one of
+//! our own scripts, packed with a run nonce and its settings, sending
+//! one-way events that [`parse_inspect_line`] reads.
+//!
+//! - [`inspect_bundle`] packs a kind's module with the run's nonce (first,
+//!   so every event carries it), the bypass parts the user added, and its
+//!   settings: the config is the module `/inspect/config.js`,
+//!   `export default JSON.parse("<the JSON text>");`, data and never code.
+//! - [`parse_inspect_line`] takes an event only with the run's nonce: an
+//!   event-shaped line without it is console text, whatever printed it.
+//!   Payloads stay JSON values (the core's per-kind handler reads them);
+//!   their text is the app's, so it is never logged, and [`InspectLine`]'s
+//!   `Debug` shows lengths only.
+
+use crate::bundle::{
+    ALIASES, BypassPart, INSPECT_PENDING, INSPECT_RUNTIME, JsAsset, pack_sources, part_assets,
+    with_runtime,
+};
+use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
+use crate::script::{MAX_BUNDLE_BYTES, RunNonce, ScriptError, js_string};
+use crate::text::{plain_bytes, plain_chars};
+use serde_json::{Map, Value};
+
+/// Longest config text an inspection takes, in bytes.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Most names in each list of a bypass part's report.
+const LIST_MAX: usize = 64;
+/// Longest name of a hook, in chars.
+const NAME_MAX_CHARS: usize = 200;
+/// Longest host name, in chars (DNS limit).
+const HOST_MAX_CHARS: usize = 253;
+/// Shown for a script error without a description.
+const ERROR_WITHOUT_TEXT: &str = "The script failed";
+
+/// What an inspection run's script does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InspectKind {
+    /// Loaded classes and their methods (short).
+    Classes,
+    /// Calls of chosen methods with their values (long).
+    Watch,
+    /// Code the app loads at runtime (long).
+    DexDump,
+    /// A pattern in the process's memory (short).
+    Memory,
+    /// The app's Android Keystore entries (short).
+    Keystore,
+}
+
+impl InspectKind {
+    /// Every kind.
+    pub const ALL: [InspectKind; 5] = [
+        InspectKind::Classes,
+        InspectKind::Watch,
+        InspectKind::DexDump,
+        InspectKind::Memory,
+        InspectKind::Keystore,
+    ];
+
+    /// The kind's module. Each kind's own script comes with its feature;
+    /// until then it is the module that is done at once.
+    fn module(self) -> JsAsset {
+        match self {
+            InspectKind::Classes
+            | InspectKind::Watch
+            | InspectKind::DexDump
+            | InspectKind::Memory
+            | InspectKind::Keystore => INSPECT_PENDING,
+        }
+    }
+}
+
+/// `config_json` as the module `/inspect/config.js`: the canonical JSON
+/// text of one JSON object, as a JavaScript string literal handed to
+/// `JSON.parse` (so a `__proto__` key is an own property, and nothing of
+/// the text is ever code).
+pub(crate) fn config_module(config_json: &str) -> Result<String, ScriptError> {
+    if config_json.len() > MAX_CONFIG_BYTES {
+        return Err(ScriptError::ConfigTooLarge);
+    }
+    let value: Value = serde_json::from_str(config_json).map_err(|_| ScriptError::BadConfig)?;
+    if !value.is_object() {
+        return Err(ScriptError::BadConfig);
+    }
+    let canonical = serde_json::to_string(&value).map_err(|_| ScriptError::BadConfig)?;
+    Ok(format!(
+        "export default JSON.parse({});\n",
+        js_string(&canonical)
+    ))
+}
+
+/// The generated entry `/inspect/main.js` of `kind` with `parts` (each
+/// once, in [`BypassPart::ALL`] order): the nonce first, then the parts
+/// (they place their hooks and report as in a bypass run), the config and
+/// the kind's module, which runs; then `ready`.
+pub(crate) fn main_module(kind: InspectKind, parts: &[BypassPart]) -> String {
+    let mut main = String::from("import './nonce.js';\n");
+    for p in BypassPart::ALL.into_iter().filter(|p| parts.contains(p)) {
+        main.push_str(&format!("import '..{}';\n", p.asset().path));
+    }
+    main.push_str("import config from './config.js';\n");
+    main.push_str("import { ready } from './runtime.js';\n");
+    let module = kind.module();
+    let file = module.path.rsplit('/').next().unwrap_or_default();
+    main.push_str(&format!("import run from './{file}';\n"));
+    main.push_str("run(config);\nready();\n");
+    main
+}
+
+/// An inspection run of `kind` with the settings `config_json` (one JSON
+/// object, at most [`MAX_CONFIG_BYTES`]), the bypass parts `also` and the
+/// run's `nonce`. The package is at most [`MAX_BUNDLE_BYTES`].
+pub fn inspect_bundle(
+    kind: InspectKind,
+    config_json: &str,
+    also: &[BypassPart],
+    nonce: &RunNonce,
+) -> Result<String, ScriptError> {
+    let config = config_module(config_json)?;
+    let chosen: Vec<BypassPart> = BypassPart::ALL
+        .into_iter()
+        .filter(|p| also.contains(p))
+        .collect();
+    let main = main_module(kind, &chosen);
+    let stamp = format!(
+        "import {{ setNonce }} from '../trace/common.js';\nsetNonce({});\n",
+        js_string(nonce.expose())
+    );
+    let module = kind.module();
+    let mut first = part_assets(&chosen);
+    first.push(INSPECT_RUNTIME);
+    if !first.contains(&module) {
+        first.push(module);
+    }
+    let mut assets = vec![
+        ("/inspect/main.js", main.as_str()),
+        ("/inspect/nonce.js", stamp.as_str()),
+        ("/inspect/config.js", config.as_str()),
+    ];
+    assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
+    let pkg = pack_sources(&assets, &ALIASES);
+    if pkg.len() > MAX_BUNDLE_BYTES {
+        return Err(ScriptError::BundleTooLarge);
+    }
+    Ok(pkg)
+}
+
+/// One line of an inspection run's output. Every text is plain and capped;
+/// a payload is the JSON value the script sent (at most [`MAX_LINE`](crate::MAX_LINE) as a
+/// line), whose strings are the app's and still raw: the core's handler
+/// makes what it keeps plain. `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub enum InspectLine {
+    /// The kind's module started without a throw.
+    Ready,
+    /// A short run's script is complete.
+    Done,
+    /// Events the script dropped over its rate.
+    Dropped(u64),
+    /// One bypass part's hooks (a part added under "Also").
+    Hooks {
+        part: BypassPart,
+        hooked: Vec<String>,
+        missing: Vec<String>,
+    },
+    /// A bypass hook did its work.
+    Hit { what: String, host: Option<String> },
+    /// One result, carrying the run's nonce.
+    Payload(Value),
+    /// A script or Frida error, at most [`ERROR_MAX_BYTES`].
+    Error(String),
+    /// Anything else, a forged event too: at most [`LOG_MAX_BYTES`].
+    Console(String),
+}
+
+impl std::fmt::Debug for InspectLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lens = |v: &[String]| v.iter().map(String::len).collect::<Vec<_>>();
+        match self {
+            InspectLine::Ready => f.write_str("Ready"),
+            InspectLine::Done => f.write_str("Done"),
+            InspectLine::Dropped(n) => f.debug_tuple("Dropped").field(n).finish(),
+            InspectLine::Hooks {
+                part,
+                hooked,
+                missing,
+            } => f
+                .debug_struct("Hooks")
+                .field("part", part)
+                .field("hooked_lens", &lens(hooked))
+                .field("missing_lens", &lens(missing))
+                .finish(),
+            InspectLine::Hit { what, host } => f
+                .debug_struct("Hit")
+                .field("what_len", &what.len())
+                .field("host_len", &host.as_ref().map(String::len))
+                .finish(),
+            InspectLine::Payload(v) => f
+                .debug_struct("Payload")
+                .field("json_len", &v.to_string().len())
+                .finish(),
+            InspectLine::Error(t) => f.debug_struct("Error").field("len", &t.len()).finish(),
+            InspectLine::Console(t) => f.debug_struct("Console").field("len", &t.len()).finish(),
+        }
+    }
+}
+
+/// Our event kinds in an inspection run: each needs the run's nonce.
+const NONCE_KINDS: [&str; 6] = ["ready", "done", "dropped", "hooks", "hit", "payload"];
+
+/// Reads one output line of an inspection run whose events carry `nonce`
+/// (a trailing `\r` or `\n` is ignored). A send whose payload has
+/// `"aemu": 1` and one of our event kinds is ours only with the run's
+/// nonce; without it, or malformed, or longer than [`MAX_LINE`](crate::MAX_LINE), the line
+/// is console text. Never panics.
+pub fn parse_inspect_line(line: &str, nonce: &RunNonce) -> InspectLine {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let console = || InspectLine::Console(plain_bytes(line, LOG_MAX_BYTES));
+    let Some(mut msg) = json_object(line) else {
+        return console();
+    };
+    match msg.get("type").and_then(Value::as_str) {
+        Some("send") => {}
+        Some("error") => {
+            let text = msg
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(ERROR_WITHOUT_TEXT);
+            return InspectLine::Error(plain_bytes(text, ERROR_MAX_BYTES));
+        }
+        _ => return console(),
+    }
+    let Some(Value::Object(mut p)) = msg.remove("payload") else {
+        return console();
+    };
+    if p.get("aemu").and_then(Value::as_u64) != Some(1)
+        || p.get("nonce").and_then(Value::as_str) != Some(nonce.expose())
+    {
+        return console();
+    }
+    let kind = match p.get("kind").and_then(Value::as_str) {
+        Some(k) if NONCE_KINDS.contains(&k) => k.to_owned(),
+        _ => return console(),
+    };
+    event(&kind, &mut p).unwrap_or_else(console)
+}
+
+/// One of our events, read from its payload `p`.
+fn event(kind: &str, p: &mut Map<String, Value>) -> Option<InspectLine> {
+    match kind {
+        "ready" => Some(InspectLine::Ready),
+        "done" => Some(InspectLine::Done),
+        "dropped" => Some(InspectLine::Dropped(p.get("n")?.as_u64()?)),
+        "hooks" => Some(InspectLine::Hooks {
+            part: BypassPart::from_id(p.get("part")?.as_str()?)?,
+            hooked: names(p.get("hooked")?)?,
+            missing: names(p.get("missing")?)?,
+        }),
+        "hit" => Some(InspectLine::Hit {
+            what: plain_chars(p.get("what")?.as_str()?, NAME_MAX_CHARS),
+            host: match p.get("host") {
+                None | Some(Value::Null) => None,
+                Some(h) => Some(plain_chars(h.as_str()?, HOST_MAX_CHARS)),
+            },
+        }),
+        "payload" => p.remove("data").map(InspectLine::Payload),
+        _ => None,
+    }
+}
+
+/// A list of strings, capped in count and length; `None` if it isn't one.
+fn names(v: &Value) -> Option<Vec<String>> {
+    let items = v.as_array()?;
+    let mut out = Vec::with_capacity(items.len().min(LIST_MAX));
+    for item in items {
+        let s = item.as_str()?;
+        if out.len() < LIST_MAX {
+            out.push(plain_chars(s, NAME_MAX_CHARS));
+        }
+    }
+    Some(out)
+}
+
+/// `line` as a JSON object, if it is one within [`MAX_LINE`](crate::MAX_LINE) (the output
+/// module's reader: serde_json's depth limit, lone surrogates as U+FFFD).
+fn json_object(line: &str) -> Option<Map<String, Value>> {
+    crate::output::json_object(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BypassPart, MAX_LINE, RunNonce};
+
+    fn nonce() -> RunNonce {
+        RunNonce::new_random().unwrap()
+    }
+
+    /// One send line with `body` in an `aemu` payload, stamped with `n`.
+    fn sent(n: &RunNonce, body: &str) -> String {
+        format!(
+            r#"{{"type":"send","payload":{{"aemu":1,{body},"nonce":"{}"}}}}"#,
+            n.expose()
+        )
+    }
+
+    #[test]
+    fn forged_payload_without_nonce_is_console() {
+        let n = nonce();
+        let forged = r#"{"type":"send","payload":{"aemu":1,"kind":"payload","data":{"k":1}}}"#;
+        assert!(
+            matches!(parse_inspect_line(forged, &n), InspectLine::Console(ref t) if t == forged),
+            "{:?}",
+            parse_inspect_line(forged, &n)
+        );
+        // Another run's nonce is no better.
+        let other = sent(&nonce(), r#""kind":"payload","data":1"#);
+        assert!(matches!(
+            parse_inspect_line(&other, &n),
+            InspectLine::Console(_)
+        ));
+        for kind in [
+            "ready",
+            "done",
+            "dropped\",\"n\":3,\"x\":\"",
+            "hooks",
+            "hit",
+        ] {
+            let line = format!(r#"{{"type":"send","payload":{{"aemu":1,"kind":"{kind}"}}}}"#);
+            assert!(
+                matches!(parse_inspect_line(&line, &n), InspectLine::Console(_)),
+                "{line}"
+            );
+        }
+        // The run's own events, with its nonce.
+        assert_eq!(
+            parse_inspect_line(&sent(&n, r#""kind":"ready""#), &n),
+            InspectLine::Ready
+        );
+        assert_eq!(
+            parse_inspect_line(&sent(&n, r#""kind":"done""#), &n),
+            InspectLine::Done
+        );
+        assert_eq!(
+            parse_inspect_line(&sent(&n, r#""kind":"dropped","n":7"#), &n),
+            InspectLine::Dropped(7)
+        );
+        assert_eq!(
+            parse_inspect_line(&sent(&n, r#""kind":"payload","data":{"a":[1,"b"]}"#), &n),
+            InspectLine::Payload(serde_json::json!({"a": [1, "b"]}))
+        );
+        assert_eq!(
+            parse_inspect_line(
+                &sent(
+                    &n,
+                    r#""kind":"hooks","part":"root","hooked":["a"],"missing":["b"]"#
+                ),
+                &n
+            ),
+            InspectLine::Hooks {
+                part: BypassPart::Root,
+                hooked: vec!["a".into()],
+                missing: vec!["b".into()],
+            }
+        );
+        assert_eq!(
+            parse_inspect_line(&sent(&n, r#""kind":"hit","what":"root","host":null"#), &n),
+            InspectLine::Hit {
+                what: "root".into(),
+                host: None,
+            }
+        );
+        // A payload without data, or an unknown kind, is not an event.
+        for body in [r#""kind":"payload""#, r#""kind":"trace""#] {
+            assert!(matches!(
+                parse_inspect_line(&sent(&n, body), &n),
+                InspectLine::Console(_)
+            ));
+        }
+        // Errors are Frida's; plain text is console text, made plain.
+        assert_eq!(
+            parse_inspect_line(r#"{"type":"error","description":"boom"}"#, &n),
+            InspectLine::Error("boom".into())
+        );
+        assert_eq!(
+            parse_inspect_line("Failed to attach\u{1b}[31m\r\n", &n),
+            InspectLine::Console("Failed to attach\u{241b}[31m".into())
+        );
+    }
+
+    #[test]
+    fn payload_over_the_line_cap_is_not_parsed() {
+        let n = nonce();
+        let big = "x".repeat(MAX_LINE);
+        let line = sent(&n, &format!(r#""kind":"payload","data":"{big}""#));
+        assert!(line.len() > MAX_LINE);
+        let InspectLine::Console(text) = parse_inspect_line(&line, &n) else {
+            panic!("a line over the cap was parsed")
+        };
+        assert!(text.len() <= crate::LOG_MAX_BYTES);
+    }
+
+    #[test]
+    fn inspect_line_debug_shows_lengths_only() {
+        let n = nonce();
+        let line = sent(
+            &n,
+            r#""kind":"payload","data":{"value":"secret-token","k":["secret-token"]}"#,
+        );
+        let parsed = parse_inspect_line(&line, &n);
+        assert!(matches!(parsed, InspectLine::Payload(_)));
+        let shown = format!("{parsed:?}");
+        assert!(!shown.contains("secret-token"), "{shown}");
+        assert!(shown.contains("Payload"), "{shown}");
+        for l in [
+            InspectLine::Console("secret-token".into()),
+            InspectLine::Error("secret-token".into()),
+            InspectLine::Hit {
+                what: "secret-token".into(),
+                host: Some("secret-token".into()),
+            },
+            InspectLine::Hooks {
+                part: BypassPart::Unpin,
+                hooked: vec!["secret-token".into()],
+                missing: vec![],
+            },
+        ] {
+            let shown = format!("{l:?}");
+            assert!(!shown.contains("secret-token"), "{shown}");
+        }
+        assert_eq!(format!("{:?}", InspectLine::Dropped(3)), "Dropped(3)");
+        assert_eq!(format!("{:?}", InspectLine::Done), "Done");
+    }
+
+    #[test]
+    fn config_is_json_literal_not_code() {
+        let n = nonce();
+        let hostile = r#"{"prefix":"'); Java.perform(() => {}); (' </x>","b":[1,2]}"#;
+        let module = config_module(hostile).unwrap();
+        // One line: JSON.parse of one string literal, never spliced code.
+        assert!(
+            module.starts_with("export default JSON.parse(\""),
+            "{module}"
+        );
+        assert!(module.ends_with("\");\n"), "{module}");
+        assert_eq!(module.lines().count(), 1);
+        assert!(!module.contains('\u{2028}'));
+        let literal = module
+            .strip_prefix("export default JSON.parse(")
+            .and_then(|m| m.strip_suffix(");\n"))
+            .unwrap();
+        // The literal is the canonical JSON text of the config.
+        let text: String = serde_json::from_str(literal).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value,
+            serde_json::from_str::<serde_json::Value>(hostile).unwrap()
+        );
+        // The bundle carries exactly that module.
+        let js = inspect_bundle(InspectKind::Classes, hostile, &[], &n).unwrap();
+        assert!(js.contains("/inspect/config.js"));
+        assert!(js.contains(&module));
+        assert!(js.contains(n.expose()));
+        // Anything but one JSON object is refused.
+        for bad in [
+            "alert(1)",
+            "{\"a\":1} + 1",
+            "[1,2]",
+            "\"text\"",
+            "1",
+            "",
+            "{\"a\":",
+        ] {
+            assert_eq!(
+                inspect_bundle(InspectKind::Classes, bad, &[], &n),
+                Err(ScriptError::BadConfig),
+                "{bad}"
+            );
+        }
+        let huge = format!(r#"{{"a":"{}"}}"#, "x".repeat(MAX_CONFIG_BYTES));
+        assert_eq!(
+            inspect_bundle(InspectKind::Classes, &huge, &[], &n),
+            Err(ScriptError::ConfigTooLarge)
+        );
+    }
+
+    #[test]
+    fn bundle_imports_nonce_first_then_parts_then_the_kind() {
+        let n = nonce();
+        for kind in InspectKind::ALL {
+            let js =
+                inspect_bundle(kind, "{}", &[BypassPart::Root, BypassPart::Unpin], &n).unwrap();
+            assert!(js.starts_with("📦\n"));
+            let main = main_module(kind, &[BypassPart::Unpin, BypassPart::Root]);
+            assert!(js.contains(&main), "{main}");
+            let nonce_at = main.find("import './nonce.js';").unwrap();
+            let unpin_at = main.find("import '../unpin.js';").unwrap();
+            let root_at = main.find("import '../bypass/root.js';").unwrap();
+            let config_at = main.find("import config from './config.js';").unwrap();
+            assert!(nonce_at < unpin_at && unpin_at < root_at && root_at < config_at);
+            assert!(main.contains("ready();"));
+        }
+    }
+
+    #[test]
+    fn inspect_scripts_never_log() {
+        for (name, src) in [
+            ("inspect/runtime.js", crate::bundle::INSPECT_RUNTIME.source),
+            ("inspect/pending.js", crate::bundle::INSPECT_PENDING.source),
+        ] {
+            assert!(!src.contains("console."), "{name}");
+            assert!(!src.contains("eval("), "{name}");
+        }
+        // Payloads go through the capped channel; ready and done don't.
+        let rt = crate::bundle::INSPECT_RUNTIME.source;
+        assert!(rt.contains("sendEvent({ kind: 'payload', data: data });"));
+        assert!(rt.contains("sendReport({ kind: 'done' });"));
+        assert!(rt.contains("sendReport({ kind: 'ready' });"));
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n.max(1) as u64)).unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn parse_inspect_line_mutations_never_panic() {
+        let n = nonce();
+        let seeds = [
+            sent(
+                &n,
+                r#""kind":"payload","data":{"a":[1,"b",{"c":null}],"d":1.5e3}"#,
+            ),
+            sent(&n, r#""kind":"ready""#),
+            sent(&n, r#""kind":"done""#),
+            sent(&n, r#""kind":"dropped","n":12"#),
+            sent(
+                &n,
+                r#""kind":"hooks","part":"unpin","hooked":["a","b"],"missing":[]"#,
+            ),
+            sent(&n, r#""kind":"hit","what":"pin","host":"a.example""#),
+            sent(&n, r#""kind":"payload","data":"𐀀 \ud800""#),
+            r#"{"type":"error","description":"x","stack":"at y"}"#.to_owned(),
+            "plain text".to_owned(),
+        ];
+        const BYTES: &[u8] = b"0x/\\\".,:[]{}abcdnu \xc3\xa9\x00\x1b";
+        let mut rng = Rng(0x5EED_0012_1A5B_EC70);
+        for i in 0..20_000 {
+            let seed = seeds
+                .get(rng.below(seeds.len()))
+                .cloned()
+                .unwrap_or_default();
+            let mut b = seed.into_bytes();
+            match i % 4 {
+                0 => b.truncate(rng.below(b.len() + 1)),
+                1 => {
+                    for _ in 0..=rng.below(4) {
+                        let at = rng.below(b.len());
+                        let with = BYTES.get(rng.below(BYTES.len())).copied().unwrap_or(b'0');
+                        if let Some(byte) = b.get_mut(at) {
+                            *byte = with;
+                        }
+                    }
+                }
+                2 => {
+                    for _ in 0..=rng.below(6) {
+                        let at = rng.below(b.len() + 1);
+                        b.insert(at, u8::try_from(rng.below(256)).unwrap_or(0));
+                    }
+                }
+                _ => {
+                    let mut r = vec![0u8; rng.below(200)];
+                    for byte in &mut r {
+                        *byte = u8::try_from(rng.below(256)).unwrap_or(0);
+                    }
+                    b = r;
+                }
+            }
+            let text = String::from_utf8_lossy(&b);
+            match parse_inspect_line(&text, &n) {
+                InspectLine::Console(t) => assert!(t.len() <= crate::LOG_MAX_BYTES),
+                InspectLine::Error(t) => assert!(t.len() <= crate::ERROR_MAX_BYTES),
+                InspectLine::Payload(v) => assert!(v.to_string().len() <= MAX_LINE),
+                _ => {}
+            }
+        }
+    }
+}

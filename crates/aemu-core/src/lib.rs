@@ -197,11 +197,11 @@ pub use flowquery::{
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
-    FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
-    MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OUTPUT_SAVE_FAILED, OutputFilter, OutputLine,
-    RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView, SAVED_OUTPUT,
-    SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, output_clock, output_kind_word,
-    output_line_text, output_matches, output_text,
+    ConsentFacts, FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
+    Inspect, InspectUpdate, MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OUTPUT_SAVE_FAILED,
+    OutputFilter, OutputLine, RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate,
+    RunView, SAVED_OUTPUT, SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, consent_text,
+    output_clock, output_kind_word, output_line_text, output_matches, output_text,
 };
 pub use geo::{
     DEFAULT_KMH, KMH_RANGE, MAX_ATTR_BYTES, MAX_COORD_TEXT, MAX_INTERVAL, MAX_ROUTE_BYTES,

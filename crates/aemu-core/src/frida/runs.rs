@@ -29,6 +29,7 @@
 //! saved. Its first error before the runner's `ready` ends the run as
 //! "[`SCRIPT_FAILED`]: …", and `aemu-fi` is stopped then.
 
+use super::inspect::{Inspect, InspectMode, InspectUpdate};
 use super::{
     SCRIPT_TIMEOUT, STOP_TIMEOUT, emit_view, ensure_on_device, forget_server, installed, script,
     start_server, stop_logged, supported,
@@ -38,10 +39,10 @@ use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
 use aemu_adb::LineStream;
 use aemu_frida::{
-    BypassPart, DEVICE_ROOT, InjectLine, InjectTarget, OutputKind, Preset, RunId, RunNonce,
-    ScriptEvent, ScriptLine, StopOutcome, TraceEvent, inject_args, inject_refusal,
-    parse_inject_line, parse_run_file, parse_script_line, parse_stop, run_secure_args,
-    run_stop_args, run_unlink_args,
+    BypassPart, DEVICE_ROOT, InjectLine, InjectTarget, InspectLine, OutputKind, Preset, RunId,
+    RunNonce, ScriptEvent, ScriptLine, StopOutcome, TraceEvent, inject_args, inject_refusal,
+    parse_inject_line, parse_inspect_line, parse_run_file, parse_script_line, parse_stop,
+    run_secure_args, run_stop_args, run_unlink_args,
 };
 use aemu_sdk::{FridaTool, UserError};
 use std::collections::VecDeque;
@@ -82,6 +83,8 @@ const REPLACE_WAIT: Duration = Duration::from_secs(5);
 const END_STOPPED: &str = "Stopped";
 const END_APP_CLOSED: &str = "The app closed";
 const END_DEVICE_STOPPED: &str = "The device stopped";
+/// A short run whose script said it was done.
+const END_DONE: &str = "Done";
 /// How the end text of a run that couldn't start begins (the UI shows
 /// such runs in red).
 pub const COULDNT_START: &str = "Frida couldn't start";
@@ -125,16 +128,36 @@ pub enum RunKind {
     /// The user's own script `name`, with these bypass parts packed in
     /// before it ("Also: …"). Never replaced by a bypass of its app.
     Script { name: String, also: Vec<BypassPart> },
+    /// Calls of these methods (overload keys) with their values (D8.3),
+    /// with the bypass parts `also`.
+    Watch {
+        methods: Vec<String>,
+        also: Vec<BypassPart>,
+    },
+    /// Code the app loads at runtime, copied to this computer (D6.1).
+    DexDump { also: Vec<BypassPart> },
+    /// A short inspection (§9): it may run beside the app's long run and
+    /// ends after its script is done.
+    Inspect(Inspect),
 }
 
 impl RunKind {
-    /// The bypass parts the run holds (none for a trace).
+    /// The bypass parts the run holds (none for a trace or an inspection).
     pub fn parts(&self) -> &[BypassPart] {
         match self {
             RunKind::Bypass(parts) => parts,
-            RunKind::Script { also, .. } => also,
-            RunKind::Trace(_) => &[],
+            RunKind::Script { also, .. }
+            | RunKind::Watch { also, .. }
+            | RunKind::DexDump { also } => also,
+            RunKind::Trace(_) | RunKind::Inspect(_) => &[],
         }
+    }
+
+    /// Whether the run is a short one (§9): an Inspect, which may run
+    /// beside the app's long run (Bypass, Trace, Script, Watch or DEX
+    /// dump), at most one per app.
+    pub fn is_short(&self) -> bool {
+        matches!(self, RunKind::Inspect(_))
     }
 
     /// Whether the run bypasses certificate pinning (Unpin, alone or with
@@ -191,6 +214,9 @@ pub enum RunUpdate {
     /// one update per 100 ms (the run keeps the last [`MAX_OUTPUT_LINES`]:
     /// `CoreHandle::run_output`).
     Output(Vec<OutputLine>),
+    /// What a Watch, DEX dump or Inspect run's handler found (counts; the
+    /// values stay in the core's memory-only stores).
+    Inspect(InspectUpdate),
 }
 
 /// One injection run, as the UI shows it.
@@ -279,6 +305,8 @@ enum Outcome {
     Failed(String),
     /// A custom script threw before its runner sent `ready` (decision 5).
     ScriptFailed(String),
+    /// A short run's script sent `done`.
+    Done,
 }
 
 impl Outcome {
@@ -290,6 +318,7 @@ impl Outcome {
             Outcome::Exited => END_APP_CLOSED.to_owned(),
             Outcome::Failed(why) => couldnt_start(why),
             Outcome::ScriptFailed(why) => ended_because(SCRIPT_FAILED, why),
+            Outcome::Done => END_DONE.to_owned(),
         }
     }
 
@@ -298,7 +327,11 @@ impl Outcome {
     fn stops_device(&self) -> bool {
         matches!(
             self,
-            Outcome::User | Outcome::Exited | Outcome::Failed(_) | Outcome::ScriptFailed(_)
+            Outcome::User
+                | Outcome::Exited
+                | Outcome::Failed(_)
+                | Outcome::ScriptFailed(_)
+                | Outcome::Done
         )
     }
 }
@@ -403,6 +436,9 @@ pub(super) fn is_own_run(core: &SharedCore, run: RunId) -> bool {
 /// restarts the app with every part, decision 7). A run of the app that is
 /// still Starting refuses, though, and so does an active Script run: a
 /// script is never replaced silently (decision 6).
+///
+/// An app holds one long run and one short run (an Inspect, §9) at a time;
+/// every active run counts toward [`MAX_RUNS_PER_DEVICE`].
 fn reserve(
     core: &SharedCore,
     device: &str,
@@ -456,12 +492,24 @@ fn reserve(
             format!("At most {MAX_RUNS_PER_DEVICE} runs at a time on one device"),
         ));
     }
-    if active.iter().any(|r| r.view.package == package) {
-        return Err(uerr(
-            "This app already has a Frida run",
-            "Stop that run first.",
-            "",
-        ));
+    let short = kind.is_short();
+    if active
+        .iter()
+        .any(|r| r.view.package == package && r.view.kind.is_short() == short)
+    {
+        return Err(if short {
+            uerr(
+                "An inspection already runs in this app",
+                "Wait for it to end, or stop it first.",
+                "",
+            )
+        } else {
+            uerr(
+                "This app already has a Frida run",
+                "Stop that run first.",
+                "",
+            )
+        });
     }
     let run = new_run_id(core)?;
     if replace {
@@ -557,7 +605,7 @@ pub(crate) fn unpin_started(
     })
 }
 
-fn check_package(package: &str) -> Result<(), UserError> {
+pub(super) fn check_package(package: &str) -> Result<(), UserError> {
     if aemu_adb::valid_package_name(package) {
         Ok(())
     } else {
@@ -696,13 +744,29 @@ pub(crate) async fn trace(
 pub(crate) struct Packed {
     js: String,
     nonce: Option<RunNonce>,
+    /// A Watch, DEX dump or Inspect run's reader (its own nonce inside).
+    inspect: Option<InspectMode>,
 }
 
 impl Packed {
     /// One of our own scripts (a bypass or a trace): read with
     /// `parse_inject_line`.
     fn ours(js: String) -> Packed {
-        Packed { js, nonce: None }
+        Packed {
+            js,
+            nonce: None,
+            inspect: None,
+        }
+    }
+
+    /// An inspection run's script, read with `parse_inspect_line` and the
+    /// nonce in `mode`.
+    pub(super) fn inspect(js: String, mode: InspectMode) -> Packed {
+        Packed {
+            js,
+            nonce: None,
+            inspect: Some(mode),
+        }
     }
 }
 
@@ -771,6 +835,7 @@ pub(crate) async fn run_script(
     let script = Packed {
         js,
         nonce: Some(nonce),
+        inspect: None,
     };
     let kind = RunKind::Script {
         name: req.name,
@@ -796,14 +861,8 @@ pub(crate) async fn run_script(
 /// The pid of `package`'s running process, from `pidof` (exactly one
 /// process of that name; the output is the device's, so it is read
 /// strictly).
-async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserError> {
-    let not_running = || {
-        uerr(
-            "The app isn't running",
-            format!("Open the app first, or {}.", run.other_way()),
-            "",
-        )
-    };
+pub(super) async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserError> {
+    let not_running = || uerr("The app isn't running", run.not_running(), "");
     let out = match t.adb.shell(&t.serial, &["pidof", package]).await {
         Ok(out) => out,
         // `pidof` exits with 1 when no process has the name.
@@ -828,7 +887,7 @@ async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserE
         Ok(pid) if pid > 0 && first.bytes().all(|b| b.is_ascii_digit()) => Ok(pid),
         _ => Err(uerr(
             "The app's process couldn't be found",
-            format!("Try again, or {}.", run.other_way()),
+            run.unreadable(),
             "",
         )),
     }
@@ -836,25 +895,41 @@ async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserE
 
 /// What attaches to a running app, for the next step when it can't.
 #[derive(Clone, Copy)]
-enum AttachFor {
+pub(super) enum AttachFor {
     Trace,
     Script,
+    /// An attach-only inspection: there is no other way.
+    Inspect,
 }
 
 impl AttachFor {
-    /// The other way, as the end of a sentence.
-    fn other_way(self) -> &'static str {
+    /// The next step when the app isn't running.
+    fn not_running(self) -> &'static str {
         match self {
-            AttachFor::Trace => "trace it from its start",
-            AttachFor::Script => "start the script with the app instead",
+            AttachFor::Trace => "Open the app first, or trace it from its start.",
+            AttachFor::Script => "Open the app first, or start the script with the app instead.",
+            AttachFor::Inspect => "Open the app first, then try again.",
         }
     }
 
-    /// The other way, as a sentence.
+    /// The next step when its process can't be read.
+    fn unreadable(self) -> &'static str {
+        match self {
+            AttachFor::Trace => "Try again, or trace it from its start.",
+            AttachFor::Script => "Try again, or start the script with the app instead.",
+            AttachFor::Inspect => "Try again.",
+        }
+    }
+
+    /// The next step when several processes have the app's name.
     fn instead(self) -> &'static str {
         match self {
             AttachFor::Trace => "Trace it from its start instead.",
             AttachFor::Script => "Start the script with the app instead.",
+            AttachFor::Inspect => {
+                "An inspection attaches to one process. Close the app's other processes, then \
+                 try again."
+            }
         }
     }
 }
@@ -875,6 +950,15 @@ async fn spawn_reserved(
     script: Packed,
 ) -> Result<RunId, UserError> {
     let (run, mut stop_rx, generation) = reserved;
+    // The spawn restarts the app: an inspection of it (a short run, which
+    // a long run's reserve allows beside it) ends now.
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        for r in d.runs.iter_mut().filter(|r| {
+            r.active() && r.view.package == package && r.view.run != run && r.view.kind.is_short()
+        }) {
+            r.tell(End::User);
+        }
+    }
     let deadline = Instant::now() + REPLACE_WAIT;
     loop {
         if let Some(o) = aborted(core, device, generation, &mut stop_rx) {
@@ -970,7 +1054,7 @@ async fn start_reserved(
     target: InjectTarget,
     script: Packed,
 ) -> Result<RunId, UserError> {
-    let Packed { js, nonce } = script;
+    let Packed { js, nonce, inspect } = script;
     let prepared = prepare(core, device, run, &target, &js, &mut stop_rx).await;
     drop(js);
     match prepared {
@@ -991,7 +1075,10 @@ async fn start_reserved(
             emit_update(core, device, run, RunUpdate::State(RunState::Running));
             emit_view(core, device).await;
             let (c, d) = (core.clone(), device.to_owned());
-            let pump = Pump::new(nonce);
+            let pump = match inspect {
+                Some(mode) => Pump::inspect(mode),
+                None => Pump::new(nonce),
+            };
             tokio::spawn(
                 async move { run_task(c, d, run, t, stream, stop_rx, restart, pump).await },
             );
@@ -1287,11 +1374,22 @@ struct Pump {
     output: Vec<OutputLine>,
     /// Output lines so far.
     output_lines: u64,
+    /// A Watch, DEX dump or Inspect run's reader: its lines are read with
+    /// `parse_inspect_line` and its nonce, its payloads go to its handler.
+    inspect: Option<InspectMode>,
 }
 
 impl Pump {
+    /// An inspection run's pump.
+    fn inspect(mode: InspectMode) -> Pump {
+        let mut pump = Pump::new(None);
+        pump.inspect = Some(mode);
+        pump
+    }
+
     fn new(nonce: Option<RunNonce>) -> Pump {
         Pump {
+            inspect: None,
             nonce,
             output: Vec::new(),
             output_lines: 0,
@@ -1340,7 +1438,9 @@ impl Pump {
         // A custom script run admits only its output lines (in
         // `script_line`, after the parse): our own events and an error
         // before `ready` always pass the host's cap.
-        if self.nonce.is_none() && !self.admit(Instant::now()) {
+        // So does an inspection run (in `inspect_line`): its `ready`,
+        // `done` and first error always pass.
+        if self.nonce.is_none() && self.inspect.is_none() && !self.admit(Instant::now()) {
             return None;
         }
         if !self.seen_event
@@ -1365,6 +1465,10 @@ impl Pump {
         if let Some(nonce) = &self.nonce {
             let parsed = parse_script_line(line, nonce);
             return self.script_line(core, device, run, line, parsed);
+        }
+        if let Some(mode) = &self.inspect {
+            let parsed = parse_inspect_line(line, &mode.nonce);
+            return self.inspect_line(core, device, run, parsed);
         }
         match parse_inject_line(line) {
             InjectLine::Event(event) => {
@@ -1450,6 +1554,74 @@ impl Pump {
                     self.last_log = Some(cut_bytes(&text, aemu_frida::ERROR_MAX_BYTES).to_owned());
                 }
                 self.output(kind, text);
+            }
+        }
+        None
+    }
+
+    /// One line of a Watch, DEX dump or Inspect run: payloads go to the
+    /// kind's handler (never logged), the bypass parts' reports and hits
+    /// as in a bypass run. A short run ends after its `done`; an error
+    /// before the script sent anything means Frida couldn't start it.
+    /// Payloads, later errors and console text count toward the host's
+    /// cap; our other events don't.
+    fn inspect_line(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+        parsed: InspectLine,
+    ) -> Option<Outcome> {
+        match parsed {
+            InspectLine::Ready => self.seen_event = true,
+            InspectLine::Done => {
+                self.seen_event = true;
+                if self.inspect.as_ref().is_some_and(|m| m.short) {
+                    return Some(Outcome::Done);
+                }
+            }
+            InspectLine::Dropped(n) => {
+                self.seen_event = true;
+                self.drop_some(n);
+            }
+            InspectLine::Hooks {
+                part,
+                hooked,
+                missing,
+            } => {
+                self.seen_event = true;
+                self.event(
+                    core,
+                    device,
+                    run,
+                    ScriptEvent::HooksReady {
+                        part,
+                        hooked,
+                        missing,
+                    },
+                );
+            }
+            InspectLine::Hit { what, host } => {
+                self.seen_event = true;
+                self.event(core, device, run, ScriptEvent::Hit { what, host });
+            }
+            InspectLine::Error(text) if !self.seen_event => return Some(Outcome::Failed(text)),
+            _ if !self.admit(Instant::now()) => {}
+            InspectLine::Payload(value) => {
+                self.seen_event = true;
+                self.events = self.events.saturating_add(1);
+                self.dirty = true;
+                if let Some(update) = self.inspect.as_mut().and_then(|m| m.on_payload(value)) {
+                    emit_update(core, device, run, RunUpdate::Inspect(update));
+                }
+            }
+            InspectLine::Error(text) => self.script_error(core, device, run, &text),
+            // frida-inject's own text says why a run that never sent
+            // anything couldn't start; later text is not shown.
+            InspectLine::Console(text) => {
+                if !self.seen_event && !text.trim().is_empty() {
+                    self.last_log = Some(cut_bytes(&text, aemu_frida::ERROR_MAX_BYTES).to_owned());
+                }
             }
         }
         None
@@ -2069,5 +2241,181 @@ mod tests {
             unpin_started(&core, DEV, "com.example.both").map(|(_, t)| t),
             Some(at)
         );
+    }
+
+    fn watch() -> RunKind {
+        RunKind::Watch {
+            methods: vec![],
+            also: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn inspect_runs_beside_a_long_run_but_one_per_app() {
+        let (_d, core) = core();
+        let _w = add_run(&core, PKG, watch());
+        assert!(reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Classes), false).is_ok());
+        let Err(e) = reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Keystore), false) else {
+            panic!("a second inspection of one app was reserved")
+        };
+        assert_eq!(e.title, "An inspection already runs in this app");
+        // Another app's inspection is not refused.
+        assert!(
+            reserve(
+                &core,
+                DEV,
+                "com.example.other",
+                RunKind::Inspect(Inspect::Memory),
+                false
+            )
+            .is_ok()
+        );
+        assert!(RunKind::Inspect(Inspect::Classes).is_short());
+        for long in [
+            watch(),
+            RunKind::DexDump { also: vec![] },
+            RunKind::Trace(vec![Preset::Crypto]),
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+            RunKind::Script {
+                name: "p".into(),
+                also: vec![],
+            },
+        ] {
+            assert!(!long.is_short(), "{long:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn long_runs_keep_one_per_app() {
+        let (_d, core) = core();
+        let _w = add_run(&core, PKG, watch());
+        for kind in [
+            RunKind::DexDump { also: vec![] },
+            watch(),
+            RunKind::Trace(vec![Preset::Crypto]),
+            RunKind::Script {
+                name: "p".into(),
+                also: vec![],
+            },
+        ] {
+            let Err(e) = reserve(&core, DEV, PKG, kind.clone(), false) else {
+                panic!("{kind:?} was reserved beside a watch run")
+            };
+            assert_eq!(e.title, "This app already has a Frida run");
+        }
+        // An inspection alone doesn't hold the app's long slot.
+        let (_d2, core) = self::core();
+        let _i = add_run(&core, PKG, RunKind::Inspect(Inspect::Classes));
+        assert!(reserve(&core, DEV, PKG, RunKind::DexDump { also: vec![] }, false).is_ok());
+        // Watch and DEX dump runs hold their "also" parts.
+        let w = RunKind::Watch {
+            methods: vec!["a".into()],
+            also: vec![BypassPart::Unpin],
+        };
+        assert_eq!(w.parts(), [BypassPart::Unpin]);
+        assert!(w.unpins());
+        assert_eq!(
+            RunKind::DexDump {
+                also: vec![BypassPart::Root]
+            }
+            .parts(),
+            [BypassPart::Root]
+        );
+        assert!(RunKind::Inspect(Inspect::Memory).parts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fifth_run_on_device_refused() {
+        let (_d, core) = core();
+        let _a = add_run(&core, "com.a", watch());
+        let _b = add_run(&core, "com.a", RunKind::Inspect(Inspect::Classes));
+        let _c = add_run(&core, "com.c", RunKind::Trace(vec![Preset::Crypto]));
+        let _e = add_run(&core, "com.e", RunKind::Inspect(Inspect::Memory));
+        for kind in [
+            RunKind::Inspect(Inspect::Keystore),
+            RunKind::DexDump { also: vec![] },
+            RunKind::Bypass(vec![BypassPart::Unpin]),
+        ] {
+            let replace = matches!(kind, RunKind::Bypass(_));
+            let Err(e) = reserve(&core, DEV, "com.f", kind.clone(), replace) else {
+                panic!("a fifth run ({kind:?}) was reserved")
+            };
+            assert_eq!(e.title, "Too many Frida runs");
+        }
+    }
+
+    /// An inspection run's pump with its nonce.
+    fn inspect_pump(kind: RunKind) -> (Pump, RunNonce) {
+        let nonce = RunNonce::new_random().unwrap();
+        let mode = InspectMode::for_run(&kind, nonce.clone()).unwrap();
+        (Pump::inspect(mode), nonce)
+    }
+
+    #[tokio::test]
+    async fn short_run_ends_after_done() {
+        let (_dir, core) = core();
+        let _rx = add_run(&core, PKG, RunKind::Inspect(Inspect::Classes));
+        let run = core.frida.devices().get(DEV).unwrap().runs[0].view.run;
+        let (mut pump, nonce) = inspect_pump(RunKind::Inspect(Inspect::Classes));
+        assert!(
+            pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"ready""#))
+                .is_none()
+        );
+        assert!(pump.seen_event);
+        let payload = ours(&nonce, r#""kind":"payload","data":{"c":"a.B"}"#);
+        assert!(pump.line(&core, DEV, run, &payload).is_none());
+        assert_eq!(pump.events, 1);
+        // A forged done (no nonce) is console text and ends nothing.
+        let forged = r#"{"type":"send","payload":{"aemu":1,"kind":"done"}}"#;
+        assert!(pump.line(&core, DEV, run, forged).is_none());
+        let ended = pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#));
+        assert!(
+            matches!(ended, Some(Outcome::Done)),
+            "done didn't end the run"
+        );
+        assert_eq!(Outcome::Done.text(), "Done");
+        assert!(Outcome::Done.stops_device());
+        // A long run's done ends nothing.
+        let (mut pump, nonce) = inspect_pump(watch());
+        assert!(
+            pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#))
+                .is_none()
+        );
+        // An error before the script sent anything: Frida couldn't start it.
+        let (mut pump, _) = inspect_pump(RunKind::Inspect(Inspect::Memory));
+        let ended = pump.line(
+            &core,
+            DEV,
+            run,
+            r#"{"type":"error","description":"unable to attach"}"#,
+        );
+        assert!(matches!(&ended, Some(Outcome::Failed(t)) if t == "unable to attach"));
+        // Only inspection kinds get a mode.
+        let n = RunNonce::new_random().unwrap();
+        assert!(InspectMode::for_run(&RunKind::Trace(vec![Preset::Crypto]), n.clone()).is_none());
+        assert!(InspectMode::for_run(&RunKind::DexDump { also: vec![] }, n).is_some());
+    }
+
+    #[tokio::test]
+    async fn host_lines_per_second_still_applies() {
+        let (_dir, core) = core();
+        let _rx = add_run(&core, PKG, RunKind::Inspect(Inspect::Memory));
+        let run = core.frida.devices().get(DEV).unwrap().runs[0].view.run;
+        let (mut pump, nonce) = inspect_pump(RunKind::Inspect(Inspect::Memory));
+        let cap = u64::from(HOST_LINES_PER_SECOND);
+        let payload = ours(&nonce, r#""kind":"payload","data":{"hit":1}"#);
+        for _ in 0..cap {
+            assert!(pump.line(&core, DEV, run, &payload).is_none());
+        }
+        assert_eq!((pump.events, pump.dropped), (cap, 0));
+        assert!(pump.line(&core, DEV, run, &payload).is_none());
+        assert!(pump.line(&core, DEV, run, "console text").is_none());
+        assert_eq!((pump.events, pump.dropped), (cap, 2));
+        // The script's own drop count adds up, and done still ends the run
+        // in the full second.
+        pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"dropped","n":5"#));
+        assert_eq!(pump.dropped, 7);
+        let ended = pump.line(&core, DEV, run, &ours(&nonce, r#""kind":"done""#));
+        assert!(matches!(ended, Some(Outcome::Done)));
     }
 }

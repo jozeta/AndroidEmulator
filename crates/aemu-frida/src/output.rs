@@ -270,7 +270,7 @@ fn stamp(payload: &Value, nonce: &RunNonce) -> Stamp {
 
 /// `line` as a JSON object, if it is one within [`MAX_LINE`] (a lone
 /// surrogate escape read as U+FFFD).
-fn json_object(line: &str) -> Option<Map<String, Value>> {
+pub(crate) fn json_object(line: &str) -> Option<Map<String, Value>> {
     if line.len() > MAX_LINE || !line.starts_with('{') {
         return None;
     }

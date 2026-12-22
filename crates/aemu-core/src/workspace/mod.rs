@@ -647,7 +647,12 @@ fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
     let kept = |kind: &crate::RunKind| match kind {
         crate::RunKind::Bypass(_) => kind.unpins(),
         crate::RunKind::Trace(presets) => presets.iter().any(|p| saved(&p)),
-        crate::RunKind::Script { .. } => false,
+        // M7 pre-flight #2: workspaces don't hold the new runs (a Watch or
+        // DEX dump's Unpin under "Also" neither), as they don't hold scripts.
+        crate::RunKind::Script { .. }
+        | crate::RunKind::Watch { .. }
+        | crate::RunKind::DexDump { .. }
+        | crate::RunKind::Inspect(_) => false,
     };
     let runs: Vec<&(String, crate::RunKind)> = runs.iter().filter(|(_, k)| kept(k)).collect();
     let mut recent: Vec<&str> = Vec::new();
@@ -687,7 +692,10 @@ fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
                     }
                 }
             }
-            crate::RunKind::Script { .. } => {}
+            crate::RunKind::Script { .. }
+            | crate::RunKind::Watch { .. }
+            | crate::RunKind::DexDump { .. }
+            | crate::RunKind::Inspect(_) => {}
         }
     }
     for entry in &mut plan {
@@ -1055,6 +1063,38 @@ mod tests {
         let plan = frida_plan(&runs);
         assert_eq!(plan.len(), MAX_FRIDA_PLAN);
         assert!(plan.iter().all(|e| e.package != "com.jni"));
+    }
+
+    #[test]
+    fn new_run_kinds_add_nothing_to_frida_plan() {
+        // Pre-flight #2: Watch, DEX dump and Inspect runs keep nothing, as
+        // a Script run does, even with Unpin under "Also".
+        let unpin = vec![BypassPart::Unpin];
+        let runs: Vec<(String, RunKind)> = vec![
+            (
+                "com.a".into(),
+                RunKind::Watch {
+                    methods: vec!["Lcom/a/B;->c()V".into()],
+                    also: unpin.clone(),
+                },
+            ),
+            ("com.b".into(), RunKind::DexDump { also: unpin }),
+            ("com.c".into(), RunKind::Inspect(crate::Inspect::Classes)),
+            ("com.d".into(), RunKind::Inspect(crate::Inspect::Memory)),
+            ("com.e".into(), RunKind::Inspect(crate::Inspect::Keystore)),
+        ];
+        assert!(frida_plan(&runs).is_empty());
+        // Beside a kept run they add nothing to its entry either.
+        let mut with = runs.clone();
+        with.push(("com.a".into(), RunKind::Trace(vec![Preset::Crypto])));
+        assert_eq!(
+            frida_plan(&with),
+            vec![FridaPlanEntry {
+                package: "com.a".into(),
+                unpin: false,
+                presets: vec![Preset::Crypto],
+            }]
+        );
     }
 
     #[test]

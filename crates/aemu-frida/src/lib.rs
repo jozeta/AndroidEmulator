@@ -20,6 +20,7 @@
 
 mod bundle;
 mod device;
+mod inspect;
 mod output;
 mod script;
 mod text;
@@ -40,6 +41,7 @@ pub use device::{
     run_unlink_args, secure_args, server_health_args, server_start_args, server_start_stdin,
     server_stop_args, start_failure, version_dir,
 };
+pub use inspect::{InspectKind, InspectLine, MAX_CONFIG_BYTES, inspect_bundle, parse_inspect_line};
 pub use output::{
     ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, OUTPUT_MAX_BYTES, OutputKind,
     ScriptEvent, ScriptLine, parse_inject_line, parse_script_line,

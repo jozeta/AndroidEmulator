@@ -349,6 +349,27 @@ fn kind_text(kind: &RunKind) -> String {
             plain(name, NAME_CHARS),
             part_names(also)
         ),
+        RunKind::Watch { also, .. } => with_also("Watch", also),
+        RunKind::DexDump { also } => with_also("Dex dump", also),
+        RunKind::Inspect(i) => format!("Inspect: {}", inspect_name(*i)),
+    }
+}
+
+/// A run's label with the bypass parts added under "Also".
+fn with_also(label: &str, also: &[BypassPart]) -> String {
+    if also.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} (also: {})", part_names(also))
+    }
+}
+
+/// What a short inspection reads, as the run list names it.
+fn inspect_name(i: aemu_core::Inspect) -> &'static str {
+    match i {
+        aemu_core::Inspect::Classes => "Classes",
+        aemu_core::Inspect::Memory => "Memory",
+        aemu_core::Inspect::Keystore => "Keystore",
     }
 }
 
@@ -494,6 +515,8 @@ impl FridaTab {
             RunUpdate::Output(lines) => {
                 r.output_lines = r.output_lines.saturating_add(lines.len() as u64);
             }
+            // The inspection views take these (M7 T15 and on).
+            RunUpdate::Inspect(_) => {}
         }
         self.relist();
     }
@@ -1325,7 +1348,10 @@ impl FridaTab {
             ui.label(state_text(&r.state));
             let counted = match r.kind {
                 RunKind::Bypass(_) | RunKind::Script { .. } => count(r.hits, "hit", "hits"),
-                RunKind::Trace(_) => count(r.events, "call", "calls"),
+                RunKind::Trace(_) | RunKind::Watch { .. } => count(r.events, "call", "calls"),
+                RunKind::DexDump { .. } | RunKind::Inspect(_) => {
+                    count(r.events, "result", "results")
+                }
             };
             muted(ui, counted);
             if r.dropped > 0 {
@@ -2353,6 +2379,32 @@ mod tests {
                 also: vec![BypassPart::Screenshots],
             }),
             "Script: probe (also: Screenshots)"
+        );
+        // M7's runs (pre-flight #1).
+        assert_eq!(
+            kind_text(&RunKind::Watch {
+                methods: vec!["a".into()],
+                also: vec![],
+            }),
+            "Watch"
+        );
+        assert_eq!(
+            kind_text(&RunKind::DexDump {
+                also: vec![BypassPart::Unpin],
+            }),
+            "Dex dump (also: Unpin)"
+        );
+        assert_eq!(
+            kind_text(&RunKind::Inspect(aemu_core::Inspect::Classes)),
+            "Inspect: Classes"
+        );
+        assert_eq!(
+            kind_text(&RunKind::Inspect(aemu_core::Inspect::Memory)),
+            "Inspect: Memory"
+        );
+        assert_eq!(
+            kind_text(&RunKind::Inspect(aemu_core::Inspect::Keystore)),
+            "Inspect: Keystore"
         );
         // A part's report is merged once, as the core merges it.
         let mut tab = FridaTab {

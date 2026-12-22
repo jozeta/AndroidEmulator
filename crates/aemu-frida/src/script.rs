@@ -66,6 +66,12 @@ pub enum ScriptError {
     NeedsOneParameter,
     #[error("The value to stop at is one JSON value, such as true, 0 or \"ok\"")]
     BadStopValue,
+    /// An inspection's settings (`inspect_bundle`'s config) aren't one
+    /// JSON object.
+    #[error("The inspection's settings aren't one JSON object")]
+    BadConfig,
+    #[error("The inspection's settings are larger than 256 KiB")]
+    ConfigTooLarge,
 }
 
 /// A custom script run's nonce: 32 lower-hex digits from the OS CSPRNG,

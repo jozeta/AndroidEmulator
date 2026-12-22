@@ -16,9 +16,11 @@
 //! [`SecretText`] the app puts on the clipboard only), which is never shown
 //! or logged. Errors and events carry our own text, never script output.
 
+mod inspect;
 mod output;
 mod runs;
 
+pub use inspect::{ConsentFacts, Inspect, InspectUpdate, consent_text};
 pub use output::{
     OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,

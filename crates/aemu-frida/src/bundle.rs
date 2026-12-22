@@ -41,7 +41,7 @@ pub fn pack(entry: &JsAsset, modules: &[JsAsset], aliases: &[(&str, &str)]) -> S
 }
 
 /// [`pack`] over `(path, source)` pairs, the first being the entry.
-fn pack_sources(assets: &[(&str, &str)], aliases: &[(&str, &str)]) -> String {
+pub(crate) fn pack_sources(assets: &[(&str, &str)], aliases: &[(&str, &str)]) -> String {
     for (alias, path) in aliases {
         debug_assert!(!alias.contains('\n'), "alias {alias:?} holds a newline");
         debug_assert!(
@@ -112,7 +112,8 @@ const BRIDGE: [JsAsset; 16] = [
 ];
 
 /// Bare names our scripts and the bridge import.
-const ALIASES: [(&str, &str); 2] = [("frida-java-bridge", BRIDGE_ENTRY), ("buffer", BUFFER_SHIM)];
+pub(crate) const ALIASES: [(&str, &str); 2] =
+    [("frida-java-bridge", BRIDGE_ENTRY), ("buffer", BUFFER_SHIM)];
 
 const UNPIN: JsAsset = js!("unpin.js");
 const ROOT: JsAsset = js!("bypass/root.js");
@@ -197,7 +198,7 @@ impl BypassPart {
         BypassPart::ALL.into_iter().find(|p| p.id() == id)
     }
 
-    fn asset(self) -> JsAsset {
+    pub(crate) fn asset(self) -> JsAsset {
         match self {
             BypassPart::Unpin => UNPIN,
             BypassPart::Root => ROOT,
@@ -232,6 +233,12 @@ impl BypassPart {
 /// The JNI registrations preset (M7 D4.5).
 pub(crate) const JNI: JsAsset = js!("trace/jni.js");
 
+/// The inspection runs' event helpers (`ready`, `payload`, `done`).
+pub(crate) const INSPECT_RUNTIME: JsAsset = js!("inspect/runtime.js");
+/// The module of an inspection kind whose script isn't built yet: it says
+/// it is done at once.
+pub(crate) const INSPECT_PENDING: JsAsset = js!("inspect/pending.js");
+
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {
     match p {
@@ -246,7 +253,7 @@ fn preset_asset(p: Preset) -> JsAsset {
 }
 
 /// `first`, then the shared modules every package needs.
-fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
+pub(crate) fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
     let mut modules = first.to_vec();
     modules.extend(BRIDGE);
     modules.push(BUFFER);
@@ -255,7 +262,7 @@ fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
 
 /// The assets of `chosen` parts and the shared modules they import, each
 /// once, after `common.js`.
-fn part_assets(chosen: &[BypassPart]) -> Vec<JsAsset> {
+pub(crate) fn part_assets(chosen: &[BypassPart]) -> Vec<JsAsset> {
     let mut first = vec![COMMON];
     first.extend(chosen.iter().map(|p| p.asset()));
     for shared in chosen.iter().flat_map(|p| p.shared()) {
