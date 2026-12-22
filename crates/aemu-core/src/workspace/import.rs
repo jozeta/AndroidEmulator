@@ -36,6 +36,7 @@ use super::parts::{
 use super::store::*;
 use crate::annotations::{Annotations, Installed, MAX_ANNOTATION_BYTES, valid_sha256};
 use crate::assessment::{ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES};
+use crate::lab::{LAB_FILE, LabView, MAX_LAB_FILE_BYTES};
 
 /// The most entries a bundle may hold.
 pub const MAX_IMPORT_ENTRIES: usize = 128;
@@ -65,6 +66,8 @@ pub(crate) struct ImportCaps {
     pub notes: u64,
     pub pem: u64,
     pub assessment: u64,
+    /// `lab.json` (M7 F18).
+    pub lab: u64,
     /// One APK's workbench notes (M7 D13.1).
     pub annotation: u64,
     pub traffic: u64,
@@ -82,6 +85,7 @@ impl Default for ImportCaps {
             notes: MAX_NOTES_BYTES as u64,
             pem: MAX_PEM_BYTES,
             assessment: MAX_ASSESSMENT_BYTES,
+            lab: MAX_LAB_FILE_BYTES,
             annotation: MAX_ANNOTATION_BYTES,
             traffic: MAX_SESSION_FILE,
             capture: MAX_CAPTURE_BYTES,
@@ -366,6 +370,7 @@ enum Kind {
     Notes,
     Pem,
     Assessment,
+    Lab,
     /// An APK's workbench notes, by its SHA-256.
     Annotations(String),
     Traffic(String),
@@ -389,6 +394,7 @@ fn kind_of(entry: &str) -> Option<Kind> {
         NOTES_FILE => Some(Kind::Notes),
         IDENTITY_FILE => Some(Kind::Pem),
         ASSESSMENT_FILE => Some(Kind::Assessment),
+        LAB_FILE => Some(Kind::Lab),
         _ => part_of(entry, TRAFFIC_DIR, TRAFFIC_EXT, 't')
             .map(Kind::Traffic)
             .or_else(|| part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').map(Kind::Capture))
@@ -413,6 +419,7 @@ struct Found {
     notes: Option<usize>,
     pem: Option<usize>,
     assessment: Option<usize>,
+    lab: Option<usize>,
     /// Workbench notes: each APK's SHA-256 and entry, at most
     /// [`MAX_BUNDLE_ANNOTATIONS`] (more are skipped and counted).
     annotations: Vec<(String, usize)>,
@@ -454,6 +461,7 @@ fn scan<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Result<Found, Workspace
             Some(Kind::Notes) => found.notes = Some(index),
             Some(Kind::Pem) => found.pem = Some(index),
             Some(Kind::Assessment) => found.assessment = Some(index),
+            Some(Kind::Lab) => found.lab = Some(index),
             Some(Kind::Annotations(_)) if found.annotations.len() >= MAX_BUNDLE_ANNOTATIONS => {
                 found.skipped += 1;
             }
@@ -665,6 +673,23 @@ fn import_bundle_with(
         }
     }
 
+    // The lab (M7 F18 D18.3): the pack and its progress, read with
+    // `LabView::from_json`'s checks (a key named `flag` anywhere refuses
+    // it) and written again in our own form. One that fails them, is over
+    // its cap or is newer is left out whole and counted as skipped.
+    let mut lab = None;
+    if let Some(index) = found.lab {
+        let (bytes, over) = read_index(&mut archive, index, caps.lab, &mut meter, LAB_FILE)?;
+        let read = match over {
+            true => None,
+            false => LabView::from_json(&bytes).and_then(|l| l.to_json()).ok(),
+        };
+        match read {
+            Some(json) => lab = Some(json),
+            None => found.skipped += 1,
+        }
+    }
+
     // The parts the manifest lists and the bundle holds. The other listed
     // ones are dropped and named; unlisted ones are skipped and counted.
     let mut missing_parts = Vec::new();
@@ -747,6 +772,9 @@ fn import_bundle_with(
     let scripts = scripts.to_json()?;
     if let Some(bytes) = &assessment {
         write_atomic(&staging.dir, ASSESSMENT_FILE, bytes)?;
+    }
+    if let Some(bytes) = &lab {
+        write_atomic(&staging.dir, LAB_FILE, bytes)?;
     }
     let m = finish(store, staging, m, src, &scripts, &notes, pem.as_deref())?;
     // The workbench notes last, once the workspace is in place: they are
@@ -1450,13 +1478,15 @@ mod tests {
         }
         f.store.save_manifest(&m).unwrap();
         f.store.set_notes(&id, "Checked.").unwrap();
+        // A lab too (M7 F18): one more small entry.
+        f.store.load_lab(&id, &lab_pack_file(&f)).unwrap();
         let notes = f.store.annotations();
         for n in 0..MAX_BUNDLE_ANNOTATIONS {
             notes.save(&format!("{n:064x}"), &renamed("check")).unwrap();
         }
         let p = export_preview(&f.store, &id, &f.paths.avd_home).unwrap();
         let parts = MAX_TRAFFIC_PARTS + MAX_CAPTURE_PARTS;
-        let room = MAX_IMPORT_ENTRIES - parts - 5;
+        let room = MAX_IMPORT_ENTRIES - parts - 6;
         assert_eq!(p.annotation_apps.len(), room);
         assert_eq!(p.annotation_apps_left_out, MAX_BUNDLE_ANNOTATIONS - room);
         let mut opts = ExportOptions {
@@ -1562,6 +1592,148 @@ mod tests {
         export_workspace(&f.store, &old, &full_opts(), &dest, &|_, _| {}).unwrap();
         let mut z = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
         assert!(z.by_name(ASSESSMENT_FILE).is_err());
+    }
+
+    /// A lab pack file with two challenges (flags `FLAG{one-…}`, `FLAG{two-…}`).
+    fn lab_pack_file(f: &Fx) -> PathBuf {
+        let draft = crate::lab::PackDraft {
+            title: "Lab".into(),
+            author: "T".into(),
+            description: String::new(),
+            apps: vec![],
+            challenges: ["c1", "c2"]
+                .iter()
+                .map(|id| crate::lab::DraftChallenge {
+                    id: (*id).into(),
+                    title: format!("Challenge {id}"),
+                    description: String::new(),
+                    flag_format: None,
+                    hints: vec!["h1".into(), "h2".into()],
+                })
+                .collect(),
+            flags: vec![
+                zeroize::Zeroizing::new("FLAG{one-7d2c9a}".into()),
+                zeroize::Zeroizing::new("FLAG{two-41be03}".into()),
+            ],
+        };
+        let path = f.path("lab.aemulab");
+        crate::lab::save_pack(draft, &path).unwrap();
+        path
+    }
+
+    /// M7 D18.3: a workspace export includes `lab.json`; an imported
+    /// workspace keeps the progress (the notes go with the notes tick).
+    #[test]
+    fn progress_survives_export_import() {
+        use crate::lab::{FlagCheck, LAB_FILE};
+        let f = fx();
+        let (old, _) = exported(&f);
+        let src = lab_pack_file(&f);
+        f.store.load_lab(&old, &src).unwrap();
+        let (check, _) = f
+            .store
+            .submit_flag(
+                &old,
+                "c1",
+                &crate::SecretText::new("FLAG{one-7d2c9a}".into()),
+            )
+            .unwrap();
+        assert_eq!(check, FlagCheck::Correct);
+        f.store.reveal_hint(&old, "c2").unwrap();
+        f.store
+            .set_lab_notes(&old, "c2", "found in shared prefs")
+            .unwrap();
+        let want = f.store.lab(&old).unwrap().unwrap();
+
+        let dest = f.path("with-lab.aemuworkspace");
+        export_workspace(&f.store, &old, &full_opts(), &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        assert_eq!(r.skipped_entries, 0);
+        let new = WorkspaceId::parse(&r.id).unwrap();
+        assert_eq!(f.store.lab(&new).unwrap().unwrap(), want);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = f.store.dir_of(&new).join(LAB_FILE);
+            assert_eq!(
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // The imported workspace goes on from there.
+        let (check, view) = f
+            .store
+            .submit_flag(
+                &new,
+                "c2",
+                &crate::SecretText::new("FLAG{two-41be03}".into()),
+            )
+            .unwrap();
+        assert_eq!(check, FlagCheck::Correct);
+        assert_eq!(view.solved(), 2);
+
+        // Without the notes tick the lab still goes, its notes don't.
+        let dest = f.path("no-notes.aemuworkspace");
+        let opts = ExportOptions {
+            notes: false,
+            ..full_opts()
+        };
+        export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        let got = f
+            .store
+            .lab(&WorkspaceId::parse(&r.id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(got.progress.challenges.iter().all(|p| p.notes.is_empty()));
+        assert!(got.progress.challenges[0].solved_at.is_some());
+        assert_eq!(got.progress.challenges[1].hints_revealed, 1);
+    }
+
+    /// The export preview counts the lab's notes with the notes and names
+    /// their secret kinds, never their text.
+    #[test]
+    fn lab_notes_in_export_preview() {
+        let f = fx();
+        let (old, _) = exported(&f);
+        let before = super::super::bundle::export_preview(&f.store, &old, f.dir.path()).unwrap();
+        f.store.load_lab(&old, &lab_pack_file(&f)).unwrap();
+        f.store
+            .set_lab_notes(&old, "c1", &format!("key {AWS}"))
+            .unwrap();
+        let p = super::super::bundle::export_preview(&f.store, &old, f.dir.path()).unwrap();
+        assert_eq!(p.notes_bytes, before.notes_bytes + 4 + AWS.len());
+        assert!(!p.notes_secret_kinds.is_empty());
+        assert!(!format!("{p:?}").contains(AWS));
+    }
+
+    /// A hostile `lab.json` in a bundle (a plain flag key, damage) is left
+    /// out whole and counted; the workspace is imported.
+    #[test]
+    fn hostile_lab_json_in_bundle_left_out() {
+        use crate::lab::LAB_FILE;
+        let f = fx();
+        let m = json(&manifest(&[], &[]));
+        let pack = std::fs::read(lab_pack_file(&f)).unwrap();
+        let good = format!(
+            r#"{{"version":1,"pack":{},"progress":[]}}"#,
+            String::from_utf8(pack).unwrap()
+        );
+        let with_flag = good.replacen(r#""id": "c1","#, r#""id": "c1", "flag": "FLAG{x}","#, 1);
+        assert_ne!(good, with_flag);
+        for (bytes, kept) in [
+            (good.as_bytes(), true),
+            (with_flag.as_bytes(), false),
+            (&b"{not json"[..], false),
+        ] {
+            let src = f.path("lab-in.aemuworkspace");
+            let _ = std::fs::remove_file(&src);
+            zip_at(&src, &[(MANIFEST_FILE, &m[..]), (LAB_FILE, bytes)]);
+            let r = f.import(&src).unwrap();
+            let id = WorkspaceId::parse(&r.id).unwrap();
+            assert_eq!(f.store.lab(&id).unwrap().is_some(), kept);
+            assert_eq!(r.skipped_entries, usize::from(!kept));
+        }
     }
 
     /// The names an M5 (1.4.0) import reads; everything else it skips and

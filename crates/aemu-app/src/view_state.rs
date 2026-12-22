@@ -206,6 +206,12 @@ pub struct ViewState {
     /// id; shown by the Findings, App analysis and TLS rejection views
     /// (each window takes its workspace's list, shared).
     pub suppressions: BTreeMap<String, std::sync::Arc<Vec<aemu_core::Suppression>>>,
+    /// Each workspace's lab as last sent (M7 F18), by workspace id; the lab
+    /// view (T32) shows it.
+    pub labs: BTreeMap<String, std::sync::Arc<aemu_core::LabView>>,
+    /// The lab answers the lab view hasn't taken yet (flag checks, hints,
+    /// saves and failures), oldest first, at most [`MAX_LAB_UPDATES`].
+    pub lab_updates: Vec<(String, aemu_core::LabUpdate)>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -277,6 +283,9 @@ pub struct ViewState {
 }
 
 /// A workbench answer: the workbench, the request and the update.
+/// Lab answers kept for the lab view at most (the oldest go first).
+pub const MAX_LAB_UPDATES: usize = 64;
+
 pub type WorkbenchEvent = (aemu_core::WorkbenchId, u64, aemu_core::WorkbenchUpdate);
 
 impl ViewState {
@@ -286,6 +295,8 @@ impl ViewState {
             restart_required: false,
             file_backups: None,
             suppressions: BTreeMap::new(),
+            labs: BTreeMap::new(),
+            lab_updates: Vec::new(),
             view: None,
             refresh: Refresh::Loading,
             devices: vec![],
@@ -798,6 +809,27 @@ impl ViewState {
             // hands them to its views (M7 T22).
             Event::Suppressions { id, list } => {
                 self.suppressions.insert(id, std::sync::Arc::new(list));
+            }
+            // The lab's state per workspace (M7 F18); its other answers wait
+            // for the lab view. A save and a failure are said at once.
+            Event::Lab { id, update } => {
+                match &update {
+                    aemu_core::LabUpdate::Loaded(view) => {
+                        self.labs
+                            .insert(id.clone(), std::sync::Arc::new(view.clone()));
+                    }
+                    aemu_core::LabUpdate::Saved(path) => {
+                        self.push_message(Message::info(crate::panels::saved_text("Lab", path)));
+                    }
+                    aemu_core::LabUpdate::Failed(e) => self.push_error(e.clone()),
+                    aemu_core::LabUpdate::Flag(_) | aemu_core::LabUpdate::Hint { .. } => {}
+                }
+                if !matches!(update, aemu_core::LabUpdate::Loaded(_)) {
+                    self.lab_updates.push((id, update));
+                    if self.lab_updates.len() > MAX_LAB_UPDATES {
+                        self.lab_updates.remove(0);
+                    }
+                }
             }
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
@@ -1576,6 +1608,57 @@ mod tests {
             list: vec![],
         });
         assert!(s.suppressions["0123456789abcdef"].is_empty());
+    }
+
+    #[test]
+    fn lab_state_is_kept_per_workspace() {
+        let mut s = ViewState::new();
+        let draft = aemu_core::PackDraft {
+            title: "Lab".into(),
+            challenges: vec![aemu_core::DraftChallenge {
+                id: "c1".into(),
+                title: "First".into(),
+                ..aemu_core::DraftChallenge::default()
+            }],
+            flags: vec![zeroize::Zeroizing::new("FLAG{a1b2c3d4}".into())],
+            ..aemu_core::PackDraft::default()
+        };
+        let view = aemu_core::LabView::new(aemu_core::build_pack(draft).unwrap());
+        let ws = "0123456789abcdef";
+        s.apply(Event::Lab {
+            id: ws.into(),
+            update: aemu_core::LabUpdate::Loaded(view.clone()),
+        });
+        assert_eq!(*s.labs[ws], view);
+        assert!(s.lab_updates.is_empty());
+        s.apply(Event::Lab {
+            id: ws.into(),
+            update: aemu_core::LabUpdate::Flag(aemu_core::FlagCheck::Wrong),
+        });
+        assert_eq!(
+            s.lab_updates,
+            [(
+                ws.to_owned(),
+                aemu_core::LabUpdate::Flag(aemu_core::FlagCheck::Wrong)
+            )]
+        );
+        // A failure is said, and kept for the lab view; the queue is capped.
+        let before = s.messages.len();
+        s.apply(Event::Lab {
+            id: ws.into(),
+            update: aemu_core::LabUpdate::Failed(err(aemu_core::FLAG_CHECK_FAILED)),
+        });
+        assert_eq!(s.messages.len(), before + 1);
+        for _ in 0..100 {
+            s.apply(Event::Lab {
+                id: ws.into(),
+                update: aemu_core::LabUpdate::Hint {
+                    challenge: "c1".into(),
+                    index: 0,
+                },
+            });
+        }
+        assert_eq!(s.lab_updates.len(), MAX_LAB_UPDATES);
     }
 
     #[test]

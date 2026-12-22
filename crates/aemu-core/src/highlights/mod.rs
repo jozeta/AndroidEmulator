@@ -181,6 +181,45 @@ pub fn word_problem(w: &HighlightWord) -> Option<String> {
     shape_problem(w).or_else(|| matcher::build_word(w).err())
 }
 
+/// "Use as Highlight" on a lab challenge's flag format (M7 D18.2): `words`
+/// with the format added as a regex word (case as typed, the first preset
+/// colour no word uses yet, on), for `Command::SetHighlights`. A format
+/// already in the list leaves it unchanged; a full list, or a format
+/// Highlights can't use (see [`word_problem`]), is refused with the reason.
+pub fn with_flag_format(
+    words: &[HighlightWord],
+    format: &str,
+) -> Result<Vec<HighlightWord>, String> {
+    let used: Vec<HighlightColor> = words.iter().map(|w| w.color).collect();
+    let color = PresetColor::ALL
+        .into_iter()
+        .map(HighlightColor::Preset)
+        .find(|c| !used.contains(c))
+        .unwrap_or(HighlightColor::Preset(PresetColor::Purple));
+    let word = HighlightWord {
+        pattern: format.to_owned(),
+        regex: true,
+        match_case: true,
+        color,
+        on: true,
+        session_only: looks_secret(format),
+    };
+    if let Some(problem) = word_problem(&word) {
+        return Err(problem);
+    }
+    if words.iter().any(|w| w.key_parts() == word.key_parts()) {
+        return Ok(words.to_vec());
+    }
+    if words.len() >= MAX_WORDS {
+        return Err(format!(
+            "Highlights holds at most {MAX_WORDS} words; remove one first"
+        ));
+    }
+    let mut out = words.to_vec();
+    out.push(word);
+    Ok(out)
+}
+
 /// Version of the `[highlights]` table this build reads and writes.
 pub const HIGHLIGHTS_VERSION: u32 = 1;
 

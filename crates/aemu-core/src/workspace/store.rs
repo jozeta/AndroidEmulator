@@ -2,7 +2,8 @@
 //! `<data>/workspaces/<id>/` (0700; files 0600), holding `workspace.json`,
 //! `scripts.json`, `notes.md`, when an identity was recorded,
 //! `identity.pem` (the public certificate only) and, once something was
-//! marked "Not an issue", `assessment.json` (the suppressions, M7 F10). There is no index: the
+//! marked "Not an issue", `assessment.json` (the suppressions, M7 F10), and once a lab
+//! was loaded, `lab.json` (the lab pack and its progress, M7 F18). There is no index: the
 //! list is read from the folders.
 //!
 //! Every file is written atomically (a new owner-only temporary file, then
@@ -25,6 +26,7 @@ use super::model::*;
 use crate::assessment::{
     ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES, SuppressKey, Suppression,
 };
+use crate::lab::{FlagCheck, LAB_FILE, LabError, LabView, MAX_LAB_FILE_BYTES, MAX_PACK_BYTES};
 use crate::{FlowId, Settings};
 
 /// The most workspaces listed (the newest by `updated`).
@@ -405,6 +407,47 @@ pub(super) fn read_assessment(folder: &Path) -> Result<Assessment, WorkspaceErro
         Some(bytes) => Assessment::from_json(&bytes),
         None => Ok(Assessment::default()),
     }
+}
+
+impl From<LabError> for WorkspaceError {
+    fn from(e: LabError) -> Self {
+        match e {
+            LabError::TooLarge(what) => WorkspaceError::TooLarge(what),
+            LabError::Io(text) => WorkspaceError::Io(text),
+            e => WorkspaceError::Refused(e.to_string()),
+        }
+    }
+}
+
+/// The lab in `lab.json` (hostile in an import): `None` when there is
+/// none; the outer `Err` when it can't be read or is too large, the inner
+/// one when it fails `LabView::from_json`'s checks.
+fn read_lab_file(folder: &Path) -> Result<Option<Result<LabView, LabError>>, WorkspaceError> {
+    Ok(
+        read_capped(&folder.join(LAB_FILE), MAX_LAB_FILE_BYTES, "lab file")?
+            .map(|bytes| LabView::from_json(&bytes)),
+    )
+}
+
+/// `lab.json` in `folder`, read within its cap and checked; none when
+/// there is no such file. A damaged one is an error, never read as none.
+pub(super) fn read_lab(folder: &Path) -> Result<Option<LabView>, WorkspaceError> {
+    Ok(read_lab_file(folder)?.transpose()?)
+}
+
+/// A `.aemulab` pack file the user chose (hostile input): a plain file
+/// only, never through a link, at most `MAX_PACK_BYTES` read
+/// (`take(cap + 1)`), then checked by `parse_pack`.
+pub(crate) fn read_pack_file(src: &Path) -> Result<crate::lab::LabPack, WorkspaceError> {
+    let file = open_plain(src).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WorkspaceError::Refused("The lab pack wasn't found".into()),
+        _ => WorkspaceError::Refused("Only a plain lab pack file can be loaded".into()),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PACK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io(&e))?;
+    Ok(crate::lab::parse_pack(&bytes)?)
 }
 
 pub(super) fn default_scripts() -> WorkspaceScripts {
@@ -875,6 +918,86 @@ impl WorkspaceStore {
         write_atomic(&folder, ASSESSMENT_FILE, &a.to_json()?)?;
         self.write_manifest(&m)?;
         Ok(a.suppressions)
+    }
+
+    /// The lab (M7 F18), from `lab.json`; none when no lab was loaded. A
+    /// damaged or newer file is an error.
+    pub fn lab(&self, id: &WorkspaceId) -> Result<Option<LabView>, WorkspaceError> {
+        let folder = self.folder(id)?;
+        read_lab(&folder)
+    }
+
+    /// Loads the lab pack file `src` into workspace `id` as `lab.json`
+    /// (D18.3): read and checked first, then written atomically under the
+    /// workspace's turn, and `updated` moved. Loading a pack again keeps
+    /// the progress of each challenge whose id and flag hash are unchanged;
+    /// a damaged `lab.json` is replaced, a newer one is refused (its
+    /// progress would be lost).
+    pub fn load_lab(&self, id: &WorkspaceId, src: &Path) -> Result<LabView, WorkspaceError> {
+        let pack = read_pack_file(src)?;
+        let _turn = self.lock(id)?;
+        let folder = self.folder(id)?;
+        let m = self.load(id)?;
+        let view = match read_lab_file(&folder)? {
+            Some(Ok(old)) => old.with_new_pack(pack),
+            Some(Err(e @ LabError::NewerFormat(_))) => return Err(e.into()),
+            Some(Err(_)) | None => LabView::new(pack),
+        };
+        write_atomic(&folder, LAB_FILE, &view.to_json()?)?;
+        self.write_manifest(&m)?;
+        Ok(view)
+    }
+
+    /// Checks `flag` against challenge `challenge` (D18.2) and saves the
+    /// attempt (and the solve); the typed text is hashed and goes nowhere.
+    pub fn submit_flag(
+        &self,
+        id: &WorkspaceId,
+        challenge: &str,
+        flag: &crate::SecretText,
+    ) -> Result<(FlagCheck, LabView), WorkspaceError> {
+        let now = OffsetDateTime::now_utc();
+        self.change_lab(id, |lab| lab.submit(challenge, flag.expose(), now))
+    }
+
+    /// Reveals challenge `challenge`'s next hint, in order; its index.
+    pub fn reveal_hint(
+        &self,
+        id: &WorkspaceId,
+        challenge: &str,
+    ) -> Result<(usize, LabView), WorkspaceError> {
+        self.change_lab(id, |lab| lab.reveal_hint(challenge))
+    }
+
+    /// Saves the user's notes on challenge `challenge` (cut at
+    /// `MAX_CHALLENGE_NOTES`; whether they were cut).
+    pub fn set_lab_notes(
+        &self,
+        id: &WorkspaceId,
+        challenge: &str,
+        text: &str,
+    ) -> Result<(bool, LabView), WorkspaceError> {
+        self.change_lab(id, |lab| lab.set_notes(challenge, text))
+    }
+
+    /// Applies `change` to the lab under the workspace's turn, then writes
+    /// `lab.json` atomically and moves `updated`; nothing is written when
+    /// it fails. Refused when no lab is loaded.
+    fn change_lab<T>(
+        &self,
+        id: &WorkspaceId,
+        change: impl FnOnce(&mut LabView) -> Result<T, LabError>,
+    ) -> Result<(T, LabView), WorkspaceError> {
+        let _turn = self.lock(id)?;
+        let folder = self.folder(id)?;
+        let m = self.load(id)?;
+        let mut lab = read_lab(&folder)?.ok_or_else(|| {
+            WorkspaceError::Refused("Load a lab into this workspace first".into())
+        })?;
+        let out = change(&mut lab)?;
+        write_atomic(&folder, LAB_FILE, &lab.to_json()?)?;
+        self.write_manifest(&m)?;
+        Ok((out, lab))
     }
 
     /// The bytes of the files in workspace `id`'s folder (links not

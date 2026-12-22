@@ -1778,6 +1778,9 @@ impl Tools {
             suppressions: self.assessment.cx.list.to_vec(),
             notes: self.workspace.notes.clone(),
             app_version: aemu_platform::app_version().to_owned(),
+            // The lab's progress comes from the core (it reads the workspace's
+            // lab.json when none is sent).
+            lab: None,
         })
     }
 

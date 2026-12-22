@@ -11,6 +11,7 @@ use super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT, size_tex
 use super::store::*;
 use crate::Rule;
 use crate::assessment::ASSESSMENT_FILE;
+use crate::lab::LAB_FILE;
 use crate::secrets::rule_ids_in;
 
 /// What an export would hold, for the export dialog.
@@ -95,8 +96,8 @@ pub struct ExportOptions {
 }
 
 /// Entries a bundle holds besides its parts and notes, at most: the
-/// manifest, scripts, notes, certificate and suppressions.
-const SMALL_ENTRIES: usize = 5;
+/// manifest, scripts, notes, certificate, suppressions and lab.
+const SMALL_ENTRIES: usize = 6;
 
 /// How many apps' notes fit in a bundle with `parts` parts: at most
 /// [`MAX_BUNDLE_ANNOTATIONS`], and never past the import's entry cap.
@@ -151,6 +152,18 @@ pub fn export_preview(
     let notes = store.notes(id)?;
     let folder = store.folder(id)?;
     let assessment = read_assessment(&folder)?;
+    // The lab's notes (M7 F18) go with the notes tick: counted and checked
+    // with them.
+    let lab_notes: Vec<String> = read_lab(&folder)?
+        .map(|lab| {
+            lab.progress
+                .challenges
+                .into_iter()
+                .map(|p| p.notes)
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let has_certificate =
         std::fs::symlink_metadata(folder.join(IDENTITY_FILE)).is_ok_and(|meta| meta.is_file());
     let caps = ImportCaps::default();
@@ -171,11 +184,17 @@ pub fn export_preview(
         )
         .collect();
     let mut notes_secret_kinds = Vec::new();
-    for kind in rule_ids_in(&notes) {
-        if !notes_secret_kinds.contains(&kind) {
-            notes_secret_kinds.push(kind);
+    for text in std::iter::once(&notes).chain(&lab_notes) {
+        for kind in rule_ids_in(text) {
+            if !notes_secret_kinds.contains(&kind) {
+                notes_secret_kinds.push(kind);
+            }
         }
     }
+    let notes_bytes = lab_notes
+        .iter()
+        .map(String::len)
+        .fold(notes.len(), usize::saturating_add);
     // The workbench notes an export may take, app by app (each read with
     // its checks; one that can't be read isn't offered), only as many as
     // fit with every part in.
@@ -226,7 +245,7 @@ pub fn export_preview(
             .iter()
             .map(|c| (c.name.clone(), c.from.clone(), c.size))
             .collect(),
-        notes_bytes: notes.len(),
+        notes_bytes,
         notes_secret_kinds,
         rules: scripts.rules.len(),
         secret_rules: scripts
@@ -259,7 +278,9 @@ pub fn export_preview(
 /// (the workspace's public certificate; the certificate store and the key
 /// store are never opened), `assessment.json` (the suppressions, without
 /// those that look like they hold secrets unless `opts.secret_suppressions`; no
-/// entry when none is left), the workbench notes of the apps in
+/// entry when none is left), `lab.json` (the lab pack and its progress, M7
+/// F18 D18.3, when a lab is loaded; the per-challenge notes only with
+/// `opts.notes`), the workbench notes of the apps in
 /// `opts.annotations` as `annotations/a-<sha256>.json` (each as this
 /// computer's store holds it; an app without notes here, or more apps than
 /// fit under the import's entry cap, is refused), then the chosen traffic
@@ -314,6 +335,8 @@ struct Snapshot {
     pem: Option<Vec<u8>>,
     /// `assessment.json`, when it holds a suppression to export.
     assessment: Option<Vec<u8>>,
+    /// `lab.json`, when a lab is loaded.
+    lab: Option<Vec<u8>>,
     /// The workbench notes: each entry's name and bytes (M7 D13.1).
     annotations: Vec<(String, Vec<u8>)>,
     parts: Vec<OpenPart>,
@@ -383,6 +406,26 @@ fn snapshot(
             "The suppressions are larger than an import accepts".into(),
         ));
     }
+    // The lab (M7 F18): the pack and the progress; the user's notes on each
+    // challenge go with the notes tick.
+    let lab = match read_lab(&folder)? {
+        Some(mut lab) => {
+            if !opts.notes {
+                for p in &mut lab.progress.challenges {
+                    p.notes.clear();
+                }
+            }
+            Some(lab.to_json()?)
+        }
+        None => None,
+    };
+    if let Some(bytes) = &lab
+        && bytes.len() as u64 > caps.lab
+    {
+        return Err(WorkspaceError::Refused(
+            "The lab is larger than an import accepts".into(),
+        ));
+    }
     // Workbench notes (M7 D13.1), only the apps chosen: each file read
     // with its checks and written in our own form. One that is gone, can't
     // be read or is too large is refused, never left out silently; so is
@@ -441,6 +484,7 @@ fn snapshot(
         .chain(notes.as_ref())
         .chain(pem.as_ref())
         .chain(assessment.as_ref())
+        .chain(lab.as_ref())
         .chain(annotations.iter().map(|(_, b)| b))
         .map(|b| b.len() as u64)
         .fold(0u64, u64::saturating_add);
@@ -477,6 +521,7 @@ fn snapshot(
         notes,
         pem,
         assessment,
+        lab,
         annotations,
         parts,
     })
@@ -589,6 +634,7 @@ fn export_with(
         (NOTES_FILE, snap.notes.as_ref()),
         (IDENTITY_FILE, snap.pem.as_ref()),
         (ASSESSMENT_FILE, snap.assessment.as_ref()),
+        (LAB_FILE, snap.lab.as_ref()),
     ]
     .into_iter()
     .chain(

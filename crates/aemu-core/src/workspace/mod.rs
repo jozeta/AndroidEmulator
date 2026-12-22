@@ -20,6 +20,10 @@ use time::OffsetDateTime;
 
 use crate::Event;
 use crate::assessment::{ReportInput, SuppressKey};
+use crate::lab::{
+    FLAG_CHECK_FAILED, HINT_FAILED, LAB_LOAD_FAILED, LAB_NOTES_FAILED, LabUpdate, PACK_SAVE_FAILED,
+    PackDraft, WRITE_UP_FAILED,
+};
 use crate::state::{Core, SharedCore, uerr};
 
 pub use bundle::{AnnotationApp, ExportOptions, ExportPreview, MAX_BUNDLE_ANNOTATIONS};
@@ -216,6 +220,51 @@ pub enum WorkspaceCommand {
         include: Vec<usize>,
         input: Box<ReportInput>,
     },
+    /// Load the lab pack file `path` (`.aemulab`, a plain file of at most
+    /// 1 MiB) into workspace `id` as its `lab.json` (M7 F18 D18.3).
+    /// Answered with `Event::Lab`: `Loaded` or `Failed`.
+    LoadLab {
+        id: String,
+        path: PathBuf,
+    },
+    /// Check a typed flag for `challenge` (D18.2): hashed, compared in
+    /// constant time and dropped; only the attempt is saved. Answered with
+    /// `Flag`, then `Loaded`; or `Failed`.
+    SubmitFlag {
+        id: String,
+        challenge: String,
+        flag: crate::SecretText,
+    },
+    /// Reveal `challenge`'s next hint, in order (after the app's confirm).
+    /// Answered with `Hint`, then `Loaded`; or `Failed`.
+    RevealHint {
+        id: String,
+        challenge: String,
+    },
+    /// Save the user's notes on `challenge` (cut at 64 KiB). Answered with
+    /// `Loaded` or `Failed`.
+    SetLabNotes {
+        id: String,
+        challenge: String,
+        text: String,
+    },
+    /// Write the lab's write-up (D18.5) to `dest` (a file there is
+    /// replaced whole, a link there replaced, never followed). `include`
+    /// holds the numbers of the secret-looking pieces the user ticked
+    /// (`write_up_preview`); every other one is left out. Answered with
+    /// `Saved` or `Failed`.
+    WriteUp {
+        id: String,
+        dest: PathBuf,
+        include: Vec<usize>,
+    },
+    /// The author tool's Save (D18.4): the flags hashed with a fresh salt
+    /// and wiped, the pack written owner-only to `dest`. Answered with
+    /// `Event::Lab` with an empty id: `Saved` or `Failed`.
+    SavePack {
+        draft: Box<PackDraft>,
+        dest: PathBuf,
+    },
 }
 
 /// What the Workspace tab shows of one workspace
@@ -393,6 +442,47 @@ impl fmt::Debug for WorkspaceCommand {
                 .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
                 .field("include", &include.len())
                 .field("input", input)
+                .finish(),
+            WorkspaceCommand::LoadLab { id, path } => f
+                .debug_struct("LoadLab")
+                .field("id", &len(id))
+                .field("path", &format!("<{} bytes>", path.as_os_str().len()))
+                .finish(),
+            WorkspaceCommand::SubmitFlag {
+                id,
+                challenge,
+                flag,
+            } => f
+                .debug_struct("SubmitFlag")
+                .field("id", &len(id))
+                .field("challenge", &len(challenge))
+                .field("flag", &format!("<{} bytes>", flag.expose().len()))
+                .finish(),
+            WorkspaceCommand::RevealHint { id, challenge } => f
+                .debug_struct("RevealHint")
+                .field("id", &len(id))
+                .field("challenge", &len(challenge))
+                .finish(),
+            WorkspaceCommand::SetLabNotes {
+                id,
+                challenge,
+                text,
+            } => f
+                .debug_struct("SetLabNotes")
+                .field("id", &len(id))
+                .field("challenge", &len(challenge))
+                .field("text", &len(text))
+                .finish(),
+            WorkspaceCommand::WriteUp { id, dest, include } => f
+                .debug_struct("WriteUp")
+                .field("id", &len(id))
+                .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
+                .field("include", &include.len())
+                .finish(),
+            WorkspaceCommand::SavePack { draft, dest } => f
+                .debug_struct("SavePack")
+                .field("draft", draft)
+                .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
                 .finish(),
         }
     }
@@ -700,8 +790,35 @@ async fn run_ticketed(
             })
             .await
             .map_err(|e| werr("Couldn't read the workspace's suppressions", &e))?;
-            core.emit(Event::Suppressions { id, list });
+            core.emit(Event::Suppressions {
+                id: id.clone(),
+                list,
+            });
+            // And its lab, when one is loaded (a damaged file is said).
+            let lab = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.lab(&parse_id(&id)?)
+            })
+            .await;
+            match lab {
+                Ok(Some(view)) => lab_event(core, id, LabUpdate::Loaded(view)),
+                Ok(None) => {}
+                Err(e) => lab_event(core, id, LabUpdate::Failed(werr(LAB_LOAD_FAILED, &e))),
+            }
             return Ok(());
+        }
+        WorkspaceCommand::LoadLab { .. }
+        | WorkspaceCommand::SubmitFlag { .. }
+        | WorkspaceCommand::RevealHint { .. }
+        | WorkspaceCommand::SetLabNotes { .. }
+        | WorkspaceCommand::WriteUp { .. }
+        | WorkspaceCommand::SavePack { .. } => {
+            let changed = matches!(cmd, WorkspaceCommand::LoadLab { .. });
+            run_lab(core, cmd).await;
+            // Loading a lab moves `updated`: the list is sent again.
+            if !changed {
+                return Ok(());
+            }
         }
         WorkspaceCommand::Suppress { id, key, reason } => {
             let list = blocking(core, {
@@ -731,10 +848,18 @@ async fn run_ticketed(
             input,
         } => {
             let path = dest.clone();
+            let mut input = input;
             blocking(core, move |c| {
                 // The workspace is still there (it may have been deleted
                 // since the preview).
-                c.workspaces.load(&parse_id(&id)?)?;
+                let wid = parse_id(&id)?;
+                c.workspaces.load(&wid)?;
+                // Its lab's progress (M7 D10.3) when the app sent none: the
+                // section comes last, so the preview's numbers still hold,
+                // and its secret-looking pieces stay out.
+                if input.lab.is_none() {
+                    input.lab = c.workspaces.lab(&wid)?.map(Box::new);
+                }
                 let md = crate::assessment::assessment_report(&input, &include);
                 crate::proxy::write_replacing(&dest, |out| {
                     std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
@@ -765,6 +890,117 @@ async fn run_ticketed(
     }
     emit_list(core).await;
     Ok(())
+}
+
+fn lab_event(core: &SharedCore, id: String, update: LabUpdate) {
+    core.emit(Event::Lab { id, update });
+}
+
+/// Runs a lab command (M7 F18) on a blocking thread; every answer, a
+/// failure too, is an `Event::Lab`. The typed flag is dropped (and wiped)
+/// with the command.
+async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
+    match cmd {
+        WorkspaceCommand::LoadLab { id, path } => {
+            let r = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.load_lab(&parse_id(&id)?, &path)
+            })
+            .await;
+            let update = match r {
+                Ok(view) => LabUpdate::Loaded(view),
+                Err(e) => LabUpdate::Failed(werr(LAB_LOAD_FAILED, &e)),
+            };
+            lab_event(core, id, update);
+        }
+        WorkspaceCommand::SubmitFlag {
+            id,
+            challenge,
+            flag,
+        } => {
+            let r = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.submit_flag(&parse_id(&id)?, &challenge, &flag)
+            })
+            .await;
+            match r {
+                Ok((check, view)) => {
+                    lab_event(core, id.clone(), LabUpdate::Flag(check));
+                    lab_event(core, id, LabUpdate::Loaded(view));
+                }
+                Err(e) => lab_event(core, id, LabUpdate::Failed(werr(FLAG_CHECK_FAILED, &e))),
+            }
+        }
+        WorkspaceCommand::RevealHint { id, challenge } => {
+            let r = blocking(core, {
+                let id = id.clone();
+                let challenge = challenge.clone();
+                move |c| c.workspaces.reveal_hint(&parse_id(&id)?, &challenge)
+            })
+            .await;
+            match r {
+                Ok((index, view)) => {
+                    lab_event(core, id.clone(), LabUpdate::Hint { challenge, index });
+                    lab_event(core, id, LabUpdate::Loaded(view));
+                }
+                Err(e) => lab_event(core, id, LabUpdate::Failed(werr(HINT_FAILED, &e))),
+            }
+        }
+        WorkspaceCommand::SetLabNotes {
+            id,
+            challenge,
+            text,
+        } => {
+            let r = blocking(core, {
+                let id = id.clone();
+                move |c| {
+                    c.workspaces
+                        .set_lab_notes(&parse_id(&id)?, &challenge, &text)
+                }
+            })
+            .await;
+            let update = match r {
+                Ok((_, view)) => LabUpdate::Loaded(view),
+                Err(e) => LabUpdate::Failed(werr(LAB_NOTES_FAILED, &e)),
+            };
+            lab_event(core, id, update);
+        }
+        WorkspaceCommand::WriteUp { id, dest, include } => {
+            let path = dest.clone();
+            let r = blocking(core, {
+                let id = id.clone();
+                move |c| {
+                    let lab = c.workspaces.lab(&parse_id(&id)?)?.ok_or_else(|| {
+                        WorkspaceError::Refused("Load a lab into this workspace first".into())
+                    })?;
+                    let md = crate::lab::write_up_with(&lab, &include);
+                    crate::proxy::write_replacing(&dest, |out| {
+                        std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
+                    })
+                    .map_err(WorkspaceError::Io)
+                }
+            })
+            .await;
+            let update = match r {
+                Ok(()) => LabUpdate::Saved(path),
+                Err(e) => LabUpdate::Failed(werr(WRITE_UP_FAILED, &e)),
+            };
+            lab_event(core, id, update);
+        }
+        WorkspaceCommand::SavePack { draft, dest } => {
+            let path = dest.clone();
+            let r = blocking(core, move |_| {
+                crate::lab::save_pack(*draft, &dest).map_err(WorkspaceError::from)
+            })
+            .await;
+            let update = match r {
+                Ok(_) => LabUpdate::Saved(path),
+                Err(e) => LabUpdate::Failed(werr(PACK_SAVE_FAILED, &e)),
+            };
+            lab_event(core, String::new(), update);
+        }
+        _ => {}
+    }
 }
 
 /// The Frida plan of a device's runs (oldest first): one entry per app,
@@ -1153,6 +1389,180 @@ mod tests {
         assert!(!format!("{cmd:?}").contains("hunter2"));
     }
 
+    /// M7 T31 (pre-flight #32): the lab commands answer with `Event::Lab`,
+    /// failures too; Details sends the lab; the report takes the
+    /// workspace's lab when the app sent none.
+    #[tokio::test]
+    async fn lab_commands_answer_with_lab_events() {
+        use crate::lab::{DraftChallenge, FlagCheck, LabUpdate, PackDraft};
+        let (dir, core, id, events) = fx();
+        let labs = |events: &std::sync::mpsc::Receiver<Event>| {
+            events
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::Lab { id, update } => Some((id, update)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // The author tool's Save: a pack file, answered with an empty id.
+        let pack = dir.path().join("lab.aemulab");
+        let draft = PackDraft {
+            title: "Lab".into(),
+            challenges: vec![DraftChallenge {
+                id: "c1".into(),
+                title: "First".into(),
+                hints: vec!["look".into()],
+                ..DraftChallenge::default()
+            }],
+            flags: vec![zeroize::Zeroizing::new("FLAG{c0ffee-5eed}".into())],
+            ..PackDraft::default()
+        };
+        run(
+            &core,
+            WorkspaceCommand::SavePack {
+                draft: Box::new(draft),
+                dest: pack.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(matches!(&got[..], [(i, LabUpdate::Saved(p))] if i.is_empty() && *p == pack));
+        let wid = id.to_string();
+        run(
+            &core,
+            WorkspaceCommand::LoadLab {
+                id: wid.clone(),
+                path: pack.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(matches!(&got[..], [(i, LabUpdate::Loaded(_))] if *i == wid));
+        run(
+            &core,
+            WorkspaceCommand::SubmitFlag {
+                id: wid.clone(),
+                challenge: "c1".into(),
+                flag: crate::SecretText::new("FLAG{c0ffee-5eed}".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(matches!(
+            &got[..],
+            [(_, LabUpdate::Flag(FlagCheck::Correct)), (_, LabUpdate::Loaded(v))] if v.solved() == 1
+        ));
+        run(
+            &core,
+            WorkspaceCommand::RevealHint {
+                id: wid.clone(),
+                challenge: "c1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(matches!(
+            &got[..],
+            [(_, LabUpdate::Hint { challenge, index: 0 }), (_, LabUpdate::Loaded(_))] if challenge == "c1"
+        ));
+        // No second hint: a failure, as a lab event.
+        run(
+            &core,
+            WorkspaceCommand::RevealHint {
+                id: wid.clone(),
+                challenge: "c1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(
+            matches!(&got[..], [(_, LabUpdate::Failed(e))] if e.title == crate::lab::HINT_FAILED)
+        );
+        run(
+            &core,
+            WorkspaceCommand::SetLabNotes {
+                id: wid.clone(),
+                challenge: "c1".into(),
+                text: "in logcat".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = labs(&events);
+        assert!(matches!(&got[..], [(_, LabUpdate::Loaded(v))]
+            if v.progress.challenges[0].notes == "in logcat"));
+        run(&core, WorkspaceCommand::Details(wid.clone()))
+            .await
+            .unwrap();
+        assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Loaded(_))]));
+        let dest = dir.path().join("write-up.md");
+        run(
+            &core,
+            WorkspaceCommand::WriteUp {
+                id: wid.clone(),
+                dest: dest.clone(),
+                include: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Saved(p))] if *p == dest));
+        let md = std::fs::read_to_string(&dest).unwrap();
+        assert!(md.contains("in logcat") && md.contains("First"));
+        assert!(!md.contains("c0ffee"));
+        // A pack that isn't one: Failed, with the load title.
+        let bad = dir.path().join("bad.aemulab");
+        std::fs::write(&bad, b"{}").unwrap();
+        run(
+            &core,
+            WorkspaceCommand::LoadLab {
+                id: wid.clone(),
+                path: bad,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Failed(e))]
+            if e.title == crate::lab::LAB_LOAD_FAILED));
+        // The report reads the lab when none is sent.
+        let input = ReportInput {
+            workspace: "Assessment".into(),
+            range: None,
+            saved: OffsetDateTime::now_utc(),
+            devices: vec![],
+            apps: vec![],
+            analysed: vec![],
+            items: vec![],
+            suppressions: vec![],
+            notes: String::new(),
+            app_version: "1.5.0".into(),
+            lab: None,
+        };
+        let report = dir.path().join("report.md");
+        run(
+            &core,
+            WorkspaceCommand::Report {
+                id: wid,
+                dest: report.clone(),
+                include: vec![],
+                input: Box::new(input),
+            },
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            md.contains("## Lab") && md.contains("Solved 1 of 1"),
+            "{md}"
+        );
+    }
+
     /// M7 T22: Report writes the report of the input shown in the preview,
     /// with only the ticked secret-looking pieces; a gone workspace writes
     /// nothing.
@@ -1177,6 +1587,7 @@ mod tests {
             suppressions: vec![],
             notes: format!("found {aws}"),
             app_version: "1.5.0".into(),
+            lab: None,
         };
         assert_eq!(report_preview(&input).secret_looking.len(), 1);
         let dest = dir.path().join("report.md");

@@ -38,6 +38,7 @@ mod history;
 mod hsts;
 mod intercept;
 mod intruder;
+mod lab;
 mod launcher;
 mod logevents;
 mod logquery;
@@ -270,7 +271,7 @@ pub use highlights::{
     MAX_HIGHLIGHT_DEVICES, MAX_KEPT, MAX_MARKS_PER_WORD, MAX_MATCH_TEXT, MAX_WORD_CHARS, MAX_WORDS,
     Mark, MatchBucket, MatchEntry, MatchList, NEWER_VERSION_KEPT, PresetColor, ReportSection,
     SNIPPET_CHARS, ShownSnippet, Snippet, TrafficHighlights, WordHit, WordKey, copy_text,
-    looks_secret, paint_runs, word_problem,
+    looks_secret, paint_runs, with_flag_format, word_problem,
 };
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
@@ -283,6 +284,15 @@ pub use intruder::{
     count_payload_file, expand, host_port, load_payloads, positions, request_count,
 };
 pub use intruder::{COUNT_CHANGED, FILE_CHANGED};
+pub use lab::{
+    Challenge, ChallengeProgress, DraftChallenge, FLAG_ADVICE, FLAG_CHECK_FAILED, FlagCheck,
+    HINT_FAILED, LAB_EXT, LAB_FILE, LAB_FORMAT, LAB_LOAD_FAILED, LAB_NOTES_FAILED, LOOKS_LIKE_FLAG,
+    LabApp, LabError, LabPack, LabProgress, LabUpdate, LabView, MAX_APPS as MAX_LAB_APPS,
+    MAX_CHALLENGE_NOTES, MAX_CHALLENGES, MAX_DESCRIPTION, MAX_FLAG, MAX_FLAG_FORMAT, MAX_HINT,
+    MAX_HINTS, MAX_LINK, MAX_PACK_BYTES, PACK_SAVE_FAILED, PackDraft, WRITE_UP_FAILED,
+    WriteUpPreview, build_pack, check_flag, flag_hash, parse_pack, valid_challenge_id, write_up,
+    write_up_preview, write_up_with,
+};
 pub use launcher::{
     BindType, Binding, COMMAND_TOO_LONG, DEFAULT_TRAVERSAL_TARGET, Extra, ExtraType,
     LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec, LaunchText, MAX_BINDINGS,
@@ -863,6 +873,12 @@ pub enum Event {
     WorkspaceDetails {
         id: String,
         details: Box<WorkspaceDetails>,
+    },
+    /// A lab answer for workspace `id` (M7 F18; empty for a lab pack saved
+    /// by the author tool, which has no workspace).
+    Lab {
+        id: String,
+        update: LabUpdate,
     },
     /// Workspace `id`'s suppressions (M7 F10), in the order recorded:
     /// after `WorkspaceCommand::Suppress`, `Unsuppress` and `Details`.

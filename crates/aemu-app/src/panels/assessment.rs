@@ -667,6 +667,7 @@ mod tests {
             suppressions: vec![],
             notes: "key AKIAABCDEFGHIJKLMNOP".into(), // secret-scan:allow (a fake key)
             app_version: "1.4.0".into(),
+            lab: None,
         }
     }
 

@@ -573,6 +573,19 @@ impl fmt::Debug for ReportItem {
     }
 }
 
+/// `text` in a code fence longer than any run of backticks in it: kept as
+/// written and never rendered.
+pub(crate) fn fenced(text: &str) -> String {
+    let mut run = 0;
+    let mut longest = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{fence}\n{text}\n{fence}")
+}
+
 /// What the report is written from: the workspace's name, the time range of
 /// the evidence and when it is saved (both at the offset to show), the
 /// devices and apps, the items, the workspace's suppressions and notes.
@@ -592,6 +605,10 @@ pub struct ReportInput {
     pub suppressions: Vec<Suppression>,
     pub notes: String,
     pub app_version: String,
+    /// The workspace's lab, when one is loaded (M7 F18): its progress is
+    /// the report's last section. The core fills it from the workspace
+    /// when the app sends none.
+    pub lab: Option<Box<crate::lab::LabView>>,
 }
 
 /// The issue of a TLS rejection whose reason wasn't checked in time.
@@ -612,6 +629,7 @@ impl fmt::Debug for ReportInput {
             .field("items", &self.items.len())
             .field("suppressions", &self.suppressions.len())
             .field("notes", &format!("<{} bytes>", self.notes.len()))
+            .field("lab", &self.lab.is_some())
             .finish()
     }
 }
@@ -631,17 +649,33 @@ pub struct ReportPreview {
 /// The pieces of text the report shows, numbered in the order it writes
 /// them: one that looks like a secret is left out unless its number is in
 /// `include`.
-struct Pieces<'a> {
+pub(crate) struct Pieces<'a> {
     include: &'a [usize],
     next: usize,
-    secret_looking: Vec<(usize, &'static str)>,
-    labels: Vec<String>,
+    pub(crate) secret_looking: Vec<(usize, &'static str)>,
+    pub(crate) labels: Vec<String>,
 }
 
-impl Pieces<'_> {
+impl<'a> Pieces<'a> {
+    /// Pieces numbered from 0; those in `include` go in even when they look
+    /// like secrets.
+    pub(crate) fn new(include: &'a [usize]) -> Pieces<'a> {
+        Pieces {
+            include,
+            next: 0,
+            secret_looking: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
     /// `shown(text)`, or the left-out marker when `text` looks like a
     /// secret and isn't included.
-    fn put(&mut self, text: &str, label: &str, shown: impl FnOnce(&str) -> String) -> String {
+    pub(crate) fn put(
+        &mut self,
+        text: &str,
+        label: &str,
+        shown: impl FnOnce(&str) -> String,
+    ) -> String {
         let n = self.next;
         self.next += 1;
         if let Some(rule) = crate::secrets::rule_ids_in(text).first().copied() {
@@ -658,7 +692,7 @@ impl Pieces<'_> {
 /// `text` as Markdown text: line breaks as spaces, other control and
 /// invisible characters dropped, every character Markdown or HTML acts on
 /// escaped, at most `max` characters.
-fn md_text(text: &str, max: usize) -> String {
+pub(crate) fn md_text(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut chars = text
         .chars()
@@ -711,7 +745,7 @@ pub fn local_time(t: OffsetDateTime) -> OffsetDateTime {
 }
 
 /// `t` as `2026-12-21 09:05 +01:00` (24-hour, its own offset).
-fn stamp(t: OffsetDateTime) -> String {
+pub(crate) fn stamp(t: OffsetDateTime) -> String {
     let off = t.offset();
     let secs = off.whole_seconds();
     let sign = if secs < 0 { '-' } else { '+' };
@@ -957,20 +991,15 @@ fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize
     if notes.trim().is_empty() {
         md.push_str("No notes.\n");
     } else {
-        let block = pieces.put(&notes, "Your notes", |t| {
-            // A fence longer than any run of backticks in the notes: they
-            // are kept as written and never rendered.
-            let mut run = 0;
-            let mut longest = 0;
-            for c in t.chars() {
-                run = if c == '`' { run + 1 } else { 0 };
-                longest = longest.max(run);
-            }
-            let fence = "`".repeat((longest + 1).max(3));
-            format!("{fence}\n{t}\n{fence}")
-        });
+        let block = pieces.put(&notes, "Your notes", fenced);
         md.push_str(&block);
         md.push('\n');
+    }
+    // The lab's progress last (M7 D10.3), so the numbers of the pieces
+    // before it are the same with and without a lab.
+    if let Some(lab) = &input.lab {
+        md.push_str("\n## Lab\n\n");
+        md.push_str(&crate::lab::report_section(lab, pieces));
     }
     let suppressed = hidden.values().sum();
     (md, shown, suppressed)
@@ -980,12 +1009,7 @@ fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize
 /// like a secret (as `export_preview` judges notes and rules), named in
 /// words, and the item counts.
 pub fn report_preview(input: &ReportInput) -> ReportPreview {
-    let mut pieces = Pieces {
-        include: &[],
-        next: 0,
-        secret_looking: Vec::new(),
-        labels: Vec::new(),
-    };
+    let mut pieces = Pieces::new(&[]);
     let (_, items, suppressed) = render(input, &mut pieces);
     ReportPreview {
         secret_looking: pieces.secret_looking,
@@ -1005,12 +1029,7 @@ pub fn report_preview(input: &ReportInput) -> ReportPreview {
 /// like a secret is left out unless its number (from [`report_preview`])
 /// is in `include_secret_looking`.
 pub fn assessment_report(input: &ReportInput, include_secret_looking: &[usize]) -> String {
-    let mut pieces = Pieces {
-        include: include_secret_looking,
-        next: 0,
-        secret_looking: Vec::new(),
-        labels: Vec::new(),
-    };
+    let mut pieces = Pieces::new(include_secret_looking);
     render(input, &mut pieces).0
 }
 
@@ -1354,6 +1373,7 @@ mod report_tests {
             suppressions: Vec::new(),
             notes: String::new(),
             app_version: "1.5.0".into(),
+            lab: None,
         }
     }
 

@@ -2041,6 +2041,7 @@ mod tests {
             suppressions: list.clone(),
             notes: String::new(),
             app_version: "1".into(),
+            lab: None,
         };
 
         // Answered: the real reasons, the suppression hides a1.test.
