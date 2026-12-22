@@ -44,6 +44,13 @@ pub struct AppPaths {
     /// The user's workbench notes per APK, `a-<sha256>.json` each
     /// (owner-only, as `backups`; M7 F13).
     pub annotations: PathBuf,
+    /// Patched APKs, `<package>-<versionCode>-<stamp>.apk` and their
+    /// re-signed splits (owner-only, as `backups`; M7 F19). Never cleaned
+    /// automatically: these are the user's results.
+    pub patched: PathBuf,
+    /// The APK signing key's public certificate, `cert.der` (owner-only;
+    /// the key itself is in `keys`, M7 F19).
+    pub signing: PathBuf,
 }
 
 impl AppPaths {
@@ -63,6 +70,8 @@ impl AppPaths {
             backups: root.join("backups"),
             scripts: root.join("scripts"),
             annotations: root.join("annotations"),
+            patched: root.join("patched"),
+            signing: root.join("signing"),
             root,
         }
     }
@@ -83,7 +92,8 @@ impl AppPaths {
     }
 
     /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces`,
-    /// `keys`, `backups`, `scripts` and `annotations` are made owner-only (0700 on Unix;
+    /// `keys`, `backups`, `scripts`, `annotations`, `patched` and `signing` are made
+    /// owner-only (0700 on Unix;
     /// on Windows `keys`, `backups`, `scripts` and `annotations` get the protected
     /// owner-only DACL, the rest
     /// rely on the user profile's permissions).
@@ -105,6 +115,8 @@ impl AppPaths {
         crate::ensure_owner_only_dir(&self.backups)?;
         crate::ensure_owner_only_dir(&self.scripts)?;
         crate::ensure_owner_only_dir(&self.annotations)?;
+        crate::ensure_owner_only_dir(&self.patched)?;
+        crate::ensure_owner_only_dir(&self.signing)?;
         Ok(())
     }
 }
@@ -187,6 +199,8 @@ mod tests {
         assert_eq!(p.backups, root.join("backups"));
         assert_eq!(p.scripts, root.join("scripts"));
         assert_eq!(p.annotations, root.join("annotations"));
+        assert_eq!(p.patched, root.join("patched"));
+        assert_eq!(p.signing, root.join("signing"));
         assert_eq!(p.root, root);
     }
 
@@ -205,6 +219,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = AppPaths::from_root(tmp.path().join("new-root"));
         owner_only_after_ensure(&p, &p.annotations);
+    }
+
+    /// Patched APKs (M7 F19) and the signing certificate's folder are
+    /// owner-only as the scripts are.
+    #[test]
+    fn patched_and_signing_dirs_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = AppPaths::from_root(tmp.path().join("new-root"));
+        owner_only_after_ensure(&p, &p.patched);
+        owner_only_after_ensure(&p, &p.signing);
     }
 
     fn owner_only_after_ensure(p: &AppPaths, dir: &Path) {

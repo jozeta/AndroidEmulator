@@ -92,6 +92,11 @@ pub(crate) struct Session {
     pub(crate) search: Mutex<Option<Arc<AtomicBool>>>,
     /// The code, strings, xref and native caches (T11).
     pub(crate) code: super::code::CodeState,
+    /// The last successful patch build (M7 F19), whose DEX waits in this
+    /// folder for "Create patched APK…".
+    pub(crate) patch: Mutex<Option<crate::patch::Pending>>,
+    /// One patch build or create at a time.
+    pub(crate) patch_turn: tokio::sync::Mutex<()>,
 }
 
 fn apk_error(e: &ApkError) -> UserError {
@@ -482,7 +487,19 @@ impl Session {
             inflating: Mutex::default(),
             search: Mutex::default(),
             code: super::code::CodeState::default(),
+            patch: Mutex::default(),
+            patch_turn: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// The APK index and exact entry name of `row`, for the patch flow
+    /// (M7 F19): only a row whose raw name is UTF-8.
+    pub(crate) fn patch_place(&self, row: usize) -> Option<(usize, String)> {
+        let r = self.rows.get(row)?;
+        if !r.utf8 {
+            return None;
+        }
+        Some((usize::try_from(r.apk).ok()?, r.name.to_string()))
     }
 
     /// The exact key of row number `n`: by name when the raw name is UTF-8,

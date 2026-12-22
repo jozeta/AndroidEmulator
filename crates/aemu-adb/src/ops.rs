@@ -876,6 +876,53 @@ impl Adb {
         })
     }
 
+    /// Installs a patched build (M7 D19.8) as a new install: one file with
+    /// `adb install -t <apk>`, a base and its splits (base first) with
+    /// `adb install-multiple -t <apk>…`. Never `-r` (replace) or `-d`
+    /// (downgrade): the caller uninstalls the old app first. `-t` as
+    /// Apps → Install APK has it. `Ok` only when adb prints `Success`.
+    pub async fn install_multiple(
+        &self,
+        serial: &str,
+        apks: &[std::path::PathBuf],
+    ) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        if apks.is_empty() {
+            return Err(AdbError::DeviceRefused {
+                reason: "no APK to install".into(),
+            });
+        }
+        let verb = if apks.len() == 1 {
+            "install"
+        } else {
+            "install-multiple"
+        };
+        let mut argv = os(&["-s", serial, verb, "-t"]);
+        argv.extend(apks.iter().map(|p| local_arg(p)));
+        let exec = self.exec(&argv, INSTALL_TIMEOUT).await?;
+        if exec.stdout.lines().any(|l| l.trim() == "Success") {
+            return Ok(());
+        }
+        let text = format!("{}\n{}", exec.stdout, exec.stderr);
+        Err(AdbError::DeviceRefused {
+            reason: install_failure_reason(&text),
+        })
+    }
+
+    /// `pm uninstall <pkg>` (the app and its data for every user); `Ok`
+    /// only when the device answers `Success`.
+    pub async fn uninstall(&self, serial: &str, pkg: &str) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        let exec = self.shell_exec(serial, &["pm", "uninstall", pkg]).await?;
+        if exec.stdout.lines().any(|l| l.trim() == "Success") {
+            return Ok(());
+        }
+        Err(AdbError::DeviceRefused {
+            reason: first_nonempty_line(&format!("{}\n{}", exec.stdout, exec.stderr)),
+        })
+    }
+
     /// `/proc/net/tcp` and `/proc/net/tcp6` in one device script, each after
     /// its section marker (read with [`crate::parse_guest_sockets`]); call it
     /// as root. At most [`crate::NET_CAP`] bytes: a longer output is cut
@@ -2145,6 +2192,7 @@ mod tests {
         FIND_RECENT_LS, INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, LS_LABZ_APPDATA,
     };
     use aemu_testkit::scripts::{AdbRule, argv_words as argv, scripted_adb};
+    use std::path::PathBuf;
 
     const S: &str = "emulator-5554";
 
@@ -2337,6 +2385,90 @@ mod tests {
             argv(&log),
             ["-P", "5137", "-s", S, "install", "-r", "-t", "/tmp/a b.apk"]
         );
+    }
+
+    /// A patched build (M7 D19.8) goes on with no `-r` and no `-d`: one
+    /// file with `install`, a base with its splits with `install-multiple`.
+    #[tokio::test]
+    async fn install_multiple_argv_never_replaces_or_downgrades() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*install*", INSTALL_SUCCESS)]);
+        adb.install_multiple(S, &[PathBuf::from("/tmp/a b.apk")])
+            .await
+            .expect("installed");
+        assert_eq!(
+            argv(&log),
+            ["-P", "5137", "-s", S, "install", "-t", "/tmp/a b.apk"]
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*install*", INSTALL_SUCCESS)]);
+        let files = [
+            PathBuf::from("/p/base.apk"),
+            PathBuf::from("-split1.apk"),
+            PathBuf::from("/p/split2.apk"),
+        ];
+        adb.install_multiple(S, &files).await.expect("installed");
+        assert_eq!(
+            argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                S,
+                "install-multiple",
+                "-t",
+                "/p/base.apk",
+                "./-split1.apk",
+                "/p/split2.apk"
+            ]
+        );
+        assert!(!argv(&log).iter().any(|w| w == "-r" || w == "-d"));
+        // Nothing to install is refused before adb runs.
+        let before = argv(&log).len();
+        assert!(adb.install_multiple(S, &[]).await.is_err());
+        assert_eq!(argv(&log).len(), before);
+        // A failure is the device's reason.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*install*", INSTALL_NO_ABIS).exit(1)],
+        );
+        let err = adb.install_multiple(S, &files).await.expect_err("refused");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason == "INSTALL_FAILED_NO_MATCHING_ABIS"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_is_pm_uninstall_and_needs_success() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'pm' 'uninstall'\"*", "Success\n")],
+        );
+        adb.uninstall(S, "com.a").await.expect("uninstalled");
+        let words = argv(&log);
+        let at = words.iter().position(|w| w == "shell").expect("shell sent");
+        assert_eq!(words[at + 1..], ["'pm'", "'uninstall'", "'com.a'"]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok(
+                "*\"'pm' 'uninstall'\"*",
+                "Failure [DELETE_FAILED_INTERNAL_ERROR]\n",
+            )],
+        );
+        let err = adb.uninstall(S, "com.a").await.expect_err("refused");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("DELETE_FAILED_INTERNAL_ERROR")),
+            "{err:?}"
+        );
+        // A bad package name never reaches the device.
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let before = argv(&log).len();
+        assert!(adb.uninstall(S, "com.a; rm").await.is_err());
+        assert_eq!(argv(&log).len(), before);
     }
 
     #[tokio::test]

@@ -70,7 +70,7 @@ impl TestEl {
     }
 
     /// An `android:` attribute with its resource id.
-    pub(crate) fn android(mut self, name: &str, res_id: u32, value: TestVal) -> TestEl {
+    pub fn android(mut self, name: &str, res_id: u32, value: TestVal) -> TestEl {
         self.attrs
             .push(TestAttr::new(name, true, Some(res_id), value));
         self

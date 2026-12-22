@@ -267,6 +267,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "x509-parser",
  "zeroize",
  "zip",
 ]

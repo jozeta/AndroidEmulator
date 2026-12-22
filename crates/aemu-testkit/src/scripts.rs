@@ -403,6 +403,128 @@ pub const AM_GET_INACTIVE_IDLE: &str = "Idle=true\n";
 /// What `am get-inactive <package>` prints for an active app.
 pub const AM_GET_INACTIVE_ACTIVE: &str = "Idle=false\n";
 
+/// `dumpsys package com.a` on an Android 11 (API 30) image for an
+/// installed app at version 50 with one signer (for a [`scripted_adb`]
+/// rule). Written after the field order of AOSP `PackageManagerService`'s
+/// `dumpPackageLPr` at android-11; not captured from a device.
+pub const DUMPSYS_PACKAGE_API30: &str = "\
+Activity Resolver Table:
+  Non-Data Actions:
+      android.intent.action.MAIN:
+        7d1e2f0 com.a/.MainActivity filter 3a4b5c6
+Key Set Manager:
+  [com.a]
+      Signing KeySets: 52
+Packages:
+  Package [com.a] (6c1d2e3):
+    userId=10150
+    pkg=Package{8b7a6c5 com.a}
+    codePath=/data/app/~~Zm9v==/com.a-QmFy==
+    resourcePath=/data/app/~~Zm9v==/com.a-QmFy==
+    legacyNativeLibraryDir=/data/app/~~Zm9v==/com.a-QmFy==/lib
+    primaryCpuAbi=null
+    secondaryCpuAbi=null
+    versionCode=50 minSdk=24 targetSdk=30
+    versionName=5.0
+    splits=[base]
+    apkSigningVersion=2
+    applicationInfo=ApplicationInfo{4e5f6a7 com.a}
+    flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ]
+    forceQueryable=false
+    queriesPackages=[]
+    dataDir=/data/user/0/com.a
+    supportsScreens=[small, medium, large, xlarge, resizeable, anyDensity]
+    timeStamp=2026-12-20 10:00:01
+    firstInstallTime=2026-12-20 10:00:02
+    lastUpdateTime=2026-12-20 10:00:02
+    signatures=PackageSignatures{1a2b3c4 version:2, signatures:[3e8f1a2b], past signatures:[]}
+    installPermissionsFixed=true
+    pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    User 0: ceDataInode=8812 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+";
+
+/// `dumpsys package com.a` on an Android 14 (API 34) image: version 7,
+/// signed with v3 and a rotated key (one past signer). Written after the
+/// field order at android-14; not captured from a device.
+pub const DUMPSYS_PACKAGE_API34: &str = "\
+Packages:
+  Package [com.a] (2f3e4d5):
+    appId=10180
+    pkg=Package{9c8b7a6 com.a}
+    codePath=/data/app/~~YWJj==/com.a-ZGVm==
+    resourcePath=/data/app/~~YWJj==/com.a-ZGVm==
+    legacyNativeLibraryDir=/data/app/~~YWJj==/com.a-ZGVm==/lib
+    extractNativeLibs=false
+    primaryCpuAbi=arm64-v8a
+    secondaryCpuAbi=null
+    cpuAbiOverride=null
+    versionCode=7 minSdk=26 targetSdk=34
+    minExtensionVersions=[]
+    versionName=1.0.7
+    usesNonSdkApi=false
+    splits=[base, config.arm64_v8a]
+    apkSigningVersion=3
+    flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ]
+    forceQueryable=false
+    queriesPackages=[]
+    dataDir=/data/user/0/com.a
+    supportsScreens=[small, medium, large, xlarge, resizeable, anyDensity]
+    timeStamp=2026-12-21 08:30:11
+    lastUpdateTime=2026-12-21 08:30:12
+    firstInstallTime=2026-12-21 08:30:12
+    installerPackageName=null
+    signatures=PackageSignatures{5d6e7f8 version:3, signatures:[a1b2c3d4], past signatures:[9e8d7c6b flags: 2, a1b2c3d4 flags: 23]}
+    installPermissionsFixed=true
+    pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]
+    User 0: ceDataInode=9934 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+Hidden system packages:
+  Package [com.a] (0a1b2c3):
+    versionCode=1 minSdk=26 targetSdk=34
+";
+
+/// `dumpsys package com.a` on an Android 16 (API 36) image: version
+/// 120000, two signers. Written after the field order at android-16; not
+/// captured from a device.
+pub const DUMPSYS_PACKAGE_API36: &str = "\
+Domain verification status:
+  com.a:
+    ID: 4f2c1e0a-0000-4000-8000-000000000001
+    Signatures: [AB:CD:EF]
+Packages:
+  Package [com.a] (7e8f9a0):
+    appId=10210
+    pkg=Package{1b2c3d4 com.a}
+    codePath=/data/app/~~cXJz==/com.a-dHV2==
+    resourcePath=/data/app/~~cXJz==/com.a-dHV2==
+    legacyNativeLibraryDir=/data/app/~~cXJz==/com.a-dHV2==/lib
+    extractNativeLibs=false
+    primaryCpuAbi=arm64-v8a
+    secondaryCpuAbi=null
+    cpuAbiOverride=null
+    versionCode=120000 minSdk=28 targetSdk=36
+    minExtensionVersions=[]
+    versionName=12.0
+    usesNonSdkApi=false
+    splits=[base]
+    apkSigningVersion=3
+    flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ]
+    forceQueryable=false
+    queriesPackages=[]
+    dataDir=/data/user/0/com.a
+    supportsScreens=[small, medium, large, xlarge, resizeable, anyDensity]
+    timeStamp=2026-12-22 07:00:01
+    lastUpdateTime=2026-12-22 07:00:02
+    firstInstallTime=2026-12-22 07:00:02
+    installerPackageName=null
+    signatures=PackageSignatures{2c3d4e5 version:3, signatures:[0f1e2d3c, 4b5a6978], past signatures:[]}
+    installPermissionsFixed=true
+    pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    User 0: ceDataInode=10021 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+";
+
 /// The `insert`, `update`, `delete` and `read` parts of the usage text
 /// `content` prints with no arguments, as AOSP's `Content.java` has it from
 /// Android 11 (API 30, tag android-11.0.0_r48) to today's main branch (the

@@ -1026,6 +1026,90 @@ fn class_view(
     Ok(update)
 }
 
+/// What a patch build (M7 F19) needs of one class: the APK (by its index
+/// in the session) and exact entry name of the DEX that defines it as
+/// Android loads it, that DEX's bytes, and the class's whole plain smali
+/// (real names, no notes) as the editor shows it.
+pub(crate) struct PatchSource {
+    pub(crate) apk: usize,
+    pub(crate) entry: String,
+    pub(crate) dex: Vec<u8>,
+    pub(crate) old_smali: String,
+}
+
+impl fmt::Debug for PatchSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PatchSource(apk: {}, entry: {} bytes, dex: {} bytes, smali: {} bytes)",
+            self.apk,
+            self.entry.len(),
+            self.dex.len(),
+            self.old_smali.len()
+        )
+    }
+}
+
+/// The whole plain smali of class `class` of `dex`: every method, asked
+/// `MAX_METHODS_PER_REQUEST` at a time, the later parts without their
+/// header lines.
+pub(crate) fn whole_class_smali(dex: &Dex, class: usize) -> String {
+    let opts = options(None);
+    let first = aemu_apk::class_smali_with(dex, class, 0..aemu_apk::MAX_METHODS_PER_REQUEST, &opts);
+    let mut text = first.text;
+    let mut more = first.more_methods;
+    let mut at = aemu_apk::MAX_METHODS_PER_REQUEST;
+    while more && at < aemu_apk::MAX_CLASS_METHODS.saturating_add(aemu_apk::MAX_METHODS_PER_REQUEST)
+    {
+        let part = aemu_apk::class_smali_with(
+            dex,
+            class,
+            at..at.saturating_add(aemu_apk::MAX_METHODS_PER_REQUEST),
+            &opts,
+        );
+        if let Some(start) = part.text.find("\n.method ") {
+            text.push_str(part.text.get(start..).unwrap_or_default());
+        }
+        more = part.more_methods;
+        at = at.saturating_add(aemu_apk::MAX_METHODS_PER_REQUEST);
+    }
+    plain_code(&text)
+}
+
+/// [`PatchSource`] of class `class` (its descriptor).
+pub(crate) async fn patch_source(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    class: String,
+) -> Result<PatchSource, UserError> {
+    let index = class_index(core, s, at).await?;
+    on_session(s, move |s| {
+        let (unit, def) = find_class(&index, &class).ok_or_else(no_class)?;
+        let file = dex_file(s, unit.row)?;
+        if file.dexes.len() != 1 {
+            return Err(uerr(
+                aemu_apk::WriteError::Container.to_string(),
+                "Nothing was changed.",
+                "",
+            ));
+        }
+        let dex = file.dexes.first().ok_or_else(no_class)?;
+        let old_smali = guarded(|| whole_class_smali(dex, def as usize))?;
+        let (apk, entry) = s.patch_place(unit.row).ok_or_else(no_class)?;
+        let bytes = dex.bytes().to_vec();
+        drop(file);
+        trim(s);
+        Ok(PatchSource {
+            apk,
+            entry,
+            dex: bytes,
+            old_smali,
+        })
+    })
+    .await
+}
+
 /// Method `idx`'s key (`Lcls;->name(params)ret`) when it is at most `max`
 /// bytes; `None` past it (checked as it is built) or when unreadable.
 fn method_key(dex: &Dex, idx: u32, max: usize) -> Option<String> {

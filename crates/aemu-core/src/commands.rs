@@ -164,6 +164,9 @@ pub enum Command {
     },
     /// An APK workbench command (see [`crate::WorkbenchCommand`]).
     Workbench(crate::WorkbenchCommand),
+    /// A patch and re-sign command (see [`crate::PatchCommand`]), answered
+    /// by `Event::Patch`.
+    Patch(crate::PatchCommand),
     /// A Settings command for the host backups of edited device files;
     /// answered with `Event::FileBackups`.
     FileBackups(crate::BackupsCommand),
@@ -388,6 +391,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             crate::scripts::handle(core, Some(request), cmd)
         }
         Command::Workbench(cmd) => crate::workbench::handle(core, cmd),
+        Command::Patch(cmd) => crate::patch::handle(core, cmd),
         Command::FileBackups(cmd) => crate::filebackup::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}

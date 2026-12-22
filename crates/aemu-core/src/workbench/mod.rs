@@ -952,6 +952,57 @@ fn session(core: &SharedCore, id: WorkbenchId) -> Result<Arc<Session>, UserError
     inner(core).sessions.get(&id.0).cloned().ok_or_else(gone)
 }
 
+pub(crate) use code::{PatchSource, whole_class_smali};
+
+/// A workbench session as the patch flow (M7 F19) sees it: its APK copies
+/// (read only, never changed), its folder, the last build and the turn
+/// that keeps one build or create at a time.
+pub(crate) struct PatchSession(Arc<Session>);
+
+impl PatchSession {
+    /// The APK copies in the session's order (base first).
+    pub(crate) fn apk_paths(&self) -> Vec<PathBuf> {
+        self.0.apk_files().into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// The session's owner-only folder.
+    pub(crate) fn root(&self) -> PathBuf {
+        self.0.root.clone()
+    }
+
+    /// The last successful build.
+    pub(crate) fn pending(&self) -> std::sync::MutexGuard<'_, Option<crate::patch::Pending>> {
+        self.0.patch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One build or create at a time.
+    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.patch_turn.lock().await
+    }
+
+    /// Whether Close or quit closed the session.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    /// The class `class`'s DEX and plain smali ([`PatchSource`]); the
+    /// class index is built first when needed (its notes go to `request`).
+    pub(crate) async fn source(
+        &self,
+        core: &SharedCore,
+        id: WorkbenchId,
+        request: u64,
+        class: String,
+    ) -> Result<PatchSource, UserError> {
+        code::patch_source(core, &self.0, (id, request), class).await
+    }
+}
+
+/// Workbench `id`'s session for the patch flow.
+pub(crate) fn patch_session(core: &SharedCore, id: WorkbenchId) -> Result<PatchSession, UserError> {
+    session(core, id).map(PatchSession)
+}
+
 /// Runs `job` on a blocking thread and waits at most `limit` for it (a job
 /// past the limit is left to end on its own; its answer is dropped).
 async fn on_worker<T: Send + 'static>(

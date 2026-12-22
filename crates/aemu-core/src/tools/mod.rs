@@ -12,6 +12,7 @@ mod adbline;
 pub(crate) use adbline::split_line;
 pub(crate) use clipboard::code_of as grpc_code;
 mod apps;
+pub(crate) use apps::install_error;
 mod backup;
 mod clipboard;
 pub use backup::{BACKUP_CAP, BACKUP_KEY_PREFIX, NOT_INCLUDED, backup_key};

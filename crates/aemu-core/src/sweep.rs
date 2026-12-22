@@ -8,9 +8,10 @@ use std::time::{Duration, SystemTime};
 
 /// The prefixes of the temporary folders in `<data>/tmp` that the start-up
 /// sweeper removes old leftovers of: database copies, flow spill folders,
-/// loaded sessions, app analysis runs, workspace imports and DEX dump
-/// copies.
-pub(crate) fn swept_prefixes() -> [&'static str; 6] {
+/// loaded sessions, app analysis runs, workspace imports, DEX dump copies
+/// and the patch flow's unsigned repacks (never `<data>/patched/` itself,
+/// which isn't in `<data>/tmp`).
+pub(crate) fn swept_prefixes() -> [&'static str; 7] {
     [
         crate::tools::DB_COPY_PREFIX,
         "flows-",
@@ -18,7 +19,15 @@ pub(crate) fn swept_prefixes() -> [&'static str; 6] {
         crate::apkscan::APK_DIR_PREFIX,
         crate::workspace::IMPORT_PREFIX,
         crate::frida::DUMP_HOST_PREFIX,
+        crate::patch::WORK_PREFIX,
     ]
+}
+
+/// Removes only the patch flow's own `.tmp` leftovers in `<data>/patched/`
+/// (a crash between signing and the rename); the patched APKs themselves
+/// are never cleaned automatically (M7 D19.1). Blocking.
+pub(crate) fn sweep_patched(paths: &aemu_platform::AppPaths) {
+    crate::patch::sweep_patched(&paths.patched);
 }
 
 /// Removes the folders in `dir` whose name is one of `prefixes` followed by

@@ -57,6 +57,9 @@ aemu-testkit = { path = "../aemu-testkit" }
 reqwest = { workspace = true }
 # Paused time for the coalescing test (a tokio feature, no new crate).
 tokio = { workspace = true, features = ["test-util"] }
+# Reads the signing certificate back in its tests (already a dependency
+# of aemu-certs).
+x509-parser = { workspace = true }
 
 [lints]
 workspace = true

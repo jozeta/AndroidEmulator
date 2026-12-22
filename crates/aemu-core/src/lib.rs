@@ -45,6 +45,7 @@ mod logquery;
 mod masvs;
 mod media;
 mod netcond;
+mod patch;
 mod proxy;
 mod redirect;
 mod repeater;
@@ -311,6 +312,14 @@ pub use masvs::{MASTG_CHECKED, Masvs, MasvsRow, MasvsSource, mastg_id, masvs_for
 pub use netcond::{
     MAX_MARKERS, MAX_NET_REPLY, Marker, MarkerKind, NOTE_WIFI, NetCommand, NetReply, doze_argv,
     get_inactive_argv, marker_for, parse_inactive, standby_argv,
+};
+pub use patch::{
+    APK_SIGNING_ACCOUNT, BUILD_FIRST, BuildPreview, CERT_FILE, CERT_YEARS, CREATE_KEY_CONFIRM,
+    INSTALLED_NEWER, InstallFacts, Installed as InstalledBuild, MAX_LISTED as MAX_PATCHED_LISTED,
+    MAX_PATCHED_SPLITS, MIN_INSTALL_API, NEEDS_ANDROID_7, NO_KEY, OLDER_TICK, PatchCommand,
+    PatchError, PatchUpdate, REPLACE_KEY_CONFIRM, SIGNING_CN, api_supported, create_confirm,
+    create_signing_key, generate_rsa3072_pkcs8, install_confirm, parse_installed, patched_name,
+    replace_signing_key, signing_cert_der,
 };
 pub use proxy::{
     CREDENTIALS_LEFT_OUT, DECODE_FAILED, ENDPOINTS_SAVE_FAILED, FINDINGS_SAVE_FAILED,
@@ -956,6 +965,12 @@ pub enum Event {
         id: WorkbenchId,
         request: u64,
         update: WorkbenchUpdate,
+    },
+    /// A patch answer (M7 F19) to the command with `request` (0 for
+    /// commands without one; see [`PatchCommand`]).
+    Patch {
+        request: u64,
+        update: PatchUpdate,
     },
     /// The total size and count of the host backups of edited device
     /// files (after `Command::FileBackups`).
@@ -1630,6 +1645,9 @@ async fn run(
             let _ = tokio::task::spawn_blocking(move || {
                 sweep::sweep_workspaces(&c2.paths);
                 c2.workspaces.drop_missing_parts();
+                // Only our own `.tmp` leftovers: patched APKs are never
+                // cleaned automatically (M7 D19.1).
+                sweep::sweep_patched(&c2.paths);
             })
             .await;
             workspace::emit_list(&c).await;

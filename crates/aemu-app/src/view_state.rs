@@ -21,6 +21,8 @@ const MAX_MESSAGES: usize = 4;
 pub const LICENSE_ARM_AFTER: f64 = 1.0;
 /// Seconds after which a stuck quit offers "Quit anyway".
 pub const FORCE_QUIT_AFTER: f64 = 15.0;
+/// Patch answers kept until the workbench takes them.
+pub const MAX_PATCH_EVENTS: usize = 64;
 
 /// Whether the component list from Google has arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +232,10 @@ pub struct ViewState {
     /// Workbench answers for the workbench windows, in the order they
     /// arrived.
     pub workbench_events: Vec<WorkbenchEvent>,
+    /// Patch answers (M7 F19) with their request, in the order they
+    /// arrived, at most [`MAX_PATCH_EVENTS`] (the oldest go first); the
+    /// workbench takes them (T37).
+    pub patch_events: Vec<(u64, aemu_core::PatchUpdate)>,
     /// Each device's proxy, host isolation and certificate trust.
     pub traffic: BTreeMap<String, DeviceTraffic>,
     /// Technical details of the error that made a device fail, by device
@@ -304,6 +310,7 @@ impl ViewState {
             messages: vec![],
             window_events: vec![],
             workbench_events: vec![],
+            patch_events: vec![],
             traffic: BTreeMap::new(),
             failure_details: BTreeMap::new(),
             last_error_details: None,
@@ -789,6 +796,13 @@ impl ViewState {
                 request,
                 update,
             } => self.workbench_events.push((id, request, update)),
+            // Kept for the workbench's patch views (T37), the newest last.
+            Event::Patch { request, update } => {
+                if self.patch_events.len() >= MAX_PATCH_EVENTS {
+                    self.patch_events.remove(0);
+                }
+                self.patch_events.push((request, update));
+            }
             // For the Frida tabs' Scripts (each takes its own).
             Event::Scripts(_)
             | Event::ScriptText { .. }
@@ -1032,6 +1046,23 @@ mod tests {
             next_step: String::new(),
             details: String::new(),
         }
+    }
+
+    #[test]
+    fn patch_answers_are_kept_capped_newest_last() {
+        let mut s = ViewState::new();
+        for r in 0..(MAX_PATCH_EVENTS as u64 + 5) {
+            s.apply(Event::Patch {
+                request: r,
+                update: aemu_core::PatchUpdate::Installed,
+            });
+        }
+        assert_eq!(s.patch_events.len(), MAX_PATCH_EVENTS);
+        assert_eq!(s.patch_events.first().map(|e| e.0), Some(5));
+        assert_eq!(
+            s.patch_events.last().map(|e| e.0),
+            Some(MAX_PATCH_EVENTS as u64 + 4)
+        );
     }
 
     #[test]
