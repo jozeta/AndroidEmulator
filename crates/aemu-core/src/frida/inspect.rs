@@ -22,7 +22,17 @@ use aemu_frida::{InjectTarget, InspectKind, RunId, RunNonce};
 use aemu_sdk::UserError;
 use serde_json::Value;
 
+mod dexdump;
 mod watch;
+pub use dexdump::{
+    DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
+    DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
+    memory_dump_path, pullable_path,
+};
+pub(crate) use dexdump::{
+    DumpStore, HOST_DIR_PREFIX as DUMP_HOST_PREFIX, dexdump, dump_meta, dumps,
+    run_ended as dump_run_ended, sweep_device as sweep_dumps,
+};
 pub use watch::{
     MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
@@ -74,6 +84,15 @@ pub enum InspectUpdate {
     /// changed): pull them with `CoreHandle::watch_calls`. A count only:
     /// the values stay in the core.
     Watched { new: u32 },
+    /// A DEX dump run's list changed (a dump listed, or one copied or
+    /// settled): pull it with `CoreHandle::dumps`. Counts only.
+    Dumped {
+        rows: u32,
+        /// Rows still being copied.
+        pulling: u32,
+        /// Something was refused or lost: the list says "Partial: …".
+        partial: bool,
+    },
 }
 
 impl std::fmt::Debug for InspectUpdate {
@@ -90,6 +109,16 @@ impl std::fmt::Debug for InspectUpdate {
                 .field("partial", partial)
                 .finish(),
             InspectUpdate::Watched { new } => f.debug_struct("Watched").field("new", new).finish(),
+            InspectUpdate::Dumped {
+                rows,
+                pulling,
+                partial,
+            } => f
+                .debug_struct("Dumped")
+                .field("rows", rows)
+                .field("pulling", pulling)
+                .field("partial", partial)
+                .finish(),
         }
     }
 }
@@ -803,6 +832,8 @@ pub(super) enum Handler {
     Classes(Box<ClassCollector>),
     /// A watch run's calls (D8.3).
     Watch(Box<watch::WatchCollector>),
+    /// A DEX dump run's dumps (D6.1).
+    DexDump(Box<dexdump::DumpCollector>),
 }
 
 /// How a Watch, DEX dump or Inspect run's output is read: with its nonce,
@@ -841,6 +872,7 @@ impl InspectMode {
             Handler::None => true,
             Handler::Classes(_) => self.kind == InspectKind::Classes,
             Handler::Watch(_) => self.kind == InspectKind::Watch,
+            Handler::DexDump(_) => self.kind == InspectKind::DexDump,
         };
         fits.then(|| {
             self.handler = handler;
@@ -890,6 +922,10 @@ impl InspectMode {
                 w.payload(value, std::time::Instant::now());
                 None
             }
+            Handler::DexDump(d) => {
+                d.payload(value);
+                None
+            }
             Handler::None => None,
         }
     }
@@ -899,6 +935,7 @@ impl InspectMode {
         match &mut self.handler {
             Handler::Classes(c) => c.lost(n),
             Handler::Watch(w) => w.lost(n),
+            Handler::DexDump(d) => d.lost(n),
             Handler::None => {}
         }
     }
@@ -914,6 +951,7 @@ impl InspectMode {
     ) -> Option<InspectUpdate> {
         match &mut self.handler {
             Handler::Watch(w) => watch::store_batch(core, device, run, w.take()),
+            Handler::DexDump(d) => dexdump::store_batch(core, device, run, d),
             Handler::Classes(_) | Handler::None => None,
         }
     }
@@ -923,7 +961,19 @@ impl InspectMode {
     pub(super) fn results(&self) -> Option<u64> {
         match &self.handler {
             Handler::Watch(w) => Some(w.calls()),
+            Handler::DexDump(d) => Some(d.dumps()),
             Handler::Classes(_) | Handler::None => None,
+        }
+    }
+
+    /// A DEX dump run's app and device folder, removed at its end.
+    pub(super) fn dump_folder(&self) -> Option<(String, String)> {
+        match &self.handler {
+            Handler::DexDump(d) => {
+                let (package, dir) = d.device_folder();
+                Some((package.to_owned(), dir.to_owned()))
+            }
+            Handler::Watch(_) | Handler::Classes(_) | Handler::None => None,
         }
     }
 
@@ -932,10 +982,10 @@ impl InspectMode {
         match &mut self.handler {
             Handler::Classes(_) => match std::mem::replace(&mut self.handler, Handler::None) {
                 Handler::Classes(c) => store_listing(core, device, *c),
-                Handler::Watch(_) | Handler::None => None,
+                Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
             },
-            // A long run keeps watching after a `done`.
-            Handler::Watch(_) | Handler::None => None,
+            // A long run keeps going after a `done`.
+            Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
         }
     }
 }

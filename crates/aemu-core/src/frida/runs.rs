@@ -346,7 +346,7 @@ fn ended_because(start: &str, why: &str) -> String {
     format!("{start}: {}", cut_bytes(&plain, END_REASON_MAX))
 }
 
-fn emit_update(core: &SharedCore, device: &str, run: RunId, update: RunUpdate) {
+pub(super) fn emit_update(core: &SharedCore, device: &str, run: RunId, update: RunUpdate) {
     core.emit(Event::FridaRun {
         device: device.to_owned(),
         run,
@@ -527,6 +527,7 @@ pub(super) fn reserve(
             Some(i) => {
                 let gone = d.runs.remove(i);
                 d.watch.remove_run(gone.view.run);
+                d.dumps.remove_run(gone.view.run);
             }
             None => break,
         }
@@ -926,6 +927,7 @@ pub(super) enum AttachFor {
     Trace,
     Script,
     Watch,
+    DexDump,
     /// An attach-only inspection: there is no other way.
     Inspect,
 }
@@ -937,6 +939,7 @@ impl AttachFor {
             AttachFor::Trace => "Open the app first, or trace it from its start.",
             AttachFor::Script => "Open the app first, or start the script with the app instead.",
             AttachFor::Watch => "Open the app first, or watch it from its start.",
+            AttachFor::DexDump => "Open the app first, or record it from its start.",
             AttachFor::Inspect => "Open the app first, then try again.",
         }
     }
@@ -947,6 +950,7 @@ impl AttachFor {
             AttachFor::Trace => "Try again, or trace it from its start.",
             AttachFor::Script => "Try again, or start the script with the app instead.",
             AttachFor::Watch => "Try again, or watch it from its start.",
+            AttachFor::DexDump => "Try again, or record it from its start.",
             AttachFor::Inspect => "Try again.",
         }
     }
@@ -957,6 +961,7 @@ impl AttachFor {
             AttachFor::Trace => "Trace it from its start instead.",
             AttachFor::Script => "Start the script with the app instead.",
             AttachFor::Watch => "Watch it from its start instead.",
+            AttachFor::DexDump => "Record it from its start instead.",
             AttachFor::Inspect => {
                 "An inspection attaches to one process. Close the app's other processes, then \
                  try again."
@@ -1414,6 +1419,11 @@ pub(super) struct Pump {
 }
 
 impl Pump {
+    /// A DEX dump run's app and device folder (removed at its end).
+    pub(super) fn dump_folder(&self) -> Option<(String, String)> {
+        self.inspect.as_ref().and_then(InspectMode::dump_folder)
+    }
+
     /// An inspection run's pump.
     pub(super) fn inspect(mode: InspectMode) -> Pump {
         let mut pump = Pump::new(None);
@@ -1921,6 +1931,7 @@ async fn run_task(
             restart_server(&core, &device);
         }
         finish(&core, &device, run, outcome.text()).await;
+        end_dumps(&core, &device, run, &t, &pump).await;
         return;
     }
     // An exit hook stops the device side itself; a device that went away
@@ -1934,6 +1945,15 @@ async fn run_task(
         // The hook stopped the device side already; once more, late, in
         // case its stop came before `aemu-fi` wrote its pid file.
         stop_run_on_device(&t, &device, run).await;
+    }
+    end_dumps(&core, &device, run, &t, &pump).await;
+}
+
+/// A DEX dump run's device folder goes with the run (D6.3), once its
+/// copies are done; other runs have none.
+async fn end_dumps(core: &SharedCore, device: &str, run: RunId, t: &Target, pump: &Pump) {
+    if let Some((package, dir)) = pump.dump_folder() {
+        super::inspect::dump_run_ended(core, device, run, t, &package, &dir).await;
     }
 }
 

@@ -14,8 +14,8 @@
 //!   `Debug` shows lengths only.
 
 use crate::bundle::{
-    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_PENDING, INSPECT_RUNTIME, INSPECT_WATCH, JsAsset,
-    pack_sources, part_assets, with_runtime,
+    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_DEXDUMP, INSPECT_PENDING, INSPECT_RUNTIME,
+    INSPECT_WATCH, JsAsset, pack_sources, part_assets, with_runtime,
 };
 use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
 use crate::script::{MAX_BUNDLE_BYTES, RunNonce, ScriptError, js_string};
@@ -46,6 +46,13 @@ pub const WATCH_CALL_BYTES: usize = 16 * 1024;
 /// Most watched-call text kept per device, in bytes: past it the oldest
 /// calls go (D8.5).
 pub const WATCH_DEVICE_BYTES: usize = 64 << 20;
+/// Most dumps one DEX dump run lists; later ones are refused and counted
+/// (D6.3).
+pub const MAX_DUMPS_PER_RUN: usize = 16;
+/// Most bytes one DEX dump run writes on the device and copies (D6.3).
+pub const MAX_DUMP_BYTES_PER_RUN: u64 = 512 << 20;
+/// Most frames of a dump's stack (D6.2).
+pub const DUMP_STACK_FRAMES: usize = 16;
 /// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
@@ -86,7 +93,8 @@ impl InspectKind {
         match self {
             InspectKind::Classes => INSPECT_CLASSES,
             InspectKind::Watch => INSPECT_WATCH,
-            InspectKind::DexDump | InspectKind::Memory | InspectKind::Keystore => INSPECT_PENDING,
+            InspectKind::DexDump => INSPECT_DEXDUMP,
+            InspectKind::Memory | InspectKind::Keystore => INSPECT_PENDING,
         }
     }
 }
@@ -571,6 +579,7 @@ mod tests {
             ("inspect/pending.js", crate::bundle::INSPECT_PENDING.source),
             ("inspect/classes.js", crate::bundle::INSPECT_CLASSES.source),
             ("inspect/watch.js", crate::bundle::INSPECT_WATCH.source),
+            ("inspect/dexdump.js", crate::bundle::INSPECT_DEXDUMP.source),
         ] {
             assert!(!src.contains("console."), "{name}");
             assert!(!src.contains("eval("), "{name}");
@@ -628,6 +637,43 @@ mod tests {
         assert!(main_module(InspectKind::Watch, &[]).contains("import run from './watch.js';"));
         let bundle = inspect_bundle(InspectKind::Watch, "{}", &[], &n).unwrap();
         assert!(bundle.contains("/inspect/watch.js"));
+    }
+
+    #[test]
+    fn dexdump_script_matches_host_caps() {
+        // Our asset's text (pre-flight #26).
+        let js = crate::bundle::INSPECT_DEXDUMP.source;
+        assert!(js.contains(&format!("const MAX_DUMPS = {MAX_DUMPS_PER_RUN};")));
+        assert!(js.contains(&format!("const MAX_TOTAL = {MAX_DUMP_BYTES_PER_RUN};")));
+        assert!(js.contains(&format!("const FRAMES_MAX = {DUMP_STACK_FRAMES};")));
+        assert!(js.contains("const MAX_ONE = 134217728;"));
+        assert!(js.contains("const PAYLOAD_MAX = 3584;"));
+        // Every hook the spec names (D6.1).
+        for hook in [
+            "use('dalvik.system.BaseDexClassLoader').$init",
+            "use('dalvik.system.InMemoryDexClassLoader').$init",
+            "use('dalvik.system.DexFile').loadDex",
+            "use('dalvik.system.DexFile').$init",
+            "t === 'java.nio.ByteBuffer'",
+            "t === '[Ljava.nio.ByteBuffer;'",
+        ] {
+            assert!(js.contains(hook), "{hook}");
+        }
+        // A new owner-only file, never through a link, named by the run's
+        // folder and a counter only, after the device's free space.
+        assert!(js.contains("C.O_EXCL.value | C.O_NOFOLLOW.value"));
+        assert!(js.contains("Os.open(where.dir + '/d-' + n + '.dex', flags, 384)"));
+        assert!(js.contains("Os.mkdir(where.dir, 448)"));
+        assert!(js.contains("'/cache/' + config.dir"));
+        assert!(js.contains("use('android.os.StatFs').$new(where.dir).getAvailableBytes()"));
+        // Results go out uncapped by common.js (16 at most); nothing logged.
+        assert!(js.contains("sendReport({ kind: 'payload', data: data });"));
+        assert!(!js.contains("sendEvent("));
+        // The DexDump kind runs it.
+        let n = nonce();
+        assert!(main_module(InspectKind::DexDump, &[]).contains("import run from './dexdump.js';"));
+        let bundle = inspect_bundle(InspectKind::DexDump, "{}", &[], &n).unwrap();
+        assert!(bundle.contains("/inspect/dexdump.js"));
     }
 
     struct Rng(u64);

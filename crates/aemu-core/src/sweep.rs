@@ -8,14 +8,16 @@ use std::time::{Duration, SystemTime};
 
 /// The prefixes of the temporary folders in `<data>/tmp` that the start-up
 /// sweeper removes old leftovers of: database copies, flow spill folders,
-/// loaded sessions, app analysis runs and workspace imports.
-pub(crate) fn swept_prefixes() -> [&'static str; 5] {
+/// loaded sessions, app analysis runs, workspace imports and DEX dump
+/// copies.
+pub(crate) fn swept_prefixes() -> [&'static str; 6] {
     [
         crate::tools::DB_COPY_PREFIX,
         "flows-",
         crate::proxy::SESSION_PREFIX,
         crate::apkscan::APK_DIR_PREFIX,
         crate::workspace::IMPORT_PREFIX,
+        crate::frida::DUMP_HOST_PREFIX,
     ]
 }
 

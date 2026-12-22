@@ -27,7 +27,12 @@ pub use inspect::{
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
     consent_text, default_class_prefix,
 };
-pub(crate) use inspect::{class_listing, watch_calls};
+pub use inspect::{
+    DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
+    DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
+    memory_dump_path, pullable_path,
+};
+pub(crate) use inspect::{DUMP_HOST_PREFIX, class_listing, dump_meta, dumps, watch_calls};
 pub use output::{
     OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,
@@ -176,6 +181,19 @@ pub enum FridaCommand {
         to_string: bool,
         also: Vec<aemu_frida::BypassPart>,
     },
+    /// "Record loaded code" (D6.1), after the user's consent
+    /// (`consent_text`, every run): a long run in `package`, spawned
+    /// (`spawn`, the default) or attached, with the bypass parts `also`,
+    /// that copies every DEX the app loads to this computer. The list is
+    /// pulled with `CoreHandle::dumps` after
+    /// `RunUpdate::Inspect(InspectUpdate::Dumped)`; it is kept in memory
+    /// only. Research devices only.
+    DexDump {
+        device: String,
+        package: String,
+        spawn: bool,
+        also: Vec<aemu_frida::BypassPart>,
+    },
     /// "Save as text…" of run `run`'s Output panel: its kept output lines
     /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
     /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
@@ -200,6 +218,7 @@ impl FridaCommand {
             | FridaCommand::StopRun { device, .. }
             | FridaCommand::ListClasses { device, .. }
             | FridaCommand::Watch { device, .. }
+            | FridaCommand::DexDump { device, .. }
             | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
@@ -302,6 +321,9 @@ struct DeviceFrida {
     /// Watch runs' calls (D8.5): memory only, gone with their run, the
     /// window, the device and quit (§8.1).
     watch: inspect::WatchStore,
+    /// DEX dump runs' lists and their copies on this computer (D6.4):
+    /// memory only, gone with their run, the window, the device and quit.
+    dumps: inspect::DumpStore,
 }
 
 impl Default for DeviceFrida {
@@ -316,6 +338,7 @@ impl Default for DeviceFrida {
             starting: 0,
             classes: Vec::new(),
             watch: inspect::WatchStore::default(),
+            dumps: inspect::DumpStore::default(),
         }
     }
 }
@@ -439,6 +462,14 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 };
                 inspect::watch(&c, &device, req).await.map(|_| ())
             }
+            FridaCommand::DexDump {
+                device,
+                package,
+                spawn,
+                also,
+            } => inspect::dexdump(&c, &device, package, spawn, also)
+                .await
+                .map(|_| ()),
             FridaCommand::SaveOutput {
                 device,
                 run,
@@ -1221,6 +1252,7 @@ fn forget_all(core: &SharedCore, device: &str, generation: u64) {
         d.runs.clear();
         d.classes.clear();
         d.watch = inspect::WatchStore::default();
+        d.dumps = inspect::DumpStore::default();
     }
 }
 
@@ -1373,6 +1405,9 @@ async fn cleanup_if_due(core: &SharedCore, device: &str, t: &Target) -> Result<(
             return Err(format!("the old runs couldn't be listed ({})", e.details));
         }
     }
+    // DEX dump folders an earlier run left in apps' caches (D6.3); a
+    // failure only logs, the next device-up tries again.
+    inspect::sweep_dumps(t, device).await;
     if let Some(d) = core.frida.devices().get_mut(device) {
         d.cleanup_due = false;
     }

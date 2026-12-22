@@ -1971,6 +1971,151 @@ impl Adb {
     }
 }
 
+/// The shell function `aemu_inside PATH PACKAGE` of [`DEX_PULL_SCRIPT`]
+/// (M7 D6.2): true when `PATH` lies in `PACKAGE`'s own folders
+/// (`/data/data/<pkg>/…`, `/data/user/<n>/<pkg>/…`), under `/data/app/` or
+/// under `/data/local/tmp/`, but never in our own `/data/local/tmp/aemu-*`
+/// folders (Frida's binaries and runs, uploads).
+macro_rules! dex_inside_fn {
+    () => {
+        concat!(
+            r#"aemu_inside() { case $1 in /data/data/"$2"/?*|/data/app/?*) return 0;; "#,
+            r#"/data/local/tmp/aemu-*) return 1;; /data/local/tmp/?*) return 0;; /data/user/*) ;; "#,
+            r#"*) return 1;; esac; aemu_r=${1#/data/user/}; aemu_u=${aemu_r%%/*}; "#,
+            r#"case $aemu_u in ''|*[!0-9]*) return 1;; esac; "#,
+            r#"case ${aemu_r#*/} in "$2"/?*) return 0;; esac; return 1; }; "#,
+        )
+    };
+}
+
+/// The device script that copies one file a DEX dump run found (M7 D6.2,
+/// D6.3), as root, checking and reading in one go: `$1` is the path, `$2`
+/// the app's package, `$3` the most bytes, `$4` the marker printed after a
+/// whole copy; alone, `$5` says it was refused (a path with `//`, `.` or
+/// `..`, outside the app's folders, not a regular file, or one that opens
+/// elsewhere) and `$6` that it is over `$3` bytes (`$0` is the placeholder
+/// `sh`). The file is opened once as fd 3, and where that fd really leads
+/// (`/proc/$$/fd/3`) is checked again, so a link or a swapped folder can't
+/// make it read anything else.
+pub const DEX_PULL_SCRIPT: &str = concat!(
+    dex_inside_fn!(),
+    r#"case $3 in ''|*[!0-9]*) printf %s "$5"; exit 0;; esac; "#,
+    r#"case $1 in *//*|*/../*|*/..|*/./*|*/.) printf %s "$5"; exit 0;; esac; "#,
+    r#"if aemu_inside "$1" "$2" && [ -f "$1" ]; then :; else printf %s "$5"; exit 0; fi; "#,
+    r#"exec 3<"$1"; "#,
+    r#"aemu_at=$(readlink /proc/$$/fd/3) || { printf %s "$5"; exit 0; }; "#,
+    r#"if aemu_inside "$aemu_at" "$2" && [ -f /proc/$$/fd/3 ]; then :; else printf %s "$5"; exit 0; fi; "#,
+    r#"aemu_s=$(stat -L -c %s /proc/$$/fd/3) || { printf %s "$5"; exit 0; }; "#,
+    r#"[ "$aemu_s" -le "$3" ] || { printf %s "$6"; exit 0; }; "#,
+    r#"cat <&3 && printf %s "$4""#,
+);
+
+/// The device script that removes one DEX dump run's folder (M7 D6.3) as
+/// root: `$1` is the app's package, `$2` the folder's name
+/// (`aemu-dex-<lower hex>`). Each `/data/user/<n>/<pkg>/cache/<name>` and
+/// `/data/data/<pkg>/cache/<name>` that is a real folder (not a link) and
+/// still resolves into that app's cache is removed with what it holds.
+/// Prints `ok`, `error arguments` or `error remove`.
+pub const DEX_DIR_REMOVE_SCRIPT: &str = concat!(
+    r#"case $1 in ''|*[!A-Za-z0-9_.]*) echo 'error arguments'; exit 0;; esac; "#,
+    r#"case $2 in aemu-dex-?*) ;; *) echo 'error arguments'; exit 0;; esac; "#,
+    r#"case ${2#aemu-dex-} in *[!0-9a-f]*) echo 'error arguments'; exit 0;; esac; "#,
+    r#"for d in /data/user/*/"$1"/cache/"$2" /data/data/"$1"/cache/"$2"; do "#,
+    r#"if [ -d "$d" ] && [ ! -L "$d" ]; then "#,
+    r#"r=$(cd -P -- "$d" 2>/dev/null && pwd -P) || continue; "#,
+    r#"case $r in /data/data/"$1"/cache/"$2"|/data/user/[0-9]*/"$1"/cache/"$2") ;; *) continue;; esac; "#,
+    r#"rm -rf -- "$d" || { echo 'error remove'; exit 0; }; fi; done; echo ok"#,
+);
+
+/// The device-up sweep of DEX dump folders an earlier run left (M7 D6.3):
+/// as root, every `aemu-dex-<lower hex>` folder right in an app's
+/// `cache/` (found by `find`, which never follows a link) is removed.
+/// Prints `ok`.
+pub const DEX_DIR_SWEEP_SCRIPT: &str = concat!(
+    r#"find /data/user/*/*/cache -maxdepth 1 -name 'aemu-dex-*' -type d 2>/dev/null | "#,
+    r#"while IFS= read -r d; do n=${d##*/}; case $n in aemu-dex-?*) ;; *) continue;; esac; "#,
+    r#"case ${n#aemu-dex-} in *[!0-9a-f]*) continue;; esac; "#,
+    r#"case $d in /data/user/*/*/cache/"$n") ;; *) continue;; esac; "#,
+    r#"rm -rf -- "$d"; done; echo ok"#,
+);
+
+/// Whether `s` is a DEX dump folder's name: `aemu-dex-` and 1 to 64 lower
+/// hex digits.
+pub fn is_dex_dir_name(s: &str) -> bool {
+    s.strip_prefix("aemu-dex-").is_some_and(|hex| {
+        (1..=64).contains(&hex.len())
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Whether `s` is a marker of ours: 8 to 64 hex digits.
+fn is_marker(s: &str) -> bool {
+    (8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The `exec-out` arguments of [`DEX_PULL_SCRIPT`] for `path` of `package`
+/// (`None` when an argument would be refused: a path that isn't plain
+/// absolute text of at most 4 096 bytes, a bad package name or marker).
+pub fn dex_pull_args(
+    path: &str,
+    package: &str,
+    max: u64,
+    ok: &str,
+    refused: &str,
+    too_big: &str,
+) -> Option<Vec<String>> {
+    let plain = path.starts_with('/')
+        && path.len() <= 4096
+        && !path.chars().any(|c| c.is_control() || c == '\u{7f}');
+    if !plain || !crate::valid_package_name(package) {
+        return None;
+    }
+    if ![ok, refused, too_big].iter().all(|m| is_marker(m)) || ok == refused || ok == too_big {
+        return None;
+    }
+    Some(
+        [
+            "sh",
+            "-c",
+            DEX_PULL_SCRIPT,
+            "sh",
+            path,
+            package,
+            &max.to_string(),
+            ok,
+            refused,
+            too_big,
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect(),
+    )
+}
+
+/// The `shell` arguments of [`DEX_DIR_REMOVE_SCRIPT`] (`None` for a bad
+/// package or folder name).
+pub fn dex_dir_remove_args(package: &str, dir: &str) -> Option<Vec<String>> {
+    if !crate::valid_package_name(package) || !is_dex_dir_name(dir) {
+        return None;
+    }
+    Some(
+        ["sh", "-c", DEX_DIR_REMOVE_SCRIPT, "sh", package, dir]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    )
+}
+
+/// The `shell` arguments of [`DEX_DIR_SWEEP_SCRIPT`].
+pub fn dex_dir_sweep_args() -> Vec<String> {
+    ["sh", "-c", DEX_DIR_SWEEP_SCRIPT]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 /// Whether the file is a tar archive (`ustar` at offset 257).
 pub fn is_tar(path: &Path) -> bool {
     use std::io::Read;
@@ -5331,5 +5476,225 @@ exec("/bin/$name", @out) or die "exec: $!\n";
         assert_eq!(guard_says("echo x", shared), "refuse");
         assert_eq!(guard_says("echo 2000", shared), "allow");
         assert_eq!(guard_says("exit 1", "/data/local/tmp/x"), "allow");
+    }
+}
+
+/// M7 T16: the DEX dump scripts, run on this computer's `sh` where they
+/// can be.
+#[cfg(all(test, unix))]
+mod dex_dump_tests {
+    use super::*;
+
+    fn real_tmp() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().canonicalize().expect("real path");
+        (tmp, real)
+    }
+
+    /// Runs `script` on this computer's `sh` with `args` (and `PATH`
+    /// starting at `bin`, when given); its stdout.
+    fn sh_out(script: &str, args: &[&str], bin: Option<&Path>) -> String {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script).arg("sh").args(args);
+        if let Some(bin) = bin {
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+        }
+        String::from_utf8_lossy(&cmd.output().expect("sh").stdout).into_owned()
+    }
+
+    #[test]
+    fn dex_pull_reads_only_the_apps_folders() {
+        let inside = |path: &str| {
+            let script = format!(
+                "{}aemu_inside \"$1\" \"$2\" && echo in || echo out",
+                dex_inside_fn!()
+            );
+            sh_out(&script, &[path, "com.a"], None).trim().to_owned()
+        };
+        for ok in [
+            "/data/data/com.a/files/x.dex",
+            "/data/user/0/com.a/code_cache/y.jar",
+            "/data/user/10/com.a/cache/aemu-dex-ab/d-0.dex",
+            "/data/app/~~x/com.a-1/base.apk",
+            "/data/local/tmp/p.dex",
+        ] {
+            assert_eq!(inside(ok), "in", "{ok}");
+        }
+        for refused in [
+            "/data/data/com.b/x.dex",
+            "/data/data/com.a",
+            "/data/data/com.a/",
+            "/data/data/com.ab/x",
+            "/data/user/0x/com.a/x",
+            "/data/user//com.a/x",
+            "/data/user/0/com.b/files/com.a/x",
+            "/data/local/tmp/aemu-frida/17.32.1/aemu-fs",
+            "/data/local/tmp/aemu-upload-ab/x",
+            "/data/local/tmp/",
+            "/sdcard/x.dex",
+            "/data/system/x",
+        ] {
+            assert_eq!(inside(refused), "out", "{refused}");
+        }
+    }
+
+    #[test]
+    fn dex_pull_refuses_before_reading_anything() {
+        const REFUSED: &str = "5555aaaa5555aaaa";
+        let run = |path: &str, max: &str| {
+            sh_out(
+                DEX_PULL_SCRIPT,
+                &[
+                    path,
+                    "com.a",
+                    max,
+                    "0123456789abcdef",
+                    REFUSED,
+                    "bbbbbbbbbbbbbbbb",
+                ],
+                None,
+            )
+        };
+        for path in [
+            "/sdcard/x.dex",
+            "/data/data/com.a/../com.b/x.dex",
+            "/data/data/com.a//x.dex",
+            "/data/data/com.a/./x.dex",
+            "/data/data/com.a/x/..",
+            "/data/local/tmp/aemu-frida/x",
+            // Inside, but not a file on this computer.
+            "/data/data/com.a/files/x.dex",
+        ] {
+            assert_eq!(run(path, "100"), REFUSED, "{path}");
+        }
+        assert_eq!(run("/data/data/com.a/x.dex", "1e9"), REFUSED);
+        assert_eq!(run("/data/data/com.a/x.dex", ""), REFUSED);
+        // The fd it reads is checked again where it really leads.
+        assert!(DEX_PULL_SCRIPT.contains(r#"exec 3<"$1"; "#));
+        assert!(DEX_PULL_SCRIPT.contains(r#"aemu_at=$(readlink /proc/$$/fd/3)"#));
+        assert!(DEX_PULL_SCRIPT.contains(r#"aemu_inside "$aemu_at" "$2""#));
+        assert!(
+            DEX_PULL_SCRIPT.contains(r#"[ "$aemu_s" -le "$3" ] || { printf %s "$6"; exit 0; }"#)
+        );
+        assert!(DEX_PULL_SCRIPT.ends_with(r#"cat <&3 && printf %s "$4""#));
+    }
+
+    #[test]
+    fn dex_script_arguments_are_checked() {
+        let m = ("0123456789abcdef", "5555aaaa5555aaaa", "bbbbbbbbbbbbbbbb");
+        let args = dex_pull_args("/data/data/com.a/x.dex", "com.a", 7, m.0, m.1, m.2).unwrap();
+        assert_eq!(
+            args,
+            [
+                "sh",
+                "-c",
+                DEX_PULL_SCRIPT,
+                "sh",
+                "/data/data/com.a/x.dex",
+                "com.a",
+                "7",
+                m.0,
+                m.1,
+                m.2
+            ]
+        );
+        assert!(dex_pull_args("data/x", "com.a", 7, m.0, m.1, m.2).is_none());
+        assert!(dex_pull_args("/data/x\n/y", "com.a", 7, m.0, m.1, m.2).is_none());
+        assert!(
+            dex_pull_args(&format!("/{}", "a".repeat(4096)), "com.a", 7, m.0, m.1, m.2).is_none()
+        );
+        assert!(dex_pull_args("/data/x", "com.a;reboot", 7, m.0, m.1, m.2).is_none());
+        assert!(dex_pull_args("/data/x", "com.a", 7, "x y", m.1, m.2).is_none());
+        assert!(dex_pull_args("/data/x", "com.a", 7, m.0, m.0, m.2).is_none());
+
+        assert_eq!(
+            dex_dir_remove_args("com.a", "aemu-dex-ab12").unwrap(),
+            [
+                "sh",
+                "-c",
+                DEX_DIR_REMOVE_SCRIPT,
+                "sh",
+                "com.a",
+                "aemu-dex-ab12"
+            ]
+        );
+        for dir in [
+            "aemu-dex-",
+            "aemu-dex-AB",
+            "aemu-dex-../x",
+            "x",
+            "aemu-dex-ab/c",
+        ] {
+            assert!(dex_dir_remove_args("com.a", dir).is_none(), "{dir}");
+        }
+        assert!(dex_dir_remove_args("../x", "aemu-dex-ab").is_none());
+        assert_eq!(dex_dir_sweep_args(), ["sh", "-c", DEX_DIR_SWEEP_SCRIPT]);
+    }
+
+    #[test]
+    fn dex_dir_remove_refuses_bad_arguments_and_removes_only_real_folders() {
+        assert_eq!(
+            sh_out(DEX_DIR_REMOVE_SCRIPT, &["com.a;x", "aemu-dex-ab"], None).trim(),
+            "error arguments"
+        );
+        assert_eq!(
+            sh_out(DEX_DIR_REMOVE_SCRIPT, &["com.a", "aemu-dex-../x"], None).trim(),
+            "error arguments"
+        );
+        assert_eq!(
+            sh_out(DEX_DIR_REMOVE_SCRIPT, &["com.a", "aemu-dex-"], None).trim(),
+            "error arguments"
+        );
+        // Nothing of that name on this computer: nothing removed, ok.
+        assert_eq!(
+            sh_out(DEX_DIR_REMOVE_SCRIPT, &["com.a", "aemu-dex-ab"], None).trim(),
+            "ok"
+        );
+        assert!(DEX_DIR_REMOVE_SCRIPT.contains(r#"if [ -d "$d" ] && [ ! -L "$d" ]; then "#));
+        assert!(DEX_DIR_REMOVE_SCRIPT.contains(r#"r=$(cd -P -- "$d" 2>/dev/null && pwd -P)"#));
+    }
+
+    #[test]
+    fn dex_dir_sweep_removes_only_dump_folders() {
+        // The command the plan names, run as root on Research devices.
+        assert!(
+            DEX_DIR_SWEEP_SCRIPT
+                .starts_with("find /data/user/*/*/cache -maxdepth 1 -name 'aemu-dex-*' -type d")
+        );
+        let (_t, root) = real_tmp();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let log = root.join("rm.log");
+        let found = [
+            "/data/user/0/com.a/cache/aemu-dex-0a1b",
+            "/data/user/0/com.a/cache/aemu-dex-XYZ",
+            "/data/user/0/com.a/cache/aemu-dex-",
+            "/data/system",
+            "/data/user/0/com.a/cache/aemu-dex-ab/../../x",
+            "/data/user/10/com.b/cache/aemu-dex-ff",
+        ];
+        let fake = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .expect("mode");
+        };
+        fake(
+            "find",
+            &format!(
+                "printf '%s\\n' {}",
+                found.map(|f| format!("'{f}'")).join(" ")
+            ),
+        );
+        fake("rm", &format!("echo \"$*\" >> '{}'", log.display()));
+        assert_eq!(sh_out(DEX_DIR_SWEEP_SCRIPT, &[], Some(&bin)).trim(), "ok");
+        let removed = std::fs::read_to_string(&log).expect("log");
+        assert_eq!(
+            removed.lines().collect::<Vec<_>>(),
+            [
+                "-rf -- /data/user/0/com.a/cache/aemu-dex-0a1b",
+                "-rf -- /data/user/10/com.b/cache/aemu-dex-ff"
+            ]
+        );
     }
 }

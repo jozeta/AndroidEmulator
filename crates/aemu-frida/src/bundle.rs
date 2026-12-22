@@ -242,6 +242,8 @@ pub(crate) const INSPECT_PENDING: JsAsset = js!("inspect/pending.js");
 pub(crate) const INSPECT_CLASSES: JsAsset = js!("inspect/classes.js");
 /// Watched calls (M7 D8.3–D8.5).
 pub(crate) const INSPECT_WATCH: JsAsset = js!("inspect/watch.js");
+/// Code the app loads at runtime (M7 D6.1–D6.3).
+pub(crate) const INSPECT_DEXDUMP: JsAsset = js!("inspect/dexdump.js");
 
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {

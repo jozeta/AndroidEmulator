@@ -540,6 +540,11 @@ impl FridaTab {
                 r.events = r.events.saturating_add(u64::from(new));
                 self.watch.watched(run, &r.package);
             }
+            // The dump list has no view yet (T17 pulls it with
+            // `CoreHandle::dumps`): its count is the run's events.
+            RunUpdate::Inspect(InspectUpdate::Dumped { rows, .. }) => {
+                r.events = u64::from(rows);
+            }
         }
         self.relist();
     }

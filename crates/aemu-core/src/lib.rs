@@ -206,6 +206,11 @@ pub use frida::{
     output_clock, output_kind_word, output_line_text, output_matches, output_text,
 };
 pub use frida::{
+    DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
+    DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
+    memory_dump_path, pullable_path,
+};
+pub use frida::{
     MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
     WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
 };
@@ -927,6 +932,22 @@ impl InspectProbe {
             None => (Vec::new(), WatchMeta::default()),
         }
     }
+
+    /// As [`CoreHandle::dumps`].
+    pub fn dumps(&self, device: &str, run: RunId) -> Vec<DumpRow> {
+        match self.0.upgrade() {
+            Some(core) => frida::dumps(&core, device, run),
+            None => Vec::new(),
+        }
+    }
+
+    /// As [`CoreHandle::dump_meta`].
+    pub fn dump_meta(&self, device: &str, run: RunId) -> DumpMeta {
+        match self.0.upgrade() {
+            Some(core) => frida::dump_meta(&core, device, run),
+            None => DumpMeta::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for InspectProbe {
@@ -1150,6 +1171,28 @@ impl CoreHandle {
         match self.core.upgrade() {
             Some(core) => frida::watch_calls(&core, device, run, from, n),
             None => (Vec::new(), WatchMeta::default()),
+        }
+    }
+
+    /// DEX dump run `run`'s list on device `device` (D6.4): path or "in
+    /// memory", size, SHA-256, time, stack and where its copy stands.
+    /// Memory only, with the copies on this computer: an ended run keeps
+    /// them until it leaves the run list; empty after that, once its window
+    /// closed, the device stopped, or the core is gone. Pull after
+    /// `RunUpdate::Inspect(InspectUpdate::Dumped)`.
+    pub fn dumps(&self, device: &str, run: RunId) -> Vec<DumpRow> {
+        match self.core.upgrade() {
+            Some(core) => frida::dumps(&core, device, run),
+            None => Vec::new(),
+        }
+    }
+
+    /// DEX dump run `run`'s counts on device `device` (refused and lost
+    /// dumps make it Partial, the hooks placed).
+    pub fn dump_meta(&self, device: &str, run: RunId) -> DumpMeta {
+        match self.core.upgrade() {
+            Some(core) => frida::dump_meta(&core, device, run),
+            None => DumpMeta::default(),
         }
     }
 
