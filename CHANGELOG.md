@@ -4,6 +4,26 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Patch an app's smali, then sign and install the patched build.** In the workbench's Code tab,
+  a class's bar and its right-click menu have **Edit smali…**, which opens the whole class in an
+  editor (every method, real names even when you renamed them, no comments or annotations).
+  **Build** assembles it and rebuilds the DEX: assembler errors are listed by line (click one to
+  go there), refusals say why (the DEX writer takes at most 255 parameters a method, 65 536 call
+  sites and 65 535 method handles), and a good build shows the methods changed, added and removed,
+  the ids added, the DEX size before and after, the annotations dropped and a line diff. Changed
+  methods keep their line numbers and parameter names but not their local-variable names;
+  unchanged methods keep all their debug info. **Create patched APK…** asks first and writes
+  `<package>-<versionCode>-<time>.apk` (and its splits, re-signed unchanged) to the app's own
+  patched folder, signed with a local key that the first Create offers to make; **Open patched
+  APK** opens it in a new workbench window for the next change. The left pane's **Patched APKs**
+  lists every patched file with the folder's total size, **Open**, **Reveal**, **Save a copy…**,
+  **Install…** and **Delete…** (which names the file); the folder is never cleaned on its own.
+  **Install…** takes a running device with Android 7.0 or newer and says first that the installed
+  app is uninstalled and its data on the device removed; an older patched build needs the tick
+  "Install the older patched build", and a failed install says why (the app changed since the
+  confirm, the file isn't signed with your key, or the app was already uninstalled). **Replace
+  signing key…** warns before it makes a new key, and **Export signing certificate…** saves the
+  public certificate.
 - **Lab mode for CTF-style exercises.** The Workspace tab has a **Lab** section. **Load lab…**
   copies a `.aemulab` pack into the workspace; it lists its challenges, each with a flag field
   and **Check** ("Correct", "That's not the flag", or "Looks like a flag, but it's not this one"

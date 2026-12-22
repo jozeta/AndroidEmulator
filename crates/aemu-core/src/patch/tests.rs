@@ -278,6 +278,195 @@ async fn create_needs_a_build_first() {
     assert!(names(&env.core.paths.patched).is_empty());
 }
 
+/// The editor's text (T37): the whole plain class with real names, even
+/// after a rename of the class and a method, with the app's package, its
+/// versionCode and the patched folder for the Create confirm.
+#[tokio::test]
+async fn source_is_the_whole_plain_class_with_real_names() {
+    let env = env();
+    let id = open(&env, &base_apk(), 1).await;
+    for (target, request) in [
+        (crate::workbench::RenameTarget::Class(CLASS.into()), 2),
+        (
+            crate::workbench::RenameTarget::Method(format!("{CLASS}->work(I)I")),
+            3,
+        ),
+    ] {
+        crate::workbench::run(
+            &env.core,
+            WorkbenchCommand::Rename {
+                id,
+                target,
+                name: Some("Renamed".into()),
+                request,
+            },
+        )
+        .await;
+    }
+    let u = ask(
+        &env,
+        PatchCommand::Source {
+            id,
+            class: CLASS.into(),
+            request: 4,
+        },
+        4,
+    )
+    .await;
+    let s = match u {
+        PatchUpdate::Source(s) => s,
+        other => panic!("not a source: {other:?}"),
+    };
+    assert_eq!(s.class, CLASS);
+    assert_eq!(s.smali, old_smali());
+    assert!(!s.smali.contains("Renamed"), "{}", s.smali);
+    assert!(!s.smali.contains("# was"), "{}", s.smali);
+    assert_eq!((s.package.as_str(), s.version_code), ("com.a", 7));
+    assert_eq!(s.folder, env.core.paths.patched);
+    // Debug shows lengths only.
+    let shown = format!("{:?}", PatchUpdate::Source(s));
+    assert!(
+        !shown.contains("com.a") && !shown.contains("work"),
+        "{shown}"
+    );
+    // A class that isn't there.
+    let u = ask(
+        &env,
+        PatchCommand::Source {
+            id,
+            class: "Lnope/X;".into(),
+            request: 5,
+        },
+        5,
+    )
+    .await;
+    assert!(matches!(u, PatchUpdate::Failed(_)), "{u:?}");
+}
+
+/// "Save a copy…" writes the chosen patched file where the user picked,
+/// and takes only a file of the patched folder.
+#[tokio::test]
+async fn save_copy_writes_the_file_and_stays_in_the_folder() {
+    let env = env();
+    let d = env.core.paths.patched.clone();
+    std::fs::write(d.join("a.apk"), b"patched bytes").unwrap();
+    let dest = env.dir.path().join("copy.apk");
+    let u = ask(
+        &env,
+        PatchCommand::SaveCopy {
+            apk: d.join("a.apk"),
+            dest: dest.clone(),
+        },
+        0,
+    )
+    .await;
+    assert!(matches!(&u, PatchUpdate::Saved(p) if *p == dest), "{u:?}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"patched bytes");
+    let outside = env.dir.path().join("x.apk");
+    std::fs::write(&outside, b"x").unwrap();
+    let u = ask(
+        &env,
+        PatchCommand::SaveCopy {
+            apk: outside,
+            dest: env.dir.path().join("copy2.apk"),
+        },
+        0,
+    )
+    .await;
+    assert_eq!(failed_title(&u), "That isn't a patched APK");
+    assert!(!env.dir.path().join("copy2.apk").exists());
+}
+
+/// A realistic DEX: `fixtures/Sample.java` through javac and d8 in debug
+/// mode (switches, try/catch/finally, a fill-array, loops, locals).
+const D8_DEX: &[u8] = include_bytes!("fixtures/sample-d8.dex");
+const D8_CLASS: &str = "Lcom/example/Sample;";
+
+/// Each method's `(name, debug info)` of class `class` in `bytes`.
+fn debug_of(bytes: &[u8], class: &str) -> Vec<(String, aemu_apk::DebugInfo)> {
+    let dex = aemu_apk::parse_dex(Arc::from(bytes))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let def = dex
+        .class_defs()
+        .into_iter()
+        .find(|c| dex.type_descriptor(c.class).as_deref() == Some(class))
+        .unwrap();
+    let data = def.data.clone().unwrap();
+    let mut out = Vec::new();
+    for m in data.direct_methods.iter().chain(&data.virtual_methods) {
+        let name = dex.method(m.method).unwrap().name.to_string();
+        if m.code_off == 0 {
+            continue;
+        }
+        let code = dex.code_item(m.code_off).unwrap();
+        out.push((name, dex.debug_info(code.debug_off, usize::MAX)));
+    }
+    out
+}
+
+/// Carried from T34: an unedited class of a real d8 DEX, as the editor
+/// shows it, builds with nothing changed, and every method keeps its debug
+/// info (lines, parameter names and local-variable entries).
+#[test]
+fn unedited_d8_class_reports_nothing_changed_and_keeps_debug_info() {
+    let dex = aemu_apk::parse_dex(Arc::from(D8_DEX))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let index = (0..dex.class_def_count())
+        .find(|&i| {
+            dex.class_def(i as u32)
+                .and_then(|c| dex.type_descriptor(c.class))
+                .as_deref()
+                == Some(D8_CLASS)
+        })
+        .unwrap();
+    let smali = crate::workbench::whole_class_smali(&dex, index);
+    assert!(smali.contains(".packed-switch"), "{smali}");
+    assert!(smali.contains(".sparse-switch"), "{smali}");
+    assert!(smali.contains(".catch"), "{smali}");
+    assert!(smali.contains(".array-data"), "{smali}");
+    let src = crate::workbench::PatchSource {
+        apk: 0,
+        entry: "classes.dex".into(),
+        dex: D8_DEX.to_vec(),
+        old_smali: smali.clone(),
+    };
+    let (preview, rebuilt) = match build_job(D8_CLASS, &smali, src).unwrap() {
+        Built::Ok { preview, dex } => (preview, dex),
+        Built::Smali(errs) => panic!("{errs:?}"),
+    };
+    let s = &preview.summary;
+    assert!(s.changed.is_empty(), "changed: {:?}", s.changed);
+    assert!(s.added.is_empty() && s.removed.is_empty(), "{s:?}");
+    assert_eq!(s.ids_added, [0; 5]);
+    assert!(s.dropped_annotations.is_empty());
+    assert!(!preview.too_different);
+    assert!(
+        preview
+            .diff
+            .iter()
+            .all(|l| l.op == crate::diff::DiffOp::Same),
+        "{:?}",
+        preview.diff
+    );
+    assert_eq!(preview.new, smali);
+    let before = debug_of(D8_DEX, D8_CLASS);
+    let after = debug_of(&rebuilt, D8_CLASS);
+    assert!(
+        before.iter().any(|(_, d)| d.locals),
+        "the fixture has local-variable entries"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|(_, d)| d.params.iter().any(Option::is_some))
+    );
+    assert_eq!(before, after);
+}
+
 // ---- create ----
 
 #[tokio::test]

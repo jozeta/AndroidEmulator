@@ -24,6 +24,14 @@
 //! a function by offset (M7 D4.2) and hands it off the same way, only for
 //! a library of the device's ABI (the app tells each window
 //! its device's ABI through `WorkbenchWindows::set_device_abis`).
+//!
+//! Patching (M7 F19): "Edit smali…" on a class opens the window's
+//! [`PatchPane`] in the Code tab, and the left pane's "Patched APKs" shows
+//! the [`PatchShared`] part every window shares (the patched folder, the
+//! install, the signing key). The app hands each `Event::Patch` to
+//! [`WorkbenchWindows::route_patch`]: an answer with a request goes to the
+//! window that asked, one with request 0 to the shared part. "Open patched
+//! APK" opens a new window, so each patch is its own session.
 
 pub mod code;
 pub mod files;
@@ -36,6 +44,7 @@ pub use nav::{Nav, Place};
 
 use crate::panels::app_report::clean;
 use crate::panels::menu::small_note;
+use crate::panels::patch::{PatchDevice, PatchPane, PatchShared};
 use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
@@ -50,6 +59,7 @@ use files::{HexPane, TreeCache, TreeClick};
 use native::{NativeAction, NativePane};
 use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use strings::{HitAction, ManifestView, ResourcesView, StringsView};
@@ -333,6 +343,12 @@ pub struct WorkbenchWindow {
     notice: Option<String>,
     /// The user's notes on this APK (M7 F13).
     notes: NotesState,
+    /// The smali editor (M7 F19).
+    patch: PatchPane,
+    /// The part of patching every window shares.
+    patch_shared: Arc<Mutex<PatchShared>>,
+    /// Patched APKs to open in new windows.
+    opens: Vec<PathBuf>,
 }
 
 /// The window's side of the user's notes: their counts and bookmarks, a
@@ -430,7 +446,11 @@ impl fmt::Debug for WorkbenchWindow {
 }
 
 impl WorkbenchWindow {
-    fn new(source: WorkbenchSource, open_request: u64) -> WorkbenchWindow {
+    fn new(
+        source: WorkbenchSource,
+        open_request: u64,
+        patch_shared: Arc<Mutex<PatchShared>>,
+    ) -> WorkbenchWindow {
         // A dump's workbench hands its hook templates to the device window
         // it was recorded in, as an installed app's does.
         let device = match &source {
@@ -469,7 +489,35 @@ impl WorkbenchWindow {
             clipboard: None,
             notice: None,
             notes: NotesState::default(),
+            patch: PatchPane::default(),
+            patch_shared,
+            opens: Vec::new(),
         }
+    }
+
+    /// The smali editor (tests).
+    #[cfg(test)]
+    pub fn patch(&mut self) -> &mut PatchPane {
+        &mut self.patch
+    }
+
+    /// "Create key and write" in the key confirm (tests): the window's
+    /// lock, then the shared part's, as in a pass.
+    #[cfg(test)]
+    pub fn create_key(&mut self) {
+        let shared = self.patch_shared.clone();
+        self.patch.create_key(&mut lock_shared(&shared));
+    }
+
+    /// This window's patch commands.
+    pub fn take_patch_commands(&mut self) -> Vec<aemu_core::PatchCommand> {
+        self.patch.take_commands()
+    }
+
+    /// Patched APKs to open in new windows.
+    fn take_opens(&mut self) -> Vec<PathBuf> {
+        self.opens.extend(self.patch.take_opens());
+        std::mem::take(&mut self.opens)
     }
 
     /// "Workbench: " and the package and version (or the file name).
@@ -673,6 +721,12 @@ impl WorkbenchWindow {
         self.tab = tab;
     }
 
+    /// "Edit smali…" on class `class`, as the Code tab asks for it (tests).
+    #[cfg(test)]
+    pub fn edit_smali(&mut self, class: &str) {
+        self.code_action(CodeAction::EditSmali(class.to_owned()));
+    }
+
     /// What the Code tab asked for.
     fn code_action(&mut self, action: CodeAction) {
         match action {
@@ -684,6 +738,13 @@ impl WorkbenchWindow {
                 self.notice = Some(note.to_owned());
             }
             CodeAction::Note(change) => self.note_change(change),
+            CodeAction::EditSmali(class) => {
+                if let Some(id) = self.id {
+                    self.notice = None;
+                    self.set_tab(WbTab::Code);
+                    self.patch.open(id, class);
+                }
+            }
         }
     }
 
@@ -1014,6 +1075,14 @@ impl WorkbenchWindow {
                 ui.separator();
                 self.notes_ui(ui);
                 ui.separator();
+                egui::CollapsingHeader::new("Patched APKs")
+                    .id_salt("wb-patched")
+                    .show(ui, |ui| {
+                        let mut shared = lock_shared(&self.patch_shared);
+                        shared.ui(ui);
+                        self.opens.extend(shared.take_opens());
+                    });
+                ui.separator();
                 if left_out > 0 {
                     small_note(
                         ui,
@@ -1229,6 +1298,12 @@ impl WorkbenchWindow {
                     self.hit_action(action);
                 }
             }
+            WbTab::Code if self.patch.is_open() => {
+                let editor_id = Id::unique(("wb-patch", self.open_request));
+                let shared = self.patch_shared.clone();
+                let mut shared = lock_shared(&shared);
+                self.patch.ui(ui, &mut shared, editor_id);
+            }
             WbTab::Code => {
                 let hex_id = Id::unique(("wb-method-hex", self.open_request));
                 if let Some(action) = self.code.ui(ui, id, hex_id, &mut self.out) {
@@ -1260,6 +1335,11 @@ fn lock(state: &Mutex<WorkbenchWindow>) -> MutexGuard<'_, WorkbenchWindow> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The shared patch part. Taken after a window's lock, never before it.
+fn lock_shared(state: &Mutex<PatchShared>) -> MutexGuard<'_, PatchShared> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One open window.
 struct Handle {
     viewport: ViewportId,
@@ -1272,6 +1352,8 @@ struct Handle {
 pub struct WorkbenchWindows {
     windows: Vec<Handle>,
     orphans: VecDeque<u64>,
+    /// The part of patching every window shares (M7 F19).
+    patch: Arc<Mutex<PatchShared>>,
 }
 
 impl fmt::Debug for WorkbenchWindows {
@@ -1340,13 +1422,17 @@ impl WorkbenchWindows {
     }
 
     /// The windows' commands, and `Close` for each window closed (whose
-    /// state goes now).
+    /// state goes now); the patch commands, and an `Open` for each patched
+    /// APK a window asked to open (a new window each).
     pub fn sync(&mut self) -> Vec<Command> {
         let mut out = Vec::new();
         let mut orphans = Vec::new();
+        let mut opens = Vec::new();
         self.windows.retain(|h| {
             let mut w = lock(&h.state);
             out.extend(w.take_commands().into_iter().map(Command::Workbench));
+            out.extend(w.take_patch_commands().into_iter().map(Command::Patch));
+            opens.extend(w.take_opens());
             if !w.closed {
                 return true;
             }
@@ -1362,7 +1448,59 @@ impl WorkbenchWindows {
                 self.orphans.pop_front();
             }
         }
+        {
+            let mut shared = lock_shared(&self.patch);
+            out.extend(shared.take_commands().into_iter().map(Command::Patch));
+            opens.extend(shared.take_opens());
+        }
+        for path in opens {
+            out.push(open_workbench(self, WorkbenchSource::File(path)));
+        }
         out
+    }
+
+    /// Hands one patch answer on (M7 F19): one with a request to the
+    /// window that asked (a new patched APK lists the folder again), one
+    /// with request 0 to the shared part (a key step's end to the window
+    /// that waits for the key). The viewports to redraw.
+    pub fn route_patch(&mut self, request: u64, update: aemu_core::PatchUpdate) -> Vec<ViewportId> {
+        let all: Vec<ViewportId> = self.windows.iter().map(|h| h.viewport).collect();
+        if request == 0 {
+            let (key, why) = {
+                let mut shared = lock_shared(&self.patch);
+                let key = shared.answer(update);
+                (key, shared.failure().map(str::to_owned))
+            };
+            if let Some(present) = key {
+                for h in &self.windows {
+                    lock(&h.state).patch.key_ready(present, why.clone());
+                }
+            }
+            return all;
+        }
+        let mut pending = Some(update);
+        for h in &self.windows {
+            let Some(update) = pending.take() else {
+                break;
+            };
+            let created = matches!(update, aemu_core::PatchUpdate::Created(_));
+            let answered = lock(&h.state).patch.answer(request, update);
+            match answered {
+                Ok(()) if created => {
+                    lock_shared(&self.patch).refresh();
+                    return all;
+                }
+                Ok(()) => return vec![h.viewport],
+                Err(u) => pending = Some(*u),
+            }
+        }
+        // An answer no window waits for (its window closed): dropped.
+        Vec::new()
+    }
+
+    /// The running devices patched APKs can be installed on.
+    pub fn set_patch_devices(&self, devices: Vec<PatchDevice>) {
+        lock_shared(&self.patch).set_devices(devices);
     }
 
     /// What the windows ask of the app: each with its window (its open
@@ -1469,9 +1607,13 @@ impl WorkbenchWindows {
                     // A gone core is reported by the main window.
                     let _ = commands.send(Command::Workbench(c));
                 }
-                if w.closed || !w.actions.is_empty() {
-                    // The main window drops it (and sends Close), or hands
-                    // its actions on, next pass.
+                let patch_waits = w.patch.has_commands()
+                    || !w.opens.is_empty()
+                    || lock_shared(&w.patch_shared).has_commands();
+                if w.closed || !w.actions.is_empty() || patch_waits {
+                    // The main window drops it (and sends Close), hands
+                    // its actions on, or sends its patch commands, next
+                    // pass.
                     ui.ctx().request_repaint_of(ViewportId::ROOT);
                 }
             });
@@ -1485,7 +1627,7 @@ impl WorkbenchWindows {
     }
 
     #[cfg(test)]
-    fn with<R>(&self, i: usize, f: impl FnOnce(&mut WorkbenchWindow) -> R) -> R {
+    pub(crate) fn with<R>(&self, i: usize, f: impl FnOnce(&mut WorkbenchWindow) -> R) -> R {
         f(&mut lock(&self.windows[i].state))
     }
 }
@@ -1494,7 +1636,7 @@ impl WorkbenchWindows {
 /// every answer to it carries the request).
 pub fn open_workbench(set: &mut WorkbenchWindows, source: WorkbenchSource) -> Command {
     let request = next_request();
-    let window = WorkbenchWindow::new(source.clone(), request);
+    let window = WorkbenchWindow::new(source.clone(), request, set.patch.clone());
     set.windows.push(Handle {
         viewport: ViewportId::from_hash_of(("workbench", request)),
         state: Arc::new(Mutex::new(window)),

@@ -818,6 +818,24 @@ impl App {
                 .find(|d| d.id == device)
                 .map(|d| d.abi.clone())
         });
+        // Patching (M7 F19): the running devices an install can choose,
+        // then the patch answers to their windows.
+        self.workbenches.set_patch_devices(
+            devices
+                .iter()
+                .filter(|d| d.state == aemu_core::RunState::Running)
+                .map(|d| crate::panels::patch::PatchDevice {
+                    id: d.id.clone(),
+                    name: d.display_name.clone(),
+                    api_level: d.api_level.clone(),
+                })
+                .collect(),
+        );
+        for (request, update) in std::mem::take(&mut self.state.patch_events) {
+            for viewport in self.workbenches.route_patch(request, update) {
+                ctx.request_repaint_of(viewport);
+            }
+        }
         for (id, request, update) in std::mem::take(&mut self.state.workbench_events) {
             // An answer no workbench window waits for may be an App report's
             // summary session's (its device window's).

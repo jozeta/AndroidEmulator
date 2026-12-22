@@ -51,6 +51,7 @@ pub mod logquery_bar;
 pub mod marks;
 pub mod memsearch;
 pub mod menu;
+pub mod patch;
 pub mod processes;
 pub mod rawedit;
 pub mod redirect;

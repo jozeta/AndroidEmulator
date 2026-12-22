@@ -2,6 +2,8 @@
 //! then a package's classes (in pages of [`CLASS_PAGE`]), then a class (its
 //! header and its methods in pages of `MAX_METHODS_PER_REQUEST`) or one
 //! method as Smali, Java-like or Hex (the method's code item in a hex view).
+//! A class's bar and its row's right-click menu have "Edit smali…" (M7
+//! F19), which the window opens in its patch pane.
 //!
 //! Code text is monospace, selectable and plain: the core makes it plain and
 //! each line goes through `clean` again here. A line's reference
@@ -19,6 +21,7 @@ use super::nav::{self, Place};
 use super::{Ask, StepReasons, step_buttons};
 use crate::panels::app_report::clean;
 use crate::panels::menu::{MenuLog, menu_item, small_note};
+use crate::panels::patch::EDIT_SMALI;
 use crate::theme::{Palette, palette_of};
 use aemu_core::{
     ClassRow, CodeView, HookRefusal, LineInfo, LineMark, LinkTarget, MAX_BOOKMARK_CHARS,
@@ -97,6 +100,8 @@ pub enum CodeAction {
     Copy(String, &'static str),
     /// Saves one of the user's notes (M7 F13).
     Note(NoteChange),
+    /// "Edit smali…" on the class with this descriptor (M7 F19).
+    EditSmali(String),
 }
 
 impl fmt::Debug for CodeAction {
@@ -107,6 +112,7 @@ impl fmt::Debug for CodeAction {
             CodeAction::Call(k) => write!(f, "Call({} bytes)", k.len()),
             CodeAction::Copy(t, _) => write!(f, "Copy({} bytes)", t.len()),
             CodeAction::Note(n) => write!(f, "Note({n:?})"),
+            CodeAction::EditSmali(c) => write!(f, "EditSmali({} bytes)", c.len()),
         }
     }
 }
@@ -1020,9 +1026,16 @@ impl CodePane {
                         if !row.complete {
                             text.push_str(" (partly unreadable)");
                         }
-                        if ui.selectable_label(false, text).clicked() {
+                        let r = ui.selectable_label(false, text);
+                        if r.clicked() {
                             go = Some(CodeAction::Go(Place::Class(row.key.clone())));
                         }
+                        r.context_menu(|ui| {
+                            if ui.button(EDIT_SMALI).clicked() {
+                                go = Some(CodeAction::EditSmali(row.key.clone()));
+                                ui.close();
+                            }
+                        });
                     }
                 });
         });
@@ -1182,6 +1195,10 @@ impl CodePane {
                         ..CLASS_PAGES
                     };
                     step = step_buttons(ui, &methods, asked.page > 0, more);
+                    ui.separator();
+                    if ui.button(EDIT_SMALI).clicked() {
+                        action = Some(CodeAction::EditSmali(class.clone()));
+                    }
                 });
                 let note = NoteTarget::Class(class.clone());
                 let bookmarked = self.bookmarked.contains(&note);
@@ -1732,7 +1749,7 @@ pub(super) mod tests {
 
     /// A window open on `source` with id 5 and nothing sent yet.
     pub(in super::super) fn window(source: WorkbenchSource) -> WorkbenchWindow {
-        let mut w = WorkbenchWindow::new(source, 1);
+        let mut w = WorkbenchWindow::new(source, 1, Default::default());
         w.apply(
             ID,
             1,
@@ -2603,7 +2620,11 @@ pub(super) mod tests {
     /// import's result with what the caps left out.
     #[test]
     fn notes_panel_says_per_build_and_mapping_left_out() {
-        let mut w = WorkbenchWindow::new(WorkbenchSource::File("/x/app.apk".into()), 1);
+        let mut w = WorkbenchWindow::new(
+            WorkbenchSource::File("/x/app.apk".into()),
+            1,
+            Default::default(),
+        );
         w.apply(
             ID,
             1,

@@ -85,6 +85,14 @@ pub enum PatchCommand {
         smali: String,
         request: u64,
     },
+    /// The editor's text for class `class` (its descriptor) of workbench
+    /// `id`: its whole plain smali (every method, real names, no notes, no
+    /// annotations), the text Build diffs against: `Source`.
+    Source {
+        id: WorkbenchId,
+        class: String,
+        request: u64,
+    },
     /// Writes the last build as a patched, signed copy: `Created`.
     Create { id: WorkbenchId, request: u64 },
     /// The files in `<data>/patched/`: `List`.
@@ -93,6 +101,9 @@ pub enum PatchCommand {
     Delete(PathBuf),
     /// Shows one file there in the file manager.
     Reveal(PathBuf),
+    /// "Save a copy…": copies one file there to `dest` (the user's pick,
+    /// which the save dialog let them replace): `Saved`.
+    SaveCopy { apk: PathBuf, dest: PathBuf },
     /// What the install confirm says for the patched base `apk` on
     /// `device`: `InstallFacts`.
     InstallFacts { device: String, apk: PathBuf },
@@ -133,12 +144,24 @@ impl fmt::Debug for PatchCommand {
                 class.len(),
                 smali.len()
             ),
+            PatchCommand::Source { id, class, request } => write!(
+                f,
+                "Source({}, class: {} bytes, request: {request})",
+                id.0,
+                class.len()
+            ),
             PatchCommand::Create { id, request } => {
                 write!(f, "Create({}, request: {request})", id.0)
             }
             PatchCommand::List => write!(f, "List"),
             PatchCommand::Delete(p) => write!(f, "Delete({} bytes)", len(p)),
             PatchCommand::Reveal(p) => write!(f, "Reveal({} bytes)", len(p)),
+            PatchCommand::SaveCopy { apk, dest } => write!(
+                f,
+                "SaveCopy(apk: {} bytes, dest: {} bytes)",
+                len(apk),
+                len(dest)
+            ),
             PatchCommand::InstallFacts { device, apk } => write!(
                 f,
                 "InstallFacts(device: {} bytes, apk: {} bytes)",
@@ -187,9 +210,40 @@ impl fmt::Debug for BuildPreview {
     }
 }
 
+/// The editor's text for one class ([`PatchCommand::Source`]), and what
+/// the Create confirm names: the app's package and versionCode and the
+/// patched folder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditSource {
+    /// The class's descriptor.
+    pub class: String,
+    /// Its whole plain smali.
+    pub smali: String,
+    pub package: String,
+    pub version_code: u64,
+    /// `<data>/patched/`.
+    pub folder: PathBuf,
+}
+
+impl fmt::Debug for EditSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "EditSource(class: {} bytes, smali: {} bytes, package: {} bytes, version_code: {}, folder: {} bytes)",
+            self.class.len(),
+            self.smali.len(),
+            self.package.len(),
+            self.version_code,
+            self.folder.as_os_str().len()
+        )
+    }
+}
+
 /// A patch answer.
 #[derive(Clone)]
 pub enum PatchUpdate {
+    /// The editor's text.
+    Source(EditSource),
     /// The build's diff and summary, or the assembler's errors (each with
     /// its line).
     Built(Result<BuildPreview, Vec<SmaliError>>),
@@ -210,11 +264,14 @@ pub enum PatchUpdate {
     },
     /// The certificate was written there.
     Exported(PathBuf),
+    /// "Save a copy…" wrote the copy there.
+    Saved(PathBuf),
 }
 
 impl fmt::Debug for PatchUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PatchUpdate::Source(s) => write!(f, "Source({s:?})"),
             PatchUpdate::Built(Ok(p)) => write!(f, "Built({p:?})"),
             PatchUpdate::Built(Err(errs)) => write!(f, "Built({} errors)", errs.len()),
             PatchUpdate::Created(p) => write!(f, "Created({} bytes)", p.as_os_str().len()),
@@ -234,6 +291,7 @@ impl fmt::Debug for PatchUpdate {
             PatchUpdate::Failed(e) => write!(f, "Failed({e:?})"),
             PatchUpdate::Key { present } => write!(f, "Key(present: {present})"),
             PatchUpdate::Exported(p) => write!(f, "Exported({} bytes)", p.as_os_str().len()),
+            PatchUpdate::Saved(p) => write!(f, "Saved({} bytes)", p.as_os_str().len()),
         }
     }
 }
@@ -357,6 +415,12 @@ pub(crate) async fn run(core: &SharedCore, cmd: PatchCommand) {
                 .await
                 .unwrap_or_else(failed),
         ),
+        PatchCommand::Source { id, class, request } => (
+            request,
+            source(core, id, class, request)
+                .await
+                .map_or_else(failed, PatchUpdate::Source),
+        ),
         PatchCommand::Create { id, request } => (
             request,
             create(core, id)
@@ -407,6 +471,24 @@ pub(crate) async fn run(core: &SharedCore, cmd: PatchCommand) {
                 Ok(()) => return,
                 Err(e) => (0, failed(e)),
             }
+        }
+        PatchCommand::SaveCopy { apk, dest } => {
+            let dir = core.paths.patched.clone();
+            let done = blocking(move || {
+                let path = checked_patched(&dir, &apk)?;
+                let mut from = std::fs::File::open(&path).map_err(|e| {
+                    uerr("Couldn't read the patched APK", "Try again.", e.to_string())
+                })?;
+                crate::proxy::write_replacing(&dest, |out| {
+                    std::io::copy(&mut from, out)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .map_err(|e| uerr("Couldn't save the copy", "Choose another place.", e))?;
+                Ok(dest)
+            })
+            .await;
+            (0, done.map_or_else(failed, PatchUpdate::Saved))
         }
         PatchCommand::InstallFacts { device, apk } => (
             0,
@@ -599,6 +681,33 @@ async fn build(
         let _ = std::fs::remove_file(old.dex);
     }
     Ok(PatchUpdate::Built(Ok(*preview)))
+}
+
+// ---- the editor's text ----
+
+/// The editor's text for `class` and the Create confirm's facts.
+async fn source(
+    core: &SharedCore,
+    id: WorkbenchId,
+    class: String,
+    request: u64,
+) -> Result<EditSource, UserError> {
+    let ps = crate::workbench::patch_session(core, id)?;
+    let _turn = ps.turn().await;
+    let src = ps.source(core, id, request, class.clone()).await?;
+    let base = ps
+        .apk_paths()
+        .into_iter()
+        .next()
+        .ok_or_else(|| uerr("This workbench has no APK", "", ""))?;
+    let (package, version_code) = blocking(move || base_facts(&base)).await?;
+    Ok(EditSource {
+        class,
+        smali: src.old_smali,
+        package,
+        version_code,
+        folder: core.paths.patched.clone(),
+    })
 }
 
 // ---- create ----

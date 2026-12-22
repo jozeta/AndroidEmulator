@@ -291,6 +291,26 @@ pub fn pick_mapping() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Asks where "Save a copy…" puts a patched APK, suggesting `name` (none
+/// if cancelled). Not unit-tested: it opens a native dialog.
+pub fn pick_patched_copy(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Save a copy of the patched APK")
+        .add_filter("Android app (APK)", &["apk"])
+        .set_file_name(name)
+        .save_file()
+}
+
+/// Asks where to save the local signing certificate (none if cancelled).
+/// Not unit-tested: it opens a native dialog.
+pub fn pick_signing_certificate() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export signing certificate")
+        .add_filter("Certificate (DER)", &["der", "cer"])
+        .set_file_name("androidemulator-signing.der")
+        .save_file()
+}
+
 /// Asks for the new folder a sweep's contact sheet is saved into,
 /// suggesting `name` (none if cancelled). The folder is made new; an
 /// existing one is never written into. Not unit-tested: it opens a native

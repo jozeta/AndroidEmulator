@@ -234,7 +234,7 @@ pub struct ViewState {
     pub workbench_events: Vec<WorkbenchEvent>,
     /// Patch answers (M7 F19) with their request, in the order they
     /// arrived, at most [`MAX_PATCH_EVENTS`] (the oldest go first); the
-    /// workbench takes them (T37).
+    /// app hands them to the workbench windows each pass.
     pub patch_events: Vec<(u64, aemu_core::PatchUpdate)>,
     /// Each device's proxy, host isolation and certificate trust.
     pub traffic: BTreeMap<String, DeviceTraffic>,
@@ -796,7 +796,8 @@ impl ViewState {
                 request,
                 update,
             } => self.workbench_events.push((id, request, update)),
-            // Kept for the workbench's patch views (T37), the newest last.
+            // Kept until the app hands them to the workbench windows
+            // (`WorkbenchWindows::route_patch`), the newest last.
             Event::Patch { request, update } => {
                 if self.patch_events.len() >= MAX_PATCH_EVENTS {
                     self.patch_events.remove(0);

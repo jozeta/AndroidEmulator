@@ -674,6 +674,24 @@ impl TextEditor {
     /// Selects line `line` (1 is the first; 0 counts as 1, past the end is
     /// the last line), scrolls to it and gives the editor the keyboard.
     pub fn go_to_line(&mut self, line: u32) {
+        let range = self.line_range(line);
+        self.select(range);
+    }
+
+    /// Puts the cursor at column `column` (characters, 1 is the first; 0
+    /// counts as 1, past the end is the line's end) of line `line` (as
+    /// [`go_to_line`](Self::go_to_line) counts it), scrolls to it and gives
+    /// the editor the keyboard: an assembler error's place (M7 F19).
+    pub fn go_to_line_column(&mut self, line: u32, column: u32) {
+        let range = self.line_range(line);
+        let text = self.text.get(range.clone()).unwrap_or_default();
+        let at = range.start + byte_at(text, column.max(1) as usize - 1);
+        self.select(at..at);
+    }
+
+    /// The bytes of line `line` (1 is the first; 0 counts as 1, past the
+    /// end is the last line), without its line feed.
+    fn line_range(&self, line: u32) -> Range<usize> {
         let want = line.max(1) as usize;
         let mut start = 0;
         let mut n = 1;
@@ -691,7 +709,7 @@ impl TextEditor {
             .get(start..)
             .and_then(|t| t.find('\n'))
             .map_or(self.text.len(), |k| start + k);
-        self.select(start..end);
+        start..end
     }
 
     /// Puts the cursor at byte `byte` (clamped, at a character), scrolls to
@@ -1733,6 +1751,28 @@ mod tests {
         ed.go_to_offset(7);
         pass(&ctx, &mut ed, &hl, vec![]);
         assert_eq!(ed.cursor(&ctx, Id::unique(ID)), Some(7));
+    }
+
+    /// An assembler error's place (M7 F19): the cursor at the column
+    /// (characters from 1) of the line, clamped to the line's end.
+    #[test]
+    fn go_to_line_column_puts_the_cursor_at_the_column() {
+        let ctx = Context::default();
+        let hl = Highlighter::empty();
+        let text = "one\nzwëi drei\nthree\n".to_owned();
+        let mut ed = TextEditor::new(text.clone(), Lang::Smali, false);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        ed.go_to_line_column(2, 6);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        let at = ed.cursor(&ctx, Id::unique(ID)).unwrap();
+        assert_eq!(&text[at..at + 4], "drei");
+        // Past the line's end: its end; column 0 counts as 1.
+        ed.go_to_line_column(1, 99);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        assert_eq!(ed.cursor(&ctx, Id::unique(ID)), Some(3));
+        ed.go_to_line_column(3, 0);
+        pass(&ctx, &mut ed, &hl, vec![]);
+        assert_eq!(ed.cursor(&ctx, Id::unique(ID)), Some(15));
     }
 
     #[test]
