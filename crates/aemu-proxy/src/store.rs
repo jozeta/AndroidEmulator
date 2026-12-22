@@ -25,8 +25,8 @@ use time::OffsetDateTime;
 
 use crate::body::{BodySink, BodyState};
 use crate::flow::{
-    BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
-    NewFlow, Original, Pull, Side, StoreLimits,
+    AppSource, BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header,
+    HoldOutcome, NewFlow, Original, Pull, Side, StoreLimits,
 };
 use crate::raw::{MAX_EDIT_BODY, RequestHead, ResponseHead};
 use crate::session::{FlowRecord, SessionError};
@@ -244,7 +244,8 @@ struct State {
     /// Spill files open for writing.
     open_spills: usize,
     /// Packages known per (device, connection), oldest first in `conn_order`.
-    conn_packages: HashMap<(String, u64), String>,
+    /// With how each was found (a redirect's is certain).
+    conn_packages: HashMap<(String, u64), (String, AppSource)>,
     conn_order: VecDeque<(String, u64)>,
 }
 
@@ -715,7 +716,10 @@ impl FlowStore {
         let st = &mut *guard;
         let id = st.next_id;
         st.next_id += 1;
-        let package = st.conn_packages.get(&(device.clone(), new.conn)).cloned();
+        let (package, app_source) = match st.conn_packages.get(&(device.clone(), new.conn)) {
+            Some((p, source)) => (Some(p.clone()), *source),
+            None => (None, AppSource::Inferred),
+        };
         let mut flow = Flow {
             summary: FlowSummary {
                 id: FlowId(id),
@@ -724,6 +728,7 @@ impl FlowStore {
                 started: new.started,
                 device,
                 package,
+                app_source,
                 method,
                 scheme,
                 host,
@@ -890,8 +895,19 @@ impl FlowStore {
 
     /// Names the app behind one connection of a device (an inferred label,
     /// see `FlowSummary::package`): set on the flows
-    /// already seen on it and remembered for later ones.
+    /// already seen on it and remembered for later ones. A connection a
+    /// redirect named keeps that name.
     pub fn set_package_for_conn(&self, device: &str, conn: u64, pkg: String) {
+        self.set_package_from(device, conn, pkg, AppSource::Inferred);
+    }
+
+    /// Names the app behind one connection of a device with certainty: it
+    /// came through the app's redirect (M7 F21, D21.8).
+    pub fn set_redirect_package_for_conn(&self, device: &str, conn: u64, pkg: String) {
+        self.set_package_from(device, conn, pkg, AppSource::Redirect);
+    }
+
+    fn set_package_from(&self, device: &str, conn: u64, pkg: String, source: AppSource) {
         if self.inner.read_only {
             return;
         }
@@ -902,9 +918,17 @@ impl FlowStore {
         let mut guard = self.inner.write();
         let st = &mut *guard;
         let key = (device, conn);
+        if source == AppSource::Inferred
+            && st
+                .conn_packages
+                .get(&key)
+                .is_some_and(|(_, s)| *s == AppSource::Redirect)
+        {
+            return;
+        }
         let added = conn_meta(key.0.capacity(), pkg.capacity());
-        match st.conn_packages.insert(key.clone(), pkg.clone()) {
-            Some(old) => {
+        match st.conn_packages.insert(key.clone(), (pkg.clone(), source)) {
+            Some((old, _)) => {
                 st.meta_used = st
                     .meta_used
                     .saturating_sub(conn_meta(key.0.capacity(), old.capacity()))
@@ -925,10 +949,12 @@ impl FlowStore {
             .filter(|(_, f)| {
                 f.summary.conn == conn
                     && f.summary.device == device
-                    && f.summary.package.as_deref() != Some(pkg.as_str())
+                    && (f.summary.package.as_deref() != Some(pkg.as_str())
+                        || f.summary.app_source != source)
             })
             .map(|(id, f)| {
                 f.summary.package = Some(pkg.clone());
+                f.summary.app_source = source;
                 *id
             })
             .collect();
@@ -962,7 +988,7 @@ impl FlowStore {
             .read()
             .conn_packages
             .get(&(device, conn))
-            .cloned()
+            .map(|(p, _)| p.clone())
     }
 
     /// The package of one connection, waiting up to `wait` for it to be
@@ -1338,7 +1364,7 @@ impl FlowStore {
         st.meta_used = st
             .conn_packages
             .iter()
-            .map(|(k, p)| conn_meta(k.0.capacity(), p.capacity()))
+            .map(|(k, (p, _))| conn_meta(k.0.capacity(), p.capacity()))
             .sum();
         self.inner.spill.remove_below(st.next_id);
     }
@@ -1608,6 +1634,7 @@ fn flow_from_record(r: FlowRecord, id: u64) -> Flow {
             started: r.started,
             device: cut(r.device, MAX_DEVICE),
             package: r.package.map(|p| cut(p, MAX_PACKAGE)),
+            app_source: r.app_source,
             method: cut(r.method, MAX_METHOD),
             scheme: cut(r.scheme, MAX_SCHEME),
             host: cut(r.host, usize::MAX),
@@ -1832,7 +1859,7 @@ impl Write for ImportBody<'_> {
 /// Forgets the oldest remembered connection package.
 fn pop_conn(st: &mut State) {
     if let Some(old) = st.conn_order.pop_front()
-        && let Some(pkg) = st.conn_packages.remove(&old)
+        && let Some((pkg, _)) = st.conn_packages.remove(&old)
     {
         st.meta_used = st
             .meta_used
@@ -2549,7 +2576,7 @@ mod tests {
         assert!(
             st.conn_packages
                 .values()
-                .all(|p| p.capacity() <= MAX_PACKAGE)
+                .all(|(p, _)| p.capacity() <= MAX_PACKAGE)
         );
         assert!(
             st.conn_packages
@@ -3322,6 +3349,35 @@ mod tests {
         let kept = tiny.detail(id).unwrap().req_original.unwrap();
         assert!(kept.body.is_none(), "the body was let go, the head stays");
         assert!(kept.body_changed, "and it still says the body changed");
+    }
+
+    #[test]
+    fn a_redirect_package_is_certain_and_never_replaced_by_an_inferred_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        // A flow already on the connection, and one after the label.
+        let before = store.begin(new_flow(5), vec![]);
+        store.set_redirect_package_for_conn(DEVICE, 5, "com.a".into());
+        let after = store.begin(new_flow(5), vec![]);
+        for id in [before, after] {
+            let s = store.detail(id).unwrap().summary;
+            assert_eq!(s.package.as_deref(), Some("com.a"));
+            assert_eq!(s.app_source, AppSource::Redirect);
+        }
+        // An inferred label for the same connection changes nothing.
+        store.set_package_for_conn(DEVICE, 5, "unknown".into());
+        let s = store.detail(after).unwrap().summary;
+        assert_eq!(
+            (s.package.as_deref(), s.app_source),
+            (Some("com.a"), AppSource::Redirect)
+        );
+        // Other connections stay inferred.
+        store.set_package_for_conn(DEVICE, 6, "com.b".into());
+        let other = store.begin(new_flow(6), vec![]);
+        assert_eq!(
+            store.detail(other).unwrap().summary.app_source,
+            AppSource::Inferred
+        );
     }
 
     #[tokio::test]

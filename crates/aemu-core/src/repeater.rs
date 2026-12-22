@@ -366,6 +366,7 @@ pub fn curl_parts(
         origin: Origin::Repeater,
         req_edit: aemu_proxy::EditMark::default(),
         res_edit: aemu_proxy::EditMark::default(),
+        app_source: aemu_proxy::AppSource::Inferred,
         ws_messages: 0,
     };
     let detail = FlowDetail {

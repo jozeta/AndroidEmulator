@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use crate::sender::{
     SendResult,
 };
 use crate::store::FlowStore;
+use crate::transparent::{self, HopTag, Pair, PeerCheck, TransparentPair};
 use crate::upstream::{
     MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER, SERVER_WAIT, ServerSlots, Upstream,
     UpstreamConfig, UpstreamConnector,
@@ -167,15 +168,15 @@ pub struct ProxyEngine {
     inner: Arc<EngineInner>,
 }
 
-struct EngineInner {
-    store: Arc<FlowStore>,
+pub(crate) struct EngineInner {
+    pub(crate) store: Arc<FlowStore>,
     intercept: Arc<InterceptHub>,
     upstream: Arc<Upstream>,
-    policy: Arc<Policy>,
+    pub(crate) policy: Arc<Policy>,
     dialer: Arc<Dialer>,
     checks: Arc<Checks>,
     accept_tx: mpsc::Sender<AcceptEvent>,
-    next_conn: AtomicU64,
+    pub(crate) next_conn: AtomicU64,
     tls_timeout_ms: Arc<AtomicU64>,
     /// Devices with Remove HSTS on (shared with every listener, so the
     /// option survives a listener restart).
@@ -205,6 +206,18 @@ struct EngineInner {
     /// Whether listeners offer RFC 8441 (WebSockets over HTTP/2): never,
     /// except in a test that checks the refusal.
     h2_connect_protocol: AtomicBool,
+    /// The transparent listener pairs, by device and uid (M7 F21).
+    transparent: Mutex<HashMap<(String, u32), Pair>>,
+    next_generation: AtomicU64,
+    /// The local ports of our own internal connections from a transparent
+    /// listener to a device's listener, with their tags.
+    internal_ports: Mutex<HashMap<u16, HopTag>>,
+    /// Whether a transparent listener's connection is the emulator's.
+    peer_check: RwLock<Option<PeerCheck>>,
+    /// The ports a transparent connection's destination is reached on
+    /// (443 and 80; others only in tests).
+    dest_tls: AtomicU16,
+    dest_http: AtomicU16,
 }
 
 /// A listener started beside a device's current one
@@ -308,6 +321,84 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn lock_transparent(&self) -> MutexGuard<'_, HashMap<(String, u32), Pair>> {
+        self.transparent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_internal(&self) -> MutexGuard<'_, HashMap<u16, HopTag>> {
+        self.internal_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's listener address now.
+    pub(crate) fn listener_addr(&self, device: &str) -> Option<SocketAddr> {
+        self.lock_listeners().get(device).map(|r| r.addr)
+    }
+
+    /// The emulator ownership check, if one is set.
+    pub(crate) fn peer_check(&self) -> Option<PeerCheck> {
+        self.peer_check
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Where transparent connections go: the TLS and the HTTP port.
+    pub(crate) fn dest_ports(&self) -> (u16, u16) {
+        (
+            self.dest_tls.load(Ordering::SeqCst),
+            self.dest_http.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Notes `port` as one of our internal connections' local port until
+    /// the listener accepts it or the returned guard drops.
+    pub(crate) fn add_internal_port(self: &Arc<Self>, port: u16, mut tag: HopTag) -> InternalPort {
+        let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        tag.id = id;
+        self.lock_internal().insert(port, tag);
+        InternalPort {
+            port,
+            id,
+            engine: Arc::clone(self),
+        }
+    }
+
+    /// The tag of an accepted connection from `peer` to `device`'s
+    /// listener, when it is one of our internal connections. Taken: each
+    /// internal connection is accepted once, so a later connection from
+    /// the same port (after ours closed) is never taken for ours.
+    fn internal_tag(&self, device: &str, peer: SocketAddr) -> Option<HopTag> {
+        if peer.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return None;
+        }
+        let mut ports = self.lock_internal();
+        if !ports.get(&peer.port()).is_some_and(|t| t.device == device) {
+            return None;
+        }
+        ports.remove(&peer.port())
+    }
+}
+
+/// One internal connection's port in the engine's set until accepted;
+/// removed when dropped if it is still this connection's.
+pub(crate) struct InternalPort {
+    port: u16,
+    id: u64,
+    engine: Arc<EngineInner>,
+}
+
+impl Drop for InternalPort {
+    fn drop(&mut self) {
+        let mut ports = self.engine.lock_internal();
+        if ports.get(&self.port).is_some_and(|t| t.id == self.id) {
+            ports.remove(&self.port);
+        }
+    }
 }
 
 impl ProxyEngine {
@@ -344,6 +435,12 @@ impl ProxyEngine {
                 sends: Arc::new(Semaphore::new(MAX_SENDS_IN_FLIGHT)),
                 send_client: Mutex::new(None),
                 h2_connect_protocol: AtomicBool::new(false),
+                transparent: Mutex::new(HashMap::new()),
+                next_generation: AtomicU64::new(1),
+                internal_ports: Mutex::new(HashMap::new()),
+                peer_check: RwLock::new(None),
+                dest_tls: AtomicU16::new(443),
+                dest_http: AtomicU16::new(80),
             }),
         };
         (engine, accept_rx)
@@ -605,7 +702,99 @@ impl ProxyEngine {
 
     /// The address the device's listener is bound to (always 127.0.0.1).
     pub fn listener_addr(&self, device: &str) -> Option<SocketAddr> {
-        self.inner.lock_listeners().get(device).map(|r| r.addr)
+        self.inner.listener_addr(device)
+    }
+
+    /// Starts uid `uid`'s pair of transparent listeners on `device` (M7
+    /// F21, D21.7: one pair per redirected uid, on 127.0.0.1); its TLS and
+    /// HTTP ports. Its flows name `packages`. See
+    /// [`start_transparent_pair`](Self::start_transparent_pair).
+    pub async fn start_transparent(
+        &self,
+        device: &str,
+        uid: u32,
+        packages: Vec<String>,
+    ) -> Result<(u16, u16), ProxyError> {
+        let pair = self.start_transparent_pair(device, uid, packages).await?;
+        Ok((pair.tls, pair.http))
+    }
+
+    /// Starts uid `uid`'s pair on `device`, with a new generation; a pair
+    /// the uid still has (one whose stop hasn't come yet) is stopped first.
+    /// The pair forwards to the device's listener of the moment, so a
+    /// listener restart keeps it working.
+    pub async fn start_transparent_pair(
+        &self,
+        device: &str,
+        uid: u32,
+        packages: Vec<String>,
+    ) -> Result<TransparentPair, ProxyError> {
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        let pair = transparent::bind_pair(&self.inner, device, &packages, generation).await?;
+        let started = TransparentPair {
+            tls: pair.tls,
+            http: pair.http,
+            generation,
+        };
+        let replaced = self
+            .inner
+            .lock_transparent()
+            .insert((device.to_owned(), uid), pair);
+        if let Some(old) = replaced {
+            transparent::stop_pair(&self.inner, old).await;
+        }
+        Ok(started)
+    }
+
+    /// Stops uid `uid`'s pair on `device` whatever its generation (nothing
+    /// when it has none); its ports are free when this returns.
+    pub async fn stop_transparent(&self, device: &str, uid: u32) {
+        let pair = self
+            .inner
+            .lock_transparent()
+            .remove(&(device.to_owned(), uid));
+        if let Some(pair) = pair {
+            transparent::stop_pair(&self.inner, pair).await;
+        }
+    }
+
+    /// Stops uid `uid`'s pair on `device` only while it is the one of
+    /// `generation`: a late stop never closes a newer pair of the uid.
+    pub async fn stop_transparent_pair(&self, device: &str, uid: u32, generation: u64) {
+        let pair = {
+            let mut pairs = self.inner.lock_transparent();
+            let key = (device.to_owned(), uid);
+            if pairs.get(&key).is_some_and(|p| p.generation == generation) {
+                pairs.remove(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(pair) = pair {
+            transparent::stop_pair(&self.inner, pair).await;
+        }
+    }
+
+    /// The ports of uid `uid`'s pair on `device`, if it has one.
+    pub fn transparent_ports(&self, device: &str, uid: u32) -> Option<TransparentPair> {
+        self.inner
+            .lock_transparent()
+            .get(&(device.to_owned(), uid))
+            .map(|p| TransparentPair {
+                tls: p.tls,
+                http: p.http,
+                generation: p.generation,
+            })
+    }
+
+    /// Sets how a transparent listener tells that a connection is its
+    /// device's emulator's (`None`: none is; every one is closed).
+    pub fn set_peer_check(&self, check: Option<PeerCheck>) {
+        *self
+            .inner
+            .peer_check
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = check;
     }
 
     /// New upstream connections use `cfg`. A configuration that can't be
@@ -749,6 +938,16 @@ impl ProxyEngine {
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
+    /// Test knob: the ports transparent connections reach their
+    /// destinations on (default 443 and 80), so local test servers serve
+    /// them.
+    #[doc(hidden)]
+    pub fn set_transparent_dest_ports(&self, tls: u16, http: u16) {
+        self.inner.dest_tls.store(tls, Ordering::SeqCst);
+        self.inner.dest_http.store(http, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: pinned dials whose port or relay is still open.
     #[doc(hidden)]
     pub fn live_dials(&self) -> usize {
@@ -791,6 +990,9 @@ impl Drop for ProxyEngine {
             running.accept.abort();
             running.proxy.abort();
             running.ctx.clear();
+        }
+        for (_, pair) in self.inner.lock_transparent().drain() {
+            transparent::cut_pair(&pair);
         }
     }
 }
@@ -879,10 +1081,18 @@ async fn accept_loop(l: AcceptLoop) {
         };
         let engine = &l.engine;
         let total = &engine.active_total;
+        // Checked first: one of our own internal connections from a
+        // transparent listener is never an accept from the emulator (no
+        // event, no blind mark); its app is known from its tag.
+        let hop = engine.internal_tag(&l.device, peer);
         if active.load(Ordering::SeqCst) >= engine.limit_listener.load(Ordering::SeqCst)
             || total.load(Ordering::SeqCst) >= engine.limit_total.load(Ordering::SeqCst)
         {
             tracing::debug!("over the proxy's connection budget; a connection was closed");
+            if hop.is_some() {
+                drop(client);
+                continue;
+            }
             // Marked before the close is seen: no app may be named for a
             // window this connection's socket can be in.
             l.blind.mark(Instant::now());
@@ -890,6 +1100,29 @@ async fn accept_loop(l: AcceptLoop) {
             continue;
         }
         let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
+        if let Some(tag) = hop {
+            engine
+                .store
+                .set_redirect_package_for_conn(&l.device, conn, tag.label);
+            active.fetch_add(1, Ordering::SeqCst);
+            total.fetch_add(1, Ordering::SeqCst);
+            let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
+            tokio::spawn(relay(
+                DeviceSide {
+                    _handle: None,
+                    io: client,
+                },
+                RelayTo {
+                    inner_addr: l.inner_addr,
+                    conn,
+                    redirect_http: tag.http_port,
+                },
+                Arc::clone(&l.ctx),
+                l.token.clone(),
+                guard,
+            ));
+            continue;
+        }
         let at = Instant::now();
         // (Only looked up: a wrong address finds nothing.)
         let local = client
@@ -917,13 +1150,25 @@ async fn accept_loop(l: AcceptLoop) {
         let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
         tokio::spawn(relay(
             client,
-            l.inner_addr,
-            conn,
+            RelayTo {
+                inner_addr: l.inner_addr,
+                conn,
+                redirect_http: None,
+            },
             Arc::clone(&l.ctx),
             l.token.clone(),
             guard,
         ));
     }
+}
+
+/// Where a relay goes and what its connection is.
+struct RelayTo {
+    inner_addr: SocketAddr,
+    conn: u64,
+    /// An internal connection from a transparent HTTP listener: the
+    /// original port of its origin-form requests.
+    redirect_http: Option<u16>,
 }
 
 /// Counts one connection against the listener's and the engine's budget.
@@ -1032,18 +1277,22 @@ impl AsyncWrite for DeviceSide {
 /// closes, it idles out, or the listener stops.
 async fn relay(
     mut client: DeviceSide,
-    inner_addr: SocketAddr,
-    conn: u64,
+    to: RelayTo,
     ctx: Arc<ListenerCtx>,
     token: CancellationToken,
     _guard: ActiveGuard,
 ) {
+    let RelayTo {
+        inner_addr,
+        conn,
+        redirect_http,
+    } = to;
     // The relay's own address is known (and registered) before it
     // connects, so hudsucker never sees one of our connections unknown.
     let Ok((socket, relay_addr)) = relay_socket() else {
         return;
     };
-    ctx.opened(relay_addr, conn);
+    ctx.opened(relay_addr, conn, redirect_http);
     let Ok(Ok(inner)) =
         tokio::time::timeout(Duration::from_secs(5), socket.connect(inner_addr)).await
     else {
@@ -1068,7 +1317,7 @@ async fn relay(
 }
 
 /// A loopback socket bound to a free port, and that address.
-fn relay_socket() -> io::Result<(TcpSocket, SocketAddr)> {
+pub(crate) fn relay_socket() -> io::Result<(TcpSocket, SocketAddr)> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     let addr = socket.local_addr()?;
@@ -1076,7 +1325,7 @@ fn relay_socket() -> io::Result<(TcpSocket, SocketAddr)> {
 }
 
 /// Returns once nothing moved for `IDLE_TIMEOUT`.
-async fn idle_watch(activity: &AtomicU64, start: tokio::time::Instant) {
+pub(crate) async fn idle_watch(activity: &AtomicU64, start: tokio::time::Instant) {
     loop {
         let last = start + Duration::from_millis(activity.load(Ordering::Relaxed));
         let deadline = last + IDLE_TIMEOUT;
@@ -1088,10 +1337,10 @@ async fn idle_watch(activity: &AtomicU64, start: tokio::time::Instant) {
 }
 
 /// The relay's inner socket, noting when bytes move either way.
-struct Tracked {
-    io: TcpStream,
-    activity: Arc<AtomicU64>,
-    start: tokio::time::Instant,
+pub(crate) struct Tracked {
+    pub(crate) io: TcpStream,
+    pub(crate) activity: Arc<AtomicU64>,
+    pub(crate) start: tokio::time::Instant,
 }
 
 impl Tracked {
@@ -1247,6 +1496,39 @@ mod tests {
         drop(engine);
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_internal_port_is_taken_once_and_its_guard_spares_a_newer_entry() {
+        let (_dir, engine, _port) = engine().await;
+        let inner = &engine.inner;
+        let tag = |label: &str| HopTag {
+            id: 0,
+            device: "d".into(),
+            label: label.into(),
+            http_port: None,
+        };
+        let peer = SocketAddr::from(([127, 0, 0, 1], 40_001));
+        let first = inner.add_internal_port(40_001, tag("com.a"));
+        // Another device's listener, or another address, never takes it.
+        assert!(inner.internal_tag("e", peer).is_none());
+        assert!(
+            inner
+                .internal_tag("d", SocketAddr::from(([127, 0, 0, 2], 40_001)))
+                .is_none()
+        );
+        assert_eq!(inner.internal_tag("d", peer).unwrap().label, "com.a");
+        // Accepted once: a later connection from the same port isn't ours.
+        assert!(inner.internal_tag("d", peer).is_none());
+        // A newer internal connection on the same port keeps its entry when
+        // the older one's guard drops.
+        let second = inner.add_internal_port(40_001, tag("com.b"));
+        drop(first);
+        assert_eq!(inner.internal_tag("d", peer).unwrap().label, "com.b");
+        drop(second);
+        let third = inner.add_internal_port(40_001, tag("com.c"));
+        drop(third);
+        assert!(inner.internal_tag("d", peer).is_none());
     }
 
     #[test]

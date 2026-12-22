@@ -2244,6 +2244,88 @@ pub(crate) async fn verify(
     )))
 }
 
+/// The engine's transparent listener pairs for the redirects (M7 F21,
+/// D21.7): held through the core only weakly (the core holds both).
+struct EnginePorts(std::sync::Weak<crate::state::Core>);
+
+impl crate::redirect::RedirectPorts for EnginePorts {
+    fn start<'a>(
+        &'a self,
+        device: &'a str,
+        uid: u32,
+        packages: Vec<String>,
+    ) -> crate::redirect::PortsFuture<'a, Result<crate::redirect::PairPorts, UserError>> {
+        Box::pin(async move {
+            let failed = |details: String| {
+                uerr(
+                    crate::redirect::REDIRECT_ON_FAILED,
+                    "The proxy couldn't take the app's connections. Try again.",
+                    details,
+                )
+            };
+            let core = self
+                .0
+                .upgrade()
+                .ok_or_else(|| failed("The app is closing.".to_owned()))?;
+            let pair = core
+                .proxy
+                .engine
+                .start_transparent_pair(device, uid, packages)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Ok(crate::redirect::PairPorts {
+                tls: pair.tls,
+                http: pair.http,
+                generation: pair.generation,
+            })
+        })
+    }
+
+    fn stop<'a>(
+        &'a self,
+        device: &'a str,
+        uid: u32,
+        generation: u64,
+    ) -> crate::redirect::PortsFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(core) = self.0.upgrade() {
+                core.proxy
+                    .engine
+                    .stop_transparent_pair(device, uid, generation)
+                    .await;
+            }
+        })
+    }
+}
+
+/// Hands the redirects the engine's listener pairs, and the engine the
+/// check that a transparent connection is the device's emulator's: its
+/// other end is a socket of the emulator process the device runs in (the
+/// pid of its discovery file), as the normal listener's accepts are tied
+/// (`owned_by_device`). Anything else, or a look that can't tell, is no.
+pub(crate) fn wire_redirects(core: &SharedCore) {
+    let weak = Arc::downgrade(core);
+    core.proxy
+        .redirects
+        .set_ports(Arc::new(EnginePorts(weak.clone())));
+    let check: aemu_proxy::PeerCheck = Arc::new(move |device, peer, local| {
+        let Some(core) = weak.upgrade() else {
+            return false;
+        };
+        let pid = core.live().get(device).and_then(|l| l.emulator_pid);
+        drop(core);
+        let Some(pid) = pid else { return false };
+        match aemu_platform::net::loopback_peer_owned_by(pid, peer, local) {
+            Ok(owned) => owned,
+            Err(e) => {
+                tracing::debug!("redirected connection owner not looked up: {e}");
+                false
+            }
+        }
+    });
+    core.proxy.engine.set_peer_check(Some(check));
+}
+
 /// Accepts waiting for one device's mapper, at most (more are left without
 /// an app).
 const ACCEPTS_PER_DEVICE: usize = 1024;

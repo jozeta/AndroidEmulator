@@ -112,6 +112,9 @@ struct Conn {
     id: u64,
     /// CONNECTs on this connection not (yet) inspected, by tunnel id.
     tunnels: HashMap<u64, Tunnel>,
+    /// One of our internal connections from a transparent HTTP listener
+    /// (M7 F21): the original port of its origin-form requests.
+    redirect_http: Option<u16>,
 }
 
 /// A CONNECT on a connection. Dropping it drops its dial's handle (which
@@ -256,14 +259,22 @@ impl ListenerCtx {
     }
 
     /// The relay connected `relay` (its end of the inner socket) for `conn`.
-    pub fn opened(&self, relay: SocketAddr, conn: u64) {
+    /// `redirect_http`: an internal connection from a transparent HTTP
+    /// listener, with the original port of its requests.
+    pub fn opened(&self, relay: SocketAddr, conn: u64, redirect_http: Option<u16>) {
         lock(&self.conns).insert(
             relay,
             Conn {
                 id: conn,
                 tunnels: HashMap::new(),
+                redirect_http,
             },
         );
+    }
+
+    /// The original port of a transparent HTTP connection's requests.
+    fn redirect_http(&self, relay: SocketAddr) -> Option<u16> {
+        lock(&self.conns).get(&relay).and_then(|c| c.redirect_http)
     }
 
     /// The connection is gone: a TLS interception without a request, and
@@ -524,6 +535,14 @@ fn with_authority(uri: &http::Uri, authority: &str) -> Option<http::Uri> {
         parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
     }
     http::Uri::from_parts(parts).ok()
+}
+
+/// The absolute URI of a redirected app's origin-form request: `http`, the
+/// `Host` header's name (without its port) and the port it connected to.
+fn redirect_uri<B>(req: &Request<B>, port: u16) -> Option<http::Uri> {
+    let value = req.headers().get(http::header::HOST)?.to_str().ok()?;
+    let host: http::uri::Authority = value.parse().ok()?;
+    with_authority(req.uri(), &authority_text(host.host(), port))
 }
 
 /// `host:port` for a URI authority (IPv6 in brackets).
@@ -2022,6 +2041,7 @@ fn pause_summary(id: FlowId, new: NewFlow) -> FlowSummary {
         origin: new.origin,
         req_edit: EditMark::default(),
         res_edit: EditMark::default(),
+        app_source: crate::flow::AppSource::Inferred,
         ws_messages: 0,
     }
 }
@@ -2254,7 +2274,16 @@ impl HttpHandler for FlowHandler {
             }
             return res.into();
         };
+        let redirect_http = self.ctx.redirect_http(hctx.client_addr);
         if req.method() == Method::CONNECT {
+            if redirect_http.is_some() {
+                // A redirected app spoke to its "server": no tunnels.
+                return check::plain(
+                    StatusCode::BAD_REQUEST,
+                    "A redirected connection can't open a tunnel.\n",
+                )
+                .into();
+            }
             if req.extensions().get::<hyper::ext::Protocol>().is_some() {
                 return self.refuse_h2_websocket(conn, &req);
             }
@@ -2262,6 +2291,24 @@ impl HttpHandler for FlowHandler {
         }
         self.ctx.request_seen(conn);
         let mut req = req;
+        // A redirected app's request names its server only in `Host`; the
+        // port is the one it connected to (D21.7).
+        if let Some(port) = redirect_http {
+            if req.uri().authority().is_some() {
+                // Only `Host` names the server; a target of its own could
+                // reach another port than the one the app connected to.
+                return check::plain(
+                    StatusCode::BAD_REQUEST,
+                    "A redirected request names its server only in Host.\n",
+                )
+                .into();
+            }
+            let Some(uri) = redirect_uri(&req, port) else {
+                return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n")
+                    .into();
+            };
+            *req.uri_mut() = uri;
+        }
         if let Some(t) = &self.tunnel {
             self.ctx.inspected(hctx.client_addr, t.id);
             // hudsucker gives HTTP/1 requests inside a tunnel the CONNECT's

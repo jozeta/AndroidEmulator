@@ -14,7 +14,9 @@
 //! are saved and loaded as session files (a loaded file is hostile input:
 //! read by exact entry names, capped, into a read-only store). WebSockets
 //! are relayed by the proxy itself (see `ws`): connected to checked
-//! addresses, their messages recorded within per-flow caps.
+//! addresses, their messages recorded within per-flow caps. A redirected
+//! app (M7 F21) reaches its uid's own pair of transparent listeners (see
+//! `transparent`), whose flows name the app with certainty.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod body;
@@ -34,9 +36,11 @@ mod raw;
 mod rules;
 mod sender;
 mod session;
+mod sni;
 mod spill;
 mod store;
 mod tee;
+mod transparent;
 mod upstream;
 mod ws;
 
@@ -51,8 +55,8 @@ pub use engine::{
     AcceptEvent, BlindSince, BoundPorts, HstsSwitches, ProxyEngine, ProxyError, Standby,
 };
 pub use flow::{
-    BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
-    NewFlow, Origin, Original, Protocol, Pull, Side, StoreLimits, Transport,
+    AppSource, BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header,
+    HoldOutcome, NewFlow, Origin, Original, Protocol, Pull, Side, StoreLimits, Transport,
 };
 pub use handler::{REMOVE_HSTS_RULE, RULES_TIMED_OUT, tls_rejected_label};
 pub use har::{
@@ -88,8 +92,10 @@ pub use session::{
     SESSION_VERSION, SessionError, check_zip_end_records, is_attachment_name, load_session,
     save_session, save_session_with,
 };
+pub use sni::{HeadParse, HelloParse, MAX_HEAD, MAX_HELLO, client_hello_sni, request_host};
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
+pub use transparent::{NO_SNI_ROW, PeerCheck, TransparentPair};
 pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};
 pub use ws::{
     MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WS_MAX_MESSAGE, WsDir, WsKind, WsMessage,

@@ -185,6 +185,7 @@ mod tests {
             origin: Origin::Device,
             req_edit: EditMark::default(),
             res_edit: EditMark::default(),
+            app_source: aemu_proxy::AppSource::Inferred,
             ws_messages: 0,
         }
     }

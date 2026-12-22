@@ -82,10 +82,12 @@ impl TestCa {
         reqwest::Certificate::from_pem(self.pem.as_bytes()).unwrap()
     }
 
-    /// A server leaf for `localhost` and 127.0.0.1.
+    /// A server leaf for `localhost`, `local.test` and 127.0.0.1.
     pub fn leaf(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let mut params =
+            CertificateParams::new(vec!["localhost".to_string(), "local.test".to_string()])
+                .unwrap();
         params
             .subject_alt_names
             .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));

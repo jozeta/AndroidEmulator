@@ -22,6 +22,9 @@ const LISTENER: u16 = 41_000;
 struct FakePorts {
     started: Mutex<Vec<u32>>,
     stopped: Mutex<Vec<u32>>,
+    /// Each start's and each stop's uid and generation.
+    started_pairs: Mutex<Vec<(u32, u64)>>,
+    stopped_pairs: Mutex<Vec<(u32, u64)>>,
     next: AtomicU16,
 }
 
@@ -31,16 +34,25 @@ impl RedirectPorts for FakePorts {
         _device: &'a str,
         uid: u32,
         _packages: Vec<String>,
-    ) -> PortsFuture<'a, Result<(u16, u16), UserError>> {
+    ) -> PortsFuture<'a, Result<PairPorts, UserError>> {
         Box::pin(async move {
             lock(&self.started).push(uid);
             let n = self.next.fetch_add(2, Ordering::SeqCst);
-            Ok((50_000 + n, 50_001 + n))
+            let generation = 7_000 + u64::from(n);
+            lock(&self.started_pairs).push((uid, generation));
+            Ok(PairPorts {
+                tls: 50_000 + n,
+                http: 50_001 + n,
+                generation,
+            })
         })
     }
 
-    fn stop<'a>(&'a self, _device: &'a str, uid: u32) -> PortsFuture<'a, ()> {
-        Box::pin(async move { lock(&self.stopped).push(uid) })
+    fn stop<'a>(&'a self, _device: &'a str, uid: u32, generation: u64) -> PortsFuture<'a, ()> {
+        Box::pin(async move {
+            lock(&self.stopped).push(uid);
+            lock(&self.stopped_pairs).push((uid, generation));
+        })
     }
 }
 
@@ -421,6 +433,7 @@ async fn our_restart_holds_redirect() {
         packages: vec![PKG.into()],
         tls: 50_000,
         http: 50_001,
+        generation: 1,
         other_ports: 0,
         seen_alive: true,
         hold: Some(Hold::new(now)),
@@ -809,6 +822,7 @@ fn restart_hold_survives_the_old_process() {
         packages: vec![PKG.into()],
         tls: 50_000,
         http: 50_001,
+        generation: 1,
         other_ports: 0,
         seen_alive: true,
         hold: None,
@@ -869,4 +883,75 @@ fn shared_packages_are_capped_with_the_app_kept() {
     assert_eq!(uid, 10_500);
     assert_eq!(packages.len(), MAX_SHARED);
     assert!(packages.iter().any(|p| p == "com.z"));
+}
+
+fn accepts(port: u16) -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+/// `fx` with the engine's real listener pairs instead of the fake ones.
+fn fx_with_engine_pairs() -> Fx {
+    let f = fx(DeviceKind::Research, true);
+    crate::proxy::wire_redirects(&f.core);
+    f
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_stopped_with_its_uid_redirect() {
+    for way in [
+        Way::SwitchOff,
+        Way::AppStop,
+        Way::ProxyOff,
+        Way::DeviceStop,
+        Way::WindowClose,
+        Way::Quit,
+    ] {
+        let f = fx_with_engine_pairs();
+        on(&f.core, DEV, PKG).await.expect("on");
+        let owned = f.core.proxy.redirects.owned_ports(DEV);
+        assert_eq!(owned.len(), 2, "{way:?}");
+        assert!(owned.iter().all(|(uid, _)| *uid == UID));
+        let (tls, http) = (owned[0].1, owned[1].1);
+        // The rules point at the live pair.
+        assert!(f.calls().contains(&DevCall::On {
+            uid: UID,
+            tls,
+            http
+        }));
+        assert!(accepts(tls) && accepts(http), "{way:?}");
+        trigger(&f, way).await;
+        until(&format!("{way:?} pair"), || !accepts(tls) && !accepts(http)).await;
+        assert!(f.core.proxy.redirects.owned_ports(DEV).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_stop_names_its_pairs_generation() {
+    let f = redirect_on_with_scripted_adb().await;
+    off(&f.core, DEV, PKG).await.expect("off");
+    on(&f.core, DEV, PKG).await.expect("on again");
+    abandon(&f.core, DEV);
+    until("pair", || lock(&f.ports.stopped_pairs).len() == 2).await;
+    let started = lock(&f.ports.started_pairs).clone();
+    assert_eq!(started.len(), 2);
+    assert_ne!(started[0].1, started[1].1);
+    assert_eq!(*lock(&f.ports.stopped_pairs), started);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_never_closes_a_newer_pair() {
+    let f = fx_with_engine_pairs();
+    let ports = f.core.proxy.redirects.ports();
+    let old = ports.start(DEV, UID, vec![PKG.to_owned()]).await.unwrap();
+    // A new redirect of the uid starts before the old pair's stop (which an
+    // abandon sends from its own task) has run.
+    let new = ports.start(DEV, UID, vec![PKG.to_owned()]).await.unwrap();
+    assert_ne!(old.generation, new.generation);
+    ports.stop(DEV, UID, old.generation).await;
+    assert!(
+        accepts(new.tls) && accepts(new.http),
+        "the newer pair stays"
+    );
+    ports.stop(DEV, UID, new.generation).await;
+    assert!(!accepts(new.tls) && !accepts(new.http));
 }

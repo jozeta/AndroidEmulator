@@ -139,16 +139,16 @@ pub use aemu_proxy::REDACTED;
 /// The URL as the HAR "Export without credentials" writes it (for reports).
 pub use aemu_proxy::redacted_url;
 pub use aemu_proxy::{
-    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, DEFAULT_AUTO_FORWARD,
-    DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
-    HOP_BY_HOP, Header, HeldBody, HeldId, HeldKind, HeldView, HoldOutcome, MAX_AUTO_FORWARD,
-    MAX_CURL_BODY, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_HELD, MAX_TARGET,
-    MIN_AUTO_FORWARD, NewFlow, Origin, Original, Protocol, REMOVE_HSTS_RULE, RequestHead,
-    ResponseHead, Side, StoreLimits, Transport, editable_text, fix_framing, fix_request_framing,
-    flow_credential_check, flow_has_credentials, flows_credential_check, flows_have_credentials,
-    has_credentials, parse_request_head, parse_response_head, render_request_head,
-    render_response_head, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
-    validate_headers,
+    AppSource, BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode,
+    DEFAULT_AUTO_FORWARD, DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState,
+    FlowStore, FlowSummary, HOP_BY_HOP, Header, HeldBody, HeldId, HeldKind, HeldView, HoldOutcome,
+    MAX_AUTO_FORWARD, MAX_CURL_BODY, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_HELD,
+    MAX_TARGET, MIN_AUTO_FORWARD, NO_SNI_ROW, NewFlow, Origin, Original, Protocol,
+    REMOVE_HSTS_RULE, RequestHead, ResponseHead, Side, StoreLimits, Transport, editable_text,
+    fix_framing, fix_request_framing, flow_credential_check, flow_has_credentials,
+    flows_credential_check, flows_have_credentials, has_credentials, parse_request_head,
+    parse_response_head, render_request_head, render_response_head, shell_quote,
+    tls_rejected_label, to_curl, to_curl_checked, validate_headers,
 };
 pub use aemu_proxy::{
     BodySkip, EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME,
@@ -309,9 +309,9 @@ pub use proxy::{
     is_our_proxy_value,
 };
 pub use redirect::{
-    MAX_REDIRECTS, PortsFuture, REDIRECT_NEEDS_PROXY, REDIRECT_NEEDS_ROOT, REDIRECT_OFF_FAILED,
-    REDIRECT_ON_FAILED, REDIRECT_PARTIAL, RedirectCommand, RedirectPorts, RedirectRow,
-    redirect_consent,
+    MAX_REDIRECTS, PairPorts, PortsFuture, REDIRECT_NEEDS_PROXY, REDIRECT_NEEDS_ROOT,
+    REDIRECT_OFF_FAILED, REDIRECT_ON_FAILED, REDIRECT_PARTIAL, RedirectCommand, RedirectPorts,
+    RedirectRow, redirect_consent,
 };
 pub use repeater::{
     BodyDecoding, CUT_NOT_DECODED, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP,
@@ -1461,6 +1461,7 @@ fn build_core(
         routes: geo::play::Playbacks::default(),
         markers: netcond::Markers::default(),
     });
+    proxy::wire_redirects(&core);
     (core, devices_rx, certs_rx, warning)
 }
 

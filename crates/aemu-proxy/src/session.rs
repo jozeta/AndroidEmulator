@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::flow::{
-    BodyInfo, EditMark, FlowDetail, FlowId, FlowState, Header, HoldOutcome, Origin, Original,
-    Protocol, Side, StoreLimits, Transport, path_without_query,
+    AppSource, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, Header, HoldOutcome, Origin,
+    Original, Protocol, Side, StoreLimits, Transport, path_without_query,
 };
 use crate::raw::MAX_EDIT_BODY;
 use crate::store::FlowStore;
@@ -86,8 +86,13 @@ pub struct FlowRecord {
     #[serde(with = "time::serde::rfc3339")]
     pub started: OffsetDateTime,
     pub device: String,
-    /// An inferred label (see `FlowSummary::package`); plain text.
+    /// An inferred label (see `FlowSummary::package`) unless `app_source`
+    /// says a redirect named it; plain text.
     pub package: Option<String>,
+    /// How `package` was found (M7; absent, so not written, when inferred:
+    /// files stay as 1.4.0 reads and writes them).
+    #[serde(default, skip_serializing_if = "AppSource::is_inferred")]
+    pub app_source: AppSource,
     pub method: String,
     pub scheme: String,
     pub host: String,
@@ -140,6 +145,7 @@ impl FlowRecord {
             started: s.started,
             device: s.device,
             package: s.package,
+            app_source: s.app_source,
             method: s.method,
             scheme: s.scheme,
             host: s.host,
@@ -187,6 +193,7 @@ impl fmt::Debug for FlowRecord {
             .field("started", &self.started)
             .field("device", &self.device)
             .field("package", &self.package)
+            .field("app_source", &self.app_source)
             .field("method", &self.method)
             .field("scheme", &self.scheme)
             .field("host", &self.host)
@@ -1538,6 +1545,7 @@ mod tests {
             started: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
             device: "Phone".into(),
             package: Some("com.example".into()),
+            app_source: AppSource::Inferred,
             method: "GET".into(),
             scheme: "https".into(),
             host: "example.com".into(),
@@ -2623,6 +2631,38 @@ mod tests {
         assert!(d.rules_applied.is_empty() && d.trailers.is_empty());
         assert!(d.req_hold.is_none() && d.res_hold.is_none());
         assert_eq!(body_of(&store, d.summary.id, Side::Response), b"hello");
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn session_without_app_source_reads_as_inferred() {
+        let tmp = tempfile::tempdir().unwrap();
+        // An inferred flow is written without the field (as 1.4.0 writes
+        // it), and a line without it reads as inferred.
+        let inferred = line(&record(1));
+        assert!(!inferred.contains("app_source"), "{inferred}");
+        // A redirect's flow carries it, and it survives the round trip.
+        let mut redirected = record(2);
+        redirected.app_source = AppSource::Redirect;
+        let redirected = line(&redirected);
+        assert!(redirected.contains("\"app_source\":\"redirect\""));
+        let flows = format!("{inferred}\n{redirected}\n");
+        let m = manifest(2);
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "sources.aemutraffic", &zip);
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(report.flows, 2);
+        let sources: Vec<(String, AppSource)> = rows(&store)
+            .into_iter()
+            .map(|r| (r.path, r.app_source))
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                ("/1".to_owned(), AppSource::Inferred),
+                ("/2".to_owned(), AppSource::Redirect)
+            ]
+        );
         assert!(store.shutdown(WAIT));
     }
 

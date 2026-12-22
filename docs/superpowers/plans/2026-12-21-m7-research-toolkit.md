@@ -2026,6 +2026,8 @@ git commit -m "Redirect one app's web traffic to the proxy with per-uid firewall
   - **If it doesn't:** the listener rewrites the request line to absolute form and sends it as a plain proxy request (D21.7).
 
   Record the result under this task.
+
+  **Result (2026-12-22, hudsucker 0.25.0, a throwaway test against a local HTTP server):** a `GET` inside a `CONNECT 127.0.0.1:<port>` tunnel is recorded as an HTTP flow, but a `POST` is not: hudsucker serves a tunnel as HTTP only when its first four bytes are `GET ` and relays anything else as a raw tunnel (one `CONNECT tunnel` row, no request). A plain origin-form request (no CONNECT) on the normal listener fails with 502 (hyper's client needs an absolute URI). So the HTTP listener doesn't use a tunnel. It forwards the head and the rest unchanged over the internal connection, and the normal listener, which knows that connection by its tag, turns every origin-form request on it into `http://<Host name>:80<path>` before it is handled. The original port comes from the listener, not from `Host`. This is the absolute-form rewrite of D21.7, done for each request of a keep-alive connection rather than only the first.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

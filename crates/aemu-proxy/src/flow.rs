@@ -123,6 +123,25 @@ impl Origin {
     }
 }
 
+/// How a flow's app was named: matched by time (a best-effort label), or
+/// certain because the connection came through the app's own redirect
+/// (M7 F21, D21.8: its uid's transparent listener received it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppSource {
+    #[default]
+    Inferred,
+    Redirect,
+}
+
+impl AppSource {
+    /// Whether this is the default (kept out of a saved record, so older
+    /// versions read the file unchanged).
+    pub fn is_inferred(&self) -> bool {
+        *self == AppSource::Inferred
+    }
+}
+
 /// How one side of a flow was changed before it went on: by match-and-
 /// replace rules, by hand (a held message edited), or both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -232,10 +251,13 @@ pub struct FlowSummary {
     pub conn: u64,
     pub started: OffsetDateTime,
     pub device: String,
-    /// The app that opened the connection. Always inferred (matched by time
-    /// on a Research device, a best-effort label, never certain): shown as
-    /// such. `unknown` when it couldn't be told; `None` until decided.
+    /// The app that opened the connection. Inferred (matched by time on a
+    /// Research device, a best-effort label, never certain) unless
+    /// `app_source` is [`AppSource::Redirect`]. `unknown` when it couldn't
+    /// be told; `None` until decided.
     pub package: Option<String>,
+    /// How `package` was found.
+    pub app_source: AppSource,
     pub method: String,
     pub scheme: String,
     pub host: String,
@@ -286,6 +308,7 @@ impl fmt::Debug for FlowSummary {
             .field("started", &self.started)
             .field("device", &self.device)
             .field("package", &self.package)
+            .field("app_source", &self.app_source)
             .field("method", &self.method)
             .field("scheme", &self.scheme)
             .field("host", &self.host)
@@ -457,6 +480,7 @@ mod tests {
             started: OffsetDateTime::UNIX_EPOCH,
             device: "emulator-5554".into(),
             package: Some("com.example".into()),
+            app_source: AppSource::Inferred,
             method: "GET".into(),
             scheme: "https".into(),
             host: "example.com".into(),

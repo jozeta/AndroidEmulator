@@ -126,24 +126,36 @@ pub fn redirect_consent(package: &str, device: &str) -> String {
 /// What a [`RedirectPorts`] call returns.
 pub type PortsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// A started pair of transparent listeners: its TLS and HTTP ports and its
+/// generation, which its stop names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairPorts {
+    pub tls: u16,
+    pub http: u16,
+    pub generation: u64,
+}
+
 /// The transparent listener pairs (D21.7 as amended): one pair per
 /// redirected uid, bound to 127.0.0.1, started with its redirect and
 /// stopped with it.
 pub trait RedirectPorts: Send + Sync {
     /// Starts uid `uid`'s pair on `device` (its `packages` name the flows);
-    /// its TLS and HTTP ports.
+    /// its ports and generation.
     fn start<'a>(
         &'a self,
         device: &'a str,
         uid: u32,
         packages: Vec<String>,
-    ) -> PortsFuture<'a, Result<(u16, u16), UserError>>;
-    /// Stops uid `uid`'s pair on `device` (nothing when it has none).
-    fn stop<'a>(&'a self, device: &'a str, uid: u32) -> PortsFuture<'a, ()>;
+    ) -> PortsFuture<'a, Result<PairPorts, UserError>>;
+    /// Stops uid `uid`'s pair of `generation` on `device` (nothing when the
+    /// uid has none, or a newer one: a stop that comes late, after a new
+    /// redirect of the uid, never closes the new pair).
+    fn stop<'a>(&'a self, device: &'a str, uid: u32, generation: u64) -> PortsFuture<'a, ()>;
 }
 
-/// Until the engine's listeners are set: no pair can start, so no rule is
-/// ever added that points at nothing.
+/// Before `proxy::wire_redirects` hands over the engine's pairs (and when
+/// the core is gone): no pair can start, so no rule is ever added that
+/// points at nothing.
 struct NoListeners;
 
 impl RedirectPorts for NoListeners {
@@ -152,7 +164,7 @@ impl RedirectPorts for NoListeners {
         _device: &'a str,
         _uid: u32,
         _packages: Vec<String>,
-    ) -> PortsFuture<'a, Result<(u16, u16), UserError>> {
+    ) -> PortsFuture<'a, Result<PairPorts, UserError>> {
         Box::pin(async {
             Err(uerr(
                 REDIRECT_ON_FAILED,
@@ -162,7 +174,7 @@ impl RedirectPorts for NoListeners {
         })
     }
 
-    fn stop<'a>(&'a self, _device: &'a str, _uid: u32) -> PortsFuture<'a, ()> {
+    fn stop<'a>(&'a self, _device: &'a str, _uid: u32, _generation: u64) -> PortsFuture<'a, ()> {
         Box::pin(async {})
     }
 }
@@ -173,6 +185,8 @@ struct Entry {
     packages: Vec<String>,
     tls: u16,
     http: u16,
+    /// The pair's generation (its stop names it).
+    generation: u64,
     other_ports: u64,
     /// A process of the uid was seen since the switch-on: only then does
     /// none mean the app stopped.
@@ -266,7 +280,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Redirects {
     /// Sets what starts and stops the listener pairs.
-    #[allow(dead_code)]
     pub(crate) fn set_ports(&self, ports: Arc<dyn RedirectPorts>) {
         *lock(&self.ports) = ports;
     }
@@ -488,9 +501,13 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
                     "",
                 ));
             }
-            let (tls, http) = ports.start(device, uid, packages.clone()).await?;
+            let PairPorts {
+                tls,
+                http,
+                generation,
+            } = ports.start(device, uid, packages.clone()).await?;
             if let Err(e) = aemu_adb::redirect_on_args(uid, tls, http) {
-                ports.stop(device, uid).await;
+                ports.stop(device, uid, generation).await;
                 return Err(uerr(REDIRECT_ON_FAILED, "Try again.", e.to_string()));
             }
             let epoch = crate::state::next_epoch();
@@ -511,6 +528,7 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
                     packages,
                     tls,
                     http,
+                    generation,
                     other_ports: 0,
                     seen_alive: false,
                     hold: None,
@@ -564,10 +582,12 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
                 e.details,
             ));
         }
-        forget_uid(core, device, uid);
+        let generation = forget_uid(core, device, uid);
         // Narrowed before the pair stops.
         let _ = crate::proxy::reisolate(core, device).await;
-        ports.stop(device, uid).await;
+        if let Some(generation) = generation {
+            ports.stop(device, uid, generation).await;
+        }
         emit(core, device);
         return Err(e);
     }
@@ -599,9 +619,12 @@ pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result
 /// leaves the device marked, with a sweep.
 async fn back_out(core: &SharedCore, device: &str, uid: u32, kept: bool) {
     let off = run(core, device, &DevCall::Off(uid)).await;
-    if kept {
-        forget_uid(core, device, uid);
-        core.proxy.redirects.ports().stop(device, uid).await;
+    if kept && let Some(generation) = forget_uid(core, device, uid) {
+        core.proxy
+            .redirects
+            .ports()
+            .stop(device, uid, generation)
+            .await;
     }
     if off.is_err() && !core.proxy.redirects.rules_may_remain(device) {
         let mark = mark_dirty(core, device);
@@ -611,16 +634,18 @@ async fn back_out(core: &SharedCore, device: &str, uid: u32, kept: bool) {
 }
 
 /// Takes the uid's entry out of the state (the monitor ends by itself with
-/// the device's last one: this may run inside it).
-fn forget_uid(core: &SharedCore, device: &str, uid: u32) {
+/// the device's last one: this may run inside it); its pair's generation.
+fn forget_uid(core: &SharedCore, device: &str, uid: u32) -> Option<u64> {
     let mut devices = lock(&core.proxy.redirects.devices);
+    let mut generation = None;
     let empty = devices.get_mut(device).is_some_and(|d| {
-        d.uids.remove(&uid);
+        generation = d.uids.remove(&uid).map(|e| e.generation);
         d.uids.is_empty()
     });
     if empty {
         devices.remove(device);
     }
+    generation
 }
 
 /// Switches the redirect of `package`'s uid off.
@@ -649,7 +674,7 @@ async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), Use
     if let Err(e) = run(core, device, &DevCall::Off(uid)).await {
         return Err(uerr(REDIRECT_OFF_FAILED, "Try again.", e.details));
     }
-    forget_uid(core, device, uid);
+    let generation = forget_uid(core, device, uid);
     // The isolation is narrowed before the pair's ports close.
     if crate::proxy::is_on(core, device)
         && let Err(why) = crate::proxy::reisolate(core, device).await
@@ -659,7 +684,13 @@ async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), Use
             "host isolation not narrowed after a redirect: {why}"
         );
     }
-    core.proxy.redirects.ports().stop(device, uid).await;
+    if let Some(generation) = generation {
+        core.proxy
+            .redirects
+            .ports()
+            .stop(device, uid, generation)
+            .await;
+    }
     tracing::info!(device, "redirect off");
     emit(core, device);
     Ok(())
@@ -688,12 +719,15 @@ pub(crate) fn abandon(core: &SharedCore, device: &str) {
 fn end_all(core: &SharedCore, device: &str, adb: bool) {
     let state = lock(&core.proxy.redirects.devices).remove(device);
     let had = state.is_some();
-    let uids: Vec<u32> = state
+    let pairs: Vec<(u32, u64)> = state
         .map(|mut s| {
             if let Some(m) = s.monitor.take() {
                 m.abort();
             }
-            s.uids.into_keys().collect()
+            s.uids
+                .into_iter()
+                .map(|(uid, e)| (uid, e.generation))
+                .collect()
         })
         .unwrap_or_default();
     let sweep = if adb && had {
@@ -707,14 +741,16 @@ fn end_all(core: &SharedCore, device: &str, adb: bool) {
         tracing::info!(device, "redirects off");
         emit(core, device);
     }
-    if uids.is_empty() && sweep.is_none() {
+    if pairs.is_empty() && sweep.is_none() {
         return;
     }
     let (c, d) = (core.clone(), device.to_owned());
     tokio::spawn(async move {
         let ports = c.proxy.redirects.ports();
-        for uid in uids {
-            ports.stop(&d, uid).await;
+        // Each stop names its pair's generation: one that runs after a new
+        // redirect of the uid started leaves the new pair alone.
+        for (uid, generation) in pairs {
+            ports.stop(&d, uid, generation).await;
         }
         if let Some(mark) = sweep {
             sweep_later(&c, &d, mark).await;

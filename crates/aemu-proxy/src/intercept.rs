@@ -755,6 +755,7 @@ mod tests {
             origin: Origin::Device,
             req_edit: EditMark::default(),
             res_edit: EditMark::default(),
+            app_source: crate::flow::AppSource::Inferred,
             ws_messages: 0,
         }
     }

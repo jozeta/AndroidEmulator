@@ -2,6 +2,13 @@
 //! answer is inferred, never certain: every package it sets is a best-effort
 //! label.
 //!
+//! A redirected app's connections (M7 F21) never come here: they reach its
+//! uid's own transparent listener, whose internal connection to the
+//! device's listener the engine knows by its local port and never reports
+//! as an accept. The engine names their app with certainty
+//! (`AppSource::Redirect`), and the store never lets an inferred label
+//! replace that one.
+//!
 //! The proxy only sees the emulator's side of a connection (slirp makes a
 //! new one to the host's loopback), so the device's own socket is found by
 //! time. When the proxy accepts a connection on a listener port, the
@@ -1196,6 +1203,61 @@ mod tests {
             [(1, "com.example.notes".to_owned())]
         );
         assert_eq!(m.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_redirected_connection_keeps_its_certain_app() {
+        // A connection a redirect named (its transparent listener's uid,
+        // D21.8) is never relabelled by the time-based mapping, even if an
+        // accept for it ever reached the mapper.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(dir.path().join("flows"), StoreLimits::default());
+        store.set_redirect_package_for_conn("Phone", 1, "com.redirected".into());
+        let id = store.begin(
+            NewFlow {
+                started: time::OffsetDateTime::now_utc(),
+                device: "Phone".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "a.test".into(),
+                path: "/".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_proxy::Origin::Device,
+            },
+            Vec::new(),
+        );
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = mapper(t);
+        rt.block_on(map_accepts(
+            &mut m,
+            &mut g,
+            &store,
+            "Phone",
+            &[accept(1, t)],
+            t,
+        ));
+        g.clock = t + WINDOW;
+        rt.block_on(map_accepts(
+            &mut m,
+            &mut g,
+            &store,
+            "Phone",
+            &[],
+            t + WINDOW,
+        ));
+        let s = store.detail(id).unwrap().summary;
+        assert_eq!(
+            (s.package.as_deref(), s.app_source),
+            (Some("com.redirected"), aemu_proxy::AppSource::Redirect)
+        );
+        assert_eq!(
+            store.conn_package("Phone", 1).as_deref(),
+            Some("com.redirected")
+        );
     }
 
     #[test]

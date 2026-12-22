@@ -1221,6 +1221,7 @@ mod tests {
             origin: aemu_proxy::Origin::Device,
             req_edit: aemu_proxy::EditMark::default(),
             res_edit: aemu_proxy::EditMark::default(),
+            app_source: aemu_proxy::AppSource::Inferred,
             ws_messages: 0,
         }
     }

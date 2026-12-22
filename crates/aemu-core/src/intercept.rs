@@ -550,6 +550,7 @@ mod tests {
             origin: Origin::default(),
             req_edit: Default::default(),
             res_edit: Default::default(),
+            app_source: aemu_proxy::AppSource::Inferred,
             ws_messages: 0,
         }
     }
