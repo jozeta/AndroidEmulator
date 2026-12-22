@@ -730,6 +730,43 @@ fn find(
     out
 }
 
+/// The AI connection's Strings search (M7 D20.6): `pattern` as text,
+/// ignoring case, over every kind of entry, in the index the session has
+/// built already (never building it), with real names only, for at most
+/// `limit`. Blocking.
+pub(super) fn mcp_strings(
+    s: &Session,
+    pattern: &str,
+    limit: Duration,
+) -> Result<CodeResults, UserError> {
+    let matcher = Matcher::new(&CodeQuery::Text {
+        text: pattern.to_owned(),
+        case_sensitive: false,
+    })?;
+    let index = super::code::lock(search_slot(&s.code))
+        .clone()
+        .ok_or_else(|| super::code::not_built("The Strings search"))?;
+    let mut out = find(
+        &index,
+        SearchKinds::ALL,
+        &matcher,
+        Instant::now() + limit,
+        None,
+    );
+    // `find` names the window's limit; this search had its own.
+    if let Some(note) = out
+        .notes
+        .first_mut()
+        .filter(|n| n.starts_with("The search stopped after"))
+    {
+        *note = format!(
+            "The search stopped after {} seconds; not every entry was searched.",
+            limit.as_secs()
+        );
+    }
+    Ok(out)
+}
+
 /// Answers a `Search`: the query is checked first, then the index built if
 /// needed, then searched on a blocking thread.
 pub(super) async fn run(

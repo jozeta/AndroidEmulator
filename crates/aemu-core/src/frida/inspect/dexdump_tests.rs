@@ -507,6 +507,10 @@ fn dump_list_memory_only() {
     ws.sort();
     assert!(ws.len() >= 8, "{ws:?}");
     files.extend(ws);
+    // The AI connection's tools (D20.7): dump lists are never answered.
+    let mcp = core_src.join("mcp_tools.rs");
+    assert!(mcp.exists(), "{} is missing", mcp.display());
+    files.push(mcp);
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let scanned = before_test_module(&text)

@@ -13,6 +13,8 @@ aemu-capture = { path = "../aemu-capture" }
 aemu-certs = { path = "../aemu-certs" }
 aemu-emulator = { path = "../aemu-emulator" }
 aemu-frida = { path = "../aemu-frida" }
+# The AI connection's transport (F20); the tools are `mcp_tools.rs`.
+aemu-mcp = { path = "../aemu-mcp" }
 aemu-platform = { path = "../aemu-platform" }
 aemu-proxy = { path = "../aemu-proxy" }
 aemu-sdk = { path = "../aemu-sdk" }

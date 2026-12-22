@@ -1329,9 +1329,9 @@ mod tests {
         ws.sort();
         assert!(ws.len() >= 8, "{ws:?}");
         files.extend(ws);
-        // MCP (§8.1, D20.7): the transport crate and, once T39 adds it,
-        // the core's tools. The transport's files are scanned whole up to
-        // a test module where they have one.
+        // MCP (§8.1, D20.7): the transport crate and the core's tools
+        // (which must exist). The transport's files are scanned whole up
+        // to a test module where they have one.
         let mut mcp: Vec<_> = std::fs::read_dir(core_src.join("../../aemu-mcp/src"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -1340,9 +1340,8 @@ mod tests {
         mcp.sort();
         assert!(mcp.len() >= 5, "{mcp:?}");
         let tools = core_src.join("mcp_tools.rs");
-        if tools.exists() {
-            files.push(tools);
-        }
+        assert!(tools.exists(), "{} is missing", tools.display());
+        files.push(tools);
         let banned = ["WatchValue", "WatchCall", "WatchOutcome", "watch_calls"];
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();

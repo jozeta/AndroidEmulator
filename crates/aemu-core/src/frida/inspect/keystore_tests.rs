@@ -394,8 +394,8 @@ fn before_test_module(text: &str) -> Option<&str> {
 #[test]
 fn not_in_mcp_source_scan() {
     // Keystore results are memory only (§10) and not an MCP tool (D11.4):
-    // no persisted type and no MCP source names them. T39 adds
-    // `mcp_tools.rs`; it is scanned once it exists.
+    // no persisted type and no MCP source names them; `mcp_tools.rs` must
+    // exist and is scanned.
     let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![
         core_src.join("ui_state.rs"),
@@ -411,10 +411,8 @@ fn not_in_mcp_source_scan() {
     assert!(ws.len() >= 8, "{ws:?}");
     files.extend(ws);
     let mcp = core_src.join("mcp_tools.rs");
-    let mcp_exists = mcp.exists();
-    if mcp_exists {
-        files.push(mcp);
-    }
+    assert!(mcp.exists(), "{} is missing", mcp.display());
+    files.push(mcp);
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let scanned = before_test_module(&text)

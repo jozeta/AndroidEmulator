@@ -142,10 +142,34 @@ impl ApkCache {
         }
     }
 
+    /// The report of `package` on `device` used most recently, with its
+    /// version code, without asking the device anything (the AI
+    /// connection's `app_report`: it may predate an update) and without
+    /// marking it used.
+    pub(crate) fn latest(&self, device: &str, package: &str) -> Option<(u64, Arc<AppReport>)> {
+        self.map
+            .iter()
+            .filter(|(k, _)| k.0 == device && k.1 == package)
+            .max_by_key(|(_, (used, _))| *used)
+            .map(|(k, (_, r))| (k.2, Arc::clone(r)))
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
     }
+}
+
+/// The cached report of `package` on `device` (see [`ApkCache::latest`]).
+pub(crate) fn cached_report(
+    core: &crate::state::Core,
+    device: &str,
+    package: &str,
+) -> Option<(u64, Arc<AppReport>)> {
+    core.apk_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .latest(device, package)
 }
 
 fn not_installed() -> UserError {
@@ -752,6 +776,21 @@ mod tests {
         assert!(c.get(&key(1)).is_none());
         assert!(c.get(&key(0)).is_some());
         assert!(c.get(&key(100)).is_some());
+    }
+
+    #[test]
+    fn latest_is_the_most_recently_used_report_of_the_app_on_the_device() {
+        let r = report();
+        let mut c = ApkCache::default();
+        assert!(c.latest("dev", "com.example").is_none());
+        c.put(key(3), Arc::clone(&r));
+        c.put(key(5), Arc::clone(&r));
+        c.put(key_of("other", "com.example", 9), Arc::clone(&r));
+        assert_eq!(c.latest("dev", "com.example").map(|l| l.0), Some(5));
+        assert!(c.get(&key(3)).is_some());
+        assert_eq!(c.latest("dev", "com.example").map(|l| l.0), Some(3));
+        assert!(c.latest("dev", "com.other").is_none());
+        assert_eq!(c.latest("other", "com.example").map(|l| l.0), Some(9));
     }
 
     #[test]

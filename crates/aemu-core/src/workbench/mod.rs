@@ -954,6 +954,99 @@ fn session(core: &SharedCore, id: WorkbenchId) -> Result<Arc<Session>, UserError
 
 pub(crate) use code::{PatchSource, whole_class_smali};
 
+// ---- the AI connection's reads (M7 D20.6) ----
+
+/// An open workbench as the AI connection lists it: its id, title, the
+/// device and package of an installed app's, and its APKs' labels. Raw
+/// texts (the caller makes them plain).
+pub(crate) struct OpenWorkbench {
+    pub id: u64,
+    pub title: String,
+    pub device: Option<String>,
+    pub package: Option<String>,
+    pub apks: Vec<String>,
+}
+
+impl fmt::Debug for OpenWorkbench {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "OpenWorkbench({}, title: {} bytes, apks: {})",
+            self.id,
+            self.title.len(),
+            self.apks.len()
+        )
+    }
+}
+
+/// The open workbenches, by id.
+pub(crate) fn open_workbenches(core: &SharedCore) -> Vec<OpenWorkbench> {
+    let inner = inner(core);
+    let mut out: Vec<OpenWorkbench> = inner
+        .sessions
+        .iter()
+        .filter(|(_, s)| !s.is_closed())
+        .map(|(id, s)| {
+            let origin = inner.apps.get(id);
+            OpenWorkbench {
+                id: *id,
+                title: s.title().to_owned(),
+                device: origin.map(|o| o.device.clone()),
+                package: origin.map(|o| o.package.clone()),
+                apks: s.apk_files().into_iter().map(|(label, _)| label).collect(),
+            }
+        })
+        .collect();
+    out.sort_by_key(|w| w.id);
+    out
+}
+
+/// Open workbench `id`'s session (closed ones are gone).
+fn open_session(core: &SharedCore, id: u64) -> Result<Arc<Session>, UserError> {
+    session(core, WorkbenchId(id)).and_then(|s| if s.is_closed() { Err(gone()) } else { Ok(s) })
+}
+
+/// See `code::mcp_classes`. Blocking.
+pub(crate) fn read_classes(
+    core: &SharedCore,
+    id: u64,
+    prefix: &str,
+    from: usize,
+    n: usize,
+) -> Result<(Vec<(String, String)>, usize), UserError> {
+    code::mcp_classes(&*open_session(core, id)?, prefix, from, n)
+}
+
+/// See `code::mcp_method`. Blocking.
+pub(crate) fn read_method(
+    core: &SharedCore,
+    id: u64,
+    key: &str,
+    view: CodeView,
+) -> Result<String, UserError> {
+    let s = open_session(core, id)?;
+    code::guarded(|| code::mcp_method(&s, key, view))?
+}
+
+/// See `code::mcp_xrefs`.
+pub(crate) fn read_xrefs(
+    core: &SharedCore,
+    id: u64,
+    target: &aemu_apk::XrefTarget,
+) -> Result<(Vec<XrefRow>, bool, Vec<String>), UserError> {
+    code::mcp_xrefs(&*open_session(core, id)?, target)
+}
+
+/// See `search::mcp_strings`. Blocking.
+pub(crate) fn read_strings(
+    core: &SharedCore,
+    id: u64,
+    pattern: &str,
+    limit: Duration,
+) -> Result<CodeResults, UserError> {
+    search::mcp_strings(&*open_session(core, id)?, pattern, limit)
+}
+
 /// A workbench session as the patch flow (M7 F19) sees it: its APK copies
 /// (read only, never changed), its folder, the last build and the turn
 /// that keeps one build or create at a time.

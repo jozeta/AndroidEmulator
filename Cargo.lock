@@ -242,6 +242,7 @@ dependencies = [
  "aemu-certs",
  "aemu-emulator",
  "aemu-frida",
+ "aemu-mcp",
  "aemu-platform",
  "aemu-proxy",
  "aemu-sdk",

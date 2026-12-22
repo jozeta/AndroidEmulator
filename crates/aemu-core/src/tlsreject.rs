@@ -415,7 +415,7 @@ const PAGE: usize = 2000;
 const MAX_PAGES: usize = 1000;
 
 /// Calls `f` on every row of `store`, oldest change first.
-fn for_each_row(store: &FlowStore, mut f: impl FnMut(&FlowSummary)) {
+pub(crate) fn for_each_row(store: &FlowStore, mut f: impl FnMut(&FlowSummary)) {
     let mut seq = 0;
     for _ in 0..MAX_PAGES {
         let pull = store.summaries_since(seq, PAGE);

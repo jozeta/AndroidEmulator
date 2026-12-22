@@ -1866,6 +1866,83 @@ pub(crate) fn rename_target(link: &LinkTarget) -> Option<RenameTarget> {
     }
 }
 
+// ---- the AI connection's reads (M7 D20.6) ----
+//
+// Only what the session has built already: none of these starts an index
+// build (the window's own requests do), and every print is without the
+// user's notes, so names are the real ones (D13.2). Blocking: a method's
+// DEX file may be read from the session's copy.
+
+/// Why a read found nothing built yet.
+pub(super) fn not_built(what: &str) -> UserError {
+    uerr(
+        format!("{what} isn't loaded in this workbench yet"),
+        "Open that view in the workbench window first.",
+        "",
+    )
+}
+
+/// The class index, when built.
+fn built_classes(s: &Session) -> Result<Arc<ClassIndex>, UserError> {
+    lock(class_slot(&s.code))
+        .clone()
+        .ok_or_else(|| not_built("The class list"))
+}
+
+/// The loaded classes whose Java name starts with `prefix`, in the index's
+/// order (package, then name): `(java name, descriptor)` from the
+/// `from`th on, at most `n`, and how many match in all. Raw texts (the
+/// caller makes them plain).
+pub(super) fn mcp_classes(
+    s: &Session,
+    prefix: &str,
+    from: usize,
+    n: usize,
+) -> Result<(Vec<(String, String)>, usize), UserError> {
+    let index = built_classes(s)?;
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for (i, c) in index.classes.iter().enumerate() {
+        // Only each descriptor's winning definition, as Android loads it.
+        if !c.java.starts_with(prefix) || index.by_desc.get(&c.desc) != Some(&i) {
+            continue;
+        }
+        if total >= from && rows.len() < n {
+            rows.push((c.java.to_string(), c.desc.to_string()));
+        }
+        total += 1;
+    }
+    Ok((rows, total))
+}
+
+/// Method `key` printed as smali or Java-like text, real names only.
+pub(super) fn mcp_method(s: &Session, key: &str, view: CodeView) -> Result<String, UserError> {
+    let index = built_classes(s)?;
+    match method_view(s, &index, key, view, None)? {
+        WorkbenchUpdate::Code(t) => Ok(t.text),
+        _ => Err(no_method()),
+    }
+}
+
+/// The uses of `target`, when Find uses has built its index: at most
+/// `MAX_XREF_RESULTS` rows, whether there were more, and the index's notes.
+pub(super) fn mcp_xrefs(
+    s: &Session,
+    target: &XrefTarget,
+) -> Result<(Vec<XrefRow>, bool, Vec<String>), UserError> {
+    let index = lock(xref_slot(&s.code))
+        .clone()
+        .ok_or_else(|| not_built("Find uses"))?;
+    match xref_rows(&index, target) {
+        WorkbenchUpdate::Xrefs {
+            sites,
+            more,
+            partial,
+        } => Ok((sites, more, partial)),
+        _ => Ok((Vec::new(), false, Vec::new())),
+    }
+}
+
 // ---- test views of the caches ----
 
 #[cfg(test)]

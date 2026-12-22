@@ -1637,6 +1637,45 @@ fn logcat_lines_arrive_parsed_and_tagged_with_process() {
     h.quit(true);
 }
 
+/// The log ring is fed by the Logcat tab's own stream (no second logcat),
+/// the `logcat` tool answers from it, and once the stream stops it says
+/// there are no lines (D20.9).
+#[test]
+fn the_logcat_tool_reads_the_ring_of_the_running_stream() {
+    use aemu_core::McpHandler;
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", LOGCAT_THREADTIME).then("exec sleep 600"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let mcp = h.handle().mcp();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ask = |query: &str| {
+        let r = rt.block_on(mcp.call("logcat", serde_json::json!({"device": id, "query": query})));
+        assert!(!r.is_error, "{}", r.text);
+        r.structured.unwrap()
+    };
+    assert_eq!(ask("")["status"], aemu_core::NO_LOG_LINES);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
+    collect_logcat(&mut h, &id, 5);
+    let all = ask("");
+    assert_eq!(all["total"], 5, "{all}");
+    let notes = ask("tag:NotesApp");
+    assert_eq!(notes["total"], 2, "{notes}");
+    assert_eq!(notes["lines"][0]["process"], "com.example.notes");
+    // The count of logcat processes started is still one.
+    tool(&h, &id, ToolCommand::StopLogcat);
+    let stopped = ask("");
+    assert_eq!(stopped["status"], aemu_core::NO_LOG_LINES, "{stopped}");
+    let logcats = argv(&h.adb_log)
+        .iter()
+        .filter(|a| a.contains("logcat") && !a.contains("pidof"))
+        .count();
+    assert_eq!(logcats, 1, "{:?}", argv(&h.adb_log));
+    h.quit(true);
+}
+
 #[test]
 fn the_system_server_pid_is_asked_of_the_device_before_the_first_log_line() {
     let mut h = Harness::new();

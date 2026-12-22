@@ -117,6 +117,9 @@ pub(crate) struct Live {
     pub generation: u64,
     /// The live logcat stream task (at most one per device).
     pub logcat: Option<AbortHandle>,
+    /// The newest lines of that stream, for the AI connection (D20.9):
+    /// emptied when it stops or another starts, dropped with this entry.
+    pub log_ring: crate::tools::LogRing,
     /// The shell sessions, by [`crate::ShellId`] (each its own adb child).
     pub shells: [ShellSlot; crate::MAX_SHELLS],
     /// Renewed (from [`next_epoch`]) by every start and stop of logcat, in
@@ -233,6 +236,7 @@ impl Live {
             rooted: false,
             generation: next_epoch(),
             logcat: None,
+            log_ring: crate::tools::LogRing::default(),
             shells: std::array::from_fn(|_| ShellSlot::new()),
             logcat_epoch: next_epoch(),
             adb_cmd: None,
@@ -262,6 +266,7 @@ impl Live {
     /// Ends logcat (and its adb process), also one that is still starting.
     pub(crate) fn stop_logcat(&mut self) {
         self.logcat_epoch = next_epoch();
+        self.log_ring.clear();
         if let Some(t) = self.logcat.take() {
             t.abort();
         }

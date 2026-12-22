@@ -26,6 +26,57 @@ const MAX_REMOTE_PATH: usize = 4096;
 /// Most packages, processes or directory entries returned.
 pub const MAX_ITEMS: usize = 5000;
 const MAX_REASON: usize = 200;
+/// Most apps [`Adb::packages_with_versions`] returns.
+pub const MAX_APP_ROWS: usize = 2_000;
+/// Lines of `pm list packages` output read at most per listing.
+const MAX_APP_LINES: usize = 20_000;
+
+/// One installed app as `pm list packages -U --show-versioncode` names it:
+/// the package, its version code and first uid when they parse, and whether
+/// it came from the system listing (`-s`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppVersionRow {
+    pub package: String,
+    pub version_code: Option<u64>,
+    pub uid: Option<u32>,
+    pub system: bool,
+}
+
+/// The apps in `pm list packages -U --show-versioncode` output
+/// (`package:<name> versionCode:<n> uid:<n>[,<n>…]`, the fields in any
+/// order). Hostile text: a line whose name isn't a valid package name is
+/// skipped, a field that doesn't parse is left unknown, and at most
+/// [`MAX_APP_LINES`] lines are read.
+pub fn parse_packages_with_versions(text: &str, system: bool) -> Vec<AppVersionRow> {
+    fn number<T: std::str::FromStr>(s: &str) -> Option<T> {
+        (!s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    }
+    let mut out = Vec::new();
+    for line in text.lines().take(MAX_APP_LINES) {
+        let (mut package, mut version_code, mut uid) = (None, None, None);
+        for word in line.split_whitespace() {
+            if let Some(name) = word.strip_prefix("package:") {
+                package = Some(name);
+            } else if let Some(v) = word.strip_prefix("versionCode:") {
+                version_code = number(v);
+            } else if let Some(u) = word.strip_prefix("uid:") {
+                uid = number(u.split(',').next().unwrap_or_default());
+            }
+        }
+        let Some(name) = package.filter(|p| valid_package_name(p)) else {
+            continue;
+        };
+        out.push(AppVersionRow {
+            package: name.to_owned(),
+            version_code,
+            uid,
+            system,
+        });
+    }
+    out
+}
 
 /// Output of [`Adb::exec_out_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -962,6 +1013,32 @@ impl Adb {
             .shell(serial, &["pm", "list", "packages", "-U"])
             .await?;
         Ok(crate::parse_packages_with_uid(&out))
+    }
+
+    /// Every installed app with its version code and uid, from
+    /// `pm list packages -U --show-versioncode`, once with `-3` (the user's
+    /// apps) and once with `-s` (system apps): a read only, nothing on the
+    /// device changes. Sorted by package, at most [`MAX_APP_ROWS`]; the flag
+    /// says rows were left out past it.
+    pub async fn packages_with_versions(
+        &self,
+        serial: &str,
+    ) -> Result<(Vec<AppVersionRow>, bool), AdbError> {
+        let mut rows = Vec::new();
+        for (flag, system) in [("-3", false), ("-s", true)] {
+            let out = self
+                .shell(
+                    serial,
+                    &["pm", "list", "packages", "-U", "--show-versioncode", flag],
+                )
+                .await?;
+            rows.extend(parse_packages_with_versions(&out, system));
+        }
+        rows.sort_by(|a, b| a.package.cmp(&b.package).then(a.system.cmp(&b.system)));
+        rows.dedup_by(|a, b| a.package == b.package);
+        let more = rows.len() > MAX_APP_ROWS;
+        rows.truncate(MAX_APP_ROWS);
+        Ok((rows, more))
     }
 
     /// Installed packages (third-party only unless `include_system`).
@@ -2494,6 +2571,109 @@ mod tests {
         let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*install*", INSTALL_SUCCESS)]);
         adb.install_apk(S, Path::new("-r.apk")).await.expect("ok");
         assert_eq!(argv(&log).last().map(String::as_str), Some("./-r.apk"));
+    }
+
+    #[test]
+    fn packages_with_versions_are_parsed() {
+        let text = "package:com.example.app versionCode:42 uid:10190\n\
+                    package:com.two uid:10200,1010200 versionCode:7\n\
+                    package:bad/name versionCode:1 uid:1\n\
+                    package:com.three versionCode:x uid:-1\n\
+                    garbage\n";
+        let rows = parse_packages_with_versions(text, true);
+        assert_eq!(
+            rows,
+            vec![
+                AppVersionRow {
+                    package: "com.example.app".into(),
+                    version_code: Some(42),
+                    uid: Some(10190),
+                    system: true,
+                },
+                AppVersionRow {
+                    package: "com.two".into(),
+                    version_code: Some(7),
+                    uid: Some(10200),
+                    system: true,
+                },
+                AppVersionRow {
+                    package: "com.three".into(),
+                    version_code: None,
+                    uid: None,
+                    system: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn packages_with_versions_mutations_never_panic() {
+        let base = "package:com.example.app versionCode:42 uid:10190\n\
+                    package:com.b versionCode:1 uid:2\n";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for cut in 0..=base.len() {
+            let _ = parse_packages_with_versions(base.get(..cut).unwrap_or(base), false);
+        }
+        for _ in 0..5_000 {
+            let mut bytes = base.as_bytes().to_vec();
+            for _ in 0..1 + next() % 6 {
+                let at = (next() as usize) % bytes.len();
+                bytes[at] = (next() & 0xff) as u8;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            for row in parse_packages_with_versions(&text, false) {
+                assert!(valid_package_name(&row.package));
+            }
+        }
+        let many = "package:com.x versionCode:1 uid:1\n".repeat(MAX_APP_LINES + 10);
+        assert_eq!(
+            parse_packages_with_versions(&many, false).len(),
+            MAX_APP_LINES
+        );
+    }
+
+    #[tokio::test]
+    async fn packages_with_versions_runs_both_listings_capped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user: String = (0..1_500)
+            .map(|i| format!("package:com.user.a{i} versionCode:{i} uid:{}\n", 10_000 + i))
+            .collect();
+        let system: String = (0..1_000)
+            .map(|i| format!("package:android.sys.a{i} versionCode:1 uid:1000\n"))
+            .collect();
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[
+                AdbRule::ok("*\"'--show-versioncode' '-3'\"*", &user),
+                AdbRule::ok("*\"'--show-versioncode' '-s'\"*", &system),
+            ],
+        );
+        let (rows, more) = adb.packages_with_versions(S).await.expect("ok");
+        assert_eq!(rows.len(), MAX_APP_ROWS);
+        assert!(more);
+        assert!(rows.windows(2).all(|w| w[0].package < w[1].package));
+        assert!(rows.iter().any(|r| r.system) && rows.iter().any(|r| !r.system));
+        let a = argv(&log);
+        for flag in ["'-3'", "'-s'"] {
+            assert!(
+                a.windows(6).any(|w| w
+                    == [
+                        "'pm'",
+                        "'list'",
+                        "'packages'",
+                        "'-U'",
+                        "'--show-versioncode'",
+                        flag
+                    ]),
+                "{a:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -43,6 +43,9 @@ mod launcher;
 mod logevents;
 mod logquery;
 mod masvs;
+mod mcp_tools;
+#[cfg(test)]
+mod mcp_tools_scan;
 mod media;
 mod netcond;
 mod patch;
@@ -77,6 +80,7 @@ pub use aemu_adb::{
     AppLinkState, FIRST_VERIFIER_CODE, MAX_APP_LINK_DOMAINS, get_app_links_argv, parse_app_links,
     reverify_argv,
 };
+pub use aemu_adb::{AppVersionRow, MAX_APP_ROWS};
 pub use aemu_adb::{
     LINE_LIMIT, LogBufferKind, escape_invisible, is_invisible_format, sanitize_line, sanitize_text,
 };
@@ -139,6 +143,11 @@ pub use aemu_frida::{
 /// The Flutter TLS part's proxy note and the releases its patterns were
 /// checked on (F15, from `aemu-frida`).
 pub use aemu_frida::{NOTE_FLUTTER_PROXY, checked_range as flutter_checked_range};
+/// The AI connection (F20): the transport and the read-only tools.
+pub use aemu_mcp::{
+    Activity as McpActivity, BoxFuture, CALL_LIMIT, MAX_RESPONSE, McpError, McpHandler, McpServer,
+    McpToken, ToolDef, ToolResult,
+};
 pub use aemu_platform::{AccelStatus, AppPaths, create_owner_only_file, ensure_owner_only_dir};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;
@@ -152,9 +161,9 @@ pub use aemu_proxy::{
     MAX_TARGET, MIN_AUTO_FORWARD, NO_SNI_ROW, NewFlow, Origin, Original, Protocol,
     REMOVE_HSTS_RULE, RequestHead, ResponseHead, Side, StoreLimits, Transport, editable_text,
     fix_framing, fix_request_framing, flow_credential_check, flow_has_credentials,
-    flows_credential_check, flows_have_credentials, has_credentials, parse_request_head,
-    parse_response_head, render_request_head, render_response_head, shell_quote,
-    tls_rejected_label, to_curl, to_curl_checked, validate_headers,
+    flows_credential_check, flows_have_credentials, has_credentials, is_credential_header,
+    parse_request_head, parse_response_head, render_request_head, render_response_head,
+    shell_quote, tls_rejected_label, to_curl, to_curl_checked, validate_headers,
 };
 pub use aemu_proxy::{
     BodySkip, EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME,
@@ -312,6 +321,12 @@ pub use logquery::{
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
 pub use masvs::{MASTG_CHECKED, Masvs, MasvsRow, MasvsSource, mastg_id, masvs_for};
+pub use mcp_tools::{
+    BodyBytes, CLASS_PAGE, CachedReport, CoreMcp, CoreReader, DeviceRow, FindingsData, FlowText,
+    FlowsSnapshot, LogSnapshot, MAX_BODY_TEXT, MAX_LOG_LINES, MAX_METHOD_TEXT, MAX_PAGE_SIZE,
+    McpQuery, NO_LOG_LINES, NOT_ANALYSED as MCP_NOT_ANALYSED, RejectionsData, STRINGS_PAGE,
+    StringHit, TOOL_NAMES, UNTRUSTED, WorkbenchRow, XrefUseRow,
+};
 pub use netcond::{
     MAX_MARKERS, MAX_NET_REPLY, Marker, MarkerKind, NOTE_WIFI, NetCommand, NetReply, doze_argv,
     get_inactive_argv, marker_for, parse_inactive, standby_argv,
@@ -411,6 +426,7 @@ pub use tools::{
     RESTORE_UNSETTLED, RESTORED_CHECKED, RESTORED_UNCHECKED, SAVE_RUNNING, TEXT_BACKUP_ELSEWHERE,
     UNSETTLED, db_edit_block, db_owner, saved_text,
 };
+pub use tools::{LogRing, RING_BYTES, RING_LINES};
 pub use traces::{
     LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,
     TraceMeta, TraceStore, left_out_note, trace_query,
@@ -1347,6 +1363,12 @@ impl CoreHandle {
     /// [`InspectProbe`]).
     pub fn inspect_probe(&self) -> InspectProbe {
         InspectProbe(self.core.clone())
+    }
+
+    /// The AI connection's read-only tools (F20) over this core, held
+    /// weakly: they can read what the app holds and never send a command.
+    pub fn mcp(&self) -> CoreMcp {
+        CoreMcp::new(std::sync::Arc::new(CoreReader::new(self.core.clone())))
     }
 
     /// Whether Remove HSTS is on for device `device` now.

@@ -86,6 +86,8 @@ pub(crate) async fn start(
             if let Some(old) = l.logcat.replace(task.abort_handle()) {
                 old.abort();
             }
+            // The ring holds this stream's lines only.
+            l.log_ring = super::LogRing::new(system_pid);
             // Before the first line, so the UI knows whose lines to trust.
             emit(core, id, ToolUpdate::SystemPid(system_pid));
             let _ = go_tx.send(());
@@ -271,10 +273,27 @@ fn names_of(list: Vec<ProcessInfo>) -> Names {
 }
 
 /// The feed point of a device's log lines: the redirect sees them (a
-/// redirected app's death marker, plan call 8), then they go to the UI.
+/// redirected app's death marker, plan call 8), the device's log ring
+/// keeps them (D20.9), then they go to the UI.
 fn feed(flow: &mut Flow, core: &SharedCore, id: &str, lines: Vec<aemu_adb::LogLine>, last: bool) {
     crate::redirect::on_log_lines(core, id, &lines);
+    keep_in_ring(core, id, &lines);
     flow.logcat(core, id, lines, last);
+}
+
+/// Adds `lines` to the device's log ring, only while the calling task is
+/// the device's registered stream (a replaced or stopped one adds nothing).
+fn keep_in_ring(core: &SharedCore, id: &str, lines: &[aemu_adb::LogLine]) {
+    if lines.is_empty() {
+        return;
+    }
+    let me = tokio::task::try_id();
+    if let Some(l) = core.live().get_mut(id)
+        && me.is_some()
+        && l.logcat.as_ref().map(|h| h.id()) == me
+    {
+        l.log_ring.extend(lines);
+    }
 }
 
 async fn stream_task(
@@ -367,7 +386,11 @@ async fn stream_task(
     // Only a stream that is still the registered one reports its end: one
     // that was replaced or closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {
-        l.logcat.as_ref().is_some_and(|h| h.id() == me) && l.logcat.take().is_some()
+        let ours = l.logcat.as_ref().is_some_and(|h| h.id() == me) && l.logcat.take().is_some();
+        if ours {
+            l.log_ring.clear();
+        }
+        ours
     });
     if current {
         emit(&core, &id, ToolUpdate::LogcatEnded);

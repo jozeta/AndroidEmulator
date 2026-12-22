@@ -57,6 +57,8 @@ pub(crate) use files::{
 };
 pub use flow::Credit;
 mod logcat;
+mod logring;
+pub use logring::{LogRing, RING_BYTES, RING_LINES};
 mod processes;
 mod save;
 pub use save::{

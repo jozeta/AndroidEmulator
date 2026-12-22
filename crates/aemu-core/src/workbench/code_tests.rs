@@ -2216,3 +2216,51 @@ async fn annotations_kept_per_apk_and_refused_off_the_app() {
         "The mapping file is larger than 32 MiB"
     );
 }
+
+/// The AI connection's reads (D20.6): only built indexes, never a build;
+/// a method printed with its real names, never the user's renames.
+#[tokio::test]
+async fn mcp_reads_use_built_indexes_and_real_names() {
+    let env = env();
+    let (id, _) = open(&env, &login_apk(), 1).await;
+    let core = env.core.clone();
+    // Nothing is built yet: the reads say so and build nothing.
+    let e = super::read_classes(&core, id.0, "", 0, 10).unwrap_err();
+    assert!(e.title.contains("isn't loaded"), "{e:?}");
+    let e = super::read_xrefs(&core, id.0, &XrefTarget::Method(LOGIN_KEY.into())).unwrap_err();
+    assert!(e.title.contains("isn't loaded"), "{e:?}");
+    assert!(super::read_classes(&core, id.0, "", 0, 10).is_err());
+    // The window's own view builds the class list; then a rename.
+    let shown = code(&env, view(id, "La/b;", CodeView::Smali, true, 2), 2).await;
+    let (_, info) = line_with(&shown, "invoke-static");
+    let target = code::rename_target(info.link.as_ref().unwrap()).unwrap();
+    ask(
+        &env,
+        WorkbenchCommand::Rename {
+            id,
+            target,
+            name: Some("checkPin".into()),
+            request: 3,
+        },
+        3,
+    )
+    .await;
+    let (classes, total) = super::read_classes(&core, id.0, "a.", 0, 10).unwrap();
+    assert!(total >= 1);
+    assert!(
+        classes.iter().any(|(j, d)| j == "a.b" && d == "La/b;"),
+        "{classes:?}"
+    );
+    let core2 = core.clone();
+    let smali = tokio::task::spawn_blocking(move || {
+        super::read_method(&core2, id.0, LOGIN_KEY, CodeView::Smali)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(smali.contains(".method"), "{smali}");
+    assert!(smali.contains("a(Ljava/lang/String;)Z"), "{smali}");
+    assert!(!smali.contains("checkPin"), "{smali}");
+    // An unknown session is an error.
+    assert!(super::read_method(&core, 999, LOGIN_KEY, CodeView::Smali).is_err());
+}
