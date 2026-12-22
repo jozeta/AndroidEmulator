@@ -1273,30 +1273,140 @@ const BODY_SECRET_NAMES: &[&str] = &[
     "cvc",
 ];
 
-/// `name` in lower case with `-` read as `_`.
-fn field_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c == '-' {
-                '_'
-            } else {
-                c.to_ascii_lowercase()
+/// Words that make a name secret wherever they stand as one of its parts
+/// ([`name_parts`]): `newPassword`, `user_pin`, `clientSecret`.
+const SECRET_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "token",
+    "pin",
+    "otp",
+    "totp",
+    "passcode",
+    "cvv",
+    "cvc",
+    "session",
+    "sessionid",
+    "sid",
+    "auth",
+    "authorization",
+    "bearer",
+    "jwt",
+    "apikey",
+    "accesstoken",
+    "authtoken",
+    "jsessionid",
+    "phpsessid",
+];
+
+/// Parts that make a following `code` part secret (`otpCode`,
+/// `verification_code`, `one-time-code`). `code` alone is secret only as
+/// the whole name, so `error.code` and `status_code` stay shown.
+const CODE_PREFIXES: &[&str] = &[
+    "auth",
+    "mfa",
+    "otp",
+    "totp",
+    "pin",
+    "sms",
+    "verification",
+    "verify",
+    "security",
+    "onetime",
+    "2fa",
+    "twofactor",
+    "passcode",
+    "access",
+    "login",
+    "reset",
+    "recovery",
+    "backup",
+    "confirmation",
+    "activation",
+];
+
+/// How many parts of a name [`secret_field`] judges; a longer name is
+/// judged by its first ones.
+const MAX_NAME_PARTS: usize = 64;
+
+/// `name` split into lower-case parts: at every character that isn't a
+/// letter or digit (`_`, `-`, `.`, `[`, `]`, spaces, …), before an upper
+/// case letter that follows a lower case one or a digit (`newPassword`),
+/// before the last upper case letter of a run when a lower case one
+/// follows (`OTPCode`), and between letters and digits (`password2`).
+fn name_parts(name: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = name.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if parts.len() >= MAX_NAME_PARTS {
+            return parts;
+        }
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
             }
-        })
-        .collect()
+            prev = None;
+            continue;
+        }
+        let next = chars.peek().copied();
+        let boundary = prev.is_some_and(|p| {
+            (c.is_uppercase() && (p.is_lowercase() || p.is_numeric()))
+                || (c.is_uppercase() && p.is_uppercase() && next.is_some_and(char::is_lowercase))
+                || c.is_numeric() != p.is_numeric()
+        });
+        if boundary && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+        prev = Some(c);
+    }
+    if !cur.is_empty() && parts.len() < MAX_NAME_PARTS {
+        parts.push(cur);
+    }
+    parts
 }
 
-/// Whether a body field named `name` is masked: a token or password
-/// parameter, or one of [`BODY_SECRET_NAMES`].
+/// Whether a field named `name` is masked: the one judge of a name in the
+/// MCP tools (JSON keys, form and query names, names in free text). By
+/// its parts ([`name_parts`], fix round 4):
+/// - a run of up to three parts, joined with `_` or with nothing, is a
+///   token or password parameter or one of [`BODY_SECRET_NAMES`] (`code`
+///   only as the whole name): `x-api-key`, `verificationCode`;
+/// - a part is one of [`SECRET_PARTS`]: `newPassword`, `userPin`;
+/// - a `code` part follows one of [`CODE_PREFIXES`] (one part, or two
+///   joined): `otpCode`, `one_time_code`.
 fn secret_field(name: &str) -> bool {
-    let whole = field_name(name);
-    let secret = |n: &str| crate::is_token_param(n) || BODY_SECRET_NAMES.contains(&n);
-    // A nested name (`user[password]`, `user.password`) counts by any part.
-    secret(&whole)
-        || whole
-            .split(['[', ']', '.'])
-            .filter(|part| !part.is_empty())
-            .any(secret)
+    let parts = name_parts(name);
+    if parts.len() == 1 && parts.first().is_some_and(|p| p == "code") {
+        return true;
+    }
+    let listed =
+        |n: &str| crate::is_token_param(n) || (n != "code" && BODY_SECRET_NAMES.contains(&n));
+    let runs = (1..=3).flat_map(|len| parts.windows(len));
+    for run in runs {
+        if listed(&run.join("_")) || listed(&run.concat()) {
+            return true;
+        }
+    }
+    if parts.iter().any(|p| SECRET_PARTS.contains(&p.as_str())) {
+        return true;
+    }
+    let prefix = |p: &str| CODE_PREFIXES.contains(&p);
+    parts.iter().enumerate().any(|(i, p)| {
+        p == "code"
+            && (i
+                .checked_sub(1)
+                .and_then(|j| parts.get(j))
+                .is_some_and(|q| prefix(q))
+                || i.checked_sub(2)
+                    .and_then(|j| parts.get(j..i))
+                    .is_some_and(|q| prefix(&q.concat())))
+    })
 }
 
 /// How deep JSON held in a string value is parsed again (a string whose
@@ -1312,12 +1422,21 @@ const MAX_JSON_IN_STRING: usize = 4;
 /// and a JSON-shaped string that won't parse or is
 /// past the depth limit, becomes the marker. Whether anything was masked.
 fn mask_json(v: &mut Value, depth: usize) -> bool {
+    let marker = || Value::String(crate::REDACTED.to_owned());
     match v {
         Value::Object(m) => {
+            // A name/value object (`{"name":"password","value":"x"}`): the
+            // first string value that is itself a secret name is kept, every
+            // other scalar of the object is masked (fix round 4).
+            let keep = m
+                .iter()
+                .find(|(k, val)| !secret_field(k) && is_secret_name_value(val))
+                .map(|(k, _)| k.clone());
             let mut changed = false;
             for (k, val) in m.iter_mut() {
-                if secret_field(k) {
-                    *val = Value::String(crate::REDACTED.to_owned());
+                let sibling = keep.as_ref().is_some_and(|kept| kept != k) && is_scalar(val);
+                if secret_field(k) || sibling {
+                    *val = marker();
                     changed = true;
                 } else {
                     changed |= mask_json(val, depth);
@@ -1326,21 +1445,29 @@ fn mask_json(v: &mut Value, depth: usize) -> bool {
             changed
         }
         Value::Array(a) => {
+            // The same for an array holding a secret name (`["pin","1234"]`).
+            let keep = a.iter().position(is_secret_name_value);
             // Every item is visited (no short cut after the first change).
             let mut changed = false;
-            for val in a.iter_mut() {
-                changed |= mask_json(val, depth);
+            for (i, val) in a.iter_mut().enumerate() {
+                if keep.is_some_and(|kept| kept != i) && is_scalar(val) {
+                    *val = marker();
+                    changed = true;
+                } else {
+                    changed |= mask_json(val, depth);
+                }
             }
             changed
         }
         Value::String(s) => {
             let json_shaped = json_text(s).starts_with(['{', '[']);
             // JSON held in the string is walked like the body; any other
-            // text is the marker when it holds or names a secret field.
+            // text is the marker when it holds or names a secret field,
+            // percent-encoded or not.
             let hide = if json_shaped {
                 depth >= MAX_JSON_IN_STRING
             } else {
-                has_secret_pair(s) || names_a_secret_field(s)
+                holds_a_secret_name(s)
             };
             if hide {
                 *s = crate::REDACTED.to_owned();
@@ -1412,12 +1539,7 @@ fn form_hides_a_secret(text: &str) -> bool {
         if secret_field(&percent_decoded(name)) {
             continue;
         }
-        let spaced: String = value
-            .chars()
-            .map(|c| if c == '+' { ' ' } else { c })
-            .collect();
-        let value = percent_decoded(&spaced);
-        found |= has_secret_pair(&value) || names_a_secret_field(&value);
+        found |= holds_a_secret_name(value);
     }
     found
 }
@@ -1504,6 +1626,49 @@ fn percent_decoded(name: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// How many times [`holds_a_secret_name`] percent-decodes a text.
+const MAX_DECODINGS: usize = 4;
+
+/// Whether `text`, or any of its successive percent-decodings (`%XX`, `+`
+/// as a space), has a secret `name=` pair ([`has_secret_pair`]) or names a
+/// secret field ([`names_a_secret_field`]). Decoding stops when it changes
+/// nothing; text still changing after [`MAX_DECODINGS`] decodings counts as
+/// secret (fail closed, fix round 4).
+fn holds_a_secret_name(text: &str) -> bool {
+    let mut t = text.to_owned();
+    for _ in 0..=MAX_DECODINGS {
+        if has_secret_pair(&t) || names_a_secret_field(&t) {
+            return true;
+        }
+        let spaced: String = t.chars().map(|c| if c == '+' { ' ' } else { c }).collect();
+        let next = percent_decoded(&spaced);
+        if next == t {
+            return false;
+        }
+        t = next;
+    }
+    true
+}
+
+/// The longest string [`is_secret_name_value`] reads as a field name.
+const MAX_NAME_VALUE: usize = 128;
+
+/// Whether `v` is a string that is itself a secret field name (only name
+/// characters, `user[pin]` and `otpCode` included): the name half of a
+/// name/value object or array.
+fn is_secret_name_value(v: &Value) -> bool {
+    matches!(v, Value::String(s)
+        if !s.is_empty()
+            && s.len() <= MAX_NAME_VALUE
+            && s.chars().all(|c| field_name_char(c) || matches!(c, '.' | '[' | ']'))
+            && secret_field(s))
+}
+
+/// Whether `v` is a string, number or boolean.
+fn is_scalar(v: &Value) -> bool {
+    matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
 /// Whether any `name=` in `text` (the name the longest run of name
 /// characters before the `=`, `%XX` decoded) has a secret name.
 fn has_secret_pair(text: &str) -> bool {
@@ -1555,17 +1720,26 @@ fn body_text(b: &BodyBytes, content_type: &str, has_credentials: bool) -> (Strin
         serde_json::from_str::<Value>(json).ok()
     };
     let trimmed = text.trim();
-    let masked = if let Some(mut v) = parsed {
+    // A top-level scalar (a number, a boolean, a string not holding an
+    // object or array) is neither structure nor a form: free text.
+    let scalar = parsed.as_ref().is_some_and(|v| match v {
+        Value::Object(_) | Value::Array(_) => false,
+        Value::String(s) => !json_text(s).starts_with(['{', '[']),
+        _ => true,
+    });
+    let masked = if let Some(mut v) = parsed.filter(|_| !scalar) {
         mask_json(&mut v, 0);
         serde_json::to_string(&v).unwrap_or_default()
-    } else if content_type.contains("json") || json.starts_with(['{', '[']) {
+    } else if !scalar && (content_type.contains("json") || json.starts_with(['{', '['])) {
         return size_only();
     } else if form_shaped(trimmed) {
-        if (cut && has_secret_pair(trimmed)) || form_hides_a_secret(trimmed) {
+        if (cut && (has_credentials || holds_a_secret_name(trimmed)))
+            || form_hides_a_secret(trimmed)
+        {
             return size_only();
         }
         crate::redacted_form_body(trimmed, &flagged, &secret_field)
-    } else if has_credentials || has_secret_pair(text) || names_a_secret_field(text) {
+    } else if has_credentials || holds_a_secret_name(text) {
         return size_only();
     } else {
         text.to_owned()
@@ -3491,6 +3665,217 @@ mod tests {
         // Plain text with no secret field name stays shown.
         let text = flow_text(login_flow("text/html", "<p>Hello bob</p>", false)).await;
         assert!(text.contains("Hello bob"), "{text}");
+    }
+
+    #[test]
+    fn secret_names_match_by_part_and_camel_case() {
+        for name in [
+            "newPassword",
+            "new_password",
+            "confirm-password",
+            "clientSecret",
+            "userPin",
+            "pinCode",
+            "otpCode",
+            "mfaCode",
+            "authCode",
+            "auth_code",
+            "verificationCode",
+            "securityCode",
+            "oneTimeCode",
+            "OTPCode",
+            "x-api-key",
+            "accessToken",
+            "user.password",
+            "user[pin]",
+            "Password",
+            "code",
+            "pin ",
+            "sms_code",
+            "password2",
+        ] {
+            assert!(secret_field(name), "{name}");
+        }
+        for name in [
+            "error.code",
+            "status_code",
+            "statusCode",
+            "spinner",
+            "passenger",
+            "user",
+            "version_code",
+            "zip_code",
+            "author",
+            "data[code]",
+        ] {
+            assert!(!secret_field(name), "{name}");
+        }
+        // Odd names never panic, and a long one is bounded.
+        let long = "aB1-".repeat(10_000);
+        for odd in [
+            "",
+            "-",
+            "İPassword",
+            "ǅx",
+            "1",
+            "A",
+            "AB",
+            "a\u{0}b",
+            long.as_str(),
+        ] {
+            let _ = secret_field(odd);
+            let _ = holds_a_secret_name(odd);
+        }
+        assert!(name_parts(&long).len() <= MAX_NAME_PARTS);
+    }
+
+    #[tokio::test]
+    async fn compound_and_camel_case_names_are_masked_everywhere() {
+        // JSON keys.
+        let body = r#"{"newPassword":"nv41","otpCode":"ov42","verificationCode":"vv43",
+            "pinCode":"pv44","clientSecret":"cv45","error.code":"E1001",
+            "status_code":"S2002","statusCode":"S3003","u":"bob","e":{"code":"cd46"}}"#;
+        let text = flow_text(login_flow("application/json", body, false)).await;
+        // `code` as a whole key stays secret (the ruling: whole name).
+        for v in ["nv41", "ov42", "vv43", "pv44", "cv45", "cd46"] {
+            assert!(!text.contains(v), "json {v}: {text}");
+        }
+        for v in ["E1001", "S2002", "S3003", "bob"] {
+            assert!(text.contains(v), "json {v}: {text}");
+        }
+        // A form.
+        let form = "newPassword=nv41&otpCode=ov42&status_code=S2002&u=bob";
+        let text = flow_text(login_flow("application/x-www-form-urlencoded", form, false)).await;
+        for v in ["nv41", "ov42"] {
+            assert!(!text.contains(v), "form {v}: {text}");
+        }
+        assert!(text.contains("S2002") && text.contains("bob"), "{text}");
+        // Free text naming one: size only.
+        for body in [
+            "newPassword: nv41",
+            "<verificationCode>vv43</verificationCode>",
+            "set otp-code=ov42 now",
+        ] {
+            let text = flow_text(login_flow("text/plain", body, false)).await;
+            assert!(
+                text.contains(&format!("{} bytes", body.len())),
+                "{body}: {text}"
+            );
+        }
+        // Free text naming only `status_code` stays shown.
+        let text = flow_text(login_flow("text/plain", "status_code: S2002", false)).await;
+        assert!(text.contains("S2002"), "{text}");
+        // MCP URLs.
+        let shown = shown_summary(&summary(
+            321,
+            "dev1",
+            "api.example.com",
+            "/cb?otpCode=ov42&clientSecret=cv45&error.code=E1001",
+            FlowState::Complete,
+        ));
+        assert!(
+            !shown.path.contains("ov42") && !shown.path.contains("cv45"),
+            "{}",
+            shown.path
+        );
+        assert!(shown.path.contains("E1001"), "{}", shown.path);
+    }
+
+    #[tokio::test]
+    async fn a_top_level_json_scalar_is_free_text() {
+        // In a credential flow: size only.
+        for body in [r#""hunter2""#, "47114711", "true"] {
+            let text = flow_text(login_flow("application/json", body, true)).await;
+            assert!(
+                text.contains(&format!("{} bytes", body.len())) && !text.contains("hunter2"),
+                "{body}: {text}"
+            );
+            if body != "true" {
+                assert!(!text.contains(body.trim_matches('"')), "{body}: {text}");
+            }
+        }
+        // Naming a secret: size only.
+        let body = r#""pin=4711""#;
+        let text = flow_text(login_flow("application/json", body, false)).await;
+        assert!(text.contains(&format!("{} bytes", body.len())), "{text}");
+        // Otherwise shown.
+        let text = flow_text(login_flow("application/json", r#""hello bob""#, false)).await;
+        assert!(text.contains("hello bob"), "{text}");
+        // A top-level string holding an object is still walked.
+        let body = "\"{\\\"pin\\\":\\\"4711\\\",\\\"u\\\":\\\"bob\\\"}\"";
+        let text = flow_text(login_flow("application/json", body, true)).await;
+        assert!(!text.contains("4711") && text.contains("bob"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_values_are_decoded_before_the_name_checks() {
+        // In a JSON string: once, twice and with `+` for a space.
+        for body in [
+            r#"{"redirect_uri":"https%3A%2F%2Fh%2Fcb%3Fcode%3D4711","u":"bob"}"#,
+            r#"{"redirect_uri":"https%253A%252F%252Fh%252Fcb%253Fcode%253D4711","u":"bob"}"#,
+            r#"{"note":"set+pin%3A+4711","u":"bob"}"#,
+        ] {
+            let text = flow_text(login_flow("application/json", body, false)).await;
+            assert!(
+                !text.contains("4711") && text.contains("bob"),
+                "{body}: {text}"
+            );
+        }
+        // In a form value, double encoded: size only.
+        let body = "x=a%253Bpassword%253Dpw7q&u=bob";
+        let text = flow_text(login_flow("", body, false)).await;
+        assert!(
+            !text.contains("pw7q") && text.contains(&format!("{} bytes", body.len())),
+            "{text}"
+        );
+        // In free text: size only.
+        let body = "go to https%3A%2F%2Fh%2Fcb%3Fcode%3D4711 now";
+        let text = flow_text(login_flow("text/plain", body, false)).await;
+        assert!(text.contains(&format!("{} bytes", body.len())), "{text}");
+        // Still encoded after 4 decodings: secret.
+        let mut deep = "x".to_owned();
+        for _ in 0..6 {
+            deep = deep.replace('%', "%25");
+            deep.push_str("%41");
+        }
+        assert!(holds_a_secret_name(&deep), "{deep}");
+        assert!(!holds_a_secret_name("100% sure, 50%25 off"));
+    }
+
+    #[tokio::test]
+    async fn name_value_objects_mask_their_values() {
+        for body in [
+            r#"[{"name":"password","value":"nv51"},{"name":"user","value":"bob"}]"#,
+            r#"{"key":"pin","val":"1234","n":5678,"u":{"x":"bob"}}"#,
+            r#"{"fields":["otpCode","1234"],"u":"bob"}"#,
+        ] {
+            let text = flow_text(login_flow("application/json", body, false)).await;
+            assert!(
+                !text.contains("nv51") && !text.contains("1234") && !text.contains("5678"),
+                "{body}: {text}"
+            );
+            assert!(text.contains("bob"), "{body}: {text}");
+        }
+        // A secret name in a sentence isn't a name value.
+        let body = r#"{"field":"note","message":"Invalid password here","u":"bob"}"#;
+        let text = flow_text(login_flow("application/json", body, false)).await;
+        assert!(
+            text.contains("Invalid password here") && text.contains("note"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_form_in_a_credential_flow_is_only_its_size() {
+        let mut f = login_flow("", "user=bob&note=hi", true);
+        if let Some(b) = f.req_body.as_mut() {
+            b.stored = 500_000;
+        }
+        let text = flow_text(f).await;
+        assert!(
+            text.contains("500000 bytes") && !text.contains("user=bob"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

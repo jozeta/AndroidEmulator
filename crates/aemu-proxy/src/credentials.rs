@@ -504,26 +504,15 @@ impl Redactor<'_> {
 
     /// One `name=value` pair (or bare name) of a query or form as Redact
     /// mode writes it, the value also masked when `also` flags the decoded
-    /// name (in lower case, `-` read as `_`).
+    /// name. The name keeps its case and separators (`newPassword`,
+    /// `otp-code`): `also` judges them itself.
     fn pair_text(&self, pair: &str, also: &dyn Fn(&str) -> bool) -> String {
         let (n, v) = match pair.split_once('=') {
             Some((n, v)) => (n, Some(v)),
             None => (pair, None),
         };
         let (mask_name, mask_value) = self.pair_mask(n, v);
-        let named = || {
-            let name: String = percent_decode(n, true)
-                .chars()
-                .map(|c| {
-                    if c == '-' {
-                        '_'
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                })
-                .collect();
-            also(&name)
-        };
+        let named = || also(&percent_decode(n, true));
         let mask_value =
             mask_value || (self.redacting() && v.is_some_and(|v| !v.is_empty()) && named());
         match ((mask_name, mask_value), v) {
