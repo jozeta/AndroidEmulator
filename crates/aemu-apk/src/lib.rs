@@ -29,6 +29,7 @@ mod permissions;
 mod permtable;
 mod report;
 mod resolve;
+mod smali;
 mod strings;
 #[cfg(any(test, feature = "test-writers"))]
 #[doc(hidden)]
@@ -114,6 +115,13 @@ pub use report::{
     NOTE_BOTH_OPEN, NOTE_CLEARTEXT, NOTE_CLEARTEXT_SOME, NOTE_DEBUGGABLE, NOTE_INCOMPLETE,
     NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE, NOTE_READS_OPEN, NOTE_SPLIT_RESOURCES,
     NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, NOTE_WRITES_OPEN, Note, NoteLevel, analyze_apks,
+};
+pub use smali::{
+    CallSiteAst, ClassAst, CodeIr, CodeItemAst, CodeLine, FieldAst, FieldKey, HandleMember,
+    HandlerIr, IdResolver, InsnAst, MAX_ASM_REGISTERS, MAX_ASM_UNITS, MAX_CLASS_ITEMS,
+    MAX_CLASS_METHODS, MAX_ERRORS, MAX_LABELS, MAX_SMALI_LINE, MAX_SMALI_TEXT, MAX_STRING_LITERAL,
+    MethodAst, MethodHandleAst, MethodKey, ProtoKey, RefAst, Reg, RegCount, RegsAst, SmaliError,
+    TryIr, ValueAst, encode_method, parse_class,
 };
 
 /// Most strings one string pool may hold.
