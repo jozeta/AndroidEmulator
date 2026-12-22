@@ -93,10 +93,9 @@ impl AppPaths {
 
     /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces`,
     /// `keys`, `backups`, `scripts`, `annotations`, `patched` and `signing` are made
-    /// owner-only (0700 on Unix;
-    /// on Windows `keys`, `backups`, `scripts` and `annotations` get the protected
-    /// owner-only DACL, the rest
-    /// rely on the user profile's permissions).
+    /// owner-only (0700 on Unix; on Windows `keys`, `backups`, `scripts`,
+    /// `annotations`, `patched` and `signing` get the protected owner-only DACL,
+    /// the rest rely on the user profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
             &self.root,

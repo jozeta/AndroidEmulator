@@ -19,6 +19,13 @@ pub const NEEDS_ANDROID_7: &str = "Needs Android 7.0 or newer";
 pub const OLDER_TICK: &str = "Install the older patched build";
 /// The refusal of an older build without the tick.
 pub const INSTALLED_NEWER: &str = "The installed version is newer";
+/// Install's refusal when the device no longer shows what the confirm
+/// showed (installed or not, and the version): the confirm named no
+/// uninstall, or named another one.
+pub const APP_CHANGED: &str = "The app changed on the device. Check again.";
+/// The first words of a failed install's next step once the uninstall ran.
+pub const UNINSTALLED_NOTE: &str =
+    "The original app was uninstalled and its data on the device is gone.";
 /// The most signers kept from the dump.
 const MAX_SIGNERS: usize = 16;
 /// The longest signer text kept.
@@ -157,18 +164,30 @@ pub(crate) async fn installed_on(
     Ok(installed_for(&dump.text, package))
 }
 
-/// `pm uninstall` when `installed`, then the install of `files` (base
-/// first) with no `-r` and no `-d`. An installed newer version is refused
-/// unless `accept_older`.
+/// The install after the confirm: `confirmed` is the installed version
+/// the confirm showed (`None`: not installed, so it named no uninstall).
+/// The device is read again, and anything else there now is refused with
+/// [`APP_CHANGED`] before anything runs. Then `pm uninstall` when the
+/// confirm named it, and the install of `files` (base first) with no `-r`
+/// and no `-d`. An installed newer version is refused unless
+/// `accept_older`.
 pub(crate) async fn install_on(
     adb: &Adb,
     serial: &str,
     package: &str,
     patched: u64,
     files: &[PathBuf],
+    confirmed: Option<u64>,
     accept_older: bool,
 ) -> Result<(), UserError> {
     let installed = installed_on(adb, serial, package).await?;
+    if installed.as_ref().map(|i| i.version_code) != confirmed {
+        return Err(uerr(
+            APP_CHANGED,
+            "Nothing was uninstalled or installed.",
+            "",
+        ));
+    }
     if let Some(i) = &installed {
         if i.version_code > patched && !accept_older {
             return Err(uerr(
@@ -193,13 +212,16 @@ pub(crate) async fn install_on(
         || "the patched APK".into(),
         |n| n.to_string_lossy().into_owned(),
     );
-    match adb.install_multiple(serial, files).await {
-        Ok(()) => Ok(()),
-        Err(AdbError::DeviceRefused { reason }) => {
-            Err(crate::tools::install_error(&file_name, &reason))
-        }
-        Err(e) => Err(crate::tools::install_error(&file_name, &e.to_string())),
+    let reason = match adb.install_multiple(serial, files).await {
+        Ok(()) => return Ok(()),
+        Err(AdbError::DeviceRefused { reason }) => reason,
+        Err(e) => e.to_string(),
+    };
+    let mut e = crate::tools::install_error(&file_name, &reason);
+    if installed.is_some() {
+        e.next_step = format!("{UNINSTALLED_NOTE} {}", e.next_step);
     }
+    Err(e)
 }
 
 #[cfg(test)]

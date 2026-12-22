@@ -88,7 +88,7 @@ impl fmt::Debug for SigningKey {
 }
 
 /// A new RSA 3072 key as PKCS#8 DER, wiped when dropped.
-pub fn generate_rsa3072_pkcs8() -> Result<Zeroizing<Vec<u8>>, PatchError> {
+pub(crate) fn generate_rsa3072_pkcs8() -> Result<Zeroizing<Vec<u8>>, PatchError> {
     use aws_lc_rs::encoding::AsDer;
     use aws_lc_rs::rsa::{KeyPair, KeySize};
     let pair = KeyPair::generate(KeySize::Rsa3072).map_err(|_| PatchError::Generate)?;

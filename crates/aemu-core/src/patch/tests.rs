@@ -632,6 +632,51 @@ fn install_finds_splits_beside_base() {
     }
 }
 
+#[tokio::test]
+async fn delete_of_a_base_removes_its_splits() {
+    let env = env();
+    let d = env.core.paths.patched.clone();
+    let stem = "com.a-7-20261221T090507";
+    for n in [
+        format!("{stem}.apk"),
+        format!("{stem}-split1.apk"),
+        format!("{stem}-split2.apk"),
+        "com.a-7-20261221T090508.apk".to_owned(),
+    ] {
+        std::fs::write(d.join(n), b"x").unwrap();
+    }
+    let u = ask(&env, PatchCommand::Delete(d.join(format!("{stem}.apk"))), 0).await;
+    let PatchUpdate::List { files, .. } = u else {
+        panic!("not a list: {u:?}")
+    };
+    assert_eq!(files, [(d.join("com.a-7-20261221T090508.apk"), 1)]);
+}
+
+#[test]
+fn install_set_must_be_signed_with_the_local_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = test_key(dir.path());
+    let other = test_key(&dir.path().join("other"));
+    let (patched, work) = (dir.path().join("patched"), dir.path().join("tmp"));
+    let base = dir.path().join("base.apk");
+    std::fs::write(&base, base_apk()).unwrap();
+    let finals = write_patched(
+        &patched,
+        &work,
+        "com.a-7-20261221T090507",
+        &other,
+        vec![(base, vec![])],
+        &aemu_apk::verify_apk,
+    )
+    .unwrap();
+    let local = crate::view::sha256_hex(&key.cert);
+    let e = read_set(&patched, &finals[0], &local).unwrap_err();
+    assert_eq!(e.title, NOT_LOCAL_KEY, "{e:?}");
+    let ours = crate::view::sha256_hex(&other.cert);
+    let (set, package, version) = read_set(&patched, &finals[0], &ours).unwrap();
+    assert_eq!((set.len(), package.as_str(), version), (1, "com.a", 7));
+}
+
 // ---- install ----
 
 fn fresh_dir(parent: &Path, name: &str) -> PathBuf {
@@ -686,6 +731,7 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         7,
         std::slice::from_ref(&base),
+        Some(7),
         false,
     )
     .await
@@ -729,6 +775,7 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         7,
         &[base.clone(), split],
+        Some(7),
         false,
     )
     .await
@@ -761,6 +808,7 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         7,
         std::slice::from_ref(&base),
+        None,
         false,
     )
     .await
@@ -784,13 +832,14 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         6,
         std::slice::from_ref(&base),
+        Some(7),
         false,
     )
     .await
     .unwrap_err();
     assert!(e.title.starts_with(INSTALLED_NEWER), "{e:?}");
     assert_eq!(calls(&log).len(), 1);
-    install::install_on(&adb, "emulator-5554", "com.a", 6, &[base], true)
+    install::install_on(&adb, "emulator-5554", "com.a", 6, &[base], Some(7), true)
         .await
         .unwrap();
     assert_eq!(calls(&log).len(), 4);
@@ -814,7 +863,7 @@ async fn install_errors_mapped_as_install_apk() {
     );
     let adb = aemu_adb::Adb::new(bin, 5137, vec![]);
     let base = PathBuf::from("/p/com.a-7-20261221T090507.apk");
-    let e = install::install_on(&adb, "emulator-5554", "com.a", 7, &[base], false)
+    let e = install::install_on(&adb, "emulator-5554", "com.a", 7, &[base], None, false)
         .await
         .unwrap_err();
     let want =
@@ -841,6 +890,7 @@ async fn install_errors_mapped_as_install_apk() {
         "com.a",
         7,
         &[PathBuf::from("/p/x.apk")],
+        Some(7),
         false,
     )
     .await
@@ -853,6 +903,84 @@ async fn install_errors_mapped_as_install_apk() {
             .flatten()
             .any(|w| w.starts_with("install"))
     );
+}
+
+/// Fix round 1: the uninstall runs only when the confirm named it, and
+/// the device still shows what the confirm showed.
+#[cfg(unix)]
+#[tokio::test]
+async fn install_refused_when_app_changed_since_confirm() {
+    use aemu_testkit::scripts::{AdbRule, DUMPSYS_PACKAGE_API34, scripted_adb};
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from("/p/com.a-7-20261221T090507.apk");
+    let installed_v7 = [
+        AdbRule::ok("*\"'dumpsys' 'package' 'com.a'\"*", DUMPSYS_PACKAGE_API34),
+        AdbRule::ok("*\"'pm' 'uninstall' 'com.a'\"*", "Success\n"),
+        AdbRule::ok("*install*", "Success\n"),
+    ];
+    // Confirmed as not installed (no data-loss sentence), installed now.
+    for (name, rules, confirmed) in [
+        ("was-none", installed_v7.to_vec(), None),
+        ("other-version", installed_v7.to_vec(), Some(5)),
+        (
+            "gone-now",
+            vec![
+                AdbRule::ok("*\"'dumpsys' 'package' 'com.a'\"*", "Packages:\n"),
+                AdbRule::ok("*install*", "Success\n"),
+            ],
+            Some(7),
+        ),
+    ] {
+        let (bin, log) = scripted_adb(&fresh_dir(dir.path(), name), &rules);
+        let adb = aemu_adb::Adb::new(bin, 5137, vec![]);
+        let e = install::install_on(
+            &adb,
+            "emulator-5554",
+            "com.a",
+            7,
+            std::slice::from_ref(&base),
+            confirmed,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.title, install::APP_CHANGED, "{name}: {e:?}");
+        let c = calls(&log);
+        assert_eq!(c.len(), 1, "{name}: only the dumpsys read ran: {c:?}");
+        assert!(!c.iter().flatten().any(|w| w == "uninstall"), "{name}");
+    }
+}
+
+/// Fix round 1: a failed install after the uninstall says the app and its
+/// data are gone.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_install_after_uninstall_says_the_app_is_gone() {
+    use aemu_testkit::scripts::{AdbRule, DUMPSYS_PACKAGE_API34, scripted_adb};
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, _log) = scripted_adb(
+        dir.path(),
+        &[
+            AdbRule::ok("*\"'dumpsys' 'package' 'com.a'\"*", DUMPSYS_PACKAGE_API34),
+            AdbRule::ok("*\"'pm' 'uninstall' 'com.a'\"*", "Success\n"),
+            AdbRule::ok("*install*", "Failure [INSTALL_FAILED_OLDER_SDK]\n").exit(1),
+        ],
+    );
+    let adb = aemu_adb::Adb::new(bin, 5137, vec![]);
+    let e = install::install_on(
+        &adb,
+        "emulator-5554",
+        "com.a",
+        7,
+        &[PathBuf::from("/p/com.a-7-20261221T090507.apk")],
+        Some(7),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.title, "Couldn't install com.a-7-20261221T090507.apk");
+    assert!(e.next_step.starts_with(install::UNINSTALLED_NOTE), "{e:?}");
+    assert!(e.next_step.contains("newer Android version"), "{e:?}");
 }
 
 fn avd(env: &Env, api: &str) -> String {
@@ -888,6 +1016,7 @@ async fn install_refused_below_api_24() {
         PatchCommand::Install {
             device: id.clone(),
             apk: apk.clone(),
+            confirmed_installed: None,
             accept_older: true,
         },
     ] {
@@ -925,6 +1054,7 @@ async fn install_refused_when_device_stopped_between_confirm_and_run() {
         PatchCommand::Install {
             device: id.clone(),
             apk,
+            confirmed_installed: None,
             accept_older: false,
         },
         0,

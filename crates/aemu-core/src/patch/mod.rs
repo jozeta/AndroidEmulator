@@ -28,13 +28,12 @@ mod signkey;
 mod tests;
 
 pub use install::{
-    INSTALLED_NEWER, InstallFacts, Installed, MIN_INSTALL_API, NEEDS_ANDROID_7, OLDER_TICK,
-    api_supported, install_confirm, parse_installed,
+    APP_CHANGED, INSTALLED_NEWER, InstallFacts, Installed, MIN_INSTALL_API, NEEDS_ANDROID_7,
+    OLDER_TICK, UNINSTALLED_NOTE, api_supported, install_confirm, parse_installed,
 };
 pub use signkey::{
     APK_SIGNING_ACCOUNT, CERT_FILE, CERT_YEARS, CREATE_KEY_CONFIRM, NO_KEY, PatchError,
-    REPLACE_KEY_CONFIRM, SIGNING_CN, create_signing_key, generate_rsa3072_pkcs8,
-    replace_signing_key, signing_cert_der,
+    REPLACE_KEY_CONFIRM, SIGNING_CN, create_signing_key, replace_signing_key, signing_cert_der,
 };
 
 use crate::diff::{Diff, DiffLine, line_diff};
@@ -63,6 +62,8 @@ pub const MAX_LISTED: usize = 10_000;
 pub(crate) const TMP_LEFTOVER_AGE: Duration = Duration::from_secs(10 * 60);
 /// The answer of Create before a Build.
 pub const BUILD_FIRST: &str = "Build the class first";
+/// Install's refusal of a set that isn't signed with the local key.
+pub const NOT_LOCAL_KEY: &str = "This patched APK isn't signed with your local key";
 
 /// A patch command; each is answered by `Event::Patch` with the command's
 /// `request` (0 for commands without one).
@@ -96,11 +97,17 @@ pub enum PatchCommand {
     /// `device`: `InstallFacts`.
     InstallFacts { device: String, apk: PathBuf },
     /// Installs the patched base `apk` with its re-signed splits found
-    /// beside it, after `pm uninstall` when the app is installed:
-    /// `Installed`.
+    /// beside it, after the confirm `InstallFacts` gave:
+    /// `confirmed_installed` is the installed version that confirm showed
+    /// (`InstallFacts.installed`'s version code; `None` when it showed the
+    /// app as not installed, so it named no uninstall). When the device
+    /// shows anything else now, Install is refused with [`APP_CHANGED`]
+    /// before anything runs; otherwise `pm uninstall` runs only when the
+    /// confirm named it. `Installed`.
     Install {
         device: String,
         apk: PathBuf,
+        confirmed_installed: Option<u64>,
         accept_older: bool,
     },
 }
@@ -141,10 +148,11 @@ impl fmt::Debug for PatchCommand {
             PatchCommand::Install {
                 device,
                 apk,
+                confirmed_installed,
                 accept_older,
             } => write!(
                 f,
-                "Install(device: {} bytes, apk: {} bytes, accept_older: {accept_older})",
+                "Install(device: {} bytes, apk: {} bytes, confirmed_installed: {confirmed_installed:?}, accept_older: {accept_older})",
                 device.len(),
                 len(apk)
             ),
@@ -363,13 +371,18 @@ pub(crate) async fn run(core: &SharedCore, cmd: PatchCommand) {
             let dir = core.paths.patched.clone();
             let done = blocking(move || {
                 let path = checked_patched(&dir, &path)?;
-                std::fs::remove_file(&path).map_err(|e| {
-                    uerr(
-                        "Couldn't delete the patched APK",
-                        "Try again.",
-                        e.to_string(),
-                    )
-                })?;
+                // A base goes with its splits (they can't be installed
+                // without it); the base last.
+                let set = patched_set(&dir, &path).unwrap_or_else(|_| vec![path]);
+                for p in set.iter().rev() {
+                    std::fs::remove_file(p).map_err(|e| {
+                        uerr(
+                            "Couldn't delete the patched APK",
+                            "Try again.",
+                            e.to_string(),
+                        )
+                    })?;
+                }
                 list(&dir)
             })
             .await;
@@ -404,10 +417,11 @@ pub(crate) async fn run(core: &SharedCore, cmd: PatchCommand) {
         PatchCommand::Install {
             device,
             apk,
+            confirmed_installed,
             accept_older,
         } => (
             0,
-            install(core, &device, &apk, accept_older)
+            install(core, &device, &apk, confirmed_installed, accept_older)
                 .await
                 .map_or_else(failed, |()| PatchUpdate::Installed),
         ),
@@ -911,8 +925,13 @@ pub(crate) fn patched_set(dir: &Path, apk: &Path) -> Result<Vec<PathBuf>, UserEr
 }
 
 /// The patched set's package and versionCode, each file checked by our
-/// verifier and all signed by one key (blocking).
-fn read_set(dir: &Path, apk: &Path) -> Result<(Vec<PathBuf>, String, u64), UserError> {
+/// verifier and signed by the local key, whose certificate's SHA-256 is
+/// `local_cert` (blocking).
+pub(crate) fn read_set(
+    dir: &Path,
+    apk: &Path,
+    local_cert: &str,
+) -> Result<(Vec<PathBuf>, String, u64), UserError> {
     let set = patched_set(dir, apk)?;
     let mut cert: Option<String> = None;
     for p in &set {
@@ -923,6 +942,13 @@ fn read_set(dir: &Path, apk: &Path) -> Result<(Vec<PathBuf>, String, u64), UserE
                 e.to_string(),
             )
         })?;
+        if v.cert_sha256 != local_cert {
+            return Err(uerr(
+                NOT_LOCAL_KEY,
+                "Create it again with this app, or install it another way.",
+                "",
+            ));
+        }
         if cert.as_ref().is_some_and(|c| *c != v.cert_sha256) {
             return Err(uerr(
                 "The patched APK and its splits are signed with different keys",
@@ -959,8 +985,7 @@ async fn install_facts(
 ) -> Result<InstallFacts, UserError> {
     let avd = device_checked(core, device)?;
     let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
-    let (dir, apk_path) = (core.paths.patched.clone(), apk.to_path_buf());
-    let (set, package, patched) = blocking(move || read_set(&dir, &apk_path)).await?;
+    let (set, package, patched) = local_set(core, apk).await?;
     let installed = install::installed_on(&adb, &serial, &package).await?;
     let (confirm, needs_tick) = install_confirm(
         &package,
@@ -980,20 +1005,48 @@ async fn install_facts(
     })
 }
 
+/// The patched set of `apk`, checked against the local certificate
+/// ([`read_set`]); no certificate is "no key".
+async fn local_set(
+    core: &SharedCore,
+    apk: &Path,
+) -> Result<(Vec<PathBuf>, String, u64), UserError> {
+    let (dir, apk_path, cert) = (
+        core.paths.patched.clone(),
+        apk.to_path_buf(),
+        cert_path(&core.paths),
+    );
+    blocking(move || {
+        let der = signing_cert_der(&cert).map_err(|_| PatchError::NoKey.user())?;
+        read_set(&dir, &apk_path, &crate::view::sha256_hex(&der))
+    })
+    .await
+}
+
 /// Installs after the confirm: everything is read again here (the device
-/// may have stopped, the app changed), and an installed newer version
-/// needs `accept_older`.
+/// may have stopped, the app changed: [`install::install_on`] refuses when
+/// it shows other than `confirmed_installed`), and an installed newer
+/// version needs `accept_older`.
 async fn install(
     core: &SharedCore,
     device: &str,
     apk: &Path,
+    confirmed_installed: Option<u64>,
     accept_older: bool,
 ) -> Result<(), UserError> {
     device_checked(core, device)?;
     let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
-    let (dir, apk_path) = (core.paths.patched.clone(), apk.to_path_buf());
-    let (set, package, patched) = blocking(move || read_set(&dir, &apk_path)).await?;
-    install::install_on(&adb, &serial, &package, patched, &set, accept_older).await
+    let (set, package, patched) = local_set(core, apk).await?;
+    install::install_on(
+        &adb,
+        &serial,
+        &package,
+        patched,
+        &set,
+        confirmed_installed,
+        accept_older,
+    )
+    .await
 }
 
 /// Removes our own `.tmp` files in `<data>/patched/` that a crash left,
