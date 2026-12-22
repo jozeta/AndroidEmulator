@@ -219,6 +219,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             crate::hsts::off(core, &id);
             // A route playing stops sending before the device goes.
             crate::geo::play::device_gone(core, &id);
+            // So does a sweep.
+            crate::sweep_activities::device_gone(core, &id);
             let proxy_on = crate::proxy::is_on(core, &id);
             if proxy_on || crate::frida::is_active(core, &id) {
                 // Off goes to the device before it stops (bounded), and
@@ -334,6 +336,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             crate::proxy::window_closed(core, &id);
             crate::frida::window_closed(core, &id);
             crate::geo::play::window_closed(core, &id);
+            crate::sweep_activities::window_closed(core, &id);
         }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));

@@ -260,6 +260,17 @@ pub fn pick_mapping() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Asks for the new folder a sweep's contact sheet is saved into,
+/// suggesting `name` (none if cancelled). The folder is made new; an
+/// existing one is never written into. Not unit-tested: it opens a native
+/// dialog.
+pub fn pick_sweep_sheet(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Save sweep sheet as a new folder")
+        .set_file_name(name)
+        .save_file()
+}
+
 /// Asks where to export a workspace, suggesting `file_name` (none if
 /// cancelled). Not unit-tested: it opens a native dialog.
 pub fn pick_workspace_export(file_name: &str) -> Option<PathBuf> {

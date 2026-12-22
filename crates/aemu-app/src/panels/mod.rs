@@ -57,6 +57,7 @@ pub mod repeater;
 pub mod rules;
 pub mod scripts;
 pub mod shell;
+pub mod sweep;
 pub mod syntax;
 pub mod table;
 pub mod terminal;
@@ -1153,6 +1154,7 @@ impl Tools {
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
             ToolUpdate::Sim(update) => self.device.apply_sim(update),
+            ToolUpdate::Sweep(update) => self.apps.sweep_update(update),
             ToolUpdate::Net(reply) => self.net_answer(reply.cmd, Ok(reply.text)),
             ToolUpdate::NetFailed { cmd, error } => self.net_answer(cmd, Err(error)),
             // The open App report asked; an answer for another app (or a

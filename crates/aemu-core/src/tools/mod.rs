@@ -136,6 +136,7 @@ pub use aemu_adb::{
     format_threadtime, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
 };
+pub(crate) use logcat::system_server_pid;
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
 /// Shown where a root action is disabled on a Play Store device.
@@ -565,6 +566,9 @@ pub enum ToolCommand {
     ClipboardSet(ClipText),
     /// A device simulation command (F1); answered only by `Sim`.
     Sim(crate::sim::SimCommand),
+    /// Starts or stops the exported activity sweep (F16); answered by
+    /// `Sweep` rows and its `Done`, a refusal by `Failed`.
+    Sweep(crate::SweepCommand),
     /// A network condition, Doze or App Standby command (F7); answered by
     /// `Net`, or `NetFailed` when it was refused or failed (both name it).
     Net(crate::netcond::NetCommand),
@@ -1023,6 +1027,8 @@ pub enum ToolUpdate {
     Clipboard(ClipboardState),
     /// The answers of `ToolCommand::Sim`, refusals included.
     Sim(crate::sim::SimUpdate),
+    /// A row of the exported activity sweep, or its end.
+    Sweep(crate::SweepUpdate),
     /// The answer of a `ToolCommand::Net` that went through.
     Net(crate::netcond::NetReply),
     /// A `ToolCommand::Net` (`cmd`) was refused or failed.
@@ -1550,6 +1556,13 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let cmd = match cmd {
         ToolCommand::Sim(c) if c.kind().is_route() => {
             for u in crate::sim::run_route(core, &id, c) {
+                emit(core, &id, u);
+            }
+            return;
+        }
+        // So is the sweep: a Stop right after a Start finds it.
+        ToolCommand::Sweep(c) => {
+            for u in crate::sweep_activities::handle(core, &id, c) {
                 emit(core, &id, u);
             }
             return;
@@ -2234,7 +2247,8 @@ async fn run(
             one(crate::launcher::launch(core, id, &spec, request).await)
         }
         // Done in `handle`.
-        ToolCommand::ShellInput { .. }
+        ToolCommand::Sweep(_)
+        | ToolCommand::ShellInput { .. }
         | ToolCommand::ShellResize { .. }
         | ToolCommand::StopLogcat
         | ToolCommand::CloseShell { .. }

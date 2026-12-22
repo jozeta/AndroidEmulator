@@ -16,6 +16,7 @@ use super::deeplinks::{DeepLinksPane, show_deep_links, try_form};
 use super::launcher::{LauncherForm, NO_DEVICE, action_buttons, show_launcher};
 use super::marks::{TextMarks, append_marked};
 use super::menu::small_note;
+use super::sweep::{SweepPane, show_sweep};
 use super::viewer::next_request;
 use crate::model::format_bytes;
 use crate::theme::palette_of;
@@ -138,6 +139,8 @@ pub struct ReportView {
     pub deep_links: DeepLinksPane,
     /// The workspace's suppressions (set by the window each pass).
     pub suppress: SuppressCtx,
+    /// The exported activity sweep and its sheet (memory only).
+    pub sweep: SweepPane,
     /// What the notes' "Not an issue…" controls asked for.
     actions: Vec<SuppressAction>,
 }
@@ -195,6 +198,10 @@ impl ReportView {
     }
 
     fn new(device: &str, source: Source, default_open: bool) -> ReportView {
+        let package = match &source {
+            Source::App(p) => p.clone(),
+            Source::File(_) => String::new(),
+        };
         ReportView {
             device: device.to_owned(),
             source,
@@ -217,6 +224,7 @@ impl ReportView {
             wb_open: None,
             deep_links: DeepLinksPane::default(),
             suppress: SuppressCtx::default(),
+            sweep: SweepPane::new(&package),
             actions: Vec::new(),
         }
     }
@@ -1332,6 +1340,9 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &m
     }
     filter_field(ui, &mut view.component_filter, "Filter components");
     let rows = filter_components(&r.exported, &view.component_filter);
+    // The sweep starts the exported activities the filter shows.
+    let activities = sweep_activities(&rows);
+    show_sweep(ui, &mut view.sweep, &activities, device.as_deref(), out);
     let mut pick = None;
     if rows.is_empty() {
         muted(ui, "No exported components match.");
@@ -1375,6 +1386,24 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &m
             view.launcher = None;
         }
     }
+}
+
+/// The exported activities (and aliases) among `rows`, each once, in
+/// order: what a sweep starts.
+pub fn sweep_activities(rows: &[&ExportedComponent]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in rows {
+        let k = &c.component;
+        if matches!(
+            k.kind,
+            ComponentKind::Activity | ComponentKind::ActivityAlias
+        ) && k.exported.is_exported()
+            && !out.contains(&k.name)
+        {
+            out.push(k.name.clone());
+        }
+    }
+    out
 }
 
 /// One line per kind of unprotected exported component: its MASVS tag.
@@ -2702,5 +2731,33 @@ pub(crate) mod tests {
             let shown = entry.snippet.shown(true).text;
             assert!(shown.contains("needle") && !hostile(&shown), "{shown:?}");
         }
+    }
+
+    /// A sweep starts the exported activities the filter shows, each once;
+    /// other kinds and hidden rows aren't in it.
+    #[test]
+    fn sweep_takes_the_filtered_activities() {
+        let mut alias = component("com.example.notes.Alias", false, true);
+        alias.component.kind = ComponentKind::ActivityAlias;
+        let mut rx = component("com.example.notes.Rx", true, true);
+        rx.component.kind = ComponentKind::Receiver;
+        let list = vec![
+            component("com.example.notes.Main", true, true),
+            alias,
+            rx,
+            component("com.example.notes.Main", true, true),
+            component("com.example.notes.Other", false, true),
+        ];
+        let all = filter_components(&list, "");
+        assert_eq!(
+            sweep_activities(&all),
+            [
+                "com.example.notes.Main",
+                "com.example.notes.Alias",
+                "com.example.notes.Other"
+            ]
+        );
+        let some = filter_components(&list, "main");
+        assert_eq!(sweep_activities(&some), ["com.example.notes.Main"]);
     }
 }

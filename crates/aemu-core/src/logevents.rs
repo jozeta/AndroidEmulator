@@ -335,6 +335,85 @@ fn valid_name(s: &str) -> Option<String> {
     ok.then(|| s.to_string())
 }
 
+/// The most crash groups [`crash_groups`] returns.
+const MAX_CRASH_GROUPS: usize = 256;
+
+/// One Java or native crash found by [`crash_groups`]: the pid that wrote
+/// its opening marker, its kind, and the indexes of its lines (the marker
+/// first, then the members the [`Annotator`] put in its group).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashGroup {
+    pub pid: u32,
+    pub kind: LineKind,
+    pub lines: Vec<usize>,
+}
+
+/// The crashes (Java and native) in `lines`, in log order, as the
+/// [`Annotator`] groups them for the log viewer. No `system_server` pid is
+/// used: crash markers need none, and process lines then close no group.
+/// At most [`MAX_CRASH_GROUPS`]; each group holds at most the Annotator's
+/// group cap of lines.
+pub fn crash_groups(lines: &[LogLine]) -> Vec<CrashGroup> {
+    let mut annotator = Annotator::new(None);
+    let mut groups: Vec<CrashGroup> = Vec::new();
+    // Group id -> index in `groups`.
+    let mut by_id: HashMap<u32, usize> = HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        let a = annotator.annotate(line);
+        let Some(id) = a.group else { continue };
+        match a.kind {
+            LineKind::Crash | LineKind::NativeCrash => {
+                if groups.len() >= MAX_CRASH_GROUPS {
+                    by_id.remove(&id);
+                    continue;
+                }
+                by_id.insert(id, groups.len());
+                groups.push(CrashGroup {
+                    pid: line.pid,
+                    kind: a.kind,
+                    lines: vec![i],
+                });
+            }
+            _ => {
+                if let Some(g) = by_id.get(&id).and_then(|&n| groups.get_mut(n)) {
+                    g.lines.push(i);
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// The pids `package` (or one of its `package:<name>` processes) was
+/// started with in `lines`, from the verified `Start proc` lines of
+/// `system_server` (`system_pid`, read from the device, never the log), in
+/// log order, each once. None when `system_pid` is unknown.
+pub fn started_pids(lines: &[LogLine], system_pid: Option<u32>, package: &str) -> Vec<u32> {
+    if system_pid.is_none() {
+        return Vec::new();
+    }
+    let mut annotator = Annotator::new(system_pid);
+    let mut pids = Vec::new();
+    for line in lines {
+        let a = annotator.annotate(line);
+        if let (true, LineKind::ProcessStarted { package: p, pid }) = (a.verified, &a.kind)
+            && is_package_process(p, package)
+            && !pids.contains(pid)
+        {
+            pids.push(*pid);
+        }
+    }
+    pids
+}
+
+/// `process` is `package` or one of its processes (`package:<name>`).
+pub fn is_package_process(process: &str, package: &str) -> bool {
+    process == package
+        || process
+            .strip_prefix(package)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// Which package each live pid belongs to, from the verified start and death lines.
 #[derive(Debug, Default)]
 pub struct PidTracker {
@@ -387,11 +466,8 @@ impl PidTracker {
 
     /// The pid's process is `pkg` or one of its services (`pkg:<service>`).
     pub fn pid_in_package(&self, pid: u32, pkg: &str) -> bool {
-        self.package_of(pid).is_some_and(|p| {
-            p == pkg
-                || p.strip_prefix(pkg)
-                    .is_some_and(|rest| rest.starts_with(':'))
-        })
+        self.package_of(pid)
+            .is_some_and(|p| is_package_process(p, pkg))
     }
 }
 

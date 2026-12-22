@@ -4,6 +4,19 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Sweep an app's exported activities into a contact sheet.** App analysis has **Sweep N
+  activities…** above the exported components (an installed app's report only; at most 200 at a
+  time, so filter a larger list first; when it can't start, the reason is under it). After you
+  confirm ("Launch each of N exported activities of `<package>` in turn, stopping the app between
+  them."), each activity the list shows is started in turn through the component launcher (as
+  the shell user on Research devices, never as root): the app is stopped first, the launch gets
+  20 s, and after 2 s a screenshot is taken. The sheet shows each activity's name, whether it was
+  shown, crashed (with the crash, found from the log by the app's own process id), refused (with
+  the line that says why) or timed out, and a 360 px-wide thumbnail. **Stop** ends it at any
+  time, and so do going back to the list, stopping the device and closing its window. The sheet
+  stays in the window's memory only; **Save sheet…** writes the PNGs and an `index.md` into a new
+  folder you name (never over anything), and **Clear sheet** drops it. Screenshots may show
+  secrets that are on the screen, and the sheet says so.
 - **Send an app's web traffic through the proxy, even when it ignores the proxy setting.** An
   app's detail view in Apps has a **Proxy redirect** section with **Send all web traffic through
   the proxy** (Research devices, while the proxy is on; otherwise off, with the reason under it).

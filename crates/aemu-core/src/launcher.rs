@@ -960,6 +960,8 @@ pub(crate) struct LaunchRun {
     /// The output with what looks like a secret hidden, when it has any
     /// (shown until "Show secret text").
     pub hidden: Option<LaunchText>,
+    /// The run was stopped by its time limit.
+    pub timed_out: bool,
 }
 
 /// Runs `argv` on the device through one `adb shell` line, for at most
@@ -1023,6 +1025,7 @@ pub(crate) async fn run_launch(
         exit,
         cut: out.cut,
         binary: false,
+        timed_out,
     })
 }
 
@@ -1165,6 +1168,7 @@ pub(crate) async fn run_read(
         cut: out.cut,
         binary,
         hidden,
+        timed_out,
     })
 }
 
@@ -1438,7 +1442,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn report() -> AppReport {
+    pub(crate) fn report() -> AppReport {
         let mut link = component(ComponentKind::Activity, "com.example.app.Link", true);
         link.filters = vec![IntentFilterInfo {
             actions: vec![VIEW.into()],

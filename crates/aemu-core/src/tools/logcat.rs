@@ -100,7 +100,7 @@ pub(crate) async fn start(
 
 /// The pid of `system_server` on the device, if exactly one process has
 /// that name.
-async fn system_server_pid(adb: &Adb, serial: &str) -> Option<u32> {
+pub(crate) async fn system_server_pid(adb: &Adb, serial: &str) -> Option<u32> {
     match adb.shell(serial, &["pidof", "system_server"]).await {
         Ok(out) => parse_system_pid(&out),
         Err(e) => {

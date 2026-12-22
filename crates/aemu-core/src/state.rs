@@ -498,6 +498,8 @@ pub(crate) struct Core {
     pub(crate) workbenches: crate::workbench::Workbenches,
     /// The route playing on each device (see `geo::play`).
     pub(crate) routes: crate::geo::play::Playbacks,
+    /// The exported activity sweep running on each device.
+    pub(crate) sweeps: crate::sweep_activities::Sweeps,
     /// Each device's Timeline markers, in memory only (see `netcond`).
     pub(crate) markers: crate::netcond::Markers,
 }

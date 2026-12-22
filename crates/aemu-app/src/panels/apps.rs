@@ -375,6 +375,10 @@ impl AppsView {
     /// A report goes: its summary session is closed (now, or when its id
     /// comes).
     fn retire(&mut self, mut view: ReportView) {
+        // A sweep running for it stops.
+        if let Some(stop) = view.sweep.stop_command(&view.device) {
+            self.workbench_out.push(stop);
+        }
         let left = view.abandon();
         if let Some(id) = left.close {
             self.workbench_out
@@ -412,6 +416,15 @@ impl AppsView {
         self.detail
             .as_mut()
             .is_some_and(|d| d.report.app_links_update(package, result))
+    }
+
+    /// An answer of the exported activity sweep: the open report's sweep
+    /// takes it (one for a report that is gone is dropped; its sweep was
+    /// stopped when it went).
+    pub fn sweep_update(&mut self, update: aemu_core::SweepUpdate) {
+        if let Some(d) = self.detail.as_mut() {
+            d.report.sweep.update(update);
+        }
     }
 
     /// A launch's answer: the open report's form takes its own; false when
@@ -947,6 +960,43 @@ mod tests {
             (step - want).abs() < 0.5,
             "rows {step} apart, counted {want}"
         );
+    }
+
+    /// A sweep's answers go to the open report; Back stops a sweep that
+    /// still runs.
+    #[test]
+    fn sweep_goes_to_the_report_and_stops_with_it() {
+        use aemu_core::{SweepCommand, SweepResult, SweepUpdate};
+        let mut v = AppsView::default();
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        let report = &mut v.detail.as_mut().unwrap().report;
+        report
+            .sweep
+            .start("d", vec!["com.example.notes.Main".into()], &mut out);
+        v.sweep_update(SweepUpdate::Row {
+            index: 0,
+            name: "com.example.notes.Main".into(),
+            result: SweepResult::Shown,
+            png: None,
+        });
+        assert_eq!(v.detail.as_ref().unwrap().report.sweep.rows().len(), 1);
+        v.close_detail();
+        let (_, sent) = v.take_workbench();
+        assert!(
+            matches!(
+                &sent[..],
+                [Command::Tool { id, cmd: ToolCommand::Sweep(SweepCommand::Stop(d)) }]
+                    if id == "d" && d == "d"
+            ),
+            "{sent:?}"
+        );
+        // An answer with no report open is dropped.
+        v.sweep_update(SweepUpdate::Done { stopped: true });
+        // A report whose sweep ended sends nothing when it goes.
+        v.open_detail("d", "com.example.notes", &mut out);
+        v.close_detail();
+        assert!(v.take_workbench().1.is_empty());
     }
 
     #[test]

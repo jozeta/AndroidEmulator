@@ -243,7 +243,7 @@ pub(crate) fn handle(core: &SharedCore, id: String) {
     });
 }
 
-async fn read(core: &SharedCore, id: &str) -> Result<DeviceClock, UserError> {
+pub(crate) async fn read(core: &SharedCore, id: &str) -> Result<DeviceClock, UserError> {
     let (adb, serial, generation) = crate::tools::plain_target(core, id).await?;
     if let Some(c) = core.clocks.get(id, generation) {
         return Ok(c);

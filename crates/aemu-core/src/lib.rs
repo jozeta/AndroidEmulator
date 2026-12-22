@@ -55,6 +55,7 @@ mod sim;
 mod state;
 mod supervisor;
 mod sweep;
+mod sweep_activities;
 mod technology;
 mod textcodec;
 mod textfind;
@@ -337,6 +338,10 @@ pub use sim::{
     check_number, check_sensor, check_sms_sender, check_sms_text,
 };
 pub use sweep::sweep_stale;
+pub use sweep_activities::{
+    MAX_SWEEP, SWEEP_RUNNING, SWEEP_SETTLE, SWEEP_TOO_MANY, SweepCommand, SweepResult, SweepUpdate,
+    crash_in, sweep_consent,
+};
 pub use technology::{TECH_SIGNATURES, TechCategory};
 pub use textcodec::{
     DecodedText, EncodeError, LineEnding, TextEncoding, decode_latin1, decode_text, encode_text,
@@ -1459,6 +1464,7 @@ fn build_core(
         open_workspaces: workspace::OpenWorkspaces::default(),
         workbenches: workbench::Workbenches::default(),
         routes: geo::play::Playbacks::default(),
+        sweeps: sweep_activities::Sweeps::default(),
         markers: netcond::Markers::default(),
     });
     proxy::wire_redirects(&core);
@@ -1625,6 +1631,7 @@ async fn run(
                 // servers stopped, before they stop (each within 3 s).
                 // A route playing stops sending.
                 geo::play::quit(&core);
+                sweep_activities::quit(&core);
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
@@ -1645,6 +1652,7 @@ async fn run(
                 workbench::quit(&core).await;
                 // A route playing stops sending.
                 geo::play::quit(&core);
+                sweep_activities::quit(&core);
                 tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
