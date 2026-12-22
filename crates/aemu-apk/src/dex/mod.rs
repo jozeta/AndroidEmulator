@@ -3,7 +3,8 @@
 //! input: reads are bounds-checked, counts are checked against the bytes
 //! left and a cap before allocating, and the work spent on one file is
 //! charged against a budget. Not modelled: annotations, local-variable debug
-//! entries and hidden-API flags.
+//! entries and hidden-API flags. The writer (`write`, M7 F19) reads one
+//! file whole into its own IR, those parts included, to rebuild it.
 
 mod cfg;
 mod insn;
@@ -15,6 +16,7 @@ mod smali;
 #[cfg(any(test, feature = "test-writers"))]
 #[doc(hidden)]
 pub mod testdex;
+mod write;
 mod xref;
 
 pub use cfg::MAX_BLOCKS_PER_METHOD;
@@ -39,6 +41,11 @@ pub use smali::{
     LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MAX_STR_KEY_TEXT,
     MethodPos, NOTE_LEAD, PrintOptions, RENAMES_STOPPED, SmaliText, class_smali, class_smali_with,
     method_smali, method_smali_with,
+};
+pub use write::{
+    AnnotationIr, ClassDataIr, ClassDefIr, CodeItemIr, DebugInfoIr, DebugOp, DexIr, DirectoryIr,
+    FieldDefIr, FieldIdIr, MAX_IR_ITEMS, MAX_OUT_DEX, MethodDefIr, MethodHandleIr, MethodIdIr,
+    ProtoIr, ReplaceSummary, Val, WriteError, read_ir, rebuild_with_class,
 };
 pub use xref::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,

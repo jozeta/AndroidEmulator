@@ -53,6 +53,11 @@ pub use dex::{
     RENAMES_STOPPED, SmaliText, class_smali, class_smali_with, method_smali, method_smali_with,
 };
 pub use dex::{
+    AnnotationIr, ClassDataIr, ClassDefIr, CodeItemIr, DebugInfoIr, DebugOp, DexIr, DirectoryIr,
+    FieldDefIr, FieldIdIr, MAX_IR_ITEMS, MAX_OUT_DEX, MethodDefIr, MethodHandleIr, MethodIdIr,
+    ProtoIr, ReplaceSummary, Val, WriteError, read_ir, rebuild_with_class,
+};
+pub use dex::{
     CatchHandler, ClassData, ClassDef, CodeItem, Decoded, Dex, EncodedField, EncodedMethod,
     EncodedValue, FieldRef, Format, IndexKind, Insn, MAX_CATCH_HANDLERS, MAX_CLASS_DEFS,
     MAX_DEBUG_LINES, MAX_DECODE_NOTES, MAX_DEX_BYTES, MAX_DEX_FIELDS, MAX_DEX_FILES, MAX_DEX_ITEMS,
