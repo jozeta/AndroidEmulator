@@ -2381,8 +2381,24 @@ exit 0"#
                 run_view(&h, &id, again).kind,
                 RunKind::Bypass(union.to_vec())
             );
-            // Screenshots joins them all, in `BypassPart::ALL` order.
-            let all = bypass_started(&mut h, &id, PKG, &[BypassPart::Screenshots]);
+            // Screenshots joins them, in `BypassPart::ALL` order.
+            let three = bypass_started(&mut h, &id, PKG, &[BypassPart::Screenshots]);
+            assert_eq!(
+                run_view(&h, &id, three).kind,
+                RunKind::Bypass(vec![
+                    BypassPart::Unpin,
+                    BypassPart::Root,
+                    BypassPart::Screenshots
+                ])
+            );
+            // The Frida-detection and Emulator parts (F2) join them all,
+            // after Screenshots.
+            let all = bypass_started(
+                &mut h,
+                &id,
+                PKG,
+                &[BypassPart::Emulator, BypassPart::AntiFrida],
+            );
             assert_eq!(
                 run_view(&h, &id, all).kind,
                 RunKind::Bypass(BypassPart::ALL.to_vec())

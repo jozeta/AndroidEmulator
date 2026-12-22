@@ -361,7 +361,7 @@ fn pack_refuses_an_alias_without_its_asset() {
 
 /// Every non-empty choice of bypass parts.
 fn part_choices() -> Vec<Vec<BypassPart>> {
-    (1u8..8)
+    (1u8..(1 << BypassPart::ALL.len()))
         .map(|mask| {
             BypassPart::ALL
                 .into_iter()
@@ -379,6 +379,8 @@ fn part_path(p: BypassPart) -> &'static str {
         BypassPart::Unpin => "/unpin.js",
         BypassPart::Root => "/bypass/root.js",
         BypassPart::Screenshots => "/bypass/screenshots.js",
+        BypassPart::AntiFrida => "/bypass/antifrida.js",
+        BypassPart::Emulator => "/bypass/emulator.js",
     }
 }
 
@@ -426,7 +428,16 @@ fn bypass_bundle_holds_only_chosen_parts() {
     }
     // Labels and ids.
     let labels: Vec<&str> = BypassPart::ALL.iter().map(|p| p.label()).collect();
-    assert_eq!(labels, ["Unpin", "Root detection", "Screenshots"]);
+    assert_eq!(
+        labels,
+        [
+            "Unpin",
+            "Root detection",
+            "Screenshots",
+            "Frida detection",
+            "Emulator detection"
+        ]
+    );
     for p in BypassPart::ALL {
         assert_eq!(BypassPart::from_id(p.id()), Some(p));
         assert_eq!(
@@ -464,11 +475,26 @@ fn bypass_bundle_imports_resolve() {
             assert_eq!(a.data, disk, "{}", a.name);
         }
     }
+    // Every part with Java hooks brings the bridge; the Frida-detection
+    // part hooks only native code.
     for p in BypassPart::ALL {
         let src = script(part_path(p).trim_start_matches('/'));
-        assert!(
+        assert_eq!(
             imports(&src).contains(&"frida-java-bridge".to_owned()),
+            p != BypassPart::AntiFrida,
             "{p:?}"
+        );
+    }
+    // The shared props hook rides along exactly with Root or Emulator.
+    for parts in part_choices() {
+        let assets = check_package(&bypass_bundle(&parts), "/bypass/main.js");
+        assert_eq!(
+            assets
+                .iter()
+                .filter(|a| a.name == "/bypass/props.js")
+                .count(),
+            usize::from(parts.contains(&BypassPart::Root) || parts.contains(&BypassPart::Emulator)),
+            "{parts:?}"
         );
     }
 }
@@ -576,7 +602,13 @@ fn root_hooks_every_rootbeer_check_named_in_decision_7() {
     }
     // Build.TAGS and the system properties.
     assert!(root.contains("Java.use('android.os.Build').TAGS.value = 'release-keys';"));
-    assert!(root.contains("'android.os.SystemProperties', 'get'"));
+    // SystemProperties.get goes through the hook shared with Emulator.
+    assert!(root.contains("import { answerProps, propsSpec } from './props.js';"));
+    assert!(root.contains("answerProps((key) =>"));
+    assert!(root.contains("    propsSpec()\n"));
+    let props = strip_comments(&script("bypass/props.js"));
+    assert!(props.contains("cls: 'android.os.SystemProperties',"));
+    assert!(props.contains("method: 'get',"));
     for prop in [
         "'ro.debuggable': '0'",
         "'ro.secure': '1'",
@@ -743,9 +775,24 @@ fn no_script_uses_register_class_or_eval() {
     }
     for (name, src) in &scripts {
         let code = strip_comments(src);
-        for bad in ["registerClass", "eval(", "Function(", "console."] {
+        for bad in ["registerClass", "eval(", "console."] {
             assert!(!code.contains(bad), "{name} uses {bad}");
         }
+        // The Function constructor (NativeFunction is Frida's, and fine).
+        for (i, _) in code.match_indices("Function(") {
+            let before = code.get(..i).and_then(|b| b.chars().next_back());
+            assert!(
+                before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{name} uses Function("
+            );
+        }
+    }
+    for want in [
+        "bypass/antifrida.js",
+        "bypass/emulator.js",
+        "bypass/props.js",
+    ] {
+        assert!(names.contains(&want), "{want} not checked: {names:?}");
     }
 }
 
@@ -1571,4 +1618,409 @@ fn throw_during_evaluate_still_caps_later_errors() {
         "{run}"
     );
     assert_eq!(run.matches("evaluated = true;").count(), 1, "{run}");
+}
+
+// F2: the Frida-detection and Emulator parts. Every content check reads
+// our own asset, never the packed bundle (which holds the vendored bridge).
+
+#[test]
+fn new_parts_follow_screenshots_in_order() {
+    assert_eq!(
+        BypassPart::ALL[3..5],
+        [BypassPart::AntiFrida, BypassPart::Emulator]
+    );
+    assert_eq!(
+        BypassPart::from_id("antifrida"),
+        Some(BypassPart::AntiFrida)
+    );
+    assert_eq!(BypassPart::from_id("emulator"), Some(BypassPart::Emulator));
+    assert_eq!(BypassPart::AntiFrida.label(), "Frida detection");
+    assert_eq!(BypassPart::Emulator.label(), "Emulator detection");
+    // A bypass of every part imports them after Screenshots, in order.
+    let assets = check_package(&bypass_bundle(&BypassPart::ALL), "/bypass/main.js");
+    assert_eq!(
+        imports(asset(&assets, "/bypass/main.js")),
+        [
+            "../trace/common.js",
+            "../unpin.js",
+            "./root.js",
+            "./screenshots.js",
+            "./antifrida.js",
+            "./emulator.js"
+        ]
+    );
+}
+
+#[test]
+fn antifrida_filters_exact_words_and_sets_tracerpid_zero() {
+    let js = ANTIFRIDA.source;
+    for w in [
+        "frida",
+        "gum-js-loop",
+        "gmain",
+        "gdbus",
+        "linjector",
+        "pool-frida",
+        "aemu-fs",
+        "aemu-fi",
+    ] {
+        assert!(js.contains(&format!("'{w}'")), "{w}");
+    }
+    for f in ["/proc/self/maps", "/proc/self/smaps", "/proc/self/status"] {
+        assert!(js.contains(f), "{f}");
+    }
+    assert!(js.contains("TracerPid"));
+    assert!(js.contains("memfd_create"));
+    let code = strip_comments(js);
+    // The files it serves filtered: maps, smaps and status of self or the
+    // app's own pid, and each task's status and comm.
+    assert!(code.contains(
+        "new RegExp('^/proc/(?:self|' + Process.id + ')/(?:(maps|smaps|status)|task/[0-9]+/(status|comm))$')"
+    ));
+    // TracerPid reads 0 in status.
+    assert!(code.contains("kind === 'status' && line.startsWith('TracerPid:')"));
+    assert!(code.contains("kept = 'TracerPid:\\t0';"));
+    // A line naming a word is dropped (a comm or Name: reads neutral).
+    assert!(code.contains("} else if (!namesWord(line)) {"));
+    // open, __open_2, openat, __openat_2 and fopen are hooked; the path is
+    // swapped for the memfd's.
+    assert!(code.contains(
+        "[['open', 0], ['__open_2', 0], ['openat', 1], ['__openat_2', 1], ['fopen', 0]]"
+    ));
+    assert!(code.contains("'/proc/self/fd/' + fd"));
+    assert!(code.contains("args[index] = sub.path;"));
+    // Our own reads pass through the hooks (no recursion).
+    assert!(code.contains("if (busy.has(tid) || pathPtr.isNull()) {"));
+    // Reads are capped.
+    assert!(code.contains("const MAX_PROC_BYTES = 16 * 1024 * 1024;"));
+    // pthread_getname_np answers a neutral name; threads are never renamed.
+    assert!(code.contains("'pthread_getname_np'"));
+    assert!(!code.contains("pthread_setname_np"));
+    assert!(!code.contains("prctl"));
+    // The report names its part.
+    assert!(code.contains(
+        "sendReport({ kind: 'hooks', part: 'antifrida', hooked: placed, missing: notPlaced });"
+    ));
+}
+
+/// Whether `digits` passes the Luhn check.
+fn luhn_ok(digits: &str) -> bool {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0');
+            if i % 2 == 1 {
+                let d2 = d * 2;
+                if d2 > 9 { d2 - 9 } else { d2 }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// The value of `const IMEI = '…';` in `js`.
+fn extract_imei(js: &str) -> String {
+    js.split("const IMEI = '")
+        .nth(1)
+        .and_then(|r| r.split('\'').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn emulator_operator_is_itu_test_network_and_imei_is_luhn_valid() {
+    let js = EMULATOR.source;
+    assert!(js.contains("'001'") && js.contains("'01'") && js.contains("'Carrier'"));
+    let imei = extract_imei(js);
+    assert_eq!(imei.len(), 15, "{imei}");
+    assert!(luhn_ok(&imei), "{imei}");
+    assert!(!luhn_ok("350000112345670"));
+    assert!(luhn_ok("490154203237518"));
+    let code = strip_comments(js);
+    assert!(code.contains("const MCC = '001';"));
+    assert!(code.contains("const MNC = '01';"));
+    assert!(code.contains("const OPERATOR = 'Carrier';"));
+    assert!(code.contains("telephony('getNetworkOperator', MCC + MNC)"));
+    assert!(code.contains("telephony('getImei', IMEI)"));
+}
+
+#[test]
+fn emulator_build_profile_is_one_pixel_build_cited_in_header() {
+    let js = EMULATOR.source;
+    // The header names the factory image the values come from.
+    assert!(js.contains("shiba-ap1a.240305.019.a1"));
+    let code = strip_comments(js);
+    for (field, value) in [
+        (
+            "FINGERPRINT",
+            "google/shiba/shiba:14/AP1A.240305.019.A1/11445699:user/release-keys",
+        ),
+        ("MODEL", "Pixel 8"),
+        ("MANUFACTURER", "Google"),
+        ("BRAND", "google"),
+        ("DEVICE", "shiba"),
+        ("PRODUCT", "shiba"),
+        ("HARDWARE", "shiba"),
+        ("BOARD", "shiba"),
+    ] {
+        assert!(code.contains(&format!("  {field}: '{value}'")), "{field}");
+        assert!(code.contains(&format!("'{field}'")), "{field} not set");
+    }
+    assert!(code.contains("  HOST: '"));
+    // Set through Build's fields, each in its own try, and reported as set
+    // at start.
+    assert!(code.contains("Java.use('android.os.Build')[field].value = PROFILE[field];"));
+    assert!(code.contains(&format!("const BUILD_NOTE = '{NOTE_BUILD_AT_START}';")));
+    assert!(code.contains("placed.push(BUILD_NOTE);"));
+}
+
+#[test]
+fn qemu_properties_unset_list() {
+    let code = strip_comments(EMULATOR.source);
+    for key in [
+        "'ro.kernel.qemu'",
+        "'ro.boot.qemu'",
+        "'ro.kernel.android.qemud'",
+        "'qemu.hw.mainkeys'",
+    ] {
+        assert!(code.contains(key), "{key}");
+    }
+    assert!(code.contains("const QEMU_PROP_PREFIX = 'ro.boot.qemu.';"));
+    assert!(code.contains(
+        "if (QEMU_PROPS.indexOf(key) >= 0 || key.startsWith(QEMU_PROP_PREFIX)) {\n    return null;"
+    ));
+    // The profile's properties.
+    for key in [
+        "'ro.hardware': PROFILE.HARDWARE",
+        "'ro.boot.hardware': PROFILE.HARDWARE",
+        "'ro.build.fingerprint': PROFILE.FINGERPRINT",
+        "'ro.build.product': PROFILE.DEVICE",
+        "'ro.build.characteristics': CHARACTERISTICS",
+    ] {
+        assert!(code.contains(key), "{key}");
+    }
+    // ro.product.* only for the profile's fields (never cpu.abi and such).
+    assert!(
+        code.contains(
+            r"/^ro\.product\.(?:[a-z_]+\.)?(model|manufacturer|brand|device|name|board)$/"
+        )
+    );
+    // Java, __system_property_get and __system_property_read_callback.
+    assert!(code.contains("answerProps(emulatorProp);"));
+    assert!(code.contains("    propsSpec(),\n"));
+    assert!(code.contains("'__system_property_get'"));
+    assert!(code.contains("'__system_property_read_callback'"));
+    // An unset answer is an empty value of length 0.
+    assert!(code.contains("this.value.writeU8(0);\n          retval.replace(ptr(0));"));
+    // The shared hook: unset gives '' or the caller's default.
+    let props = strip_comments(&script("bypass/props.js"));
+    assert!(props.contains("return (a.length > 1) ? a[1] : '';"));
+}
+
+#[test]
+fn qemu_paths_enoent_list() {
+    let code = strip_comments(EMULATOR.source);
+    for path in [
+        "'/dev/qemu_pipe'",
+        "'/dev/goldfish_pipe'",
+        "'/dev/socket/qemud'",
+        "'/sys/qemu_trace'",
+        "'/system/bin/qemu-props'",
+        "'/vendor/bin/qemu-props'",
+        "const QEMU_FILE_PREFIX = '/dev/goldfish_';",
+        r"/^\/system\/lib[^/]*\/libc_malloc_debug_qemu\.so$/",
+    ] {
+        assert!(code.contains(path), "{path}");
+    }
+    assert!(code.contains(
+        "['access', 0, -1], ['stat', 0, -1], ['lstat', 0, -1], ['fstatat', 1, -1], ['open', 0, -1], ['fopen', 0, 0]"
+    ));
+    assert!(code.contains("const ENOENT = 2;"));
+    assert!(code.contains("this.errno = ENOENT;"));
+    assert!(code.contains("!args[index].isNull() && isQemuFile(args[index].readCString())"));
+}
+
+#[test]
+fn telephony_methods_hooked_list() {
+    let code = strip_comments(EMULATOR.source);
+    let methods = [
+        "getNetworkOperatorName",
+        "getSimOperatorName",
+        "getNetworkOperator",
+        "getSimOperator",
+        "getLine1Number",
+        "getDeviceId",
+        "getImei",
+        "getSubscriberId",
+        "getPhoneType",
+        "getNetworkCountryIso",
+    ];
+    for m in methods {
+        assert_eq!(
+            code.matches(&format!("telephony('{m}', ")).count(),
+            1,
+            "{m}"
+        );
+    }
+    assert_eq!(code.matches("telephony('").count(), methods.len());
+    assert!(code.contains("cls: 'android.telephony.TelephonyManager',"));
+    assert!(code.contains("const IMSI = MCC + MNC + '0123456789';"));
+}
+
+/// The text of the JS function `name`, from its head to the next line that
+/// is a lone `}`.
+fn js_function<'a>(src: &'a str, name: &str) -> &'a str {
+    let head = format!("function {name} (");
+    let start = src.find(&head).unwrap_or_else(|| panic!("no {name}"));
+    let rest = src.get(start..).unwrap_or_default();
+    let end = rest.find("\n}\n").map_or(rest.len(), |e| e + 3);
+    rest.get(..end).unwrap_or_default()
+}
+
+#[test]
+fn each_hook_in_own_try_reports_hooked_or_missing() {
+    for (part, asset) in [("antifrida", ANTIFRIDA), ("emulator", EMULATOR)] {
+        let code = strip_comments(asset.source);
+        // Every native hook goes through one helper, which places it in its
+        // own try and records it as placed or not.
+        assert_eq!(code.matches("Interceptor.attach(").count(), 1, "{part}");
+        let helper = js_function(&code, "attachNamed");
+        assert!(helper.contains("Interceptor.attach(address, callbacks);"));
+        assert!(helper.contains("try {"), "{part}");
+        assert!(helper.contains("placed.push(id);"), "{part}");
+        assert!(
+            helper.contains("} catch (e) {\n    notPlaced.push(id);"),
+            "{part}"
+        );
+        // One report for the part.
+        assert_eq!(code.matches("sendReport(").count(), 1, "{part}");
+        assert!(code.contains(&format!("part: '{part}'")), "{part}");
+        // Hits name the hook only.
+        assert!(code.contains("sendEvent({ kind: 'hit', what: what });"));
+        assert!(!code.contains("host:"), "{part} sends a host");
+    }
+    // The emulator's Java hooks are retried and report as Root's do; each
+    // Build field is set in its own try.
+    let emu = strip_comments(EMULATOR.source);
+    assert!(emu.contains("hookWhenLoaded(["));
+    assert!(emu.contains(
+        "sendReport({ kind: 'hooks', part: 'emulator', hooked: hooked.concat(placed), missing: missing.concat(notPlaced) });"
+    ));
+    assert!(emu.contains("notPlaced.push('android.os.Build.' + field);"));
+    // The reports parse on the host as the new parts'.
+    for (id, part) in [
+        ("antifrida", BypassPart::AntiFrida),
+        ("emulator", BypassPart::Emulator),
+    ] {
+        let line = sent(&format!(
+            r#"{{"aemu":1,"kind":"hooks","part":"{id}","hooked":["a"],"missing":["b"]}}"#
+        ));
+        assert_eq!(
+            parse_inject_line(&line),
+            InjectLine::Event(ScriptEvent::HooksReady {
+                part,
+                hooked: vec!["a".into()],
+                missing: vec!["b".into()],
+            })
+        );
+    }
+}
+
+#[test]
+fn strstr_hook_via_cmodule_or_missing_with_note() {
+    let code = strip_comments(ANTIFRIDA.source);
+    assert!(code.contains("new CModule(STRING_HOOK)"));
+    assert!(code.contains("attachNamed('libc.strstr', 'strstr', cm)"));
+    assert!(code.contains("attachNamed('libc.strcasestr', 'strcasestr', cm)"));
+    // The C side: the needle (argument 1) checked within a cap, NULL
+    // returned for a word.
+    assert!(code.contains("gum_invocation_context_get_nth_argument (ic, 1)"));
+    assert!(code.contains("gum_invocation_context_replace_return_value (ic, NULL);"));
+    assert!(code.contains("#define MAX_NEEDLE 256"));
+    // Every word reaches the C list.
+    assert!(code.contains("${WORDS.map((w) => JSON.stringify(w)).join(', ')}"));
+    // Without CModule (or both exports missing), the note is the missing
+    // entry and nothing else stops.
+    assert!(code.contains(&format!(
+        "const STRING_CHECKS_NOTE = '{NOTE_STRING_CHECKS}';"
+    )));
+    assert_eq!(
+        code.matches("notPlaced.push(STRING_CHECKS_NOTE);").count(),
+        3
+    );
+    let strings = js_function(&code, "hookStrings");
+    assert!(strings.contains("(typeof CModule === 'function') ? new CModule(STRING_HOOK) : null"));
+}
+
+#[test]
+fn no_codeshare_or_gpl_text_header_cites_mastg_only() {
+    for (name, src) in [
+        ("antifrida.js", ANTIFRIDA.source),
+        ("emulator.js", EMULATOR.source),
+        ("props.js", PROPS.source),
+    ] {
+        let low = src.to_lowercase();
+        for banned in [
+            "codeshare",
+            "objection",
+            "gpl",
+            "copyright",
+            "license",
+            "github.com",
+            "http://",
+            "https://",
+        ] {
+            assert!(!low.contains(banned), "{name} holds {banned}");
+        }
+    }
+    for src in [ANTIFRIDA.source, EMULATOR.source] {
+        assert!(src.contains(
+            "Written for this app. References, read only and nothing copied: the\n// OWASP MASTG"
+        ));
+        assert!(src.contains("\"Testing Emulator Detection\""));
+        assert!(src.contains("\"Testing Reverse Engineering"));
+    }
+}
+
+#[test]
+fn parts_can_be_also_on_script_runs() {
+    let pkg = custom("s", "1;", &[BypassPart::Emulator, BypassPart::AntiFrida]);
+    let assets = check_package(&pkg, "/custom/main.js");
+    assert_eq!(
+        imports(asset(&assets, "/custom/main.js")),
+        [
+            "./nonce.js",
+            "../bypass/antifrida.js",
+            "../bypass/emulator.js",
+            "./runner.js",
+            "./source.js"
+        ]
+    );
+    assert!(assets.iter().any(|a| a.name == "/bypass/props.js"));
+    assert_eq!(asset(&assets, "/bypass/antifrida.js"), ANTIFRIDA.source);
+    assert_eq!(asset(&assets, "/bypass/emulator.js"), EMULATOR.source);
+}
+
+#[test]
+fn notes_say_what_the_spec_says() {
+    assert_eq!(
+        NOTE_ATTESTATION,
+        "Hardware-backed key attestation and Play Integrity can't be faked on an emulator."
+    );
+    assert_eq!(
+        NOTE_PROC_FILES,
+        "/proc/cpuinfo and /proc/tty/drivers contents aren't changed."
+    );
+    assert_eq!(NOTE_BUILD_AT_START, "Build fields set at start");
+    assert_eq!(NOTE_STRING_CHECKS, "String checks not covered");
+    assert!(NOTE_DEFAULT_PORT.contains("27042"));
+    assert!(NOTE_DEFAULT_PORT.contains("off by default"));
+    assert!(NOTE_DEFAULT_PORT.contains("random port"));
 }

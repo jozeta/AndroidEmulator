@@ -110,6 +110,10 @@ pub use aemu_frida::{
 /// Custom scripts' templates (M6 decision 2), filled in by the workbench's
 /// "Hook this" (from `aemu-frida`).
 pub use aemu_frida::{EMPTY_TEMPLATE, java_hook_template, native_hook_template};
+/// The Frida-detection and Emulator parts' notes (F2, from `aemu-frida`).
+pub use aemu_frida::{
+    NOTE_ATTESTATION, NOTE_BUILD_AT_START, NOTE_DEFAULT_PORT, NOTE_PROC_FILES, NOTE_STRING_CHECKS,
+};
 pub use aemu_platform::{AccelStatus, AppPaths};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;

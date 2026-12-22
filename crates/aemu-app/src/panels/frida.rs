@@ -22,8 +22,9 @@ use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
     BypassPart, Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT,
     FRIDA_VERSION, FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource,
-    Highlighter, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, PackageInfo, Preset,
-    RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView, ServerHealth,
+    Highlighter, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION, NOTE_DEFAULT_PORT,
+    NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView,
+    ServerHealth,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
@@ -40,6 +41,11 @@ pub const TOOLS_LABEL: &str = "Use with my tools…";
 pub const UNPIN_LABEL: &str = "Unpin and restart";
 pub const ROOT_LABEL: &str = "Bypass root detection";
 pub const SCREENSHOTS_LABEL: &str = "Allow screenshots";
+pub const ANTIFRIDA_LABEL: &str = "Bypass Frida detection";
+pub const EMULATOR_LABEL: &str = "Bypass emulator detection";
+/// What the bypass parts can't do, always shown as small text under their
+/// buttons (D2.2, D2.3).
+pub const BYPASS_NOTES: [&str; 3] = [NOTE_DEFAULT_PORT, NOTE_ATTESTATION, NOTE_PROC_FILES];
 /// A script run's button that shows its Output panel.
 pub const OUTPUT_LABEL: &str = "Output";
 pub use super::traces::SAVE_OUTPUT_LABEL;
@@ -178,12 +184,15 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
             ),
         ),
         (
-            "3. Bypass root detection and allow screenshots",
+            "3. Bypass root, Frida and emulator detection, and allow screenshots",
             format!(
                 "Next to \"{UNPIN_LABEL}\", \"{ROOT_LABEL}\" hides root from the app (RootBeer's \
-                 checks, su and Magisk files, su commands, build tags and properties) and \
+                 checks, su and Magisk files, su commands, build tags and properties), \
                  \"{SCREENSHOTS_LABEL}\" clears the secure flag that blocks screenshots and screen \
-                 recording. Each restarts the app with every bypass it already has, in one run. \
+                 recording, \"{ANTIFRIDA_LABEL}\" hides Frida's threads and files from the app's \
+                 /proc reads and string checks, and \"{EMULATOR_LABEL}\" makes the device read as \
+                 a Pixel 8 (build fields, properties, emulator files and the phone's operator and \
+                 IMEI). Each restarts the app with every bypass it already has, in one run. \
                  While a script runs in the app they wait: stop the script first, or tick the \
                  bypass under the script's Run options."
             ),
@@ -839,6 +848,8 @@ impl FridaTab {
             for (label, part) in [
                 (ROOT_LABEL, BypassPart::Root),
                 (SCREENSHOTS_LABEL, BypassPart::Screenshots),
+                (ANTIFRIDA_LABEL, BypassPart::AntiFrida),
+                (EMULATOR_LABEL, BypassPart::Emulator),
             ] {
                 if widgets::action_button(ui, label, bypass)
                     && let Some(package) = self.package.clone()
@@ -874,6 +885,10 @@ impl FridaTab {
         });
         if let Err(why) = bypass {
             muted(ui, why);
+        }
+        // What the bypasses can't do: always shown, never only on hover.
+        for note in BYPASS_NOTES {
+            super::menu::small_note(ui, note);
         }
         if let Some(Err(why)) = trace
             && bypass != Err(why)
@@ -1900,10 +1915,16 @@ mod tests {
         let detail = super::super::traces::detail_text(&call("a.B.m0", &["x"], None));
         let r = rect(&detail);
         assert!(r.top() >= 0.0 && r.bottom() <= 600.0, "{r:?}");
-        // The upper sections fold away.
-        for header in ["Server", "Apps", "Runs"] {
+        // The upper sections fold away (Apps first: with its bypass notes
+        // it fills the 280 px left above the trace view).
+        for header in ["Server", "Apps"] {
             assert!(shown.iter().any(|(t, _)| t == header), "{header}");
         }
+        b.click("Apps");
+        for _ in 0..30 {
+            b.pass(vec![]);
+        }
+        assert!(b.drawn().iter().any(|t| t == "Runs"));
         b.click("Runs");
         // (The fold is animated over a few frames.)
         for _ in 0..30 {
@@ -2437,6 +2458,18 @@ mod tests {
             [("com.example.app", &[BypassPart::Screenshots][..])],
             "{out:?}"
         );
+        let out = b.click(ANTIFRIDA_LABEL);
+        assert_eq!(
+            bypasses(&out),
+            [("com.example.app", &[BypassPart::AntiFrida][..])],
+            "{out:?}"
+        );
+        let out = b.click(EMULATOR_LABEL);
+        assert_eq!(
+            bypasses(&out),
+            [("com.example.app", &[BypassPart::Emulator][..])],
+            "{out:?}"
+        );
         // They sit with Unpin, which keeps its own command.
         let out = b.click(UNPIN_LABEL);
         assert!(matches!(
@@ -2450,7 +2483,13 @@ mod tests {
         let mut b = Bench::new(DeviceKind::PlayStore);
         b.tab.package = Some("com.example.app".into());
         let shown = b.drawn();
-        for label in [UNPIN_LABEL, ROOT_LABEL, SCREENSHOTS_LABEL] {
+        for label in [
+            UNPIN_LABEL,
+            ROOT_LABEL,
+            SCREENSHOTS_LABEL,
+            ANTIFRIDA_LABEL,
+            EMULATOR_LABEL,
+        ] {
             assert!(shown.iter().any(|t| t == label), "{label} in {shown:?}");
             let out = b.click(label);
             assert!(frida(&out).is_empty(), "{label}: {out:?}");
@@ -2478,7 +2517,13 @@ mod tests {
         ));
         let shown = b.drawn();
         assert!(shown.iter().any(|t| t == SCRIPT_RUNS), "{shown:?}");
-        for label in [UNPIN_LABEL, ROOT_LABEL, SCREENSHOTS_LABEL] {
+        for label in [
+            UNPIN_LABEL,
+            ROOT_LABEL,
+            SCREENSHOTS_LABEL,
+            ANTIFRIDA_LABEL,
+            EMULATOR_LABEL,
+        ] {
             assert!(not_check(&b.click(label)).is_empty(), "{label}");
         }
         // Another app is free.
@@ -2489,6 +2534,61 @@ mod tests {
         b.tab.package = Some("com.other".into());
         assert!(!b.drawn().iter().any(|t| t == SCRIPT_RUNS));
         assert_eq!(bypasses(&b.click(ROOT_LABEL)).len(), 1);
+    }
+
+    /// The font size of each text drawn.
+    fn sizes(output: &egui::FullOutput) -> Vec<(String, f32)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(0.0, |s| s.format.font_id.size),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ui_notes_always_shown_as_small_text() {
+        // Shown with no app chosen, with one, and on a Play Store device
+        // (where the buttons are off): never only on hover.
+        let mut research = Bench::research();
+        let mut chosen = Bench::research();
+        chosen.tab.package = Some("com.example.app".into());
+        let mut store = Bench::new(DeviceKind::PlayStore);
+        for b in [&mut research, &mut chosen, &mut store] {
+            b.pass(vec![]);
+            let drawn = sizes(&b.pass(vec![]).1);
+            let label = drawn
+                .iter()
+                .find(|(t, _)| t == ROOT_LABEL)
+                .map(|(_, s)| *s)
+                .unwrap_or_else(|| panic!("{ROOT_LABEL} in {drawn:?}"));
+            for note in BYPASS_NOTES {
+                // A long note wraps: its first line starts the note.
+                let size = drawn
+                    .iter()
+                    .find(|(t, _)| note.starts_with(t.as_str()) && t.len() > 10)
+                    .map(|(_, s)| *s)
+                    .unwrap_or_else(|| panic!("{note} in {drawn:?}"));
+                assert!(size < label, "{note}: {size} vs {label}");
+            }
+        }
+        assert_eq!(
+            BYPASS_NOTES,
+            [
+                aemu_core::NOTE_DEFAULT_PORT,
+                aemu_core::NOTE_ATTESTATION,
+                aemu_core::NOTE_PROC_FILES
+            ]
+        );
     }
 
     fn script_run(id: u64, lines: u64) -> RunView {

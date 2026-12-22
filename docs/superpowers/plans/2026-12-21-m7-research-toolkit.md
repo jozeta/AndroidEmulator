@@ -813,6 +813,21 @@ git commit -m "Add the Device tab: location, routes, phone, fingerprint, battery
   3. Compute a fixed Luhn-valid test IMEI.
 
   Record all three under this task.
+  - **Probe result (2026-12-22):**
+    1. CModule is available. frida-gum tag `17.32.1` (`25c387ab`) builds `bindings/gumjs/gumquickcmodule.c`
+       into the QuickJS runtime, and `gum/gumcmodule.c` compiles C source at run time: on Linux
+       (Android) arm64 and x86_64 through **libcfabric** (`meson.build`: `use_cfabric`), on 32-bit
+       ARM and x86 through TinyCC. So the "TinyCC" of D2.2 is cfabric on the 64-bit images we run;
+       the CModule API is the same. The part still reports "String checks not covered" if `new
+       CModule` throws.
+    2. Pixel 8 (`shiba`), factory image `shiba-ap1a.240305.019.a1` (Android 14, March 2024), build
+       description `shiba-user 14 AP1A.240305.019.A1 11445699 release-keys`: FINGERPRINT
+       `google/shiba/shiba:14/AP1A.240305.019.A1/11445699:user/release-keys`, MODEL `Pixel 8`,
+       MANUFACTURER `Google`, BRAND `google`, DEVICE/PRODUCT/HARDWARE/BOARD `shiba`. The factory-image
+       page lists build IDs, not fingerprints; the incremental (11445699) is from the build
+       description, and HOST (`abfarm-release-rbe-64-00043`) is in the form of Google's build hosts,
+       not read from the image (live check: compare with a real Pixel 8's `ro.build.host`).
+    3. Test IMEI `350000112345679` (TAC `35000011`, serial `234567`, Luhn check digit 9).
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

@@ -4,6 +4,15 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Frida and emulator detection bypasses.** The Frida tab has two more bypass buttons beside Root
+  detection and Screenshots, which can also be ticked under a script's Run options.
+  **Bypass Frida detection** hides Frida's threads and files from the app's reads of its own
+  `/proc` maps, smaps, status and thread names (TracerPid reads 0), and from `strstr` and
+  `strcasestr` checks. **Bypass emulator detection** makes the device read as a Pixel 8: build
+  fields, system properties, the emulator's device files and the phone's operator ("Carrier" on
+  the 001/01 test network), number and a test IMEI. Each restarts the app with every bypass it
+  already has. Notes under the buttons say what can't be done: Play Integrity and hardware-backed
+  key attestation can't be faked, and `/proc/cpuinfo` and `/proc/tty/drivers` aren't changed.
 - **Framework detection.** App analysis and the workbench's summary name the framework an app was
   built with (Flutter, React Native with Hermes bytecode and its version or plain JS, Xamarin /
   .NET MAUI, Unity IL2CPP or Mono, Cordova, Capacitor), each with a short note on where its logic

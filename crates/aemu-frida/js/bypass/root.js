@@ -23,6 +23,7 @@
 
 import Java from 'frida-java-bridge';
 import { hookWhenLoaded, sendEvent, sendReport } from '../trace/common.js';
+import { answerProps, propsSpec } from './props.js';
 
 const ROOTBEER = 'com.scottyab.rootbeer.RootBeer';
 
@@ -119,6 +120,9 @@ const PROPS = {
   'ro.build.tags': 'release-keys',
   'ro.build.type': 'user'
 };
+
+// SystemProperties.get (shared with the Emulator part, `props.js`).
+answerProps((key) => Object.prototype.hasOwnProperty.call(PROPS, key) ? PROPS[key] : undefined);
 
 const ENOENT = 2;
 // Most words of a command looked at.
@@ -300,9 +304,7 @@ Java.perform(() => {
       (self, a) => isRootPackage(a[0]), refusePackage),
     guarded('android.app.ApplicationPackageManager', 'getApplicationInfo',
       (self, a) => isRootPackage(a[0]), refusePackage),
-    guarded('android.os.SystemProperties', 'get',
-      (self, a) => typeof a[0] === 'string' && Object.prototype.hasOwnProperty.call(PROPS, a[0]),
-      (a) => PROPS[a[0]])
+    propsSpec()
   ]), (hooked, missing) => {
     sendReport({ kind: 'hooks', part: 'root', hooked: hooked.concat(placed), missing: missing.concat(notPlaced) });
   });

@@ -117,6 +117,24 @@ const ALIASES: [(&str, &str); 2] = [("frida-java-bridge", BRIDGE_ENTRY), ("buffe
 const UNPIN: JsAsset = js!("unpin.js");
 const ROOT: JsAsset = js!("bypass/root.js");
 const SCREENSHOTS: JsAsset = js!("bypass/screenshots.js");
+const ANTIFRIDA: JsAsset = js!("bypass/antifrida.js");
+const EMULATOR: JsAsset = js!("bypass/emulator.js");
+/// The SystemProperties.get hook the Root and Emulator parts share.
+const PROPS: JsAsset = js!("bypass/props.js");
+
+/// A note the Emulator part always shows (D2.3).
+pub const NOTE_ATTESTATION: &str =
+    "Hardware-backed key attestation and Play Integrity can't be faked on an emulator.";
+/// A note the Emulator part always shows (D2.3).
+pub const NOTE_PROC_FILES: &str = "/proc/cpuinfo and /proc/tty/drivers contents aren't changed.";
+/// A note the Frida-detection part always shows (D2.2).
+pub const NOTE_DEFAULT_PORT: &str = "Frida's default port (27042) needs no hiding: our server is off by default and listens on a random port.";
+/// The Emulator part's report entry: `Build` fields are set as the app
+/// starts, since the compiler may inline them (D2.3).
+pub const NOTE_BUILD_AT_START: &str = "Build fields set at start";
+/// The Frida-detection part's missing entry when `strstr` can't be hooked
+/// through a CModule (D2.2).
+pub const NOTE_STRING_CHECKS: &str = "String checks not covered";
 const COMMON: JsAsset = js!("trace/common.js");
 const BUFFER: JsAsset = js!("shim/buffer.js");
 
@@ -132,11 +150,21 @@ pub enum BypassPart {
     Root,
     /// Screenshot-block bypass (`bypass/screenshots.js`).
     Screenshots,
+    /// Frida-detection bypass (`bypass/antifrida.js`).
+    AntiFrida,
+    /// Emulator-detection bypass (`bypass/emulator.js`).
+    Emulator,
 }
 
 impl BypassPart {
     /// Every part, in display and packing order.
-    pub const ALL: [BypassPart; 3] = [BypassPart::Unpin, BypassPart::Root, BypassPart::Screenshots];
+    pub const ALL: [BypassPart; 5] = [
+        BypassPart::Unpin,
+        BypassPart::Root,
+        BypassPart::Screenshots,
+        BypassPart::AntiFrida,
+        BypassPart::Emulator,
+    ];
 
     /// The name shown in the UI.
     pub fn label(self) -> &'static str {
@@ -144,6 +172,8 @@ impl BypassPart {
             BypassPart::Unpin => "Unpin",
             BypassPart::Root => "Root detection",
             BypassPart::Screenshots => "Screenshots",
+            BypassPart::AntiFrida => "Frida detection",
+            BypassPart::Emulator => "Emulator detection",
         }
     }
 
@@ -153,6 +183,8 @@ impl BypassPart {
             BypassPart::Unpin => "unpin",
             BypassPart::Root => "root",
             BypassPart::Screenshots => "screenshots",
+            BypassPart::AntiFrida => "antifrida",
+            BypassPart::Emulator => "emulator",
         }
     }
 
@@ -166,6 +198,16 @@ impl BypassPart {
             BypassPart::Unpin => UNPIN,
             BypassPart::Root => ROOT,
             BypassPart::Screenshots => SCREENSHOTS,
+            BypassPart::AntiFrida => ANTIFRIDA,
+            BypassPart::Emulator => EMULATOR,
+        }
+    }
+
+    /// The shared modules the part imports itself (packed once each).
+    fn shared(self) -> &'static [JsAsset] {
+        match self {
+            BypassPart::Root | BypassPart::Emulator => &[PROPS],
+            BypassPart::Unpin | BypassPart::Screenshots | BypassPart::AntiFrida => &[],
         }
     }
 
@@ -175,6 +217,8 @@ impl BypassPart {
             BypassPart::Unpin => "../unpin.js",
             BypassPart::Root => "./root.js",
             BypassPart::Screenshots => "./screenshots.js",
+            BypassPart::AntiFrida => "./antifrida.js",
+            BypassPart::Emulator => "./emulator.js",
         }
     }
 }
@@ -199,6 +243,19 @@ fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
     modules
 }
 
+/// The assets of `chosen` parts and the shared modules they import, each
+/// once, after `common.js`.
+fn part_assets(chosen: &[BypassPart]) -> Vec<JsAsset> {
+    let mut first = vec![COMMON];
+    first.extend(chosen.iter().map(|p| p.asset()));
+    for shared in chosen.iter().flat_map(|p| p.shared()) {
+        if !first.contains(shared) {
+            first.push(*shared);
+        }
+    }
+    first
+}
+
 /// The pinning bypass alone: [`bypass_bundle`] of [`BypassPart::Unpin`].
 pub fn unpin_bundle() -> String {
     bypass_bundle(&[BypassPart::Unpin])
@@ -219,8 +276,7 @@ pub fn bypass_bundle(parts: &[BypassPart]) -> String {
         main.push_str(&format!("import '{}';\n", p.import()));
     }
     main.push_str("sendReport({ kind: 'ready' });\n");
-    let mut first = vec![COMMON];
-    first.extend(chosen.iter().map(|p| p.asset()));
+    let first = part_assets(&chosen);
     let mut assets = vec![("/bypass/main.js", main.as_str())];
     assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
     pack_sources(&assets, &ALIASES)
@@ -280,8 +336,7 @@ pub fn script_bundle(
         "import {{ setNonce }} from '../trace/common.js';\nsetNonce({});\n",
         js_string(nonce.expose())
     );
-    let mut first = vec![COMMON];
-    first.extend(chosen.iter().map(|p| p.asset()));
+    let first = part_assets(&chosen);
     let mut assets = vec![
         ("/custom/main.js", main.as_str()),
         ("/custom/nonce.js", stamp.as_str()),

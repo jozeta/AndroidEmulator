@@ -26,7 +26,8 @@ mod text;
 mod trace;
 
 pub use bundle::{
-    BRIDGE_VERSION, BypassPart, JsAsset, bypass_bundle, pack, script_bundle, trace_bundle,
+    BRIDGE_VERSION, BypassPart, JsAsset, NOTE_ATTESTATION, NOTE_BUILD_AT_START, NOTE_DEFAULT_PORT,
+    NOTE_PROC_FILES, NOTE_STRING_CHECKS, bypass_bundle, pack, script_bundle, trace_bundle,
     unpin_bundle,
 };
 pub use device::{
