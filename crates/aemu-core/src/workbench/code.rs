@@ -63,7 +63,7 @@
 use super::memory::{Budget, Reservation};
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate, on_worker, send, session};
-use crate::annotations::{AnnotationError, AnnotationStore, Annotations, Bookmark};
+use crate::annotations::{AnnotationError, AnnotationStore, Annotations, Bookmark, RenameTarget};
 use crate::hexdata::HexFile;
 use crate::state::{SharedCore, uerr};
 use aemu_apk::{
@@ -1427,9 +1427,14 @@ async fn answer(
         }
         C::Rename { target, name, .. } => {
             let index = class_index(core, &s, at).await?;
-            known_class(&index, target.class())?;
             let store = notes_store(core);
             on_session(&s, move |s| {
+                let member = match &target {
+                    RenameTarget::Class(_) => None,
+                    RenameTarget::Method(k) => Some((k.as_str(), true)),
+                    RenameTarget::Field(k) => Some((k.as_str(), false)),
+                };
+                known_target(s, &index, target.class(), member)?;
                 change_notes(s, &store, |a| a.rename(&target, name.as_deref()))
                     .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
             })
@@ -1437,9 +1442,9 @@ async fn answer(
         }
         C::Comment { target, text, .. } => {
             let index = class_index(core, &s, at).await?;
-            known_class(&index, class_of(&target))?;
             let store = notes_store(core);
             on_session(&s, move |s| {
+                known_note_target(s, &index, &target)?;
                 change_notes(s, &store, |a| a.comment(target, text.as_deref()))
                     .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
             })
@@ -1447,9 +1452,9 @@ async fn answer(
         }
         C::Bookmark { target, label, .. } => {
             let index = class_index(core, &s, at).await?;
-            known_class(&index, class_of(&target))?;
             let store = notes_store(core);
             on_session(&s, move |s| {
+                known_note_target(s, &index, &target)?;
                 change_notes(s, &store, |a| a.bookmark(target, label.as_deref()))
                     .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
             })
@@ -1660,17 +1665,66 @@ fn class_of(t: &NoteTarget) -> &str {
     }
 }
 
-/// Notes go only on classes of this app.
-fn known_class(index: &ClassIndex, desc: &str) -> Result<(), UserError> {
-    if index.by_desc.contains_key(desc) {
-        Ok(())
-    } else {
-        Err(uerr(
-            "That isn't a class, method or field of this app",
-            "",
-            "",
-        ))
+fn not_in_app() -> UserError {
+    uerr("That isn't a class, method or field of this app", "", "")
+}
+
+/// Notes go only on classes of this app and on members their class
+/// defines (`member`: the key, and whether it is a method). Blocking.
+fn known_target(
+    s: &Session,
+    index: &ClassIndex,
+    desc: &str,
+    member: Option<(&str, bool)>,
+) -> Result<(), UserError> {
+    let (unit, def) = find_class(index, desc).ok_or_else(not_in_app)?;
+    let Some((key, method)) = member else {
+        return Ok(());
+    };
+    if key.len() > MAX_KEY_TEXT {
+        return Err(not_in_app());
     }
+    let file = dex_file(s, unit.row)?;
+    let sub = unit_dex(&file, unit)?;
+    let dex = file.dexes.get(sub).ok_or_else(not_in_app)?;
+    let found = guarded(|| {
+        let Some(data) = dex.class_def(def).and_then(|d| d.data) else {
+            return false;
+        };
+        if method {
+            data.direct_methods
+                .iter()
+                .chain(&data.virtual_methods)
+                .any(|m| method_key(dex, m.method, key.len()).as_deref() == Some(key))
+        } else {
+            data.static_fields
+                .iter()
+                .chain(&data.instance_fields)
+                .any(|f| dex.field(f.field).is_some_and(|r| field_is(&r, key)))
+        }
+    })?;
+    drop(file);
+    trim(s);
+    if found { Ok(()) } else { Err(not_in_app()) }
+}
+
+/// Whether `f`'s key (`Lcls;->name:type`) is `key`.
+fn field_is(f: &aemu_apk::FieldRef, key: &str) -> bool {
+    let rest = key
+        .strip_prefix(&*f.class)
+        .and_then(|r| r.strip_prefix("->"));
+    let rest = rest
+        .and_then(|r| r.strip_prefix(&*f.name))
+        .and_then(|r| r.strip_prefix(':'));
+    rest == Some(&*f.ty)
+}
+
+fn known_note_target(s: &Session, index: &ClassIndex, t: &NoteTarget) -> Result<(), UserError> {
+    let member = match t {
+        NoteTarget::Class(_) => None,
+        NoteTarget::Method(k) | NoteTarget::Insn(k, _) => Some((k.as_str(), true)),
+    };
+    known_target(s, index, class_of(t), member)
 }
 
 /// Reads the mapping at `path` (a plain file, never through a link, at
@@ -1698,11 +1752,12 @@ fn import_mapping(
     let read = aemu_apk::parse_mapping(&bytes, &|d| index.by_desc.contains_key(d))
         .map_err(|e| uerr(e.to_string(), "Pick a smaller mapping file.", ""))?;
     drop(bytes);
-    let (skipped, unknown_classes) = (read.skipped, read.unknown_classes);
+    let (skipped, unknown_classes, parse_left_out) =
+        (read.skipped, read.unknown_classes, read.left_out);
     let (report, _) = change_notes(s, store, |a| Ok(a.merge_mapping(read.map)))?;
     Ok(WorkbenchUpdate::MappingImported(MappingSummary {
         added: report.added,
-        left_out: report.left_out,
+        left_out: report.left_out.saturating_add(parse_left_out as usize),
         skipped,
         unknown_classes,
     }))
@@ -1710,8 +1765,7 @@ fn import_mapping(
 
 /// For tests: the rename target of a link (classes, methods, fields).
 #[cfg(test)]
-pub(crate) fn rename_target(link: &LinkTarget) -> Option<crate::annotations::RenameTarget> {
-    use crate::annotations::RenameTarget;
+pub(crate) fn rename_target(link: &LinkTarget) -> Option<RenameTarget> {
     match link {
         LinkTarget::Class(k) => Some(RenameTarget::Class(k.clone())),
         LinkTarget::Method(k) => Some(RenameTarget::Method(k.clone())),

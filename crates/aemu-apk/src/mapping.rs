@@ -28,6 +28,13 @@ use std::fmt;
 pub const MAX_MAPPING_BYTES: u64 = 32 << 20;
 /// Most lines a mapping file may have.
 pub const MAX_MAPPING_LINES: usize = 2_000_000;
+/// Most renames one mapping parse keeps (classes, methods and fields
+/// together; ten times what the store keeps, so the store's key-order cut
+/// sees a fair choice). The rest are counted in `left_out`.
+pub const MAX_MAPPING_ENTRIES: usize = 100_000;
+/// Most bytes of keys and names one mapping parse keeps (member types grow
+/// short lines into long keys).
+pub const MAX_MAPPING_KEPT_BYTES: usize = 32 << 20;
 /// Longest line read; longer lines are skipped and counted.
 pub const MAX_MAPPING_LINE: usize = 64 * 1024;
 /// Longest user rename, in characters.
@@ -205,6 +212,8 @@ pub struct MappingResult {
     pub map: RenameMap,
     pub skipped: u64,
     pub unknown_classes: u64,
+    /// Renames past [`MAX_MAPPING_ENTRIES`] or [`MAX_MAPPING_KEPT_BYTES`].
+    pub left_out: u64,
 }
 
 impl fmt::Debug for MappingResult {
@@ -213,6 +222,7 @@ impl fmt::Debug for MappingResult {
             .field("map", &self.map)
             .field("skipped", &self.skipped)
             .field("unknown_classes", &self.unknown_classes)
+            .field("left_out", &self.left_out)
             .finish()
     }
 }
@@ -226,6 +236,43 @@ enum Current {
     Unknown,
     /// A class of the APK, by its descriptor.
     Known(String),
+}
+
+/// What a parse has kept, against its caps.
+#[derive(Default)]
+struct Kept {
+    entries: usize,
+    bytes: usize,
+}
+
+/// Adds `key` (if new) within the parse's caps; past them it is counted in
+/// `out.left_out`.
+fn put(out: &mut MappingResult, kept: &mut Kept, kind: Kind, key: String, orig: &str) {
+    let map = match kind {
+        Kind::Class => &mut out.map.classes,
+        Kind::Method => &mut out.map.methods,
+        Kind::Field => &mut out.map.fields,
+    };
+    if key.len() > crate::MAX_KEY_TEXT || map.contains_key(&key) {
+        return;
+    }
+    let size = key.len().saturating_add(orig.len());
+    if kept.entries >= MAX_MAPPING_ENTRIES
+        || kept.bytes.saturating_add(size) > MAX_MAPPING_KEPT_BYTES
+    {
+        out.left_out = out.left_out.saturating_add(1);
+        return;
+    }
+    kept.entries += 1;
+    kept.bytes = kept.bytes.saturating_add(size);
+    map.insert(key, (orig.to_string(), RenameOrigin::Mapping));
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Class,
+    Method,
+    Field,
 }
 
 /// A method line waiting for the rest of its inline group.
@@ -264,20 +311,25 @@ pub fn parse_mapping(
             .into_iter()
             .flatten()
     };
-    // Pass 1: every class's original name to its obfuscated one, for member
-    // types.
+    // Pass 1: the original name of each class the APK has to its
+    // obfuscated one, for member types (at most one entry per class of the
+    // APK; others' types can't match it anyway).
     let mut obf_of: HashMap<&str, &str> = HashMap::new();
     for raw in each_line() {
         if raw.len() > MAX_MAPPING_LINE {
             continue;
         }
         let Some(line) = text_of(raw) else { continue };
-        if let Some((orig, obf)) = class_line(line) {
-            obf_of.entry(orig).or_insert(obf);
+        if let Some((orig, obf)) = class_line(line)
+            && !obf_of.contains_key(orig)
+            && known_class(&class_desc(obf))
+        {
+            obf_of.insert(orig, obf);
         }
     }
     // Pass 2: the renames.
     let mut out = MappingResult::default();
+    let mut kept = Kept::default();
     let mut current = Current::Lost;
     let mut pending: Option<Pending> = None;
     for raw in each_line() {
@@ -288,7 +340,7 @@ pub fn parse_mapping(
         let Some(line) = line else {
             out.skipped = out.skipped.saturating_add(1);
             if !indented {
-                flush(&mut pending, &current, &mut out.map);
+                flush(&mut pending, &current, &mut out, &mut kept);
                 current = Current::Lost;
             }
             continue;
@@ -298,7 +350,7 @@ pub fn parse_mapping(
             continue;
         }
         if !indented {
-            flush(&mut pending, &current, &mut out.map);
+            flush(&mut pending, &current, &mut out, &mut kept);
             current = match class_line(line) {
                 None => {
                     out.skipped = out.skipped.saturating_add(1);
@@ -311,10 +363,7 @@ pub fn parse_mapping(
                         Current::Unknown
                     } else {
                         if orig != obf {
-                            out.map
-                                .classes
-                                .entry(desc.clone())
-                                .or_insert((orig.to_string(), RenameOrigin::Mapping));
+                            put(&mut out, &mut kept, Kind::Class, desc.clone(), orig);
                         }
                         Current::Known(desc)
                     }
@@ -330,16 +379,13 @@ pub fn parse_mapping(
             Current::Unknown => continue,
             Current::Known(desc) => desc.as_str(),
         };
-        match member_line(trimmed, &obf_of) {
+        match member_line(trimmed, &obf_of, class.len()) {
             None => out.skipped = out.skipped.saturating_add(1),
             Some(Member::Field { ty, orig, obf }) => {
-                let key = format!("{class}->{obf}:{ty}");
-                flush(&mut pending, &current, &mut out.map);
-                if orig != obf && key.len() <= crate::MAX_KEY_TEXT {
-                    out.map
-                        .fields
-                        .entry(key)
-                        .or_insert((orig.to_string(), RenameOrigin::Mapping));
+                flush(&mut pending, &current, &mut out, &mut kept);
+                if orig != obf {
+                    let key = format!("{class}->{obf}:{ty}");
+                    put(&mut out, &mut kept, Kind::Field, key, orig);
                 }
             }
             Some(Member::Method {
@@ -363,7 +409,7 @@ pub fn parse_mapping(
                         .is_some_and(|p| p.range == r && p.obf == obf)
                 });
                 if !grouped {
-                    flush(&mut pending, &current, &mut out.map);
+                    flush(&mut pending, &current, &mut out, &mut kept);
                 }
                 match range {
                     Some(range) => {
@@ -373,12 +419,12 @@ pub fn parse_mapping(
                             key,
                         });
                     }
-                    None => put_method(&mut out.map, key),
+                    None => put_method(&mut out, &mut kept, key),
                 }
             }
         }
     }
-    flush(&mut pending, &current, &mut out.map);
+    flush(&mut pending, &current, &mut out, &mut kept);
     Ok(out)
 }
 
@@ -388,22 +434,23 @@ fn text_of(raw: &[u8]) -> Option<&str> {
     Some(line.strip_suffix('\r').unwrap_or(line))
 }
 
-fn put_method(map: &mut RenameMap, key: Option<(String, String)>) {
-    if let Some((key, orig)) = key
-        && key.len() <= crate::MAX_KEY_TEXT
-    {
-        map.methods
-            .entry(key)
-            .or_insert((orig, RenameOrigin::Mapping));
+fn put_method(out: &mut MappingResult, kept: &mut Kept, key: Option<(String, String)>) {
+    if let Some((key, orig)) = key {
+        put(out, kept, Kind::Method, key, &orig);
     }
 }
 
 /// Adds the waiting method (its group's last frame).
-fn flush(pending: &mut Option<Pending>, current: &Current, map: &mut RenameMap) {
+fn flush(
+    pending: &mut Option<Pending>,
+    current: &Current,
+    out: &mut MappingResult,
+    kept: &mut Kept,
+) {
     if let Some(p) = pending.take()
         && matches!(current, Current::Known(_))
     {
-        put_method(map, p.key);
+        put_method(out, kept, p.key);
     }
 }
 
@@ -505,8 +552,14 @@ fn original_lines(s: &str) -> bool {
     }
 }
 
-/// One trimmed member line, checked.
-fn member_line<'a>(line: &'a str, obf_of: &HashMap<&str, &str>) -> Option<Member<'a>> {
+/// One trimmed member line, checked. `class_len` is its class descriptor's
+/// length: a method whose key would pass `MAX_KEY_TEXT` is refused as soon
+/// as its signature does, before more of it is built.
+fn member_line<'a>(
+    line: &'a str,
+    obf_of: &HashMap<&str, &str>,
+    class_len: usize,
+) -> Option<Member<'a>> {
     let (lhs, obf) = line.rsplit_once(" -> ")?;
     let obf = obf.trim();
     let constructor = matches!(obf, "<init>" | "<clinit>");
@@ -540,14 +593,23 @@ fn member_line<'a>(line: &'a str, obf_of: &HashMap<&str, &str>) -> Option<Member
     if !original_lines(after.get(close.saturating_add(1)..)?) {
         return None;
     }
+    // The key is `<class>-><obf><sig>`.
+    let room =
+        crate::MAX_KEY_TEXT.checked_sub(class_len.saturating_add(2).saturating_add(obf.len()))?;
     let mut sig = String::from("(");
     if !params.is_empty() {
         for p in params.split(',') {
             sig.push_str(&type_desc(p.trim(), obf_of)?);
+            if sig.len() > room {
+                return None;
+            }
         }
     }
     sig.push(')');
     sig.push_str(&ret);
+    if sig.len() > room {
+        return None;
+    }
     let own = matches!(name, "<init>" | "<clinit>");
     if own != constructor {
         return None;
@@ -706,6 +768,89 @@ mod tests {
         assert_eq!(
             MappingError::TooLarge.to_string(),
             "The mapping file is larger than 32 MiB"
+        );
+    }
+
+    /// The class line of a type whose obfuscated name is about 1 KiB.
+    fn long_type_line() -> (String, String) {
+        let obf = format!("q.{}", "q".repeat(1000));
+        (format!("orig.Q -> {obf}:\n"), class_desc(&obf))
+    }
+
+    /// Review fix round 1: short field lines whose type maps to a 1 KiB
+    /// name can't grow the map past its byte cap; the rest is counted.
+    #[test]
+    fn kept_entries_stay_under_the_byte_cap() {
+        let (q_line, q_desc) = long_type_line();
+        let mut text = q_line;
+        text.push_str("orig.K -> a.b:\n");
+        let lines = MAX_MAPPING_KEPT_BYTES / 1000 + 2_000;
+        for i in 0..lines {
+            text.push_str(&format!("    orig.Q f{i} -> g{i}\n"));
+        }
+        let known = |d: &str| d == "La/b;" || d == q_desc;
+        let m = parse_mapping(text.as_bytes(), &known).unwrap();
+        let kept: usize = m
+            .map
+            .fields
+            .iter()
+            .map(|(k, (v, _))| k.len() + v.len())
+            .sum();
+        assert!(kept <= MAX_MAPPING_KEPT_BYTES, "{kept}");
+        assert!(m.map.len() <= MAX_MAPPING_ENTRIES);
+        assert!(m.left_out > 0);
+        assert_eq!(m.map.len() as u64 + m.left_out, lines as u64 + 2);
+    }
+
+    #[test]
+    fn entries_past_the_count_cap_are_counted() {
+        let mut text = String::from("orig.K -> a.b:\n");
+        let lines = MAX_MAPPING_ENTRIES + 10;
+        for i in 0..lines {
+            text.push_str(&format!("    int f{i} -> g{i}\n"));
+        }
+        let m = parse_mapping(text.as_bytes(), &known).unwrap();
+        assert_eq!(m.map.len(), MAX_MAPPING_ENTRIES);
+        assert_eq!(m.left_out, 11);
+    }
+
+    /// A 64 KiB method line of 1 KiB parameter types is refused before its
+    /// 32 MB signature is built.
+    #[test]
+    fn long_method_line_refused_cheaply() {
+        let (q_line, q_desc) = long_type_line();
+        let mut text = q_line;
+        text.push_str("orig.K -> a.b:\n");
+        let params = vec!["orig.Q"; (MAX_MAPPING_LINE - 64) / 7].join(",");
+        let n = 200;
+        for _ in 0..n {
+            text.push_str(&format!("    void check({params}) -> a\n"));
+        }
+        let known = |d: &str| d == "La/b;" || d == q_desc;
+        let start = std::time::Instant::now();
+        let m = parse_mapping(text.as_bytes(), &known).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(m.skipped, n);
+        assert!(m.map.methods.is_empty());
+    }
+
+    /// Classes the APK lacks don't feed member types (nor memory).
+    #[test]
+    fn unknown_classes_leave_types_alone() {
+        let m = parse_mapping(
+            b"orig.Gone -> z.y:\norig.K -> a.b:\n    orig.Gone f -> g\n",
+            &known,
+        )
+        .unwrap();
+        assert_eq!(
+            m.map.field("La/b;->g:Lorig/Gone;"),
+            Some("f"),
+            "{:?}",
+            m.map.fields.keys().collect::<Vec<_>>()
         );
     }
 

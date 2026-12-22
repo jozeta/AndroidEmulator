@@ -75,6 +75,11 @@ pub use aemu_adb::{
 pub use aemu_adb::{
     LINE_LIMIT, LogBufferKind, escape_invisible, is_invisible_format, sanitize_line, sanitize_text,
 };
+pub use aemu_apk::{
+    ANNOTATE_WORK, MAX_MAPPING_BYTES, MAX_MAPPING_ENTRIES, MAX_MAPPING_KEPT_BYTES,
+    MAX_MAPPING_LINE, MAX_MAPPING_LINES, MAX_RENAME_CHARS, NOTE_LEAD, RENAMES_STOPPED,
+    valid_rename,
+};
 /// The app analysis types (from `aemu-apk`): the UI reaches the crate only
 /// through here.
 pub use aemu_apk::{
@@ -97,10 +102,6 @@ pub use aemu_apk::{
 /// The intent-filter model the launcher's "Open link…" is prefilled from.
 pub use aemu_apk::{
     DataSpec, IntentFilterInfo, MAX_LINK_EXAMPLES, PathKind, PathSpec, link_examples,
-};
-pub use aemu_apk::{
-    MAX_MAPPING_BYTES, MAX_MAPPING_LINE, MAX_MAPPING_LINES, MAX_RENAME_CHARS, NOTE_LEAD,
-    valid_rename,
 };
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,

@@ -455,11 +455,15 @@ impl Annotations {
             }
         }
         for b in file.bookmarks {
-            let ok = b.target().filter(note_target_ok).filter(|t| {
-                b.text.chars().count() <= MAX_BOOKMARK_CHARS
-                    && !a.bookmarks.iter().any(|x| x.target == *t)
-                    && a.bookmarks.len() < MAX_BOOKMARKS
-            });
+            // The cap first: past it, each entry costs nothing more.
+            let ok = (a.bookmarks.len() < MAX_BOOKMARKS)
+                .then(|| b.target())
+                .flatten()
+                .filter(note_target_ok)
+                .filter(|t| {
+                    b.text.chars().count() <= MAX_BOOKMARK_CHARS
+                        && !a.bookmarks.iter().any(|x| x.target == *t)
+                });
             match ok {
                 Some(target) => a.bookmarks.push(Bookmark {
                     target,

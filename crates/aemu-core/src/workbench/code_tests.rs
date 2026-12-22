@@ -2115,6 +2115,50 @@ async fn annotations_kept_per_apk_and_refused_off_the_app() {
         failed_title(&ask(&env, off, 4).await),
         "That isn't a class, method or field of this app"
     );
+    // A member the class doesn't define: refused too (fix round 1).
+    let missing = [
+        WorkbenchCommand::Rename {
+            id,
+            target: RenameTarget::Method("La/b;->nope()V".into()),
+            name: Some("X".into()),
+            request: 41,
+        },
+        WorkbenchCommand::Rename {
+            id,
+            target: RenameTarget::Field("La/b;->b:I".into()),
+            name: Some("X".into()),
+            request: 42,
+        },
+        WorkbenchCommand::Comment {
+            id,
+            target: NoteTarget::Insn("La/b;->nope()V".into(), 0),
+            text: Some("x".into()),
+            request: 43,
+        },
+        WorkbenchCommand::Bookmark {
+            id,
+            target: NoteTarget::Method("La/b;->run()Z".into()),
+            label: Some("x".into()),
+            request: 44,
+        },
+    ];
+    for (cmd, request) in missing.into_iter().zip(41..) {
+        assert_eq!(
+            failed_title(&ask(&env, cmd, request).await),
+            "That isn't a class, method or field of this app"
+        );
+    }
+    // The real field is accepted.
+    let field = WorkbenchCommand::Rename {
+        id,
+        target: RenameTarget::Field("La/b;->b:Ljava/lang/String;".into()),
+        name: Some("token".into()),
+        request: 45,
+    };
+    match ask(&env, field, 45).await {
+        WorkbenchUpdate::Annotations(a) => assert_eq!(a.user_renames, 1),
+        other => panic!("{other:?}"),
+    }
     let bad = WorkbenchCommand::Rename {
         id,
         target: RenameTarget::Class("La/b;".into()),

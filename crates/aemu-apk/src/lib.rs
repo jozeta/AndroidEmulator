@@ -46,10 +46,10 @@ pub use codeindex::{CodeEntry, CodeIndex, CodeKind, MAX_INDEX_TEXT, build_code_i
 #[doc(hidden)]
 pub use dex::testdex;
 pub use dex::{
-    ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, CallSiteValues, DebugInfo,
-    LineInfo, LineMark, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES,
-    MAX_STR_KEY_TEXT, MethodHandleRef, MethodPos, NOTE_LEAD, PrintOptions, SmaliText, class_smali,
-    class_smali_with, method_smali, method_smali_with,
+    ANNOTATE_WORK, ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, CallSiteValues,
+    DebugInfo, LineInfo, LineMark, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST,
+    MAX_SMALI_BYTES, MAX_STR_KEY_TEXT, MethodHandleRef, MethodPos, NOTE_LEAD, PrintOptions,
+    RENAMES_STOPPED, SmaliText, class_smali, class_smali_with, method_smali, method_smali_with,
 };
 pub use dex::{
     CatchHandler, ClassData, ClassDef, CodeItem, Decoded, Dex, EncodedField, EncodedMethod,
@@ -94,9 +94,10 @@ pub use manifest::{
     ProtectionBase, UsesPermission, link_examples, manifest_from_xml,
 };
 pub use mapping::{
-    CommentMap, MAX_MAPPED_CLASS, MAX_MAPPED_MEMBER, MAX_MAPPING_BYTES, MAX_MAPPING_LINE,
-    MAX_MAPPING_LINES, MAX_RENAME_CHARS, MappingError, MappingResult, NoteTarget, RenameMap,
-    RenameOrigin, parse_mapping, valid_mapped_class, valid_mapped_member, valid_rename,
+    CommentMap, MAX_MAPPED_CLASS, MAX_MAPPED_MEMBER, MAX_MAPPING_BYTES, MAX_MAPPING_ENTRIES,
+    MAX_MAPPING_KEPT_BYTES, MAX_MAPPING_LINE, MAX_MAPPING_LINES, MAX_RENAME_CHARS, MappingError,
+    MappingResult, NoteTarget, RenameMap, RenameOrigin, parse_mapping, valid_mapped_class,
+    valid_mapped_member, valid_rename,
 };
 pub use native::{MAX_NATIVE_MODEL_BYTES, NativeLib, native_libs};
 pub use nsc::{

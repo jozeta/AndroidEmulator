@@ -328,14 +328,98 @@ pub fn method_smali_with(
 /// and the renamed names shown, each changed line ending with the real
 /// names. Links keep their real keys. Within [`MAX_SMALI_BYTES`] as any
 /// print.
+/// Most work (bytes scanned or hashed) one annotated print may spend on
+/// renames. Past it, the rest of the text is shown with real names only,
+/// after one [`RENAMES_STOPPED`] line, so a hostile class can't keep a
+/// worker busy (a timed-out request's thread is never cancelled).
+pub const ANNOTATE_WORK: u64 = 256 << 20;
+/// The line shown where renames stopped at [`ANNOTATE_WORK`].
+pub const RENAMES_STOPPED: &str =
+    "// Renames stop here: this text is too large to show them all. Real names follow.";
+/// Most real names a line's `was` list keeps.
+const MAX_WAS: usize = 32;
+
+/// A work budget, in bytes scanned or hashed.
+pub(super) struct Work {
+    left: u64,
+    spent: u64,
+}
+
+impl Work {
+    pub(super) fn new(budget: u64) -> Work {
+        Work {
+            left: budget,
+            spent: 0,
+        }
+    }
+
+    /// Takes `n` from the budget; `false` (and the budget spent) when it
+    /// doesn't fit.
+    fn take(&mut self, n: usize) -> bool {
+        let n = n as u64;
+        if n <= self.left {
+            self.left -= n;
+            self.spent += n;
+            true
+        } else {
+            self.spent += self.left;
+            self.left = 0;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn spent(&self) -> u64 {
+        self.spent
+    }
+}
+
+/// The budget ran out.
+struct Stopped;
+
+/// What renaming a line needs: the map, its longest class key (no longer
+/// prefix is ever looked up) and the budget.
+struct Renamer<'a> {
+    r: &'a RenameMap,
+    longest_class: usize,
+    work: &'a mut Work,
+}
+
 pub(super) fn annotate(
     dex: &Dex,
     class: usize,
     printed: SmaliText,
     opts: &PrintOptions<'_>,
+    out: Out,
+) -> SmaliText {
+    annotate_with(
+        dex,
+        class,
+        printed,
+        opts,
+        out,
+        &mut Work::new(ANNOTATE_WORK),
+    )
+}
+
+pub(super) fn annotate_with(
+    dex: &Dex,
+    class: usize,
+    printed: SmaliText,
+    opts: &PrintOptions<'_>,
     mut out: Out,
+    work: &mut Work,
 ) -> SmaliText {
     let renames = opts.renames.filter(|r| !r.is_empty());
+    let longest_class = renames
+        .and_then(|r| r.classes.keys().map(String::len).max())
+        .unwrap_or(0)
+        .min(MAX_KEY_TEXT);
+    let mut renamer = renames.map(|r| Renamer {
+        r,
+        longest_class,
+        work,
+    });
     let comments = opts.comments.filter(|c| !c.is_empty());
     if renames.is_none() && comments.is_none() {
         return printed;
@@ -403,7 +487,22 @@ pub(super) fn annotate(
                 }
             }
         }
-        let renamed = renames.and_then(|r| rename_line(line, &info, r, java));
+        let renamed = match renamer.as_mut().map(|n| rename_line(line, &info, n, java)) {
+            Some(Err(Stopped)) => {
+                renamer = None;
+                let note_info = LineInfo {
+                    method: info.method,
+                    ..LineInfo::default()
+                };
+                if !out.line(0, RENAMES_STOPPED, note_info) {
+                    break;
+                }
+                marks.push((out.lines.len() - 1, LineMark::Note));
+                None
+            }
+            Some(Ok(r)) => r,
+            None => None,
+        };
         let shown = renamed.as_deref().unwrap_or(line);
         if !out.line(0, shown, info) {
             break;
@@ -438,33 +537,72 @@ fn ident_byte(b: u8) -> bool {
 /// `None` when nothing on it is renamed. The member a line links to is
 /// found next to its link's place in the line; class names anywhere
 /// outside quotes. A Java-like `// smali:` line is read as smali.
-fn rename_line(line: &str, info: &LineInfo, r: &RenameMap, java: bool) -> Option<String> {
-    let (head, body, smali) = match line.find(SMALI_LEAD) {
-        Some(at) if java && line.get(..at)?.trim().is_empty() => {
+fn rename_line(
+    line: &str,
+    info: &LineInfo,
+    n: &mut Renamer<'_>,
+    java: bool,
+) -> Result<Option<String>, Stopped> {
+    // Every scan below is linear in the line (prefix lookups are charged
+    // on their own).
+    if !n.work.take(line.len().saturating_mul(4)) {
+        return Err(Stopped);
+    }
+    let lead = line
+        .find(SMALI_LEAD)
+        .filter(|&at| java && line.get(..at).is_some_and(|h| h.trim().is_empty()));
+    let (head, body, smali) = match lead {
+        Some(at) => {
             let split = at.saturating_add(SMALI_LEAD.len());
-            (line.get(..split)?, line.get(split..)?, true)
+            match (line.get(..split), line.get(split..)) {
+                (Some(h), Some(b)) => (h, b, true),
+                _ => return Ok(None),
+            }
         }
-        _ => ("", line, !java),
+        None => ("", line, !java),
     };
-    let mut was: Vec<String> = Vec::new();
-    let mut s = rename_member(body, info, r, smali, &mut was);
+    let mut was = Was::default();
+    let mut s = rename_member(body, info, n.r, smali, &mut was);
     s = if smali {
-        smali_classes(&s, r, &mut was)
+        smali_classes(&s, n.r, &mut was)
     } else {
-        java_classes(&s, info, r, &mut was)
+        java_classes(&s, info, n, &mut was)?
     };
-    if was.is_empty() {
-        return None;
+    if was.names.is_empty() {
+        return Ok(None);
     }
     let mut out = String::with_capacity(head.len() + s.len() + 32);
     out.push_str(head);
     out.push_str(&s);
     out.push_str(if java { "    /* was " } else { "    # was " });
-    out.push_str(&was.join(", "));
+    out.push_str(&was.names.join(", "));
+    if was.more {
+        out.push_str(", …");
+    }
     if java {
         out.push_str(" */");
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+/// A line's real names, each once, at most [`MAX_WAS`] (`more` past it).
+#[derive(Default)]
+struct Was {
+    names: Vec<String>,
+    more: bool,
+}
+
+impl Was {
+    fn push(&mut self, name: &str) {
+        if self.names.iter().any(|w| w == name) {
+            return;
+        }
+        if self.names.len() < MAX_WAS {
+            self.names.push(name.to_string());
+        } else {
+            self.more = true;
+        }
+    }
 }
 
 /// The member name of a method or field key (`Lcls;->name(…` or
@@ -484,13 +622,7 @@ fn replace_at(s: &str, at: usize, old: &str, new: &str) -> String {
 }
 
 /// The member the line links to, renamed in place.
-fn rename_member(
-    s: &str,
-    info: &LineInfo,
-    r: &RenameMap,
-    smali: bool,
-    was: &mut Vec<String>,
-) -> String {
+fn rename_member(s: &str, info: &LineInfo, r: &RenameMap, smali: bool, was: &mut Was) -> String {
     let found = match &info.link {
         Some(LinkTarget::Method(k)) => r
             .method(k)
@@ -504,7 +636,7 @@ fn rename_member(
     };
     match found {
         Some((new, old, at)) if new.bytes().all(name_byte) && !new.is_empty() => {
-            was.push(old.to_string());
+            was.push(old);
             replace_at(s, at, old, new)
         }
         _ => s.to_string(),
@@ -543,16 +675,18 @@ fn field_at(s: &str, old: &str, info: &LineInfo, smali: bool) -> Option<usize> {
         let b = s.find(&format!(" {old} ="));
         return a.into_iter().chain(b).min().map(|i| i + 1);
     }
+    // One forward pass (the needle starts with `.`, which no name holds,
+    // so matches never overlap); the last free-standing one wins.
     let needle = format!(".{old}");
-    let mut end = s.len();
-    while let Some(i) = s.get(..end)?.rfind(&needle) {
-        let after = i + needle.len();
-        if !s.as_bytes().get(after).copied().is_some_and(ident_byte) {
-            return Some(i + 1);
-        }
-        end = i;
-    }
-    None
+    s.match_indices(needle.as_str())
+        .filter(|(i, _)| {
+            !s.as_bytes()
+                .get(i.saturating_add(needle.len()))
+                .copied()
+                .is_some_and(ident_byte)
+        })
+        .last()
+        .map(|(i, _)| i + 1)
 }
 
 /// The index just past the quoted text starting at `i` (`"…"` or `'…'`,
@@ -576,7 +710,7 @@ fn skip_quoted(b: &[u8], i: usize) -> usize {
 /// The class descriptors of a smali line (outside quotes) that `r`
 /// renames, as `L<new>;`. A type may start after a separator or right after
 /// another type (a prototype's list).
-fn smali_classes(s: &str, r: &RenameMap, was: &mut Vec<String>) -> String {
+fn smali_classes(s: &str, r: &RenameMap, was: &mut Was) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let (mut last, mut i, mut boundary) = (0usize, 0usize, true);
@@ -607,9 +741,7 @@ fn smali_classes(s: &str, r: &RenameMap, was: &mut Vec<String>) -> String {
                         out.push('L');
                         out.extend(new.chars().map(|ch| if ch == '.' { '/' } else { ch }));
                         out.push(';');
-                        if !was.iter().any(|w| w == desc) {
-                            was.push(desc.to_string());
-                        }
+                        was.push(desc);
                         last = k + 1;
                     }
                     i = k + 1;
@@ -630,7 +762,13 @@ fn smali_classes(s: &str, r: &RenameMap, was: &mut Vec<String>) -> String {
 /// The dotted class names of a Java-like line (outside quotes) that `r`
 /// renames, the longest renamed prefix of each `a.b.c` run; a class in the
 /// default package only where the line links to it.
-fn java_classes(s: &str, info: &LineInfo, r: &RenameMap, was: &mut Vec<String>) -> String {
+fn java_classes(
+    s: &str,
+    info: &LineInfo,
+    n: &mut Renamer<'_>,
+    was: &mut Was,
+) -> Result<String, Stopped> {
+    let r = n.r;
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let (mut last, mut i) = (0usize, 0usize);
@@ -674,13 +812,33 @@ fn java_classes(s: &str, info: &LineInfo, r: &RenameMap, was: &mut Vec<String>) 
             }
         }
         let mut hit: Option<(usize, &str)> = None;
+        // The descriptor `L<a/b/c>` is built once, only as long as the
+        // longest renamed class key, and each prefix is looked up as a
+        // slice of it (longest first).
+        let reach = n.longest_class.saturating_sub(2);
+        let mut desc = String::with_capacity(reach.saturating_add(2));
+        desc.push('L');
+        desc.extend(
+            s.get(i..k.min(i.saturating_add(reach)))
+                .unwrap_or_default()
+                .chars()
+                .map(|ch| if ch == '.' { '/' } else { ch }),
+        );
         for &end in ends.iter().skip(1).rev() {
-            let dotted = s.get(i..end).unwrap_or_default();
-            let desc = format!("L{};", dotted.replace('.', "/"));
+            let len = end - i;
+            if len > reach {
+                continue;
+            }
+            if !n.work.take(len.saturating_add(2)) {
+                return Err(Stopped);
+            }
+            desc.truncate(len.saturating_add(1));
+            desc.push(';');
             if let Some(new) = r.class(&desc).filter(|n| valid_mapped_class(n)) {
                 hit = Some((end, new));
                 break;
             }
+            desc.pop();
         }
         if hit.is_none()
             && !single_done
@@ -695,15 +853,13 @@ fn java_classes(s: &str, info: &LineInfo, r: &RenameMap, was: &mut Vec<String>) 
             let old = s.get(i..end).unwrap_or_default();
             out.push_str(s.get(last..i).unwrap_or_default());
             out.push_str(new);
-            if !was.iter().any(|w| w == old) {
-                was.push(old.to_string());
-            }
+            was.push(old);
             last = end;
         }
         i = k.max(i + 1);
     }
     out.push_str(s.get(last..).unwrap_or_default());
-    out
+    Ok(out)
 }
 
 /// The text being built, within [`MAX_SMALI_BYTES`]. The Java-like view
@@ -3937,6 +4093,116 @@ pub(crate) mod tests {
             super::super::javalike::class_javalike_with(dex, 0, 0..MAX_METHODS_PER_REQUEST, opts);
         check(&t);
         t
+    }
+
+    /// A class whose descriptor is one dotted run of about 64K characters
+    /// (32K segments), with a field of its own type.
+    fn long_run_dex() -> (Dex, String) {
+        let long = format!("L{}a;", "a/".repeat(32_000));
+        let mut b = B::default();
+        let fld = b.f(&long, "f", &long);
+        let t = b.t(&long);
+        let obj = b.t("Ljava/lang/Object;");
+        b.spec.classes.push(ClassSpec {
+            class: t,
+            access: 1,
+            superclass: obj,
+            instance_fields: vec![(fld, 1)],
+            ..ClassSpec::default()
+        });
+        (b.dex(), long)
+    }
+
+    /// Review fix round 1: the Java-like class lookup tries no prefix
+    /// longer than a renamed descriptor, so one hostile 64K run is cheap.
+    #[test]
+    fn long_dotted_run_prints_quickly() {
+        let (dex, _) = long_run_dex();
+        let renames = login_renames();
+        let opts = PrintOptions {
+            renames: Some(&renames),
+            comments: None,
+        };
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            let t = class_javalike_with_for_test(&dex, &opts);
+            assert!(t.text.contains("a.a.a.a.a.a"), "{}", t.text.len());
+            let t = class_smali_with(&dex, 0, 0..MAX_METHODS_PER_REQUEST, &opts);
+            check(&t);
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A long run whose prefixes are all renamed classes still costs at
+    /// most the work budget; past it renames stop with one note line.
+    #[test]
+    fn renames_stop_at_the_work_budget() {
+        use crate::mapping::RenameOrigin::User;
+        let (dex, long) = long_run_dex();
+        let mut renames = RenameMap::default();
+        // Every prefix up to the key cap is a renamed class.
+        let body = long.strip_prefix('L').unwrap();
+        for end in (1..MAX_KEY_TEXT - 2).filter(|e| body.as_bytes().get(*e) == Some(&b'/')) {
+            let desc = format!("L{};", &body[..end]);
+            renames.classes.insert(desc, ("Zz".into(), User));
+        }
+        let opts = PrintOptions {
+            renames: Some(&renames),
+            comments: None,
+        };
+        let mut work = Work::new(10_000);
+        let t = annotate_with(
+            &dex,
+            0,
+            super::super::javalike::class_javalike(&dex, 0, 0..MAX_METHODS_PER_REQUEST),
+            &opts,
+            Out::with_cut(
+                super::super::javalike::JAVALIKE_CUT_LINE,
+                super::super::javalike::JAVALIKE_CUT_MARK,
+            ),
+            &mut work,
+        );
+        check(&t);
+        assert!(
+            work.spent() <= 10_000 + 2 * MAX_KEY_TEXT as u64,
+            "{}",
+            work.spent()
+        );
+        assert_eq!(
+            t.text.matches(RENAMES_STOPPED).count(),
+            1,
+            "{}",
+            t.text.len()
+        );
+        // A normal budget renames the longest renamed prefix and stays bounded.
+        let mut work = Work::new(ANNOTATE_WORK);
+        let start = std::time::Instant::now();
+        let t = annotate_with(
+            &dex,
+            0,
+            super::super::javalike::class_javalike(&dex, 0, 0..MAX_METHODS_PER_REQUEST),
+            &opts,
+            Out::with_cut(
+                super::super::javalike::JAVALIKE_CUT_LINE,
+                super::super::javalike::JAVALIKE_CUT_MARK,
+            ),
+            &mut work,
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(t.text.contains("Zz"));
+    }
+
+    #[test]
+    fn field_access_found_in_a_line_of_many_lookalikes() {
+        let line = format!("{}.b;", ".bx".repeat(20_000));
+        let info = LineInfo {
+            method: Some(0),
+            ..LineInfo::default()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(field_at(&line, "b", &info, false), Some(line.len() - 2));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]

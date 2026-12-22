@@ -35,9 +35,10 @@ pub use model::{
 };
 pub use opcodes::{Format, IndexKind, OPCODES, OpInfo, UNUSED_NAME, is_unused, op_info};
 pub use smali::{
-    ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, LineInfo, LineMark, LinkTarget,
-    MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MAX_STR_KEY_TEXT, MethodPos, NOTE_LEAD,
-    PrintOptions, SmaliText, class_smali, class_smali_with, method_smali, method_smali_with,
+    ANNOTATE_WORK, ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, LineInfo, LineMark,
+    LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MAX_STR_KEY_TEXT,
+    MethodPos, NOTE_LEAD, PrintOptions, RENAMES_STOPPED, SmaliText, class_smali, class_smali_with,
+    method_smali, method_smali_with,
 };
 pub use xref::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
