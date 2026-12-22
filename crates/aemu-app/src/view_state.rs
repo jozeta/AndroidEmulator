@@ -1586,9 +1586,8 @@ mod tests {
             snapshot: None,
             over_import_caps: vec![],
             secret_pause_condition: false,
-            annotation_apps: 0,
+            annotation_apps: vec![],
             annotation_apps_left_out: 0,
-            annotation_secret_looking: 0,
         };
         let mut s = ViewState::new();
         // Without a dialog, the events change nothing and show nothing.

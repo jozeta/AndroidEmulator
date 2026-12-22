@@ -400,19 +400,19 @@ pub use workbench::{
     native_address_hook, split_entry_key, vaddr_of_offset, xref_target,
 };
 pub use workspace::{
-    AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,
-    EXPORT_LOOKS_SECRET, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview, FridaPlanEntry,
-    IDENTITY_INSTALLS_CA, IMPORT_FAILED, IMPORT_LOOKS_SECRET, IdentityRef, ImportReport,
-    MAX_BUNDLE_ANNOTATIONS, MAX_CAPTURE_BYTES, MAX_CAPTURE_PARTS, MAX_FRIDA_PLAN,
-    MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES, MAX_SCRIPTS_BYTES,
-    MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace, NotesText,
-    PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, REPLACE_NOTES_FAILED,
-    REPORT_FAILED, REPORT_SAVED, ReopenDetails, ReopenFacts, ReopenPlan, ReopenStep, SaveReport,
-    StepKind, StepState, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT,
-    WORKSPACE_VERSION, WorkspaceCommand, WorkspaceDetails, WorkspaceError, WorkspaceId,
-    WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore,
-    WorkspaceSummary, build_plan, check_name as check_workspace_name, install_step_for,
-    is_part_name, is_snapshot_name, proxy_step_for,
+    AnnotationApp, AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef,
+    EXPORT_FAILED, EXPORT_LOOKS_SECRET, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview,
+    FridaPlanEntry, IDENTITY_INSTALLS_CA, IMPORT_FAILED, IMPORT_LOOKS_SECRET, IdentityRef,
+    ImportReport, MAX_BUNDLE_ANNOTATIONS, MAX_CAPTURE_BYTES, MAX_CAPTURE_PARTS, MAX_FRIDA_PLAN,
+    MAX_IMPORT_ENTRIES, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
+    MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace,
+    NotesText, PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED,
+    REPLACE_NOTES_FAILED, REPORT_FAILED, REPORT_SAVED, ReopenDetails, ReopenFacts, ReopenPlan,
+    ReopenStep, SaveReport, StepKind, StepState, StoredWorkspace, TrafficPart, UnsavedCounts,
+    WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand, WorkspaceDetails, WorkspaceError,
+    WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts,
+    WorkspaceStore, WorkspaceSummary, build_plan, check_name as check_workspace_name,
+    install_step_for, is_part_name, is_snapshot_name, proxy_step_for,
 };
 
 /// The SQLite browser's and editor's types (from `aemu-sqlite`): the UI

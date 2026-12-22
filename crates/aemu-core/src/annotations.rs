@@ -46,6 +46,25 @@ pub const MAX_BOOKMARKS: usize = 500;
 pub const MAX_BOOKMARK_CHARS: usize = 200;
 /// Largest notes file read or written.
 pub const MAX_ANNOTATION_BYTES: u64 = 16 << 20;
+/// Longest app label a notes file keeps, in characters.
+pub const MAX_APP_LABEL: usize = 200;
+
+/// Whether `label` may be kept as a notes file's app: at most
+/// [`MAX_APP_LABEL`] characters, no control or bidi characters.
+fn app_label_ok(label: &str) -> bool {
+    label.chars().count() <= MAX_APP_LABEL
+        && !label.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+/// `label` as a notes file keeps it: blank when it breaks the rule.
+pub fn app_label(label: &str) -> String {
+    match app_label_ok(label) {
+        true => label.to_owned(),
+        false => String::new(),
+    }
+}
 /// The file format's version.
 pub const ANNOTATIONS_VERSION: u32 = 1;
 
@@ -138,6 +157,10 @@ pub struct MergeReport {
 /// One APK's notes.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Annotations {
+    /// The app the notes are of, as the workbench names it (package and
+    /// version), so an export can list it; blank when unknown. Plain, at
+    /// most [`MAX_APP_LABEL`] characters.
+    pub app: String,
     pub renames: RenameMap,
     pub comments: CommentMap,
     pub bookmarks: Vec<Bookmark>,
@@ -149,6 +172,7 @@ pub struct Annotations {
 impl fmt::Debug for Annotations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Annotations")
+            .field("app", &self.app.len())
             .field("renames", &self.renames)
             .field("comments", &self.comments)
             .field("bookmarks", &self.bookmarks.len())
@@ -411,7 +435,10 @@ impl Annotations {
         if file.version > ANNOTATIONS_VERSION {
             return Err(AnnotationError::Newer);
         }
-        let mut a = Annotations::default();
+        let mut a = Annotations {
+            app: app_label(&file.app),
+            ..Annotations::default()
+        };
         for r in file.renames {
             let kind = match r.kind.as_str() {
                 "class" => KeyKind::Class,
@@ -503,6 +530,7 @@ impl Annotations {
         comments.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let file = FileForm {
             version: ANNOTATIONS_VERSION,
+            app: app_label(&self.app),
             renames,
             comments: comments
                 .into_iter()
@@ -536,6 +564,8 @@ fn kind_map(r: &mut RenameMap, kind: KeyKind) -> &mut Names {
 #[derive(Serialize, Deserialize)]
 struct FileForm {
     version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    app: String,
     #[serde(default)]
     renames: Vec<RenameForm>,
     #[serde(default)]
@@ -723,7 +753,15 @@ impl AnnotationStore {
         self.path(sha256).ok_or(AnnotationError::BadTarget)?;
         let _turn = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         let here = self.load(sha256)?;
-        if incoming.is_empty() || incoming.to_json()? == here.to_json()? {
+        // The app label alone is no difference.
+        let plain = |a: &Annotations| {
+            Annotations {
+                app: String::new(),
+                ..a.clone()
+            }
+            .to_json()
+        };
+        if incoming.is_empty() || plain(incoming)? == plain(&here)? {
             return Ok(Installed::Same);
         }
         let done = match (here.is_empty(), replace) {
@@ -1080,5 +1118,34 @@ mod tests {
             s.install("not-a-sha", &mine, true),
             Err(AnnotationError::BadTarget)
         );
+    }
+
+    /// Fix round 1: the notes name their app (package and version, as the
+    /// workbench shows it) so an export can list them; a bad label is
+    /// blanked, never trusted, and a label alone is no difference.
+    #[test]
+    fn notes_name_their_app_and_a_bad_label_is_blanked() {
+        let (_d, s) = store();
+        let mut a = one_rename("check");
+        a.app = "com.bank 4.2".into();
+        let back = Annotations::from_json(&a.to_json().unwrap()).unwrap();
+        assert_eq!(back.app, "com.bank 4.2");
+        assert_eq!(back.dropped, 0);
+        for bad in [
+            // JSON escapes: a bidi override and a line break.
+            r"a\u202eb".to_owned(),
+            r"a\nb".to_owned(),
+            "x".repeat(MAX_APP_LABEL + 1),
+        ] {
+            let json = format!(r#"{{"version":1,"app":"{bad}"}}"#);
+            assert_eq!(Annotations::from_json(json.as_bytes()).unwrap().app, "");
+        }
+        // An older file without the label reads as before.
+        let old = br#"{"version":1,"renames":[]}"#;
+        assert_eq!(Annotations::from_json(old).unwrap().app, "");
+        s.save(SHA, &a).unwrap();
+        let mut same = a.clone();
+        same.app = "com.bank 4.3".into();
+        assert_eq!(s.install(SHA, &same, false), Ok(Installed::Same));
     }
 }

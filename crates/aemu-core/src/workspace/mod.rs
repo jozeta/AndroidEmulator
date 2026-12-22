@@ -22,8 +22,8 @@ use crate::Event;
 use crate::assessment::{ReportInput, SuppressKey};
 use crate::state::{Core, SharedCore, uerr};
 
-pub use bundle::{ExportOptions, ExportPreview, MAX_BUNDLE_ANNOTATIONS};
-pub use import::{ImportReport, MAX_CAPTURE_BYTES};
+pub use bundle::{AnnotationApp, ExportOptions, ExportPreview, MAX_BUNDLE_ANNOTATIONS};
+pub use import::{ImportReport, MAX_CAPTURE_BYTES, MAX_IMPORT_ENTRIES};
 pub use model::*;
 pub(crate) use parts::{CAPTURES_DIR, TRAFFIC_DIR, flows_changed};
 pub use parts::{SaveReport, UnsavedCounts};

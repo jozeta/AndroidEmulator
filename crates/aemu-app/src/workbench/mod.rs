@@ -1115,7 +1115,7 @@ impl WorkbenchWindow {
                 small_note(
                     ui,
                     &format!(
-                        "{} of your notes look like secrets; a workspace export leaves them in only when you tick the notes.",
+                        "{} of your notes look like secrets; a workspace export takes them only when you tick this app.",
                         s.secret_looking
                     ),
                 );

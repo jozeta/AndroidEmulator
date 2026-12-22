@@ -38,7 +38,7 @@ use crate::annotations::{Annotations, Installed, MAX_ANNOTATION_BYTES, valid_sha
 use crate::assessment::{ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES};
 
 /// The most entries a bundle may hold.
-pub(crate) const MAX_IMPORT_ENTRIES: usize = 128;
+pub const MAX_IMPORT_ENTRIES: usize = 128;
 /// Bytes read while parsing a bundle's central directory.
 pub(crate) const MAX_IMPORT_DIRECTORY: u64 = 1 << 20;
 /// The largest capture part imported (or exported), in bytes.
@@ -1271,7 +1271,7 @@ mod tests {
             notes: true,
             secret_rules: true,
             secret_suppressions: false,
-            include_annotations: false,
+            annotations: vec![],
         };
         export_workspace(&f.store, &m.id, &opts, &dest, &|_, _| {}).unwrap();
         (m.id, dest)
@@ -1345,7 +1345,7 @@ mod tests {
             notes: true,
             secret_rules: false,
             secret_suppressions: false,
-            include_annotations: false,
+            annotations: vec![],
         }
     }
 
@@ -1375,7 +1375,7 @@ mod tests {
         notes.save(APK_B, &renamed("verify")).unwrap();
         let dest = f.path("with-notes.aemuworkspace");
         let opts = ExportOptions {
-            include_annotations: true,
+            annotations: vec![APK_A.into(), APK_B.into()],
             ..full_opts()
         };
         export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
@@ -1401,6 +1401,88 @@ mod tests {
         assert!(r.annotations_kept.is_empty());
         assert_eq!(r.annotations_from, None);
         assert!(!format!("{r:?}").contains("with-notes"), "{r:?}");
+    }
+
+    /// Fix round 1: a workspace at its part caps with notes for 64 apps
+    /// still exports a bundle the import takes: the preview offers only as
+    /// many apps as entries are left under `MAX_IMPORT_ENTRIES` (the rest
+    /// counted as left out), and an export asking for more is refused.
+    #[test]
+    fn full_workspace_with_notes_still_imports() {
+        use super::super::bundle::export_preview;
+        let f = fx();
+        let (id, _) = exported(&f);
+        let folder = f.store.dir_of(&id);
+        let mut m = f.store.load(&id).unwrap();
+        let now = OffsetDateTime::now_utc();
+        for n in m.traffic.len()..MAX_TRAFFIC_PARTS {
+            let name = format!("t-n{n}");
+            std::fs::write(
+                folder
+                    .join(TRAFFIC_DIR)
+                    .join(format!("{name}.{TRAFFIC_EXT}")),
+                b"PK",
+            )
+            .unwrap();
+            m.traffic.push(TrafficPart {
+                name,
+                saved: now,
+                flows: 0,
+                traces: Vec::new(),
+                bytes: 2,
+            });
+        }
+        for n in m.captures.len()..MAX_CAPTURE_PARTS {
+            let name = format!("c-n{n}");
+            std::fs::write(
+                folder
+                    .join(CAPTURES_DIR)
+                    .join(format!("{name}.{CAPTURE_EXT}")),
+                b"pc",
+            )
+            .unwrap();
+            m.captures.push(CapturePart {
+                name,
+                from: "emulator-5554.pcap".into(),
+                size: 2,
+                added: now,
+            });
+        }
+        f.store.save_manifest(&m).unwrap();
+        f.store.set_notes(&id, "Checked.").unwrap();
+        let notes = f.store.annotations();
+        for n in 0..MAX_BUNDLE_ANNOTATIONS {
+            notes.save(&format!("{n:064x}"), &renamed("check")).unwrap();
+        }
+        let p = export_preview(&f.store, &id, &f.paths.avd_home).unwrap();
+        let parts = MAX_TRAFFIC_PARTS + MAX_CAPTURE_PARTS;
+        let room = MAX_IMPORT_ENTRIES - parts - 5;
+        assert_eq!(p.annotation_apps.len(), room);
+        assert_eq!(p.annotation_apps_left_out, MAX_BUNDLE_ANNOTATIONS - room);
+        let mut opts = ExportOptions {
+            traffic: m.traffic.iter().map(|t| t.name.clone()).collect(),
+            captures: m.captures.iter().map(|c| c.name.clone()).collect(),
+            notes: true,
+            secret_rules: true,
+            secret_suppressions: true,
+            annotations: p.annotation_apps.iter().map(|a| a.sha256.clone()).collect(),
+        };
+        let dest = f.path("full.aemuworkspace");
+        export_workspace(&f.store, &id, &opts, &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        assert_eq!(r.skipped_entries, 0);
+        // One more app than there is room for: refused, nothing written.
+        let extra = (0..MAX_BUNDLE_ANNOTATIONS)
+            .map(|n| format!("{n:064x}"))
+            .find(|sha| !opts.annotations.contains(sha))
+            .unwrap();
+        opts.annotations.push(extra);
+        let dest = f.path("over.aemuworkspace");
+        assert!(matches!(
+            export_workspace(&f.store, &id, &opts, &dest, &|_, _| {}),
+            Err(WorkspaceError::Refused(_))
+        ));
+        assert!(!dest.exists());
     }
 
     /// A damaged notes entry is left out and counted; the rest imports.
@@ -1643,7 +1725,7 @@ mod tests {
             notes: true,
             secret_rules: true,
             secret_suppressions: false,
-            include_annotations: false,
+            annotations: vec![],
         };
         export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
         let r = f.import(&dest).unwrap();

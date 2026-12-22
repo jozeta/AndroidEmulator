@@ -1628,7 +1628,15 @@ fn change_notes<T>(
     f: impl FnOnce(&mut Annotations) -> Result<T, AnnotationError>,
 ) -> Result<(T, Arc<Annotations>), UserError> {
     let sha = base_sha(s)?;
-    let (answer, notes) = store.change(&sha, f).map_err(|e| notes_error(&e))?;
+    // The notes name their app, so an export can list it.
+    let app = crate::annotations::app_label(s.title());
+    let (answer, notes) = store
+        .change(&sha, |a| {
+            let answer = f(a)?;
+            a.app = app;
+            Ok(answer)
+        })
+        .map_err(|e| notes_error(&e))?;
     let notes = Arc::new(notes);
     *lock(&s.code.notes) = Some(NotesCache {
         stamp: notes_stamp(store, &sha)?,

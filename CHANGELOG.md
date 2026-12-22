@@ -16,9 +16,12 @@ All notable changes to AndroidEmulator are listed here, newest first.
   many were added, left out at the 10 000 cap, skipped, or name classes not in the app. Notes are
   kept on this computer per exact build (the SHA-256 of base.apk), so a new build starts with
   none. Very large code says where renames stop. **Copy all** on the Strings and Xrefs tabs copies
-  up to 2 000 rows as shown. The workspace export has a tick, off by default, "Include workbench
-  notes for N apps"; an import restores them, and when this computer already has different notes
-  for an app it keeps yours and offers **Replace with the imported notes**.
+  up to 2 000 rows as shown. The workspace export lists each app with workbench notes as its own
+  check box, none ticked (the notes are kept per app on this computer, not per workspace), says how
+  many are included and warns only about the ticked apps' notes that look like secrets; apps that
+  wouldn't fit under the import's 128-entry limit are counted, not offered. An import restores
+  them, and when this computer already has different notes for an app it keeps yours and offers
+  **Replace with the imported notes**.
 - **MASVS tags, Not an issue and the assessment report.** Findings, App analysis notes and TLS
   rejections show each item's MASVS category and MASTG test ids. With a workspace open on the
   device, each finding's endpoint, note and rejected host has **Not an issue…**, which asks for a

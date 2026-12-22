@@ -502,6 +502,11 @@ impl Session {
             .map_or("", |a| a.label.as_str())
     }
 
+    /// The session's title (package and version, or the file's name).
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
     pub(crate) fn opened(&self) -> super::WorkbenchUpdate {
         super::WorkbenchUpdate::Opened {
             title: self.title.clone(),

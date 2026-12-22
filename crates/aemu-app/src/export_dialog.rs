@@ -7,10 +7,11 @@
 //! formatted here. The export runs in the core; the dialog only shows its
 //! progress, and may be closed at any time (later progress is ignored).
 //!
-//! M7 F13: the workbench notes (renames, comments, bookmarks) have their
-//! own tick, off by default; the import report says which were restored
-//! and offers to replace the ones this computer already had, which an
-//! import never does by itself.
+//! M7 F13: the workbench notes (renames, comments, bookmarks) are kept per
+//! app on this computer, not per workspace, so the dialog lists each app
+//! with notes as its own check box, none ticked (fix round 1 ruling); the
+//! import report says which were restored and offers to replace the ones
+//! this computer already had, which an import never does by itself.
 
 use crate::app::Action;
 use crate::model::format_bytes;
@@ -18,8 +19,8 @@ use crate::theme;
 use crate::widgets::{muted, primary_button};
 use crate::workspaces::plain;
 use aemu_core::{
-    BUNDLE_EXT, Command, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview, ImportReport,
-    MAX_NOTES_BYTES, MAX_WORKSPACE_NAME, UserError, WorkspaceCommand,
+    AnnotationApp, BUNDLE_EXT, Command, EXPORT_PREVIEW_FAILED, ExportOptions, ExportPreview,
+    ImportReport, MAX_NOTES_BYTES, MAX_WORKSPACE_NAME, UserError, WorkspaceCommand,
 };
 use egui::{Checkbox, RichText, ScrollArea, Ui};
 use std::path::{Path, PathBuf};
@@ -52,11 +53,16 @@ pub const SUPPRESSIONS_DROPPED: &str = "The items marked Not an issue (assessmen
      be read and were left out; the rest of the workspace was imported.";
 pub const CLOSE_GOES_ON: &str =
     "The export goes on if you close this; a message says when it is saved.";
-/// Under the workbench notes' tick: what they are kept by.
-pub const ANNOTATIONS_PER_BUILD: &str = "Your workbench renames, comments and bookmarks, kept \
-     per build of each app. They are restored only for that exact build.";
-/// Why the workbench notes' tick is off.
+/// Above the workbench notes' list: whose notes they are.
+pub const ANNOTATIONS_PER_APP: &str = "Workbench renames, comments and bookmarks are kept per app \
+     on this computer, not per workspace. Tick only the apps whose notes the receiver should \
+     have; none are included unless ticked.";
+/// Under the list: what the notes are kept by.
+pub const ANNOTATIONS_PER_BUILD: &str = "They are restored only for that exact build of each app.";
+/// Said when no app has workbench notes.
 pub const NO_ANNOTATIONS: &str = "There are no workbench notes on this computer.";
+/// Characters of an app's label shown.
+const APP_CHARS: usize = 120;
 /// The import report's button that replaces this computer's notes.
 pub const REPLACE_NOTES: &str = "Replace with the imported notes";
 /// Said once Replace was clicked.
@@ -115,23 +121,49 @@ fn apps(n: usize) -> String {
     }
 }
 
-/// "Include workbench notes for 3 apps".
-pub fn annotations_label(n: usize) -> String {
-    format!("Include workbench notes for {}", apps(n))
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// The apps whose notes the bundle's cap leaves out (the least recently
-/// changed).
-pub fn annotations_left_out(n: usize) -> String {
+/// One app's check box: its label (or "Unknown app"), the start of its
+/// SHA-256, and its counts. Plain.
+pub fn app_line(a: &AnnotationApp) -> String {
+    let name = plain(a.app.trim(), APP_CHARS);
+    let name = if name.trim().is_empty() {
+        "Unknown app".to_owned()
+    } else {
+        name
+    };
+    let sha: String = plain(&a.sha256, 64).chars().take(12).collect();
     format!(
-        "{} with older notes {} left out: an export holds the notes of at most {} apps.",
-        apps(n),
-        if n == 1 { "is" } else { "are" },
-        aemu_core::MAX_BUNDLE_ANNOTATIONS
+        "{name} · {sha} · {} · {} · {}",
+        count(a.renames, "rename", "renames"),
+        count(a.comments, "comment", "comments"),
+        count(a.bookmarks, "bookmark", "bookmarks")
     )
 }
 
-/// The notes that look like secrets, said while the tick is on.
+/// How many apps' notes the export includes.
+pub fn annotations_chosen(n: usize) -> String {
+    match n {
+        0 => "No workbench notes are included.".into(),
+        n => format!("Workbench notes of {} are included.", apps(n)),
+    }
+}
+
+/// The apps not offered (the least recently changed): past the bundle's
+/// notes cap or the import's entry cap.
+pub fn annotations_left_out(n: usize) -> String {
+    format!(
+        "{} with older notes {} not listed: an export holds at most {} entries, so it can't \
+         take them with every part of this workspace.",
+        apps(n),
+        if n == 1 { "is" } else { "are" },
+        aemu_core::MAX_IMPORT_ENTRIES
+    )
+}
+
+/// The ticked apps' notes that look like secrets.
 pub fn annotations_secret(n: usize) -> String {
     match n {
         1 => "1 of these notes looks like it holds a secret.".into(),
@@ -141,12 +173,9 @@ pub fn annotations_secret(n: usize) -> String {
 
 /// The import report's line for notes this computer already had.
 pub fn kept_notes_line(n: usize) -> String {
-    let (whose, differ) = match n {
-        1 => ("1 app".to_owned(), "differ"),
-        n => (format!("{n} apps"), "differ"),
-    };
     format!(
-        "This computer already had workbench notes for {whose} that {differ} from the imported ones; yours were kept."
+        "This computer already had workbench notes for {} that differ from the imported ones; yours were kept.",
+        apps(n)
     )
 }
 
@@ -228,7 +257,7 @@ impl ExportDialog {
             notes: true,
             secret_rules: false,
             secret_suppressions: false,
-            include_annotations: false,
+            annotations: Vec::new(),
         };
         self.preview = Some(preview);
         self.error = None;
@@ -558,29 +587,43 @@ impl ExportDialog {
                 secret_suppressions_label(p.secret_suppressions),
             );
         }
-        // The workbench notes (M7 D13.1): their own tick, off by default.
+        // The workbench notes (M7 D13.1, fix round 1): one box per app,
+        // none ticked; the warning counts only the apps ticked.
         ui.add_space(6.0);
-        let any = p.annotation_apps > 0;
-        if !any {
-            self.options.include_annotations = false;
-        }
-        ui.add_enabled(
-            any,
-            Checkbox::new(
-                &mut self.options.include_annotations,
-                annotations_label(p.annotation_apps),
-            ),
-        );
-        if any {
-            muted(ui, ANNOTATIONS_PER_BUILD);
-        } else {
+        ui.label(RichText::new("Workbench notes").strong());
+        if p.annotation_apps.is_empty() {
             muted(ui, NO_ANNOTATIONS);
+        } else {
+            muted(ui, ANNOTATIONS_PER_APP);
+            for a in &p.annotation_apps {
+                let mut on = self.options.annotations.contains(&a.sha256);
+                if ui.checkbox(&mut on, app_line(a)).changed() {
+                    let ticked = std::mem::take(&mut self.options.annotations);
+                    self.options.annotations = p
+                        .annotation_apps
+                        .iter()
+                        .map(|x| &x.sha256)
+                        .filter(|sha| {
+                            (*sha == &a.sha256 && on) || (*sha != &a.sha256 && ticked.contains(sha))
+                        })
+                        .cloned()
+                        .collect();
+                }
+            }
+            muted(ui, ANNOTATIONS_PER_BUILD);
+            muted(ui, annotations_chosen(self.options.annotations.len()));
         }
         if p.annotation_apps_left_out > 0 {
             muted(ui, annotations_left_out(p.annotation_apps_left_out));
         }
-        if p.annotation_secret_looking > 0 {
-            let line = annotations_secret(p.annotation_secret_looking);
+        let secret: usize = p
+            .annotation_apps
+            .iter()
+            .filter(|a| self.options.annotations.contains(&a.sha256))
+            .map(|a| a.secret_looking)
+            .sum();
+        if secret > 0 {
+            let line = annotations_secret(secret);
             ui.add(egui::Label::new(RichText::new(line).color(warn)).wrap());
         }
     }
@@ -789,9 +832,8 @@ mod tests {
             snapshot: Some(("clean".into(), 2 * 1024 * 1024 * 1024)),
             over_import_caps: vec![],
             secret_pause_condition: false,
-            annotation_apps: 0,
+            annotation_apps: vec![],
             annotation_apps_left_out: 0,
-            annotation_secret_looking: 0,
         }
     }
 
@@ -956,9 +998,10 @@ mod tests {
         // Nothing secret: no box at all (the notes' and the workbench
         // notes' own ticks aside).
         let t = drawn(&mut dialog(preview()));
-        assert!(!t.iter().any(|s| s.starts_with("Include ")
-            && s != INCLUDE_NOTES
-            && *s != annotations_label(0)));
+        assert!(
+            !t.iter()
+                .any(|s| s.starts_with("Include ") && s != INCLUDE_NOTES)
+        );
         assert!(!has(&t, PAUSE_LEFT_OUT));
     }
 
@@ -1058,7 +1101,7 @@ mod tests {
                 notes: true,
                 secret_rules: false,
                 secret_suppressions: false,
-                include_annotations: false,
+                annotations: vec![],
             }
         );
         // Started once: a second start sends nothing.
@@ -1166,41 +1209,78 @@ mod tests {
         }
     }
 
-    /// M7 T24 (D13.1): the workbench notes' tick is off by default, names
-    /// how many apps it adds, what the cap left out and the secret-looking
-    /// notes; with none, it is off with its reason.
+    fn note_app(sha: char, app: &str, secret: usize) -> AnnotationApp {
+        AnnotationApp {
+            sha256: sha.to_string().repeat(64),
+            app: app.into(),
+            renames: 3,
+            comments: 1,
+            bookmarks: 0,
+            secret_looking: secret,
+        }
+    }
+
+    /// M7 T24 (D13.1) with the fix round 1 ruling: the workbench notes are
+    /// listed app by app, none ticked; the count chosen is said, and the
+    /// secret-looking warning counts only the apps ticked.
     #[test]
-    fn annotations_tick_off_by_default_names_apps() {
+    fn annotations_listed_per_app_none_ticked_by_default() {
+        let (a, b) = (note_app('a', "com.bank 4.2", 0), note_app('b', "", 2));
         let p = ExportPreview {
-            annotation_apps: 3,
+            annotation_apps: vec![a.clone(), b.clone()],
             annotation_apps_left_out: 2,
-            annotation_secret_looking: 1,
             ..preview()
         };
-        let mut d = dialog(p.clone());
-        assert!(!d.options.include_annotations);
+        let mut d = dialog(p);
+        assert!(d.options.annotations.is_empty());
         let t = drawn(&mut d);
-        assert!(has(&t, &annotations_label(3)), "{t:?}");
-        assert_eq!(annotations_label(3), "Include workbench notes for 3 apps");
-        assert_eq!(annotations_label(1), "Include workbench notes for 1 app");
-        assert!(has(&t, ANNOTATIONS_PER_BUILD), "{t:?}");
-        assert!(has(&t, &annotations_left_out(2)), "{t:?}");
-        assert!(has(&t, &annotations_secret(1)), "{t:?}");
-        click_in(&mut d, &annotations_label(3));
-        assert!(d.options.include_annotations);
-        // The export carries the tick.
+        assert_eq!(
+            app_line(&a),
+            "com.bank 4.2 · aaaaaaaaaaaa · 3 renames · 1 comment · 0 bookmarks"
+        );
+        assert_eq!(
+            app_line(&b),
+            "Unknown app · bbbbbbbbbbbb · 3 renames · 1 comment · 0 bookmarks"
+        );
+        for want in [
+            app_line(&a),
+            app_line(&b),
+            annotations_chosen(0),
+            ANNOTATIONS_PER_APP.to_owned(),
+            ANNOTATIONS_PER_BUILD.to_owned(),
+            annotations_left_out(2),
+        ] {
+            assert!(has(&t, &want), "{want}: {t:?}");
+        }
+        assert!(!has(&t, &annotations_secret(2)), "nothing ticked: {t:?}");
+        click_in(&mut d, &app_line(&b));
+        assert_eq!(d.options.annotations, std::slice::from_ref(&b.sha256));
+        let t = drawn(&mut d);
+        assert!(has(&t, &annotations_chosen(1)), "{t:?}");
+        assert!(has(&t, &annotations_secret(2)), "{t:?}");
+        click_in(&mut d, &app_line(&a));
+        assert_eq!(
+            d.options.annotations,
+            [a.sha256.clone(), b.sha256.clone()],
+            "in the preview's order"
+        );
+        assert_eq!(
+            annotations_chosen(2),
+            "Workbench notes of 2 apps are included."
+        );
         let Some(Command::Workspace(WorkspaceCommand::Export { options, .. })) =
             d.start(PathBuf::from("/tmp/x.aemuworkspace"))
         else {
             panic!("an export");
         };
-        assert!(options.include_annotations);
-        // None to include: the tick is off and says why.
-        let mut d = dialog(preview());
-        let t = drawn(&mut d);
+        assert_eq!(options.annotations, [a.sha256, b.sha256]);
+        // None on this computer: said, and no box.
+        let t = drawn(&mut dialog(preview()));
         assert!(has(&t, NO_ANNOTATIONS), "{t:?}");
-        click_in(&mut d, &annotations_label(0));
-        assert!(!d.options.include_annotations);
+        assert!(!t.iter().any(|s| s.contains("bookmarks")), "{t:?}");
+        // An app's label is plain.
+        let hostile = note_app('c', "a\u{202e}b\nc", 0);
+        assert!(!app_line(&hostile).contains(['\u{202e}', '\n']));
     }
 
     /// The import report: notes restored are said; notes that differ from

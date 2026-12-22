@@ -2195,6 +2195,14 @@ async fn annotations_kept_per_apk_and_refused_off_the_app() {
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(files[0].starts_with("a-") && files[0].ends_with(".json") && files[0].len() == 71);
+    // The file names its app as the workbench's title does (fix round 1),
+    // so an export can list it.
+    let sha = &files[0][2..66];
+    let kept = crate::AnnotationStore::new(env.core.paths.annotations.clone())
+        .load(sha)
+        .unwrap();
+    assert!(!kept.app.is_empty(), "{:?}", kept.app);
+    assert!(!kept.app.chars().any(char::is_control));
     // A mapping over 32 MiB is refused.
     let big = env.dir.path().join("big.txt");
     std::fs::write(&big, vec![b'#'; aemu_apk::MAX_MAPPING_BYTES as usize + 1]).unwrap();

@@ -1319,7 +1319,7 @@ mod tests {
             notes: false,
             secret_rules: false,
             secret_suppressions: false,
-            include_annotations: false,
+            annotations: vec![],
         };
         super::super::bundle::export_workspace(
             &fx.core.workspaces,
