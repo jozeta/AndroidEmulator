@@ -23,6 +23,7 @@
 
 import Java from 'frida-java-bridge';
 import { hookWhenLoaded, sendEvent, sendReport } from '../trace/common.js';
+import { fileExistsSpec, hideFiles } from './files.js';
 import { answerProps, propsSpec } from './props.js';
 
 const ROOTBEER = 'com.scottyab.rootbeer.RootBeer';
@@ -123,6 +124,8 @@ const PROPS = {
 
 // SystemProperties.get (shared with the Emulator part, `props.js`).
 answerProps((key) => Object.prototype.hasOwnProperty.call(PROPS, key) ? PROPS[key] : undefined);
+// File.exists (shared with the Emulator part, `files.js`).
+hideFiles(isRootPath);
 
 const ENOENT = 2;
 // Most words of a command looked at.
@@ -297,7 +300,7 @@ Java.perform(() => {
   }
   hookWhenLoaded(ROOTBEER_CHECKS.map((m) => answer(ROOTBEER, m, false)).concat([
     answer('com.scottyab.rootbeer.RootBeerNative', 'checkForRoot', 0),
-    guarded('java.io.File', 'exists', (self) => isRootPath(self.getAbsolutePath()), () => false),
+    fileExistsSpec(),
     guarded('java.lang.Runtime', 'exec', (self, a) => isSuCommand(a[0]), refuseCommand),
     guarded('java.lang.ProcessBuilder', 'start', (self) => isSuCommand(self.command()), refuseCommand),
     guarded('android.app.ApplicationPackageManager', 'getPackageInfo',

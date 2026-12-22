@@ -12,7 +12,13 @@
 //   __system_property_get and __system_property_read_callback answer the
 //   QEMU properties as unset and the device's properties from the profile;
 // - libc access, stat, lstat, fstatat, open and fopen fail with ENOENT for
-//   the emulator's device files;
+//   the emulator's device files (their path is swapped for one that never
+//   exists, so nothing is opened), and File.exists answers false for them
+//   (shared with the Root part, `files.js`);
+// - the native hooks answer only the app's own code: a call from the
+//   platform's modules (/system, /vendor, /apex and the like, where the GL
+//   stack that draws the app reads the QEMU properties and opens
+//   /dev/goldfish_*) is left alone;
 // - TelephonyManager answers a neutral "Carrier" on MCC/MNC 001/01 (the ITU
 //   test network), a fixed test IMEI and the profile's numbers.
 //
@@ -34,7 +40,9 @@
 // and "Testing Reverse Engineering Tools Detection".
 
 import Java from 'frida-java-bridge';
-import { hookWhenLoaded, sendEvent, sendReport } from '../trace/common.js';
+import { hookWhenLoaded, sendReport } from '../trace/common.js';
+import { fileExistsSpec, hideFiles } from './files.js';
+import { attachNamed, fromPlatform, hit, hookReport } from './native.js';
 import { answerProps, propsSpec } from './props.js';
 
 const PROFILE = {
@@ -122,67 +130,38 @@ function isQemuFile (p) {
     (QEMU_FILES.indexOf(p) >= 0 || p.startsWith(QEMU_FILE_PREFIX) || QEMU_MALLOC_DEBUG.test(p));
 }
 
-const ENOENT = 2;
+// File.exists (shared with the Root part, `files.js`): the app's Java
+// checks of the same files.
+hideFiles(isQemuFile);
+
 // Longest property value (PROP_VALUE_MAX), with its NUL.
 const PROP_VALUE_MAX = 92;
 
-function hit (what) {
-  sendEvent({ kind: 'hit', what: what });
-}
+const report = hookReport();
+const placed = report.placed;
+const notPlaced = report.notPlaced;
 
-const placed = [];
-const notPlaced = [];
-
-let libc = null;
-try {
-  libc = Process.getModuleByName('libc.so');
-} catch (e) {
-  libc = null;
-}
-
-function libcExport (name) {
-  try {
-    return (libc === null) ? null : libc.findExportByName(name);
-  } catch (e) {
-    return null;
-  }
-}
-
-// Attaches `callbacks` to libc's `name` as `id`, in its own try; records it
-// as placed or not.
-function attachNamed (id, name, callbacks) {
-  try {
-    const address = libcExport(name);
-    if (address === null) {
-      notPlaced.push(id);
-      return;
-    }
-    Interceptor.attach(address, callbacks);
-    placed.push(id);
-  } catch (e) {
-    notPlaced.push(id);
-  }
-}
+// What a hidden file's path is swapped for: a name that never exists, so
+// the real call fails with ENOENT itself and opens nothing.
+const NO_FILE = Memory.allocUtf8String('/proc/self/fd/-1');
 
 // libc's file checks of `name` (path argument `index`) fail with ENOENT
-// for the emulator's files: `failure` is what it returns then (-1, or
-// NULL for fopen).
-function fileHook (name, index, failure) {
+// for the emulator's files when the app's own code asks: the path is
+// swapped for NO_FILE before the call, so nothing is opened (no
+// descriptor or FILE* to leak). The platform's calls (the GL stack opens
+// /dev/goldfish_* to draw) are left alone.
+function fileHook (name, index) {
   const id = 'libc.' + name;
-  attachNamed(id, name, {
+  attachNamed(report, id, name, {
     onEnter (args) {
-      this.hide = false;
       try {
-        this.hide = !args[index].isNull() && isQemuFile(args[index].readCString());
+        if (!args[index].isNull() && isQemuFile(args[index].readCString()) &&
+            !fromPlatform(this.returnAddress)) {
+          args[index] = NO_FILE;
+          hit(id);
+        }
       } catch (e) {
-        this.hide = false;
-      }
-    },
-    onLeave (retval) {
-      if (this.hide) {
-        retval.replace(ptr(failure));
-        this.errno = ENOENT;
-        hit(id);
+        // Left as it was.
       }
     }
   });
@@ -199,11 +178,11 @@ function writeProp (buf, value) {
 // __system_property_get(name, value): the answered keys are written into
 // `value` and their length returned (0 for unset).
 function hookPropertyGet () {
-  attachNamed('libc.__system_property_get', '__system_property_get', {
+  attachNamed(report, 'libc.__system_property_get', '__system_property_get', {
     onEnter (args) {
       this.answer = undefined;
       try {
-        if (!args[0].isNull() && !args[1].isNull()) {
+        if (!args[0].isNull() && !args[1].isNull() && !fromPlatform(this.returnAddress)) {
           this.answer = emulatorProp(args[0].readCString());
           this.value = args[1];
         }
@@ -281,11 +260,11 @@ function hookPropertyReadCallback () {
     }
     original(cookie, name, out, serial);
   }, 'void', ['pointer', 'pointer', 'pointer', 'uint32']);
-  attachNamed('libc.__system_property_read_callback', '__system_property_read_callback', {
+  attachNamed(report, 'libc.__system_property_read_callback', '__system_property_read_callback', {
     onEnter (args) {
       this.swapped = false;
       try {
-        if (args[1].isNull()) {
+        if (args[1].isNull() || fromPlatform(this.returnAddress)) {
           return;
         }
         const original = originalCallback(args[1]);
@@ -310,10 +289,10 @@ function hookPropertyReadCallback () {
 }
 
 try {
-  for (const [name, index, failure] of [
-    ['access', 0, -1], ['stat', 0, -1], ['lstat', 0, -1], ['fstatat', 1, -1], ['open', 0, -1], ['fopen', 0, 0]
+  for (const [name, index] of [
+    ['access', 0], ['stat', 0], ['lstat', 0], ['fstatat', 1], ['open', 0], ['fopen', 0]
   ]) {
-    fileHook(name, index, failure);
+    fileHook(name, index);
   }
 } catch (e) {
   // Each hook reports itself; nothing more to do.
@@ -362,6 +341,7 @@ Java.perform(() => {
   }
   hookWhenLoaded([
     propsSpec(),
+    fileExistsSpec(),
     telephony('getNetworkOperatorName', OPERATOR),
     telephony('getSimOperatorName', OPERATOR),
     telephony('getNetworkOperator', MCC + MNC),

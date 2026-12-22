@@ -828,6 +828,19 @@ git commit -m "Add the Device tab: location, routes, phone, fingerprint, battery
        description, and HOST (`abfarm-release-rbe-64-00043`) is in the form of Google's build hosts,
        not read from the image (live check: compare with a real Pixel 8's `ro.build.host`).
     3. Test IMEI `350000112345679` (TAC `35000011`, serial `234567`, Luhn check digit 9).
+  - **Live checks the owner must do (Task 8):**
+    1. Emulator part and drawing: on a Research device, run "Bypass emulator detection" on an app
+       with a GL or Compose UI, and check that it still draws (no black window, no crash, no EGL
+       errors in Logcat). Then check that a native `__system_property_get("ro.kernel.qemu")` and a
+       `stat("/dev/qemu_pipe")` from the app's own library are hidden. Platform callers (`/system`,
+       `/vendor`, `/apex` and the like) are left alone on purpose.
+    2. Frida-detection part and `/proc` reads: with "Bypass Frida detection" on, the app's own
+       `open`/`fopen` of `/proc/self/maps`, `smaps` and `status` must still succeed (no EACCES), and
+       read without Frida's lines (in smaps, without Frida's whole mappings) and with `TracerPid: 0`.
+       Confirm the `dup2` over the app's descriptor works under SELinux on Android 14 to 16 images.
+    3. Start time and smoothness with all five parts on (every `open` and property read goes
+       through a JS hook), and `strstr` through cfabric on arm64.
+    4. HOST against a real Pixel 8's `ro.build.host`.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

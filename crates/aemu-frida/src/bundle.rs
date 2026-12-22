@@ -121,6 +121,10 @@ const ANTIFRIDA: JsAsset = js!("bypass/antifrida.js");
 const EMULATOR: JsAsset = js!("bypass/emulator.js");
 /// The SystemProperties.get hook the Root and Emulator parts share.
 const PROPS: JsAsset = js!("bypass/props.js");
+/// The File.exists hook the Root and Emulator parts share.
+const FILES: JsAsset = js!("bypass/files.js");
+/// The native hook helpers the Frida-detection and Emulator parts share.
+const NATIVE: JsAsset = js!("bypass/native.js");
 
 /// A note the Emulator part always shows (D2.3).
 pub const NOTE_ATTESTATION: &str =
@@ -206,8 +210,10 @@ impl BypassPart {
     /// The shared modules the part imports itself (packed once each).
     fn shared(self) -> &'static [JsAsset] {
         match self {
-            BypassPart::Root | BypassPart::Emulator => &[PROPS],
-            BypassPart::Unpin | BypassPart::Screenshots | BypassPart::AntiFrida => &[],
+            BypassPart::Root => &[PROPS, FILES],
+            BypassPart::Emulator => &[PROPS, FILES, NATIVE],
+            BypassPart::AntiFrida => &[NATIVE],
+            BypassPart::Unpin | BypassPart::Screenshots => &[],
         }
     }
 

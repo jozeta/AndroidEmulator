@@ -485,17 +485,32 @@ fn bypass_bundle_imports_resolve() {
             "{p:?}"
         );
     }
-    // The shared props hook rides along exactly with Root or Emulator.
+    // The shared modules ride along once each, exactly with the parts
+    // that import them: props.js and files.js with Root or Emulator,
+    // native.js with Frida detection or Emulator.
     for parts in part_choices() {
         let assets = check_package(&bypass_bundle(&parts), "/bypass/main.js");
-        assert_eq!(
-            assets
-                .iter()
-                .filter(|a| a.name == "/bypass/props.js")
-                .count(),
-            usize::from(parts.contains(&BypassPart::Root) || parts.contains(&BypassPart::Emulator)),
-            "{parts:?}"
-        );
+        let has = |p: BypassPart| parts.contains(&p);
+        for (path, want) in [
+            (
+                "/bypass/props.js",
+                has(BypassPart::Root) || has(BypassPart::Emulator),
+            ),
+            (
+                "/bypass/files.js",
+                has(BypassPart::Root) || has(BypassPart::Emulator),
+            ),
+            (
+                "/bypass/native.js",
+                has(BypassPart::AntiFrida) || has(BypassPart::Emulator),
+            ),
+        ] {
+            assert_eq!(
+                assets.iter().filter(|a| a.name == path).count(),
+                usize::from(want),
+                "{parts:?} {path}"
+            );
+        }
     }
 }
 
@@ -577,7 +592,14 @@ fn root_hooks_every_rootbeer_check_named_in_decision_7() {
     assert!(root.contains("ROOTBEER_CHECKS.map((m) => answer(ROOTBEER, m, false))"));
     assert!(root.contains("answer('com.scottyab.rootbeer.RootBeerNative', 'checkForRoot', 0)"));
     // File.exists for su, busybox and magisk names and /sbin/.magisk.
-    assert!(root.contains("'java.io.File', 'exists'"));
+    // File.exists goes through the hook shared with Emulator.
+    assert!(root.contains("import { fileExistsSpec, hideFiles } from './files.js';"));
+    assert!(root.contains("hideFiles(isRootPath);"));
+    assert!(root.contains("    fileExistsSpec(),\n"));
+    let files = strip_comments(&script("bypass/files.js"));
+    assert!(files.contains("cls: 'java.io.File',"));
+    assert!(files.contains("method: 'exists',"));
+    assert!(files.contains("hide = fileHidden(this.getAbsolutePath());"));
     for name in ["'su'", "'busybox'", "'magisk'", "'/sbin/.magisk'"] {
         assert!(root.contains(name), "root.js misses {name}");
     }
@@ -791,6 +813,8 @@ fn no_script_uses_register_class_or_eval() {
         "bypass/antifrida.js",
         "bypass/emulator.js",
         "bypass/props.js",
+        "bypass/files.js",
+        "bypass/native.js",
     ] {
         assert!(names.contains(&want), "{want} not checked: {names:?}");
     }
@@ -1682,15 +1706,16 @@ fn antifrida_filters_exact_words_and_sets_tracerpid_zero() {
     assert!(code.contains("kept = 'TracerPid:\\t0';"));
     // A line naming a word is dropped (a comm or Name: reads neutral).
     assert!(code.contains("} else if (!namesWord(line)) {"));
-    // open, __open_2, openat, __openat_2 and fopen are hooked; the path is
-    // swapped for the memfd's.
+    // open, __open_2, openat, __openat_2 and fopen are hooked (fopen's
+    // result is a FILE*).
     assert!(code.contains(
-        "[['open', 0], ['__open_2', 0], ['openat', 1], ['__openat_2', 1], ['fopen', 0]]"
+        "['open', 0, false], ['__open_2', 0, false], ['openat', 1, false], ['__openat_2', 1, false], ['fopen', 0, true]"
     ));
-    assert!(code.contains("'/proc/self/fd/' + fd"));
-    assert!(code.contains("args[index] = sub.path;"));
     // Our own reads pass through the hooks (no recursion).
-    assert!(code.contains("if (busy.has(tid) || pathPtr.isNull()) {"));
+    assert!(code.contains("if (busy.has(tid) || fd < 0) {"));
+    assert!(
+        code.contains("if (NEEDED.indexOf(null) >= 0 || busy.has(Process.getCurrentThreadId())) {")
+    );
     // Reads are capped.
     assert!(code.contains("const MAX_PROC_BYTES = 16 * 1024 * 1024;"));
     // pthread_getname_np answers a neutral name; threads are never renamed.
@@ -1699,7 +1724,7 @@ fn antifrida_filters_exact_words_and_sets_tracerpid_zero() {
     assert!(!code.contains("prctl"));
     // The report names its part.
     assert!(code.contains(
-        "sendReport({ kind: 'hooks', part: 'antifrida', hooked: placed, missing: notPlaced });"
+        "sendReport({ kind: 'hooks', part: 'antifrida', hooked: report.placed, missing: report.notPlaced });"
     ));
 }
 
@@ -1840,11 +1865,12 @@ fn qemu_paths_enoent_list() {
         assert!(code.contains(path), "{path}");
     }
     assert!(code.contains(
-        "['access', 0, -1], ['stat', 0, -1], ['lstat', 0, -1], ['fstatat', 1, -1], ['open', 0, -1], ['fopen', 0, 0]"
+        "['access', 0], ['stat', 0], ['lstat', 0], ['fstatat', 1], ['open', 0], ['fopen', 0]"
     ));
-    assert!(code.contains("const ENOENT = 2;"));
-    assert!(code.contains("this.errno = ENOENT;"));
-    assert!(code.contains("!args[index].isNull() && isQemuFile(args[index].readCString())"));
+    assert!(code.contains("!args[index].isNull() && isQemuFile(args[index].readCString()) &&"));
+    // Java's File.exists hides them too (shared with Root).
+    assert!(code.contains("hideFiles(isQemuFile);"));
+    assert!(code.contains("    fileExistsSpec(),\n"));
 }
 
 #[test]
@@ -1886,24 +1912,26 @@ fn js_function<'a>(src: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn each_hook_in_own_try_reports_hooked_or_missing() {
+    // Every native hook goes through one shared helper, which places it in
+    // its own try and records it as placed or not.
+    let native = strip_comments(NATIVE.source);
+    assert_eq!(native.matches("Interceptor.attach(").count(), 1);
+    let helper = js_function(&native, "attachNamed");
+    assert!(helper.contains("Interceptor.attach(address, callbacks);"));
+    assert!(helper.contains("try {"));
+    assert!(helper.contains("placed.push(id);"));
+    assert!(helper.contains("} catch (e) {\n    notPlaced.push(id);"));
+    // Hits name the hook only.
+    assert!(native.contains("sendEvent({ kind: 'hit', what: what });"));
     for (part, asset) in [("antifrida", ANTIFRIDA), ("emulator", EMULATOR)] {
         let code = strip_comments(asset.source);
-        // Every native hook goes through one helper, which places it in its
-        // own try and records it as placed or not.
-        assert_eq!(code.matches("Interceptor.attach(").count(), 1, "{part}");
-        let helper = js_function(&code, "attachNamed");
-        assert!(helper.contains("Interceptor.attach(address, callbacks);"));
-        assert!(helper.contains("try {"), "{part}");
-        assert!(helper.contains("placed.push(id);"), "{part}");
-        assert!(
-            helper.contains("} catch (e) {\n    notPlaced.push(id);"),
-            "{part}"
-        );
+        assert_eq!(code.matches("Interceptor.attach(").count(), 0, "{part}");
+        assert!(code.contains("const report = hookReport();"), "{part}");
+        // Every native hook of the part is placed through the helper.
+        assert!(code.matches("attachNamed(report, ").count() >= 3, "{part}");
         // One report for the part.
         assert_eq!(code.matches("sendReport(").count(), 1, "{part}");
         assert!(code.contains(&format!("part: '{part}'")), "{part}");
-        // Hits name the hook only.
-        assert!(code.contains("sendEvent({ kind: 'hit', what: what });"));
         assert!(!code.contains("host:"), "{part} sends a host");
     }
     // The emulator's Java hooks are retried and report as Root's do; each
@@ -1937,8 +1965,8 @@ fn each_hook_in_own_try_reports_hooked_or_missing() {
 fn strstr_hook_via_cmodule_or_missing_with_note() {
     let code = strip_comments(ANTIFRIDA.source);
     assert!(code.contains("new CModule(STRING_HOOK)"));
-    assert!(code.contains("attachNamed('libc.strstr', 'strstr', cm)"));
-    assert!(code.contains("attachNamed('libc.strcasestr', 'strcasestr', cm)"));
+    assert!(code.contains("attachNamed(report, 'libc.strstr', 'strstr', cm)"));
+    assert!(code.contains("attachNamed(report, 'libc.strcasestr', 'strcasestr', cm)"));
     // The C side: the needle (argument 1) checked within a cap, NULL
     // returned for a word.
     assert!(code.contains("gum_invocation_context_get_nth_argument (ic, 1)"));
@@ -1965,6 +1993,8 @@ fn no_codeshare_or_gpl_text_header_cites_mastg_only() {
         ("antifrida.js", ANTIFRIDA.source),
         ("emulator.js", EMULATOR.source),
         ("props.js", PROPS.source),
+        ("files.js", FILES.source),
+        ("native.js", NATIVE.source),
     ] {
         let low = src.to_lowercase();
         for banned in [
@@ -2023,4 +2053,111 @@ fn notes_say_what_the_spec_says() {
     assert!(NOTE_DEFAULT_PORT.contains("27042"));
     assert!(NOTE_DEFAULT_PORT.contains("off by default"));
     assert!(NOTE_DEFAULT_PORT.contains("random port"));
+}
+
+// Task 8 fix round 1.
+
+#[test]
+fn emulator_native_hooks_leave_platform_callers_alone() {
+    // Review #1: the GL stack that draws the app reads the QEMU properties
+    // and opens /dev/goldfish_*; only the app's own code gets answers.
+    let code = strip_comments(EMULATOR.source);
+    for hook in [
+        "attachNamed(report, id, name, {",
+        "attachNamed(report, 'libc.__system_property_get', '__system_property_get', {",
+        "attachNamed(report, 'libc.__system_property_read_callback', '__system_property_read_callback', {",
+    ] {
+        assert!(code.contains(hook), "{hook}");
+    }
+    assert_eq!(code.matches("fromPlatform(this.returnAddress)").count(), 3);
+    assert_eq!(code.matches("attachNamed(report, ").count(), 3);
+    let native = strip_comments(NATIVE.source);
+    assert!(native.contains(
+        "const PLATFORM_DIRS = ['/system/', '/system_ext/', '/vendor/', '/apex/', '/product/', '/odm/'];"
+    ));
+    // Modules loaded later (the GL stack) are seen; any doubt leaves the
+    // call alone.
+    assert!(native.contains("Process.attachModuleObserver({"));
+    let from = js_function(&native, "fromPlatform");
+    assert!(from.contains("map.update();"));
+    assert!(from.contains("return map.has(address);"));
+    assert!(from.contains("} catch (e) {\n    return true;"));
+}
+
+#[test]
+fn emulator_file_checks_swap_the_path_and_open_nothing() {
+    // Review #2: the real call must fail by itself, so no fd or FILE* is
+    // opened and then thrown away.
+    let code = strip_comments(EMULATOR.source);
+    let hook = js_function(&code, "fileHook");
+    assert!(hook.contains("args[index] = NO_FILE;"));
+    assert!(!hook.contains("onLeave"), "{hook}");
+    assert!(!hook.contains("retval"), "{hook}");
+    assert!(code.contains("const NO_FILE = Memory.allocUtf8String('/proc/self/fd/-1');"));
+}
+
+#[test]
+fn antifrida_places_copy_over_the_opened_fd_never_by_path() {
+    // Review #3: no open of the memfd by path (SELinux gives appdomain no
+    // `open` on its tmpfs files); the app's own descriptor gets the copy.
+    let code = strip_comments(ANTIFRIDA.source);
+    assert!(!code.contains("'/proc/self/fd/' +"));
+    assert!(!code.contains("args[index] ="));
+    let sub = js_function(&code, "substitute");
+    assert!(sub.contains("if (!result.changed) {\n      return false;"));
+    assert!(sub.contains("Number(libcLseek(copy, 0, SEEK_SET)) !== 0"));
+    assert!(sub.contains("const fdFlags = libcFcntl(fd, F_GETFD, 0);"));
+    assert!(sub.contains("libcDup2(copy, fd) !== fd"));
+    assert!(sub.contains("libcFcntl(fd, F_SETFD, fdFlags);"));
+    // The copy's own descriptor always goes.
+    assert!(sub.contains("if (copy >= 0) {\n      libcClose(copy);"));
+    // fopen's FILE* is reached through its descriptor.
+    assert!(code.contains("fd = retval.isNull() ? -1 : libcFileno(retval);"));
+    // A hit only when something was hidden.
+    assert!(code.contains("if (substitute(this.target, fd)) {\n          hit(id);"));
+}
+
+#[test]
+fn smaps_drops_a_named_mapping_with_all_its_lines() {
+    // Review #4: an smaps mapping is a header and its attribute lines.
+    let code = strip_comments(ANTIFRIDA.source);
+    assert!(code.contains("const SMAPS_HEADER = /^[0-9a-f]+-[0-9a-f]+ /;"));
+    let f = js_function(&code, "filtered");
+    assert!(f.contains(
+        "if (kind === 'smaps' && SMAPS_HEADER.test(line)) {\n      dropping = namesWord(line);"
+    ));
+    assert!(f.contains("if (kind === 'smaps' && dropping) {\n      kept = null;"));
+    assert!(f.contains("return { bytes: bytesOf(out.join('')), changed: changed };"));
+}
+
+#[test]
+fn shared_native_helpers_live_once() {
+    // Review #5: libc lookups, the hook placer and `hit` live in native.js.
+    for (name, src) in [
+        ("antifrida.js", ANTIFRIDA.source),
+        ("emulator.js", EMULATOR.source),
+    ] {
+        let code = strip_comments(src);
+        for own in [
+            "function attachNamed",
+            "function libcExport",
+            "function hit",
+            "Process.getModuleByName",
+            "findExportByName",
+        ] {
+            assert!(!code.contains(own), "{name} defines {own}");
+        }
+        assert!(code.contains("from './native.js';"), "{name}");
+    }
+    let native = strip_comments(NATIVE.source);
+    for f in [
+        "export function hit (",
+        "export function libcExport (",
+        "export function libcFunction (",
+        "export function hookReport (",
+        "export function attachNamed (",
+        "export function fromPlatform (",
+    ] {
+        assert!(native.contains(f), "{f}");
+    }
 }

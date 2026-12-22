@@ -4,9 +4,11 @@
 //
 // - open, __open_2, openat, __openat_2 and fopen of /proc/self/maps,
 //   /proc/self/smaps, /proc/self/status and /proc/self/task/*/status and
-//   comm (also by the app's own pid) open a filtered copy from a memfd
-//   instead: lines naming one of WORDS are left out, a `Name:` line or a
-//   comm naming one reads NEUTRAL_NAME, and TracerPid reads 0;
+//   comm (also by the app's own pid) run as they are; then, when the file
+//   names Frida, a filtered copy in a memfd is placed over the descriptor
+//   they opened (dup2): lines naming one of WORDS are left out (in smaps,
+//   with the rest of that mapping's lines), a `Name:` line or a comm
+//   naming one reads NEUTRAL_NAME, and TracerPid reads 0;
 // - strstr and strcasestr answer NULL for a needle naming one of WORDS,
 //   through a CModule so every other call stays native. Without CModule
 //   they report "String checks not covered" and the rest still applies;
@@ -20,13 +22,14 @@
 // Not done: the default-port probe (27042) needs nothing, since our server
 // is off by default and listens on a random port. Not covered: checks that
 // make system calls directly, read other /proc files, or scan memory for
-// Frida's code.
+// Frida's code; a readlink of the descriptor shows the memfd.
 //
 // Written for this app. References, read only and nothing copied: the
 // OWASP MASTG Android anti-reversing pages, "Testing Reverse Engineering
 // Tools Detection" and "Testing Emulator Detection".
 
-import { sendEvent, sendReport } from '../trace/common.js';
+import { sendReport } from '../trace/common.js';
+import { attachNamed, hit, hookReport, libcFunction } from './native.js';
 
 // What gives Frida (and our copies of its tools) away, matched without
 // case (all lower case here).
@@ -41,6 +44,9 @@ const MAX_PROC_BYTES = 16 * 1024 * 1024;
 const CHUNK = 64 * 1024;
 const O_RDONLY_CLOEXEC = 0x80000;
 const MFD_CLOEXEC = 1;
+const SEEK_SET = 0;
+const F_GETFD = 1;
+const F_SETFD = 2;
 // memfd_create's system call number where libc has no export (before
 // Android 11).
 const MEMFD_SYSCALL = { arm64: 279, x64: 319, ia32: 356, arm: 385 };
@@ -49,51 +55,8 @@ const PROC_FILE = new RegExp('^/proc/(?:self|' + Process.id + ')/(?:(maps|smaps|
 // Reads of these names are listed: /proc/self/maps, /proc/self/smaps,
 // /proc/self/status, /proc/self/task/*/status, /proc/self/task/*/comm.
 
-const placed = [];
-const notPlaced = [];
-
-function hit (what) {
-  sendEvent({ kind: 'hit', what: what });
-}
-
-// The function's address in libc, or null.
-let libc = null;
-try {
-  libc = Process.getModuleByName('libc.so');
-} catch (e) {
-  libc = null;
-}
-
-function libcExport (name) {
-  try {
-    return (libc === null) ? null : libc.findExportByName(name);
-  } catch (e) {
-    return null;
-  }
-}
-
-function fn (name, ret, args) {
-  const address = libcExport(name);
-  return (address === null) ? null : new NativeFunction(address, ret, args);
-}
-
-// Attaches `callbacks` (an object or a CModule) to libc's `name` as `id`,
-// in its own try; records it as placed or not.
-function attachNamed (id, name, callbacks) {
-  try {
-    const address = libcExport(name);
-    if (address === null) {
-      notPlaced.push(id);
-      return false;
-    }
-    Interceptor.attach(address, callbacks);
-    placed.push(id);
-    return true;
-  } catch (e) {
-    notPlaced.push(id);
-    return false;
-  }
-}
+const report = hookReport();
+const notPlaced = report.notPlaced;
 
 // Whether `text` names one of WORDS (without case).
 function namesWord (text) {
@@ -124,16 +87,29 @@ function bytesOf (text) {
   return out;
 }
 
-// The file as the app may see it: `kind` is maps, smaps, status or comm.
+// A mapping's first line in smaps (`<start>-<end> `); the lines after it
+// up to the next one are that mapping's.
+const SMAPS_HEADER = /^[0-9a-f]+-[0-9a-f]+ /;
+
+// The file as the app may see it (`kind` is maps, smaps, status or comm)
+// and whether anything changed.
 function filtered (bytes, kind) {
   const lines = latin1(bytes).split('\n');
   const out = [];
+  let changed = false;
+  // In smaps, a mapping naming a word goes with all its lines.
+  let dropping = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // The text after the last newline (usually none) has no newline.
     const last = i === lines.length - 1;
     let kept = null;
-    if (kind === 'status' && line.startsWith('TracerPid:')) {
+    if (kind === 'smaps' && SMAPS_HEADER.test(line)) {
+      dropping = namesWord(line);
+    }
+    if (kind === 'smaps' && dropping) {
+      kept = null;
+    } else if (kind === 'status' && line.startsWith('TracerPid:')) {
       kept = 'TracerPid:\t0';
     } else if (!namesWord(line)) {
       kept = line;
@@ -142,19 +118,26 @@ function filtered (bytes, kind) {
     } else if (kind === 'status' && line.startsWith('Name:')) {
       kept = 'Name:\t' + NEUTRAL_NAME;
     }
+    if (kept !== line) {
+      changed = true;
+    }
     if (kept !== null) {
       out.push(last ? kept : kept + '\n');
     }
   }
-  return bytesOf(out.join(''));
+  return { bytes: bytesOf(out.join('')), changed: changed };
 }
 
-const libcOpen = fn('open', 'int', ['pointer', 'int']);
-const libcRead = fn('read', 'int', ['int', 'pointer', 'size_t']);
-const libcWrite = fn('write', 'int', ['int', 'pointer', 'size_t']);
-const libcClose = fn('close', 'int', ['int']);
-const libcMemfd = fn('memfd_create', 'int', ['pointer', 'uint']);
-const libcSyscall = fn('syscall', 'long', ['long', 'pointer', 'uint']);
+const libcOpen = libcFunction('open', 'int', ['pointer', 'int']);
+const libcRead = libcFunction('read', 'int', ['int', 'pointer', 'size_t']);
+const libcWrite = libcFunction('write', 'int', ['int', 'pointer', 'size_t']);
+const libcClose = libcFunction('close', 'int', ['int']);
+const libcLseek = libcFunction('lseek', 'long', ['int', 'long', 'int']);
+const libcDup2 = libcFunction('dup2', 'int', ['int', 'int']);
+const libcFcntl = libcFunction('fcntl', 'int', ['int', 'int', 'int']);
+const libcFileno = libcFunction('fileno', 'int', ['pointer']);
+const libcMemfd = libcFunction('memfd_create', 'int', ['pointer', 'uint']);
+const libcSyscall = libcFunction('syscall', 'long', ['long', 'pointer', 'uint']);
 
 // Threads inside our own reads: their hooked calls pass through.
 const busy = new Set();
@@ -244,64 +227,101 @@ function procKind (path) {
   return (m[1] !== undefined) ? m[1] : m[2];
 }
 
-// For a hooked open of `pathPtr`: the filtered copy as a memfd and the
-// `/proc/self/fd/<n>` path that opens it, or null to let the call go on.
-function substitute (pathPtr) {
-  const tid = Process.getCurrentThreadId();
-  if (busy.has(tid) || pathPtr.isNull()) {
+const NEEDED = [libcOpen, libcRead, libcWrite, libcClose, libcLseek, libcDup2, libcFcntl, libcFileno];
+
+// For a hooked open of `pathPtr`: its /proc kind, or null to leave it.
+function procTarget (pathPtr) {
+  if (pathPtr.isNull()) {
     return null;
   }
+  const path = pathPtr.readCString();
+  const kind = (path === null) ? null : procKind(path);
+  return (kind === null) ? null : { path: path, kind: kind };
+}
+
+// After the app's own open of `target` gave `fd`: the filtered copy is put
+// in a memfd and placed over `fd` (dup2, keeping its close-on-exec flag),
+// so the app reads the copy through the descriptor it opened. Nothing is
+// opened by path, and nothing changes when nothing was filtered or any
+// step fails. True if the copy was placed.
+function substitute (target, fd) {
+  const tid = Process.getCurrentThreadId();
+  if (busy.has(tid) || fd < 0) {
+    return false;
+  }
   busy.add(tid);
+  let copy = -1;
   try {
-    const path = pathPtr.readCString();
-    const kind = (path === null) ? null : procKind(path);
-    if (kind === null) {
-      return null;
-    }
-    const bytes = readAll(path);
+    const bytes = readAll(target.path);
     if (bytes === null) {
-      return null;
+      return false;
     }
-    const fd = memfdOf(filtered(bytes, kind));
-    if (fd < 0) {
-      return null;
+    const result = filtered(bytes, target.kind);
+    if (!result.changed) {
+      return false;
     }
-    return { fd: fd, path: Memory.allocUtf8String('/proc/self/fd/' + fd) };
+    copy = memfdOf(result.bytes);
+    if (copy < 0 || Number(libcLseek(copy, 0, SEEK_SET)) !== 0) {
+      return false;
+    }
+    const fdFlags = libcFcntl(fd, F_GETFD, 0);
+    if (fdFlags < 0 || libcDup2(copy, fd) !== fd) {
+      return false;
+    }
+    libcFcntl(fd, F_SETFD, fdFlags);
+    return true;
   } catch (e) {
-    return null;
+    return false;
   } finally {
+    if (copy >= 0) {
+      libcClose(copy);
+    }
     busy.delete(tid);
   }
 }
 
-// The proc-read hook of `name`, whose path is argument `index`.
-function procHook (name, index) {
+// The proc-read hook of `name`, whose path is argument `index`; `file`
+// when it returns a FILE* (fopen).
+function procHook (name, index, file) {
   const id = 'libc.' + name;
-  attachNamed(id, name, {
+  attachNamed(report, id, name, {
     onEnter (args) {
-      this.sub = null;
-      if (libcOpen === null || libcRead === null || libcWrite === null || libcClose === null) {
+      this.target = null;
+      if (NEEDED.indexOf(null) >= 0 || busy.has(Process.getCurrentThreadId())) {
         return;
       }
-      const sub = substitute(args[index]);
-      if (sub !== null) {
-        this.sub = sub;
-        args[index] = sub.path;
+      try {
+        this.target = procTarget(args[index]);
+      } catch (e) {
+        this.target = null;
       }
     },
     onLeave (retval) {
-      if (this.sub !== null) {
-        // The call opened the copy anew; our own descriptor goes.
-        libcClose(this.sub.fd);
-        hit(id);
+      if (this.target === null) {
+        return;
+      }
+      try {
+        let fd = -1;
+        if (file) {
+          fd = retval.isNull() ? -1 : libcFileno(retval);
+        } else {
+          fd = retval.toInt32();
+        }
+        if (substitute(this.target, fd)) {
+          hit(id);
+        }
+      } catch (e) {
+        // Left as it was.
       }
     }
   });
 }
 
 try {
-  for (const [name, index] of [['open', 0], ['__open_2', 0], ['openat', 1], ['__openat_2', 1], ['fopen', 0]]) {
-    procHook(name, index);
+  for (const [name, index, file] of [
+    ['open', 0, false], ['__open_2', 0, false], ['openat', 1, false], ['__openat_2', 1, false], ['fopen', 0, true]
+  ]) {
+    procHook(name, index, file);
   }
 } catch (e) {
   // Each hook reports itself; nothing more to do.
@@ -370,7 +390,7 @@ function hookStrings () {
     notPlaced.push(STRING_CHECKS_NOTE);
     return;
   }
-  const placedAny = [attachNamed('libc.strstr', 'strstr', cm), attachNamed('libc.strcasestr', 'strcasestr', cm)];
+  const placedAny = [attachNamed(report, 'libc.strstr', 'strstr', cm), attachNamed(report, 'libc.strcasestr', 'strcasestr', cm)];
   if (placedAny.indexOf(true) < 0) {
     notPlaced.push(STRING_CHECKS_NOTE);
     return;
@@ -399,7 +419,7 @@ try {
 // pthread_getname_np(thread, buf, len): a name naming one of WORDS reads
 // NEUTRAL_NAME (cut to the buffer).
 try {
-  attachNamed('libc.pthread_getname_np', 'pthread_getname_np', {
+  attachNamed(report, 'libc.pthread_getname_np', 'pthread_getname_np', {
     onEnter (args) {
       this.buf = args[1];
       this.len = args[2].toInt32();
@@ -424,4 +444,4 @@ try {
   notPlaced.push('libc.pthread_getname_np');
 }
 
-sendReport({ kind: 'hooks', part: 'antifrida', hooked: placed, missing: notPlaced });
+sendReport({ kind: 'hooks', part: 'antifrida', hooked: report.placed, missing: report.notPlaced });
