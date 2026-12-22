@@ -1446,11 +1446,12 @@ impl Pump {
 
     /// The run ended: a handler that is still gathering (no `done` came)
     /// keeps what it has, Partial, and says so.
-    fn end_inspect(&mut self, core: &SharedCore, device: &str, run: RunId) {
+    fn end_inspect(&mut self, core: &SharedCore, device: &str, run: RunId, end: String) {
+        let started = self.seen_event;
         if let Some(update) = self
             .inspect
             .as_mut()
-            .and_then(|m| m.on_end(core, device, run))
+            .and_then(|m| m.on_end(core, device, run, started, end))
         {
             emit_update(core, device, run, RunUpdate::Inspect(update));
         }
@@ -1970,7 +1971,7 @@ pub(super) async fn run_task(
         if restart {
             restart_server(&core, &device);
         }
-        pump.end_inspect(&core, &device, run);
+        pump.end_inspect(&core, &device, run, outcome.text());
         finish(&core, &device, run, outcome.text()).await;
         end_dumps(&core, &device, run, &t, &pump).await;
         return;
@@ -1981,7 +1982,7 @@ pub(super) async fn run_task(
         drain_tail(&mut pump, &core, &device, run, &mut stream).await;
     }
     stream.kill().await;
-    pump.end_inspect(&core, &device, run);
+    pump.end_inspect(&core, &device, run, outcome.text());
     finish(&core, &device, run, outcome.text()).await;
     if matches!(outcome, Outcome::Hook(_)) {
         // The hook stopped the device side already; once more, late, in

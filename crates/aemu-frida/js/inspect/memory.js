@@ -4,9 +4,10 @@
 // of the process (Process.enumerateRanges('r--')), each range in its own
 // try, so an unmapped or faulting page ends that range, not the app.
 //
-// - Skipped: our own agent's ranges (cloaked by Frida, or a file whose path
-//   names frida), guard pages (no read right), device mappings under /dev/
-//   other than ashmem, and ranges over MAX_RANGE (counted).
+// - Skipped, each counted: our own agent's ranges (cloaked by Frida, its exact
+//   memfd names, or our own folder), ranges without a read right (guard
+//   pages), device mappings under /dev/ other than ashmem, and ranges over
+//   MAX_RANGE.
 // - Caps: MAX_TOTAL bytes scanned in all, MAX_HITS hits, LIMIT_MS for the
 //   whole run (the scan stops RESERVE_MS before it, so the hits are sent in
 //   time). Whatever a cap or a fault left out is counted in the summary.
@@ -20,8 +21,8 @@
 // unit as six: adb cuts a line at 4 KiB), PER_TICK every TICK_MS:
 //   { hits: [{ a: address hex, m: module | null, o: offset hex | null,
 //              p: protection, x: excerpt hex, at: hit's index in it, k: pattern }, ...] }
-//   { summary: { ranges, scanned, big, skipped, devices, failed, totalOver,
-//                timedOut, hitsOver, unsent, names } }
+//   { summary: { ranges, scanned, big, skipped (our agent's), noread, devices,
+//                failed, totalOver, timedOut, hitsOver, unsent, names } }
 // then `done`. Nothing is logged.
 
 import { payload, done } from './runtime.js';
@@ -109,29 +110,38 @@ function patternsOf (config) {
   return out;
 }
 
-// Whether `range` is our own agent's (Frida cloaks its memory; its files
-// name frida).
+// Our device folder: our own Frida files are under it, never the app's.
+const OUR_FOLDER = '/data/local/tmp/aemu-frida/';
+// The names Frida's injected agent has in memory (a memfd), exactly.
+const AGENT_NAMES = [
+  '/memfd:frida-agent-64.so',
+  '/memfd:frida-agent-64.so (deleted)',
+  '/memfd:frida-agent-32.so',
+  '/memfd:frida-agent-32.so (deleted)'
+];
+
+// Whether `range` is our own injected agent's: Frida cloaks its memory, and
+// otherwise only its exact memfd names or our own folder tell. An app's file
+// whose name merely contains "frida" or "guard" is searched.
 function isAgent (range) {
   try {
     if (typeof Cloak !== 'undefined' && Cloak.hasRangeContaining(range.base)) {
       return true;
     }
   } catch (e) {
-    // No cloak check: the file name still tells.
+    // No cloak check: the exact names still tell.
   }
   const path = (range.file && typeof range.file.path === 'string') ? range.file.path : '';
-  return path.indexOf('frida') !== -1;
+  return AGENT_NAMES.indexOf(path) !== -1 || path.indexOf(OUR_FOLDER) === 0;
 }
 
-// Whether `range` is a guard page (no read right; Android names its stack
-// guards so).
-function isGuard (range) {
+// Whether `range` can't be read (a guard page has no read right).
+function isUnreadable (range) {
   const p = (typeof range.protection === 'string') ? range.protection : '';
   if (p.charAt(0) !== 'r') {
     return true;
   }
-  const path = (range.file && typeof range.file.path === 'string') ? range.file.path : '';
-  return path.indexOf('guard') !== -1;
+  return false;
 }
 
 // Whether `range` maps a device (reading one can fault or stall it);
@@ -249,6 +259,7 @@ function search (config) {
     scanned: 0,
     big: 0,
     skipped: 0,
+    noread: 0,
     devices: 0,
     failed: 0,
     totalOver: 0,
@@ -281,8 +292,12 @@ function search (config) {
   };
   for (let i = 0; i < ranges.length; i++) {
     const r = ranges[i];
-    if (isAgent(r) || isGuard(r)) {
+    if (isAgent(r)) {
       summary.skipped++;
+      continue;
+    }
+    if (isUnreadable(r)) {
+      summary.noread++;
       continue;
     }
     if (isDevice(r)) {

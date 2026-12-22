@@ -10,8 +10,9 @@ All notable changes to AndroidEmulator are listed here, newest first.
   3 bytes is searched on the device; the regex runs on this computer only). Each search asks for
   consent naming the process and its pid, and runs in exactly that process once the device
   confirms it is still the same app process. Ranges over 512 MiB, more than 4 GiB, 1 000 hits and
-  60 s are the limits; what they left out is said as "Partial: …", and a search that runs past
-  60 s is stopped. Each hit shows its address, module and offset or "anonymous", the protection
+  60 s are the limits; what they or a skipped range (our own Frida agent's memory, ranges that
+  can't be read, device mappings) left out is said as "Partial: …", a search that runs past 60 s
+  is stopped, and one that couldn't attach says why. Each hit shows its address, module and offset or "anonymous", the protection
   and 64 bytes before and 192 after as hex and text; hits that look like secrets stay hidden
   until **Show secret text**, and **Copy hit** copies a row as shown. Hits are kept in memory only
   and go with the run, the window and the device's stop.

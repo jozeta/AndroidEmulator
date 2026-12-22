@@ -300,6 +300,14 @@ impl MemSearchView {
         if claimed.is_some_and(|c| c != run) || result.pid != w.pid || result.process != w.process {
             return;
         }
+        // A failed attach says why, never as an empty search.
+        if let Some(why) = &result.not_started {
+            w.phase = Phase::Failed(format!(
+                "The search didn't start: {}",
+                aemu_core::sanitize_line(why, false)
+            ));
+            return;
+        }
         let secret = result.hits.iter().map(hit_is_secret).collect();
         w.phase = Phase::Done(Box::new(Shown { result, secret }));
         w.page = 0;
@@ -682,6 +690,7 @@ mod tests {
             scanned: 3 << 20,
             partial: vec!["Partial: 2 ranges over 512 MiB weren't searched.".into()],
             notes: vec![],
+            not_started: None,
         }
     }
 
@@ -881,6 +890,39 @@ mod tests {
         ));
         src.forget(RunId(7));
         assert!(src.memory_hits("d", RunId(7)).is_none());
+    }
+
+    #[test]
+    fn attach_failure_shows_its_reason() {
+        // Review of T18 (M2): a failed attach says why, never an empty
+        // Partial result.
+        let mut b = Bench::new();
+        b.with_result(MemorySearch {
+            not_started: Some("Frida couldn't start: unable to access process".into()),
+            ..result(vec![])
+        });
+        let shown = b.drawn().join("\n");
+        assert!(
+            shown.contains(
+                "The search didn't start: Frida couldn't start: unable to access process"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("0 hits"), "{shown}");
+        assert!(!shown.contains("Partial: 2 ranges"), "{shown}");
+    }
+
+    #[test]
+    fn skipped_ranges_are_shown() {
+        let mut b = Bench::new();
+        b.with_result(MemorySearch {
+            partial: vec![
+                "Partial: 2 ranges of our Frida agent weren't searched (its own memory).".into(),
+            ],
+            ..result(vec![])
+        });
+        let shown = b.drawn().join("\n");
+        assert!(shown.contains("2 ranges of our Frida agent"), "{shown}");
     }
 
     #[test]

@@ -265,6 +265,9 @@ pub struct MemorySearch {
     /// What the search left out by design (device mappings) or filtered
     /// (prefix hits the regex didn't match).
     pub notes: Vec<String>,
+    /// The search never started (the attach failed): why, plain. Nothing
+    /// else is set then.
+    pub not_started: Option<String>,
 }
 
 impl std::fmt::Debug for MemorySearch {
@@ -274,12 +277,13 @@ impl std::fmt::Debug for MemorySearch {
             .field("hits", &self.hits.len())
             .field("partial", &self.partial.len())
             .field("notes", &self.notes.len())
+            .field("not_started", &self.not_started.is_some())
             .finish()
     }
 }
 
 /// How a search's run ended, for its result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ending {
     /// The script said `done`.
     Done,
@@ -287,7 +291,12 @@ pub(crate) enum Ending {
     TimedOut,
     /// Stopped, the app closed, or the device side ended otherwise.
     Early,
+    /// The script never got ready (the attach failed): the run's end text.
+    NotStarted(String),
 }
+
+/// Longest "didn't start" reason kept, in chars.
+const REASON_CHARS: usize = 500;
 
 /// The parts of a hit as the script sends them.
 fn hex_u64(v: &Value) -> Option<u64> {
@@ -462,6 +471,15 @@ impl MemCollector {
 
     /// The result, with what was left out said.
     pub(crate) fn finish(self, ending: Ending) -> MemorySearch {
+        if let Ending::NotStarted(reason) = &ending {
+            let cut: String = reason.chars().take(REASON_CHARS).collect();
+            return MemorySearch {
+                process: self.process,
+                pid: self.pid,
+                not_started: Some(aemu_adb::sanitize_line(&cut, false)),
+                ..MemorySearch::default()
+            };
+        }
         let got_summary = self.summary.is_some();
         let summary = self.summary.unwrap_or_default();
         let count = |field: &str| summary.get(field).and_then(Value::as_u64).unwrap_or(0);
@@ -554,9 +572,27 @@ impl MemCollector {
         let mut notes = Vec::new();
         let devices = count("devices");
         if devices > 0 {
-            notes.push(format!(
-                "{} weren't searched (reading one can stall the device).",
+            partial.push(format!(
+                "Partial: {} weren't searched (reading one can stall the device).",
                 counted(devices, "device mapping", "device mappings")
+            ));
+        }
+        let skipped = count("skipped");
+        if skipped > 0 {
+            partial.push(format!(
+                "Partial: {} of our Frida agent weren't searched (its own memory).",
+                ranges(skipped)
+            ));
+        }
+        let noread = count("noread");
+        if noread > 0 {
+            partial.push(format!(
+                "Partial: {} skipped (guard pages and the like).",
+                counted(
+                    noread,
+                    "range that can't be read",
+                    "ranges that can't be read"
+                )
             ));
         }
         if self.filtered > 0 {
@@ -572,6 +608,7 @@ impl MemCollector {
             scanned: count("scanned"),
             partial,
             notes,
+            not_started: None,
         }
     }
 }

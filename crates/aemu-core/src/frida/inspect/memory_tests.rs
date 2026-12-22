@@ -230,15 +230,113 @@ fn caps_in_script() {
 fn skips_agent_ranges_and_guard_pages() {
     let js = MEMORY.source;
     assert!(js.contains("Process.enumerateRanges('r--')"));
-    assert!(js.contains("if (isAgent(r) || isGuard(r)) {"));
+    assert!(js.contains("if (isAgent(r)) {"));
     assert!(js.contains("Cloak.hasRangeContaining(range.base)"));
-    assert!(js.contains("path.indexOf('frida') !== -1"));
+    // Our own agent only: exact memfd names and our device folder, never a
+    // substring of any path.
+    assert!(js.contains("'/memfd:frida-agent-64.so'"));
+    assert!(js.contains("'/memfd:frida-agent-32.so'"));
+    assert!(js.contains("path.indexOf(OUR_FOLDER) === 0"));
+    assert!(js.contains(&format!(
+        "const OUR_FOLDER = '{}/';",
+        aemu_frida::DEVICE_ROOT
+    )));
+    // Guard pages are told by their protection only, and counted.
     assert!(js.contains("if (p.charAt(0) !== 'r') {"));
-    assert!(js.contains("path.indexOf('guard') !== -1"));
+    assert!(js.contains("summary.noread++"));
     // Device mappings are not read (ashmem is ordinary memory).
     assert!(js.contains("path.indexOf('/dev/') === 0 && path.indexOf('/dev/ashmem') !== 0"));
     // No regex anywhere in the app's process.
     assert!(!js.contains("RegExp") && !js.contains(".test(") && !js.contains(".match("));
+}
+
+#[test]
+fn libdexguard_range_is_scanned() {
+    // Review of T18: a range is never skipped for a name that merely
+    // contains "guard" or "frida" (DexGuard, an app's own anti-Frida
+    // library).
+    let js = MEMORY.source;
+    for banned in [
+        "indexOf('guard')",
+        "indexOf('frida')",
+        "indexOf(\"guard\")",
+        "indexOf(\"frida\")",
+    ] {
+        assert!(!js.contains(banned), "{banned}");
+    }
+    let agent = js
+        .split("function isAgent")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("isAgent");
+    assert!(!agent.contains("guard"), "{agent}");
+    // The only path tests are exact names and our own folder.
+    assert!(!agent.contains("indexOf('"), "{agent}");
+}
+
+#[test]
+fn skips_are_partial_with_their_reason() {
+    let mut c = collector(&text("abc"));
+    c.payload(json!({ "summary": { "skipped": 2, "noread": 1, "devices": 3 } }));
+    let r = c.finish(Ending::Done);
+    let all = r.partial.join("\n");
+    assert!(all.contains("2 ranges of our Frida agent"), "{all}");
+    assert!(all.contains("1 range that can't be read"), "{all}");
+    assert!(all.contains("3 device mappings"), "{all}");
+    assert_eq!(r.partial.len(), 3, "{all}");
+    assert!(r.partial.iter().all(|p| p.starts_with("Partial: ")));
+}
+
+#[test]
+fn attach_failure_shows_its_reason() {
+    // Review of T18 (M2): an attach that fails is said as such, with its
+    // reason, never as an empty Partial search.
+    let c = collector(&text("abc"));
+    let r = c.finish(Ending::NotStarted(
+        "Frida couldn't start: \u{1b}[31mno such process".into(),
+    ));
+    let why = r.not_started.as_deref().expect("not started");
+    assert!(why.starts_with("Frida couldn't start: "), "{why}");
+    assert!(
+        why.ends_with("no such process") && !why.contains('\u{1b}'),
+        "{why}"
+    );
+    assert!(r.hits.is_empty());
+    assert!(r.partial.is_empty(), "{:?}", r.partial);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_attach_keeps_its_reason() {
+    let (dir, core) = core_with_device();
+    let (t, _log) = fake_target(
+        dir.path(),
+        r#"case "$_match" in *attach*) echo 'Failed to attach: unable to access process with pid 4242'; exit 1;; esac; exit 0"#,
+    );
+    let (run, stop_rx, _) =
+        runs::reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Memory), false).unwrap();
+    let nonce = RunNonce::new_random().unwrap();
+    let mode = InspectMode::memory_search(nonce, collector(&text("abc")));
+    let stream = t
+        .adb
+        .shell_lines(&t.serial, &["attach"], false)
+        .await
+        .unwrap();
+    runs::run_task(
+        core.clone(),
+        DEV.to_owned(),
+        run,
+        t,
+        stream,
+        stop_rx,
+        false,
+        runs::Pump::inspect(mode),
+    )
+    .await;
+    let r = memory_hits(&core, DEV, run).expect("the failure is kept");
+    let why = r.not_started.expect("not started");
+    assert!(why.contains("unable to access process"), "{why}");
+    assert!(r.partial.is_empty(), "{:?}", r.partial);
 }
 
 #[test]
@@ -323,11 +421,14 @@ fn summary_caps_and_losses_make_it_partial() {
             r.partial
         );
     }
-    // Skipped device mappings are said, not partial.
+    // Skipped device mappings make it partial too, with their reason
+    // (review of T18: any skip is said).
     assert!(
-        r.notes.iter().any(|n| n.contains("3 device mappings")),
+        r.partial
+            .iter()
+            .any(|n| n.contains("3 device mappings") && n.contains("stall")),
         "{:?}",
-        r.notes
+        r.partial
     );
     // A complete search says nothing partial.
     let mut c = collector(&text("abc"));
@@ -667,13 +768,16 @@ async fn run_without_done_ends_at_host_limit_partial() {
     // Review of T12: a short run whose script never sends `done` ends at
     // the host's limit, stops the device side and keeps what came, Partial.
     let (dir, core) = core_with_device();
+    let nonce = RunNonce::new_random().unwrap();
     let (t, log) = fake_target(
         dir.path(),
-        r#"case "$_match" in *hang*) sleep 30;; esac; exit 0"#,
+        &format!(
+            r#"case "$_match" in *hang*) echo '{}'; sleep 30;; esac; exit 0"#,
+            ready_line(&nonce)
+        ),
     );
     let (run, stop_rx, _) =
         runs::reserve(&core, DEV, PKG, RunKind::Inspect(Inspect::Memory), false).unwrap();
-    let nonce = RunNonce::new_random().unwrap();
     let mode = InspectMode::memory_search(nonce, collector(&text("abc")))
         .with_limit(Duration::from_millis(300));
     let stream = t
@@ -715,4 +819,12 @@ async fn run_without_done_ends_at_host_limit_partial() {
     // The device side was asked to stop the run.
     let argv = std::fs::read_to_string(&log).unwrap();
     assert!(argv.contains(&run.0.to_string()), "{argv}");
+}
+
+/// The script's `ready` line for `nonce`, as Frida prints it.
+fn ready_line(nonce: &RunNonce) -> String {
+    format!(
+        r#"{{"type":"send","payload":{{"aemu":1,"kind":"ready","nonce":"{}"}}}}"#,
+        nonce.expose()
+    )
 }

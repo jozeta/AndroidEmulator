@@ -1063,16 +1063,25 @@ impl InspectMode {
     }
 
     /// The run ended without its `done` (stopped, the app closed, the time
-    /// limit): a memory search keeps what came, Partial.
+    /// limit): a memory search keeps what came, Partial; one whose script
+    /// never got `ready` (`started` false) keeps why, `end` (the run's end
+    /// text).
     pub(super) fn on_end(
         &mut self,
         core: &SharedCore,
         device: &str,
         run: RunId,
+        started: bool,
+        end: String,
     ) -> Option<InspectUpdate> {
         match std::mem::replace(&mut self.handler, Handler::None) {
             Handler::Memory(m) => {
-                memory::store_result(core, device, run, m.finish(memory::Ending::Early))
+                let ending = if started {
+                    memory::Ending::Early
+                } else {
+                    memory::Ending::NotStarted(end)
+                };
+                memory::store_result(core, device, run, m.finish(ending))
             }
             other => {
                 self.handler = other;
