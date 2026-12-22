@@ -217,6 +217,11 @@ fn apk_error(e: &ApkError) -> UserError {
             "It uses a format this app doesn't read.",
             *what,
         ),
+        ApkError::Zip64 { .. } => uerr(
+            "Couldn't open the APK",
+            "It uses a format this app doesn't read.",
+            e.to_string(),
+        ),
     }
 }
 

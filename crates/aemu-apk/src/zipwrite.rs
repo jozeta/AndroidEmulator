@@ -33,9 +33,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::apk::{
-    CD_HEADER, FLAG_DATA_DESCRIPTOR, LOCAL_HEADER, METHOD_STORED, RawEntry, ZIP64, quoted,
-};
+use crate::apk::{CD_HEADER, FLAG_DATA_DESCRIPTOR, LOCAL_HEADER, METHOD_STORED, RawEntry, quoted};
 use crate::{ApkError, open_apk};
 
 /// The alignment of a stored entry's data.
@@ -80,8 +78,8 @@ pub enum ZipWriteError {
 impl From<ApkError> for ZipWriteError {
     fn from(e: ApkError) -> Self {
         match e {
-            ApkError::Malformed { part, .. } if part == ZIP64 => ZipWriteError::TooLarge,
-            ApkError::TooLarge("zip entries") => ZipWriteError::TooLarge,
+            // More than 65 535 entries needs zip64 too.
+            ApkError::Zip64 { .. } => ZipWriteError::TooLarge,
             other => ZipWriteError::Read(other),
         }
     }
@@ -115,6 +113,11 @@ pub fn repack(
 ) -> Result<RepackSummary, ZipWriteError> {
     let apk = open_apk(src)?;
     let count = apk.entries().len();
+    // `open_apk` reads a 16-bit count and refuses zip64, so this holds
+    // already; checked here so the end record's `u16` below never wraps.
+    if count > MAX_REPACK_ENTRIES {
+        return Err(ZipWriteError::TooLarge);
+    }
     let mut by_name: HashMap<&[u8], usize> = HashMap::with_capacity(replace.len());
     for (k, (name, _)) in replace.iter().enumerate() {
         if by_name.insert(name.as_bytes(), k).is_some() {
@@ -172,9 +175,6 @@ pub fn repack(
         put_u32(&mut record, 42, local as u32);
         directory.extend_from_slice(&record);
         summary.entries += 1;
-    }
-    if summary.entries > MAX_REPACK_ENTRIES {
-        return Err(ZipWriteError::TooLarge);
     }
     let cd_offset = w.pos;
     let cd_size = directory.len() as u64;
@@ -321,6 +321,10 @@ fn write_unchanged<W: Write>(
     let mut tail = e.compressed;
     if e.flags & FLAG_DATA_DESCRIPTOR != 0 {
         // The descriptor: an optional signature, then CRC and both sizes.
+        // Its length is told by the signature, as every zip reader must: an
+        // unsigned one whose CRC equals the signature copies 4 bytes more
+        // (or, last, fails the bound below). Harmless: entries are reached
+        // through their directory offsets, never by walking descriptors.
         let mut sig = [0u8; 4];
         let at = e.data.saturating_add(e.compressed);
         f.seek(SeekFrom::Start(at)).map_err(io)?;

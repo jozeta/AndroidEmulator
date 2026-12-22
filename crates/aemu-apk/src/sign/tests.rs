@@ -237,6 +237,150 @@ fn eocd_cd_offset_replaced_for_digest() {
     }
 }
 
+fn lp(x: &[u8]) -> Vec<u8> {
+    let mut out = (x.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(x);
+    out
+}
+
+fn lp_seq(items: &[Vec<u8>]) -> Vec<u8> {
+    lp(&items.iter().flat_map(|i| lp(i)).collect::<Vec<u8>>())
+}
+
+fn alg_item(alg: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut out = alg.to_le_bytes().to_vec();
+    out.extend_from_slice(&lp(bytes));
+    out
+}
+
+/// A scheme value signed with the test key, built here with extras our
+/// signer never writes: `extra_alg` adds that algorithm to both the digest
+/// and the signature lists, and `v3_attrs` are v3 additional attributes.
+fn custom_value(
+    scheme: Scheme,
+    top: &[u8; 32],
+    extra_alg: Option<u32>,
+    v3_attrs: &[Vec<u8>],
+) -> Vec<u8> {
+    let (pkcs8, cert) = key();
+    let kp = RsaKeyPair::from_pkcs8(pkcs8).unwrap();
+    let spki = kp.public_key().as_der().unwrap().as_ref().to_vec();
+    let mut digests = vec![alg_item(0x0103, top)];
+    if let Some(alg) = extra_alg {
+        digests.push(alg_item(alg, &[7u8; 64]));
+    }
+    let mut signed = lp_seq(&digests);
+    signed.extend_from_slice(&lp_seq(std::slice::from_ref(cert)));
+    let range = [28u32.to_le_bytes(), 0x7fff_ffffu32.to_le_bytes()].concat();
+    match scheme {
+        Scheme::V2 => {
+            let attr = [0xbeef_f00du32.to_le_bytes(), 3u32.to_le_bytes()].concat();
+            signed.extend_from_slice(&lp_seq(&[attr]));
+        }
+        Scheme::V3 => {
+            signed.extend_from_slice(&range);
+            signed.extend_from_slice(&lp_seq(v3_attrs));
+        }
+    }
+    let mut sig = vec![0u8; kp.public_modulus_len()];
+    kp.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &signed, &mut sig)
+        .unwrap();
+    let mut sigs = vec![alg_item(0x0103, &sig)];
+    if let Some(alg) = extra_alg {
+        sigs.push(alg_item(alg, &[9u8; 256]));
+    }
+    let mut signer = lp(&signed);
+    if scheme == Scheme::V3 {
+        signer.extend_from_slice(&range);
+    }
+    signer.extend_from_slice(&lp_seq(&sigs));
+    signer.extend_from_slice(&lp(&spki));
+    lp_seq(&[signer])
+}
+
+/// An unsigned APK and its content digest.
+fn unsigned_and_top() -> (Vec<u8>, [u8; 32]) {
+    let unsigned = repack_bytes(&fixed_apk(), &[]).unwrap().bytes;
+    let top = top_digest(&unsigned);
+    (unsigned, top)
+}
+
+#[test]
+fn custom_values_without_extras_verify() {
+    // The builder below is right: with no extras, its output verifies.
+    let (unsigned, top) = unsigned_and_top();
+    let v2 = custom_value(Scheme::V2, &top, None, &[]);
+    let v3 = custom_value(Scheme::V3, &top, None, &[]);
+    let apk = with_block(&unsigned, &[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3)]);
+    let v = verify_bytes(&apk).unwrap();
+    assert!(v.v2 && v.v3);
+}
+
+#[test]
+fn any_other_signature_algorithm_refused() {
+    let (unsigned, top) = unsigned_and_top();
+    for alg in [0x0104, 0x0101, 0x0201, 0x0301, 0x0421] {
+        for scheme in [Scheme::V2, Scheme::V3] {
+            let v = custom_value(scheme, &top, Some(alg), &[]);
+            assert!(
+                matches!(
+                    check_scheme(&v, scheme, &top),
+                    Err(VerifyError::Unsupported(_))
+                ),
+                "{alg:#x} {scheme:?}"
+            );
+        }
+        let v2 = custom_value(Scheme::V2, &top, Some(alg), &[]);
+        let v3 = custom_value(Scheme::V3, &top, None, &[]);
+        let apk = with_block(&unsigned, &[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3)]);
+        assert_eq!(verify_bytes(&apk), Err(VerifyError::Unsupported("v2")));
+    }
+}
+
+#[test]
+fn any_v3_additional_attribute_refused() {
+    let (unsigned, top) = unsigned_and_top();
+    // A proof-of-rotation attribute, and an unknown one.
+    for id in [0x3ba0_6f8cu32, 0x1234_5678] {
+        let mut attr = id.to_le_bytes().to_vec();
+        attr.extend_from_slice(&[0u8; 12]);
+        let v3 = custom_value(Scheme::V3, &top, None, &[attr]);
+        assert_eq!(
+            check_scheme(&v3, Scheme::V3, &top),
+            Err(VerifyError::Unsupported("v3"))
+        );
+        let v2 = custom_value(Scheme::V2, &top, None, &[]);
+        let apk = with_block(&unsigned, &[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3)]);
+        assert_eq!(verify_bytes(&apk), Err(VerifyError::Unsupported("v3")));
+    }
+}
+
+#[test]
+fn a_v31_block_is_refused() {
+    let signed = sign_fixture();
+    let v2 = block_value(&signed, V2_BLOCK_ID).unwrap();
+    let v3 = block_value(&signed, V3_BLOCK_ID).unwrap();
+    let (unsigned, _) = unsigned_and_top();
+    let unsigned = repack_bytes(
+        &unsigned,
+        &[("classes.dex".to_string(), b"dex\n035\0patched".to_vec())],
+    )
+    .unwrap()
+    .bytes;
+    let ok = with_block(&unsigned, &[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3)]);
+    assert!(verify_bytes(&ok).is_ok());
+    // A v3.1 block, even a copy of the valid v3 one, takes precedence on
+    // Android 13 and later, and we don't check it.
+    let with_v31 = with_block(
+        &unsigned,
+        &[(V2_BLOCK_ID, &v2), (V3_BLOCK_ID, &v3), (0x1b93_ad61, &v3)],
+    );
+    assert_eq!(
+        verify_bytes(&with_v31),
+        Err(VerifyError::Unsupported("v3.1"))
+    );
+}
+
 /// The signer of a scheme value: (signed data, the bytes after it).
 fn signer_of(value: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut signers = Lp::new(value).seq().unwrap();

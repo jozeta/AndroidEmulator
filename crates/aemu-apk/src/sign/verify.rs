@@ -13,8 +13,11 @@
 //!    block, and when both blocks are there their certificates must be the
 //!    same.
 //!
-//! Our verifier is for our own output: it checks only `0x0103`, and a v3
-//! block must hold exactly one signer. Every read is bounded: the block's
+//! Our verifier never accepts what it can't fully check, so it may refuse
+//! APKs Android accepts, never the other way round: any signature or digest
+//! algorithm other than `0x0103`, any v3 additional attribute (such as
+//! proof-of-rotation) and any v3.1 block (`0x1b93ad61`) are `Unsupported`,
+//! and a v3 block must hold exactly one signer. Every read is bounded: the block's
 //! pairs are capped at 16 MiB (`MAX_SIG_PAIR_BYTES`), signers at
 //! `MAX_SIGNERS` and list items at `MAX_LIST_ITEMS`; the certificate is
 //! walked only far enough to find its public key, with no recursion.
@@ -27,7 +30,7 @@ use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use super::block::Lp;
 use super::{
     SIG_RSA_PKCS1_SHA256, STRIPPING_PROTECTION, STRIPPING_PROTECTION_V3, V2_BLOCK_ID, V3_BLOCK_ID,
-    content_digest, hex,
+    V31_BLOCK_ID, content_digest, hex,
 };
 use crate::apk::{block_pairs, walk_pairs};
 use crate::{ApkError, open_apk};
@@ -107,6 +110,8 @@ pub fn verify_apk(path: &Path) -> Result<Verified, VerifyError> {
         match id {
             V2_BLOCK_ID if v2.is_none() => v2 = Some(value),
             V3_BLOCK_ID if v3.is_none() => v3 = Some(value),
+            // Android 13 and later prefer a v3.1 block, which we don't check.
+            V31_BLOCK_ID => return Err(VerifyError::Unsupported("v3.1")),
             _ => {}
         }
     }
@@ -195,6 +200,11 @@ fn check_signer<'a>(
     if sigs.is_empty() {
         return Err(bad);
     }
+    // Android checks the strongest algorithm it supports, so a signer that
+    // lists any other is refused rather than checked by `0x0103` alone.
+    if sigs.iter().any(|(alg, _)| *alg != SIG_RSA_PKCS1_SHA256) {
+        return Err(VerifyError::Unsupported(name));
+    }
     let sig = sigs
         .iter()
         .find(|(alg, _)| *alg == SIG_RSA_PKCS1_SHA256)
@@ -216,6 +226,11 @@ fn check_signer<'a>(
         }
     }
     let mut attrs = d.seq().ok_or(bad.clone())?;
+    // v3 attributes (such as proof-of-rotation, `0x3ba06f8c`) are checked by
+    // Android and not by us, so any is refused.
+    if scheme == Scheme::V3 && !attrs.is_empty() {
+        return Err(VerifyError::Unsupported(name));
+    }
     let mut needs_v3 = false;
     let mut n = 0usize;
     while !attrs.is_empty() {

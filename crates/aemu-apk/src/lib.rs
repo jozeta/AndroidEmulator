@@ -125,8 +125,8 @@ pub use report::{
 };
 pub use sign::{
     CHUNK, MAX_LIST_ITEMS, MAX_SIGNERS, SIG_RSA_PKCS1_SHA256, STRIPPING_PROTECTION,
-    STRIPPING_PROTECTION_V3, SignError, V2_BLOCK_ID, V3_BLOCK_ID, V3_MAX_SDK, V3_MIN_SDK, Verified,
-    VerifyError, sign_apk, verify_apk,
+    STRIPPING_PROTECTION_V3, SignError, V2_BLOCK_ID, V3_BLOCK_ID, V3_MAX_SDK, V3_MIN_SDK,
+    V31_BLOCK_ID, Verified, VerifyError, sign_apk, verify_apk,
 };
 pub use smali::{
     CallSiteAst, ClassAst, CodeIr, CodeItemAst, CodeLine, FieldAst, FieldKey, HandleMember,
@@ -186,6 +186,10 @@ pub enum ApkError {
     /// past the ones we know).
     #[error("{0}")]
     Unsupported(&'static str),
+    /// A zip64 archive, which we don't read; `offset` is where the zip64
+    /// marker was seen.
+    #[error("Zip64 APKs aren't supported")]
+    Zip64 { offset: u64 },
 }
 
 impl ApkError {

@@ -24,6 +24,12 @@
 //! v3's signer is for SDK 28 to `0x7fffffff`. The block goes just before the
 //! central directory, whose offset in the end record moves past it.
 //!
+//! The block is deliberately not padded to a multiple of 4096. apksigner
+//! adds a verity-padding pair (id `0x42726577`, not to be confused with the
+//! stripping-protection attribute `0xbeeff00d` above) for fs-verity and v4
+//! incremental installs; Android's install-time v2/v3 verification doesn't
+//! need it, and neither feature is used here.
+//!
 //! The private key is borrowed only for the signing, never copied, logged
 //! or shown: no type here holds it.
 
@@ -48,6 +54,8 @@ pub use verify::{MAX_LIST_ITEMS, MAX_SIGNERS, Verified, VerifyError, verify_apk}
 pub const V2_BLOCK_ID: u32 = 0x7109_871a;
 /// The v3 scheme's id in the APK Signing Block.
 pub const V3_BLOCK_ID: u32 = 0xf053_68c0;
+/// The v3.1 scheme's id, which we never write and our verifier refuses.
+pub const V31_BLOCK_ID: u32 = 0x1b93_ad61;
 /// RSASSA-PKCS1-v1_5 with SHA2-256.
 pub const SIG_RSA_PKCS1_SHA256: u32 = 0x0103;
 /// The content digest's chunk size.

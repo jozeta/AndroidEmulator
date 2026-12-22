@@ -36,7 +36,6 @@ const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_SIG: [u8; 4] = 0x0706_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_LEN: usize = 20;
 const MAX_COMMENT: usize = 0xFFFF;
-pub(crate) const ZIP64: &str = "Zip64 APKs aren't supported";
 /// Largest central directory read. Real APKs need a few MiB.
 const MAX_CD_BYTES: u64 = 16 << 20;
 pub(crate) const CD_SIG: u32 = 0x0201_4b50;
@@ -294,7 +293,9 @@ fn read_directory(cd: &[u8], cd_offset: u64, count: usize) -> Result<Directory, 
             return Err(bad("zip directory", pos));
         }
         if compressed == u32::MAX || size == u32::MAX || local == u32::MAX {
-            return Err(bad(ZIP64, pos));
+            return Err(ApkError::Zip64 {
+                offset: cd_offset + pos as u64,
+            });
         }
         if u64::from(local) >= cd_offset {
             return Err(bad("zip directory (entry offset past the directory)", pos));
@@ -651,7 +652,9 @@ fn read_eocd(file: &File, size: u64) -> Result<Eocd, ApkError> {
         || cd_size == u64::from(u32::MAX)
         || cd_offset == u64::from(u32::MAX)
     {
-        return Err(bad(ZIP64));
+        return Err(ApkError::Zip64 {
+            offset: eocd_offset,
+        });
     }
     if disk != 0 || cd_disk != 0 || on_disk != total {
         return Err(bad("zip end record (multi-disk archive)"));
@@ -1304,15 +1307,10 @@ mod tests {
         z64.extend_from_slice(&locator);
         z64.extend_from_slice(&zip[e..]);
         let (_w, apk) = open(&z64);
-        assert!(
-            matches!(
-                apk,
-                Err(ApkError::Malformed {
-                    part: "Zip64 APKs aren't supported",
-                    ..
-                })
-            ),
-            "{apk:?}"
+        assert!(matches!(apk, Err(ApkError::Zip64 { .. })), "{apk:?}");
+        assert_eq!(
+            apk.err().unwrap().to_string(),
+            "Zip64 APKs aren't supported"
         );
     }
 
