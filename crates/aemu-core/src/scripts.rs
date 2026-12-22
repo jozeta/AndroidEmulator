@@ -29,6 +29,15 @@ use std::sync::{Mutex, MutexGuard};
 use time::OffsetDateTime;
 
 pub use aemu_frida::MAX_SCRIPT_BYTES;
+/// The method caller and "Try every value" templates (M7 D5.1) and the
+/// facts a "Try every value" script's fact line states (D5.3). Every input
+/// goes in as a JSON string literal; the Scripts pane shows the facts only
+/// while the editor's text still hashes to what the template produced.
+pub use aemu_frida::{
+    MAX_CALL_INSTANCES, MAX_TEMPLATE_INPUT, MAX_TRY_LINES, MAX_TRY_VALUES, Overload,
+    ScriptError as TemplateError, StopWhen, TemplateFacts, TryValues, call_instance_template,
+    call_static_template, parse_overload, try_every_template,
+};
 
 /// Most scripts kept.
 pub const MAX_SCRIPTS: usize = 200;

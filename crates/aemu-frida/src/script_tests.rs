@@ -167,3 +167,390 @@ fn native_template_uses_frida_17_api() {
     }
     assert!(crate::script_bundle("n", &t, &[], &test_nonce()).is_ok());
 }
+
+// ---- M7 T3: method caller and try-every-value templates (F5) ----
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % (n.max(1) as u64)).unwrap_or(0)
+    }
+}
+
+fn pin() -> Overload {
+    match parse_overload("Lcom/a/Pin;->check(I)Z") {
+        Ok(o) => o,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn range_over_one_million_values_refused() {
+    let o = pin();
+    // 1 000 001 values.
+    assert!(
+        try_every_template(
+            &o,
+            &TryValues::Range {
+                from: 0,
+                to: 1_000_000,
+                step: 1
+            },
+            &StopWhen::NoThrow
+        )
+        .is_err()
+    );
+    let (_, f) = try_every_template(
+        &o,
+        &TryValues::Range {
+            from: 0,
+            to: 9_999,
+            step: 1,
+        },
+        &StopWhen::Returns("true".into()),
+    )
+    .expect("10 000 values");
+    assert_eq!(f.calls, 10_000);
+    assert_eq!(f.target, "com.a.Pin.check");
+    assert!(f.per_second > 0);
+    // Exactly 1 000 000 is allowed; a step that leads away or is 0 is not.
+    assert!(
+        try_every_template(
+            &o,
+            &TryValues::Range {
+                from: 1,
+                to: 1_000_000,
+                step: 1
+            },
+            &StopWhen::NoThrow
+        )
+        .is_ok()
+    );
+    for (from, to, step) in [(0, 10, 0), (0, 10, -1), (10, 0, 1)] {
+        assert_eq!(
+            try_every_template(&o, &TryValues::Range { from, to, step }, &StopWhen::NoThrow)
+                .map(|_| ()),
+            Err(ScriptError::BadRange),
+            "{from} {to} {step}"
+        );
+    }
+    let (_, f) = try_every_template(
+        &o,
+        &TryValues::Range {
+            from: 10,
+            to: 0,
+            step: -3,
+        },
+        &StopWhen::NoThrow,
+    )
+    .expect("downwards");
+    assert_eq!(f.calls, 4);
+    // Beyond what a JS number holds exactly.
+    assert_eq!(
+        try_every_template(
+            &o,
+            &TryValues::Range {
+                from: i64::MAX - 5,
+                to: i64::MAX,
+                step: 1
+            },
+            &StopWhen::NoThrow
+        )
+        .map(|_| ()),
+        Err(ScriptError::BadRange)
+    );
+}
+
+#[test]
+fn every_input_is_a_json_string_literal() {
+    let o = parse_overload("Lcom/a/X;->m(Ljava/lang/String;)V").expect("key");
+    let js = call_static_template(&o, r#"["');alert(1)//"]"#).expect("template");
+    assert!(
+        js.contains(r#"const ARGS_JSON = "[\"');alert(1)//\"]";"#),
+        "{js}"
+    );
+    assert!(js.contains(r#"const CLASS_NAME = "com.a.X";"#), "{js}");
+    assert!(js.contains(r#"const METHOD_NAME = "m";"#), "{js}");
+    assert!(
+        js.contains(r#"const PARAMS = ["java.lang.String"];"#),
+        "{js}"
+    );
+    // A list line and a stop value stay literals too.
+    let (js, _) = try_every_template(
+        &pin(),
+        &TryValues::List(vec!["\"+alert(1)+\"\u{2028}".into()]),
+        &StopWhen::Returns(r#""</script>\"x""#.into()),
+    )
+    .expect("template");
+    assert!(!js.contains("\"+alert(1)+\""), "{js}");
+    assert!(!js.contains('\u{2028}'), "{js}");
+    assert!(js.contains("const STOP_JSON = \""), "{js}");
+    assert!(crate::script_bundle("n", &js, &[], &test_nonce()).is_ok());
+}
+
+#[test]
+fn call_arguments_are_checked_against_the_overload() {
+    let o = parse_overload("Lcom/a/X;->m(IJ)V").expect("key");
+    assert!(call_static_template(&o, "[1, 2]").is_ok());
+    for bad in ["[1]", "[1,2,3]", "{}", "1", "not json", ""] {
+        assert_eq!(
+            call_static_template(&o, bad).map(|_| ()),
+            Err(ScriptError::BadArguments),
+            "{bad:?}"
+        );
+    }
+    let long = format!("[\"{}\", 1]", "a".repeat(MAX_TEMPLATE_INPUT));
+    assert_eq!(
+        call_static_template(&o, &long).map(|_| ()),
+        Err(ScriptError::InputTooLong)
+    );
+    let none = parse_overload("La;->m()V").expect("key");
+    assert!(call_static_template(&none, "[]").is_ok());
+    // Constructors and static initializers aren't called by a template.
+    for key in ["La;-><init>()V", "La;-><clinit>()V"] {
+        let o = parse_overload(key).expect("parses");
+        assert_eq!(
+            call_static_template(&o, "[]").map(|_| ()),
+            Err(ScriptError::NotCallable)
+        );
+    }
+}
+
+#[test]
+fn templates_check_the_kind_at_run_time() {
+    let o = pin();
+    let js = call_static_template(&o, "[1]").expect("static");
+    assert!(js.contains(r#"const MODE = "static";"#), "{js}");
+    assert!(js.contains("ov.type === STATIC_METHOD"), "{js}");
+    let js = call_instance_template(&o, "[1]", 3).expect("instance");
+    assert!(js.contains(r#"const MODE = "instance";"#), "{js}");
+    assert!(js.contains("const FIRST_N = 3;"), "{js}");
+    assert!(js.contains("Java.choose(CLASS_NAME"), "{js}");
+    assert!(crate::script_bundle("n", &js, &[], &test_nonce()).is_ok());
+}
+
+#[test]
+fn instance_first_n_1_to_100() {
+    let o = pin();
+    for n in [1, 50, 100] {
+        assert!(call_instance_template(&o, "[1]", n).is_ok(), "{n}");
+    }
+    for n in [0, 101, u32::MAX] {
+        assert_eq!(
+            call_instance_template(&o, "[1]", n).map(|_| ()),
+            Err(ScriptError::BadInstanceCount),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn list_over_10_000_lines_refused() {
+    let o = pin();
+    let lines: Vec<String> = (0..10_000).map(|i| i.to_string()).collect();
+    let (_, f) =
+        try_every_template(&o, &TryValues::List(lines.clone()), &StopWhen::NoThrow).expect("fits");
+    assert_eq!(f.calls, 10_000);
+    let mut more = lines;
+    more.push("x".into());
+    assert_eq!(
+        try_every_template(&o, &TryValues::List(more), &StopWhen::NoThrow).map(|_| ()),
+        Err(ScriptError::TooManyValues)
+    );
+    assert_eq!(
+        try_every_template(&o, &TryValues::List(Vec::new()), &StopWhen::NoThrow).map(|_| ()),
+        Err(ScriptError::NoValues)
+    );
+}
+
+#[test]
+fn list_line_over_1_kib_refused() {
+    let o = pin();
+    let at_cap = "a".repeat(MAX_TEMPLATE_INPUT);
+    assert!(try_every_template(&o, &TryValues::List(vec![at_cap]), &StopWhen::NoThrow).is_ok());
+    let over = "a".repeat(MAX_TEMPLATE_INPUT + 1);
+    assert_eq!(
+        try_every_template(&o, &TryValues::List(vec![over]), &StopWhen::NoThrow).map(|_| ()),
+        Err(ScriptError::InputTooLong)
+    );
+    // The stop value has the same cap, and must be one JSON value.
+    let one = || TryValues::List(vec!["1".into()]);
+    let long_stop = format!("\"{}\"", "a".repeat(MAX_TEMPLATE_INPUT));
+    assert_eq!(
+        try_every_template(&o, &one(), &StopWhen::Returns(long_stop)).map(|_| ()),
+        Err(ScriptError::InputTooLong)
+    );
+    for bad in ["", "tru", "1 2", "[1,"] {
+        assert_eq!(
+            try_every_template(&o, &one(), &StopWhen::Returns(bad.into())).map(|_| ()),
+            Err(ScriptError::BadStopValue),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn list_script_over_256_kib_refused() {
+    let o = pin();
+    // 10 000 lines of 30 bytes: within the line count, over the script cap.
+    let lines: Vec<String> = (0..10_000).map(|i| format!("{i:030}")).collect();
+    assert_eq!(
+        try_every_template(&o, &TryValues::List(lines), &StopWhen::NoThrow).map(|_| ()),
+        Err(ScriptError::TooLarge)
+    );
+}
+
+#[test]
+fn try_every_needs_one_parameter() {
+    for key in ["La;->m()Z", "La;->m(II)Z"] {
+        let o = parse_overload(key).expect("key");
+        assert_eq!(
+            try_every_template(&o, &TryValues::List(vec!["1".into()]), &StopWhen::NoThrow)
+                .map(|_| ()),
+            Err(ScriptError::NeedsOneParameter),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn progress_once_a_second_and_yield_every_1000() {
+    let (js, _) = try_every_template(
+        &pin(),
+        &TryValues::Range {
+            from: 0,
+            to: 9,
+            step: 1,
+        },
+        &StopWhen::NoThrow,
+    )
+    .expect("template");
+    assert!(js.contains("const PROGRESS_MS = 1000;"), "{js}");
+    assert!(js.contains("const YIELD_EVERY = 1000;"), "{js}");
+    assert!(js.contains("setTimeout(step, 0)"), "{js}");
+    assert!(js.contains(r#"const STOP_WHEN = "no-throw";"#), "{js}");
+    assert!(js.contains("const TOTAL = 10;"), "{js}");
+    assert!(crate::script_bundle("n", &js, &[], &test_nonce()).is_ok());
+}
+
+#[test]
+fn overload_parser_rejects_malformed() {
+    let o = parse_overload("Lcom/ex/Login;->check(Ljava/lang/String;I[B[[Ljava/lang/Object;J)Z")
+        .expect("well-formed");
+    assert_eq!(o.class, "com.ex.Login");
+    assert_eq!(o.method, "check");
+    assert_eq!(
+        o.params,
+        [
+            "java.lang.String",
+            "int",
+            "[B",
+            "[[Ljava.lang.Object;",
+            "long"
+        ]
+    );
+    assert!(!o.is_static, "a key carries no access flags");
+    assert!(!format!("{o:?}").contains("Login"));
+    for key in [
+        "",
+        "Lcom/ex/A;",
+        "Lcom/ex/A;->(I)V",
+        "Lcom/ex/A;->m(I",
+        "Lcom/ex/A;->m(I)",
+        "Lcom/ex/A;->m(Q)V",
+        "Lcom/ex/A;->m([)V",
+        "com/ex/A->m()V",
+    ] {
+        assert!(
+            matches!(
+                parse_overload(key),
+                Err(ScriptError::MalformedKey | ScriptError::AmbiguousKey)
+            ),
+            "{key:?}"
+        );
+    }
+    for key in [
+        "La;->x(I)V;->m(J)V",
+        "La;->m(I)VV",
+        "La;->m;x(I)V",
+        "La.b/C;->m()V",
+        "La;->m(Lb.c;)V",
+    ] {
+        assert_eq!(
+            parse_overload(key).map(|_| ()),
+            Err(ScriptError::AmbiguousKey),
+            "{key:?}"
+        );
+    }
+    let many = format!("La;->m({})V", "I".repeat(MAX_TEMPLATE_PARAMS + 1));
+    assert_eq!(
+        parse_overload(&many).map(|_| ()),
+        Err(ScriptError::TooManyParams)
+    );
+    assert_eq!(
+        java_params("ILjava/lang/String;[J"),
+        Ok(vec!["int".into(), "java.lang.String".into(), "[J".into()])
+    );
+    assert_eq!(java_params(""), Ok(Vec::new()));
+}
+
+#[test]
+fn overload_parser_mutations_never_panic() {
+    const SEEDS: [&str; 4] = [
+        "Lcom/a/Pin;->check(I)Z",
+        "Lcom/ex/Login;->check(Ljava/lang/String;I[B[[Ljava/lang/Object;J)Z",
+        "La/b/C$D;-><init>()V",
+        "La;->m(I)[Ljava/lang/String;",
+    ];
+    const BYTES: &[u8] = b"L;->()[/.$<>IJZVQ\xc3\xa9";
+    let mut rng = Rng(0x5EED_007A_5C00_0003);
+    for i in 0..10_000 {
+        let seed = SEEDS.get(rng.below(SEEDS.len())).copied().unwrap_or("");
+        let mut b = seed.as_bytes().to_vec();
+        match i % 3 {
+            // Truncation.
+            0 => b.truncate(rng.below(b.len() + 1)),
+            // Byte changes.
+            1 => {
+                for _ in 0..=rng.below(4) {
+                    let at = rng.below(b.len());
+                    let with = BYTES.get(rng.below(BYTES.len())).copied().unwrap_or(b'L');
+                    if let Some(byte) = b.get_mut(at) {
+                        *byte = with;
+                    }
+                }
+            }
+            // Random bytes inserted.
+            _ => {
+                for _ in 0..=rng.below(6) {
+                    let at = rng.below(b.len() + 1);
+                    b.insert(at, u8::try_from(rng.below(256)).unwrap_or(0));
+                }
+            }
+        }
+        let key = String::from_utf8_lossy(&b);
+        if let Ok(o) = parse_overload(&key) {
+            let _ = call_static_template(&o, "[]");
+            let _ = call_instance_template(&o, "[]", 1);
+            let _ = try_every_template(&o, &TryValues::List(vec!["1".into()]), &StopWhen::NoThrow);
+        }
+    }
+}
+
+#[test]
+fn template_values_debug_shows_lengths_only() {
+    let v = TryValues::List(vec!["SECRETPIN".into()]);
+    assert!(!format!("{v:?}").contains("SECRETPIN"));
+    let s = StopWhen::Returns("\"SECRETPIN\"".into());
+    assert!(!format!("{s:?}").contains("SECRETPIN"));
+    let (_, f) = try_every_template(&pin(), &v, &s).expect("template");
+    assert!(!format!("{f:?}").contains("Pin"));
+}

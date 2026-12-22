@@ -9,6 +9,14 @@ All notable changes to AndroidEmulator are listed here, newest first.
   .NET MAUI, Unity IL2CPP or Mono, Cordova, Capacitor), each with a short note on where its logic
   lives. Found from entry names and the first 16 bytes of the React Native bundle only, across the
   base APK and its splits.
+- **Method caller and Try every value.** The Frida tab's Scripts has a collapsed **From a
+  template** form that makes a script to call a method (static, or on up to 100 live instances)
+  with arguments typed as JSON, or to call it with every value of a range (at most 1 000 000) or a
+  pasted list (at most 10 000 lines) until it returns a chosen value or stops throwing, with
+  progress once a second. Every input goes into the script as a JSON string literal. While the text
+  is still what the template made, the editor and the run's consent say "Calls `<Class.method>` up
+  to N times, about R a second." **Call this…** in the workbench's Code tab opens the call template
+  of the method shown, prefilled.
 
 ## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
 

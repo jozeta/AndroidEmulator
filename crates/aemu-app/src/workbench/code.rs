@@ -8,7 +8,7 @@
 //! (`LinkTarget`) is drawn as a link: a click opens the class or method
 //! (a step in the history), a string's uses, or scrolls to a label in the
 //! same method; its right-click menu has Find uses and Copy. A method's
-//! header has Who calls this, Hook this and Copy as smali. Switching a
+//! header has Who calls this, Hook this, Call this… and Copy as smali. Switching a
 //! method between Smali, Java-like and Hex keeps the place in the code:
 //! the first line shown is matched by its instruction offset (a Java-like
 //! line also stands for the offset in `LineInfo::also`). Nothing is
@@ -22,7 +22,8 @@ use crate::panels::menu::{MenuLog, menu_item, small_note};
 use crate::theme::palette_of;
 use aemu_core::{
     ClassRow, CodeView, HookRefusal, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
-    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, XrefTarget, java_method_hook, xref_target,
+    WorkbenchCommand, WorkbenchId, WorkbenchUpdate, XrefTarget, call_this, java_method_hook,
+    xref_target,
 };
 use egui::{Id, Label, Link, RichText, ScrollArea, Ui};
 use std::fmt;
@@ -51,6 +52,9 @@ pub const HOOK_TOO_LONG: &str = "A name is too long for a hook template";
 pub const HOOK_NAME_CUT: &str =
     "This name was cut where the library ends it, so a hook couldn't name it exactly";
 pub const COPIED: &str = "Copied";
+/// The method header's button that makes the call template (M7 D5.2).
+pub const CALL_THIS: &str = "Call this…";
+pub const CONSTRUCTOR_NOT_CALLABLE: &str = "A constructor can't be called on its own";
 const CLASS_PAGES: StepReasons = StepReasons {
     back: "Previous",
     forward: "Next",
@@ -65,6 +69,8 @@ pub enum CodeAction {
     Go(Place),
     /// "Hook this" on the method with this key.
     Hook(String),
+    /// "Call this…" on the method with this key.
+    Call(String),
     /// Puts plain text on the clipboard and says the note.
     Copy(String, &'static str),
 }
@@ -74,6 +80,7 @@ impl fmt::Debug for CodeAction {
         match self {
             CodeAction::Go(p) => write!(f, "Go({p:?})"),
             CodeAction::Hook(k) => write!(f, "Hook({} bytes)", k.len()),
+            CodeAction::Call(k) => write!(f, "Call({} bytes)", k.len()),
             CodeAction::Copy(t, _) => write!(f, "Copy({} bytes)", t.len()),
         }
     }
@@ -246,7 +253,13 @@ pub fn refusal_text(r: HookRefusal) -> &'static str {
         HookRefusal::TooLong => HOOK_TOO_LONG,
         HookRefusal::Cut => HOOK_NAME_CUT,
         HookRefusal::StaticInitializer => CLINIT_NOT_HOOKABLE,
+        HookRefusal::Constructor => CONSTRUCTOR_NOT_CALLABLE,
     }
+}
+
+/// Why "Call this…" can't make a template of method `key`.
+pub fn call_problem(key: &str) -> Option<&'static str> {
+    call_this(key).err().map(refusal_text)
 }
 
 impl CodePane {
@@ -583,6 +596,12 @@ impl CodePane {
         Some(CodeAction::Hook(key.to_owned()))
     }
 
+    /// "Call this…" on the method shown.
+    pub fn call_this(&self) -> Option<CodeAction> {
+        let (key, _) = self.method_shown()?;
+        Some(CodeAction::Call(key.to_owned()))
+    }
+
     /// "Copy as smali" on the method shown: its lines, or (shown otherwise)
     /// its smali asked for and copied when it comes.
     pub fn copy_as_smali(&mut self, out: &mut Vec<WorkbenchCommand>) -> Option<CodeAction> {
@@ -835,6 +854,17 @@ impl CodePane {
                         }
                         Some(reason) => {
                             ui.add_enabled(false, egui::Button::new("Hook this"));
+                            small_note(ui, reason);
+                        }
+                    }
+                    match call_problem(key) {
+                        None => {
+                            if ui.button(CALL_THIS).clicked() {
+                                action = self.call_this();
+                            }
+                        }
+                        Some(reason) => {
+                            ui.add_enabled(false, egui::Button::new(CALL_THIS));
                             small_note(ui, reason);
                         }
                     }
@@ -1587,6 +1617,45 @@ pub(super) mod tests {
             Some(CLINIT_NOT_HOOKABLE)
         );
         assert_eq!(hook_problem(KEY), None);
+    }
+
+    /// M7 D5.2: "Call this…" sends the call template of the exact overload,
+    /// prefilled; a constructor says why it is off.
+    #[test]
+    fn call_this_sends_the_prefilled_call_template() {
+        let mut w = showing_method(WorkbenchSource::App {
+            device: "dev-1".into(),
+            package: "com.ex".into(),
+        });
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == CALL_THIS), "{shown:?}");
+        let action = w.code.call_this().expect("a method is shown");
+        w.code_action(action);
+        assert_eq!(w.notice.as_deref(), Some(TEMPLATE_SENT));
+        let [
+            WorkbenchAction::HookTemplate {
+                name_hint, text, ..
+            },
+        ] = w.actions.as_slice()
+        else {
+            panic!("{:?}", w.actions);
+        };
+        assert_eq!(name_hint, "call-login-check");
+        assert!(
+            text.contains(r#"const ARGS_JSON = "[\"\", null, 0]";"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"const MODE = "instance";"#), "{text}");
+        assert_eq!(call_problem(KEY), None);
+        assert_eq!(
+            call_problem("Lcom/ex/A;-><init>()V"),
+            Some(CONSTRUCTOR_NOT_CALLABLE)
+        );
+        assert_eq!(
+            call_problem("Lcom/ex/A;-><clinit>()V"),
+            Some(CLINIT_NOT_HOOKABLE)
+        );
+        assert!(!format!("{:?}", CodeAction::Call(KEY.into())).contains("Login"));
     }
 
     #[test]

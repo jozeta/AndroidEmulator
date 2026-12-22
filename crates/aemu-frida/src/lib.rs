@@ -44,9 +44,11 @@ pub use output::{
     ScriptEvent, ScriptLine, parse_inject_line, parse_script_line,
 };
 pub use script::{
-    EMPTY_TEMPLATE, MAX_BUNDLE_BYTES, MAX_SCRIPT_BYTES, MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT,
-    MAX_TEMPLATE_PARAMS, RunNonce, ScriptError, java_hook_template, native_hook_template,
-    valid_script_name,
+    EMPTY_TEMPLATE, MAX_BUNDLE_BYTES, MAX_CALL_INSTANCES, MAX_SCRIPT_BYTES, MAX_SCRIPT_NAME,
+    MAX_TEMPLATE_INPUT, MAX_TEMPLATE_PARAMS, MAX_TRY_LINES, MAX_TRY_VALUES, Overload, RunNonce,
+    ScriptError, StopWhen, TRY_CALLS_PER_SECOND, TemplateFacts, TryValues, call_instance_template,
+    call_static_template, java_hook_template, java_params, native_hook_template, parse_overload,
+    try_every_template, valid_script_name,
 };
 pub use trace::{
     API_MAX_CHARS, ARG_MAX_CHARS, MAX_ARGS, Preset, TraceEvent, parse_trace_line, trace_line,

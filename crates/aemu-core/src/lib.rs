@@ -238,8 +238,10 @@ pub use repeater::{
 };
 pub use rules::{MAX_RULE_TEST_TEXT, MatchReplaceSettings, RuleTestResult, RulesCommand};
 pub use scripts::{
-    MAX_SCRIPT_BYTES, MAX_SCRIPTS, ScriptCommand, ScriptInfo, ScriptSource, ScriptStore,
-    ScriptStoreError, valid_store_name,
+    MAX_CALL_INSTANCES, MAX_SCRIPT_BYTES, MAX_SCRIPTS, MAX_TEMPLATE_INPUT, MAX_TRY_LINES,
+    MAX_TRY_VALUES, Overload, ScriptCommand, ScriptInfo, ScriptSource, ScriptStore,
+    ScriptStoreError, StopWhen, TemplateError, TemplateFacts, TryValues, call_instance_template,
+    call_static_template, parse_overload, try_every_template, valid_store_name,
 };
 pub use secrets::*;
 pub use settings::{
@@ -316,8 +318,8 @@ pub use workbench::{
     MAX_XREF_RESULTS, NATIVE_NAME_CAP, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
     REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, ResourceRow, SearchKinds, SmaliText, TreeRow,
     WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId, WorkbenchSource,
-    WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, entry_key, java_method_hook,
-    native_export_hook, native_hook_refusal, split_entry_key, xref_target,
+    WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, call_this, entry_key,
+    java_method_hook, native_export_hook, native_hook_refusal, split_entry_key, xref_target,
 };
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,

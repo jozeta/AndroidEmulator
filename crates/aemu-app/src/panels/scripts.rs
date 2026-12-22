@@ -20,13 +20,20 @@
 //! - A hook template from the workbench ("Hook this") opens as a new,
 //!   unsaved script ([`ScriptsPane::open_template`]); a native hook for a
 //!   library of another ABI than the device's says so in a note.
+//! - **From a template** (collapsed, M7 D5.1) makes a "Call a static
+//!   method", "Call on a live instance" or "Try every value" script from a
+//!   method key and typed values; it opens as a new, unsaved script. A
+//!   "Try every value" script's fact line ("Calls `<Class.method>` up to N
+//!   times, about R a second.", D5.3) shows only while the editor's text
+//!   still hashes to what the template produced.
 
 use super::traces::plain;
 use crate::pickers::Pick;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
-    BypassPart, Command, EMPTY_TEMPLATE, Event, FridaCommand, MAX_SCRIPT_BYTES, ScriptCommand,
-    ScriptInfo, sha256_hex,
+    BypassPart, Command, EMPTY_TEMPLATE, Event, FridaCommand, MAX_CALL_INSTANCES, MAX_SCRIPT_BYTES,
+    ScriptCommand, ScriptInfo, StopWhen, TemplateFacts, TryValues, call_instance_template,
+    call_static_template, parse_overload, sha256_hex, try_every_template,
 };
 use egui::{Id, Label, Modal, RichText, ScrollArea, TextEdit, Ui};
 use std::fmt;
@@ -213,6 +220,11 @@ pub struct ScriptsPane {
     renaming: Option<(u64, String)>,
     /// Store commands to send in the next pass (a Load chosen outside one).
     outbox: Vec<ScriptCommand>,
+    /// The SHA-256 of the text a "Try every value" template produced, and
+    /// its facts: the fact line shows while the editor's text hashes to it.
+    template_facts: Option<(String, TemplateFacts)>,
+    /// The "From a template" form.
+    pub form: TemplateForm,
 }
 
 impl Default for ScriptsPane {
@@ -234,6 +246,8 @@ impl Default for ScriptsPane {
             rename: None,
             renaming: None,
             outbox: Vec::new(),
+            template_facts: None,
+            form: TemplateForm::default(),
         }
     }
 }
@@ -279,7 +293,327 @@ pub fn abi_note(abi: Option<&str>, device_abi: Option<&str>) -> Option<String> {
     }
 }
 
+/// The "From a template" section's header (collapsed at first).
+pub const FROM_TEMPLATE: &str = "From a template";
+pub const MAKE_SCRIPT: &str = "Make script";
+/// Most characters of the method key field.
+const KEY_CHARS: usize = 4_096;
+/// Most characters of the target shown in the fact line.
+const TARGET_CHARS: usize = 200;
+
+/// D5.3's fact line for a "Try every value" script, its target made plain.
+pub fn fact_line(f: &TemplateFacts) -> String {
+    format!(
+        "Calls `{}` up to {} times, about {} a second.",
+        plain(&f.target, TARGET_CHARS),
+        f.calls,
+        f.per_second
+    )
+}
+
+/// Which template the form makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormKind {
+    #[default]
+    CallStatic,
+    CallInstance,
+    TryEvery,
+}
+
+impl FormKind {
+    const ALL: [FormKind; 3] = [
+        FormKind::CallStatic,
+        FormKind::CallInstance,
+        FormKind::TryEvery,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FormKind::CallStatic => "Call a static method",
+            FormKind::CallInstance => "Call on a live instance",
+            FormKind::TryEvery => "Try every value",
+        }
+    }
+}
+
+/// Where "Try every value" takes its values from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormValues {
+    #[default]
+    Range,
+    List,
+}
+
+/// The "From a template" form: a method key and the values typed for the
+/// chosen template. Its text stays in memory; `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TemplateForm {
+    pub key: String,
+    pub kind: FormKind,
+    /// The arguments, a JSON array (the call templates).
+    pub args: String,
+    pub first_n: u32,
+    /// "Try every value": call on the class (static) or an instance.
+    pub is_static: bool,
+    pub values: FormValues,
+    pub from: String,
+    pub to: String,
+    pub step: String,
+    /// One value per line.
+    pub list: String,
+    /// Stop at this JSON return value (else at the first call that
+    /// doesn't throw).
+    pub stop_returns: bool,
+    pub stop_value: String,
+    /// Why the last Make script was refused, until the next.
+    pub error: Option<String>,
+}
+
+impl Default for TemplateForm {
+    fn default() -> Self {
+        TemplateForm {
+            key: String::new(),
+            kind: FormKind::default(),
+            args: String::from("[]"),
+            first_n: 1,
+            is_static: false,
+            values: FormValues::default(),
+            from: String::from("0"),
+            to: String::from("9999"),
+            step: String::from("1"),
+            list: String::new(),
+            stop_returns: true,
+            stop_value: String::from("true"),
+            error: None,
+        }
+    }
+}
+
+impl fmt::Debug for TemplateForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TemplateForm")
+            .field("key_len", &self.key.len())
+            .field("kind", &self.kind)
+            .field("args_len", &self.args.len())
+            .field("values", &self.values)
+            .field("list_len", &self.list.len())
+            .field("stop_len", &self.stop_value.len())
+            .field("error", &self.error.is_some())
+            .finish()
+    }
+}
+
+/// A script the form made: its name hint, text and (Try every value) its
+/// facts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MadeScript {
+    pub hint: &'static str,
+    pub text: String,
+    pub facts: Option<TemplateFacts>,
+}
+
+impl fmt::Debug for MadeScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MadeScript")
+            .field("hint", &self.hint)
+            .field("text_len", &self.text.len())
+            .field("facts", &self.facts)
+            .finish()
+    }
+}
+
+impl TemplateForm {
+    /// The script the form describes, or why not (our words, plain).
+    pub fn build(&self) -> Result<MadeScript, String> {
+        let words = |e: aemu_core::TemplateError| e.to_string();
+        let mut o = parse_overload(self.key.trim()).map_err(words)?;
+        match self.kind {
+            FormKind::CallStatic => Ok(MadeScript {
+                hint: "call-method",
+                text: call_static_template(&o, &self.args).map_err(words)?,
+                facts: None,
+            }),
+            FormKind::CallInstance => Ok(MadeScript {
+                hint: "call-method",
+                text: call_instance_template(&o, &self.args, self.first_n).map_err(words)?,
+                facts: None,
+            }),
+            FormKind::TryEvery => {
+                o.is_static = self.is_static;
+                let values = match self.values {
+                    FormValues::Range => {
+                        let number = |t: &str| t.trim().parse::<i64>();
+                        match (number(&self.from), number(&self.to), number(&self.step)) {
+                            (Ok(from), Ok(to), Ok(step)) => TryValues::Range { from, to, step },
+                            _ => return Err("From, To and Step are whole numbers".to_owned()),
+                        }
+                    }
+                    FormValues::List => TryValues::List(
+                        self.list
+                            .lines()
+                            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+                            .collect(),
+                    ),
+                };
+                let stop = if self.stop_returns {
+                    StopWhen::Returns(self.stop_value.trim().to_owned())
+                } else {
+                    StopWhen::NoThrow
+                };
+                let (text, facts) = try_every_template(&o, &values, &stop).map_err(words)?;
+                Ok(MadeScript {
+                    hint: "try-values",
+                    text,
+                    facts: Some(facts),
+                })
+            }
+        }
+    }
+
+    /// The form's fields.
+    fn ui(&mut self, ui: &mut Ui, device: &str) -> bool {
+        let mut make = false;
+        ui.horizontal_wrapped(|ui| {
+            for kind in FormKind::ALL {
+                ui.radio_value(&mut self.kind, kind, kind.label());
+            }
+        });
+        muted(
+            ui,
+            "Method key as the workbench shows it, such as Lcom/ex/Pin;->check(I)Z. \
+             \"Call this…\" in the workbench fills one in for you.",
+        );
+        ui.add(
+            TextEdit::singleline(&mut self.key)
+                .id_salt(("frida-template-key", device))
+                .char_limit(KEY_CHARS)
+                .hint_text("Lcom/ex/Pin;->check(I)Z")
+                .desired_width(f32::INFINITY),
+        );
+        match self.kind {
+            FormKind::CallStatic | FormKind::CallInstance => {
+                muted(
+                    ui,
+                    "Arguments: a JSON array, one value per parameter, such as [1, \"text\", true].",
+                );
+                ui.add(
+                    TextEdit::singleline(&mut self.args)
+                        .id_salt(("frida-template-args", device))
+                        .char_limit(MAX_SCRIPT_BYTES)
+                        .desired_width(f32::INFINITY),
+                );
+                if self.kind == FormKind::CallInstance {
+                    ui.horizontal(|ui| {
+                        ui.label("Instances");
+                        ui.add(
+                            egui::DragValue::new(&mut self.first_n).range(1..=MAX_CALL_INSTANCES),
+                        );
+                    });
+                }
+            }
+            FormKind::TryEvery => {
+                ui.checkbox(&mut self.is_static, "The method is static");
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut self.values, FormValues::Range, "A range");
+                    ui.radio_value(&mut self.values, FormValues::List, "A list");
+                });
+                match self.values {
+                    FormValues::Range => {
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, text, salt) in [
+                                ("From", &mut self.from, "frida-template-from"),
+                                ("To", &mut self.to, "frida-template-to"),
+                                ("Step", &mut self.step, "frida-template-step"),
+                            ] {
+                                ui.label(label);
+                                ui.add(
+                                    TextEdit::singleline(text)
+                                        .id_salt((salt, device))
+                                        .char_limit(24)
+                                        .desired_width(90.0),
+                                );
+                            }
+                        });
+                        muted(ui, "At most 1000000 values.");
+                    }
+                    FormValues::List => {
+                        ui.add(
+                            TextEdit::multiline(&mut self.list)
+                                .id_salt(("frida-template-list", device))
+                                .char_limit(MAX_SCRIPT_BYTES)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        muted(
+                            ui,
+                            "One value per line: at most 10000 lines of 1 KiB, and the script \
+                             within 256 KiB.",
+                        );
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut self.stop_returns, true, "Stop when it returns");
+                    ui.add_enabled(
+                        self.stop_returns,
+                        TextEdit::singleline(&mut self.stop_value)
+                            .id_salt(("frida-template-stop", device))
+                            .char_limit(aemu_core::MAX_TEMPLATE_INPUT)
+                            .desired_width(120.0),
+                    );
+                });
+                ui.radio_value(
+                    &mut self.stop_returns,
+                    false,
+                    "Stop at the first call that doesn't throw",
+                );
+            }
+        }
+        if ui.button(MAKE_SCRIPT).clicked() {
+            make = true;
+        }
+        if let Some(why) = &self.error {
+            warn(ui, why);
+        }
+        make
+    }
+}
+
 impl ScriptsPane {
+    /// A "Try every value" script as a new unsaved script, with its facts
+    /// for the fact line (shown while the text still hashes to `text`).
+    pub fn open_try_template(&mut self, name_hint: String, text: String, facts: TemplateFacts) {
+        self.template_facts = Some((sha256_hex(text.as_bytes()), facts));
+        self.open_template(name_hint, text, None);
+    }
+
+    /// The fact line, while the editor's text is still the template's.
+    pub fn fact_line_now(&self) -> Option<String> {
+        let (sha, facts) = self.template_facts.as_ref()?;
+        let open = self.open.as_ref()?;
+        (sha256_hex(open.text.as_bytes()) == *sha).then(|| fact_line(facts))
+    }
+
+    /// The fact line for the saved text a consent is about.
+    fn fact_line_for(&self, sha256: &str) -> Option<String> {
+        let (sha, facts) = self.template_facts.as_ref()?;
+        (sha == sha256).then(|| fact_line(facts))
+    }
+
+    /// Make script: the form's script opens as a new unsaved one, or the
+    /// form says why not.
+    pub fn make_from_form(&mut self) {
+        match self.form.build() {
+            Ok(made) => {
+                self.form.error = None;
+                match made.facts {
+                    Some(facts) => self.open_try_template(made.hint.to_owned(), made.text, facts),
+                    None => self.open_template(made.hint.to_owned(), made.text, None),
+                }
+            }
+            Err(why) => self.form.error = Some(plain(&why, 400)),
+        }
+    }
+
     /// The selected script's name, for the window's settings (never the
     /// text).
     pub fn selected_name(&self) -> Option<String> {
@@ -580,6 +914,16 @@ impl ScriptsPane {
         }
         out.extend(self.outbox.drain(..).map(Command::Scripts));
         self.list_row(ui, cx, pick, out);
+        let make = egui::CollapsingHeader::new(FROM_TEMPLATE)
+            .id_salt(("frida-from-template", cx.device))
+            .default_open(false)
+            .show(ui, |ui| self.form.ui(ui, cx.device))
+            .body_returned
+            .unwrap_or(false);
+        if make {
+            self.make_from_form();
+        }
+        let fact = self.fact_line_now();
         if self.loading.is_some() {
             muted(ui, "Opening the script…");
         }
@@ -601,6 +945,9 @@ impl ScriptsPane {
         });
         if let Some(note) = abi_note(open.abi.as_deref(), cx.device_abi) {
             warn(ui, &note);
+        }
+        if let Some(line) = fact {
+            ui.label(line);
         }
         muted(ui, HELP_LINE);
         let mut edited = false;
@@ -850,12 +1197,16 @@ impl ScriptsPane {
         let Some(c) = &self.consent else {
             return;
         };
+        let fact = self.fact_line_for(&c.sha256);
         let mut close = false;
         let response = Modal::new(Id::unique(("frida-consent", cx.device))).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.heading("Run the script as root?");
             ui.add_space(4.0);
             ui.add(Label::new(consent_text(&c.script, &c.package)).wrap());
+            if let Some(line) = &fact {
+                ui.add(Label::new(line.as_str()).wrap());
+            }
             ui.add_space(4.0);
             muted(
                 ui,
@@ -1297,6 +1648,113 @@ mod tests {
         let open = b.pane.open.as_ref().unwrap();
         assert_eq!(open.name, None);
         assert_eq!(open.text, "// y");
+    }
+
+    // ---- M7 T3: the template form and the fact line (D5.3) ----
+
+    fn pin_facts() -> aemu_core::TemplateFacts {
+        aemu_core::TemplateFacts {
+            target: "com.a.Pin.check".into(),
+            calls: 10_000,
+            per_second: 2_000,
+        }
+    }
+
+    #[test]
+    fn fact_line_text() {
+        assert_eq!(
+            fact_line(&pin_facts()),
+            "Calls `com.a.Pin.check` up to 10000 times, about 2000 a second."
+        );
+        // A hostile target is made plain.
+        let mut f = pin_facts();
+        f.target = "a\u{202e}b\nc".into();
+        let line = fact_line(&f);
+        assert!(
+            !line.contains('\u{202e}') && !line.contains('\n'),
+            "{line:?}"
+        );
+    }
+
+    #[test]
+    fn fact_line_gone_after_edit() {
+        let mut b = Bench::new();
+        let text = "// try every value".to_owned();
+        b.pane
+            .open_try_template("try-values".into(), text.clone(), pin_facts());
+        let line = fact_line(&pin_facts());
+        assert_eq!(b.pane.fact_line_now(), Some(line.clone()));
+        assert!(b.drawn().contains(&line));
+        b.pane.open.as_mut().unwrap().text.push('x');
+        assert_eq!(b.pane.fact_line_now(), None);
+        assert!(!b.drawn().contains(&line));
+        // Back to the template's text: the claim holds again.
+        b.pane.open.as_mut().unwrap().text = text;
+        assert_eq!(b.pane.fact_line_now(), Some(line));
+        // Another script never shows it.
+        let mut b = Bench::new();
+        b.pane.open_template("hook-x".into(), "// y".into(), None);
+        assert_eq!(b.pane.fact_line_now(), None);
+    }
+
+    #[test]
+    fn template_form_makes_scripts() {
+        let mut form = TemplateForm {
+            key: "Lcom/a/Pin;->check(I)Z".into(),
+            kind: FormKind::TryEvery,
+            from: "0".into(),
+            to: "9999".into(),
+            step: "1".into(),
+            stop_value: "true".into(),
+            ..TemplateForm::default()
+        };
+        let made = form.build().expect("try every value");
+        assert_eq!(made.facts, Some(pin_facts()));
+        assert!(made.text.contains("const TOTAL = 10000;"));
+        form.kind = FormKind::CallStatic;
+        form.args = "[1]".into();
+        let made = form.build().expect("call");
+        assert_eq!(made.facts, None);
+        assert!(made.text.contains(r#"const MODE = "static";"#));
+        form.args = "[1, 2]".into();
+        let why = form.build().expect_err("two arguments for one parameter");
+        assert!(why.contains("JSON array"), "{why}");
+        form.kind = FormKind::TryEvery;
+        form.values = FormValues::List;
+        form.list = "1234\r\n0000\n".into();
+        let made = form.build().expect("a list");
+        assert_eq!(made.facts.map(|f| f.calls), Some(2));
+        form.values = FormValues::Range;
+        form.to = "x".into();
+        assert!(form.build().is_err());
+        form.key = "nonsense".into();
+        assert!(form.build().is_err());
+        assert!(!format!("{form:?}").contains("1234"));
+    }
+
+    #[test]
+    fn template_form_opens_the_script_and_its_fact_line() {
+        let mut b = Bench::new();
+        b.pane.form = TemplateForm {
+            key: "Lcom/a/Pin;->check(I)Z".into(),
+            kind: FormKind::TryEvery,
+            from: "0".into(),
+            to: "9999".into(),
+            step: "1".into(),
+            stop_value: "true".into(),
+            ..TemplateForm::default()
+        };
+        b.pane.make_from_form();
+        let open = b.pane.open.as_ref().expect("opened");
+        assert_eq!(open.name, None);
+        assert!(open.text.contains("const TOTAL = 10000;"));
+        assert_eq!(b.pane.fact_line_now(), Some(fact_line(&pin_facts())));
+        // A refused form says why and opens nothing new.
+        let mut b = Bench::new();
+        b.pane.form.key = "nonsense".into();
+        b.pane.make_from_form();
+        assert!(b.pane.open.is_none());
+        assert!(b.pane.form.error.is_some());
     }
 
     #[test]

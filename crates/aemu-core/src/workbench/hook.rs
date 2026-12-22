@@ -5,11 +5,13 @@
 //! export hook* of that library and symbol, only when both names are
 //! exactly the ones in the APK. Everything from the key goes into the template as JSON string
 //! literals (`java_hook_template`); nothing here logs, and `Debug` shows
-//! lengths only.
+//! lengths only. "Call this…" (M7 D5.2) makes the *Call on a live
+//! instance* template of a method the same way. Method keys are read by
+//! `aemu_frida`'s one descriptor parser (`parse_overload`, `java_params`).
 
 use aemu_frida::{
-    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, MAX_TEMPLATE_PARAMS, java_hook_template,
-    native_hook_template, valid_script_name,
+    MAX_SCRIPT_NAME, MAX_TEMPLATE_INPUT, Overload, ScriptError, call_instance_template,
+    java_hook_template, native_hook_template, parse_overload, valid_script_name,
 };
 use std::fmt;
 
@@ -48,54 +50,77 @@ pub enum HookRefusal {
     /// placed, and `Java.use` has no overload for it, so its template would
     /// always fail.
     StaticInitializer,
+    /// A constructor (`<init>`): "Call this…" doesn't call one on its own.
+    Constructor,
 }
-
-/// The name suggested when the method's names give nothing usable.
-const FALLBACK_NAME: &str = "hook-method";
-
-/// Characters a DEX name never holds that would change how a key, or the
-/// Java name made from it, reads: a name holding one is refused rather
-/// than read as some other method.
-const NAME_BREAKERS: &[char] = &['(', ')', ';', '/', '.', '[', '<', '>'];
 
 /// The Java method hook of method `key` (`Lcls;->name(params)ret`) for that
 /// exact overload (Frida's names: `int`, `java.lang.String`, `[B`,
 /// `[Ljava.lang.String;`). The key is built from raw DEX names, so it is
-/// read strictly: one `->`, names without [`NAME_BREAKERS`] (`<init>` and
-/// `<clinit>` aside), parameters that parse whole, one return descriptor
+/// read strictly: one `->`, names without `(`, `)`, `;`, `/`, `.`, `[`,
+/// `<` or `>` (`<init>` and `<clinit>` aside), parameters that parse
+/// whole, one return descriptor
 /// that ends the key; a well-formed `<clinit>` is then refused
 /// ([`HookRefusal::StaticInitializer`]). A name the template would cut (over
 /// `MAX_TEMPLATE_INPUT` characters) is refused too: the template must name
 /// exactly the method shown, or not be made.
 pub fn java_method_hook(key: &str) -> Result<HookTemplate, HookRefusal> {
-    let (class_desc, rest) = key.split_once("->").ok_or(HookRefusal::Malformed)?;
-    if rest.contains("->") {
-        return Err(HookRefusal::Ambiguous);
-    }
-    let class = class_name(class_desc)?;
-    let (name, sig) = rest.split_once('(').ok_or(HookRefusal::Malformed)?;
-    if name.is_empty() {
-        return Err(HookRefusal::Malformed);
-    }
-    if !matches!(name, "<init>" | "<clinit>") && name.contains(NAME_BREAKERS) {
-        return Err(HookRefusal::Ambiguous);
-    }
-    let (params, ret) = sig.split_once(')').ok_or(HookRefusal::Malformed)?;
-    let params = frida_params(params)?;
-    match descriptor(ret, true) {
-        Ok((_, len)) if len == ret.len() => {}
-        Ok(_) | Err(_) => return Err(HookRefusal::Ambiguous),
-    }
-    if name == "<clinit>" {
+    let o = whole_overload(key)?;
+    Ok(HookTemplate {
+        name_hint: name_hint("hook", &o.class, &o.method),
+        text: java_hook_template(&o.class, &o.method, Some(&o.params)),
+    })
+}
+
+/// Method `key` read by the one descriptor parser (`aemu_frida`
+/// `parse_overload`, which `java_params` serves), then refused when it is
+/// a static initializer or a name the templates would cut.
+fn whole_overload(key: &str) -> Result<Overload, HookRefusal> {
+    let o = parse_overload(key).map_err(|e| match e {
+        ScriptError::AmbiguousKey => HookRefusal::Ambiguous,
+        ScriptError::TooManyParams => HookRefusal::TooLong,
+        _ => HookRefusal::Malformed,
+    })?;
+    if o.method == "<clinit>" {
         return Err(HookRefusal::StaticInitializer);
     }
     let too_long = |t: &str| t.chars().count() > MAX_TEMPLATE_INPUT;
-    if too_long(&class) || too_long(name) || params.iter().any(|p| too_long(p)) {
+    if too_long(&o.class) || too_long(&o.method) || o.params.iter().any(|p| too_long(p)) {
         return Err(HookRefusal::TooLong);
     }
+    Ok(o)
+}
+
+/// The JSON value a parameter of `type_name` starts at in "Call this…":
+/// 0, false, an empty string, a one-character string for `char`, else
+/// null (the user types the real values).
+fn default_arg(type_name: &str) -> &'static str {
+    match type_name {
+        "byte" | "short" | "int" | "long" | "float" | "double" => "0",
+        "boolean" => "false",
+        "char" => "\"a\"",
+        "java.lang.String" => "\"\"",
+        _ => "null",
+    }
+}
+
+/// "Call this…" on method `key` (D5.2): the *Call on a live instance*
+/// template for that exact overload, prefilled with a placeholder value
+/// per parameter, on the first live instance. The key carries no access
+/// flags, so the template checks the kind at run time and calls a static
+/// method once on its class. Read as [`java_method_hook`] reads it; a
+/// constructor is refused too.
+pub fn call_this(key: &str) -> Result<HookTemplate, HookRefusal> {
+    let o = whole_overload(key)?;
+    if o.method == "<init>" {
+        return Err(HookRefusal::Constructor);
+    }
+    let args: Vec<&str> = o.params.iter().map(|p| default_arg(p)).collect();
+    let text = call_instance_template(&o, &format!("[{}]", args.join(", ")), 1)
+        .map_err(|_| HookRefusal::TooLong)?;
     Ok(HookTemplate {
-        name_hint: name_hint(&class, name),
-        text: java_hook_template(&class, name, Some(&params)),
+        name_hint: name_hint("call", &o.class, &o.method),
+        text,
     })
 }
 
@@ -158,81 +183,17 @@ pub fn native_export_hook(
     }
     let file = lib_file(lib_key)?;
     Ok(HookTemplate {
-        name_hint: name_hint("", symbol),
+        name_hint: name_hint("hook", "", symbol),
         text: native_hook_template(file, symbol),
     })
 }
 
-/// Class descriptor `Lpkg/Cls;` as its Java name: each `/` part is
-/// non-empty and holds no [`NAME_BREAKERS`].
-fn class_name(desc: &str) -> Result<String, HookRefusal> {
-    let inner = desc
-        .strip_prefix('L')
-        .and_then(|d| d.strip_suffix(';'))
-        .ok_or(HookRefusal::Malformed)?;
-    if inner.is_empty() {
-        return Err(HookRefusal::Malformed);
-    }
-    if inner
-        .split('/')
-        .any(|part| part.is_empty() || part.contains(NAME_BREAKERS))
-    {
-        return Err(HookRefusal::Ambiguous);
-    }
-    Ok(inner.replace('/', "."))
-}
-
-/// The descriptor at the start of `s` as Frida names it, and its length;
-/// `V` only where `void_ok`.
-fn descriptor(s: &str, void_ok: bool) -> Result<(String, usize), HookRefusal> {
-    let dims = s.bytes().take_while(|b| *b == b'[').count();
-    if dims > 255 {
-        return Err(HookRefusal::Malformed);
-    }
-    // `[` is one byte, so `dims` is a character boundary.
-    let base = s.get(dims..).ok_or(HookRefusal::Malformed)?;
-    let len = match base.bytes().next().ok_or(HookRefusal::Malformed)? {
-        b'V' if void_ok && dims == 0 => 1,
-        b'Z' | b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D' => 1,
-        b'L' => {
-            let end = base.find(';').ok_or(HookRefusal::Malformed)?;
-            let class = base.get(..=end).ok_or(HookRefusal::Malformed)?;
-            class_name(class)?;
-            end + 1
-        }
-        _ => return Err(HookRefusal::Malformed),
-    };
-    let end = dims + len;
-    let desc = s.get(..end).ok_or(HookRefusal::Malformed)?;
-    let name = if dims > 0 {
-        desc.replace('/', ".")
-    } else {
-        aemu_apk::java_type(desc)
-    };
-    Ok((name, end))
-}
-
-/// The parameter descriptors as Frida's `overload(…)` names them: a
-/// primitive or class by its Java name, an array as its descriptor with
-/// dots. The whole list must parse; more than Frida takes is too long.
-fn frida_params(mut list: &str) -> Result<Vec<String>, HookRefusal> {
-    let mut out = Vec::new();
-    while !list.is_empty() {
-        if out.len() >= MAX_TEMPLATE_PARAMS {
-            return Err(HookRefusal::TooLong);
-        }
-        let (name, len) = descriptor(list, false)?;
-        out.push(name);
-        list = list.get(len..).ok_or(HookRefusal::Malformed)?;
-    }
-    Ok(out)
-}
-
-/// `hook-<class>-<method>` in lower case, only `[a-z0-9-]`, at most
-/// `MAX_SCRIPT_NAME` characters.
-fn name_hint(class: &str, method: &str) -> String {
+/// `<prefix>-<class>-<method>` in lower case, only `[a-z0-9-]`, at most
+/// `MAX_SCRIPT_NAME` characters (`<prefix>-method` when the names give
+/// nothing usable).
+fn name_hint(prefix: &str, class: &str, method: &str) -> String {
     let simple = class.rsplit(['.', '$']).next().unwrap_or(class);
-    let mut out = String::from("hook");
+    let mut out = String::from(prefix);
     for word in [simple, method] {
         let mut part = String::new();
         for c in word.chars() {
@@ -253,8 +214,8 @@ fn name_hint(class: &str, method: &str) -> String {
     while cut.ends_with('-') {
         cut.pop();
     }
-    if cut == "hook" || !valid_script_name(&cut) {
-        FALLBACK_NAME.to_owned()
+    if cut == prefix || !valid_script_name(&cut) {
+        format!("{prefix}-method")
     } else {
         cut
     }
@@ -309,7 +270,10 @@ mod tests {
         ] {
             assert!(java_method_hook(key).is_err(), "{key:?}");
         }
-        let many = format!("La;->m({})V", "I".repeat(MAX_TEMPLATE_PARAMS + 1));
+        let many = format!(
+            "La;->m({})V",
+            "I".repeat(aemu_frida::MAX_TEMPLATE_PARAMS + 1)
+        );
         assert!(java_method_hook(&many).is_err());
     }
 
@@ -484,5 +448,58 @@ mod tests {
         let at_cap = format!("L{};->m()V", "a".repeat(n));
         let t = java_method_hook(&at_cap).expect("fits");
         assert!(t.text.contains(&format!("\"{}\"", "a".repeat(n))));
+    }
+
+    // ---- M7 T3: one descriptor parser, and "Call this…" ----
+
+    /// `java_method_hook` reads keys through `aemu_frida::parse_overload`
+    /// and still gives today's texts: the exact `java_hook_template` of the
+    /// parsed overload.
+    #[test]
+    fn hook_rs_uses_the_shared_params_parser() {
+        let key = "Lcom/ex/Login;->check(Ljava/lang/String;I[B[[Ljava/lang/Object;J)Z";
+        let o = parse_overload(key).expect("parses");
+        assert_eq!(
+            o.params,
+            aemu_frida::java_params("Ljava/lang/String;I[B[[Ljava/lang/Object;J").expect("list")
+        );
+        let t = java_method_hook(key).expect("hook");
+        assert_eq!(
+            t.text,
+            java_hook_template("com.ex.Login", "check", Some(&o.params))
+        );
+        assert_eq!(t.name_hint, "hook-login-check");
+    }
+
+    #[test]
+    fn call_this_static_and_instance() {
+        let t = call_this("Lcom/a/Pin;->check(ILjava/lang/String;Z[BLjava/util/List;CD)Z")
+            .expect("callable");
+        assert_eq!(t.name_hint, "call-pin-check");
+        assert!(
+            t.text
+                .contains(r#"const ARGS_JSON = "[0, \"\", false, null, null, \"a\", 0]";"#),
+            "{}",
+            t.text
+        );
+        assert!(t.text.contains(r#"const CLASS_NAME = "com.a.Pin";"#));
+        // The instance template on the first instance; a static method is
+        // called once on its class (the kind is checked at run time).
+        assert!(t.text.contains(r#"const MODE = "instance";"#), "{}", t.text);
+        assert!(t.text.contains("const FIRST_N = 1;"));
+        assert!(t.text.contains("ov.type === STATIC_METHOD"));
+        let t = call_this("La/B;->m()V").expect("no parameters");
+        assert!(t.text.contains(r#"const ARGS_JSON = "[]";"#), "{}", t.text);
+        // Read as "Hook this" reads it; constructors are refused too.
+        assert_eq!(call_this("La;-><init>()V"), Err(HookRefusal::Constructor));
+        assert_eq!(
+            call_this("La;-><clinit>()V"),
+            Err(HookRefusal::StaticInitializer)
+        );
+        assert_eq!(call_this("La;->m(I)VV"), Err(HookRefusal::Ambiguous));
+        assert_eq!(call_this("La;->m(Q)V"), Err(HookRefusal::Malformed));
+        let long = format!("La;->{}()V", "m".repeat(MAX_TEMPLATE_INPUT + 1));
+        assert_eq!(call_this(&long), Err(HookRefusal::TooLong));
+        assert!(!format!("{:?}", call_this("La/Secret;->m()V")).contains("Secret"));
     }
 }

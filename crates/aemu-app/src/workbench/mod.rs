@@ -39,7 +39,7 @@ use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
     Command, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
-    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, framework_note,
+    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, call_this, framework_note,
     java_method_hook, native_export_hook, split_entry_key,
 };
 use code::{CodeAction, CodePane};
@@ -487,6 +487,7 @@ impl WorkbenchWindow {
         match action {
             CodeAction::Go(place) => self.go(place),
             CodeAction::Hook(key) => self.hook(&key),
+            CodeAction::Call(key) => self.call(&key),
             CodeAction::Copy(text, note) => {
                 self.clipboard = Some(text);
                 self.notice = Some(note.to_owned());
@@ -506,6 +507,15 @@ impl WorkbenchWindow {
     /// window, or (no device) to the clipboard.
     fn hook(&mut self, key: &str) {
         match java_method_hook(key) {
+            Ok(t) => self.hand_off(t, None),
+            Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
+        }
+    }
+
+    /// "Call this…" on method `key` (M7 D5.2): the call template goes where
+    /// a hook template goes.
+    fn call(&mut self, key: &str) {
+        match call_this(key) {
             Ok(t) => self.hand_off(t, None),
             Err(r) => self.notice = Some(code::refusal_text(r).to_owned()),
         }
