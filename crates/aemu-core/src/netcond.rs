@@ -352,13 +352,20 @@ async fn device_run(
                     sanitize_text(&e.to_string()),
                 )
             })?;
+        // Every command runs; only the text kept is capped (a little over
+        // the cap, which `plain_reply` then cuts).
+        if out.len() > MAX_NET_REPLY {
+            continue;
+        }
         if !out.is_empty() && !reply.trim().is_empty() {
             out.push('\n');
         }
-        out.push_str(reply.trim_end());
-        if out.len() > MAX_NET_REPLY {
-            break;
+        let reply = reply.trim_end();
+        let mut end = reply.len().min(MAX_NET_REPLY + 1 - out.len());
+        while !reply.is_char_boundary(end) {
+            end -= 1;
         }
+        out.push_str(&reply[..end]);
     }
     Ok(plain_reply(&out))
 }

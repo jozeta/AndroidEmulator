@@ -211,3 +211,27 @@ fn doze_and_standby_run_mark_and_reads_add_none() {
     }
     a.end();
 }
+
+#[test]
+fn long_first_reply_still_runs_every_command_and_caps_the_text() {
+    // Leave Doze's first command answers with more than the reply cap.
+    let long = "x".repeat(100) + "\n";
+    let mut a = Attached::new(&[AdbRule::ok(
+        "*\"'dumpsys' 'deviceidle' 'unforce'\"*",
+        &long.repeat(MAX_NET_REPLY / 100 + 100),
+    )]);
+    let id = a.id.clone();
+    net(&a.h, &id, NetCommand::LeaveDoze);
+    let reply = answer(&mut a.h, &id).unwrap();
+    assert!(reply.len() <= MAX_NET_REPLY, "{}", reply.len());
+    assert!(reply.len() > MAX_NET_REPLY - 200, "{}", reply.len());
+    // The second command ran all the same, and then the marker.
+    assert!(
+        argv(&a.h.adb_log)
+            .iter()
+            .any(|l| l == "'dumpsys' 'battery' 'reset'"),
+        "battery reset was skipped"
+    );
+    assert_eq!(markers_of(&a.h, &id), [MarkerKind::DozeOff]);
+    a.end();
+}
