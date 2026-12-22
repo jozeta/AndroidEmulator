@@ -1289,8 +1289,14 @@ fn field_name(name: &str) -> String {
 /// Whether a body field named `name` is masked: a token or password
 /// parameter, or one of [`BODY_SECRET_NAMES`].
 fn secret_field(name: &str) -> bool {
-    let name = field_name(name);
-    crate::is_token_param(&name) || BODY_SECRET_NAMES.contains(&name.as_str())
+    let whole = field_name(name);
+    let secret = |n: &str| crate::is_token_param(n) || BODY_SECRET_NAMES.contains(&n);
+    // A nested name (`user[password]`, `user.password`) counts by any part.
+    secret(&whole)
+        || whole
+            .split(['[', ']', '.'])
+            .filter(|part| !part.is_empty())
+            .any(secret)
 }
 
 /// How deep JSON held in a string value is parsed again (a string whose
@@ -1301,7 +1307,10 @@ const MAX_JSON_IN_STRING: usize = 4;
 /// secret-named key (the key as serde decoded it, escapes and all) set to
 /// the redaction marker; a string value whose text is a JSON object or
 /// array is parsed and masked the same way (to [`MAX_JSON_IN_STRING`]
-/// levels). Whether anything was masked.
+/// levels). Fail closed (fix round 3): a string with a secret `name=` pair
+/// ([`has_secret_pair`]) or naming a secret field ([`names_a_secret_field`]),
+/// and a JSON-shaped string that won't parse or is
+/// past the depth limit, becomes the marker. Whether anything was masked.
 fn mask_json(v: &mut Value, depth: usize) -> bool {
     match v {
         Value::Object(m) => {
@@ -1324,11 +1333,25 @@ fn mask_json(v: &mut Value, depth: usize) -> bool {
             }
             changed
         }
-        Value::String(s)
-            if depth < MAX_JSON_IN_STRING && s.trim_start().starts_with(['{', '[']) =>
-        {
-            let Ok(mut inner) = serde_json::from_str::<Value>(s) else {
+        Value::String(s) => {
+            let json_shaped = json_text(s).starts_with(['{', '[']);
+            // JSON held in the string is walked like the body; any other
+            // text is the marker when it holds or names a secret field.
+            let hide = if json_shaped {
+                depth >= MAX_JSON_IN_STRING
+            } else {
+                has_secret_pair(s) || names_a_secret_field(s)
+            };
+            if hide {
+                *s = crate::REDACTED.to_owned();
+                return true;
+            }
+            if !json_shaped {
                 return false;
+            }
+            let Ok(mut inner) = serde_json::from_str::<Value>(json_text(s)) else {
+                *s = crate::REDACTED.to_owned();
+                return true;
             };
             if !mask_json(&mut inner, depth + 1) {
                 return false;
@@ -1340,10 +1363,115 @@ fn mask_json(v: &mut Value, depth: usize) -> bool {
     }
 }
 
-/// Whether `text` has a form's shape: no whitespace and at least one `=`.
-/// Empty pairs (a trailing `&`, `&&`) and bare names are a form's too.
+/// Anti-hijacking prefixes servers put before JSON, longest first.
+const JSON_PREFIXES: [&str; 4] = [")]}',", ")]}'", "while(1);", "for(;;);"];
+
+/// `text` without surrounding whitespace, a UTF-8 BOM and one known
+/// anti-hijacking prefix ([`JSON_PREFIXES`]): what is parsed as JSON.
+fn json_text(text: &str) -> &str {
+    let t = text.trim().trim_matches('\u{feff}').trim();
+    JSON_PREFIXES
+        .iter()
+        .find_map(|p| t.strip_prefix(p))
+        .map_or(t, str::trim)
+}
+
+/// Whether a character may be in a urlencoded form's name.
+fn form_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '%' | '+' | '*' | '[' | ']')
+}
+
+/// Whether `text` is a urlencoded form by a strict grammar (fix round 3):
+/// pairs split on `&` only (empty pairs allowed), at least one `=`, each
+/// name non-empty and made of [`form_name_char`]s (a bare name is a pair),
+/// and no value holding whitespace, a control character or a raw `=`, `;`,
+/// `,`, quote, `{` or `}`.
 fn form_shaped(text: &str) -> bool {
-    !text.is_empty() && !text.contains(char::is_whitespace) && text.contains('=')
+    let value_ok = |v: &str| {
+        !v.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '=' | ';' | ',' | '"' | '\'' | '{' | '}')
+        })
+    };
+    text.contains('=')
+        && text.split('&').all(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            pair.is_empty()
+                || (!name.is_empty() && name.chars().all(form_name_char) && value_ok(value))
+        })
+}
+
+/// Whether a form value left unmasked (its name isn't secret) holds a
+/// secret field once decoded (`%XX`, `+` as a space): such a form is only
+/// its size.
+fn form_hides_a_secret(text: &str) -> bool {
+    let mut found = false;
+    for pair in text.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if secret_field(&percent_decoded(name)) {
+            continue;
+        }
+        let spaced: String = value
+            .chars()
+            .map(|c| if c == '+' { ' ' } else { c })
+            .collect();
+        let value = percent_decoded(&spaced);
+        found |= has_secret_pair(&value) || names_a_secret_field(&value);
+    }
+    found
+}
+
+/// Whether a character may be in a field name [`names_a_secret_field`]
+/// reads out of free text.
+fn field_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Whether `text` names a secret field ([`secret_field`], case ignored)
+/// next to `=`, `:`, a quote, `<`, `>`, `[`, `]` or `.` (spaces after it
+/// read through): `password=`, `"pin":`, `<password>`, `secret : x`,
+/// `name="password"`, `user[password]`, `data.password`.
+fn names_a_secret_field(text: &str) -> bool {
+    let mut found = false;
+    let mut start: Option<usize> = None;
+    let ends = text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')));
+    for (i, c) in ends {
+        match (field_name_char(c), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                start = None;
+                if !secret_field(text.get(s..i).unwrap_or_default()) {
+                    continue;
+                }
+                let before = text.get(..s).and_then(|t| t.chars().next_back());
+                let after = text
+                    .get(i..)
+                    .unwrap_or_default()
+                    .chars()
+                    .find(|c| !matches!(c, ' ' | '\t'));
+                found |= matches!(before, Some('"' | '\'' | '<' | '>' | '[' | ']' | '.'))
+                    || matches!(
+                        after,
+                        Some('=' | ':' | '"' | '\'' | '<' | '>' | '[' | ']' | '.')
+                    );
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The request or response's Content-Type, lower case; only a fail-closed
+/// signal, never the choice of masker.
+fn content_type(headers: &[Header]) -> String {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| String::from_utf8_lossy(&h.value).to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 /// Whether a name character of a `name=` pair, as [`has_secret_pair`]
@@ -1394,44 +1522,53 @@ fn has_secret_pair(text: &str) -> bool {
     found
 }
 
-/// A body as shown, chosen by its shape, never its label (D20.7, fix round
-/// 2's ruling "parse or size"):
-/// - JSON-shaped (`{` or `[`) and complete: parsed, every secret-named
-///   member's whole value masked ([`mask_json`]), serialized again;
-/// - form-shaped: its pairs masked as the URL's query, with the MCP names;
-/// - anything else: the secret rules only.
+/// A body as shown (D20.7). Closed world (fix round 3's ruling): a body is
+/// shown only in one of three known shapes, anything else that may hold a
+/// secret field is only its size.
+/// - JSON (after a BOM and a known prefix, [`json_text`]), any value a
+///   top-level string too, complete and parsed: every secret-named
+///   member's whole value masked ([`mask_json`]), serialized again. Labelled
+///   json or shaped `{`/`[` but cut or unparsable: size only.
+/// - A strict urlencoded form ([`form_shaped`]): its pairs masked as the
+///   URL's query, with the MCP names; size only when a value left holds a
+///   secret field ([`form_hides_a_secret`]), or when cut with a secret name.
+/// - Anything else: size only when it names a secret field
+///   ([`names_a_secret_field`], [`has_secret_pair`]), else the secret rules.
 ///
-/// Fail closed (fix round 2's ruling): a structured body (JSON-shaped, or
-/// holding any `name=` pair with a secret name) that is cut or can't be
-/// parsed is only its size, credentials or not; so is any body that is cut
-/// or can't be parsed when the flow has credentials. The result is cleaned and redacted whole, then cut to
+/// A body labelled `multipart/` is always only its size. A body that isn't
+/// JSON or a form is also only its size in a flow with credentials. The result is cleaned and redacted whole, then cut to
 /// [`MAX_BODY_TEXT`]. Binary bodies are their size.
-fn body_text(b: &BodyBytes, has_credentials: bool) -> (String, bool) {
+fn body_text(b: &BodyBytes, content_type: &str, has_credentials: bool) -> (String, bool) {
     let (text, cut) = raw_body_text(b);
     let Some(text) = text else {
         return (binary_size(b), false);
     };
     let size_only = || (format!("{}, {} bytes", crate::REDACTED, b.stored), false);
-    let trimmed = text.trim();
-    let parsed = if trimmed.starts_with(['{', '[']) {
-        if cut {
-            None
-        } else {
-            serde_json::from_str::<Value>(trimmed).ok().map(|mut v| {
-                mask_json(&mut v, 0);
-                serde_json::to_string(&v).unwrap_or_default()
-            })
-        }
-    } else if form_shaped(trimmed) && !cut {
-        Some(crate::redacted_form_body(trimmed, &flagged, &secret_field))
-    } else {
+    // Multipart parts carry fields by name in many forms: never shown.
+    if content_type.trim().starts_with("multipart/") {
+        return size_only();
+    }
+    let json = json_text(text);
+    let parsed = if cut {
         None
+    } else {
+        serde_json::from_str::<Value>(json).ok()
     };
-    let structured = trimmed.starts_with(['{', '[']) || has_secret_pair(trimmed);
-    let masked = match parsed {
-        Some(t) => t,
-        None if structured || has_credentials => return size_only(),
-        None => text.to_owned(),
+    let trimmed = text.trim();
+    let masked = if let Some(mut v) = parsed {
+        mask_json(&mut v, 0);
+        serde_json::to_string(&v).unwrap_or_default()
+    } else if content_type.contains("json") || json.starts_with(['{', '[']) {
+        return size_only();
+    } else if form_shaped(trimmed) {
+        if (cut && has_secret_pair(trimmed)) || form_hides_a_secret(trimmed) {
+            return size_only();
+        }
+        crate::redacted_form_body(trimmed, &flagged, &secret_field)
+    } else if has_credentials || has_secret_pair(text) || names_a_secret_field(text) {
+        return size_only();
+    } else {
+        text.to_owned()
     };
     let masked = clean(&masked);
     let end = floor_char(&masked, MAX_BODY_TEXT);
@@ -1499,7 +1636,7 @@ fn traffic_flow(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError>
     let mut cut = false;
     let mut facts = Map::new();
     if let Some(b) = &f.req_body {
-        let (body, c) = body_text(b, f.has_credentials);
+        let (body, c) = body_text(b, &content_type(&f.req_headers), f.has_credentials);
         cut |= c;
         facts.insert("request_body_bytes".into(), json!(b.stored));
         text.push('\n');
@@ -1510,7 +1647,7 @@ fn traffic_flow(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError>
     text.push_str(&head_text(&status_line, &f.res_headers));
     text.push('\n');
     if let Some(b) = &f.res_body {
-        let (body, c) = body_text(b, f.has_credentials);
+        let (body, c) = body_text(b, &content_type(&f.res_headers), f.has_credentials);
         cut |= c;
         facts.insert("response_body_bytes".into(), json!(b.stored));
         text.push('\n');
@@ -3278,12 +3415,82 @@ mod tests {
                 "{ct}: {text}"
             );
         }
-        // A form labelled as JSON is masked as a form.
-        let text = flow_text(login_flow("application/json", "user=bob&pin=4711", false)).await;
+        // A body labelled as JSON that doesn't parse is only its size (fix
+        // round 3), even when it is a form.
+        let form = "user=bob&pin=4711";
+        let text = flow_text(login_flow("application/json", form, false)).await;
         assert!(
-            !text.contains("4711") && text.contains("user=bob"),
+            !text.contains("4711") && text.contains(&format!("{} bytes", form.len())),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn bodies_outside_the_known_shapes_fail_closed() {
+        // Shown, with the secret masked: JSON behind a BOM or a prefix, a
+        // top-level string holding JSON, a nested string that won't parse,
+        // and a string value with a secret pair.
+        for body in [
+            "\u{feff}{\"pin\":\"4711\",\"u\":\"bob\"}",
+            ")]}'\n{\"pin\":\"4711\",\"u\":\"bob\"}",
+            ")]}',\n{\"pin\":\"4711\",\"u\":\"bob\"}",
+            "while(1);{\"pin\":\"4711\",\"u\":\"bob\"}",
+            "\"{\\\"pin\\\":\\\"4711\\\",\\\"u\\\":\\\"bob\\\"}\"",
+            r#"{"payload":"{pin: 4711}","u":"bob"}"#,
+            r#"{"redirect":"https://h/cb?code=4711","u":"bob"}"#,
+            r#"{"form":"code=4711","u":"bob"}"#,
+            r#"{"yaml":"pin: 4711","u":"bob"}"#,
+            r#"{"user.password":"4711","u":"bob"}"#,
+            r#"{"user[pin]":"4711","u":"bob"}"#,
+        ] {
+            let text = flow_text(login_flow("text/plain", body, false)).await;
+            assert!(
+                !text.contains("4711") && text.contains("bob"),
+                "{body}: {text}"
+            );
+        }
+        // Size only: a form value holding a pair or JSON, XML, YAML and a
+        // multipart part named after a secret field.
+        for (ct, body) in [
+            ("", "a=1;password=pw7q"),
+            ("", r#"x={"password":"pw7q"}"#),
+            ("application/x-www-form-urlencoded", "x=a%3Bpassword%3Dpw7q"),
+            (
+                "text/xml",
+                "<login><user>bob</user><password>pw7q</password></login>",
+            ),
+            ("application/yaml", "user: bob\npassword: pw7q\n"),
+            ("text/plain", "Secret : pw7q"),
+            ("text/plain", "user[password]=pw7q now"),
+            ("text/plain", "set data.password to pw7q"),
+            (
+                "multipart/form-data; boundary=b",
+                "--b\r\nContent-Disposition: form-data; name=\"user[password]\"\r\n\r\npw7q\r\n--b--\r\n",
+            ),
+            (
+                "multipart/form-data; boundary=b",
+                "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\npw7q\r\n--b--\r\n",
+            ),
+            (
+                "multipart/form-data; boundary=b",
+                "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\npw7q\r\n--b--\r\n",
+            ),
+        ] {
+            let text = flow_text(login_flow(ct, body, false)).await;
+            assert!(
+                !text.contains("pw7q") && text.contains(&format!("{} bytes", body.len())),
+                "{body}: {text}"
+            );
+        }
+        // A cut form with a secret name: size only.
+        let mut f = login_flow("", "user=bob&pin=47", false);
+        if let Some(b) = f.req_body.as_mut() {
+            b.stored = 500_000;
+        }
+        assert!(flow_text(f).await.contains("500000 bytes"));
+        // Plain text with no secret field name stays shown.
+        let text = flow_text(login_flow("text/html", "<p>Hello bob</p>", false)).await;
+        assert!(text.contains("Hello bob"), "{text}");
     }
 
     #[tokio::test]
