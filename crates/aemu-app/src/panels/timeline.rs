@@ -260,7 +260,7 @@ fn build_rows_where(
         .map(|(seq, (_, t))| (*seq, unix_ms(*t).saturating_neg()))
         .collect();
     line_times.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
-    let mut items = merge_timeline(&flow_times, &line_times, MAX_TIMELINE);
+    let mut items = merge_timeline(&flow_times, &line_times, &[], MAX_TIMELINE);
     items.reverse();
     items
         .into_iter()
@@ -284,6 +284,8 @@ fn build_rows_where(
                     text: sanitize_line(&truncate(&m.text, ROW_TEXT), false),
                 })
             }
+            // None are passed yet: M7 Task 7 draws our actions' markers.
+            TimelineItem::Marker(_) => None,
         })
         .collect()
 }

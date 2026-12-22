@@ -396,6 +396,13 @@ pub fn fail_global_deletes(dir: &Path, on: bool) {
     }
 }
 
+/// What `am get-inactive <package>` prints for an app in App Standby (for a
+/// [`scripted_adb`] rule).
+pub const AM_GET_INACTIVE_IDLE: &str = "Idle=true\n";
+
+/// What `am get-inactive <package>` prints for an active app.
+pub const AM_GET_INACTIVE_ACTIVE: &str = "Idle=false\n";
+
 /// The lines a fake adb logged (empty if it never ran).
 pub fn argv(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)

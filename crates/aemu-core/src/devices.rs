@@ -257,6 +257,7 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     core.live().remove(id);
     drop(core.kept_db_copies.take(id));
     core.frames.remove(id);
+    core.markers.forget(id);
     let home = core.paths.avd_home.clone();
     let ui = crate::ui_state::UiStateStore::new(&core.paths.root);
     let backups = crate::filebackup::BackupStore::new(core.paths.backups.clone());

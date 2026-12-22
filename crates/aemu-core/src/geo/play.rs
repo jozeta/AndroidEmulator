@@ -16,6 +16,7 @@
 //!   Back and forth turns at each end. A route of one place plays once.
 
 use super::route::{MAX_ROUTE_POINTS, RoutePoint};
+use crate::netcond::MarkerKind;
 use crate::sim::SimUpdate;
 use crate::state::SharedCore;
 use crate::tools::ToolUpdate;
@@ -528,12 +529,15 @@ impl Playbacks {
     }
 
     /// The task with `generation` ended by itself: its entry goes, unless a
-    /// newer playback replaced it.
-    fn ended(&self, id: &str, generation: u64) {
+    /// newer playback replaced it. Whether it was still the device's
+    /// playback.
+    fn ended(&self, id: &str, generation: u64) -> bool {
         let mut map = self.lock();
-        if map.get(id).is_some_and(|p| p.generation == generation) {
+        let current = map.get(id).is_some_and(|p| p.generation == generation);
+        if current {
             map.remove(id);
         }
+        current
     }
 }
 
@@ -546,6 +550,9 @@ pub(crate) fn play(core: &SharedCore, id: &str, plan: PlayPlan) -> Result<(), Us
     let generation = routes.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (pause, paused) = watch::channel(false);
     let at = Arc::new(AtomicUsize::new(0));
+    // Nothing can fail from here: marked before the task can end (and mark
+    // its stop).
+    crate::netcond::mark(core, id, MarkerKind::RouteStarted);
     // Held across the spawn: the task's own end finds its entry.
     let mut map = routes.lock();
     if let Some(old) = map.remove(id) {
@@ -590,9 +597,12 @@ pub(crate) fn pause(core: &SharedCore, id: &str) -> Result<SimUpdate, UserError>
     })
 }
 
-/// `StopRoute`: ends the device's playback, if any.
+/// `StopRoute`: ends the device's playback, if any (marked on the
+/// Timeline only then).
 pub(crate) fn stop(core: &SharedCore, id: &str) -> Option<SimUpdate> {
-    core.routes.end(id).map(|index| SimUpdate::RouteAt {
+    let index = core.routes.end(id)?;
+    crate::netcond::mark(core, id, MarkerKind::RouteStopped);
+    Some(SimUpdate::RouteAt {
         index,
         playing: false,
     })
@@ -692,7 +702,10 @@ async fn run(
             playing: true,
         });
     }
-    core.routes.ended(&id, generation);
+    // Played to the end: marked only when no newer playback replaced it.
+    if core.routes.ended(&id, generation) {
+        crate::netcond::mark(&core, &id, MarkerKind::RouteStopped);
+    }
     emit(SimUpdate::RouteAt {
         index: at.load(Ordering::SeqCst),
         playing: false,

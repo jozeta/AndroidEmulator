@@ -506,3 +506,87 @@ fn playback_stops_on_device_stop_window_close_and_quit() {
     a.h.quit(false);
     assert_quiet(&a);
 }
+
+/// The kinds of the latest `TimelineMarkers` of the device seen so far.
+fn marker_kinds(a: &Attached) -> Vec<MarkerKind> {
+    a.h.seen
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::TimelineMarkers { device, markers } if *device == a.id => {
+                Some(markers.iter().map(|m| m.what.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn route_start_and_stop_mark() {
+    let mut a = Attached::new(&[]);
+    let id = a.id.clone();
+    let before = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    play(&mut a);
+    assert_eq!(marker_kinds(&a), [MarkerKind::RouteStarted]);
+    sim(&a, SimCommand::StopRoute);
+    // The marker is sent before the stop's `Done`.
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::Done(SimCommandKind::StopRoute))
+        )
+    });
+    assert_eq!(
+        marker_kinds(&a),
+        [MarkerKind::RouteStarted, MarkerKind::RouteStopped]
+    );
+    let times: Vec<i64> =
+        a.h.seen
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::TimelineMarkers { markers, .. } => {
+                    Some(markers.iter().map(|m| m.at_ms).collect())
+                }
+                _ => None,
+            })
+            .unwrap();
+    assert!(times.iter().all(|t| *t >= before), "{times:?}");
+    assert!(times[0] <= times[1]);
+    // A refused plan and a Stop with nothing playing mark nothing.
+    let mut bad = looping_route();
+    bad.multiplier = 3;
+    sim(&a, SimCommand::PlayRoute(bad));
+    assert!(matches!(next(&mut a), SimUpdate::Failed(_)));
+    sim(&a, SimCommand::StopRoute);
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::Done(SimCommandKind::StopRoute))
+        )
+    });
+    a.h.drain(Duration::from_millis(200));
+    assert_eq!(marker_kinds(&a).len(), 2);
+
+    // A route played to its end is marked as stopped too.
+    let mut once = looping_route();
+    once.repeat = Repeat::Off;
+    once.points.truncate(1);
+    sim(&a, SimCommand::PlayRoute(once));
+    a.h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::Sim(SimUpdate::RouteAt { playing: false, .. })
+        )
+    });
+    assert_eq!(
+        marker_kinds(&a),
+        [
+            MarkerKind::RouteStarted,
+            MarkerKind::RouteStopped,
+            MarkerKind::RouteStarted,
+            MarkerKind::RouteStopped,
+        ]
+    );
+    a.end();
+}

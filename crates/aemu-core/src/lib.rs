@@ -39,6 +39,7 @@ mod launcher;
 mod logevents;
 mod logquery;
 mod media;
+mod netcond;
 mod proxy;
 mod repeater;
 mod rules;
@@ -97,6 +98,8 @@ pub use aemu_certs::{
     CertCurrency, CertStatus, ExportPassword, IdentityStatus, PKCS12_WARNING, PublicFormat,
     TrustStore,
 };
+/// The typed console values of the network controls (F7).
+pub use aemu_emulator::{DelayPreset, GsmState, NetDelay, NetSpeed, SpeedPreset};
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 /// Where a line of a custom script's output came from (from `aemu-frida`).
 pub use aemu_frida::OutputKind;
@@ -231,6 +234,10 @@ pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
+};
+pub use netcond::{
+    MAX_MARKERS, MAX_NET_REPLY, Marker, MarkerKind, NOTE_WIFI, NetCommand, NetReply, doze_argv,
+    get_inactive_argv, marker_for, parse_inactive, standby_argv,
 };
 pub use proxy::{
     CREDENTIALS_LEFT_OUT, DECODE_FAILED, ENDPOINTS_SAVE_FAILED, FINDINGS_SAVE_FAILED,
@@ -505,6 +512,12 @@ pub enum Event {
     DeviceClock {
         device: String,
         clock: Result<DeviceClock, UserError>,
+    },
+    /// A device's Timeline markers (our own actions, D7.5), oldest first,
+    /// all of them (at most `MAX_MARKERS`), after each new one.
+    TimelineMarkers {
+        device: String,
+        markers: Vec<Marker>,
     },
     /// The answer to (or output of) a developer tool command for a device;
     /// also an error the core can pin on one device (its rotation, input or
@@ -1219,6 +1232,7 @@ fn build_core(
         open_workspaces: workspace::OpenWorkspaces::default(),
         workbenches: workbench::Workbenches::default(),
         routes: geo::play::Playbacks::default(),
+        markers: netcond::Markers::default(),
     });
     (core, devices_rx, certs_rx, warning)
 }

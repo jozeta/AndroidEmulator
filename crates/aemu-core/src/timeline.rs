@@ -168,20 +168,25 @@ pub enum TimelineItem {
     Flow(FlowId),
     /// A log line, by its sequence number.
     Log(u64),
+    /// One of our own actions, by its `Marker::id` (D7.5).
+    Marker(u64),
 }
 
-/// Flows and log lines in one list ordered by time (Unix milliseconds); items
-/// with the same time keep their order, flows before lines. At most `max`
-/// (and never more than [`MAX_TIMELINE`]) of the earliest.
+/// Flows, log lines and markers (by id) in one list ordered by time (Unix
+/// milliseconds); items with the same time keep their order, flows before
+/// lines before markers. At most `max` (and never more than
+/// [`MAX_TIMELINE`]) of the earliest.
 pub fn merge_timeline(
     flows: &[(FlowId, i64)],
     logs: &[(u64, i64)],
+    markers: &[(u64, i64)],
     max: usize,
 ) -> Vec<TimelineItem> {
     let mut all: Vec<(i64, TimelineItem)> = flows
         .iter()
         .map(|&(id, t)| (t, TimelineItem::Flow(id)))
         .chain(logs.iter().map(|&(seq, t)| (t, TimelineItem::Log(seq))))
+        .chain(markers.iter().map(|&(id, t)| (t, TimelineItem::Marker(id))))
         .collect();
     all.sort_by_key(|&(t, _)| t);
     all.truncate(max.min(MAX_TIMELINE));
@@ -349,7 +354,7 @@ mod tests {
     fn merge_is_time_ordered_and_capped() {
         let flows = [(FlowId(1), 300), (FlowId(2), 100), (FlowId(3), 200)];
         let logs = [(10, 150), (11, 100), (12, 400)];
-        let all = merge_timeline(&flows, &logs, 100);
+        let all = merge_timeline(&flows, &logs, &[], 100);
         assert_eq!(
             all,
             vec![
@@ -361,10 +366,41 @@ mod tests {
                 TimelineItem::Log(12),
             ]
         );
-        assert_eq!(merge_timeline(&flows, &logs, 2), all[..2].to_vec());
-        assert!(merge_timeline(&[], &[], 5).is_empty());
+        assert_eq!(merge_timeline(&flows, &logs, &[], 2), all[..2].to_vec());
+        assert!(merge_timeline(&[], &[], &[], 5).is_empty());
         let many: Vec<(u64, i64)> = (0..6_000).map(|i| (i, i as i64)).collect();
-        assert_eq!(merge_timeline(&[], &many, usize::MAX).len(), MAX_TIMELINE);
+        assert_eq!(
+            merge_timeline(&[], &many, &[], usize::MAX).len(),
+            MAX_TIMELINE
+        );
+        assert_eq!(
+            merge_timeline(&[], &[], &many, usize::MAX).len(),
+            MAX_TIMELINE
+        );
+    }
+
+    #[test]
+    fn merge_timeline_orders_markers_with_flows_and_lines() {
+        let flows = [(FlowId(1), 300), (FlowId(2), 100)];
+        let logs = [(10, 200), (11, 100)];
+        let markers = [(7, 50), (8, 100), (9, 400)];
+        assert_eq!(
+            merge_timeline(&flows, &logs, &markers, 100),
+            vec![
+                TimelineItem::Marker(7),
+                // Same time: flows, then lines, then markers.
+                TimelineItem::Flow(FlowId(2)),
+                TimelineItem::Log(11),
+                TimelineItem::Marker(8),
+                TimelineItem::Log(10),
+                TimelineItem::Flow(FlowId(1)),
+                TimelineItem::Marker(9),
+            ]
+        );
+        assert_eq!(
+            merge_timeline(&flows, &logs, &markers, 1),
+            vec![TimelineItem::Marker(7)]
+        );
     }
 
     #[test]

@@ -104,3 +104,39 @@ async fn live_exec_out_keeps_each_argument_one_word() {
         .expect("exec-out");
     assert_eq!(String::from_utf8_lossy(&out.bytes), "a b;c");
 }
+
+/// Runs one device command line (each argument one quoted word, as the core
+/// sends it) and returns its output.
+async fn run(adb: &Adb, serial: &str, args: &[&str]) -> String {
+    adb.shell(serial, args)
+        .await
+        .unwrap_or_else(|e| panic!("{args:?}: {e}"))
+}
+
+/// App Standby (spec D7.4): `am set-inactive` changes what `am get-inactive`
+/// reads, with the same command lines the core sends. Settings is the app
+/// used; it is made active again and the battery reset at the end.
+#[tokio::test]
+#[ignore = "needs a running device; see the module docs"]
+async fn live_standby_set_and_read() {
+    let (bin, port, serial) = match settings() {
+        Ok(s) => s,
+        Err(name) => {
+            eprintln!("live_standby_set_and_read skipped: set {name}");
+            return;
+        }
+    };
+    let adb = Adb::new(bin.into(), port, Vec::new());
+    let pkg = "com.android.settings";
+    run(&adb, &serial, &["dumpsys", "battery", "unplug"]).await;
+    run(&adb, &serial, &["am", "set-inactive", pkg, "true"]).await;
+    let idle = run(&adb, &serial, &["am", "get-inactive", pkg]).await;
+    run(&adb, &serial, &["am", "set-inactive", pkg, "false"]).await;
+    let active = run(&adb, &serial, &["am", "get-inactive", pkg]).await;
+    run(&adb, &serial, &["dumpsys", "battery", "reset"]).await;
+    assert!(idle.lines().any(|l| l.trim() == "Idle=true"), "{idle:?}");
+    assert!(
+        active.lines().any(|l| l.trim() == "Idle=false"),
+        "{active:?}"
+    );
+}
