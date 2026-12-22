@@ -32,6 +32,7 @@ pub use session::{DUMP_ENTRY, DumpKind, NOT_A_DEX, check_dump};
 mod tests;
 
 use crate::Event;
+pub use crate::annotations::{Bookmark, RenameTarget};
 use crate::hexdata::{HexFile, HexNeedle, needle_problem};
 use crate::state::{SharedCore, uerr};
 use crate::tools::{RemoveOnDrop, Target};
@@ -50,9 +51,11 @@ pub use aemu_apk::{
     ARM32_REFUSED, Arch, CodeKind, Disasm, DisasmLine, DisasmStart, LineInfo, LinkTarget,
     MAX_METHODS_PER_REQUEST, MAX_XREF_RESULTS, SmaliText, XrefTarget, XrefUse,
 };
+pub use aemu_apk::{LineMark, NoteTarget, PrintOptions, RenameOrigin};
 pub use code::{
-    BUILD_LIMIT, ClassRow, CodeView, MAX_CODE_ROWS, MAX_INDEXED_CLASSES, MAX_RESIDENT_DEX,
-    MAX_RESOURCE_ROWS, MAX_XREF_INPUT, REQUEST_LIMIT, ResourceRow, XrefRow, xref_target,
+    AnnotationSummary, BUILD_LIMIT, ClassRow, CodeView, MAX_CODE_ROWS, MAX_INDEXED_CLASSES,
+    MAX_RESIDENT_DEX, MAX_RESOURCE_ROWS, MAX_XREF_INPUT, MappingSummary, REQUEST_LIMIT,
+    ResourceRow, XrefRow, xref_target,
 };
 pub use native::{
     MAX_CACHED_LIBS, MAX_NATIVE_ROWS, NativeLibRow, NativeRow, NativeRows, NativeViewKind,
@@ -209,20 +212,24 @@ pub enum WorkbenchCommand {
     },
     /// Class `class` (its descriptor, `ClassRow::key`) with its methods in
     /// `methods` (at most `MAX_METHODS_PER_REQUEST`): `Code`, or `CodeAt`
-    /// for the first method with code from `methods.start`.
+    /// for the first method with code from `methods.start`. With `notes`,
+    /// the APK's renames and comments are shown (M7 F13); without, the
+    /// plain print, which Copy as smali and the smali editor must use.
     ClassView {
         id: WorkbenchId,
         class: String,
         view: CodeView,
         methods: Range<usize>,
+        notes: bool,
         request: u64,
     },
     /// One method by its key (`Lcls;->name(params)ret`): `Code` or
-    /// `CodeAt`.
+    /// `CodeAt`; `notes` as for `ClassView`.
     MethodView {
         id: WorkbenchId,
         method: String,
         view: CodeView,
+        notes: bool,
         request: u64,
     },
     /// Searches the code index (built the first time): `SearchResults`.
@@ -269,6 +276,40 @@ pub enum WorkbenchCommand {
         label: String,
         request: u64,
     },
+    /// Renames a class (its new simple name), method or field of this APK,
+    /// or takes its rename off (`name: None`): `Annotations` (M7 F13).
+    Rename {
+        id: WorkbenchId,
+        target: RenameTarget,
+        name: Option<String>,
+        request: u64,
+    },
+    /// Sets or takes off (`None`) the comment on a class, method or
+    /// instruction: `Annotations`.
+    Comment {
+        id: WorkbenchId,
+        target: NoteTarget,
+        text: Option<String>,
+        request: u64,
+    },
+    /// Adds or relabels (`Some`) or takes off (`None`) a bookmark:
+    /// `Annotations`.
+    Bookmark {
+        id: WorkbenchId,
+        target: NoteTarget,
+        label: Option<String>,
+        request: u64,
+    },
+    /// Reads the R8/ProGuard `mapping.txt` at `path` (a plain file the
+    /// user picked) into the APK's renames, in place of an earlier
+    /// mapping's: `MappingImported`.
+    ImportMapping {
+        id: WorkbenchId,
+        path: PathBuf,
+        request: u64,
+    },
+    /// The APK's notes in short: `Annotations`.
+    Annotations { id: WorkbenchId, request: u64 },
     /// A JNI registration's place (M7 D4.5): the library whose file name
     /// is `lib_file` (a trace's module name, untrusted) at runtime `offset`
     /// (the address − the module's `base`), mapped to its vaddr through the
@@ -347,10 +388,11 @@ impl fmt::Debug for WorkbenchCommand {
                 class,
                 view,
                 methods,
+                notes,
                 request,
             } => write!(
                 f,
-                "ClassView({}, class: {} bytes, {view:?}, {methods:?}, request: {request})",
+                "ClassView({}, class: {} bytes, {view:?}, {methods:?}, notes: {notes}, request: {request})",
                 id.0,
                 class.len()
             ),
@@ -358,13 +400,56 @@ impl fmt::Debug for WorkbenchCommand {
                 id,
                 method,
                 view,
+                notes,
                 request,
             } => write!(
                 f,
-                "MethodView({}, method: {} bytes, {view:?}, request: {request})",
+                "MethodView({}, method: {} bytes, {view:?}, notes: {notes}, request: {request})",
                 id.0,
                 method.len()
             ),
+            WorkbenchCommand::Rename {
+                id,
+                target,
+                name,
+                request,
+            } => write!(
+                f,
+                "Rename({}, {target:?}, name: {:?} bytes, request: {request})",
+                id.0,
+                name.as_ref().map(String::len)
+            ),
+            WorkbenchCommand::Comment {
+                id,
+                target,
+                text,
+                request,
+            } => write!(
+                f,
+                "Comment({}, {target:?}, text: {:?} bytes, request: {request})",
+                id.0,
+                text.as_ref().map(String::len)
+            ),
+            WorkbenchCommand::Bookmark {
+                id,
+                target,
+                label,
+                request,
+            } => write!(
+                f,
+                "Bookmark({}, {target:?}, label: {:?} bytes, request: {request})",
+                id.0,
+                label.as_ref().map(String::len)
+            ),
+            WorkbenchCommand::ImportMapping { id, path, request } => write!(
+                f,
+                "ImportMapping({}, path: {} bytes, request: {request})",
+                id.0,
+                path.as_os_str().len()
+            ),
+            WorkbenchCommand::Annotations { id, request } => {
+                write!(f, "Annotations({}, request: {request})", id.0)
+            }
             WorkbenchCommand::Search {
                 id,
                 search,
@@ -571,6 +656,10 @@ pub enum WorkbenchUpdate {
         lib: String,
         vaddr: u64,
     },
+    /// The APK's notes after a change or when asked (M7 F13).
+    Annotations(AnnotationSummary),
+    /// What a mapping import did.
+    MappingImported(MappingSummary),
 }
 
 impl fmt::Debug for WorkbenchUpdate {
@@ -666,6 +755,8 @@ impl fmt::Debug for WorkbenchUpdate {
             WorkbenchUpdate::NativeAt { lib, vaddr } => {
                 write!(f, "NativeAt(lib: {} bytes, {vaddr:#x})", lib.len())
             }
+            WorkbenchUpdate::Annotations(a) => write!(f, "{a:?}"),
+            WorkbenchUpdate::MappingImported(m) => write!(f, "{m:?}"),
         }
     }
 }

@@ -344,6 +344,7 @@ fn class_view(id: WorkbenchId, class: &str, view: CodeView, request: u64) -> Wor
         class: class.into(),
         view,
         methods: 0..64,
+        notes: false,
         request,
     }
 }
@@ -407,6 +408,7 @@ async fn class_smali_pages_methods() {
         class: "Lcom/example/app/Main;".into(),
         view: CodeView::Smali,
         methods: 0..1,
+        notes: false,
         request: 2,
     };
     let t = code(&env, cmd, 2).await;
@@ -419,6 +421,7 @@ async fn class_smali_pages_methods() {
         class: "Lcom/example/app/Main;".into(),
         view: CodeView::Smali,
         methods: 1..3,
+        notes: false,
         request: 3,
     };
     let t = code(&env, cmd, 3).await;
@@ -436,6 +439,7 @@ async fn method_javalike_has_header() {
         id,
         method: "Lcom/example/app/Main;->check()Z".into(),
         view,
+        notes: false,
         request,
     };
     let t = code(&env, cmd(CodeView::JavaLike, 2), 2).await;
@@ -448,6 +452,7 @@ async fn method_javalike_has_header() {
         id,
         method: "Lcom/example/app/Main;->nope()V".into(),
         view: CodeView::Smali,
+        notes: false,
         request: 4,
     };
     assert_eq!(
@@ -466,6 +471,7 @@ async fn code_hex_view_points_at_code_item() {
         id,
         method: "Lcom/example/app/Main;->check()Z".into(),
         view: CodeView::Hex,
+        notes: false,
         request: 2,
     };
     let (file, offset, len) = match ask(&env, cmd, 2).await {
@@ -1851,5 +1857,310 @@ async fn jar_zip_apk_dump_opens_like_apk() {
     assert!(
         packages.contains(&("com.other".to_string(), 1)),
         "{packages:?}"
+    );
+}
+
+// ---- the user's notes (M7 F13) ----
+
+const LOGIN_KEY: &str = "La/b;->a(Ljava/lang/String;)Z";
+const LOGIN_RUN: &str = "La/b;->run()V";
+
+/// `La/b;` (an obfuscated login class): `a(String)Z`, field `b`, and
+/// `run()` calling `a`.
+fn login_apk() -> Vec<u8> {
+    let mut b = B::default();
+    let x = b.s("x");
+    let a = b.m("La/b;", "a", "Z", &["Ljava/lang/String;"]);
+    let run = b.m("La/b;", "run", "V", &[]);
+    let fld = b.f("La/b;", "b", "Ljava/lang/String;");
+    let mut run_code = const_string(x);
+    run_code.extend([0x1071, a, 0x0000]);
+    let c = b.class("La/b;", vec![(a, vec![]), (run, run_code)]);
+    b.spec.classes[c].instance_fields = vec![(u32::from(fld), 1)];
+    zip_bytes(&[("classes.dex", &b.bytes())])
+}
+
+const LOGIN_MAPPING: &str = "# compiler: R8\n\
+com.app.Login -> a.b:\n\
+\x20   java.lang.String token -> b\n\
+\x20   1:2:boolean check(java.lang.String):10:11 -> a\n\
+com.gone.Thing -> z.z:\n\
+\x20   int x -> a\n\
+not a mapping line\n";
+
+fn view(
+    id: WorkbenchId,
+    class: &str,
+    view: CodeView,
+    notes: bool,
+    request: u64,
+) -> WorkbenchCommand {
+    WorkbenchCommand::ClassView {
+        id,
+        class: class.into(),
+        view,
+        methods: 0..64,
+        notes,
+        request,
+    }
+}
+
+fn line_with<'a>(t: &'a SmaliText, needle: &str) -> (&'a str, &'a LineInfo) {
+    t.text
+        .lines()
+        .zip(&t.lines)
+        .find(|(l, _)| l.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle:?} in\n{}", t.text))
+}
+
+async fn import(env: &Env, id: WorkbenchId, text: &str, request: u64) -> WorkbenchUpdate {
+    let path = write_file(
+        env.dir.path(),
+        &format!("mapping-{request}.txt"),
+        text.as_bytes(),
+    );
+    ask(
+        env,
+        WorkbenchCommand::ImportMapping { id, path, request },
+        request,
+    )
+    .await
+}
+
+/// D13.2: with a rename map loaded, Hook this, Copy as smali (the plain
+/// smali of the method) and xref keys use the real names; only the view
+/// asked with notes shows the new ones.
+#[tokio::test]
+async fn hook_copy_and_xref_use_real_names() {
+    let env = env();
+    let (id, _) = open(&env, &login_apk(), 1).await;
+    match import(&env, id, LOGIN_MAPPING, 2).await {
+        WorkbenchUpdate::MappingImported(m) => assert_eq!(
+            m,
+            MappingSummary {
+                added: 3,
+                left_out: 0,
+                skipped: 1,
+                unknown_classes: 1
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    // The view with notes shows the new names, its link the real key.
+    let shown = code(&env, view(id, "La/b;", CodeView::Smali, true, 3), 3).await;
+    let (line, info) = line_with(&shown, "invoke-static");
+    assert_eq!(
+        line,
+        "    invoke-static {v0}, Lcom/app/Login;->check(Ljava/lang/String;)Z    # was a, La/b;"
+    );
+    let link = info.link.clone().unwrap();
+    assert_eq!(link, LinkTarget::Method(LOGIN_KEY.into()));
+    assert!(
+        shown
+            .text
+            .contains(".field public token:Ljava/lang/String;    # was b")
+    );
+    // Hook this names the real class and method.
+    let LinkTarget::Method(key) = &link else {
+        unreachable!()
+    };
+    let hook = java_method_hook(key).unwrap();
+    assert!(
+        hook.text.contains(r#"const CLASS_NAME = "a.b";"#),
+        "{}",
+        hook.text
+    );
+    assert!(
+        hook.text.contains(r#"const METHOD_NAME = "a";"#),
+        "{}",
+        hook.text
+    );
+    assert!(!hook.text.contains("check") && !hook.text.contains("Login"));
+    // Copy as smali (the plain print of the method) holds the real key.
+    let copy = WorkbenchCommand::MethodView {
+        id,
+        method: LOGIN_RUN.into(),
+        view: CodeView::Smali,
+        notes: false,
+        request: 4,
+    };
+    let copied = code(&env, copy, 4).await;
+    assert!(
+        copied
+            .text
+            .contains(&format!("invoke-static {{v0}}, {LOGIN_KEY}")),
+        "{}",
+        copied.text
+    );
+    let plain = code(&env, view(id, "La/b;", CodeView::JavaLike, false, 5), 5).await;
+    for t in [&copied, &plain] {
+        assert!(!t.text.contains("check") && !t.text.contains("was") && t.marks.is_empty());
+    }
+    // Xrefs: the link's query is the real key, and its sites are real.
+    let target = xref_target(&link).unwrap();
+    assert_eq!(target, XrefTarget::Method(LOGIN_KEY.into()));
+    match ask(
+        &env,
+        WorkbenchCommand::Xrefs {
+            id,
+            target,
+            request: 6,
+        },
+        6,
+    )
+    .await
+    {
+        WorkbenchUpdate::Xrefs { sites, .. } => {
+            assert_eq!(sites.len(), 1);
+            assert_eq!(sites[0].site, LOGIN_RUN);
+            assert!(!sites[0].shown.contains("check"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn search_matches_both_names() {
+    let env = env();
+    let (id, _) = open(&env, &login_apk(), 1).await;
+    let shown = code(&env, view(id, "La/b;", CodeView::Smali, true, 2), 2).await;
+    let (_, info) = line_with(&shown, "invoke-static");
+    let target = code::rename_target(info.link.as_ref().unwrap()).unwrap();
+    let rename = |target, name: &str, request| WorkbenchCommand::Rename {
+        id,
+        target,
+        name: Some(name.into()),
+        request,
+    };
+    match ask(&env, rename(target, "checkPin", 3), 3).await {
+        WorkbenchUpdate::Annotations(a) => {
+            assert_eq!((a.user_renames, a.mapped_renames), (1, 0))
+        }
+        other => panic!("{other:?}"),
+    }
+    ask(
+        &env,
+        rename(RenameTarget::Class("La/b;".into()), "Login", 4),
+        4,
+    )
+    .await;
+    // The new name finds the method, keyed by its real key.
+    let r = results(search(&env, id, text_search("checkpin", false), 5).await);
+    assert_eq!(r.hits.len(), 1, "{r:?}");
+    assert_eq!(r.hits[0].kind, CodeKind::Method);
+    assert_eq!(
+        r.hits[0].snippet,
+        "a.Login.checkPin(java.lang.String): boolean"
+    );
+    assert_eq!(r.hits[0].place, "Renamed (was a.b.a)");
+    assert_eq!(r.hits[0].key, Some(XrefTarget::Method(LOGIN_KEY.into())));
+    // The real name still finds it, from the index.
+    let r = results(search(&env, id, text_search("a.b.a(", true), 6).await);
+    assert!(
+        r.hits
+            .iter()
+            .any(|h| h.kind == CodeKind::Method && h.place.ends_with("classes.dex")),
+        "{r:?}"
+    );
+    // The class by either name.
+    let r = results(search(&env, id, text_search("a.Login", true), 7).await);
+    let class: Vec<&CodeHit> = r
+        .hits
+        .iter()
+        .filter(|h| h.kind == CodeKind::Class)
+        .collect();
+    assert_eq!(class.len(), 1, "{r:?}");
+    assert_eq!(class[0].key, Some(XrefTarget::Class("La/b;".into())));
+    let r = results(search(&env, id, text_search("a.b", true), 8).await);
+    assert!(
+        r.hits
+            .iter()
+            .any(|h| h.kind == CodeKind::Class && h.snippet == "a.b")
+    );
+}
+
+#[tokio::test]
+async fn annotations_kept_per_apk_and_refused_off_the_app() {
+    let env = env();
+    let (id, _) = open(&env, &login_apk(), 1).await;
+    let comment = WorkbenchCommand::Comment {
+        id,
+        target: NoteTarget::Insn(LOGIN_RUN.into(), 2),
+        text: Some("calls the check".into()),
+        request: 2,
+    };
+    ask(&env, comment, 2).await;
+    let mark = WorkbenchCommand::Bookmark {
+        id,
+        target: NoteTarget::Method(LOGIN_RUN.into()),
+        label: Some("entry\u{7}".into()),
+        request: 3,
+    };
+    match ask(&env, mark, 3).await {
+        WorkbenchUpdate::Annotations(a) => {
+            assert_eq!(a.comments, 1);
+            assert_eq!(a.bookmarks.len(), 1);
+            assert_eq!(a.bookmarks[0].label, "entry\u{2407}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Off the app: refused, nothing written.
+    let off = WorkbenchCommand::Rename {
+        id,
+        target: RenameTarget::Class("Lnot/here;".into()),
+        name: Some("X".into()),
+        request: 4,
+    };
+    assert_eq!(
+        failed_title(&ask(&env, off, 4).await),
+        "That isn't a class, method or field of this app"
+    );
+    let bad = WorkbenchCommand::Rename {
+        id,
+        target: RenameTarget::Class("La/b;".into()),
+        name: Some("not ok".into()),
+        request: 5,
+    };
+    assert!(failed_title(&ask(&env, bad, 5).await).starts_with("Use letters"));
+    // A second window on the same APK sees the notes (one file per APK).
+    let (id2, _) = open(&env, &login_apk(), 6).await;
+    let shown = code(&env, view(id2, "La/b;", CodeView::JavaLike, true, 7), 7).await;
+    assert!(
+        shown.text.contains("// note: calls the check"),
+        "{}",
+        shown.text
+    );
+    match ask(
+        &env,
+        WorkbenchCommand::Annotations {
+            id: id2,
+            request: 8,
+        },
+        8,
+    )
+    .await
+    {
+        WorkbenchUpdate::Annotations(a) => {
+            assert_eq!((a.comments, a.bookmarks.len()), (1, 1))
+        }
+        other => panic!("{other:?}"),
+    }
+    let files: Vec<String> = std::fs::read_dir(&env.core.paths.annotations)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].starts_with("a-") && files[0].ends_with(".json") && files[0].len() == 71);
+    // A mapping over 32 MiB is refused.
+    let big = env.dir.path().join("big.txt");
+    std::fs::write(&big, vec![b'#'; aemu_apk::MAX_MAPPING_BYTES as usize + 1]).unwrap();
+    let cmd = WorkbenchCommand::ImportMapping {
+        id,
+        path: big,
+        request: 9,
+    };
+    assert_eq!(
+        failed_title(&ask(&env, cmd, 9).await),
+        "The mapping file is larger than 32 MiB"
     );
 }

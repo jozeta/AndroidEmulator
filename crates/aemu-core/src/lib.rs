@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod analysis;
+mod annotations;
 mod apkscan;
 mod assessment;
 mod backup_format;
@@ -97,6 +98,10 @@ pub use aemu_apk::{
 pub use aemu_apk::{
     DataSpec, IntentFilterInfo, MAX_LINK_EXAMPLES, PathKind, PathSpec, link_examples,
 };
+pub use aemu_apk::{
+    MAX_MAPPING_BYTES, MAX_MAPPING_LINE, MAX_MAPPING_LINES, MAX_RENAME_CHARS, NOTE_LEAD,
+    valid_rename,
+};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
@@ -159,6 +164,10 @@ pub use aemu_sdk::{
     frida_package_path,
 };
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
+pub use annotations::{
+    ANNOTATIONS_VERSION, AnnotationError, AnnotationStore, Annotations, MAX_ANNOTATION_BYTES,
+    MAX_BOOKMARK_CHARS, MAX_BOOKMARKS, MAX_COMMENT_BYTES, MAX_COMMENTS, MAX_RENAMES, MergeReport,
+};
 pub use assessment::{
     ASSESSMENT_FILE, ASSESSMENT_VERSION, Assessment, MAX_ASSESSMENT_BYTES, MAX_KEY_TEXT,
     MAX_REASON_CHARS, MAX_REPORT_ITEMS, MAX_SUPPRESSIONS, NO_WORKSPACE, NOT_ANALYSED, REASON_EMPTY,
@@ -374,18 +383,19 @@ pub use ui_state::{
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
 pub use workbench::{
-    ARM32_REFUSED, Arch, BUILD_LIMIT as WORKBENCH_BUILD_LIMIT, ClassRow, CodeHit, CodeKind,
-    CodeQuery, CodeResults, CodeSearch, CodeView, DUMP_ENTRY, Disasm, DisasmLine, DisasmStart,
-    DumpKind, HEX_SEARCH_LIMIT, HookRefusal, HookTemplate, LineInfo, LinkTarget, MAX_CACHED_LIBS,
-    MAX_CODE_HITS, MAX_CODE_ROWS, MAX_DUMPED_FILES, MAX_HEX_ENTRY, MAX_HIT_KEY_BYTES,
-    MAX_INDEXED_CLASSES, MAX_METHODS_PER_REQUEST, MAX_NATIVE_ROWS, MAX_PATTERN_BYTES,
-    MAX_RESIDENT_DEX, MAX_RESOURCE_ROWS, MAX_SNIPPET_CHARS, MAX_TREE_ROWS, MAX_WORKBENCHES,
-    MAX_XREF_INPUT, MAX_XREF_RESULTS, NOT_A_DEX, NativeLibRow, NativeRow, NativeRows,
-    NativeViewKind, REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, ResourceRow, SearchKinds, SmaliText,
-    TreeRow, WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand, WorkbenchId,
-    WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse, call_this,
-    check_dump, entry_key, function_bytes, hook_offset, java_method_hook, native_address_hook,
-    split_entry_key, vaddr_of_offset, xref_target,
+    ARM32_REFUSED, AnnotationSummary, Arch, BUILD_LIMIT as WORKBENCH_BUILD_LIMIT, Bookmark,
+    ClassRow, CodeHit, CodeKind, CodeQuery, CodeResults, CodeSearch, CodeView, DUMP_ENTRY, Disasm,
+    DisasmLine, DisasmStart, DumpKind, HEX_SEARCH_LIMIT, HookRefusal, HookTemplate, LineInfo,
+    LineMark, LinkTarget, MAX_CACHED_LIBS, MAX_CODE_HITS, MAX_CODE_ROWS, MAX_DUMPED_FILES,
+    MAX_HEX_ENTRY, MAX_HIT_KEY_BYTES, MAX_INDEXED_CLASSES, MAX_METHODS_PER_REQUEST,
+    MAX_NATIVE_ROWS, MAX_PATTERN_BYTES, MAX_RESIDENT_DEX, MAX_RESOURCE_ROWS, MAX_SNIPPET_CHARS,
+    MAX_TREE_ROWS, MAX_WORKBENCHES, MAX_XREF_INPUT, MAX_XREF_RESULTS, MappingSummary, NOT_A_DEX,
+    NativeLibRow, NativeRow, NativeRows, NativeViewKind, NoteTarget, PrintOptions,
+    REQUEST_LIMIT as WORKBENCH_REQUEST_LIMIT, RenameOrigin, RenameTarget, ResourceRow, SearchKinds,
+    SmaliText, TreeRow, WORKBENCH_APP_CHANGED, WORKBENCH_MEMORY_BUDGET, WorkbenchCommand,
+    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, XrefRow, XrefTarget, XrefUse,
+    call_this, check_dump, entry_key, function_bytes, hook_offset, java_method_hook,
+    native_address_hook, split_entry_key, vaddr_of_offset, xref_target,
 };
 pub use workspace::{
     AvdFacts, BUNDLE_EXT, CaVariants, CapturePart, DeviceMatch, DeviceRef, EXPORT_FAILED,

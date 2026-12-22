@@ -43,6 +43,16 @@
 //!   try again in a moment". Builds have [`BUILD_LIMIT`], other requests
 //!   [`REQUEST_LIMIT`]. A build past its limit still finishes and fills its
 //!   cache; its answer is dropped.
+//! - **The user's notes** (M7 F13): a view asked with `notes` prints the
+//!   APK's renames and comments (`class_smali_with` and the like); a view
+//!   without them is the plain print, the only one Copy as smali, hooks and
+//!   the smali editor use, and links always carry real keys. The notes are
+//!   read from the store by the base APK's SHA-256 (hashed once per
+//!   session) and kept per session, read again when the file changed on
+//!   disk (another window's change). A change reads, changes and writes
+//!   the file under the store's lock. A `mapping.txt` is read as a plain
+//!   file (never through a link) within `MAX_MAPPING_BYTES`, parsed
+//!   against the class index, and its names only ever become map entries.
 //! - **Hostile input:** names, places and notes come from the APK and are
 //!   returned through `sanitize_line`; keys used for navigation stay raw
 //!   and are never shown (their rows carry a plain form). Parser and
@@ -53,6 +63,7 @@
 use super::memory::{Budget, Reservation};
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate, on_worker, send, session};
+use crate::annotations::{AnnotationError, AnnotationStore, Annotations, Bookmark};
 use crate::hexdata::HexFile;
 use crate::state::{SharedCore, uerr};
 use aemu_apk::{
@@ -60,6 +71,7 @@ use aemu_apk::{
     MAX_XREF_RESULTS, MethodPos, SmaliText, XrefIndex, XrefTarget, XrefUse, build_xrefs,
     java_class_name, parse_dex,
 };
+use aemu_apk::{MAX_MAPPING_BYTES, NoteTarget, PrintOptions};
 use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::fmt;
@@ -272,6 +284,10 @@ pub(crate) struct CodeState {
     budget: Mutex<Arc<Budget>>,
     /// What the kept indexes and lists hold against the budget.
     held: Mutex<Vec<Reservation>>,
+    /// The base APK's SHA-256, once hashed (M7 F13).
+    base_sha: Mutex<Option<String>>,
+    /// The APK's notes as last read, with the file's size and time then.
+    notes: Mutex<Option<NotesCache>>,
 }
 
 impl CodeState {
@@ -314,6 +330,8 @@ impl Default for CodeState {
             xref_builds: AtomicU64::new(0),
             budget: Mutex::default(),
             held: Mutex::default(),
+            base_sha: Mutex::default(),
+            notes: Mutex::default(),
         }
     }
 }
@@ -928,10 +946,24 @@ fn class_rows(
     Ok(rows)
 }
 
-fn smali_of(view: CodeView, dex: &Dex, class: usize, methods: Range<usize>) -> SmaliText {
+fn options(notes: Option<&Annotations>) -> PrintOptions<'_> {
+    PrintOptions {
+        renames: notes.map(|n| &n.renames),
+        comments: notes.map(|n| &n.comments),
+    }
+}
+
+fn smali_of(
+    view: CodeView,
+    dex: &Dex,
+    class: usize,
+    methods: Range<usize>,
+    notes: Option<&Annotations>,
+) -> SmaliText {
+    let opts = options(notes);
     match view {
-        CodeView::JavaLike => aemu_apk::class_javalike(dex, class, methods),
-        _ => aemu_apk::class_smali(dex, class, methods),
+        CodeView::JavaLike => aemu_apk::class_javalike_with(dex, class, methods, &opts),
+        _ => aemu_apk::class_smali_with(dex, class, methods, &opts),
     }
 }
 
@@ -965,6 +997,7 @@ fn class_view(
     class: &str,
     view: CodeView,
     methods: Range<usize>,
+    notes: Option<&Annotations>,
 ) -> Result<WorkbenchUpdate, UserError> {
     let (unit, def) = find_class(index, class).ok_or_else(no_class)?;
     let file = dex_file(s, unit.row)?;
@@ -985,7 +1018,7 @@ fn class_view(
             code_at(dex, unit, code_off.ok_or_else(no_code)?)?
         }
         _ => WorkbenchUpdate::Code(plain_smali(guarded(|| {
-            smali_of(view, dex, class_no, methods)
+            smali_of(view, dex, class_no, methods, notes)
         })?)),
     };
     drop(file);
@@ -1021,6 +1054,7 @@ fn method_view(
     index: &ClassIndex,
     key: &str,
     view: CodeView,
+    notes: Option<&Annotations>,
 ) -> Result<WorkbenchUpdate, UserError> {
     if key.len() > MAX_KEY_TEXT {
         return Err(no_method());
@@ -1050,9 +1084,10 @@ fn method_view(
                 MethodPos::Virtual(pos - direct)
             };
             let class_no = def as usize;
+            let opts = options(notes);
             WorkbenchUpdate::Code(plain_smali(guarded(|| match view {
-                CodeView::JavaLike => aemu_apk::method_javalike(dex, class_no, at),
-                _ => aemu_apk::method_smali(dex, class_no, at),
+                CodeView::JavaLike => aemu_apk::method_javalike_with(dex, class_no, at, &opts),
+                _ => aemu_apk::method_smali_with(dex, class_no, at, &opts),
             })?))
         }
     };
@@ -1309,6 +1344,11 @@ pub(super) async fn run(core: &SharedCore, cmd: super::WorkbenchCommand) {
         | C::Disassemble { id, request, .. }
         | C::NativeHook { id, request, .. }
         | C::OpenNativeAt { id, request, .. }
+        | C::Rename { id, request, .. }
+        | C::Comment { id, request, .. }
+        | C::Bookmark { id, request, .. }
+        | C::ImportMapping { id, request, .. }
+        | C::Annotations { id, request }
         | C::Summary { id, request } => (*id, *request),
         // T10's requests are answered in mod.rs.
         C::Open { .. }
@@ -1360,14 +1400,72 @@ async fn answer(
             class,
             view,
             methods,
+            notes,
             ..
         } => {
             let index = class_index(core, &s, at).await?;
-            on_session(&s, move |s| class_view(s, &index, &class, view, methods)).await
+            let store = notes.then(|| notes_store(core));
+            on_session(&s, move |s| {
+                let notes = store.map(|st| notes_of(s, &st)).transpose()?;
+                class_view(s, &index, &class, view, methods, notes.as_deref())
+            })
+            .await
         }
-        C::MethodView { method, view, .. } => {
+        C::MethodView {
+            method,
+            view,
+            notes,
+            ..
+        } => {
             let index = class_index(core, &s, at).await?;
-            on_session(&s, move |s| method_view(s, &index, &method, view)).await
+            let store = notes.then(|| notes_store(core));
+            on_session(&s, move |s| {
+                let notes = store.map(|st| notes_of(s, &st)).transpose()?;
+                method_view(s, &index, &method, view, notes.as_deref())
+            })
+            .await
+        }
+        C::Rename { target, name, .. } => {
+            let index = class_index(core, &s, at).await?;
+            known_class(&index, target.class())?;
+            let store = notes_store(core);
+            on_session(&s, move |s| {
+                change_notes(s, &store, |a| a.rename(&target, name.as_deref()))
+                    .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
+            })
+            .await
+        }
+        C::Comment { target, text, .. } => {
+            let index = class_index(core, &s, at).await?;
+            known_class(&index, class_of(&target))?;
+            let store = notes_store(core);
+            on_session(&s, move |s| {
+                change_notes(s, &store, |a| a.comment(target, text.as_deref()))
+                    .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
+            })
+            .await
+        }
+        C::Bookmark { target, label, .. } => {
+            let index = class_index(core, &s, at).await?;
+            known_class(&index, class_of(&target))?;
+            let store = notes_store(core);
+            on_session(&s, move |s| {
+                change_notes(s, &store, |a| a.bookmark(target, label.as_deref()))
+                    .map(|((), a)| WorkbenchUpdate::Annotations(summary(&a)))
+            })
+            .await
+        }
+        C::ImportMapping { path, .. } => {
+            let index = class_index(core, &s, at).await?;
+            let store = notes_store(core);
+            on_session(&s, move |s| import_mapping(s, &store, &index, &path)).await
+        }
+        C::Annotations { .. } => {
+            let store = notes_store(core);
+            on_session(&s, move |s| {
+                notes_of(s, &store).map(|a| WorkbenchUpdate::Annotations(summary(&a)))
+            })
+            .await
         }
         C::Xrefs { target, .. } => {
             if lock(&s.code.xrefs).is_none() {
@@ -1402,6 +1500,223 @@ async fn answer(
         | C::HexOpen { .. }
         | C::HexSearch { .. }
         | C::CancelSearch(_) => Err(uerr("The workbench can't answer that", "", "")),
+    }
+}
+
+// ---- the user's notes (M7 F13) ----
+
+/// The APK's notes in short. Bookmark labels are plain.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AnnotationSummary {
+    pub user_renames: usize,
+    pub mapped_renames: usize,
+    pub comments: usize,
+    pub bookmarks: Vec<Bookmark>,
+    /// Comments, labels and names a secret rule matches.
+    pub secret_looking: usize,
+    /// Entries of the file that broke a rule and were left out.
+    pub dropped: usize,
+}
+
+impl fmt::Debug for AnnotationSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnnotationSummary")
+            .field("user_renames", &self.user_renames)
+            .field("mapped_renames", &self.mapped_renames)
+            .field("comments", &self.comments)
+            .field("bookmarks", &self.bookmarks.len())
+            .field("secret_looking", &self.secret_looking)
+            .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+
+/// What a mapping import did: renames added and left out at the cap,
+/// lines skipped, and class lines naming classes not in this app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MappingSummary {
+    pub added: usize,
+    pub left_out: usize,
+    pub skipped: u64,
+    pub unknown_classes: u64,
+}
+
+/// The notes as last read and the file's size and time then (`None`: no
+/// file).
+struct NotesCache {
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    notes: Arc<Annotations>,
+}
+
+pub(super) fn notes_store(core: &SharedCore) -> AnnotationStore {
+    AnnotationStore::new(core.paths.annotations.clone())
+}
+
+fn notes_error(e: &AnnotationError) -> UserError {
+    uerr(e.to_string(), "", "")
+}
+
+/// The base APK's SHA-256 (the copy labelled `base.apk`, else the first),
+/// hashed once per session. Blocking.
+fn base_sha(s: &Session) -> Result<String, UserError> {
+    if let Some(sha) = lock(&s.code.base_sha).clone() {
+        return Ok(sha);
+    }
+    let apks = s.apk_files();
+    let base = apks
+        .iter()
+        .find(|(label, _)| label == "base.apk")
+        .or_else(|| apks.first())
+        .ok_or_else(no_class)?;
+    let file = crate::filebackup::open_plain(&base.1);
+    let sha = file
+        .and_then(crate::filebackup::sha256_stream)
+        .map(|(_, sha)| sha)
+        .map_err(|e| {
+            uerr(
+                "Couldn't read the APK to find its notes",
+                "Open the APK in the workbench again.",
+                e.to_string(),
+            )
+        })?;
+    *lock(&s.code.base_sha) = Some(sha.clone());
+    Ok(sha)
+}
+
+/// The size and time of the notes file, `None` when there is none.
+fn notes_stamp(
+    store: &AnnotationStore,
+    sha: &str,
+) -> Result<Option<(u64, Option<std::time::SystemTime>)>, UserError> {
+    let path = store.path(sha).ok_or_else(no_class)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) => Ok(Some((m.len(), m.modified().ok()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(notes_error(&AnnotationError::Io(e.to_string()))),
+    }
+}
+
+/// The session's notes, read again when the file changed. Blocking.
+pub(super) fn notes_of(
+    s: &Session,
+    store: &AnnotationStore,
+) -> Result<Arc<Annotations>, UserError> {
+    let sha = base_sha(s)?;
+    let stamp = notes_stamp(store, &sha)?;
+    if let Some(c) = lock(&s.code.notes).as_ref()
+        && c.stamp == stamp
+    {
+        return Ok(Arc::clone(&c.notes));
+    }
+    let notes = Arc::new(store.load(&sha).map_err(|e| notes_error(&e))?);
+    *lock(&s.code.notes) = Some(NotesCache {
+        stamp,
+        notes: Arc::clone(&notes),
+    });
+    Ok(notes)
+}
+
+/// Changes the notes through the store and keeps what was written.
+fn change_notes<T>(
+    s: &Session,
+    store: &AnnotationStore,
+    f: impl FnOnce(&mut Annotations) -> Result<T, AnnotationError>,
+) -> Result<(T, Arc<Annotations>), UserError> {
+    let sha = base_sha(s)?;
+    let (answer, notes) = store.change(&sha, f).map_err(|e| notes_error(&e))?;
+    let notes = Arc::new(notes);
+    *lock(&s.code.notes) = Some(NotesCache {
+        stamp: notes_stamp(store, &sha)?,
+        notes: Arc::clone(&notes),
+    });
+    Ok((answer, notes))
+}
+
+fn summary(a: &Annotations) -> AnnotationSummary {
+    let (user_renames, mapped_renames) = a.rename_counts();
+    AnnotationSummary {
+        user_renames,
+        mapped_renames,
+        comments: a.comments.len(),
+        bookmarks: a
+            .bookmarks
+            .iter()
+            .map(|b| Bookmark {
+                target: b.target.clone(),
+                label: plain(&b.label),
+            })
+            .collect(),
+        secret_looking: a.secret_looking(),
+        dropped: a.dropped,
+    }
+}
+
+/// The class a note target is in.
+fn class_of(t: &NoteTarget) -> &str {
+    let k = t.key();
+    match t {
+        NoteTarget::Class(_) => k,
+        NoteTarget::Method(_) | NoteTarget::Insn(..) => k.split_once("->").map_or(k, |(c, _)| c),
+    }
+}
+
+/// Notes go only on classes of this app.
+fn known_class(index: &ClassIndex, desc: &str) -> Result<(), UserError> {
+    if index.by_desc.contains_key(desc) {
+        Ok(())
+    } else {
+        Err(uerr(
+            "That isn't a class, method or field of this app",
+            "",
+            "",
+        ))
+    }
+}
+
+/// Reads the mapping at `path` (a plain file, never through a link, at
+/// most `MAX_MAPPING_BYTES`), parses it against the class index and puts
+/// its names in place of an earlier mapping's. Blocking.
+fn import_mapping(
+    s: &Session,
+    store: &AnnotationStore,
+    index: &ClassIndex,
+    path: &std::path::Path,
+) -> Result<WorkbenchUpdate, UserError> {
+    use std::io::Read;
+    let unreadable = |e: &dyn fmt::Display| {
+        uerr(
+            "Couldn't read the mapping file",
+            "Pick the mapping.txt the app was built with.",
+            e.to_string(),
+        )
+    };
+    let file = crate::filebackup::open_plain(path).map_err(|e| unreadable(&e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MAPPING_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable(&e))?;
+    let read = aemu_apk::parse_mapping(&bytes, &|d| index.by_desc.contains_key(d))
+        .map_err(|e| uerr(e.to_string(), "Pick a smaller mapping file.", ""))?;
+    drop(bytes);
+    let (skipped, unknown_classes) = (read.skipped, read.unknown_classes);
+    let (report, _) = change_notes(s, store, |a| Ok(a.merge_mapping(read.map)))?;
+    Ok(WorkbenchUpdate::MappingImported(MappingSummary {
+        added: report.added,
+        left_out: report.left_out,
+        skipped,
+        unknown_classes,
+    }))
+}
+
+/// For tests: the rename target of a link (classes, methods, fields).
+#[cfg(test)]
+pub(crate) fn rename_target(link: &LinkTarget) -> Option<crate::annotations::RenameTarget> {
+    use crate::annotations::RenameTarget;
+    match link {
+        LinkTarget::Class(k) => Some(RenameTarget::Class(k.clone())),
+        LinkTarget::Method(k) => Some(RenameTarget::Method(k.clone())),
+        LinkTarget::Field(k) => Some(RenameTarget::Field(k.clone())),
+        LinkTarget::Str(_) | LinkTarget::Label(_) => None,
     }
 }
 

@@ -42,8 +42,9 @@ use super::model::{ClassDef, Dex, EncodedMethod, EncodedValue, MethodRef, ProtoR
 use super::opcodes::IndexKind;
 use super::smali::{
     Body, INDENT, LineInfo, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_STR_KEY_TEXT,
-    Memo, MethodPos, Out, SmaliText, Text, char_literal, class_def, comment_with, escape_name,
-    field_key, flat_value, java_double, java_float, key, method_key, quoted, simple_name, str_link,
+    Memo, MethodPos, Out, PrintOptions, SmaliText, Text, annotate, char_literal, class_def,
+    comment_with, escape_name, field_key, flat_value, java_double, java_float, key, method_key,
+    quoted, simple_name, str_link,
 };
 
 /// The first line of every Java-like text.
@@ -156,6 +157,40 @@ pub fn method_javalike(dex: &Dex, class: usize, method: MethodPos) -> SmaliText 
         }
     }
     out.finish(false)
+}
+
+/// [`class_javalike`] with the user's renames and comments.
+pub fn class_javalike_with(
+    dex: &Dex,
+    class: usize,
+    methods: Range<usize>,
+    opts: &PrintOptions<'_>,
+) -> SmaliText {
+    let printed = class_javalike(dex, class, methods);
+    annotate(
+        dex,
+        class,
+        printed,
+        opts,
+        Out::with_cut(JAVALIKE_CUT_LINE, JAVALIKE_CUT_MARK),
+    )
+}
+
+/// [`method_javalike`] with the user's renames and comments.
+pub fn method_javalike_with(
+    dex: &Dex,
+    class: usize,
+    method: MethodPos,
+    opts: &PrintOptions<'_>,
+) -> SmaliText {
+    let printed = method_javalike(dex, class, method);
+    annotate(
+        dex,
+        class,
+        printed,
+        opts,
+        Out::with_cut(JAVALIKE_CUT_LINE, JAVALIKE_CUT_MARK),
+    )
 }
 
 fn start() -> Out {

@@ -14,6 +14,11 @@
 //!   snippet (byte ranges of the snippet as returned, after it was made
 //!   plain), never a copy of a secret elsewhere. Strings and classes carry
 //!   their xref key for Find uses, within [`MAX_HIT_KEY_BYTES`] per answer.
+//! - **Renamed names** (M7 D13.2): a class or method the user (or a
+//!   mapping) renamed is found by its new name too, as a hit placed
+//!   "Renamed (was …)" or "From mapping (was …)" whose key is the real one;
+//!   its real name is in the index as before, so both names match. Fields
+//!   aren't in the index, so their new names aren't searched.
 //! - **Time:** the search checks its 30 s limit as it goes and answers what
 //!   it found with a note.
 //! - Nothing from the index or the results is logged; `Debug` shows
@@ -25,10 +30,11 @@ use super::code::{
 };
 use super::session::Session;
 use super::{WorkbenchId, WorkbenchUpdate};
+use crate::annotations::Annotations;
 use crate::state::{SharedCore, uerr};
 use aemu_apk::{
-    CodeEntry, CodeKind, Framework, MAX_STR_KEY_TEXT, XrefTarget, build_code_index,
-    detect_frameworks_in,
+    CodeEntry, CodeKind, Framework, MAX_STR_KEY_TEXT, RenameOrigin, XrefTarget, build_code_index,
+    detect_frameworks_in, java_class_name, java_type,
 };
 use aemu_sdk::UserError;
 use regex::{Regex, RegexBuilder};
@@ -577,17 +583,126 @@ fn hit(e: &CodeEntry, first: &Range<usize>, matcher: &Matcher, keys: &mut usize)
     }
 }
 
+/// The parameter and return descriptors of `(params)ret`, as Java types.
+fn proto_java(proto: &str) -> Option<(Vec<String>, String)> {
+    let inner = proto.strip_prefix('(')?;
+    let (params, ret) = inner.split_once(')')?;
+    let mut out = Vec::new();
+    let mut rest = params;
+    while !rest.is_empty() {
+        let dims = rest.bytes().take_while(|b| *b == b'[').count();
+        let after = rest.get(dims..)?;
+        let len = match after.as_bytes().first()? {
+            b'L' => after.find(';')?.checked_add(1)?,
+            _ => 1,
+        };
+        let end = dims.checked_add(len)?;
+        out.push(java_type(rest.get(..end)?));
+        rest = rest.get(end..)?;
+    }
+    Some((out, java_type(ret)))
+}
+
+/// A class's Java name: its new one when renamed.
+fn class_shown(notes: &Annotations, desc: &str) -> String {
+    notes
+        .renames
+        .class(desc)
+        .map(str::to_owned)
+        .or_else(|| java_class_name(desc))
+        .unwrap_or_else(|| desc.to_owned())
+}
+
+/// A renamed method as the index writes methods (`Cls.name(params): ret`)
+/// with its new name, and its real `Cls.name`.
+fn renamed_method(notes: &Annotations, key: &str, new: &str) -> Option<(String, String)> {
+    let (class, rest) = key.split_once("->")?;
+    let open = rest.find('(')?;
+    let (name, proto) = rest.split_at(open);
+    let (params, ret) = proto_java(proto)?;
+    let text = format!(
+        "{}.{new}({}): {ret}",
+        class_shown(notes, class),
+        params.join(", ")
+    );
+    let real = java_class_name(class).unwrap_or_else(|| class.to_owned());
+    Some((text, format!("{real}.{name}")))
+}
+
+/// The renamed classes and methods whose new names match, first (in key
+/// order), each keyed by its real key.
+fn rename_hits(
+    notes: &Annotations,
+    kinds: SearchKinds,
+    matcher: &Matcher,
+    out: &mut CodeResults,
+    keys: &mut usize,
+) {
+    let mut items: Vec<(CodeKind, &str, String, String, RenameOrigin)> = Vec::new();
+    if kinds.classes {
+        for (desc, (new, origin)) in &notes.renames.classes {
+            let real = java_class_name(desc).unwrap_or_else(|| desc.clone());
+            items.push((CodeKind::Class, desc, new.clone(), real, *origin));
+        }
+    }
+    if kinds.methods {
+        for (key, (new, origin)) in &notes.renames.methods {
+            if let Some((text, real)) = renamed_method(notes, key, new) {
+                items.push((CodeKind::Method, key, text, real, *origin));
+            }
+        }
+    }
+    items.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    for (kind, key, text, real, origin) in items {
+        let Some(first) = matcher.first(&text) else {
+            continue;
+        };
+        if out.hits.len() == MAX_CODE_HITS {
+            out.more = true;
+            return;
+        }
+        let from = match origin {
+            RenameOrigin::User => "Renamed",
+            RenameOrigin::Mapping => "From mapping",
+        };
+        let e = CodeEntry {
+            // Built as a method entry so `hit` makes no key of the new name.
+            kind: CodeKind::Method,
+            text,
+            place: format!("{from} (was {real})"),
+            defined: true,
+        };
+        let mut h = hit(&e, &first, matcher, keys);
+        h.kind = kind;
+        if keys.saturating_add(key.len()) <= MAX_HIT_KEY_BYTES {
+            *keys += key.len();
+            h.key = Some(match kind {
+                CodeKind::Class => XrefTarget::Class(key.to_owned()),
+                _ => XrefTarget::Method(key.to_owned()),
+            });
+        }
+        out.hits.push(h);
+    }
+}
+
 fn find(
     index: &SearchIndex,
     kinds: SearchKinds,
     matcher: &Matcher,
     deadline: Instant,
+    notes: Option<&Annotations>,
 ) -> CodeResults {
     let mut out = CodeResults {
         notes: index.notes.clone(),
         ..CodeResults::default()
     };
     let mut keys = 0usize;
+    if let Some(notes) = notes {
+        rename_hits(notes, kinds, matcher, &mut out, &mut keys);
+        if out.more {
+            return out;
+        }
+    }
     for (i, e) in index.entries.iter().enumerate() {
         if i % TIME_EVERY == 0 && Instant::now() > deadline {
             out.more = true;
@@ -626,10 +741,17 @@ pub(super) async fn run(
     let matcher = Matcher::new(&search.query)?;
     let index = search_index(core, s, at).await?;
     let kinds = search.kinds;
-    on_session(s, move |_| {
+    let store = super::code::notes_store(core);
+    on_session(s, move |s| {
         let deadline = Instant::now() + SEARCH_LIMIT - Duration::from_secs(1);
+        // Notes that can't be read leave the search to the real names.
+        let notes = super::code::notes_of(s, &store).ok();
         Ok(WorkbenchUpdate::SearchResults(find(
-            &index, kinds, &matcher, deadline,
+            &index,
+            kinds,
+            &matcher,
+            deadline,
+            notes.as_deref(),
         )))
     })
     .await

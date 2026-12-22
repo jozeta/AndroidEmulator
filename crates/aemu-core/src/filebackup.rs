@@ -1111,7 +1111,7 @@ pub(crate) fn open_plain(path: &Path) -> io::Result<File> {
 /// Writes `dir/name` atomically: a new owner-only temporary file, synced,
 /// then renamed over the name. Anything but a plain file under the name is
 /// refused; a link under the temporary name makes the create fail.
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     plain_dir(dir)?;
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {

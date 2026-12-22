@@ -41,6 +41,9 @@ pub struct AppPaths {
     /// The user's own Frida scripts, `s-<name>.js` each (owner-only, as
     /// `backups`).
     pub scripts: PathBuf,
+    /// The user's workbench notes per APK, `a-<sha256>.json` each
+    /// (owner-only, as `backups`; M7 F13).
+    pub annotations: PathBuf,
 }
 
 impl AppPaths {
@@ -59,6 +62,7 @@ impl AppPaths {
             workspaces: root.join("workspaces"),
             backups: root.join("backups"),
             scripts: root.join("scripts"),
+            annotations: root.join("annotations"),
             root,
         }
     }
@@ -79,8 +83,9 @@ impl AppPaths {
     }
 
     /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces`,
-    /// `keys`, `backups` and `scripts` are made owner-only (0700 on Unix; on Windows
-    /// `keys`, `backups` and `scripts` get the protected owner-only DACL, the rest
+    /// `keys`, `backups`, `scripts` and `annotations` are made owner-only (0700 on Unix;
+    /// on Windows `keys`, `backups`, `scripts` and `annotations` get the protected
+    /// owner-only DACL, the rest
     /// rely on the user profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
@@ -99,6 +104,7 @@ impl AppPaths {
         crate::keystore::prepare_key_dir(&self.keys)?;
         crate::ensure_owner_only_dir(&self.backups)?;
         crate::ensure_owner_only_dir(&self.scripts)?;
+        crate::ensure_owner_only_dir(&self.annotations)?;
         Ok(())
     }
 }
@@ -180,6 +186,7 @@ mod tests {
         assert_eq!(p.workspaces, root.join("workspaces"));
         assert_eq!(p.backups, root.join("backups"));
         assert_eq!(p.scripts, root.join("scripts"));
+        assert_eq!(p.annotations, root.join("annotations"));
         assert_eq!(p.root, root);
     }
 
@@ -189,18 +196,30 @@ mod tests {
     fn scripts_dir_is_owner_only() {
         let tmp = tempfile::tempdir().unwrap();
         let p = AppPaths::from_root(tmp.path().join("new-root"));
+        owner_only_after_ensure(&p, &p.scripts);
+    }
+
+    /// The workbench notes (M7 F13) are owner-only as the scripts are.
+    #[test]
+    fn annotations_dir_is_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = AppPaths::from_root(tmp.path().join("new-root"));
+        owner_only_after_ensure(&p, &p.annotations);
+    }
+
+    fn owner_only_after_ensure(p: &AppPaths, dir: &Path) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir_all(&p.scripts).unwrap();
-            std::fs::set_permissions(&p.scripts, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         p.ensure_dirs().unwrap();
-        assert!(p.scripts.is_dir());
+        assert!(dir.is_dir());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&p.scripts).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
         }
         #[cfg(windows)]
@@ -211,7 +230,7 @@ mod tests {
             let dir = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(BACKUP_SEMANTICS)
-                .open(&p.scripts)
+                .open(dir)
                 .unwrap();
             assert!(crate::keystore::winacl::owner_only_file(&dir).unwrap());
         }

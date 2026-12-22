@@ -42,11 +42,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::insn::{Decoded, Insn, MAX_INSNS_PER_METHOD, Payload, Regs, decode_method};
+use super::javalike::SMALI_LEAD;
 use super::model::{
     CallSiteValues, ClassDef, CodeItem, Dex, EncodedMethod, EncodedValue, FieldRef, MethodRef,
     ProtoRef,
 };
 use super::opcodes::{Format, IndexKind, op_info};
+use crate::mapping::{CommentMap, NoteTarget, RenameMap, valid_mapped_class};
 
 /// Most methods one request prints; a class view pages its methods.
 pub const MAX_METHODS_PER_REQUEST: usize = 64;
@@ -160,6 +162,9 @@ pub struct SmaliText {
     pub text: String,
     pub lines: Vec<LineInfo>,
     pub more_methods: bool,
+    /// The lines the user's notes changed or added (M7 F13), by line
+    /// number, in order; empty when printed without them.
+    pub marks: Vec<(usize, LineMark)>,
 }
 
 impl fmt::Debug for SmaliText {
@@ -169,6 +174,7 @@ impl fmt::Debug for SmaliText {
             .field("text", &self.text.len())
             .field("lines", &self.lines.len())
             .field("more_methods", &self.more_methods)
+            .field("marks", &self.marks.len())
             .finish()
     }
 }
@@ -258,6 +264,446 @@ pub fn method_smali(dex: &Dex, class: usize, method: MethodPos) -> SmaliText {
 
 pub(super) fn class_def(dex: &Dex, class: usize) -> Option<ClassDef> {
     dex.class_def(u32::try_from(class).ok()?)
+}
+
+// ---- The user's notes (M7 F13) ----
+
+/// How each line of a user's comment starts (after the line's indent).
+pub const NOTE_LEAD: &str = "// note: ";
+
+/// What the printers add for the user: new names and comments. Without
+/// either, a `_with` printer prints exactly what the plain one does, which
+/// is what the smali editor, Copy as smali, hooks and xrefs always use.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrintOptions<'a> {
+    pub renames: Option<&'a RenameMap>,
+    pub comments: Option<&'a CommentMap>,
+}
+
+/// A line the user's notes changed or added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineMark {
+    /// A line showing new names, ending in `# was <real>` (smali) or
+    /// `/* was <real> */` (Java-like), the real names as printed.
+    Renamed,
+    /// A `// note:` line of a comment. It is never smali: the editor and
+    /// Copy as smali get the plain print, which has none.
+    Note,
+}
+
+/// [`class_smali`] with the user's renames and comments.
+pub fn class_smali_with(
+    dex: &Dex,
+    class: usize,
+    methods: Range<usize>,
+    opts: &PrintOptions<'_>,
+) -> SmaliText {
+    annotate(
+        dex,
+        class,
+        class_smali(dex, class, methods),
+        opts,
+        Out::default(),
+    )
+}
+
+/// [`method_smali`] with the user's renames and comments.
+pub fn method_smali_with(
+    dex: &Dex,
+    class: usize,
+    method: MethodPos,
+    opts: &PrintOptions<'_>,
+) -> SmaliText {
+    annotate(
+        dex,
+        class,
+        method_smali(dex, class, method),
+        opts,
+        Out::default(),
+    )
+}
+
+/// `printed` again through `out` (which holds its view's cut line), with
+/// the user's comments as `// note:` lines before what they are attached to
+/// and the renamed names shown, each changed line ending with the real
+/// names. Links keep their real keys. Within [`MAX_SMALI_BYTES`] as any
+/// print.
+pub(super) fn annotate(
+    dex: &Dex,
+    class: usize,
+    printed: SmaliText,
+    opts: &PrintOptions<'_>,
+    mut out: Out,
+) -> SmaliText {
+    let renames = opts.renames.filter(|r| !r.is_empty());
+    let comments = opts.comments.filter(|c| !c.is_empty());
+    if renames.is_none() && comments.is_none() {
+        return printed;
+    }
+    // The Java-like view's `out` ends with its own cut line.
+    let java = out.cut_line != CUT_LINE;
+    let own = class_def(dex, class)
+        .and_then(|d| dex.type_descriptor(d.class))
+        .map(|d| d.to_string());
+    let mut marks: Vec<(usize, LineMark)> = Vec::new();
+    let mut class_noted = false;
+    // Each method's key by its position, from its signature line.
+    let mut method_keys: HashMap<usize, String> = HashMap::new();
+    let mut insn_noted: std::collections::HashSet<(usize, u32)> = Default::default();
+    let SmaliText {
+        text,
+        lines,
+        more_methods,
+        ..
+    } = printed;
+    for (line, info) in text.split_terminator('\n').zip(lines) {
+        if let Some(c) = comments {
+            let mut notes: Vec<(&str, Option<u32>)> = Vec::new();
+            if !class_noted
+                && info.method.is_none()
+                && let (Some(own), Some(LinkTarget::Class(k))) = (&own, &info.link)
+                && own == k
+            {
+                class_noted = true;
+                notes.extend(c.get(&NoteTarget::Class(k.clone())).map(|t| (t, None)));
+            }
+            if let Some(pos) = info.method {
+                if info.offset.is_none()
+                    && let Some(LinkTarget::Method(k)) = &info.link
+                    && !method_keys.contains_key(&pos)
+                {
+                    method_keys.insert(pos, k.clone());
+                    notes.extend(c.get(&NoteTarget::Method(k.clone())).map(|t| (t, None)));
+                }
+                if let Some(k) = method_keys.get(&pos) {
+                    for at in [info.offset, info.also].into_iter().flatten() {
+                        if let Some(t) = c.get(&NoteTarget::Insn(k.clone(), at))
+                            && insn_noted.insert((pos, at))
+                        {
+                            notes.push((t, Some(at)));
+                        }
+                    }
+                }
+            }
+            let indent = line.len() - line.trim_start_matches(' ').len();
+            for (note, at) in notes {
+                for part in note.split('\n') {
+                    let mut t = String::with_capacity(part.len().saturating_add(16));
+                    t.push_str(NOTE_LEAD);
+                    t.extend(part.chars().map(|ch| if ch == '\r' { ' ' } else { ch }));
+                    let note_info = LineInfo {
+                        method: info.method,
+                        offset: at,
+                        ..LineInfo::default()
+                    };
+                    if !out.line(indent.min(64), t.trim_end(), note_info) {
+                        return out.finish_marked(more_methods, marks);
+                    }
+                    marks.push((out.lines.len() - 1, LineMark::Note));
+                }
+            }
+        }
+        let renamed = renames.and_then(|r| rename_line(line, &info, r, java));
+        let shown = renamed.as_deref().unwrap_or(line);
+        if !out.line(0, shown, info) {
+            break;
+        }
+        if renamed.is_some() {
+            marks.push((out.lines.len() - 1, LineMark::Renamed));
+        }
+    }
+    out.finish_marked(more_methods, marks)
+}
+
+impl Out {
+    fn finish_marked(self, more_methods: bool, marks: Vec<(usize, LineMark)>) -> SmaliText {
+        let mut t = self.finish(more_methods);
+        t.marks = marks;
+        t
+    }
+}
+
+/// A byte that can be part of a name we rename: a printed name made only
+/// of these is its raw name (no escapes, no backticks).
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-')
+}
+
+/// A Java identifier byte (the Java-like view's names, without `-`).
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+/// Line `line` with the renames of `r` shown, ending with the real names;
+/// `None` when nothing on it is renamed. The member a line links to is
+/// found next to its link's place in the line; class names anywhere
+/// outside quotes. A Java-like `// smali:` line is read as smali.
+fn rename_line(line: &str, info: &LineInfo, r: &RenameMap, java: bool) -> Option<String> {
+    let (head, body, smali) = match line.find(SMALI_LEAD) {
+        Some(at) if java && line.get(..at)?.trim().is_empty() => {
+            let split = at.saturating_add(SMALI_LEAD.len());
+            (line.get(..split)?, line.get(split..)?, true)
+        }
+        _ => ("", line, !java),
+    };
+    let mut was: Vec<String> = Vec::new();
+    let mut s = rename_member(body, info, r, smali, &mut was);
+    s = if smali {
+        smali_classes(&s, r, &mut was)
+    } else {
+        java_classes(&s, info, r, &mut was)
+    };
+    if was.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(head.len() + s.len() + 32);
+    out.push_str(head);
+    out.push_str(&s);
+    out.push_str(if java { "    /* was " } else { "    # was " });
+    out.push_str(&was.join(", "));
+    if java {
+        out.push_str(" */");
+    }
+    Some(out)
+}
+
+/// The member name of a method or field key (`Lcls;->name(…` or
+/// `Lcls;->name:…`), when it is printed as it is.
+fn key_name(key: &str, end: char) -> Option<&str> {
+    let (_, rest) = key.split_once("->")?;
+    let name = rest.get(..rest.find(end)?)?;
+    (!name.is_empty() && name.bytes().all(name_byte)).then_some(name)
+}
+
+fn replace_at(s: &str, at: usize, old: &str, new: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(new.len()));
+    out.push_str(s.get(..at).unwrap_or_default());
+    out.push_str(new);
+    out.push_str(s.get(at.saturating_add(old.len())..).unwrap_or_default());
+    out
+}
+
+/// The member the line links to, renamed in place.
+fn rename_member(
+    s: &str,
+    info: &LineInfo,
+    r: &RenameMap,
+    smali: bool,
+    was: &mut Vec<String>,
+) -> String {
+    let found = match &info.link {
+        Some(LinkTarget::Method(k)) => r
+            .method(k)
+            .zip(key_name(k, '('))
+            .and_then(|(new, old)| Some((new, old, method_at(s, old, info, smali)?))),
+        Some(LinkTarget::Field(k)) => r
+            .field(k)
+            .zip(key_name(k, ':'))
+            .and_then(|(new, old)| Some((new, old, field_at(s, old, info, smali)?))),
+        _ => None,
+    };
+    match found {
+        Some((new, old, at)) if new.bytes().all(name_byte) && !new.is_empty() => {
+            was.push(old.to_string());
+            replace_at(s, at, old, new)
+        }
+        _ => s.to_string(),
+    }
+}
+
+/// Where method name `old` is in a line linking to it: after `->` in a
+/// smali reference, after a space on a `.method` line, and before the first
+/// `(` in the Java-like view.
+fn method_at(s: &str, old: &str, info: &LineInfo, smali: bool) -> Option<usize> {
+    if smali {
+        if s.trim_start().starts_with(".method ") {
+            return s.find(&format!(" {old}(")).map(|i| i + 1);
+        }
+        return s.find(&format!("->{old}(")).map(|i| i + 2);
+    }
+    let _ = info;
+    let open = s.find('(')?;
+    let at = open.checked_sub(old.len())?;
+    let before = s.get(..at)?;
+    (s.get(at..open)? == old && !before.bytes().next_back().is_some_and(ident_byte)).then_some(at)
+}
+
+/// Where field name `old` is in a line linking to it: after `->` in a smali
+/// reference, after a space on a `.field` line; in the Java-like view
+/// before `;` or ` =` on a declaration, else after the last `.`.
+fn field_at(s: &str, old: &str, info: &LineInfo, smali: bool) -> Option<usize> {
+    if smali {
+        if s.trim_start().starts_with(".field ") {
+            return s.find(&format!(" {old}:")).map(|i| i + 1);
+        }
+        return s.find(&format!("->{old}:")).map(|i| i + 2);
+    }
+    if info.method.is_none() {
+        let a = s.find(&format!(" {old};"));
+        let b = s.find(&format!(" {old} ="));
+        return a.into_iter().chain(b).min().map(|i| i + 1);
+    }
+    let needle = format!(".{old}");
+    let mut end = s.len();
+    while let Some(i) = s.get(..end)?.rfind(&needle) {
+        let after = i + needle.len();
+        if !s.as_bytes().get(after).copied().is_some_and(ident_byte) {
+            return Some(i + 1);
+        }
+        end = i;
+    }
+    None
+}
+
+/// The index just past the quoted text starting at `i` (`"…"` or `'…'`,
+/// with `\` escapes), or the end.
+fn skip_quoted(b: &[u8], i: usize) -> usize {
+    let q = b.get(i).copied();
+    let mut j = i.saturating_add(1);
+    while let Some(&c) = b.get(j) {
+        if c == b'\\' {
+            j = j.saturating_add(2);
+            continue;
+        }
+        if Some(c) == q {
+            return j + 1;
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+/// The class descriptors of a smali line (outside quotes) that `r`
+/// renames, as `L<new>;`. A type may start after a separator or right after
+/// another type (a prototype's list).
+fn smali_classes(s: &str, r: &RenameMap, was: &mut Vec<String>) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut last, mut i, mut boundary) = (0usize, 0usize, true);
+    while let Some(&c) = b.get(i) {
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(b, i);
+            boundary = false;
+            continue;
+        }
+        if boundary && b"ZBSCIJFDV".contains(&c) {
+            i += 1;
+            continue;
+        }
+        if boundary && (c == b'L' || c == b'[') {
+            let mut j = i;
+            while b.get(j) == Some(&b'[') {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'L') {
+                let mut k = j + 1;
+                while b.get(k).copied().is_some_and(|x| name_byte(x) || x == b'/') {
+                    k += 1;
+                }
+                if b.get(k) == Some(&b';') && k > j + 1 {
+                    let desc = s.get(j..=k).unwrap_or_default();
+                    if let Some(new) = r.class(desc).filter(|n| valid_mapped_class(n)) {
+                        out.push_str(s.get(last..j).unwrap_or_default());
+                        out.push('L');
+                        out.extend(new.chars().map(|ch| if ch == '.' { '/' } else { ch }));
+                        out.push(';');
+                        if !was.iter().any(|w| w == desc) {
+                            was.push(desc.to_string());
+                        }
+                        last = k + 1;
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        boundary = matches!(
+            c,
+            b' ' | b'(' | b')' | b'{' | b',' | b':' | b'@' | b'=' | b'['
+        );
+        i += 1;
+    }
+    out.push_str(s.get(last..).unwrap_or_default());
+    out
+}
+
+/// The dotted class names of a Java-like line (outside quotes) that `r`
+/// renames, the longest renamed prefix of each `a.b.c` run; a class in the
+/// default package only where the line links to it.
+fn java_classes(s: &str, info: &LineInfo, r: &RenameMap, was: &mut Vec<String>) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut last, mut i) = (0usize, 0usize);
+    let single = match &info.link {
+        Some(LinkTarget::Class(k)) if !k.contains('/') => r
+            .class(k)
+            .filter(|n| valid_mapped_class(n))
+            .and_then(|n| Some((k.strip_prefix('L')?.strip_suffix(';')?, n))),
+        _ => None,
+    };
+    let mut single_done = false;
+    while let Some(&c) = b.get(i) {
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(b, i);
+            continue;
+        }
+        let starts = (c.is_ascii_alphabetic() || c == b'_' || c == b'$')
+            && !i
+                .checked_sub(1)
+                .and_then(|p| b.get(p))
+                .is_some_and(|&p| ident_byte(p) || p == b'.');
+        if !starts {
+            i += 1;
+            continue;
+        }
+        // The run `seg(.seg)*` and the end of each segment.
+        let mut ends: Vec<usize> = Vec::new();
+        let mut k = i;
+        loop {
+            while b.get(k).copied().is_some_and(ident_byte) {
+                k += 1;
+            }
+            ends.push(k);
+            let next = b.get(k.saturating_add(1)).copied();
+            if b.get(k) == Some(&b'.')
+                && next.is_some_and(|x| x.is_ascii_alphabetic() || x == b'_' || x == b'$')
+            {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        let mut hit: Option<(usize, &str)> = None;
+        for &end in ends.iter().skip(1).rev() {
+            let dotted = s.get(i..end).unwrap_or_default();
+            let desc = format!("L{};", dotted.replace('.', "/"));
+            if let Some(new) = r.class(&desc).filter(|n| valid_mapped_class(n)) {
+                hit = Some((end, new));
+                break;
+            }
+        }
+        if hit.is_none()
+            && !single_done
+            && let Some((name, new)) = single
+            && ends.len() == 1
+            && s.get(i..k) == Some(name)
+        {
+            single_done = true;
+            hit = Some((k, new));
+        }
+        if let Some((end, new)) = hit {
+            let old = s.get(i..end).unwrap_or_default();
+            out.push_str(s.get(last..i).unwrap_or_default());
+            out.push_str(new);
+            if !was.iter().any(|w| w == old) {
+                was.push(old.to_string());
+            }
+            last = end;
+        }
+        i = k.max(i + 1);
+    }
+    out.push_str(s.get(last..).unwrap_or_default());
+    out
 }
 
 /// The text being built, within [`MAX_SMALI_BYTES`]. The Java-like view
@@ -399,6 +845,7 @@ impl Out {
             text: self.text,
             lines: self.lines,
             more_methods,
+            marks: Vec::new(),
         }
     }
 }
@@ -3412,5 +3859,247 @@ pub(crate) mod tests {
             }
         });
         assert!(printed > 500, "{printed}");
+    }
+
+    // ---- the user's notes (M7 F13) ----
+
+    pub(crate) const LOGIN: &str = "La/b;";
+    pub(crate) const CHECK: &str = "La/b;->a(Ljava/lang/String;)Z";
+    pub(crate) const TOKEN: &str = "La/b;->b:Ljava/lang/String;";
+    pub(crate) const RUN: &str = "La/b;->run()V";
+
+    /// Class `La/b;`: field `b`, abstract `a(String)Z`, and `run()` that
+    /// makes one, loads the string "La/b;", calls `a` and reads `b`.
+    pub(crate) fn login_dex() -> Dex {
+        let mut b = B::default();
+        let a = b.m(LOGIN, "a", "Z", &["Ljava/lang/String;"]);
+        let fld = b.f(LOGIN, "b", "Ljava/lang/String;");
+        let run = b.m(LOGIN, "run", "V", &[]);
+        let t = b.t(LOGIN);
+        let obj = b.t("Ljava/lang/Object;");
+        let s = b.s(LOGIN);
+        let insns = vec![
+            0x0022, t as u16, // 0: new-instance v0, La/b;
+            0x011a, s as u16, // 2: const-string v1, "La/b;"
+            0x206e, a as u16, 0x0010, // 4: invoke-virtual {v0, v1}, La/b;->a(...)Z
+            0x0154, fld as u16, // 7: iget-object v1, v0, La/b;->b
+            0x000e,     // 9: return-void
+        ];
+        b.spec.classes.push(ClassSpec {
+            class: t,
+            access: 1,
+            superclass: obj,
+            instance_fields: vec![(fld, 1)],
+            virtual_methods: vec![
+                method(a, 0x401, None),
+                method(run, 1, Some(code(3, 1, insns))),
+            ],
+            ..ClassSpec::default()
+        });
+        b.dex()
+    }
+
+    pub(crate) fn login_renames() -> RenameMap {
+        use crate::mapping::RenameOrigin::{Mapping, User};
+        let mut r = RenameMap::default();
+        r.classes
+            .insert(LOGIN.into(), ("com.app.Login".into(), Mapping));
+        r.methods.insert(CHECK.into(), ("check".into(), User));
+        r.fields.insert(TOKEN.into(), ("token".into(), User));
+        r
+    }
+
+    pub(crate) fn login_comments() -> CommentMap {
+        let mut c = CommentMap::default();
+        c.insert(
+            NoteTarget::Class(LOGIN.into()),
+            "the login screen\nsecond line".into(),
+        );
+        c.insert(NoteTarget::Method(CHECK.into()), "checks the PIN".into());
+        c.insert(NoteTarget::Insn(RUN.into(), 4), "the call".into());
+        c
+    }
+
+    fn links(t: &SmaliText) -> Vec<Option<LinkTarget>> {
+        t.lines.iter().map(|l| l.link.clone()).collect()
+    }
+
+    fn line_of<'a>(t: &'a SmaliText, needle: &str) -> (usize, &'a str) {
+        t.text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?} in\n{}", t.text))
+    }
+
+    fn class_javalike_with_for_test(dex: &Dex, opts: &PrintOptions<'_>) -> SmaliText {
+        let t =
+            super::super::javalike::class_javalike_with(dex, 0, 0..MAX_METHODS_PER_REQUEST, opts);
+        check(&t);
+        t
+    }
+
+    #[test]
+    fn renamed_names_show_was_real() {
+        let dex = login_dex();
+        let renames = login_renames();
+        let opts = PrintOptions {
+            renames: Some(&renames),
+            comments: None,
+        };
+        let plain = class_smali(&dex, 0, 0..MAX_METHODS_PER_REQUEST);
+        let named = class_smali_with(&dex, 0, 0..MAX_METHODS_PER_REQUEST, &opts);
+        check(&named);
+        assert!(!plain.text.contains("check") && !plain.text.contains("was"));
+        assert!(plain.marks.is_empty());
+        for (needle, line) in [
+            (".class", ".class public Lcom/app/Login;    # was La/b;"),
+            (
+                ".field",
+                ".field public token:Ljava/lang/String;    # was b",
+            ),
+            (
+                ".method public abstract",
+                ".method public abstract check(Ljava/lang/String;)Z    # was a",
+            ),
+            (
+                "invoke-virtual",
+                "    invoke-virtual {v0, v1}, Lcom/app/Login;->check(Ljava/lang/String;)Z    # was a, La/b;",
+            ),
+            (
+                "iget-object",
+                "    iget-object v1, v0, Lcom/app/Login;->token:Ljava/lang/String;    # was b, La/b;",
+            ),
+            (
+                "new-instance",
+                "    new-instance v0, Lcom/app/Login;    # was La/b;",
+            ),
+        ] {
+            let (n, text) = line_of(&named, needle);
+            assert_eq!(text, line);
+            assert!(named.marks.contains(&(n, LineMark::Renamed)), "{n}");
+        }
+        // A string is never renamed, and links keep the real keys.
+        assert_eq!(
+            line_of(&named, "const-string").1,
+            "    const-string v1, \"La/b;\""
+        );
+        assert_eq!(links(&named), links(&plain));
+
+        let java = class_javalike_with_for_test(&dex, &opts);
+        assert!(java.text.contains("class com.app.Login"), "{}", java.text);
+        assert!(java.text.contains("/* was a.b */"), "{}", java.text);
+        let (_, decl) = line_of(&java, " check(");
+        assert!(decl.ends_with("/* was a */"), "{decl}");
+        let (_, field) = line_of(&java, " token;");
+        assert!(field.ends_with("/* was b */"), "{field}");
+        let (_, call) = line_of(&java, ".check(");
+        assert!(call.contains("/* was a"), "{call}");
+        assert!(java.text.contains("\"La/b;\""));
+        assert_eq!(
+            links(&java),
+            links(&super::super::javalike::class_javalike(
+                &dex,
+                0,
+                0..MAX_METHODS_PER_REQUEST
+            ))
+        );
+    }
+
+    #[test]
+    fn comments_render_as_note_lines_never_in_editable_smali() {
+        let dex = login_dex();
+        let comments = login_comments();
+        let opts = PrintOptions {
+            renames: None,
+            comments: Some(&comments),
+        };
+        let plain = class_smali(&dex, 0, 0..MAX_METHODS_PER_REQUEST);
+        let noted = class_smali_with(&dex, 0, 0..MAX_METHODS_PER_REQUEST, &opts);
+        check(&noted);
+        assert!(!plain.text.contains(NOTE_LEAD));
+        let all: Vec<&str> = noted.text.lines().collect();
+        let (c, _) = line_of(&noted, ".class");
+        assert_eq!(all[c - 2], "// note: the login screen");
+        assert_eq!(all[c - 1], "// note: second line");
+        let (m, _) = line_of(&noted, ".method public abstract a(");
+        assert_eq!(all[m - 1], "// note: checks the PIN");
+        let (i, _) = line_of(&noted, "invoke-virtual");
+        assert_eq!(all[i - 1], "    // note: the call");
+        assert_eq!(noted.lines[i - 1].offset, Some(4));
+        assert_eq!(noted.lines[i - 1].link, None);
+        let notes: Vec<usize> = noted
+            .marks
+            .iter()
+            .filter(|(_, k)| *k == LineMark::Note)
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(notes, vec![c - 2, c - 1, m - 1, i - 1]);
+        // Without its note lines it is the plain print (the smali editor's
+        // and Copy as smali's), which has none.
+        let rest: Vec<&str> = all
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| !notes.contains(n))
+            .map(|(_, l)| *l)
+            .collect();
+        assert_eq!(rest, plain.text.lines().collect::<Vec<_>>());
+        // One method alone shows its own notes too.
+        let one = method_smali_with(&dex, 0, MethodPos::Virtual(1), &opts);
+        assert!(
+            one.text
+                .contains("    // note: the call\n    invoke-virtual"),
+            "{}",
+            one.text
+        );
+        let java = class_javalike_with_for_test(&dex, &opts);
+        assert!(java.text.contains("// note: the login screen"));
+        assert!(java.text.contains("// note: checks the PIN"));
+        assert!(java.text.contains("// note: the call"));
+    }
+
+    #[test]
+    fn annotated_random_dex_never_panics() {
+        let mut printed = 0usize;
+        for_each_random_dex(2_000, |input| {
+            let Ok(all) = parse_dex(Arc::from(input)) else {
+                return;
+            };
+            for dex in &all {
+                let mut renames = RenameMap::default();
+                let mut comments = CommentMap::default();
+                for class in 0..dex.class_def_count().min(8) {
+                    let Some(d) = class_def(dex, class).and_then(|d| dex.type_descriptor(d.class))
+                    else {
+                        continue;
+                    };
+                    renames.classes.insert(
+                        d.to_string(),
+                        ("x.Y".into(), crate::mapping::RenameOrigin::User),
+                    );
+                    comments.insert(NoteTarget::Class(d.to_string()), "n\nm".into());
+                }
+                let opts = PrintOptions {
+                    renames: Some(&renames),
+                    comments: Some(&comments),
+                };
+                for class in 0..dex.class_def_count().min(8) {
+                    check(&class_smali_with(
+                        dex,
+                        class,
+                        0..MAX_METHODS_PER_REQUEST,
+                        &opts,
+                    ));
+                    check(&super::super::javalike::class_javalike_with(
+                        dex,
+                        class,
+                        0..MAX_METHODS_PER_REQUEST,
+                        &opts,
+                    ));
+                    printed += 1;
+                }
+            }
+        });
+        assert!(printed > 100, "{printed}");
     }
 }

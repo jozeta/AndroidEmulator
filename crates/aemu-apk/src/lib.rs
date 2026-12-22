@@ -22,6 +22,7 @@ mod disasm;
 mod elf;
 mod frameworks;
 mod manifest;
+mod mapping;
 mod native;
 mod nsc;
 mod permissions;
@@ -46,8 +47,9 @@ pub use codeindex::{CodeEntry, CodeIndex, CodeKind, MAX_INDEX_TEXT, build_code_i
 pub use dex::testdex;
 pub use dex::{
     ANNOTATIONS_NOT_SHOWN, CALL_SITE_LIMIT, CUT_LINE, CUT_MARK, CallSiteValues, DebugInfo,
-    LineInfo, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES, MAX_STR_KEY_TEXT,
-    MethodHandleRef, MethodPos, SmaliText, class_smali, method_smali,
+    LineInfo, LineMark, LinkTarget, MAX_KEY_TEXT, MAX_METHODS_PER_REQUEST, MAX_SMALI_BYTES,
+    MAX_STR_KEY_TEXT, MethodHandleRef, MethodPos, NOTE_LEAD, PrintOptions, SmaliText, class_smali,
+    class_smali_with, method_smali, method_smali_with,
 };
 pub use dex::{
     CatchHandler, ClassData, ClassDef, CodeItem, Decoded, Dex, EncodedField, EncodedMethod,
@@ -63,7 +65,7 @@ pub use dex::{
 };
 pub use dex::{
     JAVALIKE_CUT_LINE, JAVALIKE_CUT_MARK, JAVALIKE_HEADER, MAX_BLOCKS_PER_METHOD, SMALI_LEAD,
-    class_javalike, method_javalike,
+    class_javalike, class_javalike_with, method_javalike, method_javalike_with,
 };
 pub use dex::{
     MAX_XREF_EDGES, MAX_XREF_KEY_TEXT, MAX_XREF_RESULTS, XREF_UNITS_PER_METHOD, XrefIndex,
@@ -90,6 +92,11 @@ pub use manifest::{
     MAX_USES_PERMISSIONS, Manifest, NOTE_CAPPED, NOTE_CONFIG, NOTE_CONFIG_LOWER, NOTE_FLAG,
     NOTE_NO_ID, NOTE_NSC_INCOMPLETE, NOTE_ORDER, PathKind, PathPermission, PathSpec, Protection,
     ProtectionBase, UsesPermission, link_examples, manifest_from_xml,
+};
+pub use mapping::{
+    CommentMap, MAX_MAPPED_CLASS, MAX_MAPPED_MEMBER, MAX_MAPPING_BYTES, MAX_MAPPING_LINE,
+    MAX_MAPPING_LINES, MAX_RENAME_CHARS, MappingError, MappingResult, NoteTarget, RenameMap,
+    RenameOrigin, parse_mapping, valid_mapped_class, valid_mapped_member, valid_rename,
 };
 pub use native::{MAX_NATIVE_MODEL_BYTES, NativeLib, native_libs};
 pub use nsc::{

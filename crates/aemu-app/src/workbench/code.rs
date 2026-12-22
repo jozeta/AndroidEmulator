@@ -634,6 +634,7 @@ impl CodePane {
             id,
             method: key.clone(),
             view: CodeView::Smali,
+            notes: false,
             request,
         });
         self.copy_key = Some(key);
@@ -1021,6 +1022,7 @@ fn command(id: WorkbenchId, asked: &Asked, request: u64) -> WorkbenchCommand {
             id,
             method: method.clone(),
             view: *view,
+            notes: false,
             request,
         },
         Place::Class(class) => WorkbenchCommand::ClassView {
@@ -1028,6 +1030,7 @@ fn command(id: WorkbenchId, asked: &Asked, request: u64) -> WorkbenchCommand {
             class: class.clone(),
             view: asked.view,
             methods: asked.page..asked.page.saturating_add(MAX_METHODS_PER_REQUEST),
+            notes: false,
             request,
         },
         // Only classes and methods are asked for.
@@ -1194,6 +1197,7 @@ pub(super) mod tests {
             text,
             lines,
             more_methods: more,
+            marks: Vec::new(),
         }
     }
 
