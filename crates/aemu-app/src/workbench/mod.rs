@@ -39,9 +39,10 @@ use crate::panels::menu::small_note;
 use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
-    Command, DisasmStart, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED,
-    WorkbenchCommand, WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, call_this,
-    framework_note, java_method_hook, split_entry_key,
+    AnnotationSummary, Command, DisasmStart, HexFile, HookTemplate, MAX_RENAMES, MappingSummary,
+    UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand, WorkbenchId, WorkbenchSource,
+    WorkbenchSummary, WorkbenchUpdate, call_this, framework_note, java_method_hook,
+    split_entry_key,
 };
 use code::{CodeAction, CodePane};
 use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, Ui, ViewportId};
@@ -52,7 +53,7 @@ use std::fmt;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use strings::{HitAction, ManifestView, ResourcesView, StringsView};
-use xrefs::{XrefOpen, XrefsPane};
+use xrefs::{XrefOpen, XrefsAction, XrefsPane};
 
 /// Characters of a title, name or line shown.
 const TITLE_LIMIT: usize = 120;
@@ -330,6 +331,79 @@ pub struct WorkbenchWindow {
     /// The last thing done (a copy, a template sent), said under the
     /// breadcrumb.
     notice: Option<String>,
+    /// The user's notes on this APK (M7 F13).
+    notes: NotesState,
+}
+
+/// The window's side of the user's notes: their counts and bookmarks, a
+/// change waiting for the core, and the last mapping import.
+#[derive(Default)]
+struct NotesState {
+    /// The counts (and bookmarks) asked for.
+    fetch: Ask,
+    /// A rename, comment or bookmark waiting for the core.
+    change: Ask,
+    /// A mapping import waiting for the core.
+    mapping_ask: Ask,
+    summary: Option<AnnotationSummary>,
+    mapping: Option<MappingSummary>,
+}
+
+/// Said under the notes' counts: they belong to this build.
+pub const NOTES_PER_BUILD: &str = "Your renames, comments and bookmarks are kept on this \
+     computer for this exact build of the app (by the SHA-256 of base.apk): a new build starts \
+     with no notes.";
+/// Said while a mapping file is read.
+const MAPPING_READING: &str = "Reading the mapping file…";
+
+/// The notes' counts in one line.
+fn notes_counts(s: &AnnotationSummary) -> String {
+    let n = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    format!(
+        "{} · {} from a mapping · {} · {}",
+        n(s.user_renames, "rename", "renames"),
+        s.mapped_renames,
+        n(s.comments, "comment", "comments"),
+        n(s.bookmarks.len(), "bookmark", "bookmarks"),
+    )
+}
+
+/// What a mapping import did, one line each (nothing left out: no line).
+fn mapping_lines(m: &MappingSummary) -> Vec<String> {
+    let s = |n: u64| if n == 1 { "" } else { "s" };
+    let mut lines = vec![format!(
+        "Mapping: {} rename{} added.",
+        m.added,
+        s(m.added as u64)
+    )];
+    if m.left_out > 0 {
+        lines.push(format!(
+            "{} left out: an app keeps at most {MAX_RENAMES} renames.",
+            m.left_out
+        ));
+    }
+    if m.skipped > 0 {
+        let (verb, those) = if m.skipped == 1 {
+            ("line couldn't", "was")
+        } else {
+            ("lines couldn't", "were")
+        };
+        lines.push(format!("{} {verb} be read and {those} skipped.", m.skipped));
+    }
+    if m.unknown_classes > 0 {
+        let (what, is) = if m.unknown_classes == 1 {
+            ("class", "isn't")
+        } else {
+            ("classes", "aren't")
+        };
+        lines.push(format!(
+            "{} {what} in the mapping {is} in this app.",
+            m.unknown_classes
+        ));
+    }
+    lines
 }
 
 /// What `Opened` said.
@@ -394,6 +468,7 @@ impl WorkbenchWindow {
             actions: Vec::new(),
             clipboard: None,
             notice: None,
+            notes: NotesState::default(),
         }
     }
 
@@ -489,7 +564,79 @@ impl WorkbenchWindow {
         match action {
             HitAction::FindUses(target) => self.go(Place::Xrefs(target)),
             HitAction::Open(place) => self.go(place),
+            HitAction::CopyAll(text, rows) => self.copied_rows(text, rows),
         }
+    }
+
+    /// What the Xrefs tab asked for.
+    pub fn xrefs_action(&mut self, action: XrefsAction) {
+        match action {
+            XrefsAction::Open(open) => self.open_xref(open),
+            XrefsAction::Copy(text, rows) => self.copied_rows(text, rows),
+        }
+    }
+
+    /// "Copy all": the rows to the clipboard, and how many said.
+    fn copied_rows(&mut self, text: String, rows: usize) {
+        self.clipboard = Some(text);
+        let s = if rows == 1 { "" } else { "s" };
+        self.notice = Some(format!("Copied {rows} row{s}"));
+    }
+
+    /// Opens bookmark `i`: a step in the history, scrolled to its line.
+    pub fn go_bookmark(&mut self, i: usize) {
+        self.notice = None;
+        let Some((place, offset)) = self.nav.go_bookmark(i) else {
+            return;
+        };
+        self.visit(place);
+        if let Some(offset) = offset {
+            self.code.scroll_to(code::Anchor {
+                method: None,
+                offset: Some(offset),
+            });
+        }
+    }
+
+    /// Reads a ProGuard or R8 `mapping.txt` into this APK's renames.
+    pub fn import_mapping(&mut self, path: std::path::PathBuf) {
+        let Some(id) = self.id else {
+            return;
+        };
+        self.notes.mapping = None;
+        let request = self.notes.mapping_ask.begin();
+        self.out
+            .push(WorkbenchCommand::ImportMapping { id, path, request });
+    }
+
+    /// Asks for the notes' counts and bookmarks.
+    fn fetch_notes(&mut self) {
+        let Some(id) = self.id else {
+            return;
+        };
+        let request = self.notes.fetch.begin();
+        self.out.push(WorkbenchCommand::Annotations { id, request });
+    }
+
+    /// The core's notes changed: the counts, the bookmarks, and the code
+    /// shown again with them.
+    fn notes_changed(&mut self, s: AnnotationSummary) {
+        self.nav.set_bookmarks(s.bookmarks.clone());
+        self.code.bookmarked = s.bookmarks.iter().map(|b| b.target.clone()).collect();
+        self.notes.summary = Some(s);
+        let mut out = std::mem::take(&mut self.out);
+        self.code.refresh(&mut out);
+        self.out = out;
+    }
+
+    /// Sends one rename, comment or bookmark change.
+    fn note_change(&mut self, change: code::NoteChange) {
+        let Some(id) = self.id else {
+            return;
+        };
+        self.notice = None;
+        let request = self.notes.change.begin();
+        self.out.push(change.command(id, request));
     }
 
     /// Goes to `place` (a step in the history unless it is the place
@@ -536,6 +683,7 @@ impl WorkbenchWindow {
                 self.clipboard = Some(text);
                 self.notice = Some(note.to_owned());
             }
+            CodeAction::Note(change) => self.note_change(change),
         }
     }
 
@@ -684,6 +832,7 @@ impl WorkbenchWindow {
                     self.hex = Some(HexPane::new(id));
                     let request = self.summary_ask.begin();
                     self.out.push(WorkbenchCommand::Summary { id, request });
+                    self.fetch_notes();
                 }
                 WorkbenchUpdate::Failed(e) => self.open_failed = Some(e),
                 _ => {}
@@ -767,6 +916,32 @@ impl WorkbenchWindow {
             }
             Err(u) => u,
         };
+        let update = match self.notes.change.take(request, update) {
+            Ok(Some(WorkbenchUpdate::Annotations(s))) => return self.notes_changed(s),
+            Ok(_) => {
+                // Refused (a member the class doesn't define, a bad name):
+                // said as the core said it.
+                if let Some(why) = self.notes.change.failed.take() {
+                    self.notice = Some(why);
+                }
+                return;
+            }
+            Err(u) => u,
+        };
+        let update = match self.notes.fetch.take(request, update) {
+            Ok(Some(WorkbenchUpdate::Annotations(s))) => return self.notes_changed(s),
+            Ok(_) => return,
+            Err(u) => u,
+        };
+        let update = match self.notes.mapping_ask.take(request, update) {
+            Ok(Some(WorkbenchUpdate::MappingImported(m))) => {
+                self.notes.mapping = Some(m);
+                self.fetch_notes();
+                return;
+            }
+            Ok(_) => return,
+            Err(u) => u,
+        };
         if let Ok(Some(WorkbenchUpdate::Summary(s))) = self.summary_ask.take(request, update) {
             self.summary = Some(s);
         }
@@ -836,6 +1011,9 @@ impl WorkbenchWindow {
             .show(ui, |ui| {
                 ui.label(RichText::new(title).strong());
                 self.summary_ui(ui, id);
+                ui.separator();
+                self.notes_ui(ui);
+                ui.separator();
                 if left_out > 0 {
                     small_note(
                         ui,
@@ -910,12 +1088,88 @@ impl WorkbenchWindow {
         }
     }
 
+    /// The notes panel: the counts and what they belong to, and Import
+    /// mapping.txt… with its result.
+    fn notes_ui(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Your notes").strong());
+        self.notes.fetch.status_ui(ui, "Reading your notes…");
+        if let Some(s) = &self.notes.summary {
+            small_note(ui, &notes_counts(s));
+            if s.dropped > 0 {
+                let p = palette_of(ui);
+                let (what, was) = if s.dropped == 1 {
+                    ("entry", "was")
+                } else {
+                    ("entries", "were")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{} {what} of the notes file broke a rule and {was} left out.",
+                        s.dropped
+                    ))
+                    .small()
+                    .color(p.warn_text),
+                );
+            }
+            if s.secret_looking > 0 {
+                small_note(
+                    ui,
+                    &format!(
+                        "{} of your notes look like secrets; a workspace export leaves them in only when you tick the notes.",
+                        s.secret_looking
+                    ),
+                );
+            }
+        }
+        small_note(ui, NOTES_PER_BUILD);
+        let busy = self.notes.mapping_ask.waiting();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Import mapping.txt…"))
+                .clicked()
+                && let Some(path) = crate::pickers::pick_mapping()
+            {
+                self.import_mapping(path);
+            }
+            if busy {
+                small_note(ui, "An import is running");
+            }
+        });
+        small_note(
+            ui,
+            "A ProGuard or R8 mapping.txt fills in the original names; your own renames win.",
+        );
+        self.notes.mapping_ask.status_ui(ui, MAPPING_READING);
+        if let Some(m) = &self.notes.mapping {
+            for line in mapping_lines(m) {
+                small_note(ui, &line);
+            }
+        }
+    }
+
     fn nav_ui(&mut self, ui: &mut Ui) {
         let mut go = None;
         let (can_back, can_forward) = (self.nav.can_back(), self.nav.can_forward());
         let mut step = 0i8;
+        let mut bookmark = None;
         ui.horizontal_wrapped(|ui| {
             step = step_buttons(ui, &NAV_STEPS, can_back, can_forward);
+            let marks = self.nav.bookmarks();
+            if marks.is_empty() {
+                ui.add_enabled(false, egui::Button::new("Bookmarks"));
+                small_note(ui, "No bookmarks yet");
+            } else {
+                ui.menu_button("Bookmarks", |ui| {
+                    for (i, b) in marks.iter().enumerate() {
+                        let name = nav::bookmark_label(b);
+                        if ui.button(&name).clicked() {
+                            bookmark = Some(i);
+                            ui.close();
+                        }
+                        small_note(ui, &nav::target_name(&b.target));
+                    }
+                });
+            }
             for (i, (label, place)) in self.nav.breadcrumb().into_iter().enumerate() {
                 if i > 0 {
                     ui.label("›");
@@ -932,6 +1186,12 @@ impl WorkbenchWindow {
         }
         if let Some(place) = go {
             self.go(place);
+        }
+        if let Some(i) = bookmark {
+            self.go_bookmark(i);
+        }
+        if self.notes.change.waiting() {
+            small_note(ui, "Saving your note…");
         }
         if let Some(n) = &self.notice {
             small_note(ui, n);
@@ -976,8 +1236,8 @@ impl WorkbenchWindow {
                 }
             }
             WbTab::Xrefs => {
-                if let Some(open) = self.xrefs.ui(ui, id, &mut self.out) {
-                    self.open_xref(open);
+                if let Some(action) = self.xrefs.ui(ui, id, &mut self.out) {
+                    self.xrefs_action(action);
                 }
             }
             WbTab::Native => {

@@ -19,13 +19,14 @@ use super::nav::{self, Place};
 use super::{Ask, StepReasons, step_buttons};
 use crate::panels::app_report::clean;
 use crate::panels::menu::{MenuLog, menu_item, small_note};
-use crate::theme::palette_of;
+use crate::theme::{Palette, palette_of};
 use aemu_core::{
-    ClassRow, CodeView, HookRefusal, LineInfo, LinkTarget, MAX_METHODS_PER_REQUEST,
+    ClassRow, CodeView, HookRefusal, LineInfo, LineMark, LinkTarget, MAX_BOOKMARK_CHARS,
+    MAX_COMMENT_BYTES, MAX_METHODS_PER_REQUEST, NoteTarget, RENAMES_STOPPED, RenameTarget,
     WorkbenchCommand, WorkbenchId, WorkbenchUpdate, XrefTarget, call_this, java_method_hook,
-    xref_target,
+    valid_rename, xref_target,
 };
-use egui::{Id, Label, Link, RichText, ScrollArea, Ui};
+use egui::{Color32, Id, Label, Link, RichText, ScrollArea, Sense, TextEdit, Ui};
 use std::fmt;
 
 /// Classes listed per page of a package.
@@ -59,6 +60,23 @@ pub const COPIED: &str = "Copied";
 /// The method header's button that makes the call template (M7 D5.2).
 pub const CALL_THIS: &str = "Call this…";
 pub const CONSTRUCTOR_NOT_CALLABLE: &str = "A constructor can't be called on its own";
+/// Why a new name can't be saved (the core's rename rule).
+pub const RENAME_RULE: &str =
+    "A name starts with a letter, _ or $, then letters, digits, _ or $ (at most 128)";
+pub const COMMENT_EMPTY: &str = "Write the comment first";
+pub const COMMENT_TOO_LONG: &str = "A comment can be at most 4 KiB";
+pub const LABEL_TOO_LONG: &str = "A bookmark label can be at most 200 characters";
+/// Why "Rename…" is off on a constructor or static initializer.
+pub const NOT_RENAMABLE: &str = "Constructors and static initializers keep their names";
+/// Said above a print whose renames stopped at the core's work budget
+/// (the print's own `RENAMES_STOPPED` line marks the place).
+pub const RENAMES_STOPPED_NOTE: &str = "Renames stop part-way through this code: it is too large \
+     to show them all. From the marked line on, real names are shown.";
+/// Said under the notes view: what the colour means, and that note lines
+/// aren't smali.
+pub const NOTES_HELP: &str = "Your renames and notes are in green. Renamed lines end with the \
+     real name; \"// note:\" lines are yours and are never part of the smali (Copy as smali has \
+     none). Right-click a name or line to rename, comment or bookmark it.";
 const CLASS_PAGES: StepReasons = StepReasons {
     back: "Previous",
     forward: "Next",
@@ -77,6 +95,8 @@ pub enum CodeAction {
     Call(String),
     /// Puts plain text on the clipboard and says the note.
     Copy(String, &'static str),
+    /// Saves one of the user's notes (M7 F13).
+    Note(NoteChange),
 }
 
 impl fmt::Debug for CodeAction {
@@ -86,8 +106,145 @@ impl fmt::Debug for CodeAction {
             CodeAction::Hook(k) => write!(f, "Hook({} bytes)", k.len()),
             CodeAction::Call(k) => write!(f, "Call({} bytes)", k.len()),
             CodeAction::Copy(t, _) => write!(f, "Copy({} bytes)", t.len()),
+            CodeAction::Note(n) => write!(f, "Note({n:?})"),
         }
     }
+}
+
+/// What the user's notes are put on, and the change: a new name, a comment
+/// or a bookmark label, or `None` to take it off.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NoteChange {
+    Rename(RenameTarget, Option<String>),
+    Comment(NoteTarget, Option<String>),
+    Bookmark(NoteTarget, Option<String>),
+}
+
+impl fmt::Debug for NoteChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |t: &Option<String>| t.as_ref().map(String::len);
+        match self {
+            NoteChange::Rename(t, n) => write!(f, "Rename({t:?}, {:?} bytes)", len(n)),
+            NoteChange::Comment(t, n) => write!(f, "Comment({t:?}, {:?} bytes)", len(n)),
+            NoteChange::Bookmark(t, n) => write!(f, "Bookmark({t:?}, {:?} bytes)", len(n)),
+        }
+    }
+}
+
+impl NoteChange {
+    /// The command that makes the change.
+    pub fn command(self, id: WorkbenchId, request: u64) -> WorkbenchCommand {
+        match self {
+            NoteChange::Rename(target, name) => WorkbenchCommand::Rename {
+                id,
+                target,
+                name,
+                request,
+            },
+            NoteChange::Comment(target, text) => WorkbenchCommand::Comment {
+                id,
+                target,
+                text,
+                request,
+            },
+            NoteChange::Bookmark(target, label) => WorkbenchCommand::Bookmark {
+                id,
+                target,
+                label,
+                request,
+            },
+        }
+    }
+}
+
+/// What the note editor edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    Rename(RenameTarget),
+    Comment(NoteTarget),
+    Bookmark(NoteTarget),
+}
+
+/// The note editor above the code: what it edits, its text and its target
+/// as a plain name.
+struct NoteEditor {
+    kind: EditKind,
+    text: String,
+    what: String,
+}
+
+/// The colour of the user's own additions: renamed lines and notes.
+pub fn user_colour(p: &Palette) -> Color32 {
+    p.ok_text
+}
+
+/// Why `text` can't be saved for `kind`, if it can't.
+pub fn save_problem(kind: &EditKind, text: &str) -> Option<&'static str> {
+    match kind {
+        EditKind::Rename(_) => (!valid_rename(text)).then_some(RENAME_RULE),
+        EditKind::Comment(_) if text.trim().is_empty() => Some(COMMENT_EMPTY),
+        EditKind::Comment(_) => (text.len() > MAX_COMMENT_BYTES).then_some(COMMENT_TOO_LONG),
+        EditKind::Bookmark(_) => {
+            (text.chars().count() > MAX_BOOKMARK_CHARS).then_some(LABEL_TOO_LONG)
+        }
+    }
+}
+
+/// Why a member can't be renamed (constructors and static initializers).
+fn rename_problem(t: &RenameTarget) -> Option<&'static str> {
+    match t {
+        RenameTarget::Method(k) if k.contains("-><") => Some(NOT_RENAMABLE),
+        _ => None,
+    }
+}
+
+/// The plain name of a rename target (what the editor names).
+fn rename_name(t: &RenameTarget) -> String {
+    match t {
+        RenameTarget::Class(k) => clean(&nav::class_parts(k).1, NAME_LIMIT),
+        RenameTarget::Method(k) => method_label(k),
+        RenameTarget::Field(k) => {
+            let (class, rest) = k.split_once("->").unwrap_or((k, ""));
+            let name = rest.split(':').next().unwrap_or(rest);
+            clean(&format!("{}.{name}", nav::class_parts(class).1), NAME_LIMIT)
+        }
+    }
+}
+
+/// The real name a rename starts from: a class's simple name, a member's
+/// name.
+fn real_name(t: &RenameTarget) -> String {
+    let name = match t {
+        RenameTarget::Class(k) => nav::class_parts(k).1,
+        RenameTarget::Method(k) | RenameTarget::Field(k) => {
+            let rest = k.split_once("->").map_or(k.as_str(), |(_, r)| r);
+            rest.split(['(', ':']).next().unwrap_or(rest).to_owned()
+        }
+    };
+    clean(&name, NAME_LIMIT)
+}
+
+/// What a link may be renamed as: a class of the app (an array's element
+/// class), a method or a field.
+fn link_rename(link: &LinkTarget) -> Option<RenameTarget> {
+    match link {
+        LinkTarget::Class(k) => class_of(k).map(RenameTarget::Class),
+        LinkTarget::Method(k) => Some(RenameTarget::Method(k.clone())),
+        LinkTarget::Field(k) => Some(RenameTarget::Field(k.clone())),
+        LinkTarget::Str(_) | LinkTarget::Label(_) => None,
+    }
+}
+
+/// The key of the method line `i` is in: its own header's link (the line
+/// of that method with a method link and no offset).
+fn method_key_of(info: &[LineInfo], i: usize) -> Option<String> {
+    let pos = info.get(i)?.method?;
+    info.get(..=i)?.iter().rev().find_map(|l| match &l.link {
+        Some(LinkTarget::Method(k)) if l.method == Some(pos) && l.offset.is_none() => {
+            Some(k.clone())
+        }
+        _ => None,
+    })
 }
 
 /// Packages with their class counts.
@@ -127,8 +284,14 @@ struct Shown {
     info: Vec<LineInfo>,
     more: bool,
     /// A method's smali as the core printed it (within its
-    /// `MAX_SMALI_BYTES`), for Copy as smali; kept only for that view.
+    /// `MAX_SMALI_BYTES`), for Copy as smali; kept only for that view and
+    /// only when the user's notes changed nothing in it (then it is the
+    /// plain print).
     smali: Option<String>,
+    /// Each line's mark from the user's notes (M7 F13).
+    marks: Vec<Option<LineMark>>,
+    /// The print's renames stopped at the core's work budget.
+    stopped: bool,
 }
 
 /// The Code tab.
@@ -153,6 +316,10 @@ pub struct CodePane {
     copy_ask: Ask,
     /// The method whose smali the copy waits for (asked again by Retry).
     copy_key: Option<String>,
+    /// The note editor, while one is open.
+    editor: Option<NoteEditor>,
+    /// The APK's bookmarked targets (the window keeps them current).
+    pub(super) bookmarked: Vec<NoteTarget>,
 }
 
 impl Default for CodePane {
@@ -173,6 +340,8 @@ impl Default for CodePane {
             hex: None,
             copy_ask: Ask::default(),
             copy_key: None,
+            editor: None,
+            bookmarked: Vec::new(),
         }
     }
 }
@@ -498,14 +667,26 @@ impl CodePane {
                     if self.scroll_row.is_none() {
                         self.scroll_row = Some(0);
                     }
-                    let smali = matches!(asked.place, Place::Method(_, CodeView::Smali))
-                        .then_some(text.text);
+                    let mut marks = vec![None; text.lines.len()];
+                    for (n, m) in &text.marks {
+                        if let Some(slot) = marks.get_mut(*n) {
+                            *slot = Some(*m);
+                        }
+                    }
+                    let stopped = text.text.lines().any(|l| l == RENAMES_STOPPED);
+                    // Only a print the notes changed nothing in is the
+                    // plain one Copy as smali may use.
+                    let smali = (matches!(asked.place, Place::Method(_, CodeView::Smali))
+                        && text.marks.is_empty())
+                    .then_some(text.text);
                     self.shown = Some(Shown {
                         asked,
                         lines,
                         info: text.lines,
                         more: text.more_methods,
                         smali,
+                        marks,
+                        stopped,
                     });
                 }
                 Ok(None)
@@ -529,6 +710,8 @@ impl CodePane {
                         info: Vec::new(),
                         more: false,
                         smali: None,
+                        marks: Vec::new(),
+                        stopped: false,
                     });
                 }
                 Ok(None)
@@ -638,6 +821,78 @@ impl CodePane {
             request,
         });
         self.copy_key = Some(key);
+    }
+
+    /// Asks again for the code shown (the user's notes changed), keeping
+    /// the place in it.
+    pub fn refresh(&mut self, out: &mut Vec<WorkbenchCommand>) {
+        let Some(id) = self.id else {
+            return;
+        };
+        // Code on its way was printed before the change: asked again too.
+        let asked = match (&self.asked, &self.shown) {
+            (Some(a), _) if self.code_ask.waiting() => a.clone(),
+            (_, Some(s)) => Asked {
+                anchor: self.keep_anchor(&s.asked.place),
+                ..s.asked.clone()
+            },
+            _ => return,
+        };
+        if asked.view == CodeView::Hex {
+            return;
+        }
+        let request = self.code_ask.begin();
+        out.push(command(id, &asked, request));
+        self.asked = Some(asked);
+    }
+
+    /// Opens the note editor on `kind`, its text `text` to start from.
+    pub fn edit(&mut self, kind: EditKind, text: &str) {
+        let what = match &kind {
+            EditKind::Rename(t) => format!("Rename {}", rename_name(t)),
+            EditKind::Comment(t) => format!("Comment on {}", nav::target_name(t)),
+            EditKind::Bookmark(t) => format!("Bookmark {}", nav::target_name(t)),
+        };
+        self.editor = Some(NoteEditor {
+            kind,
+            text: text.to_owned(),
+            what,
+        });
+    }
+
+    #[cfg(test)]
+    pub fn set_edit_text(&mut self, text: &str) {
+        if let Some(e) = &mut self.editor {
+            e.text = text.to_owned();
+        }
+    }
+
+    /// Save in the note editor: the change (the editor closes), or why it
+    /// can't be saved (it stays open).
+    pub fn save_edit(&mut self) -> Result<CodeAction, &'static str> {
+        let Some(e) = &self.editor else {
+            return Err(COMMENT_EMPTY);
+        };
+        if let Some(reason) = save_problem(&e.kind, &e.text) {
+            return Err(reason);
+        }
+        let e = self.editor.take().ok_or(COMMENT_EMPTY)?;
+        let text = Some(e.text);
+        Ok(CodeAction::Note(match e.kind {
+            EditKind::Rename(t) => NoteChange::Rename(t, text),
+            EditKind::Comment(t) => NoteChange::Comment(t, text),
+            EditKind::Bookmark(t) => NoteChange::Bookmark(t, text.map(|l| l.trim().to_owned())),
+        }))
+    }
+
+    /// The editor's Remove: the rename, comment or bookmark taken off.
+    pub fn remove_edit(&mut self) -> Option<CodeAction> {
+        let e = self.editor.take()?;
+        Some(CodeAction::Note(match e.kind {
+            EditKind::Rename(t) => NoteChange::Rename(t, None),
+            EditKind::Comment(t) => NoteChange::Comment(t, None),
+            EditKind::Bookmark(t) => NoteChange::Bookmark(t, None),
+        }))
     }
 
     /// Retries what failed (each list or the code).
@@ -838,6 +1093,8 @@ impl CodePane {
         };
         let asked = s.asked.clone();
         let more = s.more;
+        let stopped = s.stopped;
+        let mut edit = None;
         match &asked.place {
             Place::Method(key, view) => {
                 ui.horizontal_wrapped(|ui| {
@@ -882,6 +1139,14 @@ impl CodePane {
                         action = Some(a);
                     }
                 });
+                if *view != CodeView::Hex {
+                    let rename = RenameTarget::Method(key.clone());
+                    let note = NoteTarget::Method(key.clone());
+                    let bookmarked = self.bookmarked.contains(&note);
+                    if let Some(e) = notes_bar(ui, rename, note, bookmarked) {
+                        edit = Some(e);
+                    }
+                }
                 if *view == CodeView::Hex {
                     small_note(
                         ui,
@@ -893,7 +1158,7 @@ impl CodePane {
                     return action;
                 }
             }
-            Place::Class(_) => {
+            Place::Class(class) => {
                 let mut view_to = None;
                 let mut step = 0;
                 ui.horizontal_wrapped(|ui| {
@@ -918,6 +1183,12 @@ impl CodePane {
                     };
                     step = step_buttons(ui, &methods, asked.page > 0, more);
                 });
+                let note = NoteTarget::Class(class.clone());
+                let bookmarked = self.bookmarked.contains(&note);
+                if let Some(e) = notes_bar(ui, RenameTarget::Class(class.clone()), note, bookmarked)
+                {
+                    edit = Some(e);
+                }
                 if let Some(v) = view_to {
                     self.class_view_as(v, out);
                 }
@@ -927,12 +1198,101 @@ impl CodePane {
             }
             _ => {}
         }
+        if let Some(e) = edit {
+            match e {
+                BarAsk::Edit(kind, text) => self.edit(kind, &text),
+                BarAsk::Unbookmark(t) => {
+                    action = Some(CodeAction::Note(NoteChange::Bookmark(t, None)))
+                }
+            }
+        }
+        if let Some(a) = self.editor_ui(ui) {
+            action = Some(a);
+        }
         if asked.view == CodeView::JavaLike {
             small_note(ui, "Java-like is a reading aid; smali is exact.");
         }
+        if stopped {
+            let warn = palette_of(ui).warn_text;
+            ui.add(Label::new(RichText::new(RENAMES_STOPPED_NOTE).small().color(warn)).wrap());
+        }
         small_note(ui, LINK_HELP);
+        small_note(ui, NOTES_HELP);
         if let Some(a) = self.lines_ui(ui) {
             action = Some(a);
+        }
+        action
+    }
+
+    /// The note editor, when one is open: its field, Save (off with its
+    /// reason as small text), Remove and Cancel.
+    fn editor_ui(&mut self, ui: &mut Ui) -> Option<CodeAction> {
+        let e = self.editor.as_mut()?;
+        let mut action = None;
+        let (mut save, mut remove, mut cancel) = (false, false, false);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new(&e.what).strong());
+            let (field, remove_label) = match &e.kind {
+                EditKind::Rename(_) => (
+                    ui.add(
+                        TextEdit::singleline(&mut e.text)
+                            .hint_text("New name")
+                            .char_limit(128)
+                            .desired_width(320.0),
+                    ),
+                    "Use the real name",
+                ),
+                EditKind::Comment(_) => (
+                    ui.add(
+                        TextEdit::multiline(&mut e.text)
+                            .hint_text("Your comment")
+                            .desired_rows(3)
+                            .desired_width(420.0),
+                    ),
+                    "Remove comment",
+                ),
+                EditKind::Bookmark(_) => (
+                    ui.add(
+                        TextEdit::singleline(&mut e.text)
+                            .hint_text("Label (optional)")
+                            .char_limit(MAX_BOOKMARK_CHARS)
+                            .desired_width(320.0),
+                    ),
+                    "Remove bookmark",
+                ),
+            };
+            let single = !matches!(e.kind, EditKind::Comment(_));
+            let enter =
+                single && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let problem = save_problem(&e.kind, &e.text);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(problem.is_none(), egui::Button::new("Save"))
+                    .clicked()
+                    || (enter && problem.is_none())
+                {
+                    save = true;
+                }
+                if ui.button(remove_label).clicked() {
+                    remove = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if let Some(reason) = problem {
+                    small_note(ui, reason);
+                }
+            });
+            if matches!(e.kind, EditKind::Rename(_)) {
+                small_note(ui, "Hooks, Copy as smali and Find uses keep the real name.");
+            }
+        });
+        if save {
+            action = self.save_edit().ok();
+        } else if remove {
+            action = self.remove_edit();
+        } else if cancel {
+            self.editor = None;
         }
         action
     }
@@ -949,8 +1309,11 @@ impl CodePane {
         }
         let mut clicked = None;
         let mut action = None;
+        let mut edit = None;
         let mut top = 0;
-        let link_color = palette_of(ui).accent;
+        let p = palette_of(ui);
+        let link_color = p.accent;
+        let mine = user_colour(&p);
         area.show_rows(ui, row_h, s.lines.len(), |ui, range| {
             // A row holding a link is laid out horizontally, which takes at
             // least the interact height: keep it to the text's, so every
@@ -961,9 +1324,49 @@ impl CodePane {
                 let Some(line) = s.lines.get(i) else {
                     continue;
                 };
+                let mark = s.marks.get(i).copied().flatten();
+                // The user's lines in their colour; where renames stopped
+                // in the warning colour.
+                let colour = if line == RENAMES_STOPPED {
+                    Some(p.warn_text)
+                } else {
+                    mark.map(|_| mine)
+                };
+                let text = |t: &str| {
+                    let r = RichText::new(t).monospace();
+                    match colour {
+                        Some(c) => r.color(c),
+                        None => r,
+                    }
+                };
+                // An instruction line takes a comment or a bookmark.
+                let insn = s.info.get(i).and_then(|l| l.offset).and_then(|at| {
+                    let key = match &s.asked.place {
+                        Place::Method(k, _) => Some(k.clone()),
+                        _ => method_key_of(&s.info, i),
+                    };
+                    key.map(|k| NoteTarget::Insn(k, at))
+                });
+                let insn = insn.filter(|_| mark != Some(LineMark::Note));
                 let link = s.info.get(i).and_then(|l| l.link.as_ref());
                 let Some(link) = link else {
-                    ui.add(Label::new(RichText::new(line).monospace()).extend());
+                    // A note line is never selectable: a selection copied
+                    // from the code can't take one along.
+                    let mut label = Label::new(text(line))
+                        .extend()
+                        .selectable(mark != Some(LineMark::Note));
+                    if insn.is_some() {
+                        label = label.sense(Sense::click());
+                    }
+                    let r = ui.add(label);
+                    if let Some(t) = &insn {
+                        r.context_menu(|ui| {
+                            let mut log = MenuLog::default();
+                            if let Some(e) = line_menu(ui, None, Some(t), &mut log) {
+                                edit = Some(e);
+                            }
+                        });
+                    }
                     continue;
                 };
                 let span = link_span(line, link);
@@ -975,10 +1378,17 @@ impl CodePane {
                         line.get(span.end..).unwrap_or(""),
                     );
                     if !pre.is_empty() {
-                        ui.add(Label::new(RichText::new(pre).monospace()).extend());
+                        ui.add(Label::new(text(pre)).extend());
                     }
+                    let link_colour = match mark {
+                        Some(LineMark::Renamed) => mine,
+                        _ => link_color,
+                    };
                     let r = ui.add(Link::new(
-                        RichText::new(mid).monospace().color(link_color).underline(),
+                        RichText::new(mid)
+                            .monospace()
+                            .color(link_colour)
+                            .underline(),
                     ));
                     if r.clicked() {
                         clicked = Some(i);
@@ -998,14 +1408,21 @@ impl CodePane {
                         if menu_item(ui, "Copy", Ok(()), &mut log) {
                             action = Some(CodeAction::Copy(mid.to_owned(), COPIED));
                         }
+                        let rename = link_rename(link);
+                        if let Some(e) = line_menu(ui, rename.as_ref(), insn.as_ref(), &mut log) {
+                            edit = Some(e);
+                        }
                     });
                     if !post.is_empty() {
-                        ui.add(Label::new(RichText::new(post).monospace()).extend());
+                        ui.add(Label::new(text(post)).extend());
                     }
                 });
             }
         });
         self.top_row = top;
+        if let Some((kind, text)) = edit {
+            self.edit(kind, &text);
+        }
         if let Some(i) = clicked
             && let Some(a) = self.click_line(i)
         {
@@ -1015,14 +1432,90 @@ impl CodePane {
     }
 }
 
-/// The command that asks for `asked`.
+/// What a class's or method's notes bar asks for.
+enum BarAsk {
+    /// The editor on this, starting from this text.
+    Edit(EditKind, String),
+    /// The bookmark taken off.
+    Unbookmark(NoteTarget),
+}
+
+/// The notes bar of the class or method shown: Rename… (off with its
+/// reason for a constructor), Comment…, and Bookmark… or Remove bookmark.
+fn notes_bar(
+    ui: &mut Ui,
+    rename: RenameTarget,
+    note: NoteTarget,
+    bookmarked: bool,
+) -> Option<BarAsk> {
+    let mut ask = None;
+    ui.horizontal_wrapped(|ui| {
+        match rename_problem(&rename) {
+            None => {
+                if ui.button("Rename…").clicked() {
+                    let real = real_name(&rename);
+                    ask = Some(BarAsk::Edit(EditKind::Rename(rename.clone()), real));
+                }
+            }
+            Some(reason) => {
+                ui.add_enabled(false, egui::Button::new("Rename…"));
+                small_note(ui, reason);
+            }
+        }
+        if ui.button("Comment…").clicked() {
+            ask = Some(BarAsk::Edit(EditKind::Comment(note.clone()), String::new()));
+        }
+        if bookmarked {
+            if ui.button("Remove bookmark").clicked() {
+                ask = Some(BarAsk::Unbookmark(note.clone()));
+            }
+        } else if ui.button("Bookmark…").clicked() {
+            ask = Some(BarAsk::Edit(
+                EditKind::Bookmark(note.clone()),
+                String::new(),
+            ));
+        }
+    });
+    ask
+}
+
+/// A code line's note items: Rename… on its link's class, method or field
+/// (off with its reason for a constructor), and Comment and Bookmark on
+/// its instruction. The editor to open, if one was chosen.
+fn line_menu(
+    ui: &mut Ui,
+    rename: Option<&RenameTarget>,
+    insn: Option<&NoteTarget>,
+    log: &mut MenuLog,
+) -> Option<(EditKind, String)> {
+    let mut chosen = None;
+    if let Some(t) = rename {
+        let allowed = rename_problem(t).map_or(Ok(()), Err);
+        if menu_item(ui, "Rename…", allowed, log) {
+            chosen = Some((EditKind::Rename(t.clone()), real_name(t)));
+        }
+    }
+    if let Some(t) = insn {
+        if menu_item(ui, "Comment on this line…", Ok(()), log) {
+            chosen = Some((EditKind::Comment(t.clone()), String::new()));
+        }
+        if menu_item(ui, "Bookmark this line…", Ok(()), log) {
+            chosen = Some((EditKind::Bookmark(t.clone()), String::new()));
+        }
+    }
+    chosen
+}
+
+/// The command that asks for `asked`: the notes view (the user's renames
+/// and comments shown, M7 F13) for smali and Java-like; Copy as smali asks
+/// its own plain print (`ask_copy`).
 fn command(id: WorkbenchId, asked: &Asked, request: u64) -> WorkbenchCommand {
     match &asked.place {
         Place::Method(method, view) => WorkbenchCommand::MethodView {
             id,
             method: method.clone(),
             view: *view,
-            notes: false,
+            notes: *view != CodeView::Hex,
             request,
         },
         Place::Class(class) => WorkbenchCommand::ClassView {
@@ -1030,7 +1523,7 @@ fn command(id: WorkbenchId, asked: &Asked, request: u64) -> WorkbenchCommand {
             class: class.clone(),
             view: asked.view,
             methods: asked.page..asked.page.saturating_add(MAX_METHODS_PER_REQUEST),
-            notes: false,
+            notes: true,
             request,
         },
         // Only classes and methods are asked for.
@@ -1887,6 +2380,295 @@ pub(super) mod tests {
         for (i, top) in tops.iter().enumerate() {
             let want = tops[0] + step * i as f32;
             assert!((top - want).abs() < 0.6, "row {i}: {tops:?}");
+        }
+    }
+
+    // ---- M7 T24: the user's notes (F13) ----
+
+    use aemu_core::{
+        AnnotationSummary, Bookmark, LineMark, MappingSummary, NoteTarget, RENAMES_STOPPED,
+        RenameTarget,
+    };
+
+    const RENAMED: &str =
+        "    invoke-static {v0}, Lcom/ex/Util;->print(Ljava/lang/String;)V    # was log";
+
+    /// The method as the notes view prints it: line 1 a note, line 4 the
+    /// renamed call.
+    fn noted() -> SmaliText {
+        let mut t = smali();
+        let mut lines: Vec<String> = t.text.lines().map(str::to_owned).collect();
+        lines[1] = "    // note: checks the key".into();
+        lines[4] = RENAMED.into();
+        t.text = lines.iter().map(|l| format!("{l}\n")).collect();
+        t.marks = vec![(1, LineMark::Note), (4, LineMark::Renamed)];
+        t
+    }
+
+    fn sent_notes(out: &[WorkbenchCommand]) -> Vec<(bool, CodeView)> {
+        out.iter()
+            .filter_map(|c| match c {
+                WorkbenchCommand::MethodView { notes, view, .. }
+                | WorkbenchCommand::ClassView { notes, view, .. } => Some((*notes, *view)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The colours a drawn text uses.
+    fn colours_of(o: &egui::FullOutput, needle: &str) -> Vec<egui::Color32> {
+        o.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| {
+                t.galley
+                    .job
+                    .sections
+                    .iter()
+                    .map(|s| s.format.color)
+                    .chain(t.override_text_color)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// D13.2: the notes view is asked with notes; a renamed line and a
+    /// note line are drawn in the user's colour, the renamed one with its
+    /// real name as visible text; Copy as smali of it asks for the plain
+    /// print, never the notes view.
+    #[test]
+    fn rename_in_user_colour_with_real_name_visible() {
+        let mut w = file_window();
+        w.go(Place::Method(KEY.into(), CodeView::Smali));
+        assert_eq!(sent_notes(&w.out), [(true, CodeView::Smali)]);
+        let request = code_request(&w.out);
+        w.out.clear();
+        w.apply(ID, request, WorkbenchUpdate::Code(noted()));
+        let (shown, o) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t.contains("# was log")), "{shown:?}");
+        let users = [
+            user_colour(&crate::theme::DARK),
+            user_colour(&crate::theme::LIGHT),
+        ];
+        for needle in ["# was log", "// note: checks the key"] {
+            let colours = colours_of(&o, needle);
+            assert!(
+                colours.iter().any(|c| users.contains(c)),
+                "{needle}: {colours:?}"
+            );
+        }
+        let plain = colours_of(&o, ".end method");
+        assert!(!plain.iter().any(|c| users.contains(c)), "{plain:?}");
+        // Copy as smali: the plain print, asked for.
+        let mut out = vec![];
+        assert_eq!(w.code.copy_as_smali(&mut out), None, "asked first");
+        assert_eq!(sent_notes(&out), [(false, CodeView::Smali)]);
+        w.apply(ID, code_request(&out), WorkbenchUpdate::Code(smali()));
+        assert_eq!(w.clipboard.as_deref(), Some(smali().text.as_str()));
+        // Java-like and class views ask with notes too; hex doesn't.
+        w.go(Place::Method(KEY.into(), CodeView::JavaLike));
+        w.go(Place::Class("Lcom/ex/Login;".into()));
+        w.go(Place::Method(KEY.into(), CodeView::Hex));
+        assert_eq!(
+            sent_notes(&w.out),
+            [
+                (true, CodeView::JavaLike),
+                (true, CodeView::Smali),
+                (false, CodeView::Hex)
+            ]
+        );
+    }
+
+    /// Past the work budget the print says so in a line of its own; the
+    /// tab says it plainly too.
+    #[test]
+    fn renames_stopped_line_said_plainly() {
+        let mut w = file_window();
+        w.go(Place::Method(KEY.into(), CodeView::Smali));
+        let request = code_request(&w.out);
+        let mut t = noted();
+        let mut lines: Vec<String> = t.text.lines().map(str::to_owned).collect();
+        lines[2] = RENAMES_STOPPED.into();
+        t.text = lines.iter().map(|l| format!("{l}\n")).collect();
+        // As the core prints it: a line of its own, with no link.
+        t.lines[2] = LineInfo::default();
+        t.marks.push((2, LineMark::Note));
+        w.apply(ID, request, WorkbenchUpdate::Code(t));
+        let (shown, o) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == RENAMES_STOPPED_NOTE), "{shown:?}");
+        let warn = [crate::theme::DARK.warn_text, crate::theme::LIGHT.warn_text];
+        assert!(
+            colours_of(&o, RENAMES_STOPPED)
+                .iter()
+                .any(|c| warn.contains(c))
+        );
+    }
+
+    fn summary(bookmarks: Vec<Bookmark>) -> AnnotationSummary {
+        AnnotationSummary {
+            user_renames: 1,
+            bookmarks,
+            ..AnnotationSummary::default()
+        }
+    }
+
+    /// Rename, Comment and Bookmark go to the core; its answer refreshes
+    /// the code and the bookmarks; a refusal is said; a bad name is caught
+    /// before anything is sent, with its reason.
+    #[test]
+    fn notes_saved_refresh_code_and_refusals_shown() {
+        let mut w = showing_method(WorkbenchSource::File("/x/app.apk".into()));
+        w.code
+            .edit(EditKind::Rename(RenameTarget::Method(KEY.into())), "check");
+        w.code.set_edit_text("2x");
+        assert_eq!(w.code.save_edit(), Err(RENAME_RULE));
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == RENAME_RULE), "{shown:?}");
+        w.code.set_edit_text("verify");
+        let action = w.code.save_edit().expect("a good name");
+        w.code_action(action);
+        let request = match w.out.last() {
+            Some(WorkbenchCommand::Rename {
+                target: RenameTarget::Method(k),
+                name: Some(n),
+                request,
+                ..
+            }) if k == KEY && n == "verify" => *request,
+            other => panic!("{other:?}"),
+        };
+        w.out.clear();
+        let mark = Bookmark {
+            target: NoteTarget::Method(KEY.into()),
+            label: "PIN".into(),
+        };
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::Annotations(summary(vec![mark])),
+        );
+        assert_eq!(sent_notes(&w.out), [(true, CodeView::Smali)], "refreshed");
+        assert_eq!(w.nav().bookmarks().len(), 1);
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == "Remove bookmark"), "{shown:?}");
+        // A comment on an instruction, then the core's refusal.
+        w.code
+            .edit(EditKind::Comment(NoteTarget::Insn(KEY.into(), 2)), "");
+        w.code.set_edit_text("the call");
+        let action = w.code.save_edit().expect("a comment");
+        w.code_action(action);
+        let request = match w.out.last() {
+            Some(WorkbenchCommand::Comment {
+                target: NoteTarget::Insn(k, 2),
+                text: Some(t),
+                request,
+                ..
+            }) if k == KEY && t == "the call" => *request,
+            other => panic!("{other:?}"),
+        };
+        let refusal = "That isn't a class, method or field of this app";
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::Failed(aemu_core::UserError {
+                title: refusal.into(),
+                next_step: String::new(),
+                details: String::new(),
+            }),
+        );
+        assert_eq!(w.notice.as_deref(), Some(refusal));
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == refusal), "{shown:?}");
+        // Remove: the bookmark goes with `None`.
+        w.code
+            .edit(EditKind::Bookmark(NoteTarget::Method(KEY.into())), "PIN");
+        let action = w.code.remove_edit().expect("remove");
+        w.code_action(action);
+        assert!(matches!(
+            w.out.last(),
+            Some(WorkbenchCommand::Bookmark { label: None, .. })
+        ));
+        // A going bookmark from the list opens it as a step.
+        w.nav.go(Place::Manifest);
+        w.go_bookmark(0);
+        assert_eq!(
+            w.nav().current(),
+            Some(&Place::Method(KEY.into(), CodeView::Smali))
+        );
+    }
+
+    /// The notes panel: keyed by the build (said), counts, and a mapping
+    /// import's result with what the caps left out.
+    #[test]
+    fn notes_panel_says_per_build_and_mapping_left_out() {
+        let mut w = WorkbenchWindow::new(WorkbenchSource::File("/x/app.apk".into()), 1);
+        w.apply(
+            ID,
+            1,
+            WorkbenchUpdate::Opened {
+                title: "com.ex 1.0".into(),
+                apks: vec!["base.apk".into()],
+                entries: 1,
+                dex_magic: vec![],
+                left_out: 0,
+            },
+        );
+        let request = w
+            .out
+            .iter()
+            .find_map(|c| match c {
+                WorkbenchCommand::Annotations { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("the notes asked for");
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::Annotations(AnnotationSummary {
+                user_renames: 2,
+                mapped_renames: 30,
+                comments: 1,
+                dropped: 3,
+                ..AnnotationSummary::default()
+            }),
+        );
+        w.out.clear();
+        w.import_mapping("/x/mapping.txt".into());
+        let request = match w.out.last() {
+            Some(WorkbenchCommand::ImportMapping { request, .. }) => *request,
+            other => panic!("{other:?}"),
+        };
+        w.out.clear();
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::MappingImported(MappingSummary {
+                added: 30,
+                left_out: 7,
+                skipped: 2,
+                unknown_classes: 1,
+            }),
+        );
+        assert!(
+            w.out
+                .iter()
+                .any(|c| matches!(c, WorkbenchCommand::Annotations { .. })),
+            "the counts asked again: {:?}",
+            w.out
+        );
+        let (shown, _) = draw(|ui| w.ui(ui));
+        for want in [
+            super::super::NOTES_PER_BUILD,
+            "2 renames · 30 from a mapping · 1 comment · 0 bookmarks",
+            "3 entries of the notes file broke a rule and were left out.",
+            "Mapping: 30 renames added.",
+            "7 left out: an app keeps at most 10000 renames.",
+            "2 lines couldn't be read and were skipped.",
+            "1 class in the mapping isn't in this app.",
+        ] {
+            assert!(shown.iter().any(|t| t == want), "{want}: {shown:?}");
         }
     }
 }

@@ -677,6 +677,79 @@ impl AnnotationStore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// The SHA-256 of each APK with notes (a plain `a-<sha256>.json` file;
+    /// links, folders and other names are not), the most recently changed
+    /// first, at most `limit` of them, and how many more there are. At
+    /// most [`MAX_LISTED_FILES`] folder entries are looked at.
+    pub fn list(&self, limit: usize) -> (Vec<String>, usize) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return (Vec::new(), 0);
+        };
+        let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+        for e in rd.flatten().take(MAX_LISTED_FILES) {
+            let name = e.file_name();
+            let Some(sha) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("a-"))
+                .and_then(|n| n.strip_suffix(".json"))
+                .filter(|n| valid_sha256(n))
+            else {
+                continue;
+            };
+            // `DirEntry::metadata` doesn't follow a link.
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_file() {
+                let at = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                found.push((at, sha.to_owned()));
+            }
+        }
+        found.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let more = found.len().saturating_sub(limit);
+        found.truncate(limit);
+        (found.into_iter().map(|(_, sha)| sha).collect(), more)
+    }
+
+    /// Puts `incoming` (an imported APK's notes) in place: written where
+    /// this APK has none; left alone when they are the same; where they
+    /// differ, replaced only with `replace` (the user asked), else kept.
+    /// All under the change lock.
+    pub fn install(
+        &self,
+        sha256: &str,
+        incoming: &Annotations,
+        replace: bool,
+    ) -> Result<Installed, AnnotationError> {
+        self.path(sha256).ok_or(AnnotationError::BadTarget)?;
+        let _turn = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let here = self.load(sha256)?;
+        if incoming.is_empty() || incoming.to_json()? == here.to_json()? {
+            return Ok(Installed::Same);
+        }
+        let done = match (here.is_empty(), replace) {
+            (true, _) => Installed::Added,
+            (false, true) => Installed::Replaced,
+            (false, false) => return Ok(Installed::Kept),
+        };
+        self.save(sha256, incoming)?;
+        Ok(done)
+    }
+}
+
+/// Folder entries [`AnnotationStore::list`] looks at, at most.
+pub const MAX_LISTED_FILES: usize = 100_000;
+
+/// What [`AnnotationStore::install`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// This APK had no notes; it has these now.
+    Added,
+    /// The same notes were here already (or none came).
+    Same,
+    /// Different notes are here: kept, nothing written.
+    Kept,
+    /// Different notes were here and were replaced, as asked.
+    Replaced,
 }
 
 #[cfg(test)]
@@ -957,6 +1030,55 @@ mod tests {
         assert!(
             !dbg.contains("ghp_") && !dbg.contains("plain") && !dbg.contains("La/b"),
             "{dbg}"
+        );
+    }
+
+    // ---- T24: listing and installing (workspace export and import) ----
+
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn one_rename(name: &str) -> Annotations {
+        let mut a = Annotations::default();
+        a.rename(&RenameTarget::Method(CHECK.into()), Some(name))
+            .unwrap();
+        a
+    }
+
+    #[test]
+    fn list_names_only_notes_files_newest_first() {
+        let (_d, s) = store();
+        assert_eq!(s.list(10), (vec![], 0), "no folder yet");
+        s.save(SHA, &one_rename("check")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.save(OTHER, &one_rename("verify")).unwrap();
+        // Not ours: another name, a folder, a link.
+        std::fs::write(s.dir().join("notes.json"), b"{}").unwrap();
+        std::fs::create_dir(s.dir().join(format!("a-{}.json", "1".repeat(64)))).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            s.path(SHA).unwrap(),
+            s.dir().join(format!("a-{}.json", "2".repeat(64))),
+        )
+        .unwrap();
+        assert_eq!(s.list(10), (vec![OTHER.to_owned(), SHA.to_owned()], 0));
+        assert_eq!(s.list(1), (vec![OTHER.to_owned()], 1), "the rest counted");
+    }
+
+    #[test]
+    fn install_adds_keeps_or_replaces() {
+        let (_d, s) = store();
+        let mine = one_rename("check");
+        let theirs = one_rename("verify");
+        assert_eq!(s.install(SHA, &mine, false), Ok(Installed::Added));
+        assert_eq!(s.install(SHA, &mine, false), Ok(Installed::Same));
+        // A different file is never replaced unasked.
+        assert_eq!(s.install(SHA, &theirs, false), Ok(Installed::Kept));
+        assert_eq!(s.load(SHA).unwrap(), mine);
+        assert_eq!(s.install(SHA, &theirs, true), Ok(Installed::Replaced));
+        assert_eq!(s.load(SHA).unwrap(), theirs);
+        assert_eq!(
+            s.install("not-a-sha", &mine, true),
+            Err(AnnotationError::BadTarget)
         );
     }
 }

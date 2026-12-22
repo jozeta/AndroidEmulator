@@ -250,6 +250,16 @@ pub fn pick_workbench_apk() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Asks for a ProGuard or R8 `mapping.txt` to read into a workbench's
+/// renames (none if cancelled). The core reads it with its caps. Not
+/// unit-tested: it opens a native dialog.
+pub fn pick_mapping() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Import a mapping file")
+        .add_filter("ProGuard or R8 mapping", &["txt"])
+        .pick_file()
+}
+
 /// Asks where to export a workspace, suggesting `file_name` (none if
 /// cancelled). Not unit-tested: it opens a native dialog.
 pub fn pick_workspace_export(file_name: &str) -> Option<PathBuf> {

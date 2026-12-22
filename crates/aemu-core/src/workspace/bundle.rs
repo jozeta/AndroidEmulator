@@ -40,6 +40,15 @@ pub struct ExportPreview {
     /// Of them, those that look like they hold a secret (left out unless
     /// `ExportOptions::secret_suppressions`).
     pub secret_suppressions: usize,
+    /// APKs whose workbench notes the "Include workbench notes" tick would
+    /// add (M7 D13.1): the most recently changed, at most
+    /// [`MAX_BUNDLE_ANNOTATIONS`].
+    pub annotation_apps: usize,
+    /// APKs with notes past that cap, left out.
+    pub annotation_apps_left_out: usize,
+    /// Of the notes that would go, the comments, labels and names a secret
+    /// rule matches (they go as written when the tick is on).
+    pub annotation_secret_looking: usize,
 }
 
 /// What to export.
@@ -52,6 +61,20 @@ pub struct ExportOptions {
     /// Include the suppressions that look like they hold a secret (their
     /// own tick, off by default; never implied by `secret_rules`).
     pub secret_suppressions: bool,
+    /// Include the workbench notes (M7 D13.1: off by default), as
+    /// `annotations/a-<sha256>.json`, one per APK.
+    pub include_annotations: bool,
+}
+
+/// The folder of a bundle that holds workbench notes.
+pub const ANNOTATIONS_DIR: &str = "annotations";
+/// APKs whose notes one bundle holds at most (a bundle holds at most
+/// `MAX_IMPORT_ENTRIES` entries in all).
+pub const MAX_BUNDLE_ANNOTATIONS: usize = 64;
+
+/// A bundle entry's name for APK `sha256`'s notes.
+pub(super) fn annotation_entry(sha256: &str) -> String {
+    format!("{ANNOTATIONS_DIR}/a-{sha256}.json")
 }
 
 /// Bytes between two `progress` calls.
@@ -113,6 +136,15 @@ pub fn export_preview(
             notes_secret_kinds.push(kind);
         }
     }
+    // The workbench notes an export would take (each read with its checks;
+    // one that can't be read is left out of the count as of the export).
+    let notes_store = store.annotations();
+    let (apps, annotation_apps_left_out) = notes_store.list(MAX_BUNDLE_ANNOTATIONS);
+    let annotation_secret_looking = apps
+        .iter()
+        .filter_map(|sha| notes_store.load(sha).ok())
+        .map(|a| a.secret_looking())
+        .fold(0usize, usize::saturating_add);
     let snapshot = m.start_snapshot.clone().map(|name| {
         let size = m
             .device
@@ -159,6 +191,9 @@ pub fn export_preview(
             .iter()
             .filter(|s| s.looks_secret())
             .count(),
+        annotation_apps: apps.len(),
+        annotation_apps_left_out,
+        annotation_secret_looking,
     })
 }
 
@@ -172,7 +207,10 @@ pub fn export_preview(
 /// (the workspace's public certificate; the certificate store and the key
 /// store are never opened), `assessment.json` (the suppressions, without
 /// those that look like they hold secrets unless `opts.secret_suppressions`; no
-/// entry when none is left), then the chosen traffic parts (stored
+/// entry when none is left), with `opts.include_annotations` the workbench
+/// notes as `annotations/a-<sha256>.json` (at most `MAX_BUNDLE_ANNOTATIONS`
+/// apps, the most recently changed, each as this computer's store holds
+/// it), then the chosen traffic parts (stored
 /// unchanged) and captures (deflated). `progress(done, total)` is called
 /// every 64 MiB and at the end.
 ///
@@ -223,6 +261,8 @@ struct Snapshot {
     pem: Option<Vec<u8>>,
     /// `assessment.json`, when it holds a suppression to export.
     assessment: Option<Vec<u8>>,
+    /// The workbench notes: each entry's name and bytes (M7 D13.1).
+    annotations: Vec<(String, Vec<u8>)>,
     parts: Vec<OpenPart>,
 }
 
@@ -290,6 +330,23 @@ fn snapshot(
             "The suppressions are larger than an import accepts".into(),
         ));
     }
+    // Workbench notes (M7 D13.1), with their own tick: each APK's file read
+    // with its checks and written in our own form; one that can't be read
+    // (damaged, or from a newer version) is left out.
+    let annotations = match opts.include_annotations {
+        false => Vec::new(),
+        true => {
+            let notes = store.annotations();
+            let (apps, _) = notes.list(MAX_BUNDLE_ANNOTATIONS);
+            apps.iter()
+                .filter_map(|sha| {
+                    let json = notes.load(sha).ok()?.to_json().ok()?;
+                    Some((annotation_entry(sha), json))
+                })
+                .filter(|(_, json)| json.len() as u64 <= caps.annotation)
+                .collect()
+        }
+    };
     let pem = read_capped(&folder.join(IDENTITY_FILE), MAX_PEM_BYTES, "certificate")?;
     if let Some(pem) = &pem {
         // Only ever a public certificate.
@@ -315,6 +372,7 @@ fn snapshot(
         .chain(notes.as_ref())
         .chain(pem.as_ref())
         .chain(assessment.as_ref())
+        .chain(annotations.iter().map(|(_, b)| b))
         .map(|b| b.len() as u64)
         .fold(0u64, u64::saturating_add);
     let mut parts = Vec::new();
@@ -350,6 +408,7 @@ fn snapshot(
         notes,
         pem,
         assessment,
+        annotations,
         parts,
     })
 }
@@ -455,13 +514,20 @@ fn export_with(
     let tmp = temp_beside(dest)?;
     let snap = snapshot(store, id, opts, caps)?;
 
-    let small = [
+    let small: Vec<(&str, Option<&Vec<u8>>)> = [
         (MANIFEST_FILE, Some(&snap.manifest)),
         (SCRIPTS_FILE, Some(&snap.scripts)),
         (NOTES_FILE, snap.notes.as_ref()),
         (IDENTITY_FILE, snap.pem.as_ref()),
         (ASSESSMENT_FILE, snap.assessment.as_ref()),
-    ];
+    ]
+    .into_iter()
+    .chain(
+        snap.annotations
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), Some(bytes))),
+    )
+    .collect();
     let total = small
         .iter()
         .filter_map(|(_, b)| b.map(|b| b.len() as u64))
@@ -666,6 +732,7 @@ mod tests {
             notes: true,
             secret_rules: false,
             secret_suppressions: false,
+            include_annotations: false,
         }
     }
 
@@ -901,6 +968,86 @@ mod tests {
         );
     }
 
+    const APK_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const APK_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// Workbench notes for two APKs, one with a secret-looking comment.
+    fn with_annotations(f: &Fx) -> crate::AnnotationStore {
+        use crate::annotations::RenameTarget;
+        use aemu_apk::NoteTarget;
+        let notes = crate::AnnotationStore::new(f.paths.annotations.clone());
+        notes
+            .change(APK_A, |a| {
+                a.rename(&RenameTarget::Class("La/b;".into()), Some("Login"))
+            })
+            .unwrap();
+        notes
+            .change(APK_B, |a| {
+                a.comment(
+                    NoteTarget::Class("La/c;".into()),
+                    Some(&format!("key {AWS}")),
+                )
+            })
+            .unwrap();
+        notes
+    }
+
+    /// M7 T24 (D13.1): the workbench notes have their own tick, off by
+    /// default; ticked, each APK's notes go in as `annotations/a-<sha>.json`.
+    #[test]
+    fn export_tick_off_by_default_adds_annotations_folder() {
+        let f = fx();
+        let notes = with_annotations(&f);
+        assert!(!ExportOptions::default().include_annotations);
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert_eq!(p.annotation_apps, 2);
+        assert_eq!(p.annotation_apps_left_out, 0);
+        assert_eq!(p.annotation_secret_looking, 1);
+        f.export(&full_without_parts()).unwrap();
+        let names: Vec<String> = entries(&f.dest()).into_iter().map(|e| e.0).collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with("annotations/")),
+            "{names:?}"
+        );
+        std::fs::remove_file(f.dest()).unwrap();
+        let mut opts = full_without_parts();
+        opts.include_annotations = true;
+        f.export(&opts).unwrap();
+        for sha in [APK_A, APK_B] {
+            let bytes = entry(&f.dest(), &format!("annotations/a-{sha}.json"));
+            assert_eq!(
+                crate::Annotations::from_json(&bytes).unwrap(),
+                notes.load(sha).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn annotations_past_the_bundle_cap_are_counted() {
+        let f = fx();
+        let notes = crate::AnnotationStore::new(f.paths.annotations.clone());
+        let mut a = crate::Annotations::default();
+        a.rename(
+            &crate::annotations::RenameTarget::Class("La/b;".into()),
+            Some("X"),
+        )
+        .unwrap();
+        for n in 0..MAX_BUNDLE_ANNOTATIONS + 3 {
+            notes.save(&format!("{n:064x}"), &a).unwrap();
+        }
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert_eq!(p.annotation_apps, MAX_BUNDLE_ANNOTATIONS);
+        assert_eq!(p.annotation_apps_left_out, 3);
+        let mut opts = full_without_parts();
+        opts.include_annotations = true;
+        f.export(&opts).unwrap();
+        let held = entries(&f.dest())
+            .into_iter()
+            .filter(|e| e.0.starts_with("annotations/"))
+            .count();
+        assert_eq!(held, MAX_BUNDLE_ANNOTATIONS);
+    }
+
     #[test]
     fn preview_counts_suppressions_and_secret_looking_ones() {
         let f = fx();
@@ -989,6 +1136,7 @@ mod tests {
             notes: false,
             secret_rules: false,
             secret_suppressions: false,
+            include_annotations: false,
         };
         f.export(&opts).unwrap();
         let dest = f.dest();
@@ -1336,6 +1484,7 @@ mod tests {
                 notes: true,
                 secret_rules: false,
                 secret_suppressions: false,
+                include_annotations: false,
             },
             dest: "/Users/someone/Bank.aemuworkspace".into(),
         };

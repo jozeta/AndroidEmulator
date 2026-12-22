@@ -21,6 +21,11 @@ use std::fmt;
 
 const NAME_LIMIT: usize = 300;
 const NOTE_LIMIT: usize = 400;
+const DEX_LIMIT: usize = 120;
+/// Most rows "Copy all" copies (on Strings too; M7 D13.5).
+pub const COPY_ALL_ROWS: usize = 2_000;
+/// The "Copy all" button.
+pub const COPY_ALL: &str = "Copy all";
 
 pub const NO_TARGET: &str = "Choose Find uses on a hit in the Strings tab, a link in the Code tab, or Who calls this on a method to list where it is used.";
 
@@ -57,6 +62,49 @@ pub fn open_row(row: &XrefRow) -> XrefOpen {
             offset: Some(row.offset),
         }),
     }
+}
+
+/// What the Xrefs tab asks its window to do.
+#[derive(Clone, PartialEq, Eq)]
+pub enum XrefsAction {
+    Open(XrefOpen),
+    /// "Copy all": the rows as shown, and how many.
+    Copy(String, usize),
+}
+
+impl fmt::Debug for XrefsAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            XrefsAction::Open(o) => write!(f, "Open({o:?})"),
+            XrefsAction::Copy(t, n) => write!(f, "Copy({} bytes, {n} rows)", t.len()),
+        }
+    }
+}
+
+/// A row's place as shown: "static value" or "at 0x…".
+fn at_text(s: &XrefRow) -> String {
+    if s.on_field {
+        "static value".to_owned()
+    } else {
+        format!("at {:#x}", s.offset)
+    }
+}
+
+/// The rows as the tab shows them, one per line (how it is used, the using
+/// method, where, the DEX file), plain, at most [`COPY_ALL_ROWS`] (M7
+/// D13.5).
+pub fn copy_all_text(sites: &[XrefRow]) -> String {
+    let mut out = String::new();
+    for s in sites.iter().take(COPY_ALL_ROWS) {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            use_label(s.kind),
+            clean(&s.shown, NAME_LIMIT),
+            at_text(s),
+            clean(&s.dex, DEX_LIMIT)
+        ));
+    }
+    out
 }
 
 fn use_label(kind: XrefUse) -> &'static str {
@@ -131,12 +179,22 @@ impl XrefsPane {
         &self.sites
     }
 
+    /// "Copy all" on the rows listed (none: nothing).
+    pub fn copy_all(&self) -> Option<XrefsAction> {
+        (!self.sites.is_empty()).then(|| {
+            XrefsAction::Copy(
+                copy_all_text(&self.sites),
+                self.sites.len().min(COPY_ALL_ROWS),
+            )
+        })
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut Ui,
         id: WorkbenchId,
         out: &mut Vec<WorkbenchCommand>,
-    ) -> Option<XrefOpen> {
+    ) -> Option<XrefsAction> {
         let Some(target) = self.target.clone() else {
             small_note(ui, NO_TARGET);
             return None;
@@ -159,7 +217,19 @@ impl XrefsPane {
             small_note(ui, "No uses were found in this APK's code.");
             return None;
         }
-        ui.label(format!("{} uses", self.sites.len()));
+        let mut copy = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} uses", self.sites.len()));
+            if ui.button(COPY_ALL).clicked() {
+                copy = self.copy_all();
+            }
+        });
+        if self.sites.len() > COPY_ALL_ROWS {
+            small_note(
+                ui,
+                &format!("Copy all copies the first {COPY_ALL_ROWS} rows."),
+            );
+        }
         if self.more {
             small_note(
                 ui,
@@ -184,20 +254,16 @@ impl XrefsPane {
                         if ui.add(Link::new(shown)).clicked() {
                             open = Some(open_row(s));
                         }
-                        let at = if s.on_field {
-                            "static value".to_owned()
-                        } else {
-                            format!("at {:#x}", s.offset)
-                        };
+                        let at = at_text(s);
                         ui.label(
-                            RichText::new(format!("{at} · {}", clean(&s.dex, 120)))
+                            RichText::new(format!("{at} · {}", clean(&s.dex, DEX_LIMIT)))
                                 .small()
                                 .color(p.muted),
                         );
                     });
                 }
             });
-        open
+        open.map(XrefsAction::Open).or(copy)
     }
 }
 
@@ -360,5 +426,67 @@ mod tests {
             x.ui(ui, ID, &mut vec![]);
         });
         assert!(shown.iter().any(|t| t == "Retry"), "{shown:?}");
+    }
+
+    /// M7 T24 (D13.5): "Copy all" puts the rows of the Strings and Xrefs
+    /// results on the clipboard as they are shown (plain, one per line), at
+    /// most 2 000 of them.
+    #[test]
+    fn copy_all_strings_and_xrefs_as_shown_max_2000() {
+        use super::super::strings;
+        use aemu_core::{CodeHit, CodeKind};
+        let hit = |n: usize| CodeHit {
+            kind: CodeKind::String,
+            snippet: format!("api_key_{n}\u{202e}"),
+            place: "base.apk!/classes.dex".into(),
+            defined: true,
+            matches: vec![],
+            secrets: vec![],
+            start_cut: n == 0,
+            end_cut: false,
+            key: None,
+        };
+        let hits: Vec<CodeHit> = (0..2_500).map(hit).collect();
+        let text = strings::copy_all_text(&hits);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), COPY_ALL_ROWS);
+        assert_eq!(COPY_ALL_ROWS, 2_000);
+        assert_eq!(lines[0], "String\t…api_key_0\tbase.apk!/classes.dex");
+        assert_eq!(lines[1999], "String\tapi_key_1999\tbase.apk!/classes.dex");
+        assert!(!text.contains('\u{202e}'));
+        let sites: Vec<XrefRow> = (0..2_100).map(|n| row(CALLER, n, n == 1)).collect();
+        let text = copy_all_text(&sites);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), COPY_ALL_ROWS);
+        assert_eq!(
+            lines[0],
+            "calls\tcom.ex.Main.onCreate(android.os.Bundle): void\tat 0x0\tbase.apk!/classes.dex"
+        );
+        assert_eq!(
+            lines[1],
+            "calls\tcom.ex.Main.onCreate(android.os.Bundle): void\tstatic value\tbase.apk!/classes.dex"
+        );
+        // The button is on the tab, and its copy reaches the clipboard.
+        let mut w = window(WorkbenchSource::File("/x/app.apk".into()));
+        w.go(Place::Xrefs(XrefTarget::Method(KEY.into())));
+        let request = xrefs_request(&w.out);
+        w.apply(
+            ID,
+            request,
+            WorkbenchUpdate::Xrefs {
+                sites: vec![row(CALLER, 5, false)],
+                more: false,
+                partial: vec![],
+            },
+        );
+        let (shown, _) = draw(|ui| w.ui(ui));
+        assert!(shown.iter().any(|t| t == COPY_ALL), "{shown:?}");
+        let action = w.xrefs.copy_all().expect("rows to copy");
+        w.xrefs_action(action);
+        assert_eq!(
+            w.clipboard.as_deref(),
+            Some(copy_all_text(w.xrefs.sites()).as_str())
+        );
+        assert_eq!(w.notice.as_deref(), Some("Copied 1 row"));
     }
 }

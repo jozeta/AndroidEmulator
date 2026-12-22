@@ -8,6 +8,7 @@
 //! stay exact); nothing is hover-only. `Debug` shows lengths only.
 
 use super::nav::Place;
+use super::xrefs::{COPY_ALL, COPY_ALL_ROWS};
 use super::{Ask, StepReasons, step_buttons};
 use crate::panels::app_report::clean;
 use crate::panels::menu::small_note;
@@ -308,10 +309,47 @@ pub enum QueryMode {
 }
 
 /// What a click on a hit asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HitAction {
     FindUses(XrefTarget),
     Open(Place),
+    /// "Copy all": the hits as shown, and how many rows.
+    CopyAll(String, usize),
+}
+
+impl fmt::Debug for HitAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HitAction::FindUses(t) => write!(f, "FindUses({t:?})"),
+            HitAction::Open(p) => write!(f, "Open({p:?})"),
+            HitAction::CopyAll(t, n) => write!(f, "CopyAll({} bytes, {n} rows)", t.len()),
+        }
+    }
+}
+
+/// The hits as the Strings tab shows them, one per line (kind, snippet
+/// with `…` where it is cut, place, and "Likely secret"), plain, at most
+/// [`COPY_ALL_ROWS`] (M7 D13.5).
+pub fn copy_all_text(hits: &[CodeHit]) -> String {
+    let mut out = String::new();
+    for hit in hits.iter().take(COPY_ALL_ROWS) {
+        out.push_str(kind_label(hit.kind));
+        out.push('\t');
+        if hit.start_cut {
+            out.push('…');
+        }
+        out.push_str(&clean(&hit.snippet, LINE_LIMIT));
+        if hit.end_cut {
+            out.push('…');
+        }
+        out.push('\t');
+        out.push_str(&clean(&hit.place, NOTE_LIMIT));
+        if !hit.secrets.is_empty() {
+            out.push_str("\tLikely secret");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The Strings tab.
@@ -486,7 +524,17 @@ impl StringsView {
         }
         let results = self.results.as_ref()?;
         let p = palette_of(ui);
-        ui.label(format!("{} hits", results.hits.len()));
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} hits", results.hits.len()));
+            if results.hits.is_empty() {
+                ui.add_enabled(false, Button::new(COPY_ALL));
+                small_note(ui, "No hits to copy");
+            } else if ui.button(COPY_ALL).clicked() {
+                let rows = results.hits.len().min(COPY_ALL_ROWS);
+                action = Some(HitAction::CopyAll(copy_all_text(&results.hits), rows));
+            }
+        });
         if results.more {
             small_note(
                 ui,
@@ -498,7 +546,6 @@ impl StringsView {
         for note in &results.notes {
             small_note(ui, &clean(note, NOTE_LIMIT));
         }
-        let mut action = None;
         let row_h = ui.spacing().interact_size.y;
         let font = FontId::monospace(ui.text_style_height(&egui::TextStyle::Monospace));
         ScrollArea::both()

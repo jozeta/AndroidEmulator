@@ -245,6 +245,9 @@ pub struct WorkspaceStore {
     busy: Mutex<HashSet<WorkspaceId>>,
     /// Parts taken off a list this run because their file was missing.
     missing: Mutex<HashMap<WorkspaceId, usize>>,
+    /// The workbench notes, outside every workspace (M7 D13.1): an export
+    /// may take them along and an import restores them.
+    annotations: crate::AnnotationStore,
 }
 
 /// One workspace's turn; ends when dropped.
@@ -418,7 +421,13 @@ impl WorkspaceStore {
             dir: paths.workspaces.clone(),
             busy: Mutex::default(),
             missing: Mutex::default(),
+            annotations: crate::AnnotationStore::new(paths.annotations.clone()),
         }
+    }
+
+    /// The workbench notes store (`<data>/annotations/`).
+    pub(crate) fn annotations(&self) -> &crate::AnnotationStore {
+        &self.annotations
     }
 
     /// The folder of workspace `id` (an id is never a path: 16 hex digits).

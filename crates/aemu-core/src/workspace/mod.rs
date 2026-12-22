@@ -22,7 +22,7 @@ use crate::Event;
 use crate::assessment::{ReportInput, SuppressKey};
 use crate::state::{Core, SharedCore, uerr};
 
-pub use bundle::{ExportOptions, ExportPreview};
+pub use bundle::{ExportOptions, ExportPreview, MAX_BUNDLE_ANNOTATIONS};
 pub use import::{ImportReport, MAX_CAPTURE_BYTES};
 pub use model::*;
 pub(crate) use parts::{CAPTURES_DIR, TRAFFIC_DIR, flows_changed};
@@ -45,6 +45,8 @@ pub const REPORT_FAILED: &str = "Couldn't save the assessment report";
 pub const EXPORT_PREVIEW_FAILED: &str = "Couldn't prepare the export";
 /// The title of an import that failed.
 pub const IMPORT_FAILED: &str = "Couldn't import the workspace";
+/// The title when replacing workbench notes from a bundle failed.
+pub const REPLACE_NOTES_FAILED: &str = "Couldn't replace the workbench notes";
 /// An import refused because the file's workspace details look secret.
 pub const IMPORT_LOOKS_SECRET: &str =
     "This file's workspace details look like they hold a secret, so it wasn't imported.";
@@ -143,6 +145,13 @@ pub enum WorkspaceCommand {
     /// bundle (`.aemuworkspace`) or a traffic recording (`.aemutraffic`)
     /// (answered with `Event::WorkspaceImported`, then `Event::Workspaces`).
     Import(PathBuf),
+    /// Replace this computer's workbench notes of the APKs `shas` with the
+    /// bundle `src`'s (the user's answer to an import that kept them, M7
+    /// D13.1), answered with `Event::WorkspaceNotice`.
+    ReplaceAnnotations {
+        src: PathBuf,
+        shas: Vec<String>,
+    },
     /// What opening workspace `id` on device `target` (or on its recorded
     /// device) would do (answered with `Event::WorkspacePlan`, which
     /// carries `seq` back: replies may come in any order).
@@ -331,6 +340,11 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_tuple("Import")
                 .field(&format!("<{} bytes>", src.as_os_str().len()))
                 .finish(),
+            WorkspaceCommand::ReplaceAnnotations { src, shas } => f
+                .debug_struct("ReplaceAnnotations")
+                .field("src", &format!("<{} bytes>", src.as_os_str().len()))
+                .field("shas", &shas.len())
+                .finish(),
             WorkspaceCommand::Plan { id, target, seq } => f
                 .debug_struct("Plan")
                 .field("id", &len(id))
@@ -418,6 +432,14 @@ fn werr(title: &str, e: &WorkspaceError) -> UserError {
 
 /// Hint for an export refused because the workspace's details or the
 /// scripts left in it look like they hold a secret.
+/// Said once imported workbench notes replaced this computer's.
+pub fn replaced_text(n: usize) -> String {
+    match n {
+        1 => "Replaced the workbench notes of 1 app with the imported ones.".into(),
+        n => format!("Replaced the workbench notes of {n} apps with the imported ones."),
+    }
+}
+
 pub const EXPORT_LOOKS_SECRET: &str = "Something in this workspace's details or scripts looks \
      like a secret, so it wasn't exported. Rename the workspace or remove the secret from its \
      rules.";
@@ -618,6 +640,14 @@ async fn run_ticketed(
                 e => werr(IMPORT_FAILED, &e),
             })?;
             core.emit(Event::WorkspaceImported(report));
+        }
+        WorkspaceCommand::ReplaceAnnotations { src, shas } => {
+            let n = blocking(core, move |c| {
+                import::replace_annotations(&c.workspaces, &src, &shas)
+            })
+            .await
+            .map_err(|e| werr(REPLACE_NOTES_FAILED, &e))?;
+            core.emit(Event::WorkspaceNotice(replaced_text(n)));
         }
         // A plan that can't be made is the reply too (with its number).
         WorkspaceCommand::Plan { id, target, seq } => {

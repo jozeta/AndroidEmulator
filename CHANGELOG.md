@@ -4,6 +4,21 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Rename, comment and bookmark code in the workbench.** In the Code tab, **Rename…** (beside a
+  class or method, or on a name's right-click menu) gives a class, method or field your own name;
+  **Comment…** adds a `// note:` line to a class, method or instruction; **Bookmark…** keeps a
+  place, and the **Bookmarks** menu beside Back and Forward goes there as a step Back returns
+  from. Your names and notes show in green, a renamed line ends with the real name (`# was …` or
+  `/* was … */`), and note lines are never part of the smali: Copy as smali, Hook this, Find uses
+  and the hook templates keep the real names. Constructors and static initializers keep their
+  names, and a name, method or field the class doesn't define is refused with the reason.
+  **Import mapping.txt…** reads a ProGuard or R8 mapping into renames (yours win) and says how
+  many were added, left out at the 10 000 cap, skipped, or name classes not in the app. Notes are
+  kept on this computer per exact build (the SHA-256 of base.apk), so a new build starts with
+  none. Very large code says where renames stop. **Copy all** on the Strings and Xrefs tabs copies
+  up to 2 000 rows as shown. The workspace export has a tick, off by default, "Include workbench
+  notes for N apps"; an import restores them, and when this computer already has different notes
+  for an app it keeps yours and offers **Replace with the imported notes**.
 - **MASVS tags, Not an issue and the assessment report.** Findings, App analysis notes and TLS
   rejections show each item's MASVS category and MASTG test ids. With a workspace open on the
   device, each finding's endpoint, note and rejected host has **Not an issue…**, which asks for a

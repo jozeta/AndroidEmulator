@@ -10,6 +10,12 @@
 //! moved into the store (through `.creating-<id>`) with a new id and
 //! `origin: Imported`, set here and never read from the file. On any error
 //! the staging folder is removed. No recursion over input; no indexing.
+//!
+//! Workbench notes (`annotations/a-<sha256>.json`, M7 D13.1) go into this
+//! computer's notes store after the workspace is made, each read with its
+//! cap and checked as the store checks its own file; notes already there
+//! that differ are kept and reported, and only `replace_annotations` (the
+//! user's click in the import report) replaces them.
 #![deny(clippy::indexing_slicing)]
 
 use std::cell::Cell;
@@ -22,11 +28,13 @@ use aemu_platform::{MIN_FREE_DISK, create_private_file, ensure_private_dir};
 use aemu_proxy::MAX_SESSION_FILE;
 use time::OffsetDateTime;
 
+use super::bundle::{ANNOTATIONS_DIR, MAX_BUNDLE_ANNOTATIONS, annotation_entry};
 use super::model::*;
 use super::parts::{
     CAPTURE_EXT, CAPTURES_DIR, FreeSpace, TRAFFIC_DIR, TRAFFIC_EXT, stamp, trace_names,
 };
 use super::store::*;
+use crate::annotations::{Annotations, Installed, MAX_ANNOTATION_BYTES, valid_sha256};
 use crate::assessment::{ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES};
 
 /// The most entries a bundle may hold.
@@ -57,6 +65,8 @@ pub(crate) struct ImportCaps {
     pub notes: u64,
     pub pem: u64,
     pub assessment: u64,
+    /// One APK's workbench notes (M7 D13.1).
+    pub annotation: u64,
     pub traffic: u64,
     pub capture: u64,
     pub total: u64,
@@ -72,6 +82,7 @@ impl Default for ImportCaps {
             notes: MAX_NOTES_BYTES as u64,
             pem: MAX_PEM_BYTES,
             assessment: MAX_ASSESSMENT_BYTES,
+            annotation: MAX_ANNOTATION_BYTES,
             traffic: MAX_SESSION_FILE,
             capture: MAX_CAPTURE_BYTES,
             total: MAX_IMPORT_TOTAL,
@@ -80,7 +91,7 @@ impl Default for ImportCaps {
 }
 
 /// What an import made and what it left out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportReport {
     /// The new workspace's id.
     pub id: String,
@@ -101,6 +112,40 @@ pub struct ImportReport {
     /// was over its cap or newer, and was left out whole (also counted in
     /// `skipped_entries`).
     pub assessment_dropped: bool,
+    /// APKs whose workbench notes the bundle brought where this computer
+    /// had none (M7 D13.1).
+    pub annotations_restored: usize,
+    /// APKs (their base APK's SHA-256) whose notes here differ from the
+    /// bundle's: kept, until the user chooses to replace them
+    /// ([`replace_annotations`] with `annotations_from`).
+    pub annotations_kept: Vec<String>,
+    /// Notes entries that failed their checks and were left out.
+    pub annotations_dropped: usize,
+    /// The bundle, when `annotations_kept` names any.
+    pub annotations_from: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for ImportReport {
+    // Lengths and counts only: the name and path are the user's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportReport")
+            .field("id", &self.id.len())
+            .field("name", &self.name.len())
+            .field("skipped_entries", &self.skipped_entries)
+            .field("missing_parts", &self.missing_parts.len())
+            .field("notes_cut", &self.notes_cut)
+            .field("certificate_dropped", &self.certificate_dropped)
+            .field("from_session", &self.from_session)
+            .field("assessment_dropped", &self.assessment_dropped)
+            .field("annotations_restored", &self.annotations_restored)
+            .field("annotations_kept", &self.annotations_kept.len())
+            .field("annotations_dropped", &self.annotations_dropped)
+            .field(
+                "annotations_from",
+                &self.annotations_from.as_ref().map(|p| p.as_os_str().len()),
+            )
+            .finish()
+    }
 }
 
 /// Imports `src` by its extension (any case): a bundle (`.aemuworkspace`)
@@ -321,6 +366,8 @@ enum Kind {
     Notes,
     Pem,
     Assessment,
+    /// An APK's workbench notes, by its SHA-256.
+    Annotations(String),
     Traffic(String),
     Capture(String),
 }
@@ -344,8 +391,18 @@ fn kind_of(entry: &str) -> Option<Kind> {
         ASSESSMENT_FILE => Some(Kind::Assessment),
         _ => part_of(entry, TRAFFIC_DIR, TRAFFIC_EXT, 't')
             .map(Kind::Traffic)
-            .or_else(|| part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').map(Kind::Capture)),
+            .or_else(|| part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').map(Kind::Capture))
+            .or_else(|| annotations_of(entry).map(Kind::Annotations)),
     }
+}
+
+/// The SHA-256 in `annotations/a-<sha256>.json`, exactly.
+fn annotations_of(entry: &str) -> Option<String> {
+    let sha = entry
+        .strip_prefix(ANNOTATIONS_DIR)?
+        .strip_prefix("/a-")?
+        .strip_suffix(".json")?;
+    (valid_sha256(sha) && annotation_entry(sha) == entry).then(|| sha.to_owned())
 }
 
 /// The bundle's entries we may read, by index; the others counted.
@@ -356,6 +413,9 @@ struct Found {
     notes: Option<usize>,
     pem: Option<usize>,
     assessment: Option<usize>,
+    /// Workbench notes: each APK's SHA-256 and entry, at most
+    /// [`MAX_BUNDLE_ANNOTATIONS`] (more are skipped and counted).
+    annotations: Vec<(String, usize)>,
     traffic: HashMap<String, usize>,
     captures: HashMap<String, usize>,
     skipped: usize,
@@ -394,6 +454,10 @@ fn scan<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Result<Found, Workspace
             Some(Kind::Notes) => found.notes = Some(index),
             Some(Kind::Pem) => found.pem = Some(index),
             Some(Kind::Assessment) => found.assessment = Some(index),
+            Some(Kind::Annotations(_)) if found.annotations.len() >= MAX_BUNDLE_ANNOTATIONS => {
+                found.skipped += 1;
+            }
+            Some(Kind::Annotations(sha)) => found.annotations.push((sha, index)),
             Some(Kind::Traffic(name)) => {
                 found.traffic.insert(name, index);
             }
@@ -476,14 +540,12 @@ pub fn import_bundle(
 /// A part to copy: its entry, folder, extension, name and cap.
 type PlannedPart = (usize, &'static str, &'static str, String, u64);
 
-fn import_bundle_with(
-    store: &WorkspaceStore,
-    src: &Path,
-    tmp: &Path,
-    free: FreeSpace,
-    caps: &ImportCaps,
-    every: u64,
-) -> Result<ImportReport, WorkspaceError> {
+/// A bundle opened for reading.
+type Bundle = zip::ZipArchive<std::io::BufReader<Metered<std::fs::File>>>;
+
+/// Opens bundle `src` (a plain file) with the end records checked and its
+/// central directory read within the budget, and sorts its entries.
+fn open_bundle(src: &Path, caps: &ImportCaps) -> Result<(Bundle, Found), WorkspaceError> {
     let mut file = open_source(src)?;
     aemu_proxy::check_zip_end_records(
         &mut file,
@@ -497,7 +559,7 @@ fn import_bundle_with(
         inner: file,
         left: Rc::clone(&budget),
     };
-    let mut archive = match zip::ZipArchive::new(std::io::BufReader::new(metered)) {
+    let archive = match zip::ZipArchive::new(std::io::BufReader::new(metered)) {
         Ok(archive) => archive,
         Err(_) if budget.get() == 0 => return Err(WorkspaceError::TooLarge("list of entries")),
         Err(_) => return Err(WorkspaceError::NotAWorkspace),
@@ -512,7 +574,19 @@ fn import_bundle_with(
             "an entry name is used twice".into(),
         ));
     }
-    let mut found = scan(&archive)?;
+    let found = scan(&archive)?;
+    Ok((archive, found))
+}
+
+fn import_bundle_with(
+    store: &WorkspaceStore,
+    src: &Path,
+    tmp: &Path,
+    free: FreeSpace,
+    caps: &ImportCaps,
+    every: u64,
+) -> Result<ImportReport, WorkspaceError> {
+    let (mut archive, mut found) = open_bundle(src, caps)?;
     let mut meter = Meter::new(free, tmp, caps, every);
 
     // The manifest first: it says whether this is a workspace at all.
@@ -675,6 +749,19 @@ fn import_bundle_with(
         write_atomic(&staging.dir, ASSESSMENT_FILE, bytes)?;
     }
     let m = finish(store, staging, m, src, &scripts, &notes, pem.as_deref())?;
+    // The workbench notes last, once the workspace is in place: they are
+    // outside it, and a failure here leaves the workspace imported.
+    let mut restored = 0;
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    for (sha, index) in &found.annotations {
+        match install_annotations(store, &mut archive, *index, sha, caps, &mut meter, false) {
+            Ok(Installed::Added) => restored += 1,
+            Ok(Installed::Kept) => kept.push(sha.clone()),
+            Ok(Installed::Same | Installed::Replaced) => {}
+            Err(_) => dropped += 1,
+        }
+    }
     Ok(ImportReport {
         id: m.id.to_string(),
         name: m.name,
@@ -684,7 +771,66 @@ fn import_bundle_with(
         certificate_dropped,
         from_session: false,
         assessment_dropped,
+        annotations_restored: restored,
+        annotations_from: (!kept.is_empty()).then(|| src.to_path_buf()),
+        annotations_kept: kept,
+        annotations_dropped: dropped,
     })
+}
+
+/// Reads entry `index` (APK `sha`'s notes, at most `caps.annotation`
+/// bytes) with `Annotations::from_json`'s checks and installs it.
+fn install_annotations(
+    store: &WorkspaceStore,
+    archive: &mut Bundle,
+    index: usize,
+    sha: &str,
+    caps: &ImportCaps,
+    meter: &mut Meter,
+    replace: bool,
+) -> Result<Installed, WorkspaceError> {
+    let what = "workbench notes";
+    let (bytes, over) = read_index(archive, index, caps.annotation, meter, what)?;
+    if over {
+        return Err(WorkspaceError::TooLarge("workbench notes"));
+    }
+    let notes = Annotations::from_json(&bytes).map_err(|_| unreadable(what))?;
+    store
+        .annotations()
+        .install(sha, &notes, replace)
+        .map_err(|e| WorkspaceError::Io(e.to_string()))
+}
+
+/// Replaces this computer's workbench notes of the APKs `shas` with those
+/// of bundle `src`: the user's answer to an import's `annotations_kept`.
+/// The bundle is read again with every check. Returns how many were
+/// replaced. Blocking.
+pub fn replace_annotations(
+    store: &WorkspaceStore,
+    src: &Path,
+    shas: &[String],
+) -> Result<usize, WorkspaceError> {
+    let caps = ImportCaps::default();
+    let (mut archive, found) = open_bundle(src, &caps)?;
+    let mut meter = Meter::new(never_short, src, &caps, FREE_EVERY);
+    let mut replaced = 0;
+    for (sha, index) in &found.annotations {
+        if !shas.contains(sha) {
+            continue;
+        }
+        if install_annotations(store, &mut archive, *index, sha, &caps, &mut meter, true)?
+            == Installed::Replaced
+        {
+            replaced += 1;
+        }
+    }
+    Ok(replaced)
+}
+
+/// Notes are small (at most 16 MiB each) and replace a file of their own:
+/// the free space isn't checked for them.
+fn never_short(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
 }
 
 /// Writes the small files into `staging` (the manifest last, with a new
@@ -827,6 +973,10 @@ fn import_session_with(
         notes_cut: false,
         certificate_dropped: false,
         from_session: true,
+        annotations_restored: 0,
+        annotations_kept: Vec::new(),
+        annotations_dropped: 0,
+        annotations_from: None,
         assessment_dropped: false,
     })
 }
@@ -1121,6 +1271,7 @@ mod tests {
             notes: true,
             secret_rules: true,
             secret_suppressions: false,
+            include_annotations: false,
         };
         export_workspace(&f.store, &m.id, &opts, &dest, &|_, _| {}).unwrap();
         (m.id, dest)
@@ -1194,7 +1345,86 @@ mod tests {
             notes: true,
             secret_rules: false,
             secret_suppressions: false,
+            include_annotations: false,
         }
+    }
+
+    const APK_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const APK_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const CHECK: &str = "La/b;->a(Ljava/lang/String;)Z";
+
+    fn renamed(name: &str) -> crate::Annotations {
+        let mut a = crate::Annotations::default();
+        a.rename(
+            &crate::annotations::RenameTarget::Method(CHECK.into()),
+            Some(name),
+        )
+        .unwrap();
+        a
+    }
+
+    /// M7 T24 (D13.1): an import restores the bundle's workbench notes
+    /// where this computer has none, and never replaces existing ones
+    /// unasked: they are named, and replaced only by `replace_annotations`.
+    #[test]
+    fn import_asks_before_replacing() {
+        let f = fx();
+        let (old, _) = exported(&f);
+        let notes = f.store.annotations();
+        notes.save(APK_A, &renamed("check")).unwrap();
+        notes.save(APK_B, &renamed("verify")).unwrap();
+        let dest = f.path("with-notes.aemuworkspace");
+        let opts = ExportOptions {
+            include_annotations: true,
+            ..full_opts()
+        };
+        export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
+        // Here meanwhile: A changed, B gone.
+        notes.save(APK_A, &renamed("mine")).unwrap();
+        notes.save(APK_B, &crate::Annotations::default()).unwrap();
+        let r = f.import(&dest).unwrap();
+        assert_eq!(r.skipped_entries, 0);
+        assert_eq!(r.annotations_restored, 1, "B was restored");
+        assert_eq!(r.annotations_kept, vec![APK_A.to_owned()]);
+        assert_eq!(r.annotations_dropped, 0);
+        assert_eq!(r.annotations_from.as_deref(), Some(dest.as_path()));
+        assert_eq!(notes.load(APK_B).unwrap(), renamed("verify"));
+        assert_eq!(notes.load(APK_A).unwrap(), renamed("mine"), "kept");
+        // The user said Replace: only the named ones are.
+        assert_eq!(
+            replace_annotations(&f.store, &dest, &[APK_A.to_owned()]).unwrap(),
+            1
+        );
+        assert_eq!(notes.load(APK_A).unwrap(), renamed("check"));
+        // A second import finds nothing to ask about.
+        let r = f.import(&dest).unwrap();
+        assert!(r.annotations_kept.is_empty());
+        assert_eq!(r.annotations_from, None);
+        assert!(!format!("{r:?}").contains("with-notes"), "{r:?}");
+    }
+
+    /// A damaged notes entry is left out and counted; the rest imports.
+    #[test]
+    fn damaged_annotations_entry_dropped_and_counted() {
+        let f = fx();
+        let src = f.path("damaged.aemuworkspace");
+        let m = manifest(&[], &[]);
+        let file = std::fs::File::create(&src).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let o = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST_FILE, o).unwrap();
+        zip.write_all(&m.to_json().unwrap()).unwrap();
+        zip.start_file(format!("annotations/a-{APK_A}.json"), o)
+            .unwrap();
+        zip.write_all(b"{not json").unwrap();
+        zip.start_file("annotations/a-short.json", o).unwrap();
+        zip.write_all(b"{}").unwrap();
+        zip.finish().unwrap();
+        let r = f.import(&src).unwrap();
+        assert_eq!(r.annotations_dropped, 1);
+        assert_eq!(r.skipped_entries, 1, "a name that isn't ours");
+        assert_eq!(r.annotations_restored, 0);
+        assert!(!f.store.annotations().path(APK_A).unwrap().exists());
     }
 
     /// M7 T21: suppressions travel in `assessment.json`; those that look
@@ -1413,6 +1643,7 @@ mod tests {
             notes: true,
             secret_rules: true,
             secret_suppressions: false,
+            include_annotations: false,
         };
         export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
         let r = f.import(&dest).unwrap();

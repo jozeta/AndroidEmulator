@@ -645,7 +645,9 @@ fn rename_member(s: &str, info: &LineInfo, r: &RenameMap, smali: bool, was: &mut
 
 /// Where method name `old` is in a line linking to it: after `->` in a
 /// smali reference, after a space on a `.method` line, and before the first
-/// `(` in the Java-like view.
+/// `(` in the Java-like view, where it must stand there exactly once (a
+/// nested call of the same name could be another method, so such a line
+/// is left alone rather than risk renaming the wrong token).
 fn method_at(s: &str, old: &str, info: &LineInfo, smali: bool) -> Option<usize> {
     if smali {
         if s.trim_start().starts_with(".method ") {
@@ -654,10 +656,15 @@ fn method_at(s: &str, old: &str, info: &LineInfo, smali: bool) -> Option<usize> 
         return s.find(&format!("->{old}(")).map(|i| i + 2);
     }
     let _ = info;
-    let open = s.find('(')?;
-    let at = open.checked_sub(old.len())?;
-    let before = s.get(..at)?;
-    (s.get(at..open)? == old && !before.bytes().next_back().is_some_and(ident_byte)).then_some(at)
+    // One forward pass; a name never holds `(`, so matches don't overlap.
+    let needle = format!("{old}(");
+    let mut found = s.match_indices(needle.as_str()).filter(|(i, _)| {
+        !s.get(..*i)
+            .and_then(|b| b.bytes().next_back())
+            .is_some_and(ident_byte)
+    });
+    let (at, _) = found.next()?;
+    found.next().is_none().then_some(at)
 }
 
 /// Where field name `old` is in a line linking to it: after `->` in a smali
@@ -4203,6 +4210,99 @@ pub(crate) mod tests {
         let start = std::time::Instant::now();
         assert_eq!(field_at(&line, "b", &info, false), Some(line.len() - 2));
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    /// T23 review Minor (T24): in the Java-like view the linked method's
+    /// name is renamed only where it stands once as a call or declaration;
+    /// a nested call of the same name leaves the line alone, never renaming
+    /// the wrong token.
+    #[test]
+    fn java_rename_skips_ambiguous_nested_call() {
+        let info = LineInfo {
+            method: Some(0),
+            ..LineInfo::default()
+        };
+        assert_eq!(
+            method_at(
+                "    v0 = this.check(Other.check(v1));",
+                "check",
+                &info,
+                false
+            ),
+            None
+        );
+        let line = "    if (Util.check(v0)) {";
+        assert_eq!(method_at(line, "check", &info, false), line.find("check"));
+        let decl = "public boolean check(String p1) {";
+        assert_eq!(method_at(decl, "check", &info, false), decl.find("check"));
+        // A longer name ending in it isn't it.
+        assert_eq!(
+            method_at("    v0 = Util.recheck(v0);", "check", &info, false),
+            None
+        );
+    }
+
+    /// With notes that change nothing on a print, the `_with` printer's
+    /// text is the plain one, marks empty: Copy as smali may use it.
+    #[test]
+    fn notes_that_change_nothing_print_the_plain_text() {
+        use crate::mapping::RenameOrigin::User;
+        let dex = login_dex();
+        let mut renames = RenameMap::default();
+        renames
+            .methods
+            .insert("Lz/z;->q()V".into(), ("other".into(), User));
+        let mut comments = CommentMap::default();
+        comments.insert(NoteTarget::Class("Lz/z;".into()), "elsewhere".into());
+        let opts = PrintOptions {
+            renames: Some(&renames),
+            comments: Some(&comments),
+        };
+        let plain = class_smali(&dex, 0, 0..MAX_METHODS_PER_REQUEST);
+        let named = class_smali_with(&dex, 0, 0..MAX_METHODS_PER_REQUEST, &opts);
+        assert!(named.marks.is_empty());
+        assert_eq!(named.text, plain.text);
+        assert_eq!(links(&named), links(&plain));
+    }
+
+    /// T23 review Minor (T24): an annotated print of a cut text ends with
+    /// exactly one cut line, whether or not the notes pushed it further.
+    #[test]
+    fn annotated_cut_print_ends_with_one_cut_line() {
+        let dex = login_dex();
+        let comments = login_comments();
+        let opts = PrintOptions {
+            renames: None,
+            comments: Some(&comments),
+        };
+        for filler in [10usize, MAX_SMALI_BYTES / 64] {
+            let mut out = Out::default();
+            out.line(
+                0,
+                ".class public La/b;",
+                LineInfo {
+                    link: Some(LinkTarget::Class(LOGIN.into())),
+                    ..LineInfo::default()
+                },
+            );
+            let mut n = 0;
+            while n < filler && out.line(0, &"x".repeat(40), LineInfo::default()) {
+                n += 1;
+            }
+            if !out.cut {
+                out.end();
+            }
+            let printed = out.finish(false);
+            assert!(printed.text.ends_with(&format!("{CUT_LINE}\n")));
+            let t = annotate(&dex, 0, printed, &opts, Out::default());
+            check(&t);
+            assert_eq!(t.text.matches(CUT_LINE).count(), 1, "filler {filler}");
+            assert!(
+                t.text.ends_with(&format!("{CUT_LINE}\n")),
+                "filler {filler}"
+            );
+            assert_eq!(t.lines.last(), Some(&LineInfo::default()));
+        }
     }
 
     #[test]

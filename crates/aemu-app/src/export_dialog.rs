@@ -6,6 +6,11 @@
 //! [`plain`] (cut, no control or bidi characters), and sizes are numbers
 //! formatted here. The export runs in the core; the dialog only shows its
 //! progress, and may be closed at any time (later progress is ignored).
+//!
+//! M7 F13: the workbench notes (renames, comments, bookmarks) have their
+//! own tick, off by default; the import report says which were restored
+//! and offers to replace the ones this computer already had, which an
+//! import never does by itself.
 
 use crate::app::Action;
 use crate::model::format_bytes;
@@ -47,6 +52,15 @@ pub const SUPPRESSIONS_DROPPED: &str = "The items marked Not an issue (assessmen
      be read and were left out; the rest of the workspace was imported.";
 pub const CLOSE_GOES_ON: &str =
     "The export goes on if you close this; a message says when it is saved.";
+/// Under the workbench notes' tick: what they are kept by.
+pub const ANNOTATIONS_PER_BUILD: &str = "Your workbench renames, comments and bookmarks, kept \
+     per build of each app. They are restored only for that exact build.";
+/// Why the workbench notes' tick is off.
+pub const NO_ANNOTATIONS: &str = "There are no workbench notes on this computer.";
+/// The import report's button that replaces this computer's notes.
+pub const REPLACE_NOTES: &str = "Replace with the imported notes";
+/// Said once Replace was clicked.
+pub const REPLACE_ASKED: &str = "Replacing the workbench notes; a message says when it is done.";
 
 /// Characters of a part name, a capture source or a reason shown.
 const TEXT_CHARS: usize = 200;
@@ -92,6 +106,48 @@ pub fn suppressions_line(total: usize, secret: usize, included: bool) -> String 
         "look like they hold secrets and are"
     };
     format!("{total} {items} marked Not an issue: {secret} {verb} left out.")
+}
+
+fn apps(n: usize) -> String {
+    match n {
+        1 => "1 app".into(),
+        n => format!("{n} apps"),
+    }
+}
+
+/// "Include workbench notes for 3 apps".
+pub fn annotations_label(n: usize) -> String {
+    format!("Include workbench notes for {}", apps(n))
+}
+
+/// The apps whose notes the bundle's cap leaves out (the least recently
+/// changed).
+pub fn annotations_left_out(n: usize) -> String {
+    format!(
+        "{} with older notes {} left out: an export holds the notes of at most {} apps.",
+        apps(n),
+        if n == 1 { "is" } else { "are" },
+        aemu_core::MAX_BUNDLE_ANNOTATIONS
+    )
+}
+
+/// The notes that look like secrets, said while the tick is on.
+pub fn annotations_secret(n: usize) -> String {
+    match n {
+        1 => "1 of these notes looks like it holds a secret.".into(),
+        n => format!("{n} of these notes look like they hold secrets."),
+    }
+}
+
+/// The import report's line for notes this computer already had.
+pub fn kept_notes_line(n: usize) -> String {
+    let (whose, differ) = match n {
+        1 => ("1 app".to_owned(), "differ"),
+        n => (format!("{n} apps"), "differ"),
+    };
+    format!(
+        "This computer already had workbench notes for {whose} that {differ} from the imported ones; yours were kept."
+    )
 }
 
 fn flows(n: u64) -> String {
@@ -172,6 +228,7 @@ impl ExportDialog {
             notes: true,
             secret_rules: false,
             secret_suppressions: false,
+            include_annotations: false,
         };
         self.preview = Some(preview);
         self.error = None;
@@ -501,6 +558,31 @@ impl ExportDialog {
                 secret_suppressions_label(p.secret_suppressions),
             );
         }
+        // The workbench notes (M7 D13.1): their own tick, off by default.
+        ui.add_space(6.0);
+        let any = p.annotation_apps > 0;
+        if !any {
+            self.options.include_annotations = false;
+        }
+        ui.add_enabled(
+            any,
+            Checkbox::new(
+                &mut self.options.include_annotations,
+                annotations_label(p.annotation_apps),
+            ),
+        );
+        if any {
+            muted(ui, ANNOTATIONS_PER_BUILD);
+        } else {
+            muted(ui, NO_ANNOTATIONS);
+        }
+        if p.annotation_apps_left_out > 0 {
+            muted(ui, annotations_left_out(p.annotation_apps_left_out));
+        }
+        if p.annotation_secret_looking > 0 {
+            let line = annotations_secret(p.annotation_secret_looking);
+            ui.add(egui::Label::new(RichText::new(line).color(warn)).wrap());
+        }
     }
 }
 
@@ -537,6 +619,8 @@ fn part_box<T>(
 pub struct ImportReportDialog {
     pub report: ImportReport,
     closed: bool,
+    /// Replace was clicked (sent once).
+    replace_sent: bool,
 }
 
 impl ImportReportDialog {
@@ -544,6 +628,15 @@ impl ImportReportDialog {
         ImportReportDialog {
             report,
             closed: false,
+            replace_sent: false,
+        }
+    }
+
+    /// What was restored (information, not a problem).
+    fn restored_line(&self) -> Option<String> {
+        match self.report.annotations_restored {
+            0 => None,
+            n => Some(format!("Workbench notes restored for {}.", apps(n))),
         }
     }
 
@@ -605,6 +698,16 @@ impl ImportReportDialog {
         if r.certificate_dropped {
             out.push("The certificate didn't match its fingerprint and was dropped".into());
         }
+        match r.annotations_dropped {
+            0 => {}
+            1 => out.push("1 app's workbench notes couldn't be read and were left out.".into()),
+            n => out.push(format!(
+                "{n} apps' workbench notes couldn't be read and were left out."
+            )),
+        }
+        if !r.annotations_kept.is_empty() {
+            out.push(kept_notes_line(r.annotations_kept.len()));
+        }
         out
     }
 
@@ -625,6 +728,26 @@ impl ImportReportDialog {
         }
         if problems == 0 {
             ui.label(NOTHING_LEFT_OUT);
+        }
+        if let Some(line) = self.restored_line() {
+            ui.add(egui::Label::new(line).wrap());
+        }
+        // Notes this computer had are kept; replaced only on this click.
+        if let (false, Some(src)) = (
+            self.report.annotations_kept.is_empty(),
+            &self.report.annotations_from,
+        ) {
+            if self.replace_sent {
+                muted(ui, REPLACE_ASKED);
+            } else if ui.button(REPLACE_NOTES).clicked() {
+                self.replace_sent = true;
+                out.push(Action::Send(Command::Workspace(
+                    WorkspaceCommand::ReplaceAnnotations {
+                        src: src.clone(),
+                        shas: self.report.annotations_kept.clone(),
+                    },
+                )));
+            }
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -666,6 +789,9 @@ mod tests {
             snapshot: Some(("clean".into(), 2 * 1024 * 1024 * 1024)),
             over_import_caps: vec![],
             secret_pause_condition: false,
+            annotation_apps: 0,
+            annotation_apps_left_out: 0,
+            annotation_secret_looking: 0,
         }
     }
 
@@ -827,12 +953,12 @@ mod tests {
         let t = drawn(&mut d);
         assert!(has(&t, PAUSE_LEFT_OUT));
         assert!(has(&t, &secret_rules_label(0)));
-        // Nothing secret: no box at all.
+        // Nothing secret: no box at all (the notes' and the workbench
+        // notes' own ticks aside).
         let t = drawn(&mut dialog(preview()));
-        assert!(
-            !t.iter()
-                .any(|s| s.starts_with("Include ") && s != INCLUDE_NOTES)
-        );
+        assert!(!t.iter().any(|s| s.starts_with("Include ")
+            && s != INCLUDE_NOTES
+            && *s != annotations_label(0)));
         assert!(!has(&t, PAUSE_LEFT_OUT));
     }
 
@@ -932,6 +1058,7 @@ mod tests {
                 notes: true,
                 secret_rules: false,
                 secret_suppressions: false,
+                include_annotations: false,
             }
         );
         // Started once: a second start sends nothing.
@@ -1032,7 +1159,90 @@ mod tests {
             certificate_dropped: true,
             from_session: false,
             assessment_dropped: false,
+            annotations_restored: 0,
+            annotations_kept: vec![],
+            annotations_dropped: 0,
+            annotations_from: None,
         }
+    }
+
+    /// M7 T24 (D13.1): the workbench notes' tick is off by default, names
+    /// how many apps it adds, what the cap left out and the secret-looking
+    /// notes; with none, it is off with its reason.
+    #[test]
+    fn annotations_tick_off_by_default_names_apps() {
+        let p = ExportPreview {
+            annotation_apps: 3,
+            annotation_apps_left_out: 2,
+            annotation_secret_looking: 1,
+            ..preview()
+        };
+        let mut d = dialog(p.clone());
+        assert!(!d.options.include_annotations);
+        let t = drawn(&mut d);
+        assert!(has(&t, &annotations_label(3)), "{t:?}");
+        assert_eq!(annotations_label(3), "Include workbench notes for 3 apps");
+        assert_eq!(annotations_label(1), "Include workbench notes for 1 app");
+        assert!(has(&t, ANNOTATIONS_PER_BUILD), "{t:?}");
+        assert!(has(&t, &annotations_left_out(2)), "{t:?}");
+        assert!(has(&t, &annotations_secret(1)), "{t:?}");
+        click_in(&mut d, &annotations_label(3));
+        assert!(d.options.include_annotations);
+        // The export carries the tick.
+        let Some(Command::Workspace(WorkspaceCommand::Export { options, .. })) =
+            d.start(PathBuf::from("/tmp/x.aemuworkspace"))
+        else {
+            panic!("an export");
+        };
+        assert!(options.include_annotations);
+        // None to include: the tick is off and says why.
+        let mut d = dialog(preview());
+        let t = drawn(&mut d);
+        assert!(has(&t, NO_ANNOTATIONS), "{t:?}");
+        click_in(&mut d, &annotations_label(0));
+        assert!(!d.options.include_annotations);
+    }
+
+    /// The import report: notes restored are said; notes that differ from
+    /// this computer's were kept and are replaced only on the user's click.
+    #[test]
+    fn import_report_offers_to_replace_kept_notes() {
+        let sha = "ab".repeat(32);
+        let r = ImportReport {
+            annotations_restored: 2,
+            annotations_kept: vec![sha.clone()],
+            annotations_dropped: 1,
+            annotations_from: Some(PathBuf::from("/tmp/their.aemuworkspace")),
+            ..report()
+        };
+        let mut d = ImportReportDialog::new(r);
+        let t = report_texts(&mut d);
+        assert!(has(&t, "Workbench notes restored for 2 apps."), "{t:?}");
+        assert!(has(&t, &kept_notes_line(1)), "{t:?}");
+        assert!(
+            has(
+                &t,
+                "1 app's workbench notes couldn't be read and were left out."
+            ),
+            "{t:?}"
+        );
+        assert!(has(&t, REPLACE_NOTES), "{t:?}");
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        click(&ctx, REPLACE_NOTES, |ui| d.show(ui, &mut out));
+        let sent: Vec<&Action> = out
+            .iter()
+            .filter(|a| {
+                matches!(a, Action::Send(Command::Workspace(
+                    WorkspaceCommand::ReplaceAnnotations { src, shas }
+                )) if src == Path::new("/tmp/their.aemuworkspace") && *shas == vec![sha.clone()])
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "sent once");
+        let t = report_texts(&mut d);
+        assert!(!has(&t, REPLACE_NOTES), "asked once: {t:?}");
+        assert!(has(&t, REPLACE_ASKED), "{t:?}");
+        assert!(!d.is_closed());
     }
 
     /// T21 carry-over: a bad `assessment.json` is dropped whole and counted

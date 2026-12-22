@@ -8,7 +8,10 @@
 use super::WbTab;
 use super::native::NATIVE_LIBS_LABEL;
 use crate::panels::app_report::clean;
-use aemu_core::{CodeView, DisasmStart, HexFile, NativeViewKind, XrefTarget, split_entry_key};
+use aemu_core::{
+    Bookmark, CodeView, DisasmStart, HexFile, NativeViewKind, NoteTarget, XrefTarget,
+    split_entry_key,
+};
 use std::fmt;
 
 /// The most steps kept back (and forward).
@@ -148,22 +151,61 @@ pub fn target_label(t: &XrefTarget) -> String {
     }
 }
 
-/// The history.
+/// Where a bookmark leads (M7 D13.3): its class or method (in smali), and
+/// for an instruction its offset to scroll to.
+pub fn bookmark_place(t: &NoteTarget) -> (Place, Option<u32>) {
+    match t {
+        NoteTarget::Class(k) => (Place::Class(k.clone()), None),
+        NoteTarget::Method(k) => (Place::Method(k.clone(), CodeView::Smali), None),
+        NoteTarget::Insn(k, at) => (Place::Method(k.clone(), CodeView::Smali), Some(*at)),
+    }
+}
+
+/// A short plain name of a note's target: `Class`, `Class.method`, or
+/// `Class.method @ 0x6` for an instruction.
+pub fn target_name(t: &NoteTarget) -> String {
+    let method = |key: &str| {
+        let (class, rest) = key.split_once("->").unwrap_or((key, ""));
+        let name = rest.split('(').next().unwrap_or(rest);
+        format!("{}.{name}", class_parts(class).1)
+    };
+    let text = match t {
+        NoteTarget::Class(k) => class_parts(k).1,
+        NoteTarget::Method(k) => method(k),
+        NoteTarget::Insn(k, at) => format!("{} @ {at:#x}", method(k)),
+    };
+    label(&text)
+}
+
+/// A bookmark's label as shown: the user's, plain, or (none) its target's
+/// name.
+pub fn bookmark_label(b: &Bookmark) -> String {
+    let own = label(b.label.trim());
+    if own.trim().is_empty() {
+        target_name(&b.target)
+    } else {
+        own
+    }
+}
+
+/// The history, and the APK's bookmarks (opening one is a step in it).
 #[derive(Default)]
 pub struct Nav {
     back: Vec<Place>,
     forward: Vec<Place>,
     current: Option<Place>,
+    bookmarks: Vec<Bookmark>,
 }
 
 impl fmt::Debug for Nav {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Nav(back: {}, forward: {}, current: {:?})",
+            "Nav(back: {}, forward: {}, current: {:?}, bookmarks: {})",
             self.back.len(),
             self.forward.len(),
-            self.current
+            self.current,
+            self.bookmarks.len()
         )
     }
 }
@@ -202,6 +244,30 @@ impl Nav {
             push_capped(&mut self.back, old);
         }
         Some(to)
+    }
+
+    /// The APK's bookmarks as the core last listed them.
+    pub fn set_bookmarks(&mut self, bookmarks: Vec<Bookmark>) {
+        self.bookmarks = bookmarks;
+    }
+
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    /// Whether `t` is bookmarked (the Code tab keeps its own copy of the
+    /// targets for its Bookmark… or Remove bookmark button).
+    #[cfg(test)]
+    pub fn is_bookmarked(&self, t: &NoteTarget) -> bool {
+        self.bookmarks.iter().any(|b| b.target == *t)
+    }
+
+    /// Opens bookmark `i` as a step in the history (Back returns from
+    /// it): its place and the offset to scroll to.
+    pub fn go_bookmark(&mut self, i: usize) -> Option<(Place, Option<u32>)> {
+        let (place, offset) = bookmark_place(&self.bookmarks.get(i)?.target);
+        self.go(place.clone());
+        Some((place, offset))
     }
 
     pub fn can_back(&self) -> bool {
@@ -272,6 +338,7 @@ fn push_capped(list: &mut Vec<Place>, place: Place) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aemu_core::{Bookmark, NoteTarget};
 
     fn entry(n: usize) -> Place {
         Place::Entry(format!("base.apk/res/{n}.xml"))
@@ -317,6 +384,52 @@ mod tests {
         // Debug shows no key text.
         let shown = format!("{nav:?}");
         assert!(!shown.contains("com/ex"), "{shown}");
+    }
+
+    /// M7 T24 (D13.3): a bookmark opens as a step in the history, so Back
+    /// returns from it and Forward goes to it again; its label is plain,
+    /// or made from its target when it has none.
+    #[test]
+    fn bookmarks_join_back_forward() {
+        const KEY: &str = "Lcom/ex/Login;->check(Ljava/lang/String;)Z";
+        let mut nav = Nav::default();
+        nav.go(Place::Manifest);
+        nav.set_bookmarks(vec![
+            Bookmark {
+                target: NoteTarget::Insn(KEY.into(), 6),
+                label: "PIN \u{202e}check".into(),
+            },
+            Bookmark {
+                target: NoteTarget::Class("Lcom/ex/Main;".into()),
+                label: String::new(),
+            },
+            Bookmark {
+                target: NoteTarget::Method(KEY.into()),
+                label: " ".into(),
+            },
+        ]);
+        let labels: Vec<String> = nav.bookmarks().iter().map(bookmark_label).collect();
+        assert_eq!(labels, ["PIN check", "Main", "Login.check"]);
+        assert!(nav.is_bookmarked(&NoteTarget::Class("Lcom/ex/Main;".into())));
+        assert!(!nav.is_bookmarked(&NoteTarget::Method("La;->b()V".into())));
+        let (place, offset) = nav.go_bookmark(0).expect("a bookmark");
+        assert_eq!(place, Place::Method(KEY.into(), CodeView::Smali));
+        assert_eq!(offset, Some(6));
+        assert_eq!(nav.current(), Some(&place));
+        assert_eq!(
+            nav.back(),
+            Some(Place::Manifest),
+            "Back leaves the bookmark"
+        );
+        assert_eq!(nav.forward(), Some(place), "Forward returns to it");
+        assert_eq!(
+            nav.go_bookmark(1),
+            Some((Place::Class("Lcom/ex/Main;".into()), None))
+        );
+        assert_eq!(nav.back(), Some(Place::Method(KEY.into(), CodeView::Smali)));
+        assert_eq!(nav.go_bookmark(9), None);
+        // Debug shows no key or label.
+        assert!(!format!("{nav:?}").contains("PIN"));
     }
 
     #[test]
