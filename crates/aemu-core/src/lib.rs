@@ -197,10 +197,12 @@ pub use flowquery::{
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
-    ConsentFacts, FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
-    Inspect, InspectUpdate, MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OUTPUT_SAVE_FAILED,
-    OutputFilter, OutputLine, RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate,
-    RunView, SAVED_OUTPUT, SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, consent_text,
+    CLASS_BATCH, ClassListing, ConsentFacts, FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand,
+    FridaView, HOST_LINES_PER_SECOND, Inspect, InspectUpdate, LiveClass, LiveOverload,
+    MAX_CLASS_NAMES, MAX_CLASSES_WITH_METHODS, MAX_METHODS_PER_CLASS, MAX_METHODS_TOTAL,
+    MAX_OUTPUT_LINES, MAX_RUNS_PER_DEVICE, OUTPUT_SAVE_FAILED, OutputFilter, OutputLine,
+    RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView, SAVED_OUTPUT,
+    SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, consent_text, default_class_prefix,
     output_clock, output_kind_word, output_line_text, output_matches, output_text,
 };
 pub use geo::{
@@ -1083,6 +1085,14 @@ impl CoreHandle {
             Some(core) => frida::run_output(&core, device, run),
             None => Vec::new(),
         }
+    }
+
+    /// `package`'s last class listing on device `device` (memory only;
+    /// `None` before one completed, after the window closed or the device
+    /// stopped, or once the core is gone). Pull it after
+    /// `RunUpdate::Inspect(InspectUpdate::Classes)`; its names are plain.
+    pub fn class_listing(&self, device: &str, package: &str) -> Option<ClassListing> {
+        frida::class_listing(&self.core.upgrade()?, device, package)
     }
 
     /// Counts what a device has that the workspace open on it doesn't

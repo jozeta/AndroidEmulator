@@ -238,6 +238,8 @@ pub(crate) const INSPECT_RUNTIME: JsAsset = js!("inspect/runtime.js");
 /// The module of an inspection kind whose script isn't built yet: it says
 /// it is done at once.
 pub(crate) const INSPECT_PENDING: JsAsset = js!("inspect/pending.js");
+/// The class listing (M7 D8.1).
+pub(crate) const INSPECT_CLASSES: JsAsset = js!("inspect/classes.js");
 
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {

@@ -20,7 +20,12 @@ mod inspect;
 mod output;
 mod runs;
 
-pub use inspect::{ConsentFacts, Inspect, InspectUpdate, consent_text};
+pub(crate) use inspect::class_listing;
+pub use inspect::{
+    CLASS_BATCH, ClassListing, ConsentFacts, Inspect, InspectUpdate, LiveClass, LiveOverload,
+    MAX_CLASS_NAMES, MAX_CLASSES_WITH_METHODS, MAX_METHODS_PER_CLASS, MAX_METHODS_TOTAL,
+    consent_text, default_class_prefix,
+};
 pub use output::{
     OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,
@@ -141,6 +146,17 @@ pub enum FridaCommand {
         spawn: bool,
         also: Vec<aemu_frida::BypassPart>,
     },
+    /// "List classes" (D8.1): a short attach-only run in `package` that
+    /// lists its loaded classes under `prefix` (the package by default,
+    /// [`default_class_prefix`]; empty for every class) and their
+    /// overloads; the listing is pulled with `CoreHandle::class_listing`
+    /// after `RunUpdate::Inspect(InspectUpdate::Classes)`. Research devices
+    /// only.
+    ListClasses {
+        device: String,
+        package: String,
+        prefix: String,
+    },
     /// "Save as text…" of run `run`'s Output panel: its kept output lines
     /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
     /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
@@ -163,6 +179,7 @@ impl FridaCommand {
             | FridaCommand::RunScript { device, .. }
             | FridaCommand::Trace { device, .. }
             | FridaCommand::StopRun { device, .. }
+            | FridaCommand::ListClasses { device, .. }
             | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
@@ -259,6 +276,9 @@ struct DeviceFrida {
     /// Starts of this generation in flight (recorded before their first
     /// adb call).
     starting: u32,
+    /// The last class listing of each app (D8.1), oldest first: memory
+    /// only, gone with the window, the device and quit.
+    classes: Vec<(String, inspect::ClassListing)>,
 }
 
 impl Default for DeviceFrida {
@@ -271,6 +291,7 @@ impl Default for DeviceFrida {
             cleanup_due: false,
             generation: crate::state::next_epoch(),
             starting: 0,
+            classes: Vec::new(),
         }
     }
 }
@@ -368,6 +389,13 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 parts,
             } => runs::bypass(&c, &device, package, parts).await.map(|_| ()),
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
+            FridaCommand::ListClasses {
+                device,
+                package,
+                prefix,
+            } => inspect::list_classes(&c, &device, package, prefix)
+                .await
+                .map(|_| ()),
             FridaCommand::SaveOutput {
                 device,
                 run,
@@ -1148,6 +1176,7 @@ fn forget_all(core: &SharedCore, device: &str, generation: u64) {
         d.server = None;
         d.health = ServerHealth::Stopped;
         d.runs.clear();
+        d.classes.clear();
     }
 }
 

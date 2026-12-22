@@ -14,8 +14,8 @@
 //!   `Debug` shows lengths only.
 
 use crate::bundle::{
-    ALIASES, BypassPart, INSPECT_PENDING, INSPECT_RUNTIME, JsAsset, pack_sources, part_assets,
-    with_runtime,
+    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_PENDING, INSPECT_RUNTIME, JsAsset, pack_sources,
+    part_assets, with_runtime,
 };
 use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
 use crate::script::{MAX_BUNDLE_BYTES, RunNonce, ScriptError, js_string};
@@ -24,6 +24,16 @@ use serde_json::{Map, Value};
 
 /// Longest config text an inspection takes, in bytes.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Most class names one listing keeps (D8.1).
+pub const MAX_CLASS_NAMES: usize = 20_000;
+/// Most classes one listing reads the methods of (D8.1).
+pub const MAX_CLASSES_WITH_METHODS: usize = 2_000;
+/// Most methods and constructors one listing keeps of a class (D8.1).
+pub const MAX_METHODS_PER_CLASS: usize = 200;
+/// Most methods and constructors one listing keeps in all (D8.1).
+pub const MAX_METHODS_TOTAL: usize = 100_000;
+/// Most class names in one payload of a listing.
+pub const CLASS_BATCH: usize = 500;
 /// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
@@ -62,8 +72,8 @@ impl InspectKind {
     /// until then it is the module that is done at once.
     fn module(self) -> JsAsset {
         match self {
-            InspectKind::Classes
-            | InspectKind::Watch
+            InspectKind::Classes => INSPECT_CLASSES,
+            InspectKind::Watch
             | InspectKind::DexDump
             | InspectKind::Memory
             | InspectKind::Keystore => INSPECT_PENDING,
@@ -505,10 +515,42 @@ mod tests {
     }
 
     #[test]
+    fn class_listing_script_reads_names_and_declared_members_only() {
+        // Our asset's text (pre-flight #26), not the bundle with the bridge.
+        let js = crate::bundle::INSPECT_CLASSES.source;
+        assert!(js.contains("Java.enumerateLoadedClassesSync()"));
+        assert!(js.contains("getDeclaredConstructors()") && js.contains("getDeclaredMethods()"));
+        // No class is initialised, and no app method is called.
+        assert!(js.contains("ClassClass.forName(name, false, loaders[i])"));
+        assert!(!js.contains("toString()") && !js.contains(".$new("));
+        // Paced under the event cap, each payload well under the line cap.
+        assert!(js.contains("const PER_TICK = 10;") && js.contains("const TICK_MS = 100;"));
+        assert!(js.contains("const PAYLOAD_MAX = 40 * 1024;"));
+        // The caps come from the config, never above ours.
+        for cap in [
+            format!("count(config.maxNames, {MAX_CLASS_NAMES}, {MAX_CLASS_NAMES})"),
+            format!(
+                "count(config.maxClasses, {MAX_CLASSES_WITH_METHODS}, {MAX_CLASSES_WITH_METHODS})"
+            ),
+            format!("count(config.maxPerClass, {MAX_METHODS_PER_CLASS}, {MAX_METHODS_PER_CLASS})"),
+            format!("count(config.maxTotal, {MAX_METHODS_TOTAL}, {MAX_METHODS_TOTAL})"),
+            format!("count(config.batch, {CLASS_BATCH}, {CLASS_BATCH})"),
+        ] {
+            assert!(js.contains(&cap), "{cap}");
+        }
+        // The Classes kind runs it.
+        let n = nonce();
+        let bundle = inspect_bundle(InspectKind::Classes, "{}", &[], &n).unwrap();
+        assert!(main_module(InspectKind::Classes, &[]).contains("import run from './classes.js';"));
+        assert!(bundle.contains("/inspect/classes.js"));
+    }
+
+    #[test]
     fn inspect_scripts_never_log() {
         for (name, src) in [
             ("inspect/runtime.js", crate::bundle::INSPECT_RUNTIME.source),
             ("inspect/pending.js", crate::bundle::INSPECT_PENDING.source),
+            ("inspect/classes.js", crate::bundle::INSPECT_CLASSES.source),
         ] {
             assert!(!src.contains("console."), "{name}");
             assert!(!src.contains("eval("), "{name}");

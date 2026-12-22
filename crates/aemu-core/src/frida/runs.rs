@@ -294,7 +294,7 @@ impl RunEntry {
 }
 
 /// How a run's task ended.
-enum Outcome {
+pub(super) enum Outcome {
     User,
     Hook(&'static str),
     /// The device's entry went away (the device exited, or came up anew).
@@ -1345,7 +1345,7 @@ fn cut_bytes(s: &str, max: usize) -> &str {
 }
 
 /// The run's output, read under the host's rate cap and batched.
-struct Pump {
+pub(super) struct Pump {
     window_start: Option<Instant>,
     in_window: u32,
     batch: Vec<TraceEvent>,
@@ -1381,7 +1381,7 @@ struct Pump {
 
 impl Pump {
     /// An inspection run's pump.
-    fn inspect(mode: InspectMode) -> Pump {
+    pub(super) fn inspect(mode: InspectMode) -> Pump {
         let mut pump = Pump::new(None);
         pump.inspect = Some(mode);
         pump
@@ -1433,7 +1433,13 @@ impl Pump {
     }
 
     /// Handles one line; `Some` when it ends the run.
-    fn line(&mut self, core: &SharedCore, device: &str, run: RunId, line: &str) -> Option<Outcome> {
+    pub(super) fn line(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+        line: &str,
+    ) -> Option<Outcome> {
         let line = pty_line(line);
         // A custom script run admits only its output lines (in
         // `script_line`, after the parse): our own events and an error
@@ -1576,6 +1582,11 @@ impl Pump {
             InspectLine::Ready => self.seen_event = true,
             InspectLine::Done => {
                 self.seen_event = true;
+                // What the script gathered is kept now (a long run's
+                // handler has nothing to keep at its done).
+                if let Some(update) = self.inspect.as_mut().and_then(|m| m.on_done(core, device)) {
+                    emit_update(core, device, run, RunUpdate::Inspect(update));
+                }
                 if self.inspect.as_ref().is_some_and(|m| m.short) {
                     return Some(Outcome::Done);
                 }
@@ -1583,6 +1594,9 @@ impl Pump {
             InspectLine::Dropped(n) => {
                 self.seen_event = true;
                 self.drop_some(n);
+                if let Some(m) = self.inspect.as_mut() {
+                    m.on_lost(n);
+                }
             }
             InspectLine::Hooks {
                 part,
@@ -1606,8 +1620,14 @@ impl Pump {
                 self.event(core, device, run, ScriptEvent::Hit { what, host });
             }
             InspectLine::Error(text) if !self.seen_event => return Some(Outcome::Failed(text)),
-            _ if !self.admit(Instant::now()) => {}
             InspectLine::Payload(value) => {
+                if !self.admit(Instant::now()) {
+                    // Its handler knows its result is incomplete.
+                    if let Some(m) = self.inspect.as_mut() {
+                        m.on_lost(1);
+                    }
+                    return None;
+                }
                 self.seen_event = true;
                 self.events = self.events.saturating_add(1);
                 self.dirty = true;
@@ -1615,6 +1635,7 @@ impl Pump {
                     emit_update(core, device, run, RunUpdate::Inspect(update));
                 }
             }
+            _ if !self.admit(Instant::now()) => {}
             InspectLine::Error(text) => self.script_error(core, device, run, &text),
             // frida-inject's own text says why a run that never sent
             // anything couldn't start; later text is not shown.
