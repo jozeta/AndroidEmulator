@@ -1,11 +1,13 @@
 //! The app detail view of the Apps tab: an info card read from
 //! `dumpsys package`, then sections (Data links to Files, permissions, app
-//! ops, Backup of the app's data, App Standby). Everything in it
+//! ops, Backup of the app's data, App Standby, and on Research devices the
+//! Android Keystore). Everything in it
 //! comes from the device: shown as plain, truncated labels only.
 
 use super::app_report::{ReportView, show_report_sections};
 use super::context::{ContextLink, context_links};
 use super::device::{Note, WAITING, show_note};
+use super::keystore::{KeystoreInputs, KeystoreView};
 use crate::theme::palette_of;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
@@ -50,6 +52,10 @@ pub struct DetailView {
     pub outbox: Vec<aemu_core::Command>,
     /// The app's App Standby state.
     pub standby: StandbyView,
+    /// The Keystore section (Research devices only).
+    pub keystore: KeystoreView,
+    /// What the Keystore section needs this pass (the Apps tab sets it).
+    pub keystore_in: Option<KeystoreInputs>,
     /// Where the change question was drawn last (tests check it stays in view).
     #[cfg(test)]
     bar_rect: Option<egui::Rect>,
@@ -64,6 +70,8 @@ impl DetailView {
             report: ReportView::for_app("", package),
             outbox: Vec::new(),
             standby: StandbyView::default(),
+            keystore: KeystoreView::new(package),
+            keystore_in: None,
             #[cfg(test)]
             bar_rect: None,
         }
@@ -434,6 +442,12 @@ pub fn ui(
                     );
                     backup_section(ui, &detail.info, backup, &mut actions);
                     standby_section(ui, &mut view.standby, &mut actions);
+                    // Research devices only (D11.1).
+                    if device == DeviceKind::Research
+                        && let Some(inputs) = &view.keystore_in
+                    {
+                        view.keystore.ui(ui, &inputs.ctx(), &mut view.outbox);
+                    }
                     show_report_sections(ui, &mut view.report, &mut view.outbox);
                 })
                 .inner

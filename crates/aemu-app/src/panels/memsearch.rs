@@ -568,6 +568,7 @@ impl SearchWindow {
             &ConsentFacts {
                 process: Some(self.process.clone()),
                 pid: Some(self.pid),
+                watch_use: false,
             },
         );
         let mut close = false;

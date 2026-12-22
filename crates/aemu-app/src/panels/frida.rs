@@ -559,6 +559,11 @@ impl FridaTab {
             RunUpdate::Inspect(InspectUpdate::Memory { hits, .. }) => {
                 r.events = u64::from(hits);
             }
+            // The app detail's Keystore section pulls the result (memory
+            // only); the run counts its entries and key uses.
+            RunUpdate::Inspect(InspectUpdate::Keystore { entries, uses, .. }) => {
+                r.events = u64::from(entries).saturating_add(u64::from(uses));
+            }
         }
         self.relist();
     }

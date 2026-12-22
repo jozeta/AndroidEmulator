@@ -58,6 +58,10 @@ pub trait InspectSource {
     fn dumps(&self, device: &str, run: RunId) -> (Vec<DumpRow>, DumpMeta);
     /// Memory search run `run`'s result (memory only), once it ended.
     fn memory_hits(&self, device: &str, run: RunId) -> Option<aemu_core::MemorySearch>;
+    /// Keystore run `run`'s result (memory only), once its listing came.
+    fn keystore(&self, _device: &str, _run: RunId) -> Option<aemu_core::KeystoreRead> {
+        None
+    }
 }
 
 impl InspectSource for aemu_core::InspectProbe {
@@ -84,6 +88,10 @@ impl InspectSource for aemu_core::InspectProbe {
 
     fn memory_hits(&self, device: &str, run: RunId) -> Option<aemu_core::MemorySearch> {
         aemu_core::InspectProbe::memory_hits(self, device, run)
+    }
+
+    fn keystore(&self, device: &str, run: RunId) -> Option<aemu_core::KeystoreRead> {
+        aemu_core::InspectProbe::keystore(self, device, run)
     }
 }
 

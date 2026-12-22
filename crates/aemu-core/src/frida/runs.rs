@@ -535,6 +535,7 @@ pub(super) fn reserve(
                 d.watch.remove_run(gone.view.run);
                 d.dumps.remove_run(gone.view.run);
                 d.memory.remove_run(gone.view.run);
+                d.keystore.remove_run(gone.view.run);
             }
             None => break,
         }
@@ -627,7 +628,7 @@ pub(super) fn check_package(package: &str) -> Result<(), UserError> {
 }
 
 /// Refuses a package that isn't installed on the device.
-async fn check_installed(t: &Target, package: &str) -> Result<(), UserError> {
+pub(super) async fn check_installed(t: &Target, package: &str) -> Result<(), UserError> {
     let paths = t
         .adb
         .apk_paths(&t.serial, package)
@@ -897,19 +898,29 @@ pub(super) async fn start_long(
 /// process of that name; the output is the device's, so it is read
 /// strictly).
 pub(super) async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result<u32, UserError> {
-    let not_running = || uerr("The app isn't running", run.not_running(), "");
+    running_pid(t, package, run)
+        .await?
+        .ok_or_else(|| uerr("The app isn't running", run.not_running(), ""))
+}
+
+/// [`app_pid`], with `None` when no process has the app's name.
+pub(super) async fn running_pid(
+    t: &Target,
+    package: &str,
+    run: AttachFor,
+) -> Result<Option<u32>, UserError> {
     let out = match t.adb.shell(&t.serial, &["pidof", package]).await {
         Ok(out) => out,
         // `pidof` exits with 1 when no process has the name.
         Err(aemu_adb::AdbError::Failed {
             code: Some(1),
             stderr,
-        }) if stderr.is_empty() => return Err(not_running()),
+        }) if stderr.is_empty() => return Ok(None),
         Err(e) => return Err(super::adb_failed("Couldn't check the app", e)),
     };
     let mut words = out.split_whitespace();
     let Some(first) = words.next() else {
-        return Err(not_running());
+        return Ok(None);
     };
     if words.next().is_some() {
         return Err(uerr(
@@ -919,7 +930,7 @@ pub(super) async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result
         ));
     }
     match first.parse::<u32>() {
-        Ok(pid) if pid > 0 && first.bytes().all(|b| b.is_ascii_digit()) => Ok(pid),
+        Ok(pid) if pid > 0 && first.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(pid)),
         _ => Err(uerr(
             "The app's process couldn't be found",
             run.unreadable(),
@@ -977,6 +988,47 @@ impl AttachFor {
     }
 }
 
+/// Why a short run can't spawn `package` now: another run of it is active
+/// (it is starting it, or would be ended by the spawn's restart).
+pub(super) fn spawn_refusal(core: &SharedCore, device: &str, package: &str) -> Option<UserError> {
+    let busy = core.frida.devices().get(device).is_some_and(|d| {
+        d.runs
+            .iter()
+            .any(|r| r.active() && r.view.package == package)
+    });
+    busy.then(|| {
+        uerr(
+            "Another Frida run of this app is starting",
+            "Wait for it, then try again.",
+            "",
+        )
+    })
+}
+
+/// Spawns `package` for the short run `kind` of `script` (the app isn't
+/// running): never beside another run of the app.
+pub(super) async fn spawn_short(
+    core: &SharedCore,
+    device: &str,
+    t: &Target,
+    package: String,
+    script: Packed,
+    kind: RunKind,
+) -> Result<RunId, UserError> {
+    if let Some(e) = spawn_refusal(core, device, &package) {
+        return Err(e);
+    }
+    let reserved = reserve(core, device, &package, kind, false)?;
+    emit_update(
+        core,
+        device,
+        reserved.0,
+        RunUpdate::State(RunState::Starting),
+    );
+    emit_view(core, device).await;
+    spawn_reserved(core, device, t, reserved, package, script).await
+}
+
 /// A run reserved (and announced) by [`reserve`]: its id, end receiver and
 /// device generation.
 type Reserved = (RunId, oneshot::Receiver<End>, u64);
@@ -984,7 +1036,7 @@ type Reserved = (RunId, oneshot::Receiver<End>, u64);
 /// After the reserve: waits for a replaced run of `package` to end, force-
 /// stops the app, then spawns it with `script`. A cancel or a failure ends
 /// the reserved run first.
-async fn spawn_reserved(
+pub(super) async fn spawn_reserved(
     core: &SharedCore,
     device: &str,
     t: &Target,

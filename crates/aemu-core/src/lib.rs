@@ -206,6 +206,10 @@ pub use frida::{
     output_clock, output_kind_word, output_line_text, output_matches, output_text,
 };
 pub use frida::{
+    CertSummary, KEYSTORE_LIMIT, KEYSTORE_WATCH_LIMIT, KeyEntry, KeyUse, KeystoreRead, MAX_ALIASES,
+    MAX_KEY_USES, UNKNOWN_ALIAS, keys_markdown,
+};
+pub use frida::{
     DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
     DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
     memory_dump_path, pullable_path,
@@ -958,6 +962,11 @@ impl InspectProbe {
     pub fn memory_hits(&self, device: &str, run: RunId) -> Option<MemorySearch> {
         frida::memory_hits(&self.0.upgrade()?, device, run)
     }
+
+    /// As [`CoreHandle::keystore`].
+    pub fn keystore(&self, device: &str, run: RunId) -> Option<KeystoreRead> {
+        frida::keystore(&self.0.upgrade()?, device, run)
+    }
 }
 
 impl std::fmt::Debug for InspectProbe {
@@ -1206,6 +1215,17 @@ impl CoreHandle {
     /// app's memory: never logged, saved or exported (§8.2).
     pub fn memory_hits(&self, device: &str, run: RunId) -> Option<MemorySearch> {
         frida::memory_hits(&self.core.upgrade()?, device, run)
+    }
+
+    /// Keystore run `run`'s result on device `device` (D11.2–D11.4): its
+    /// entries, a watch's key uses, what was left out ("Partial: …") and
+    /// notes. Memory only: an ended run keeps it until it leaves the run
+    /// list; `None` before its listing came, after that, once its window
+    /// closed, the device stopped, or the core is gone. Pull after
+    /// `RunUpdate::Inspect(InspectUpdate::Keystore)`. Never logged, saved,
+    /// exported or answered over MCP.
+    pub fn keystore(&self, device: &str, run: RunId) -> Option<KeystoreRead> {
+        frida::keystore(&self.core.upgrade()?, device, run)
     }
 
     /// DEX dump run `run`'s counts on device `device` (refused and lost

@@ -28,12 +28,16 @@ pub use inspect::{
     consent_text, default_class_prefix,
 };
 pub use inspect::{
+    CertSummary, KEYSTORE_LIMIT, KEYSTORE_WATCH_LIMIT, KeyEntry, KeyUse, KeystoreRead, MAX_ALIASES,
+    MAX_KEY_USES, UNKNOWN_ALIAS, keys_markdown,
+};
+pub use inspect::{
     DUMP_HOOKS, DUMP_OUTSIDE, DUMP_OVER_RUN, DUMP_STACK_FRAMES, DUMP_TOO_BIG, DumpMeta, DumpRow,
     DumpSource, DumpState, MAX_DUMP_BYTES_PER_RUN, MAX_DUMPS_PER_RUN, is_memory_dump_path,
     memory_dump_path, pullable_path,
 };
 pub(crate) use inspect::{
-    DUMP_HOST_PREFIX, class_listing, dump_meta, dumps, memory_hits, watch_calls,
+    DUMP_HOST_PREFIX, class_listing, dump_meta, dumps, keystore, memory_hits, watch_calls,
 };
 pub use inspect::{
     EXCERPT_AFTER, EXCERPT_BEFORE, MAX_REGEX_BYTES, MEM_HITS_MAX, MEM_LIMIT, MEM_RANGE_MAX,
@@ -214,6 +218,18 @@ pub enum FridaCommand {
         process: String,
         pattern: MemPattern,
     },
+    /// "Read keys" (D11.1), after the user's consent (`consent_text`, every
+    /// run): a short run in `package` (attached to its one running process,
+    /// or spawned when it isn't running) that lists its AndroidKeyStore
+    /// entries; with `watch_use` it stays alive and says which keys the app
+    /// uses (D11.3). The result is pulled with `CoreHandle::keystore` after
+    /// `RunUpdate::Inspect(InspectUpdate::Keystore)`; it is kept in memory
+    /// only. Research devices only.
+    ReadKeystore {
+        device: String,
+        package: String,
+        watch_use: bool,
+    },
     /// "Save as text…" of run `run`'s Output panel: its kept output lines
     /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
     /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
@@ -240,6 +256,7 @@ impl FridaCommand {
             | FridaCommand::Watch { device, .. }
             | FridaCommand::DexDump { device, .. }
             | FridaCommand::SearchMemory { device, .. }
+            | FridaCommand::ReadKeystore { device, .. }
             | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
@@ -348,6 +365,9 @@ struct DeviceFrida {
     /// Memory searches' hits (D9.4): memory only, gone with their run, the
     /// window, the device and quit (§8.2).
     memory: inspect::MemStore,
+    /// Keystore reads' results (D11.4): memory only, gone with their run,
+    /// the window, the device and quit (§10).
+    keystore: inspect::KeystoreStore,
 }
 
 impl Default for DeviceFrida {
@@ -364,6 +384,7 @@ impl Default for DeviceFrida {
             watch: inspect::WatchStore::default(),
             dumps: inspect::DumpStore::default(),
             memory: inspect::MemStore::default(),
+            keystore: inspect::KeystoreStore::default(),
         }
     }
 }
@@ -501,6 +522,13 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 process,
                 pattern,
             } => inspect::search_memory(&c, &device, pid, process, pattern)
+                .await
+                .map(|_| ()),
+            FridaCommand::ReadKeystore {
+                device,
+                package,
+                watch_use,
+            } => inspect::read_keystore(&c, &device, package, watch_use)
                 .await
                 .map(|_| ()),
             FridaCommand::SaveOutput {
@@ -1287,6 +1315,7 @@ fn forget_all(core: &SharedCore, device: &str, generation: u64) {
         d.watch = inspect::WatchStore::default();
         d.dumps = inspect::DumpStore::default();
         d.memory = inspect::MemStore::default();
+        d.keystore = inspect::KeystoreStore::default();
     }
 }
 

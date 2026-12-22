@@ -235,9 +235,6 @@ pub(crate) const JNI: JsAsset = js!("trace/jni.js");
 
 /// The inspection runs' event helpers (`ready`, `payload`, `done`).
 pub(crate) const INSPECT_RUNTIME: JsAsset = js!("inspect/runtime.js");
-/// The module of an inspection kind whose script isn't built yet: it says
-/// it is done at once.
-pub(crate) const INSPECT_PENDING: JsAsset = js!("inspect/pending.js");
 /// The class listing (M7 D8.1).
 pub(crate) const INSPECT_CLASSES: JsAsset = js!("inspect/classes.js");
 /// Watched calls (M7 D8.3–D8.5).
@@ -246,6 +243,8 @@ pub(crate) const INSPECT_WATCH: JsAsset = js!("inspect/watch.js");
 pub(crate) const INSPECT_DEXDUMP: JsAsset = js!("inspect/dexdump.js");
 /// The process memory search (M7 D9.2, D9.3).
 pub(crate) const INSPECT_MEMORY: JsAsset = js!("inspect/memory.js");
+/// The Android Keystore view (M7 D11.2, D11.3).
+pub(crate) const INSPECT_KEYSTORE: JsAsset = js!("inspect/keystore.js");
 
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {

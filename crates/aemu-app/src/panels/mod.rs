@@ -39,6 +39,7 @@ pub mod inspector;
 pub mod intercept;
 pub mod intruder;
 pub mod keys;
+pub mod keystore;
 pub mod launcher;
 pub mod lines;
 pub mod listnav;
@@ -1852,7 +1853,22 @@ impl Tools {
         {
             let ui = &mut body;
             match kind {
-                PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
+                PanelKind::Apps => {
+                    if self.apps.detail.is_some() {
+                        self.apps.keystore_in = keystore::KeystoreInputs {
+                            device: id.to_owned(),
+                            frida: self.frida.memory_availability(),
+                            runs: self
+                                .frida
+                                .view
+                                .as_ref()
+                                .map(|v| v.runs.clone())
+                                .unwrap_or_default(),
+                            now,
+                        };
+                    }
+                    self.apps.ui(ui, id, device, &busy, &mut self.pick, out);
+                }
                 PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
                 PanelKind::Traffic => self.traffic.ui(ui, id, device, &mut self.pick, out),
                 PanelKind::Frida => {

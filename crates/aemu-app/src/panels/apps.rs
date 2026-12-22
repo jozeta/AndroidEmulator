@@ -63,6 +63,9 @@ pub struct AppsView {
     pub backup_asked: Option<String>,
     /// The reports of APK files chosen on this computer, one window each.
     pub file_reports: Vec<ReportView>,
+    /// What the detail view's Keystore section needs (the panel sets it
+    /// each pass while a detail view is open).
+    pub keystore_in: super::keystore::KeystoreInputs,
     /// The highlight words the reports are marked with.
     hl: Option<Arc<Highlighter>>,
     /// The list's highlight matches, made again when it is refreshed.
@@ -301,6 +304,18 @@ impl AppsView {
     }
 
     /// Back to the list.
+    /// A keystore run's result changed: the open detail view takes it if
+    /// it is its app's run.
+    pub fn keystore_ready(
+        &mut self,
+        run: aemu_core::RunId,
+        result: Option<aemu_core::KeystoreRead>,
+    ) {
+        if let Some(d) = self.detail.as_mut() {
+            d.keystore.result_ready(run, result);
+        }
+    }
+
     pub fn close_detail(&mut self) {
         if let Some(old) = self.detail.take() {
             self.retire(old.report);
@@ -558,6 +573,7 @@ impl AppsView {
         let package = view.package.clone();
         view.report.shell_user = aemu_core::launches_as_shell_user(device);
         let changing = busy.is(&keys::app_setting(&package));
+        view.keystore_in = Some(std::mem::take(&mut self.keystore_in));
         let actions = app_detail::ui(ui, view, device, &backup, changing);
         out.append(&mut view.outbox);
         detail_commands(id, &package, &actions, out);

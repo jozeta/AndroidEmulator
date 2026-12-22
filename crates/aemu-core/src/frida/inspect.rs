@@ -23,6 +23,7 @@ use aemu_sdk::UserError;
 use serde_json::Value;
 
 mod dexdump;
+mod keystore;
 mod memory;
 mod watch;
 pub use dexdump::{
@@ -34,6 +35,11 @@ pub(crate) use dexdump::{
     DumpStore, HOST_DIR_PREFIX as DUMP_HOST_PREFIX, dexdump, dump_meta, dumps,
     run_ended as dump_run_ended, sweep_device as sweep_dumps,
 };
+pub use keystore::{
+    CertSummary, KEYSTORE_LIMIT, KEYSTORE_WATCH_LIMIT, KeyEntry, KeyUse, KeystoreRead, MAX_ALIASES,
+    MAX_KEY_USES, UNKNOWN_ALIAS, keys_markdown,
+};
+pub(crate) use keystore::{KeystoreStore, keystore, read_keystore};
 pub use memory::{
     EXCERPT_AFTER, EXCERPT_BEFORE, MAX_REGEX_BYTES, MEM_HITS_MAX, MEM_LIMIT, MEM_RANGE_MAX,
     MEM_TOTAL_MAX, MIN_PREFIX_BYTES, MemHit, MemPattern, MemorySearch, REGEX_SIZE_LIMIT,
@@ -107,6 +113,14 @@ pub enum InspectUpdate {
         /// The result says "Partial: …".
         partial: bool,
     },
+    /// A keystore read's listing is kept, or a watch's uses changed: pull
+    /// it with `CoreHandle::keystore`. Counts only.
+    Keystore {
+        entries: u32,
+        uses: u32,
+        /// The result says "Partial: …".
+        partial: bool,
+    },
 }
 
 impl std::fmt::Debug for InspectUpdate {
@@ -136,6 +150,16 @@ impl std::fmt::Debug for InspectUpdate {
             InspectUpdate::Memory { hits, partial } => f
                 .debug_struct("Memory")
                 .field("hits", hits)
+                .field("partial", partial)
+                .finish(),
+            InspectUpdate::Keystore {
+                entries,
+                uses,
+                partial,
+            } => f
+                .debug_struct("Keystore")
+                .field("entries", entries)
+                .field("uses", uses)
                 .field("partial", partial)
                 .finish(),
         }
@@ -790,6 +814,8 @@ pub struct ConsentFacts {
     /// The process's name (the package when `None`).
     pub process: Option<String>,
     pub pid: Option<u32>,
+    /// A keystore read also watches key use (D11.3).
+    pub watch_use: bool,
 }
 
 /// Longest package or process name in a consent, in chars.
@@ -836,10 +862,21 @@ pub fn consent_text(kind: &RunKind, package: &str, extra: &ConsentFacts) -> Stri
                  in memory only."
             )
         }
-        RunKind::Inspect(Inspect::Keystore) => format!(
-            "Read the Android Keystore entries of `{pkg}` as root? Key attributes are shown on \
-             screen and kept in memory only; key material is never read."
-        ),
+        RunKind::Inspect(Inspect::Keystore) => {
+            let watch = if extra.watch_use {
+                format!(
+                    " It then keeps watching which keys the app uses until you stop it or {} \
+                     min pass.",
+                    KEYSTORE_WATCH_LIMIT.as_secs() / 60
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "Read the Android Keystore entries of `{pkg}` as root? Key attributes are shown \
+                 on screen and kept in memory only; key material is never read.{watch}"
+            )
+        }
     }
 }
 
@@ -855,6 +892,8 @@ pub(super) enum Handler {
     DexDump(Box<dexdump::DumpCollector>),
     /// A memory search's hits (D9.3).
     Memory(Box<memory::MemCollector>),
+    /// A keystore read's entries and key uses (D11.2, D11.3).
+    Keystore(Box<keystore::KeystoreCollector>),
 }
 
 /// How a Watch, DEX dump or Inspect run's output is read: with its nonce,
@@ -913,6 +952,24 @@ impl InspectMode {
         }
     }
 
+    /// A keystore read with `nonce`, gathered by `collector`: a read ends
+    /// at [`KEYSTORE_LIMIT`], a watch of key use at
+    /// [`KEYSTORE_WATCH_LIMIT`].
+    pub(super) fn keystore(nonce: RunNonce, collector: keystore::KeystoreCollector) -> InspectMode {
+        let limit = if collector.watching() {
+            KEYSTORE_WATCH_LIMIT
+        } else {
+            KEYSTORE_LIMIT
+        };
+        InspectMode {
+            nonce,
+            kind: InspectKind::Keystore,
+            short: true,
+            limit: Some(limit),
+            handler: Handler::Keystore(Box::new(collector)),
+        }
+    }
+
     /// This mode with `handler`, if it is the handler of its kind (or
     /// none).
     fn with_handler(mut self, handler: Handler) -> Option<InspectMode> {
@@ -922,6 +979,7 @@ impl InspectMode {
             Handler::Watch(_) => self.kind == InspectKind::Watch,
             Handler::DexDump(_) => self.kind == InspectKind::DexDump,
             Handler::Memory(_) => self.kind == InspectKind::Memory,
+            Handler::Keystore(_) => self.kind == InspectKind::Keystore,
         };
         fits.then(|| {
             self.handler = handler;
@@ -979,6 +1037,10 @@ impl InspectMode {
                 m.payload(value);
                 None
             }
+            Handler::Keystore(k) => {
+                k.payload(value, now_ms());
+                None
+            }
             Handler::None => None,
         }
     }
@@ -990,6 +1052,7 @@ impl InspectMode {
             Handler::Watch(w) => w.lost(n),
             Handler::DexDump(d) => d.lost(n),
             Handler::Memory(m) => m.lost(n),
+            Handler::Keystore(k) => k.lost(n),
             Handler::None => {}
         }
     }
@@ -1006,6 +1069,10 @@ impl InspectMode {
         match &mut self.handler {
             Handler::Watch(w) => watch::store_batch(core, device, run, w.take()),
             Handler::DexDump(d) => dexdump::store_batch(core, device, run, d),
+            // A watch's listing and uses as they come (a read's at its end).
+            Handler::Keystore(k) => k
+                .take_update(std::time::Instant::now())
+                .and_then(|r| keystore::store_result(core, device, run, r)),
             Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
         }
     }
@@ -1016,7 +1083,7 @@ impl InspectMode {
         match &self.handler {
             Handler::Watch(w) => Some(w.calls()),
             Handler::DexDump(d) => Some(d.dumps()),
-            Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
+            Handler::Classes(_) | Handler::Memory(_) | Handler::Keystore(_) | Handler::None => None,
         }
     }
 
@@ -1027,7 +1094,11 @@ impl InspectMode {
                 let (package, dir) = d.device_folder();
                 Some((package.to_owned(), dir.to_owned()))
             }
-            Handler::Watch(_) | Handler::Classes(_) | Handler::Memory(_) | Handler::None => None,
+            Handler::Watch(_)
+            | Handler::Classes(_)
+            | Handler::Memory(_)
+            | Handler::Keystore(_)
+            | Handler::None => None,
         }
     }
 
@@ -1040,12 +1111,18 @@ impl InspectMode {
         run: RunId,
     ) -> Option<InspectUpdate> {
         match &mut self.handler {
-            Handler::Classes(_) | Handler::Memory(_) => {
+            Handler::Classes(_) | Handler::Memory(_) | Handler::Keystore(_) => {
                 match std::mem::replace(&mut self.handler, Handler::None) {
                     Handler::Classes(c) => store_listing(core, device, *c),
                     Handler::Memory(m) => {
                         memory::store_result(core, device, run, m.finish(memory::Ending::Done))
                     }
+                    Handler::Keystore(k) => keystore::store_result(
+                        core,
+                        device,
+                        run,
+                        k.snapshot(Some(&memory::Ending::Done)),
+                    ),
                     Handler::Watch(_) | Handler::DexDump(_) | Handler::None => None,
                 }
             }
@@ -1057,8 +1134,10 @@ impl InspectMode {
     /// The host's time limit ended the run: a memory search's result says
     /// so, whatever still arrives after.
     pub(super) fn on_timeout(&mut self) {
-        if let Handler::Memory(m) = &mut self.handler {
-            m.timed_out();
+        match &mut self.handler {
+            Handler::Memory(m) => m.timed_out(),
+            Handler::Keystore(k) => k.timed_out(),
+            _ => {}
         }
     }
 
@@ -1083,12 +1162,26 @@ impl InspectMode {
                 };
                 memory::store_result(core, device, run, m.finish(ending))
             }
+            Handler::Keystore(k) => {
+                let ending = if started {
+                    memory::Ending::Early
+                } else {
+                    memory::Ending::NotStarted(end)
+                };
+                keystore::store_result(core, device, run, k.snapshot(Some(&ending)))
+            }
             other => {
                 self.handler = other;
                 None
             }
         }
     }
+}
+
+/// Now, in Unix milliseconds.
+fn now_ms() -> i64 {
+    i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+        .unwrap_or(i64::MAX)
 }
 
 /// Starts a short `inspect` run in `package`'s running process (attach
@@ -1742,6 +1835,7 @@ mod tests {
                 &ConsentFacts {
                     process: Some("com.a:remote".into()),
                     pid: Some(4242),
+                    watch_use: false,
                 }
             ),
             "Search the memory of `com.a:remote` (pid 4242) as root? Hits are shown on screen \
@@ -1769,6 +1863,7 @@ mod tests {
             &ConsentFacts {
                 process: Some("x\n\u{202e}y".into()),
                 pid: None,
+                watch_use: false,
             },
         );
         assert!(!t.contains('\n') && !t.contains('\u{202e}'), "{t:?}");

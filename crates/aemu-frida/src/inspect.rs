@@ -14,7 +14,7 @@
 //!   `Debug` shows lengths only.
 
 use crate::bundle::{
-    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_DEXDUMP, INSPECT_MEMORY, INSPECT_PENDING,
+    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_DEXDUMP, INSPECT_KEYSTORE, INSPECT_MEMORY,
     INSPECT_RUNTIME, INSPECT_WATCH, JsAsset, pack_sources, part_assets, with_runtime,
 };
 use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
@@ -69,6 +69,19 @@ pub const EXCERPT_AFTER: usize = 192;
 /// The memory search's own script (`/inspect/memory.js`), for checks of
 /// its text (never of a packed bundle, pre-flight #26).
 pub const MEMORY_SCRIPT: JsAsset = INSPECT_MEMORY;
+/// Most Android Keystore aliases one read lists; the rest are counted
+/// (D11.2).
+pub const MAX_ALIASES: usize = 500;
+/// A keystore read's time limit: its script lists within 20 s and says
+/// `done`; the host ends the run here if it doesn't.
+pub const KEYSTORE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A keystore read that also watches key use (D11.3) stays alive on
+/// purpose, until it is stopped or this limit: the one Inspect slot of the
+/// app is never held for good.
+pub const KEYSTORE_WATCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// The keystore view's own script (`/inspect/keystore.js`), for checks of
+/// its text (never of a packed bundle, pre-flight #26).
+pub const KEYSTORE_SCRIPT: JsAsset = INSPECT_KEYSTORE;
 /// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
@@ -103,15 +116,14 @@ impl InspectKind {
         InspectKind::Keystore,
     ];
 
-    /// The kind's module. Each kind's own script comes with its feature;
-    /// until then it is the module that is done at once.
+    /// The kind's module.
     fn module(self) -> JsAsset {
         match self {
             InspectKind::Classes => INSPECT_CLASSES,
             InspectKind::Watch => INSPECT_WATCH,
             InspectKind::DexDump => INSPECT_DEXDUMP,
             InspectKind::Memory => INSPECT_MEMORY,
-            InspectKind::Keystore => INSPECT_PENDING,
+            InspectKind::Keystore => INSPECT_KEYSTORE,
         }
     }
 }
@@ -593,7 +605,7 @@ mod tests {
     fn inspect_scripts_never_log() {
         for (name, src) in [
             ("inspect/runtime.js", crate::bundle::INSPECT_RUNTIME.source),
-            ("inspect/pending.js", crate::bundle::INSPECT_PENDING.source),
+            ("inspect/keystore.js", KEYSTORE_SCRIPT.source),
             ("inspect/classes.js", crate::bundle::INSPECT_CLASSES.source),
             ("inspect/watch.js", crate::bundle::INSPECT_WATCH.source),
             ("inspect/dexdump.js", crate::bundle::INSPECT_DEXDUMP.source),
@@ -715,6 +727,105 @@ mod tests {
         assert_eq!(MEM_TOTAL_MAX, 4 << 30);
         assert_eq!(MEM_HITS_MAX, 1_000);
         assert_eq!((EXCERPT_BEFORE, EXCERPT_AFTER), (64, 192));
+    }
+
+    #[test]
+    fn keystore_script_never_reads_key_material() {
+        // Our asset's text (pre-flight #26), never the packed bundle.
+        let js = KEYSTORE_SCRIPT.source;
+        assert!(!js.contains("getEncoded") && !js.contains("getPrivateExponent"));
+        // No export of any kind, and KeyInfo only through the provider's
+        // own factories (D11.2).
+        for banned in ["getModulus", "getPrivateKeyInfo", "PKCS12", ".store("] {
+            assert!(!js.contains(banned), "{banned}");
+        }
+        assert!(js.contains("factory.getKeySpec(key, KeyInfo.class)"));
+        assert!(js.contains("'javax.crypto.SecretKeyFactory'"));
+        assert!(js.contains("'java.security.KeyFactory'"));
+        assert!(js.contains(".call(null, alg, 'AndroidKeyStore')"));
+        // Only framework objects are called.
+        assert!(js.contains("'java.lang.BootClassLoader'"));
+        assert!(js.contains("if (!boot(ks.getProvider()))"));
+        assert_eq!(KEYSTORE_SCRIPT.path, "/inspect/keystore.js");
+        let n = nonce();
+        assert!(
+            main_module(InspectKind::Keystore, &[]).contains("import run from './keystore.js';")
+        );
+        let bundle = inspect_bundle(InspectKind::Keystore, r#"{"watch":false}"#, &[], &n).unwrap();
+        assert!(bundle.contains("/inspect/keystore.js"));
+    }
+
+    #[test]
+    fn aliases_capped_at_500() {
+        assert_eq!(MAX_ALIASES, 500);
+        let js = KEYSTORE_SCRIPT.source;
+        assert!(js.contains(&format!("const MAX_ALIASES = {MAX_ALIASES};")));
+        // The rest are counted, never silently left out.
+        assert!(js.contains("summary.over += all.length - maxAliases;"));
+        // Every payload stays under adb's cut, paced under the event cap.
+        assert!(js.contains("const PAYLOAD_MAX = 3584;"));
+        assert!(js.contains("n += (json.charCodeAt(i) < 0x80) ? 1 : 6;"));
+        assert!(js.contains("const PER_TICK = 15;") && js.contains("const TICK_MS = 100;"));
+        // Limits per mode: a read ends on its own, a watch runs longer.
+        assert_eq!(KEYSTORE_LIMIT, std::time::Duration::from_secs(30));
+        assert_eq!(
+            KEYSTORE_WATCH_LIMIT,
+            std::time::Duration::from_secs(30 * 60)
+        );
+        assert!(js.contains("const LIST_MS = 20000;"));
+    }
+
+    #[test]
+    fn api_30_and_31_fields_conditional() {
+        let js = KEYSTORE_SCRIPT.source;
+        let auth = js.find("if (sdk >= 30) {").expect("the API 30 check");
+        assert!(
+            js.get(auth..)
+                .unwrap()
+                .starts_with("if (sdk >= 30) {\n    put('authType'")
+        );
+        let level = js.find("if (sdk >= 31) {").expect("the API 31 check");
+        let tail = js.get(level..).unwrap();
+        assert!(tail.starts_with("if (sdk >= 31) {\n    put('securityLevel'"));
+        assert!(tail.contains("} else {\n    put('insideSecureHardware'"));
+        // Each attribute API appears once, inside its check.
+        assert_eq!(js.matches("getUserAuthenticationType()").count(), 1);
+        assert_eq!(js.matches("getSecurityLevel()").count(), 1);
+        assert_eq!(js.matches("isInsideSecureHardware()").count(), 1);
+        assert!(js.contains("'android.os.Build$VERSION').SDK_INT.value"));
+        // A method newer releases added is called only where it exists.
+        assert!(js.contains("if (typeof info.isUnlockedDeviceRequired === 'function') {"));
+    }
+
+    #[test]
+    fn no_data_iv_or_output_sent() {
+        let js = KEYSTORE_SCRIPT.source;
+        // No doFinal or update is hooked or called, and of the hooked init
+        // calls only the opmode and the key are read.
+        for banned in [
+            "doFinal",
+            "update",
+            "getIV",
+            "getParameters",
+            "a[2]",
+            "args[1]",
+            ".sign(",
+            ".verify(",
+        ] {
+            assert!(!js.contains(banned), "{banned}");
+        }
+        assert!(js.contains("(self, a) => used(self, CIPHER_OPS[a[0]] || 'cipher', a[1])"));
+        assert!(js.contains("(self, a) => used(self, 'sign', a[0])"));
+        assert!(js.contains("(self, a) => used(self, 'verify', a[0])"));
+        assert!(js.contains("(self, a) => used(self, 'mac', a[0])"));
+        // A use names the alias or none.
+        assert!(js.contains(
+            "payload({ use: { op: op, tf: (typeof tf === 'string') ? tf : '', a: aliasOf(key) } });"
+        ));
+        // Our own listing never counts as the app's use.
+        assert!(js.contains("listing.has(Process.getCurrentThreadId())"));
+        // A watch keeps running: `done` only when not watching.
+        assert!(js.contains("if (!watching) {\n          done();"));
     }
 
     struct Rng(u64);

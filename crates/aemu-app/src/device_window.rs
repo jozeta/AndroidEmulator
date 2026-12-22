@@ -1061,6 +1061,10 @@ impl DeviceWindow {
                     update,
                     aemu_core::RunUpdate::Inspect(aemu_core::InspectUpdate::Memory { .. })
                 );
+                let keystore = matches!(
+                    update,
+                    aemu_core::RunUpdate::Inspect(aemu_core::InspectUpdate::Keystore { .. })
+                );
                 st.tools.frida.on_run(run, update);
                 if inspect && let Some(source) = st.tools.inspect.clone() {
                     st.tools.frida.pull_inspect(&self.id, &*source.0);
@@ -1068,6 +1072,12 @@ impl DeviceWindow {
                     if memory {
                         let result = source.0.memory_hits(&self.id, run);
                         st.tools.memsearch.result_ready(run, result);
+                    }
+                    // A keystore read's result goes to the app's detail
+                    // view (memory only).
+                    if keystore {
+                        let result = source.0.keystore(&self.id, run);
+                        st.tools.apps.keystore_ready(run, result);
                     }
                 }
             }

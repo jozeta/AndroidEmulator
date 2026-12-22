@@ -4,6 +4,18 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **See an app's Android Keystore entries (Research devices).** The app detail view has a
+  collapsed **Keystore** section. **Read keys** asks for consent on every run, then lists up to
+  500 entries: each key's type, algorithm, size, purposes, block modes, paddings, digests, user
+  authentication (with its validity and, on Android 11 and later, its types), security level (or
+  "inside secure hardware" before Android 12), origin, biometric invalidation, unlocked-device
+  requirement and validity dates, and each certificate's subject, issuer and expiry. Key material
+  is never read or exported. An app that isn't running is started for the read. With **Also
+  watch key use** the run stays on (at most 30 min, or until **Stop watching**) and lists each
+  encrypt, decrypt, sign, verify and MAC with an AndroidKeyStore key: the time, the operation, the
+  transformation and the alias (or "unknown alias"), never data, IVs or output. Anything left out
+  is said as "Partial: …", a read that couldn't attach says why, and one that runs past 30 s is
+  stopped. **Copy as Markdown** copies the entries. Results are kept in memory only.
 - **Search an app process's memory (Research devices).** The Processes tab's row menu has
   **Search memory…** for app processes (others say "Only app processes"). Search for text (UTF-8,
   and UTF-16LE unless unticked), hex bytes with `??`, or "Text, then regex" (a prefix of at least
