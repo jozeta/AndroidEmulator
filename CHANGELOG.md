@@ -4,6 +4,20 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Lab mode for CTF-style exercises.** The Workspace tab has a **Lab** section. **Load lab…**
+  copies a `.aemulab` pack into the workspace; it lists its challenges, each with a flag field
+  and **Check** ("Correct", "That's not the flag", or "Looks like a flag, but it's not this one"
+  with **Use as Highlight**, which adds the challenge's flag format to Highlights). The flag you
+  type is checked against the pack's salted hash and forgotten at once: it is never saved, logged
+  or kept in the field. Hints show one at a time, each after "Reveal hint 2 of 3?". A solved
+  challenge shows when (24-hour). The pack's apps show their links as selectable text with **Copy
+  link**; the app never opens them. Each challenge has its own notes, saved as you type.
+  **Write-up…** saves a Markdown write-up in challenge order after the same secret check as the
+  export preview. **New lab pack…** is the author form (title, apps, challenges, hints, flag
+  formats): it says that flags should be long and random, and Save hashes each flag with a fresh
+  salt so the pack holds no flag. A workspace export includes the lab and its progress; an
+  imported workspace says its progress is what the file says. The assessment report lists lab
+  progress after the items marked Not an issue, before your notes.
 - **Sweep an app's exported activities into a contact sheet.** App analysis has **Sweep N
   activities…** above the exported components (an installed app's report only; at most 200 at a
   time, so filter a larger list first; when it can't start, the reason is under it). After you

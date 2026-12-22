@@ -883,18 +883,13 @@ async fn run_ticketed(
             input,
         } => {
             let path = dest.clone();
-            let mut input = input;
             blocking(core, move |c| {
                 // The workspace is still there (it may have been deleted
                 // since the preview).
                 let wid = parse_id(&id)?;
                 c.workspaces.load(&wid)?;
-                // Its lab's progress (M7 D10.3) when the app sent none: the
-                // section comes last, so the preview's numbers still hold,
-                // and its secret-looking pieces stay out.
-                if input.lab.is_none() {
-                    input.lab = c.workspaces.lab(&wid)?.map(Box::new);
-                }
+                // Exactly the input the preview showed, its lab (M7 D10.3)
+                // included: nothing is added, so the ticked numbers hold.
                 let md = crate::assessment::assessment_report(&input, &include);
                 crate::proxy::write_replacing(&dest, |out| {
                     std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
@@ -1595,8 +1590,9 @@ mod tests {
         .unwrap();
         assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Failed(e))]
             if e.title == crate::lab::LAB_LOAD_FAILED));
-        // The report reads the lab when none is sent.
-        let input = ReportInput {
+        // The report holds exactly the input sent (M7 D10.3): no lab when
+        // the app sent none, and the app's lab before the notes.
+        let mut input = ReportInput {
             workspace: "Assessment".into(),
             range: None,
             saved: OffsetDateTime::now_utc(),
@@ -1610,22 +1606,30 @@ mod tests {
             lab: None,
         };
         let report = dir.path().join("report.md");
-        run(
-            &core,
-            WorkspaceCommand::Report {
-                id: wid,
-                dest: report.clone(),
-                include: vec![],
-                input: Box::new(input),
-            },
-        )
-        .await
-        .unwrap();
+        let write = |input: &ReportInput| WorkspaceCommand::Report {
+            id: wid.clone(),
+            dest: report.clone(),
+            include: vec![],
+            input: Box::new(input.clone()),
+        };
+        run(&core, write(&input)).await.unwrap();
         let md = std::fs::read_to_string(&report).unwrap();
-        assert!(
-            md.contains("## Lab") && md.contains("Solved 1 of 1"),
-            "{md}"
+        assert!(!md.contains("## Lab"), "{md}");
+        input.lab = core
+            .workspaces
+            .lab(&parse_id(&wid).unwrap())
+            .unwrap()
+            .map(Box::new);
+        input.notes = "my notes".into();
+        run(&core, write(&input)).await.unwrap();
+        let md = std::fs::read_to_string(&report).unwrap();
+        let (lab, notes, suppressed) = (
+            md.find("## Lab").expect("the lab"),
+            md.find("## Notes").unwrap(),
+            md.find("## Suppressed").unwrap(),
         );
+        assert!(suppressed < lab && lab < notes, "{md}");
+        assert!(md.contains("Solved 1 of 1"), "{md}");
     }
 
     /// M7 T22: Report writes the report of the input shown in the preview,

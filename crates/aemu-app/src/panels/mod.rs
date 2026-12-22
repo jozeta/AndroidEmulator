@@ -41,6 +41,7 @@ pub mod intercept;
 pub mod intruder;
 pub mod keys;
 pub mod keystore;
+pub mod lab;
 pub mod launcher;
 pub mod lines;
 pub mod listnav;
@@ -1699,6 +1700,17 @@ impl Tools {
                     self.pick = Some(Pick::WorkspaceTrafficFile { id });
                 }
                 workspace::TabRequest::AssessmentReport => self.assessment.want_report = true,
+                workspace::TabRequest::Lab(lab::LabRequest::Pick(pick)) => self.pick = Some(pick),
+                workspace::TabRequest::Lab(lab::LabRequest::UseAsHighlight(format)) => {
+                    let note = match aemu_core::with_flag_format(&self.highlights.words, &format) {
+                        Ok(words) => {
+                            out.push(Command::SetHighlights(words));
+                            lab::HIGHLIGHT_ADDED.to_owned()
+                        }
+                        Err(e) => lab::clean_block(&e, 300),
+                    };
+                    self.workspace.lab.set_note(note);
+                }
                 other @ (workspace::TabRequest::NewFromDevice
                 | workspace::TabRequest::OpenLibrary
                 | workspace::TabRequest::CloseWorkspace) => self.window_requests.push(other),
@@ -1711,6 +1723,12 @@ impl Tools {
     pub fn set_suppressions(&mut self, list: Option<Arc<Vec<aemu_core::Suppression>>>) -> bool {
         let ws = self.workspace.link.as_ref().map(|l| l.id.clone());
         self.assessment.set(ws.as_deref(), list)
+    }
+
+    /// The lab of the workspace open on the device (M7 F18), as the app
+    /// last heard it; whether the window must redraw.
+    pub fn set_lab(&mut self, view: Option<Arc<aemu_core::LabView>>) -> bool {
+        self.workspace.lab.set_view(view)
     }
 
     /// The device's redirect rows (M7 F21) for every view that shows them;
@@ -1744,7 +1762,7 @@ impl Tools {
 
     /// The assessment report of device `id` (M7 F10 D10.3): this window's
     /// findings and TLS rejections (the traffic shown), the App analysis
-    /// reports analysed here, the workspace's suppressions and notes as
+    /// reports analysed here, the workspace's suppressions, its lab and notes as
     /// edited. Times at this computer's offset. Nothing else: no command
     /// run and no script.
     pub fn report_input(&self, id: &str, kind: DeviceKind) -> Option<aemu_core::ReportInput> {
@@ -1778,9 +1796,9 @@ impl Tools {
             suppressions: self.assessment.cx.list.to_vec(),
             notes: self.workspace.notes.clone(),
             app_version: aemu_platform::app_version().to_owned(),
-            // The lab's progress comes from the core (it reads the workspace's
-            // lab.json when none is sent).
-            lab: None,
+            // The lab as this window shows it, so the preview numbers its
+            // secret-looking pieces as the report will (M7 D10.3).
+            lab: self.workspace.lab.view().map(|v| Box::new((**v).clone())),
         })
     }
 
@@ -2360,6 +2378,61 @@ mod tests {
             [TabRequest::NewFromDevice, TabRequest::CloseWorkspace]
         );
         assert!(t.take_window_requests().is_empty());
+    }
+
+    /// M7 F18: the lab section's pickers and "Use as Highlight" reach the
+    /// window, and the assessment report gets the lab the tab shows (so its
+    /// preview numbers the lab's pieces as the report will).
+    #[test]
+    fn lab_requests_and_report_input_carry_the_lab() {
+        use workspace::{TabRequest, WorkspaceLink};
+        const WS: &str = "0123456789abcdef";
+        let mut t = Tools::default();
+        t.workspace.set_link(Some(WorkspaceLink {
+            id: WS.into(),
+            name: "Lab".into(),
+        }));
+        let pick = Pick::OpenLabPack { id: WS.into() };
+        t.workspace
+            .push_request(TabRequest::Lab(lab::LabRequest::Pick(pick.clone())));
+        t.workspace
+            .push_request(TabRequest::Lab(lab::LabRequest::UseAsHighlight(
+                "FLAG\\{[^}]+\\}".into(),
+            )));
+        let mut out = vec![];
+        t.workspace_requests(&mut out);
+        assert_eq!(t.pick, Some(pick));
+        let [Command::SetHighlights(words)] = out.as_slice() else {
+            panic!("the word list: {out:?}");
+        };
+        assert!(
+            words
+                .iter()
+                .any(|w| w.regex && w.pattern == "FLAG\\{[^}]+\\}")
+        );
+        assert!(t.take_window_requests().is_empty());
+        // The report's input: no lab, then the lab shown.
+        assert!(
+            t.report_input("d", DeviceKind::Research)
+                .unwrap()
+                .lab
+                .is_none()
+        );
+        let draft = aemu_core::PackDraft {
+            title: "Lab".into(),
+            challenges: vec![aemu_core::DraftChallenge {
+                id: "c1".into(),
+                title: "First".into(),
+                ..aemu_core::DraftChallenge::default()
+            }],
+            flags: vec![zeroize::Zeroizing::new("FLAG{a1b2c3d4e5f6}".into())],
+            ..aemu_core::PackDraft::default()
+        };
+        let view = aemu_core::LabView::new(aemu_core::build_pack(draft).unwrap());
+        assert!(t.set_lab(Some(Arc::new(view.clone()))));
+        assert!(!t.set_lab(Some(Arc::new(view.clone()))), "no change");
+        let input = t.report_input("d", DeviceKind::Research).unwrap();
+        assert_eq!(input.lab.as_deref(), Some(&view));
     }
 
     #[test]

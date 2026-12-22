@@ -32,6 +32,9 @@ pub const OPEN: &str = "Open…";
 pub const LOADING: &str = "Reading the workspace…";
 pub const EXPORTING: &str = "Exporting…";
 pub const INCLUDE_NOTES: &str = "Include notes";
+/// Under Include notes: what the notes tick covers of a lab (M7 F18).
+pub const LAB_NOTES: &str = "Notes include your notes on lab challenges. A loaded lab and its \
+     progress are always exported; flags never are, only the pack's hashes.";
 pub const TRAFFIC_WARNING: &str = "Traffic, traces and captures are exported as recorded. They \
      can contain passwords, tokens, cookies and personal data.";
 pub const KEYS_NOTE: &str = "Private keys are never exported. The certificate is included so \
@@ -539,6 +542,7 @@ impl ExportDialog {
         }
         ui.add_space(6.0);
         ui.checkbox(&mut self.options.notes, INCLUDE_NOTES);
+        crate::panels::menu::small_note(ui, LAB_NOTES);
         if p.notes_bytes == 0 {
             muted(ui, "There are no notes.");
         }
@@ -1042,6 +1046,8 @@ mod tests {
              check its fingerprint."
         );
         assert!(has(&t, TRAFFIC_WARNING) && has(&t, KEYS_NOTE));
+        // What the notes tick covers of a lab (M7 F18), as text.
+        assert!(has(&t, LAB_NOTES), "{t:?}");
         assert!(has(
             &t,
             "The start snapshot isn't included: it is part of the device (clean, 2.0 GB)."

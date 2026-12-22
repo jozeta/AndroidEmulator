@@ -605,9 +605,10 @@ pub struct ReportInput {
     pub suppressions: Vec<Suppression>,
     pub notes: String,
     pub app_version: String,
-    /// The workspace's lab, when one is loaded (M7 F18): its progress is
-    /// the report's last section. The core fills it from the workspace
-    /// when the app sends none.
+    /// The workspace's lab, when one is loaded (M7 F18): its progress
+    /// follows the Suppressed section, before the notes (D10.3). The app
+    /// sends the lab its preview showed; the core never adds one, so the
+    /// ticked pieces' numbers hold.
     pub lab: Option<Box<crate::lab::LabView>>,
 }
 
@@ -986,6 +987,13 @@ fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize
             stamp(s.at.to_offset(offset))
         ));
     }
+    // The lab's progress with the Suppressed section, before the notes (M7
+    // D10.3). The app sends the lab its preview showed, so the numbers of
+    // the pieces after it are the report's too.
+    if let Some(lab) = &input.lab {
+        md.push_str("\n## Lab\n\n");
+        md.push_str(&crate::lab::report_section(lab, pieces));
+    }
     md.push_str("\n## Notes\n\n");
     let notes = crate::sanitize_text(input.notes.trim_end());
     if notes.trim().is_empty() {
@@ -994,12 +1002,6 @@ fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize
         let block = pieces.put(&notes, "Your notes", fenced);
         md.push_str(&block);
         md.push('\n');
-    }
-    // The lab's progress last (M7 D10.3), so the numbers of the pieces
-    // before it are the same with and without a lab.
-    if let Some(lab) = &input.lab {
-        md.push_str("\n## Lab\n\n");
-        md.push_str(&crate::lab::report_section(lab, pieces));
     }
     let suppressed = hidden.values().sum();
     (md, shown, suppressed)

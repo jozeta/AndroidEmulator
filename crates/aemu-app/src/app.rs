@@ -720,6 +720,16 @@ impl App {
             if window.set_suppressions(list) {
                 ctx.request_repaint_of(window.viewport());
             }
+            // And its lab (M7 F18).
+            let lab = self
+                .state
+                .links
+                .get(id)
+                .and_then(|l| self.state.labs.get(&l.id))
+                .cloned();
+            if window.set_lab(lab) {
+                ctx.request_repaint_of(window.viewport());
+            }
             // "New workspace from this device…" in its Workspace tab.
             if window.take_new_workspace_request() {
                 self.dialog = Some(Dialog::NewWorkspace(NewWorkspaceDraft::for_device(id)));

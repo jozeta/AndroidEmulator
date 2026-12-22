@@ -99,6 +99,9 @@ pub enum TabRequest {
     CloseWorkspace,
     /// "Assessment report…": the report dialog (M7 F10).
     AssessmentReport,
+    /// What the lab section asked (M7 F18): a file picker or a Highlights
+    /// word.
+    Lab(super::lab::LabRequest),
 }
 
 /// Saves the notes [`NOTES_SAVE_DELAY`] after the last edit, and at once on
@@ -216,6 +219,8 @@ pub struct WorkspaceTab {
     pub saver: NotesSaver,
     /// The part (`t-…` or `c-…`) whose Remove waits for a confirmation.
     pub confirm_remove: Option<String>,
+    /// The lab section (M7 F18).
+    pub lab: super::lab::LabPanel,
     requests: Vec<TabRequest>,
 }
 
@@ -230,7 +235,9 @@ impl WorkspaceTab {
             return;
         }
         self.saver.flush();
-        let outbox = self.saver.take_commands();
+        let mut outbox = self.saver.take_commands();
+        outbox.extend(self.lab.flush_notes());
+        let author = self.lab.author.take();
         *self = WorkspaceTab {
             device: std::mem::take(&mut self.device),
             frida_block: self.frida_block.take(),
@@ -238,7 +245,19 @@ impl WorkspaceTab {
             link,
             ..WorkspaceTab::default()
         };
+        self.lab
+            .set_workspace(self.link.as_ref().map(|l| l.id.as_str()));
+        self.lab.author = author;
         self.saver.outbox = outbox;
+    }
+
+    /// Every waiting notes change, the workspace's and the lab's, as
+    /// commands now (the window closes, the app quits).
+    pub fn flush_notes(&mut self) -> Vec<Command> {
+        self.saver.flush();
+        let mut out = self.saver.take_commands();
+        out.extend(self.lab.flush_notes());
+        out
     }
 
     /// Takes a core event: the workspace's details, a Save's outcome, the
@@ -277,6 +296,8 @@ impl WorkspaceTab {
                 self.notes_cut = true;
             }
             Event::Workspaces(_) => self.want_details = self.link.is_some(),
+            // A lab answer (the lab itself comes through `set_lab`).
+            Event::Lab { id, update } => self.lab.on_update(id, update),
             _ => {}
         }
     }
@@ -294,7 +315,11 @@ impl WorkspaceTab {
         }
         let due = self.saver.update(&self.notes, now);
         out.extend(self.saver.take_commands());
-        due
+        let lab_due = self.lab.poll(now, out);
+        match (due, lab_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Asks as a click in the tab would.
@@ -618,6 +643,11 @@ pub fn show_workspace_tab(ui: &mut Ui, tab: &mut WorkspaceTab, out: &mut Vec<Com
                 });
                 return;
             };
+            let imported = matches!(details.manifest.origin, WorkspaceOrigin::Imported { .. });
+            let device = tab.device.clone();
+            super::lab::show_lab(ui, &mut tab.lab, &device, imported, out);
+            tab.requests
+                .extend(tab.lab.take_requests().into_iter().map(TabRequest::Lab));
             traffic_section(ui, tab, &details, now_unix, out);
             captures_section(ui, tab, &details, now_unix, out);
             frida_section(ui, tab, &details, out);
@@ -1345,6 +1375,40 @@ pub mod tests {
         let mut out = vec![];
         click(&ctx, label, |ui| show_workspace_tab(ui, tab, &mut out));
         out
+    }
+
+    /// M7 F18: the tab has the lab section; its Load lab… asks for a pack
+    /// of this workspace, its answers reach it, and another workspace sends
+    /// the lab notes still waiting first.
+    #[test]
+    fn lab_section_loads_answers_and_flushes_notes() {
+        use super::super::lab::{LOAD_LAB, LabRequest, NEW_PACK, NO_LAB};
+        let mut tab = open_tab();
+        let (t, _) = draw(&mut tab);
+        assert!(t.iter().any(|s| s == NO_LAB), "{t:?}");
+        assert!(t.iter().any(|s| s == NEW_PACK), "{t:?}");
+        clicked(&mut tab, LOAD_LAB);
+        assert_eq!(
+            tab.take_requests(),
+            [TabRequest::Lab(LabRequest::Pick(
+                crate::pickers::Pick::OpenLabPack { id: ID.into() }
+            ))]
+        );
+        // A notes edit still waiting goes out when another workspace opens.
+        tab.lab.edit_notes("c1", "draft");
+        tab.set_link(Some(WorkspaceLink {
+            id: "fedcba9876543210".into(),
+            name: "Other".into(),
+        }));
+        let mut out = vec![];
+        tab.poll(Instant::now(), &mut out);
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::SetLabNotes { id, .. }) if id == ID
+            )),
+            "{out:?}"
+        );
     }
 
     #[test]

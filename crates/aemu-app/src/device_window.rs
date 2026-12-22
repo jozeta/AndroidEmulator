@@ -958,9 +958,13 @@ impl DeviceWindow {
     /// The notes' waiting change, as a command to send now (the window
     /// goes away, the app quits).
     pub fn flush_notes(&self) -> Vec<Command> {
-        let mut st = lock(&self.state);
-        st.tools.workspace.saver.flush();
-        st.tools.workspace.saver.take_commands()
+        lock(&self.state).tools.workspace.flush_notes()
+    }
+
+    /// The lab of the workspace open on the device (M7 F18); true if the
+    /// window must redraw.
+    pub fn set_lab(&self, view: Option<std::sync::Arc<aemu_core::LabView>>) -> bool {
+        lock(&self.state).tools.set_lab(view)
     }
 
     /// Reads the Frida traces from `source` (the core's trace store).
@@ -1501,6 +1505,9 @@ impl DeviceWindow {
                         .apps
                         .open_file_report(&id, path, &mut out);
                 }
+                if paths.is_empty() {
+                    lock(&state).tools.workspace.lab.pick_cancelled(&pick);
+                }
                 if pick.is_traffic() {
                     lock(&state)
                         .tools
@@ -1596,8 +1603,10 @@ fn flush_ui(st: &mut WindowState) {
 
 fn close_window(ctx: &Context, st: &mut WindowState) {
     flush_ui(st);
-    // The notes' waiting change is sent at the end of this pass.
+    // The notes' waiting changes (the lab's too) are sent at the end of
+    // this pass.
     st.tools.workspace.saver.flush();
+    st.tools.workspace.lab.flush_pending();
     st.closed = true;
     ctx.request_repaint_of(ViewportId::ROOT);
 }

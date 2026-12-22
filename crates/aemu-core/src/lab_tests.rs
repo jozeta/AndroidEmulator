@@ -739,6 +739,27 @@ fn assessment_report_includes_lab_progress() {
     assert_eq!(p.secret_looking.len(), 1);
     assert!(!crate::assessment_report(&secret, &[]).contains(AWS));
     assert!(crate::assessment_report(&secret, &[p.secret_looking[0].0]).contains(AWS));
+    // D10.3's order: the lab follows Suppressed and comes before the notes,
+    // and a ticked number names the same piece in the preview and the report.
+    let md = crate::assessment_report(&input, &[]);
+    let (suppressed, lab, notes) = (
+        md.find("## Suppressed").unwrap(),
+        md.find("## Lab").unwrap(),
+        md.find("## Notes").unwrap(),
+    );
+    assert!(suppressed < lab && lab < notes, "{md}");
+    let other = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB"; // secret-scan:allow (a fake token)
+    secret.notes = format!("token {other}");
+    let p = crate::report_preview(&secret);
+    assert_eq!(p.secret_looking.len(), 2);
+    let notes_piece = p
+        .labels
+        .iter()
+        .position(|l| l == "Your notes")
+        .map(|i| p.secret_looking[i].0)
+        .unwrap();
+    let md = crate::assessment_report(&secret, &[notes_piece]);
+    assert!(md.contains(other) && !md.contains(AWS), "{md}");
 }
 
 /// Seeded random bytes, mutations and truncations of a pack and of a

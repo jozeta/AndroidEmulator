@@ -104,6 +104,15 @@ pub enum Pick {
     /// route…"). The app reads it at once (`open_route`: capped, a plain
     /// file only) and hands the tracks to the tab; nothing is sent.
     OpenRoute,
+    /// "Load lab…": a `.aemulab` pack for workspace `id` (M7 F18); the core
+    /// checks it (a plain file of at most 1 MiB, no plain flag).
+    OpenLabPack { id: String },
+    /// Where workspace `id`'s write-up goes, with the ticked secret-looking
+    /// pieces `include` (M7 D18.5).
+    SaveWriteUp { id: String, include: Vec<usize> },
+    /// Where the author tool's pack goes (M7 D18.4): the core hashes the
+    /// flags with a fresh salt and wipes them.
+    SaveLabPack { draft: crate::panels::lab::DraftBox },
 }
 
 impl Pick {
@@ -213,6 +222,23 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Save assessment report")
             .add_filter("Markdown", &["md"])
             .set_file_name("assessment-report.md")
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::OpenLabPack { .. } => dialog
+            .set_title("Load lab")
+            .add_filter("Lab pack", &[aemu_core::LAB_EXT])
+            .pick_file()
+            .map(|p| vec![p]),
+        Pick::SaveWriteUp { .. } => dialog
+            .set_title("Save write-up")
+            .add_filter("Markdown", &["md"])
+            .set_file_name("write-up.md")
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::SaveLabPack { .. } => dialog
+            .set_title("Save lab pack")
+            .add_filter("Lab pack", &[aemu_core::LAB_EXT])
+            .set_file_name("lab.aemulab")
             .save_file()
             .map(|p| vec![p]),
         Pick::SaveFridaOutput { .. } => dialog
@@ -444,6 +470,39 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                     dest,
                     include: include.clone(),
                     input: input.clone(),
+                })
+            })
+            .collect(),
+        // M7 F18: the core checks the pack, writes the write-up and the
+        // pack; each answers with `Event::Lab`.
+        Pick::OpenLabPack { id } => paths
+            .into_iter()
+            .take(1)
+            .map(|path| {
+                Command::Workspace(WorkspaceCommand::LoadLab {
+                    id: id.clone(),
+                    path,
+                })
+            })
+            .collect(),
+        Pick::SaveWriteUp { id, include } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Workspace(WorkspaceCommand::WriteUp {
+                    id: id.clone(),
+                    dest,
+                    include: include.clone(),
+                })
+            })
+            .collect(),
+        Pick::SaveLabPack { draft } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Workspace(WorkspaceCommand::SavePack {
+                    draft: draft.0.clone(),
+                    dest,
                 })
             })
             .collect(),
