@@ -19,6 +19,7 @@ use aemu_sdk::UserError;
 use time::OffsetDateTime;
 
 use crate::Event;
+use crate::assessment::SuppressKey;
 use crate::state::{Core, SharedCore, uerr};
 
 pub use bundle::{ExportOptions, ExportPreview};
@@ -174,6 +175,20 @@ pub enum WorkspaceCommand {
         id: String,
         device: String,
     },
+    /// Record "Not an issue" for `key` in workspace `id` with the user's
+    /// `reason` (1 to 500 characters), or change its reason (M7 F10;
+    /// answered with `Event::Suppressions`).
+    Suppress {
+        id: String,
+        key: SuppressKey,
+        reason: String,
+    },
+    /// Remove the suppression of `key` (answered with
+    /// `Event::Suppressions`).
+    Unsuppress {
+        id: String,
+        key: SuppressKey,
+    },
 }
 
 /// What the Workspace tab shows of one workspace
@@ -323,6 +338,17 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("UpdateScripts")
                 .field("id", &len(id))
                 .field("device", &len(device))
+                .finish(),
+            WorkspaceCommand::Suppress { id, key, reason } => f
+                .debug_struct("Suppress")
+                .field("id", &len(id))
+                .field("key", key)
+                .field("reason", &len(reason))
+                .finish(),
+            WorkspaceCommand::Unsuppress { id, key } => f
+                .debug_struct("Unsuppress")
+                .field("id", &len(id))
+                .field("key", key)
                 .finish(),
         }
     }
@@ -604,9 +630,38 @@ async fn run_ticketed(
             .await
             .map_err(|e| werr("Couldn't read the workspace", &e))?;
             core.emit(Event::WorkspaceDetails {
-                id,
+                id: id.clone(),
                 details: Box::new(details),
             });
+            // The suppressions too (a damaged file is said, not hidden).
+            let list = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.suppressions(&parse_id(&id)?)
+            })
+            .await
+            .map_err(|e| werr("Couldn't read the workspace's suppressions", &e))?;
+            core.emit(Event::Suppressions { id, list });
+            return Ok(());
+        }
+        WorkspaceCommand::Suppress { id, key, reason } => {
+            let list = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.suppress(&parse_id(&id)?, key, &reason)
+            })
+            .await
+            .map_err(|e| werr("Couldn't record this", &e))?;
+            core.emit(Event::Suppressions { id, list });
+            // Only `updated` changed: the list is refreshed when next sent.
+            return Ok(());
+        }
+        WorkspaceCommand::Unsuppress { id, key } => {
+            let list = blocking(core, {
+                let id = id.clone();
+                move |c| c.workspaces.unsuppress(&parse_id(&id)?, &key)
+            })
+            .await
+            .map_err(|e| werr("Couldn't remove the suppression", &e))?;
+            core.emit(Event::Suppressions { id, list });
             return Ok(());
         }
         WorkspaceCommand::UpdateScripts { id, device } => {
@@ -945,6 +1000,72 @@ mod tests {
         let init = new_workspace_from(&settings, &[], None, None, false, None).unwrap();
         let m = core.workspaces.create("Assessment", init).unwrap();
         (dir, core, m.id, events)
+    }
+
+    /// M7 T21: Suppress and Unsuppress answer with the list; Details sends
+    /// it too; a refused reason is an error and changes nothing.
+    #[tokio::test]
+    async fn suppress_commands_answer_with_the_list() {
+        use crate::assessment::{REASON_EMPTY, SuppressKey};
+        let (_dir, core, id, events) = fx();
+        let key = SuppressKey::reject("com.a", "h.example", &crate::RejectReason::Unknown);
+        let suppressions = |events: &std::sync::mpsc::Receiver<Event>| {
+            events
+                .try_iter()
+                .filter_map(|e| match e {
+                    Event::Suppressions { id, list } => Some((id, list)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        run(
+            &core,
+            WorkspaceCommand::Suppress {
+                id: id.to_string(),
+                key: key.clone(),
+                reason: "lab proxy".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let got = suppressions(&events);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, id.to_string());
+        assert_eq!(got[0].1.len(), 1);
+        assert_eq!(got[0].1[0].reason, "lab proxy");
+        let err = run(
+            &core,
+            WorkspaceCommand::Suppress {
+                id: id.to_string(),
+                key: key.clone(),
+                reason: " ".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:?}").contains(REASON_EMPTY), "{err:?}");
+        assert_eq!(core.workspaces.suppressions(&id).unwrap().len(), 1);
+        run(&core, WorkspaceCommand::Details(id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(suppressions(&events)[0].1.len(), 1);
+        run(
+            &core,
+            WorkspaceCommand::Unsuppress {
+                id: id.to_string(),
+                key: key.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(suppressions(&events)[0].1.is_empty());
+        // Debug shows no reason text.
+        let cmd = WorkspaceCommand::Suppress {
+            id: id.to_string(),
+            key,
+            reason: "password=hunter2".into(),
+        };
+        assert!(!format!("{cmd:?}").contains("hunter2"));
     }
 
     #[tokio::test]

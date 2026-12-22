@@ -87,9 +87,9 @@ pub use manifest::{
     AppFlags, Component, ComponentKind, DataSpec, DefinedPermission, Exported, IntentFilterInfo,
     MAX_ACTIONS, MAX_COMPONENTS, MAX_DEFINED_PERMISSIONS, MAX_FILTER_CATEGORIES, MAX_FILTER_DATA,
     MAX_FILTERS_KEPT, MAX_INTENT_FILTERS, MAX_LINK_EXAMPLES, MAX_NOTES, MAX_PATH_PERMISSIONS,
-    MAX_USES_PERMISSIONS, Manifest, NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_NSC_INCOMPLETE,
-    NOTE_ORDER, PathKind, PathPermission, PathSpec, Protection, ProtectionBase, UsesPermission,
-    link_examples, manifest_from_xml,
+    MAX_USES_PERMISSIONS, Manifest, NOTE_CAPPED, NOTE_CONFIG, NOTE_CONFIG_LOWER, NOTE_FLAG,
+    NOTE_NO_ID, NOTE_NSC_INCOMPLETE, NOTE_ORDER, PathKind, PathPermission, PathSpec, Protection,
+    ProtectionBase, UsesPermission, link_examples, manifest_from_xml,
 };
 pub use native::{MAX_NATIVE_MODEL_BYTES, NativeLib, native_libs};
 pub use nsc::{
@@ -101,7 +101,7 @@ pub use permissions::{
     platform_protection,
 };
 pub use report::{
-    AppReport, EffectiveDomain, EffectiveNsc, EffectiveRules, ExportedComponent,
+    ALL_NOTES, AppReport, EffectiveDomain, EffectiveNsc, EffectiveRules, ExportedComponent,
     MAX_EFFECTIVE_DOMAINS, MAX_MANIFEST_TEXT, MAX_NSC_CANDIDATES, MAX_SPLITS, NOTE_BACKUP,
     NOTE_BOTH_OPEN, NOTE_CLEARTEXT, NOTE_CLEARTEXT_SOME, NOTE_DEBUGGABLE, NOTE_INCOMPLETE,
     NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE, NOTE_READS_OPEN, NOTE_SPLIT_RESOURCES,

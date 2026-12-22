@@ -10,6 +10,7 @@ use super::model::*;
 use super::parts::{CAPTURE_EXT, CAPTURES_DIR, TRAFFIC_DIR, TRAFFIC_EXT, size_text, turn};
 use super::store::*;
 use crate::Rule;
+use crate::assessment::ASSESSMENT_FILE;
 use crate::secrets::rule_ids_in;
 
 /// What an export would hold, for the export dialog.
@@ -154,7 +155,9 @@ pub fn export_preview(
 /// Intercept pause condition, that look like they hold secrets unless
 /// `opts.secret_rules`), `notes.md` (with `opts.notes`), `identity.pem`
 /// (the workspace's public certificate; the certificate store and the key
-/// store are never opened), then the chosen traffic parts (stored
+/// store are never opened), `assessment.json` (the suppressions, without
+/// those that look like they hold secrets unless `opts.secret_rules`; no
+/// entry when none is left), then the chosen traffic parts (stored
 /// unchanged) and captures (deflated). `progress(done, total)` is called
 /// every 64 MiB and at the end.
 ///
@@ -203,6 +206,8 @@ struct Snapshot {
     scripts: Vec<u8>,
     notes: Option<Vec<u8>>,
     pem: Option<Vec<u8>>,
+    /// `assessment.json`, when it holds a suppression to export.
+    assessment: Option<Vec<u8>>,
     parts: Vec<OpenPart>,
 }
 
@@ -253,6 +258,23 @@ fn snapshot(
         true => Some(store.notes(id)?.into_bytes()),
         false => None,
     };
+    // Suppressions (M7 F10): those that look like they hold a secret only
+    // when secret-looking items are included, as rules are.
+    let mut kept = read_assessment(&folder)?;
+    if !opts.secret_rules {
+        kept.suppressions.retain(|s| !s.looks_secret());
+    }
+    let assessment = match kept.suppressions.is_empty() {
+        true => None,
+        false => Some(kept.to_json()?),
+    };
+    if let Some(bytes) = &assessment
+        && bytes.len() as u64 > caps.assessment
+    {
+        return Err(WorkspaceError::Refused(
+            "The suppressions are larger than an import accepts".into(),
+        ));
+    }
     let pem = read_capped(&folder.join(IDENTITY_FILE), MAX_PEM_BYTES, "certificate")?;
     if let Some(pem) = &pem {
         // Only ever a public certificate.
@@ -277,6 +299,7 @@ fn snapshot(
         .into_iter()
         .chain(notes.as_ref())
         .chain(pem.as_ref())
+        .chain(assessment.as_ref())
         .map(|b| b.len() as u64)
         .fold(0u64, u64::saturating_add);
     let mut parts = Vec::new();
@@ -311,6 +334,7 @@ fn snapshot(
         scripts,
         notes,
         pem,
+        assessment,
         parts,
     })
 }
@@ -421,6 +445,7 @@ fn export_with(
         (SCRIPTS_FILE, Some(&snap.scripts)),
         (NOTES_FILE, snap.notes.as_ref()),
         (IDENTITY_FILE, snap.pem.as_ref()),
+        (ASSESSMENT_FILE, snap.assessment.as_ref()),
     ];
     let total = small
         .iter()

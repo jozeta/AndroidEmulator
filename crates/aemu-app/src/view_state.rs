@@ -199,6 +199,9 @@ pub struct ViewState {
     /// The backups of edited files: total bytes and count, once Settings
     /// asked (`None` while it waits).
     pub file_backups: Option<(u64, u64)>,
+    /// Each workspace's suppressions as last sent (M7 F10), by workspace
+    /// id; shown by the Findings, App analysis and TLS rejection views.
+    pub suppressions: BTreeMap<String, Vec<aemu_core::Suppression>>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -278,6 +281,7 @@ impl ViewState {
             settings: None,
             restart_required: false,
             file_backups: None,
+            suppressions: BTreeMap::new(),
             view: None,
             refresh: Refresh::Loading,
             devices: vec![],
@@ -780,6 +784,10 @@ impl ViewState {
             }
             // The Settings backups row.
             Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
+            // Kept per workspace until the views show them (M7 T22).
+            Event::Suppressions { id, list } => {
+                self.suppressions.insert(id, list);
+            }
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
             }
@@ -1530,6 +1538,28 @@ mod tests {
         assert!(s.messages.is_empty());
         let report = s.import_report.as_ref().expect("the report dialog");
         assert_eq!(report.report.id, "0123456789abcdef");
+    }
+
+    #[test]
+    fn suppressions_are_kept_per_workspace() {
+        let mut s = ViewState::new();
+        let mut a = aemu_core::Assessment::default();
+        a.suppress(
+            aemu_core::SuppressKey::note("com.a", "n"),
+            "fine",
+            aemu_core::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        s.apply(Event::Suppressions {
+            id: "0123456789abcdef".into(),
+            list: a.suppressions.clone(),
+        });
+        assert_eq!(s.suppressions["0123456789abcdef"], a.suppressions);
+        s.apply(Event::Suppressions {
+            id: "0123456789abcdef".into(),
+            list: vec![],
+        });
+        assert!(s.suppressions["0123456789abcdef"].is_empty());
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 mod analysis;
 mod apkscan;
+mod assessment;
 mod backup_format;
 mod capture;
 mod capture_record;
@@ -39,6 +40,7 @@ mod intruder;
 mod launcher;
 mod logevents;
 mod logquery;
+mod masvs;
 mod media;
 mod netcond;
 mod proxy;
@@ -157,6 +159,12 @@ pub use aemu_sdk::{
     frida_package_path,
 };
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
+pub use assessment::{
+    ASSESSMENT_FILE, ASSESSMENT_VERSION, Assessment, MAX_ASSESSMENT_BYTES, MAX_KEY_TEXT,
+    MAX_REASON_CHARS, MAX_SUPPRESSIONS, NO_WORKSPACE, REASON_EMPTY, REASON_TOO_LONG, SuppressKey,
+    Suppression, TOO_MANY_SUPPRESSIONS, check_reason, reject_reason_id, suppress_disabled_reason,
+    with_suppressions,
+};
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use capture_record::PcapRecording;
@@ -270,6 +278,7 @@ pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
+pub use masvs::{MASTG_CHECKED, Masvs, MasvsRow, MasvsSource, mastg_id, masvs_for};
 pub use netcond::{
     MAX_MARKERS, MAX_NET_REPLY, Marker, MarkerKind, NOTE_WIFI, NetCommand, NetReply, doze_argv,
     get_inactive_argv, marker_for, parse_inactive, standby_argv,
@@ -811,6 +820,12 @@ pub enum Event {
     WorkspaceDetails {
         id: String,
         details: Box<WorkspaceDetails>,
+    },
+    /// Workspace `id`'s suppressions (M7 F10), in the order recorded:
+    /// after `WorkspaceCommand::Suppress`, `Unsuppress` and `Details`.
+    Suppressions {
+        id: String,
+        list: Vec<Suppression>,
     },
     /// What device `device` has that its workspace doesn't hold yet (after
     /// `FlowsChanged`, at most once a second per device, and after a Save).

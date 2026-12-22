@@ -54,6 +54,32 @@ pub const NOTE_READS_OPEN: &str = "Reads not protected";
 pub const NOTE_WRITES_OPEN: &str = "Writes not protected";
 pub const NOTE_BOTH_OPEN: &str = "Reads and writes not protected";
 
+/// Every fixed note text of the report and the manifest model (M7 T21: the
+/// MASVS table needs a row for each; a test scans both files for
+/// `pub const NOTE_`).
+pub const ALL_NOTES: [&str; 20] = [
+    NOTE_DEBUGGABLE,
+    NOTE_BACKUP,
+    NOTE_CLEARTEXT,
+    NOTE_CLEARTEXT_SOME,
+    NOTE_USER_TRUST,
+    NOTE_UNKNOWN_PERMISSION,
+    NOTE_NSC_UNREADABLE,
+    NOTE_NSC_DIFFERS,
+    NOTE_INCOMPLETE,
+    NOTE_READS_OPEN,
+    NOTE_WRITES_OPEN,
+    NOTE_BOTH_OPEN,
+    NOTE_SPLIT_RESOURCES,
+    crate::manifest::NOTE_FLAG,
+    crate::manifest::NOTE_CONFIG,
+    crate::manifest::NOTE_ORDER,
+    crate::manifest::NOTE_NO_ID,
+    crate::manifest::NOTE_CONFIG_LOWER,
+    crate::manifest::NOTE_CAPPED,
+    NOTE_NSC_INCOMPLETE,
+];
+
 /// Most notes on single exported components; the rest are counted.
 const MAX_COMPONENT_NOTES: usize = 40;
 /// Most pin expiration dates noted.
@@ -890,6 +916,38 @@ mod tests {
     use crate::testxml::{TestEl, TestVal, axml, s};
 
     const TODAY: Date = (2026, 12, 17);
+
+    /// M7 T21: every `pub const NOTE_` of this file and `manifest.rs` is in
+    /// `ALL_NOTES` (a source scan, so a new note can't miss the MASVS table).
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn all_notes_lists_every_note_constant() {
+        let me = include_str!("report.rs");
+        let start = me.find("pub const ALL_NOTES").expect("ALL_NOTES defined");
+        let end = start + me[start..].find("];").expect("end of ALL_NOTES");
+        let block = &me[start..end];
+        let mut names = Vec::new();
+        for src in [me, include_str!("manifest.rs")] {
+            for line in src.lines() {
+                if let Some(rest) = line.trim_start().strip_prefix("pub const NOTE_") {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                        .collect();
+                    names.push(format!("NOTE_{name}"));
+                }
+            }
+        }
+        assert_eq!(names.len(), ALL_NOTES.len(), "{names:?}");
+        for n in &names {
+            assert!(
+                block.contains(&format!("{n},")),
+                "{n} missing from ALL_NOTES"
+            );
+        }
+        let unique: HashSet<&str> = ALL_NOTES.iter().copied().collect();
+        assert_eq!(unique.len(), ALL_NOTES.len());
+    }
 
     fn root(target: i32) -> TestEl {
         TestEl::new("manifest")

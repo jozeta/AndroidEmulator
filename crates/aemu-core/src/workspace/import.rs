@@ -27,6 +27,7 @@ use super::parts::{
     CAPTURE_EXT, CAPTURES_DIR, FreeSpace, TRAFFIC_DIR, TRAFFIC_EXT, stamp, trace_names,
 };
 use super::store::*;
+use crate::assessment::{ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES};
 
 /// The most entries a bundle may hold.
 pub(crate) const MAX_IMPORT_ENTRIES: usize = 128;
@@ -55,6 +56,7 @@ pub(crate) struct ImportCaps {
     pub scripts: u64,
     pub notes: u64,
     pub pem: u64,
+    pub assessment: u64,
     pub traffic: u64,
     pub capture: u64,
     pub total: u64,
@@ -69,6 +71,7 @@ impl Default for ImportCaps {
             scripts: MAX_SCRIPTS_BYTES,
             notes: MAX_NOTES_BYTES as u64,
             pem: MAX_PEM_BYTES,
+            assessment: MAX_ASSESSMENT_BYTES,
             traffic: MAX_SESSION_FILE,
             capture: MAX_CAPTURE_BYTES,
             total: MAX_IMPORT_TOTAL,
@@ -313,6 +316,7 @@ enum Kind {
     Scripts,
     Notes,
     Pem,
+    Assessment,
     Traffic(String),
     Capture(String),
 }
@@ -333,6 +337,7 @@ fn kind_of(entry: &str) -> Option<Kind> {
         SCRIPTS_FILE => Some(Kind::Scripts),
         NOTES_FILE => Some(Kind::Notes),
         IDENTITY_FILE => Some(Kind::Pem),
+        ASSESSMENT_FILE => Some(Kind::Assessment),
         _ => part_of(entry, TRAFFIC_DIR, TRAFFIC_EXT, 't')
             .map(Kind::Traffic)
             .or_else(|| part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').map(Kind::Capture)),
@@ -346,6 +351,7 @@ struct Found {
     scripts: Option<usize>,
     notes: Option<usize>,
     pem: Option<usize>,
+    assessment: Option<usize>,
     traffic: HashMap<String, usize>,
     captures: HashMap<String, usize>,
     skipped: usize,
@@ -383,6 +389,7 @@ fn scan<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> Result<Found, Workspace
             Some(Kind::Scripts) => found.scripts = Some(index),
             Some(Kind::Notes) => found.notes = Some(index),
             Some(Kind::Pem) => found.pem = Some(index),
+            Some(Kind::Assessment) => found.assessment = Some(index),
             Some(Kind::Traffic(name)) => {
                 found.traffic.insert(name, index);
             }
@@ -551,6 +558,30 @@ fn import_bundle_with(
         }
         None => None,
     };
+    // Suppressions (M7 F10): read with `Assessment::from_json`'s checks and
+    // written again in our own form. A file that fails them, is over its
+    // cap or is newer is left out whole and counted as skipped; the rest of
+    // the workspace is imported.
+    let mut assessment = None;
+    if let Some(index) = found.assessment {
+        let (bytes, over) = read_index(
+            &mut archive,
+            index,
+            caps.assessment,
+            &mut meter,
+            ASSESSMENT_FILE,
+        )?;
+        let read = match over {
+            true => None,
+            false => Assessment::from_json(&bytes)
+                .and_then(|a| a.to_json().map(|json| (a, json)))
+                .ok(),
+        };
+        match read {
+            Some((a, json)) => assessment = (!a.suppressions.is_empty()).then_some(json),
+            None => found.skipped += 1,
+        }
+    }
 
     // The parts the manifest lists and the bundle holds. The other listed
     // ones are dropped and named; unlisted ones are skipped and counted.
@@ -632,6 +663,9 @@ fn import_bundle_with(
     }
 
     let scripts = scripts.to_json()?;
+    if let Some(bytes) = &assessment {
+        write_atomic(&staging.dir, ASSESSMENT_FILE, bytes)?;
+    }
     let m = finish(store, staging, m, src, &scripts, &notes, pem.as_deref())?;
     Ok(ImportReport {
         id: m.id.to_string(),
@@ -1140,6 +1174,207 @@ mod tests {
             aemu_proxy::load_session(&folder.join(TRAFFIC_DIR).join("t-one.aemutraffic"), spill)
                 .unwrap();
         assert_eq!(loaded.flows, 2);
+    }
+
+    fn full_opts() -> ExportOptions {
+        ExportOptions {
+            traffic: vec!["t-one".into()],
+            captures: vec!["c-one".into()],
+            notes: true,
+            secret_rules: false,
+        }
+    }
+
+    /// M7 T21: suppressions travel in `assessment.json`; those that look
+    /// like secrets only when secret-looking items are included.
+    #[test]
+    fn export_and_import_carry_assessment_json() {
+        use crate::assessment::{ASSESSMENT_FILE, SuppressKey};
+        let f = fx();
+        let (old, _) = exported(&f);
+        let plain_key = SuppressKey::finding(crate::FindingKind::Cleartext, "a.example", "/x/1");
+        let secret_key = SuppressKey::note("com.a", "n");
+        f.store
+            .suppress(&old, plain_key.clone(), "staging host only")
+            .unwrap();
+        f.store
+            .suppress(&old, secret_key.clone(), &format!("test key {AWS}"))
+            .unwrap();
+        let dest = f.path("with-assessment.aemuworkspace");
+        export_workspace(&f.store, &old, &full_opts(), &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        assert_eq!(r.skipped_entries, 0);
+        let new = WorkspaceId::parse(&r.id).unwrap();
+        let got = f.store.suppressions(&new).unwrap();
+        assert_eq!(got.len(), 1, "the secret-looking one is left out");
+        assert_eq!(got[0].key, plain_key);
+        assert_eq!(got[0].reason, "staging host only");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = f.store.dir_of(&new).join(ASSESSMENT_FILE);
+            assert_eq!(
+                std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Included on purpose: both come back unchanged.
+        let dest = f.path("with-secret.aemuworkspace");
+        let opts = ExportOptions {
+            secret_rules: true,
+            ..full_opts()
+        };
+        export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
+        let r = f.import(&dest).unwrap();
+        let new = WorkspaceId::parse(&r.id).unwrap();
+        assert_eq!(
+            f.store.suppressions(&new).unwrap(),
+            f.store.suppressions(&old).unwrap()
+        );
+        // No suppressions: no entry.
+        f.store.unsuppress(&old, &plain_key).unwrap();
+        f.store.unsuppress(&old, &secret_key).unwrap();
+        let dest = f.path("without.aemuworkspace");
+        export_workspace(&f.store, &old, &full_opts(), &dest, &|_, _| {}).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        assert!(z.by_name(ASSESSMENT_FILE).is_err());
+    }
+
+    /// The names an M5 (1.4.0) import reads; everything else it skips and
+    /// counts (`kind_of` as it was before M7).
+    fn known_to_1_4(entry: &str) -> bool {
+        matches!(
+            entry,
+            MANIFEST_FILE | SCRIPTS_FILE | NOTES_FILE | IDENTITY_FILE
+        ) || part_of(entry, TRAFFIC_DIR, TRAFFIC_EXT, 't').is_some()
+            || part_of(entry, CAPTURES_DIR, CAPTURE_EXT, 'c').is_some()
+    }
+
+    /// Spec §10: the bundle stays format 1 and 1.4.0 skips the new entry.
+    #[test]
+    fn bundle_1_5_imports_under_1_4_rules() {
+        use crate::assessment::{ASSESSMENT_FILE, SuppressKey};
+        let f = fx();
+        let (old, _) = exported(&f);
+        f.store
+            .suppress(&old, SuppressKey::note("com.a", "n"), "fine")
+            .unwrap();
+        let dest = f.path("v15.aemuworkspace");
+        export_workspace(&f.store, &old, &full_opts(), &dest, &|_, _| {}).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let mut unknown = Vec::new();
+        for i in 0..z.len() {
+            let e = z.by_index(i).unwrap();
+            // Nothing 1.4.0 would call damaged.
+            assert!(!e.encrypted());
+            assert!(matches!(
+                e.compression(),
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ));
+            assert!(!e.is_dir() && !e.is_symlink());
+            let name = String::from_utf8_lossy(e.name_raw()).into_owned();
+            if !known_to_1_4(&name) {
+                unknown.push(name);
+            }
+        }
+        assert_eq!(unknown, [ASSESSMENT_FILE]);
+        // The manifest is the same format and version 1.4.0 reads.
+        let mut bytes = Vec::new();
+        z.by_name(MANIFEST_FILE)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let m = WorkspaceManifest::from_json(&bytes).unwrap();
+        assert_eq!(m.format, WORKSPACE_FORMAT);
+        assert_eq!(m.version, WORKSPACE_VERSION);
+        assert_eq!(WORKSPACE_VERSION, 1);
+        // The same mechanism here: a name this version doesn't know (a
+        // later version's file) is skipped and counted, the rest imported.
+        let entries: Vec<(String, Vec<u8>)> = (0..z.len())
+            .map(|i| {
+                let mut e = z.by_index(i).unwrap();
+                let mut b = Vec::new();
+                e.read_to_end(&mut b).unwrap();
+                (String::from_utf8_lossy(e.name_raw()).into_owned(), b)
+            })
+            .chain([("future.json".to_owned(), b"{}".to_vec())])
+            .collect();
+        let later = f.path("later.aemuworkspace");
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        zip_at(&later, &refs);
+        let r = f.import(&later).unwrap();
+        assert_eq!(r.skipped_entries, 1);
+        assert_eq!(
+            f.store
+                .suppressions(&WorkspaceId::parse(&r.id).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A hostile `assessment.json` in a bundle never panics: it is either
+    /// read within its rules or left out (counted as skipped), and the rest
+    /// of the workspace is imported.
+    #[test]
+    fn assessment_json_mutations_never_panic() {
+        use crate::assessment::{ASSESSMENT_FILE, Assessment, SuppressKey};
+        let f = fx();
+        let mut a = Assessment::default();
+        a.suppress(
+            SuppressKey::reject("com.a", "h.example", &crate::RejectReason::Unknown),
+            "fine",
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        let base = a.to_json().unwrap();
+        let m = json(&manifest(&[], &[]));
+        let mut seed: u64 = 0x1a55_e55e;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut dropped = 0;
+        for round in 0..150 {
+            let mut bytes = base.clone();
+            for _ in 0..(1 + next() % 6) {
+                let at = (next() as usize) % (bytes.len() + 1);
+                match next() % 3 {
+                    0 => bytes.insert(at, next() as u8),
+                    1 if at < bytes.len() => {
+                        bytes.remove(at);
+                    }
+                    _ if at < bytes.len() => bytes[at] = next() as u8,
+                    _ => {}
+                }
+            }
+            if round % 10 == 0 {
+                bytes.truncate((next() as usize) % (bytes.len() + 1));
+            }
+            let src = f.path(&format!("m{round}.aemuworkspace"));
+            zip_at(&src, &[(MANIFEST_FILE, &m), (ASSESSMENT_FILE, &bytes)]);
+            let r = f.import(&src).unwrap();
+            let id = WorkspaceId::parse(&r.id).unwrap();
+            match Assessment::from_json(&bytes) {
+                Ok(want) => {
+                    assert_eq!(r.skipped_entries, 0);
+                    assert_eq!(f.store.suppressions(&id).unwrap(), want.suppressions);
+                }
+                Err(_) => {
+                    dropped += 1;
+                    assert_eq!(r.skipped_entries, 1);
+                    assert!(f.store.suppressions(&id).unwrap().is_empty());
+                    assert!(!f.store.dir_of(&id).join(ASSESSMENT_FILE).exists());
+                }
+            }
+        }
+        assert!(dropped > 0);
+        assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
     }
 
     /// "Include N rules that look like they hold secrets" makes a file this

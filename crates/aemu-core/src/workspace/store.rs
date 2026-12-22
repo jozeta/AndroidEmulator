@@ -1,7 +1,8 @@
 //! The workspace store: one owner-only folder per workspace,
 //! `<data>/workspaces/<id>/` (0700; files 0600), holding `workspace.json`,
-//! `scripts.json`, `notes.md` and, when an identity was recorded,
-//! `identity.pem` (the public certificate only). There is no index: the
+//! `scripts.json`, `notes.md`, when an identity was recorded,
+//! `identity.pem` (the public certificate only) and, once something was
+//! marked "Not an issue", `assessment.json` (the suppressions, M7 F10). There is no index: the
 //! list is read from the folders.
 //!
 //! Every file is written atomically (a new owner-only temporary file, then
@@ -21,6 +22,9 @@ use aemu_platform::{AppPaths, create_private_file, ensure_private_dir};
 use time::OffsetDateTime;
 
 use super::model::*;
+use crate::assessment::{
+    ASSESSMENT_FILE, Assessment, MAX_ASSESSMENT_BYTES, SuppressKey, Suppression,
+};
 use crate::{FlowId, Settings};
 
 /// The most workspaces listed (the newest by `updated`).
@@ -385,6 +389,19 @@ pub(super) fn cut_at(text: &str, max: usize) -> (&str, bool) {
         end -= 1;
     }
     (text.get(..end).unwrap_or_default(), true)
+}
+
+/// `assessment.json` in `folder` (none: an empty one), read within its cap
+/// and checked.
+pub(super) fn read_assessment(folder: &Path) -> Result<Assessment, WorkspaceError> {
+    match read_capped(
+        &folder.join(ASSESSMENT_FILE),
+        MAX_ASSESSMENT_BYTES,
+        "assessment file",
+    )? {
+        Some(bytes) => Assessment::from_json(&bytes),
+        None => Ok(Assessment::default()),
+    }
 }
 
 pub(super) fn default_scripts() -> WorkspaceScripts {
@@ -794,6 +811,56 @@ impl WorkspaceStore {
         let _turn = self.lock(id)?;
         let folder = self.folder(id)?;
         write_atomic(&folder, SCRIPTS_FILE, &bytes)
+    }
+
+    /// The suppressions (M7 F10), from `assessment.json`; none when there
+    /// is no such file. A damaged or newer file is an error (never read as
+    /// empty, so a Suppress can't write over it).
+    pub fn suppressions(&self, id: &WorkspaceId) -> Result<Vec<Suppression>, WorkspaceError> {
+        let folder = self.folder(id)?;
+        Ok(read_assessment(&folder)?.suppressions)
+    }
+
+    /// Records a suppression of `key` with `reason` (checked: 1 to 500
+    /// characters; a new key past `MAX_SUPPRESSIONS` is refused), writes
+    /// the file atomically and moves the manifest's `updated`. The list as
+    /// saved.
+    pub fn suppress(
+        &self,
+        id: &WorkspaceId,
+        key: SuppressKey,
+        reason: &str,
+    ) -> Result<Vec<Suppression>, WorkspaceError> {
+        self.change_assessment(id, |a| a.suppress(key, reason, OffsetDateTime::now_utc()))
+    }
+
+    /// Removes the suppression of `key` (nothing when there is none). The
+    /// list as saved.
+    pub fn unsuppress(
+        &self,
+        id: &WorkspaceId,
+        key: &SuppressKey,
+    ) -> Result<Vec<Suppression>, WorkspaceError> {
+        self.change_assessment(id, |a| {
+            a.unsuppress(key);
+            Ok(())
+        })
+    }
+
+    fn change_assessment(
+        &self,
+        id: &WorkspaceId,
+        change: impl FnOnce(&mut Assessment) -> Result<(), WorkspaceError>,
+    ) -> Result<Vec<Suppression>, WorkspaceError> {
+        let _turn = self.lock(id)?;
+        let folder = self.folder(id)?;
+        let mut a = read_assessment(&folder)?;
+        change(&mut a)?;
+        write_atomic(&folder, ASSESSMENT_FILE, &a.to_json()?)?;
+        if let Ok(m) = self.load(id) {
+            self.write_manifest(&m)?;
+        }
+        Ok(a.suppressions)
     }
 
     /// The bytes of the files in workspace `id`'s folder (links not
@@ -1217,6 +1284,55 @@ mod tests {
         assert!(store.rename(&m.id, "Other").is_err());
         assert!(store.list().is_empty(), "a link is not listed");
         assert_eq!(store.size_of(&m.id), 0);
+    }
+
+    /// M7 T21: `assessment.json` is owner-only, written atomically, never
+    /// through a link, and a damaged one is an error, never an empty list
+    /// that the next Suppress would write over.
+    #[cfg(unix)]
+    #[test]
+    fn assessment_json_atomic_owner_only() {
+        use crate::assessment::{ASSESSMENT_FILE, SuppressKey};
+        let (d, _p, store) = setup();
+        let m = store.create("Assess", plain()).unwrap();
+        let folder = store.dir_of(&m.id);
+        // None yet: an empty list, and no file.
+        assert!(store.suppressions(&m.id).unwrap().is_empty());
+        assert!(!folder.join(ASSESSMENT_FILE).exists());
+        let key = SuppressKey::note("com.a", "Cleartext HTTP is allowed");
+        let list = store
+            .suppress(&m.id, key.clone(), "test build only")
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].reason, "test build only");
+        assert_eq!(mode(&folder.join(ASSESSMENT_FILE)), 0o600);
+        assert!(file_names(&folder).iter().all(|n| !n.ends_with(".tmp")));
+        assert_eq!(store.suppressions(&m.id).unwrap(), list);
+        // A refused reason changes nothing.
+        assert!(store.suppress(&m.id, key.clone(), "").is_err());
+        assert_eq!(store.suppressions(&m.id).unwrap(), list);
+        // A link under the name is never written through or read.
+        let outside = d.path().join("outside.json");
+        std::fs::write(&outside, b"keep").unwrap();
+        let path = folder.join(ASSESSMENT_FILE);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(store.suppressions(&m.id).is_err());
+        assert!(store.suppress(&m.id, key.clone(), "again").is_err());
+        assert!(store.unsuppress(&m.id, &key).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        // A damaged file is an error and is left as it is.
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(store.suppressions(&m.id).is_err());
+        assert!(store.suppress(&m.id, key.clone(), "again").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, saved).unwrap();
+        // Unsuppress removes it.
+        assert!(store.unsuppress(&m.id, &key).unwrap().is_empty());
+        assert!(store.suppressions(&m.id).unwrap().is_empty());
     }
 
     #[test]
