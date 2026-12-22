@@ -4,6 +4,17 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Flutter TLS bypass.** The Frida tab has **Bypass Flutter TLS checks** beside the other bypass
+  buttons (Research devices only; it can also be ticked under a script's Run options). Flutter
+  apps check certificates inside their own engine (`libflutter.so`), which Unpin doesn't reach.
+  The part waits for the engine to load, checks it is built for the app's ABI, looks for
+  BoringSSL's certificate check in its code with byte patterns made for the stable Flutter
+  releases 3.27.0 to 3.50.4 (arm64-v8a and x86_64), and replaces it only when exactly one place
+  matches and its bytes check out; the run then lists it as hooked, with the releases its pattern
+  was checked on. Otherwise nothing is changed and the run says "Flutter engine not supported
+  (checked on 3.27.0–3.50.4)" or "Flutter engine not recognised (N matches)". While the part runs
+  in an app, a note says that Flutter ignores the proxy setting. The engine is never downloaded or
+  bundled.
 - **Inspect any app's screen.** The Device tab's **Screen** group has **Inspect screen**, which
   reads the UI hierarchy on the screen now (`uiautomator dump`, as the shell user; on Research
   devices through `su 2000`, never as root) and lists it as a tree: each node's class, text,

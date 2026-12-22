@@ -1851,6 +1851,24 @@ git commit -m "Inspect any app's screen hierarchy and window flags"
   3. Derive our own `??`-wildcarded patterns, recording each pattern's versions in `checked_on`.
 
   List the versions under this task. Commit no binary and no engine code; the app never fetches anything.
+  - **Probe result (2026-12-22):** the 72 stable releases dated 2024-12-11 to 2026-12-21 in
+    Flutter's `releases_linux.json` (65 distinct engines): 3.27.0–3.27.4, 3.29.0–3.29.3,
+    3.32.0–3.32.8, 3.35.0–3.35.7, 3.38.0–3.38.10, 3.41.0–3.41.9, 3.44.0–3.44.9, 3.47.0–3.47.9 and
+    3.50.0–3.50.4. Each release's engine came from its `bin/internal/engine.version`; each engine's
+    `arm64_v8a_release` and `x86_64_release` jars came from `download.flutter.io`. From 3.32.0 on
+    the jar's `libflutter.so` keeps its symbol table; for 3.27.x and 3.29.x the symbol came from
+    the engine's `symbols.zip` (`flutter_infra_release`), whose function bytes were checked equal to
+    the shipped file's at the same address. `bssl::ssl_verify_peer_cert(SSL_HANDSHAKE*)` is a local
+    symbol in every build (arm64 540–620 bytes, x86_64 645–706). Patterns: the function's first 64
+    bytes, a byte kept where every build of the group agrees, and on arm64 every `bl`, `b` and
+    `adrp` wildcarded; builds grouped oldest first while the group's pattern still matched once in
+    each. arm64-v8a needs 4 patterns (3.27.0–3.35.7, 3.38.0–3.44.9, 3.47.0–3.47.9, 3.50.0–3.50.4:
+    the 3.50 engine adds `paciasp`), x86_64 one (3.27.0–3.50.4). Check: in every build, the union
+    of its ABI's patterns' matches over all executable segments is exactly the symbol's address.
+    The same check ran on the JS itself (`flutter.js` against the real code of 3.27.0, 3.50.4
+    arm64 and 3.50.4 x86_64 under stubbed Frida globals): replaced at the symbol, "not recognised
+    (2 matches)" with the code mapped twice, "not supported" with it zeroed or under the wrong ABI.
+    Nothing downloaded is committed.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

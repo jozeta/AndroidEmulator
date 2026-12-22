@@ -347,6 +347,34 @@ exit 0"#
         assert!(lines(&dev, "injects").is_empty());
     }
 
+    /// M7 T26: the Flutter TLS part, alone or with others, is for Research
+    /// devices only, as every bypass part is.
+    #[test]
+    fn flutter_part_research_only() {
+        let mut h = Harness::new();
+        let dev = h.tmp.path().join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        h.with_adb(&device_rules(&dev));
+        plant_frida(&h);
+        let id = h.running(DeviceKind::PlayStore);
+        for parts in [
+            vec![BypassPart::Flutter],
+            vec![BypassPart::Unpin, BypassPart::Flutter],
+        ] {
+            h.send(Command::Frida(FridaCommand::Bypass {
+                device: id.clone(),
+                package: "com.example.app".into(),
+                parts,
+            }));
+            let e = device_error(&mut h, &id, "Frida");
+            assert_eq!(e.next_step, FRIDA_NEEDS_ROOT);
+        }
+        h.drain(Duration::from_millis(300));
+        assert!(lines(&dev, "force-stops").is_empty());
+        assert!(lines(&dev, "pushes").is_empty());
+        assert!(lines(&dev, "injects").is_empty());
+    }
+
     #[test]
     fn unsupported_abi_is_refused_with_reason() {
         let mut h = Harness::new();
@@ -2391,13 +2419,17 @@ exit 0"#
                     BypassPart::Screenshots
                 ])
             );
-            // The Frida-detection and Emulator parts (F2) join them all,
-            // after Screenshots.
+            // The Frida-detection and Emulator parts (F2) and the Flutter
+            // part (F15) join them all, after Screenshots.
             let all = bypass_started(
                 &mut h,
                 &id,
                 PKG,
-                &[BypassPart::Emulator, BypassPart::AntiFrida],
+                &[
+                    BypassPart::Flutter,
+                    BypassPart::Emulator,
+                    BypassPart::AntiFrida,
+                ],
             );
             assert_eq!(
                 run_view(&h, &id, all).kind,

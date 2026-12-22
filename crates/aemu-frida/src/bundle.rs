@@ -17,6 +17,7 @@ use crate::script::{
 };
 use crate::trace::Preset;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 /// The vendored `frida-java-bridge` release.
 pub const BRIDGE_VERSION: &str = "7.1.0";
@@ -124,8 +125,24 @@ const EMULATOR: JsAsset = js!("bypass/emulator.js");
 const PROPS: JsAsset = js!("bypass/props.js");
 /// The File.exists hook the Root and Emulator parts share.
 const FILES: JsAsset = js!("bypass/files.js");
-/// The native hook helpers the Frida-detection and Emulator parts share.
+/// The native hook helpers the Frida-detection, Emulator and Flutter parts
+/// share.
 const NATIVE: JsAsset = js!("bypass/native.js");
+const FLUTTER: JsAsset = js!("bypass/flutter.js");
+/// Where the generated Flutter pattern table is packed.
+pub(crate) const FLUTTER_TABLE_PATH: &str = "/bypass/flutter_patterns.js";
+/// The Flutter part's shared modules: the native helpers and the pattern
+/// table, generated once from `FLUTTER_PATTERNS` (D15.3).
+static FLUTTER_SHARED: LazyLock<[JsAsset; 2]> = LazyLock::new(|| {
+    static TABLE: LazyLock<String> = LazyLock::new(crate::flutter_patterns::patterns_js);
+    [
+        NATIVE,
+        JsAsset {
+            path: FLUTTER_TABLE_PATH,
+            source: TABLE.as_str(),
+        },
+    ]
+});
 
 /// A note the Emulator part always shows (D2.3).
 pub const NOTE_ATTESTATION: &str =
@@ -159,16 +176,19 @@ pub enum BypassPart {
     AntiFrida,
     /// Emulator-detection bypass (`bypass/emulator.js`).
     Emulator,
+    /// Flutter's own TLS verification (`bypass/flutter.js`, M7 F15).
+    Flutter,
 }
 
 impl BypassPart {
     /// Every part, in display and packing order.
-    pub const ALL: [BypassPart; 5] = [
+    pub const ALL: [BypassPart; 6] = [
         BypassPart::Unpin,
         BypassPart::Root,
         BypassPart::Screenshots,
         BypassPart::AntiFrida,
         BypassPart::Emulator,
+        BypassPart::Flutter,
     ];
 
     /// The name shown in the UI.
@@ -179,6 +199,7 @@ impl BypassPart {
             BypassPart::Screenshots => "Screenshots",
             BypassPart::AntiFrida => "Frida detection",
             BypassPart::Emulator => "Emulator detection",
+            BypassPart::Flutter => "Flutter TLS",
         }
     }
 
@@ -190,6 +211,7 @@ impl BypassPart {
             BypassPart::Screenshots => "screenshots",
             BypassPart::AntiFrida => "antifrida",
             BypassPart::Emulator => "emulator",
+            BypassPart::Flutter => "flutter",
         }
     }
 
@@ -205,6 +227,7 @@ impl BypassPart {
             BypassPart::Screenshots => SCREENSHOTS,
             BypassPart::AntiFrida => ANTIFRIDA,
             BypassPart::Emulator => EMULATOR,
+            BypassPart::Flutter => FLUTTER,
         }
     }
 
@@ -214,6 +237,7 @@ impl BypassPart {
             BypassPart::Root => &[PROPS, FILES],
             BypassPart::Emulator => &[PROPS, FILES, NATIVE],
             BypassPart::AntiFrida => &[NATIVE],
+            BypassPart::Flutter => &*FLUTTER_SHARED,
             BypassPart::Unpin | BypassPart::Screenshots => &[],
         }
     }
@@ -226,6 +250,7 @@ impl BypassPart {
             BypassPart::Screenshots => "./screenshots.js",
             BypassPart::AntiFrida => "./antifrida.js",
             BypassPart::Emulator => "./emulator.js",
+            BypassPart::Flutter => "./flutter.js",
         }
     }
 }

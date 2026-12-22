@@ -129,6 +129,9 @@ pub use aemu_frida::{EMPTY_TEMPLATE, java_hook_template};
 pub use aemu_frida::{
     NOTE_ATTESTATION, NOTE_BUILD_AT_START, NOTE_DEFAULT_PORT, NOTE_PROC_FILES, NOTE_STRING_CHECKS,
 };
+/// The Flutter TLS part's proxy note and the releases its patterns were
+/// checked on (F15, from `aemu-frida`).
+pub use aemu_frida::{NOTE_FLUTTER_PROXY, checked_range as flutter_checked_range};
 pub use aemu_platform::{AccelStatus, AppPaths};
 /// What stands in for a secret-looking name or value (the app's word).
 pub use aemu_proxy::REDACTED;

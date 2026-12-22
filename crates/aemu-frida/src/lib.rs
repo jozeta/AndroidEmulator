@@ -20,6 +20,7 @@
 
 mod bundle;
 mod device;
+mod flutter_patterns;
 mod inspect;
 mod output;
 mod script;
@@ -40,6 +41,10 @@ pub use device::{
     parse_start, parse_stop, run_list_args, run_script_path, run_secure_args, run_stop_args,
     run_unlink_args, secure_args, server_health_args, server_start_args, server_start_stdin,
     server_stop_args, start_failure, version_dir,
+};
+pub use flutter_patterns::{
+    FLUTTER_ABIS, FLUTTER_PATTERNS, FlutterPattern, NOT_RECOGNISED, NOT_SUPPORTED,
+    NOTE_FLUTTER_PROXY, checked_range, not_supported, pattern_matches,
 };
 pub use inspect::{
     CLASS_BATCH, DUMP_STACK_FRAMES, EXCERPT_AFTER, EXCERPT_BEFORE, InspectKind, InspectLine,

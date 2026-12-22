@@ -381,6 +381,7 @@ fn part_path(p: BypassPart) -> &'static str {
         BypassPart::Screenshots => "/bypass/screenshots.js",
         BypassPart::AntiFrida => "/bypass/antifrida.js",
         BypassPart::Emulator => "/bypass/emulator.js",
+        BypassPart::Flutter => "/bypass/flutter.js",
     }
 }
 
@@ -435,7 +436,8 @@ fn bypass_bundle_holds_only_chosen_parts() {
             "Root detection",
             "Screenshots",
             "Frida detection",
-            "Emulator detection"
+            "Emulator detection",
+            "Flutter TLS"
         ]
     );
     for p in BypassPart::ALL {
@@ -467,8 +469,13 @@ fn bypass_bundle_imports_resolve() {
                 .any(|n| n.starts_with("/trace/") && *n != "/trace/common.js"),
             "{names:?}"
         );
-        // The packed sources are the files on disk, byte for byte.
+        // The packed sources are the files on disk, byte for byte; the
+        // Flutter pattern table is generated from `FLUTTER_PATTERNS`.
         for a in assets.iter().skip(1) {
+            if a.name == FLUTTER_TABLE_PATH {
+                assert_eq!(a.data, crate::flutter_patterns::patterns_js());
+                continue;
+            }
             let rel = a.name.trim_start_matches('/');
             let disk =
                 std::fs::read_to_string(crate_dir().join("js").join(rel)).unwrap_or_default();
@@ -476,12 +483,12 @@ fn bypass_bundle_imports_resolve() {
         }
     }
     // Every part with Java hooks brings the bridge; the Frida-detection
-    // part hooks only native code.
+    // and Flutter parts hook only native code.
     for p in BypassPart::ALL {
         let src = script(part_path(p).trim_start_matches('/'));
         assert_eq!(
             imports(&src).contains(&"frida-java-bridge".to_owned()),
-            p != BypassPart::AntiFrida,
+            !matches!(p, BypassPart::AntiFrida | BypassPart::Flutter),
             "{p:?}"
         );
     }
@@ -502,8 +509,9 @@ fn bypass_bundle_imports_resolve() {
             ),
             (
                 "/bypass/native.js",
-                has(BypassPart::AntiFrida) || has(BypassPart::Emulator),
+                has(BypassPart::AntiFrida) || has(BypassPart::Emulator) || has(BypassPart::Flutter),
             ),
+            (FLUTTER_TABLE_PATH, has(BypassPart::Flutter)),
         ] {
             assert_eq!(
                 assets.iter().filter(|a| a.name == path).count(),
@@ -1685,7 +1693,8 @@ fn new_parts_follow_screenshots_in_order() {
             "./root.js",
             "./screenshots.js",
             "./antifrida.js",
-            "./emulator.js"
+            "./emulator.js",
+            "./flutter.js"
         ]
     );
 }
@@ -2200,4 +2209,142 @@ fn unanswered_property_reads_never_reach_from_platform() {
     assert!(code.contains("  watchPlatform();\n"));
     let native = strip_comments(NATIVE.source);
     assert!(native.contains("export function watchPlatform () {\n  platformModules();\n}"));
+}
+
+// Task 26: the Flutter TLS part (F15).
+
+#[test]
+fn flutter_follows_emulator_in_order() {
+    assert_eq!(BypassPart::ALL.len(), 6);
+    assert_eq!(BypassPart::ALL[5], BypassPart::Flutter);
+    assert_eq!(BypassPart::Flutter.id(), "flutter");
+    assert_eq!(BypassPart::Flutter.label(), "Flutter TLS");
+    assert_eq!(BypassPart::from_id("flutter"), Some(BypassPart::Flutter));
+    let line = sent(r#"{"aemu":1,"kind":"hooks","part":"flutter","hooked":["a"],"missing":[]}"#);
+    assert_eq!(
+        parse_inject_line(&line),
+        InjectLine::Event(ScriptEvent::HooksReady {
+            part: BypassPart::Flutter,
+            hooked: vec!["a".into()],
+            missing: vec![],
+        })
+    );
+}
+
+#[test]
+fn flutter_js_waits_with_module_observer_and_uses_interceptor_replace() {
+    // Our asset's text, never the bundle (pre-flight #26).
+    let code = strip_comments(FLUTTER.source);
+    // It waits for the library: the module observer (D4.3), with
+    // android_dlopen_ext where the observer is missing, as T9's hooks do.
+    assert!(code.contains("const LIB = 'libflutter.so';"));
+    assert!(code.contains("Process.findModuleByName(LIB)"));
+    assert!(code.contains("Process.attachModuleObserver({"));
+    assert!(code.contains("onAdded (module) {\n      if (module.name === LIB) {"));
+    assert!(code.contains("Module.findGlobalExportByName('android_dlopen_ext')"));
+    // The ABI: the process's, and the library's own ELF header.
+    assert!(code.contains("const ABI = ABIS[Process.arch];"));
+    assert!(code.contains("module.base.add(18).readU16()"));
+    // Only the library's executable ranges are scanned, with this ABI's
+    // patterns.
+    assert!(code.contains("module.enumerateRanges('r-x')"));
+    assert!(code.contains("Memory.scanSync(range.base, range.size, p.hex)"));
+    assert!(code.contains("PATTERNS.filter((p) => p.abi === ABI)"));
+    // Exactly one match, its bytes checked again, then replaced by a
+    // function that answers ssl_verify_ok.
+    assert!(code.contains("const SSL_VERIFY_OK = 0;"));
+    assert!(code.contains("new NativeCallback(() => {"));
+    assert!(code.contains("return SSL_VERIFY_OK;\n}, 'int', ['pointer']);"));
+    assert_eq!(code.matches("Interceptor.replace(").count(), 1);
+    // The only attach is the fallback wait on android_dlopen_ext.
+    assert_eq!(code.matches("Interceptor.attach(").count(), 1);
+    assert!(code.contains("dlopenHook = Interceptor.attach(dlopen, {"));
+    let patch = js_function(&code, "patch");
+    let check = patch.find("if (!bytesMatch(target, p.hex))");
+    let replace = patch.find("Interceptor.replace(target, verifyOk);");
+    assert!(
+        check.is_some() && replace.is_some() && check < replace,
+        "{patch}"
+    );
+    assert!(patch.contains("try {"));
+    // A changed byte or a failed replace reports the function as missing.
+    assert_eq!(patch.matches("report.notPlaced.push(p.hooked);").count(), 2);
+    assert_eq!(patch.matches("report.placed.push(p.hooked);").count(), 1);
+    // One report, from the part, with nothing of the app in it.
+    assert_eq!(code.matches("sendReport(").count(), 1);
+    assert!(code.contains(
+        "sendReport({ kind: 'hooks', part: 'flutter', hooked: report.placed, missing: report.notPlaced });"
+    ));
+    assert!(code.contains("hit('libflutter.so ssl_verify_peer_cert');"));
+    // The table is our generated module; no Java.
+    let imported = imports(FLUTTER.source);
+    assert!(imported.contains(&"./flutter_patterns.js".to_owned()));
+    assert!(!imported.contains(&"frida-java-bridge".to_owned()));
+}
+
+#[test]
+fn zero_matches_reports_not_supported_with_range() {
+    let code = strip_comments(FLUTTER.source);
+    assert!(code.contains(
+        "import { NOT_RECOGNISED, NOT_SUPPORTED, PATTERNS } from './flutter_patterns.js';"
+    ));
+    let outcome = js_function(&code, "outcome");
+    // Zero: not supported, naming the versions checked; several: not
+    // recognised with their count; one: that pattern.
+    assert!(
+        outcome.contains("if (hits.length === 0) {\n    return { missing: NOT_SUPPORTED };"),
+        "{outcome}"
+    );
+    assert!(outcome.contains(
+        "if (hits.length > 1) {\n    return { missing: NOT_RECOGNISED.replace('{n}', String(hits.length)) };"
+    ));
+    // The wrong ABI (or no library header) is not supported either.
+    let patch = js_function(&code, "patch");
+    assert!(
+        patch.contains("if (!abiMatches(module)) {\n    report.notPlaced.push(NOT_SUPPORTED);")
+    );
+    // The packed table names the range.
+    let assets = check_package(&bypass_bundle(&[BypassPart::Flutter]), "/bypass/main.js");
+    let table = asset(&assets, FLUTTER_TABLE_PATH);
+    assert!(table.contains("Flutter engine not supported (checked on 3.27.0–3.50.4)"));
+    assert!(table.contains("Flutter engine not recognised ({n} matches)"));
+    for p in crate::FLUTTER_PATTERNS {
+        assert!(table.contains(p.hex), "{}", p.hex);
+    }
+}
+
+#[test]
+fn flutter_header_cites_references_only() {
+    let low = FLUTTER.source.to_lowercase();
+    for banned in [
+        "codeshare",
+        "objection",
+        "reflutter",
+        "nviso",
+        "gpl",
+        "copyright",
+        "license",
+        "github.com",
+        "http://",
+        "https://",
+    ] {
+        assert!(!low.contains(banned), "flutter.js holds {banned}");
+    }
+    assert!(FLUTTER.source.contains(
+        "Written for this app. References, read only and nothing copied: the\n// OWASP MASTG"
+    ));
+}
+
+#[test]
+fn flutter_part_rides_on_script_runs() {
+    let pkg = custom("s", "1;", &[BypassPart::Flutter]);
+    let assets = check_package(&pkg, "/custom/main.js");
+    assert!(
+        imports(asset(&assets, "/custom/main.js")).contains(&"../bypass/flutter.js".to_owned())
+    );
+    assert_eq!(asset(&assets, "/bypass/flutter.js"), FLUTTER.source);
+    assert_eq!(
+        asset(&assets, FLUTTER_TABLE_PATH),
+        crate::flutter_patterns::patterns_js()
+    );
 }

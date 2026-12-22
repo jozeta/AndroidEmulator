@@ -219,9 +219,9 @@ pub fn masvs_for(s: MasvsSource<'_>) -> MasvsRow {
             BypassPart::Root => row(Masvs::Resilience, &["0045"]),
             BypassPart::Emulator => row(Masvs::Resilience, &["0049"]),
             BypassPart::AntiFrida => row(Masvs::Resilience, &["0048"]),
-            // M7 pre-flight #31: no spec row; a hooked Unpin or screenshot
-            // part says what ran, not what the app does wrong.
-            BypassPart::Unpin | BypassPart::Screenshots => INFO,
+            // M7 pre-flight #31: no spec row; a hooked Unpin, screenshot or
+            // Flutter part says what ran, not what the app does wrong.
+            BypassPart::Unpin | BypassPart::Screenshots | BypassPart::Flutter => INFO,
         },
         MasvsSource::WorkbenchSecret => row(Masvs::Crypto, &["0212"]),
     }
@@ -292,6 +292,11 @@ mod tests {
         assert_eq!(
             masvs_for(MasvsSource::BypassHooked(BypassPart::Unpin)).category,
             Masvs::Info
+        );
+        // M7 T26: a replaced Flutter verify says what ran, like Unpin.
+        assert_eq!(
+            masvs_for(MasvsSource::BypassHooked(BypassPart::Flutter)),
+            row(Masvs::Info, &[])
         );
         assert_eq!(
             masvs_for(MasvsSource::Note(&framework_note(&Framework::Flutter))).category,

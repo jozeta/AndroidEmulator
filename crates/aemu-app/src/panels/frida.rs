@@ -26,8 +26,8 @@ use aemu_core::{
     DumpSource, DumpState, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
     FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource, Highlighter,
     InspectUpdate, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION, NOTE_DEFAULT_PORT,
-    NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView,
-    ServerHealth, WorkbenchSource, consent_text,
+    NOTE_FLUTTER_PROXY, NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind,
+    RunUpdate, RunView, ServerHealth, WorkbenchSource, consent_text,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
@@ -47,6 +47,7 @@ pub const ROOT_LABEL: &str = "Bypass root detection";
 pub const SCREENSHOTS_LABEL: &str = "Allow screenshots";
 pub const ANTIFRIDA_LABEL: &str = "Bypass Frida detection";
 pub const EMULATOR_LABEL: &str = "Bypass emulator detection";
+pub const FLUTTER_LABEL: &str = "Bypass Flutter TLS checks";
 /// What the bypass parts can't do, always shown as small text under their
 /// buttons (D2.2, D2.3).
 pub const BYPASS_NOTES: [&str; 3] = [NOTE_DEFAULT_PORT, NOTE_ATTESTATION, NOTE_PROC_FILES];
@@ -155,12 +156,24 @@ pub struct FridaTab {
     /// The DEX dump runs' lists, as pulled (memory only), and the
     /// workbenches asked for.
     pub dumps: DumpsView,
+    /// The apps whose transparent redirect is on (memory only; the
+    /// redirect fills it in, M7 F21). The Flutter part's proxy note is
+    /// shown for the others.
+    pub redirected: BTreeSet<String>,
+}
+
+/// The Flutter part's proxy note (D15.4): while `parts` holds the Flutter
+/// part and the app's transparent redirect is off. It offers the redirect,
+/// never switches it on (the redirect has its own consent).
+pub fn flutter_proxy_note(parts: &[BypassPart], redirect_on: bool) -> Option<&'static str> {
+    (parts.contains(&BypassPart::Flutter) && !redirect_on).then_some(NOTE_FLUTTER_PROXY)
 }
 
 /// The help's steps: a title and its plain text (never Markdown), naming
 /// the tab's real labels.
 pub fn help_steps() -> Vec<(&'static str, String)> {
     let presets: Vec<&str> = Preset::ALL.iter().map(|p| p.label()).collect();
+    let (flutter_first, flutter_last) = aemu_core::flutter_checked_range();
     vec![
         (
             "What Frida does here",
@@ -195,8 +208,9 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
                  and the network security config). With the proxy on and the certificate installed, \
                  its HTTPS traffic then shows in the Traffic tab. Starting from Traffic's TLS \
                  rejections view instead, its \"Unpin and restart this app\" does the same and then \
-                 says whether the app's next connection works. Pinning in native code, as in Flutter \
-                 apps, is not bypassed: the card then says \"Still rejected\"."
+                 says whether the app's next connection works. Pinning in native code is not \
+                 bypassed by Unpin: the card then says \"Still rejected\". For Flutter apps, use \
+                 \"{FLUTTER_LABEL}\" (below)."
             ),
         ),
         (
@@ -208,7 +222,12 @@ pub fn help_steps() -> Vec<(&'static str, String)> {
                  recording, \"{ANTIFRIDA_LABEL}\" hides Frida's threads and files from the app's \
                  /proc reads and string checks, and \"{EMULATOR_LABEL}\" makes the device read as \
                  a Pixel 8 (build fields, properties, emulator files and the phone's operator and \
-                 IMEI). Each restarts the app with every bypass it already has, in one run. \
+                 IMEI). \"{FLUTTER_LABEL}\" makes a Flutter app's engine accept the proxy's \
+                 certificate: it waits for libflutter.so and replaces its certificate check only \
+                 in an engine it was checked on (Flutter {flutter_first} to {flutter_last}), and \
+                 says \"Flutter engine not supported\" otherwise. Flutter ignores the proxy \
+                 setting, so its traffic needs the app's redirect to show in Traffic. Each \
+                 restarts the app with every bypass it already has, in one run. \
                  While a script runs in the app they wait: stop the script first, or tick the \
                  bypass under the script's Run options."
             ),
@@ -306,6 +325,7 @@ impl Default for FridaTab {
             classes: ClassesView::default(),
             watch: WatchView::default(),
             dumps: DumpsView::default(),
+            redirected: BTreeSet::new(),
         }
     }
 }
@@ -909,6 +929,22 @@ impl FridaTab {
         })
     }
 
+    /// The proxy note for the chosen app, while one of its active runs
+    /// (a bypass, or a script with the part ticked) holds the Flutter part.
+    fn flutter_note(&self) -> Option<&'static str> {
+        let package = self.package.as_deref()?;
+        let runs = &self.view.as_ref()?.runs;
+        let parts: Vec<BypassPart> = runs
+            .iter()
+            .filter(|r| is_active(r) && r.package == package)
+            .flat_map(|r| match &r.kind {
+                RunKind::Bypass(parts) | RunKind::Script { also: parts, .. } => parts.clone(),
+                _ => vec![],
+            })
+            .collect();
+        flutter_proxy_note(&parts, self.redirected.contains(package))
+    }
+
     fn long_run_in_app(&self) -> bool {
         self.app_has_active(false)
     }
@@ -1010,6 +1046,7 @@ impl FridaTab {
                 (SCREENSHOTS_LABEL, BypassPart::Screenshots),
                 (ANTIFRIDA_LABEL, BypassPart::AntiFrida),
                 (EMULATOR_LABEL, BypassPart::Emulator),
+                (FLUTTER_LABEL, BypassPart::Flutter),
             ] {
                 if widgets::action_button(ui, label, bypass)
                     && let Some(package) = self.package.clone()
@@ -1048,6 +1085,9 @@ impl FridaTab {
         }
         // What the bypasses can't do: always shown, never only on hover.
         for note in BYPASS_NOTES {
+            super::menu::small_note(ui, note);
+        }
+        if let Some(note) = self.flutter_note() {
             super::menu::small_note(ui, note);
         }
         if let Some(Err(why)) = trace
@@ -3039,6 +3079,109 @@ mod tests {
         ));
     }
 
+    // M7 T26: the Flutter TLS part.
+
+    #[test]
+    fn flutter_button_sends_bypass_with_its_part() {
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        let out = b.click(FLUTTER_LABEL);
+        assert_eq!(
+            bypasses(&out),
+            [("com.example.app", &[BypassPart::Flutter][..])],
+            "{out:?}"
+        );
+        // The help names it.
+        let help: String = help_steps().into_iter().map(|(_, t)| t).collect();
+        assert!(help.contains(FLUTTER_LABEL), "{help}");
+    }
+
+    #[test]
+    fn research_only() {
+        let mut b = Bench::new(DeviceKind::PlayStore);
+        b.tab.package = Some("com.example.app".into());
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == FLUTTER_LABEL), "{shown:?}");
+        assert!(frida(&b.click(FLUTTER_LABEL)).is_empty());
+        assert!(shown.iter().any(|t| t == FRIDA_NEEDS_ROOT), "{shown:?}");
+    }
+
+    /// Whether the proxy note's first line is drawn, and smaller than a
+    /// button's label (never only on hover).
+    fn proxy_note_shown(b: &mut Bench) -> bool {
+        b.pass(vec![]);
+        let drawn = sizes(&b.pass(vec![]).1);
+        let label = drawn
+            .iter()
+            .find(|(t, _)| t == ROOT_LABEL)
+            .map_or(0.0, |(_, s)| *s);
+        drawn
+            .iter()
+            .find(|(t, _)| NOTE_FLUTTER_PROXY.starts_with(t.as_str()) && t.len() > 10)
+            .is_some_and(|(_, size)| *size < label)
+    }
+
+    #[test]
+    fn proxy_note_shown_when_no_redirect() {
+        assert_eq!(
+            flutter_proxy_note(&[BypassPart::Flutter], false),
+            Some(NOTE_FLUTTER_PROXY)
+        );
+        assert_eq!(flutter_proxy_note(&[BypassPart::Flutter], true), None);
+        assert_eq!(flutter_proxy_note(&[BypassPart::Unpin], false), None);
+        let mut b = Bench::research();
+        b.tab.package = Some("com.example.app".into());
+        // No Flutter part running: no note.
+        assert!(!proxy_note_shown(&mut b));
+        for kind in [
+            RunKind::Bypass(vec![BypassPart::Unpin, BypassPart::Flutter]),
+            RunKind::Script {
+                name: "probe".into(),
+                also: vec![BypassPart::Flutter],
+            },
+        ] {
+            b.tab.on_view(view(
+                Some(FRIDA_VERSION),
+                ServerHealth::Stopped,
+                vec![run(3, kind.clone(), FridaRunState::Running)],
+            ));
+            b.tab.redirected.clear();
+            assert!(proxy_note_shown(&mut b), "{kind:?}");
+            // With the app's redirect on, the note goes.
+            b.tab.redirected.insert("com.example.app".into());
+            assert!(!proxy_note_shown(&mut b), "{kind:?}");
+        }
+        // Another app's Flutter run doesn't show it for this one, and an
+        // ended run doesn't either.
+        b.tab.redirected.clear();
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(
+                3,
+                RunKind::Bypass(vec![BypassPart::Flutter]),
+                FridaRunState::Running,
+            )],
+        ));
+        b.apps.push(PackageInfo {
+            package: "com.other".into(),
+            apk_path: "/data/app/o.apk".into(),
+        });
+        b.tab.package = Some("com.other".into());
+        assert!(!proxy_note_shown(&mut b));
+        b.tab.package = Some("com.example.app".into());
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(
+                3,
+                RunKind::Bypass(vec![BypassPart::Flutter]),
+                FridaRunState::Ended("Stopped".into()),
+            )],
+        ));
+        assert!(!proxy_note_shown(&mut b));
+    }
+
     #[test]
     fn bypass_buttons_disabled_on_play_store_with_reason() {
         let mut b = Bench::new(DeviceKind::PlayStore);
@@ -3050,6 +3193,7 @@ mod tests {
             SCREENSHOTS_LABEL,
             ANTIFRIDA_LABEL,
             EMULATOR_LABEL,
+            FLUTTER_LABEL,
         ] {
             assert!(shown.iter().any(|t| t == label), "{label} in {shown:?}");
             let out = b.click(label);
@@ -3084,6 +3228,7 @@ mod tests {
             SCREENSHOTS_LABEL,
             ANTIFRIDA_LABEL,
             EMULATOR_LABEL,
+            FLUTTER_LABEL,
         ] {
             assert!(not_check(&b.click(label)).is_empty(), "{label}");
         }
