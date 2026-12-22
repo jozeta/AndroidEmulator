@@ -2290,7 +2290,9 @@ fn flutter_js_waits_with_module_observer_and_uses_interceptor_replace() {
 #[test]
 fn flutter_scan_failure_refuses_and_setup_is_guarded() {
     let code = strip_comments(FLUTTER.source);
-    assert!(code.contains("const CANT_READ = \"Couldn't read libflutter.so; nothing was changed\";"));
+    assert!(
+        code.contains("const CANT_READ = \"Couldn't read libflutter.so; nothing was changed\";")
+    );
     let scan = js_function(&code, "scan");
     assert!(
         scan.contains("} catch (e) {\n        failed = true;\n        break;"),
@@ -2302,10 +2304,16 @@ fn flutter_scan_failure_refuses_and_setup_is_guarded() {
     let outcome = js_function(&code, "outcome");
     let failed = outcome.find("if (found.failed) {\n    return { missing: CANT_READ };");
     let none = outcome.find("if (found.hits.length === 0) {");
-    assert!(failed.is_some() && none.is_some() && failed < none, "{outcome}");
+    assert!(
+        failed.is_some() && none.is_some() && failed < none,
+        "{outcome}"
+    );
     // The callback is made in a try; without it nothing is replaced.
     let make = js_function(&code, "makeVerifyOk");
-    assert!(make.contains("try {\n    return new NativeCallback(() => {"), "{make}");
+    assert!(
+        make.contains("try {\n    return new NativeCallback(() => {"),
+        "{make}"
+    );
     assert!(make.contains("} catch (e) {\n    return null;"), "{make}");
     let patch = js_function(&code, "patch");
     assert!(
