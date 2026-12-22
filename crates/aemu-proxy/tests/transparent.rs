@@ -230,6 +230,56 @@ async fn a_redirected_request_with_its_own_target_or_a_tunnel_is_refused() {
     assert_eq!(server.hits(), 1);
 }
 
+/// Final review item 21 (a): under the default destination policy (no
+/// loopback), a redirected request for `localhost` and a TLS hello naming
+/// it are refused; neither reaches the server on this computer.
+#[tokio::test]
+async fn redirected_localhost_and_loopback_sni_are_refused() {
+    let rig = redirect_rig().await;
+    rig.engine.set_allow_loopback(false);
+    rig.engine.set_test_hosts(vec![(
+        "localhost".into(),
+        vec!["127.0.0.1".parse().unwrap()],
+    )]);
+    let server = support::http_server().await;
+    let tls_server = support::https_server(&rig.server_ca).await;
+    rig.engine
+        .set_transparent_dest_ports(tls_server.port, server.port);
+    let (tls, http) = rig
+        .engine
+        .start_transparent(DEVICE, UID, vec!["com.a".into()])
+        .await
+        .unwrap();
+    let mut tcp = TcpStream::connect(("127.0.0.1", http)).await.unwrap();
+    tcp.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let got = read_until(&mut tcp, b"\r\n\r\n").await;
+    assert!(
+        !got.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&got)
+    );
+    let tcp = TcpStream::connect(("127.0.0.1", tls)).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(10), tls_client(&rig).connect(name, tcp))
+        .await
+        .unwrap();
+    if let Ok(mut io) = r {
+        let _ = io
+            .write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let got = read_until(&mut io, b"\r\n\r\n").await;
+        assert!(
+            !got.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&got)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((server.hits(), tls_server.hits()), (0, 0));
+}
+
 #[tokio::test]
 async fn no_sni_closes_with_failed_row_text() {
     let rig = redirect_rig().await;

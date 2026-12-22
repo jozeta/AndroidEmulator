@@ -54,6 +54,9 @@ pub const NOTHING_LEFT_OUT: &str = "Everything in the file was imported.";
 /// checks (left out whole; the rest was imported).
 pub const SUPPRESSIONS_DROPPED: &str = "The items marked Not an issue (assessment.json) couldn't \
      be read and were left out; the rest of the workspace was imported.";
+pub const LAB_DROPPED: &str = "The lab (lab.json) failed its checks (a flag in plain text, \
+     damage, too large or from a newer version) and was left out; the rest of the workspace \
+     was imported.";
 pub const CLOSE_GOES_ON: &str =
     "The export goes on if you close this; a message says when it is saved.";
 /// Above the workbench notes' list: whose notes they are.
@@ -703,9 +706,13 @@ impl ImportReportDialog {
         if r.assessment_dropped {
             out.push(SUPPRESSIONS_DROPPED.to_owned());
         }
+        if r.lab_dropped {
+            out.push(LAB_DROPPED.to_owned());
+        }
         let others = r
             .skipped_entries
-            .saturating_sub(usize::from(r.assessment_dropped));
+            .saturating_sub(usize::from(r.assessment_dropped))
+            .saturating_sub(usize::from(r.lab_dropped));
         match others {
             0 => {}
             1 => out.push("1 entry wasn't ours and was skipped".into()),
@@ -1208,6 +1215,7 @@ mod tests {
             certificate_dropped: true,
             from_session: false,
             assessment_dropped: false,
+            lab_dropped: false,
             annotations_restored: 0,
             annotations_kept: vec![],
             annotations_dropped: 0,
@@ -1353,6 +1361,20 @@ mod tests {
         let t = report_texts(&mut ImportReportDialog::new(r));
         assert!(has(&t, SUPPRESSIONS_DROPPED), "{t:?}");
         assert!(has(&t, "2 entries weren't ours and were skipped"), "{t:?}");
+    }
+
+    /// Final review item 22: a dropped `lab.json` is said with its reason,
+    /// not as an entry that "wasn't ours".
+    #[test]
+    fn import_report_says_the_lab_was_dropped() {
+        let r = ImportReport {
+            skipped_entries: 2,
+            lab_dropped: true,
+            ..report()
+        };
+        let t = report_texts(&mut ImportReportDialog::new(r));
+        assert!(has(&t, LAB_DROPPED), "{t:?}");
+        assert!(has(&t, "1 entry wasn't ours and was skipped"), "{t:?}");
     }
 
     fn report_texts(d: &mut ImportReportDialog) -> Vec<String> {

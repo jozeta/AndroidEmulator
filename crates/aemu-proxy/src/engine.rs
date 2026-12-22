@@ -1062,6 +1062,21 @@ struct AcceptLoop {
     blind: BlindSince,
 }
 
+/// Whether the internal connection `client`, accepted from `peer`, is this
+/// process's own. Only a proven "not ours" refuses: where the platform
+/// can't tell (Linux), the tag's port check stands alone.
+async fn hop_is_ours(client: &TcpStream, peer: SocketAddr) -> bool {
+    let Ok(local) = client.local_addr() else {
+        return false;
+    };
+    let pid = std::process::id();
+    let owned = tokio::task::spawn_blocking(move || {
+        aemu_platform::net::loopback_peer_owned_by(pid, peer, local)
+    })
+    .await;
+    !matches!(owned, Ok(Ok(false)))
+}
+
 async fn accept_loop(l: AcceptLoop) {
     let active = Arc::new(AtomicUsize::new(0));
     loop {
@@ -1101,26 +1116,41 @@ async fn accept_loop(l: AcceptLoop) {
         }
         let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
         if let Some(tag) = hop {
-            engine
-                .store
-                .set_redirect_package_for_conn(&l.device, conn, tag.label);
             active.fetch_add(1, Ordering::SeqCst);
             total.fetch_add(1, Ordering::SeqCst);
             let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
-            tokio::spawn(relay(
-                DeviceSide {
-                    _handle: None,
-                    io: client,
-                },
-                RelayTo {
-                    inner_addr: l.inner_addr,
-                    conn,
-                    redirect_http: tag.http_port,
-                },
-                Arc::clone(&l.ctx),
-                l.token.clone(),
-                guard,
-            ));
+            let engine = Arc::clone(engine);
+            let device = l.device.clone();
+            let to = RelayTo {
+                inner_addr: l.inner_addr,
+                conn,
+                redirect_http: tag.http_port,
+            };
+            let (ctx, token) = (Arc::clone(&l.ctx), l.token.clone());
+            tokio::spawn(async move {
+                // The tag names the port only: the connection must also be
+                // our own (another process may share a port where the OS
+                // allows it, as Windows does with SO_REUSEADDR).
+                if !hop_is_ours(&client, peer).await {
+                    tracing::warn!("a tagged connection wasn't this app's own; it was closed");
+                    drop(guard);
+                    return;
+                }
+                engine
+                    .store
+                    .set_redirect_package_for_conn(&device, conn, tag.label);
+                relay(
+                    DeviceSide {
+                        _handle: None,
+                        io: client,
+                    },
+                    to,
+                    ctx,
+                    token,
+                    guard,
+                )
+                .await;
+            });
             continue;
         }
         let at = Instant::now();

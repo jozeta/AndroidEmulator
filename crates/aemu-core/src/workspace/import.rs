@@ -116,6 +116,10 @@ pub struct ImportReport {
     /// was over its cap or newer, and was left out whole (also counted in
     /// `skipped_entries`).
     pub assessment_dropped: bool,
+    /// The bundle's `lab.json` failed its checks (a plain flag, damage),
+    /// was over its cap or newer, and was left out whole (also counted in
+    /// `skipped_entries`).
+    pub lab_dropped: bool,
     /// APKs whose workbench notes the bundle brought where this computer
     /// had none (M7 D13.1).
     pub annotations_restored: usize,
@@ -141,6 +145,7 @@ impl std::fmt::Debug for ImportReport {
             .field("certificate_dropped", &self.certificate_dropped)
             .field("from_session", &self.from_session)
             .field("assessment_dropped", &self.assessment_dropped)
+            .field("lab_dropped", &self.lab_dropped)
             .field("annotations_restored", &self.annotations_restored)
             .field("annotations_kept", &self.annotations_kept.len())
             .field("annotations_dropped", &self.annotations_dropped)
@@ -678,6 +683,7 @@ fn import_bundle_with(
     // it) and written again in our own form. One that fails them, is over
     // its cap or is newer is left out whole and counted as skipped.
     let mut lab = None;
+    let mut lab_dropped = false;
     if let Some(index) = found.lab {
         let (bytes, over) = read_index(&mut archive, index, caps.lab, &mut meter, LAB_FILE)?;
         let read = match over {
@@ -686,7 +692,10 @@ fn import_bundle_with(
         };
         match read {
             Some(json) => lab = Some(json),
-            None => found.skipped += 1,
+            None => {
+                found.skipped += 1;
+                lab_dropped = true;
+            }
         }
     }
 
@@ -799,6 +808,7 @@ fn import_bundle_with(
         certificate_dropped,
         from_session: false,
         assessment_dropped,
+        lab_dropped,
         annotations_restored: restored,
         annotations_from: (!kept.is_empty()).then(|| src.to_path_buf()),
         annotations_kept: kept,
@@ -1006,6 +1016,7 @@ fn import_session_with(
         annotations_dropped: 0,
         annotations_from: None,
         assessment_dropped: false,
+        lab_dropped: false,
     })
 }
 
@@ -1733,6 +1744,7 @@ mod tests {
             let id = WorkspaceId::parse(&r.id).unwrap();
             assert_eq!(f.store.lab(&id).unwrap().is_some(), kept);
             assert_eq!(r.skipped_entries, usize::from(!kept));
+            assert_eq!(r.lab_dropped, !kept);
         }
     }
 

@@ -1611,6 +1611,7 @@ mod tests {
             certificate_dropped: false,
             from_session: false,
             assessment_dropped: false,
+            lab_dropped: false,
             annotations_restored: 0,
             annotations_kept: vec![],
             annotations_dropped: 0,

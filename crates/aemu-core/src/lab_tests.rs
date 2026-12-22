@@ -889,7 +889,8 @@ fn flag_key_refused_at_depth_in_lab_json() {
         r#"{{"version":1,"pack":{pack},"progress":[{{"id":"c1","notes":"the \"flag\": was here"}}]}}"#
     );
     assert!(LabView::from_json(ok.as_bytes()).is_ok());
-    for key in [r#""flag""#, r#""FLAG""#, r#""flag""#, "\"Flag\" "] {
+    // `\u0066lag` is `flag` escaped (final review item 22).
+    for key in [r#""flag""#, r#""FLAG""#, r#""\u0066lag""#, "\"Flag\" "] {
         let bad = format!(
             r#"{{"version":1,"pack":{pack},"x":{{"a":[{{"b":{{{key}:"FLAG{{x}}"}}}}]}},"progress":[]}}"#
         );

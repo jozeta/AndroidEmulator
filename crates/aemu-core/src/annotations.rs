@@ -46,13 +46,16 @@ pub const MAX_BOOKMARKS: usize = 500;
 pub const MAX_BOOKMARK_CHARS: usize = 200;
 /// Largest notes file read or written.
 pub const MAX_ANNOTATION_BYTES: u64 = 16 << 20;
-/// Longest app label a notes file keeps, in characters.
-pub const MAX_APP_LABEL: usize = 200;
+/// Longest app label a notes file keeps, in characters (as many as the
+/// dialog shows).
+pub const MAX_APP_LABEL: usize = 120;
 
 /// Whether `label` may be kept as a notes file's app: at most
-/// [`MAX_APP_LABEL`] characters, no control or bidi characters.
+/// [`MAX_APP_LABEL`] characters, no control or bidi characters, and
+/// nothing that looks like a secret (a local file's name may hold one).
 fn app_label_ok(label: &str) -> bool {
     label.chars().count() <= MAX_APP_LABEL
+        && !crate::secrets::has_secret(label)
         && !label.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
@@ -795,6 +798,26 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+
+    /// Final review item 15: a label that looks like a secret is never kept.
+    #[test]
+    fn secret_looking_app_label_is_blank() {
+        // secret-scan:allow (a fake token for the test)
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        assert_eq!(app_label(&format!("{token}.apk")), "");
+        assert_eq!(
+            app_label("com.example.app 1.2 (12)"),
+            "com.example.app 1.2 (12)"
+        );
+    }
+
+    /// Final review item 15: a label is kept only up to the length shown.
+    #[test]
+    fn label_capped_to_shown_length() {
+        let long = "a".repeat(121);
+        assert_eq!(app_label(&long), "");
+        assert_eq!(app_label(&long[..120]), long[..120]);
+    }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const CHECK: &str = "La/b;->a(Ljava/lang/String;)Z";

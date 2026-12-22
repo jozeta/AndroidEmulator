@@ -781,7 +781,13 @@ fn app_detail_failures_name_the_package_and_a_bad_name_never_reaches_adb() {
         )
     });
     assert!(matches!(u, ToolUpdate::AppDetailFailed { .. }), "{u:?}");
-    assert!(!argv(&h.adb_log)[before..].join(" ").contains("dumpsys"));
+    // The bad name never reaches adb. (The first AppDetail's late adb
+    // calls may land after `before`, so a plain `dumpsys` is no proof.)
+    let extra = argv(&h.adb_log)[before..].join(" ");
+    assert!(
+        !extra.contains("reboot") && !extra.contains("a b"),
+        "{extra}"
+    );
     h.quit(true);
 }
 
