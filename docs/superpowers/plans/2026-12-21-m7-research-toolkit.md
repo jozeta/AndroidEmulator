@@ -975,6 +975,9 @@ git commit -m "Hook native functions by offset, waiting for the library and chec
   - **JNI slot:** confirm from the JNI specification's "Interface Function Table" that `RegisterNatives` is index 215, so its byte offset is 215 × `Process.pointerSize`. Record the URL and date.
   - **Compatibility probe:** before adding the variant, build an `.aemutraffic` with `traces/x.json` naming `"presets":["jni"]`, read it with today's `load_attachments`, and record here that the flows load and `left_out == 1` (P-3). This check can't stay in the suite: once `Preset::Jni` exists, `"jni"` is known (pre-flight #5).
   - **Permanent test:** `unknown_preset_trace_left_out_session_opens` does the same with `"presets":["future"]`, a name no version knows, and asserts the flows load and `left_out == 1`.
+  - **Probe results (2026-12-22):**
+    - JNI slot: https://docs.oracle.com/en/java/javase/21/docs/specs/jni/functions.html, RegisterNatives "LINKAGE: Index 215 in the JNIEnv interface function table" (UnregisterNatives is 216), read 2026-12-22. `jni.js` reads `215 * Process.pointerSize`.
+    - Compatibility: with the 1.4.0 reader (before `Preset::Jni` existed), a session holding one flow and `traces/x.json` naming `"presets":["jni"]` loaded with `flows == 1`, and `load_attachments` gave `traces == 0`, `left_out == 1`. 1.4.0 opens such a session and leaves out only that trace, so the format stays 3 (plan call 5).
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

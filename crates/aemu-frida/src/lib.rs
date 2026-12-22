@@ -52,5 +52,6 @@ pub use script::{
     parse_overload, try_every_template, valid_script_name,
 };
 pub use trace::{
-    API_MAX_CHARS, ARG_MAX_CHARS, MAX_ARGS, Preset, TraceEvent, parse_trace_line, trace_line,
+    API_MAX_CHARS, ARG_MAX_CHARS, JNI_API, MAX_ARGS, MODULE_MAX_CHARS, Preset, TraceEvent,
+    jni_target, parse_trace_line, trace_line,
 };

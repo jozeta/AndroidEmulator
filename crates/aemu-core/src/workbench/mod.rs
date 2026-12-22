@@ -246,6 +246,16 @@ pub enum WorkbenchCommand {
         label: String,
         request: u64,
     },
+    /// A JNI registration's place (M7 D4.5): the library whose file name
+    /// is `lib_file` (a trace's module name, untrusted) at runtime `offset`
+    /// (the address − the module's `base`), mapped to its vaddr through the
+    /// library's load bias (`vaddr_of_offset`): `NativeAt`.
+    OpenNativeAt {
+        id: WorkbenchId,
+        lib_file: String,
+        offset: u64,
+        request: u64,
+    },
 }
 
 impl fmt::Debug for WorkbenchCommand {
@@ -391,6 +401,17 @@ impl fmt::Debug for WorkbenchCommand {
                 lib.len(),
                 label.len()
             ),
+            WorkbenchCommand::OpenNativeAt {
+                id,
+                lib_file,
+                offset,
+                request,
+            } => write!(
+                f,
+                "OpenNativeAt({}, lib_file: {} bytes, {offset:#x}, request: {request})",
+                id.0,
+                lib_file.len()
+            ),
         }
     }
 }
@@ -521,6 +542,12 @@ pub enum WorkbenchUpdate {
         template: Result<HookTemplate, HookRefusal>,
         abi: String,
     },
+    /// Where `OpenNativeAt` points: the library's key
+    /// (`NativeLibRow::key`) and the vaddr to disassemble from.
+    NativeAt {
+        lib: String,
+        vaddr: u64,
+    },
 }
 
 impl fmt::Debug for WorkbenchUpdate {
@@ -612,6 +639,9 @@ impl fmt::Debug for WorkbenchUpdate {
             WorkbenchUpdate::Summary(s) => write!(f, "{s:?}"),
             WorkbenchUpdate::NativeHook { template, abi } => {
                 write!(f, "NativeHook({template:?}, abi: {} bytes)", abi.len())
+            }
+            WorkbenchUpdate::NativeAt { lib, vaddr } => {
+                write!(f, "NativeAt(lib: {} bytes, {vaddr:#x})", lib.len())
             }
         }
     }

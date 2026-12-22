@@ -836,6 +836,24 @@ impl App {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
+        // The trace views' JNI rows: which apps have a workbench session
+        // on each device, and "Open in workbench" to that app's window.
+        for (device, w) in &self.windows {
+            if w.set_workbench_apps(self.workbenches.app_packages(device)) {
+                ctx.request_repaint_of(w.viewport());
+            }
+            for jump in w.take_native_jumps() {
+                if let Some(viewport) = self.workbenches.open_native_at(
+                    device,
+                    &jump.package,
+                    jump.lib_file,
+                    jump.offset,
+                ) {
+                    ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+                    ctx.request_repaint_of(viewport);
+                }
+            }
+        }
         workbench_out.extend(self.workbenches.sync());
         for command in workbench_out {
             self.send(command);

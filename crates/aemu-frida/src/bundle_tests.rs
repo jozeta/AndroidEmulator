@@ -710,6 +710,21 @@ fn screenshots_clears_0x2000_in_set_flags_add_flags_and_attributes() {
 }
 
 #[test]
+fn jni_preset_uses_table_slot_215() {
+    // jni.js's own text: every bundle carries the vendored bridge, which
+    // names _ZN3art symbols (pre-flight #3).
+    let js = JNI.source;
+    assert!(js.contains("215 * Process.pointerSize"));
+    assert!(!js.contains("_ZN3art"));
+    assert!(trace_bundle(&[Preset::Jni]).contains(JNI.path));
+    assert_eq!(JNI.path, "/trace/jni.js");
+    // Only names and offsets: the module and offset of each function, the
+    // rate cap of every trace event.
+    assert!(js.contains("Process.findModuleByAddress"));
+    assert!(js.contains("from './common.js'"));
+}
+
+#[test]
 fn trace_bundle_holds_only_chosen_presets() {
     let pkg = trace_bundle(&[Preset::Prefs, Preset::Crypto, Preset::Prefs]);
     let assets = check_package(&pkg, "/trace/main.js");

@@ -637,10 +637,16 @@ async fn run_ticketed(
 /// adds nothing (its "also" parts neither): workspace scripts need their
 /// own design, because a shared script runs as root. A run that keeps
 /// nothing doesn't count as the app's.
+///
+/// M7 plan call 5: [`Preset::Jni`](aemu_frida::Preset::Jni) is never
+/// written (workspaces don't hold the new presets, and 1.4.0 would refuse
+/// the whole `scripts.json` over a preset it doesn't know), so a JNI-only
+/// trace keeps nothing.
 fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
+    let saved = |p: &&aemu_frida::Preset| **p != aemu_frida::Preset::Jni;
     let kept = |kind: &crate::RunKind| match kind {
         crate::RunKind::Bypass(_) => kind.unpins(),
-        crate::RunKind::Trace(presets) => !presets.is_empty(),
+        crate::RunKind::Trace(presets) => presets.iter().any(|p| saved(&p)),
         crate::RunKind::Script { .. } => false,
     };
     let runs: Vec<&(String, crate::RunKind)> = runs.iter().filter(|(_, k)| kept(k)).collect();
@@ -675,7 +681,7 @@ fn frida_plan(runs: &[(String, crate::RunKind)]) -> Vec<FridaPlanEntry> {
         match kind {
             crate::RunKind::Bypass(_) => entry.unpin |= kind.unpins(),
             crate::RunKind::Trace(presets) => {
-                for p in presets {
+                for p in presets.iter().filter(saved) {
                     if !entry.presets.contains(p) {
                         entry.presets.push(*p);
                     }
@@ -1024,6 +1030,31 @@ mod tests {
         ]);
         assert_eq!(traced[0].presets, vec![Preset::ALL[0], Preset::ALL[1]]);
         assert!(!traced[0].unpin);
+    }
+
+    #[test]
+    fn jni_never_written_to_frida_plan() {
+        // Plan call 5: workspaces don't hold the new presets, and 1.4.0
+        // would refuse the whole scripts.json over an unknown one.
+        let plan = frida_plan(&[(
+            "com.a".into(),
+            RunKind::Trace(vec![Preset::Crypto, Preset::Jni]),
+        )]);
+        assert_eq!(plan[0].presets, vec![Preset::Crypto]);
+        assert!(frida_plan(&[("com.a".into(), RunKind::Trace(vec![Preset::Jni]))]).is_empty());
+        // A JNI-only trace doesn't make the app one of the recent ones.
+        let mut runs: Vec<(String, RunKind)> = (0..MAX_FRIDA_PLAN)
+            .map(|i| {
+                (
+                    format!("com.example.app{i}"),
+                    RunKind::Trace(vec![Preset::File]),
+                )
+            })
+            .collect();
+        runs.push(("com.jni".into(), RunKind::Trace(vec![Preset::Jni])));
+        let plan = frida_plan(&runs);
+        assert_eq!(plan.len(), MAX_FRIDA_PLAN);
+        assert!(plan.iter().all(|e| e.package != "com.jni"));
     }
 
     #[test]

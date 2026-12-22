@@ -989,6 +989,22 @@ impl DeviceWindow {
             .workbench_update(id, request, update)
     }
 
+    /// The apps with a workbench session open on this device (for the
+    /// trace view's JNI rows); whether that changed.
+    pub fn set_workbench_apps(&self, apps: Vec<String>) -> bool {
+        lock(&self.state)
+            .tools
+            .frida
+            .traces
+            .set_workbench_apps(apps)
+    }
+
+    /// The trace view's "Open in workbench" clicks, for the app to send to
+    /// the app's workbench window.
+    pub fn take_native_jumps(&self) -> Vec<crate::panels::traces::NativeJump> {
+        lock(&self.state).tools.frida.traces.take_jumps()
+    }
+
     /// A hook template from a workbench of this device's app: the Frida tab
     /// opens with it as a new unsaved script in the Scripts editor (a
     /// native hook keeps its library's ABI for the mismatch note).

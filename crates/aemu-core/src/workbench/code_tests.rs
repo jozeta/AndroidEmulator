@@ -927,6 +927,62 @@ async fn native_hook_answers_offset_template_from_the_session() {
     assert_eq!(failed_title(&missing), "That library isn't in this app");
 }
 
+/// M7 T10: a JNI row's runtime offset (address − `module.base`) opens the
+/// library's disassembly at the vaddr, through the load bias of a library
+/// whose lowest `PT_LOAD` isn't at 0 (pre-flight #30).
+#[tokio::test]
+async fn open_native_at_maps_offset_to_vaddr() {
+    let env = env();
+    let (id, label) = open(&env, &app_apk(&[]), 1).await;
+    assert_ne!(LIB_BASE & !0xfff, 0, "the test library must load above 0");
+    let at = |lib_file: &str, offset, request| WorkbenchCommand::OpenNativeAt {
+        id,
+        lib_file: lib_file.into(),
+        offset,
+        request,
+    };
+    let offset = LIB_BASE + 0x100 - (LIB_BASE & !0xfff);
+    let WorkbenchUpdate::NativeAt { lib, vaddr } = ask(&env, at("libfoo.so", offset, 2), 2).await
+    else {
+        panic!("not a NativeAt answer");
+    };
+    assert_eq!(lib, entry_key(&label, "lib/arm64-v8a/libfoo.so"));
+    assert_eq!(vaddr, LIB_BASE + 0x100);
+    // The answer's place disassembles fn_a.
+    let d = match ask(
+        &env,
+        WorkbenchCommand::Disassemble {
+            id,
+            lib,
+            start: DisasmStart::Address(vaddr),
+            request: 3,
+        },
+        3,
+    )
+    .await
+    {
+        WorkbenchUpdate::Disasm(d) => d,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(d.start, LIB_BASE + 0x100);
+    // An offset outside the library's code, one that overflows, a library
+    // the app doesn't have and a name that is a path: refused.
+    let outside = ask(&env, at("libfoo.so", 0x10_0000, 4), 4).await;
+    assert_eq!(
+        failed_title(&outside),
+        "That offset isn't in this library's code"
+    );
+    let overflow = ask(&env, at("libfoo.so", u64::MAX, 5), 5).await;
+    assert_eq!(
+        failed_title(&overflow),
+        "That offset isn't in this library's code"
+    );
+    let missing = ask(&env, at("libbar.so", offset, 6), 6).await;
+    assert_eq!(failed_title(&missing), "That library isn't in this app");
+    let path = ask(&env, at("lib/arm64-v8a/libfoo.so", offset, 7), 7).await;
+    assert_eq!(failed_title(&path), "That library isn't in this app");
+}
+
 // ---- caches, summary, limits ----
 
 #[tokio::test]

@@ -39,9 +39,9 @@ use crate::panels::menu::small_note;
 use crate::panels::viewer::next_request;
 use crate::theme::palette_of;
 use aemu_core::{
-    Command, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED, WorkbenchCommand,
-    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, call_this, framework_note,
-    java_method_hook, split_entry_key,
+    Command, DisasmStart, HexFile, HookTemplate, UserError, WORKBENCH_APP_CHANGED,
+    WorkbenchCommand, WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, call_this,
+    framework_note, java_method_hook, split_entry_key,
 };
 use code::{CodeAction, CodePane};
 use egui::{Button, CentralPanel, Id, Key, Modifiers, Panel, RichText, Ui, ViewportId};
@@ -312,6 +312,8 @@ pub struct WorkbenchWindow {
     summary: Option<WorkbenchSummary>,
     /// A native "Hook this" waiting for the core's template.
     hook_ask: Ask,
+    /// A trace's JNI row waiting for its library and vaddr (M7 D4.5).
+    native_at_ask: Ask,
     tree: TreeCache,
     hex: Option<HexPane>,
     manifest: ManifestView,
@@ -375,6 +377,7 @@ impl WorkbenchWindow {
             summary_ask: Ask::default(),
             summary: None,
             hook_ask: Ask::default(),
+            native_at_ask: Ask::default(),
             tree: TreeCache::default(),
             hex: None,
             manifest: ManifestView::default(),
@@ -419,6 +422,36 @@ impl WorkbenchWindow {
         if self.device.is_some() {
             self.device_abi = abi;
         }
+    }
+
+    /// The app's package when this window shows an installed app of
+    /// `device` and its session is open.
+    fn app_on(&self, device: &str) -> Option<&str> {
+        match &self.source {
+            WorkbenchSource::App { device: d, package }
+                if d == device && self.id.is_some() && self.opened.is_some() && !self.closed =>
+            {
+                Some(package)
+            }
+            _ => None,
+        }
+    }
+
+    /// A trace's JNI row: asks where library `lib_file` holds runtime
+    /// `offset`, then shows its disassembly there. False while the session
+    /// isn't open.
+    pub fn open_native_at(&mut self, lib_file: String, offset: u64) -> bool {
+        let Some(id) = self.id.filter(|_| self.opened.is_some()) else {
+            return false;
+        };
+        let request = self.native_at_ask.begin();
+        self.out.push(WorkbenchCommand::OpenNativeAt {
+            id,
+            lib_file,
+            offset,
+            request,
+        });
+        true
     }
 
     /// The user closed the window.
@@ -710,6 +743,19 @@ impl WorkbenchWindow {
             }
             Ok(_) => {
                 if let Some(why) = self.hook_ask.failed.take() {
+                    self.notice = Some(why);
+                }
+                return;
+            }
+            Err(u) => u,
+        };
+        let update = match self.native_at_ask.take(request, update) {
+            Ok(Some(WorkbenchUpdate::NativeAt { lib, vaddr })) => {
+                self.go(Place::Disasm(lib, DisasmStart::Address(vaddr)));
+                return;
+            }
+            Ok(_) => {
+                if let Some(why) = self.native_at_ask.failed.take() {
                     self.notice = Some(why);
                 }
                 return;
@@ -1087,6 +1133,37 @@ impl WorkbenchWindows {
         }
     }
 
+    /// The apps of `device` with a workbench window whose session is open.
+    pub fn app_packages(&self, device: &str) -> Vec<String> {
+        let mut apps: Vec<String> = self
+            .windows
+            .iter()
+            .filter_map(|h| lock(&h.state).app_on(device).map(str::to_owned))
+            .collect();
+        apps.sort();
+        apps.dedup();
+        apps
+    }
+
+    /// A trace's JNI row on `device`: the first open workbench window of
+    /// `package` there shows the library at the offset; its viewport (to
+    /// focus), or `None` when no such window is open.
+    pub fn open_native_at(
+        &self,
+        device: &str,
+        package: &str,
+        lib_file: String,
+        offset: u64,
+    ) -> Option<ViewportId> {
+        for h in &self.windows {
+            let mut w = lock(&h.state);
+            if w.app_on(device) == Some(package) && w.open_native_at(lib_file.clone(), offset) {
+                return Some(h.viewport);
+            }
+        }
+        None
+    }
+
     /// Says `text` in the window opened by `request` (and redraws it).
     pub fn notice(&self, ctx: &egui::Context, request: u64, text: &str) {
         for h in &self.windows {
@@ -1289,6 +1366,95 @@ mod tests {
                 .any(|c| matches!(c, WorkbenchCommand::Tree { from: 0, .. })),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn jni_row_opens_the_apps_workbench_at_the_vaddr() {
+        let mut set = WorkbenchWindows::default();
+        let app = |package: &str| WorkbenchSource::App {
+            device: "dev".into(),
+            package: package.into(),
+        };
+        let cmd = open_workbench(&mut set, app("com.a"));
+        // Not open yet: no app listed, nothing sent.
+        assert!(set.app_packages("dev").is_empty());
+        assert_eq!(
+            set.open_native_at("dev", "com.a", "libfoo.so".into(), 0x100),
+            None
+        );
+        let mut out = vec![];
+        set.route(
+            WorkbenchId(7),
+            open_request(&cmd),
+            opened("com.a 1"),
+            &mut out,
+        );
+        open_one(&mut set, 8);
+        set.sync();
+        assert_eq!(set.app_packages("dev"), ["com.a"]);
+        assert!(set.app_packages("other").is_empty());
+        assert_eq!(
+            set.open_native_at("dev", "com.b", "libfoo.so".into(), 0x100),
+            None
+        );
+        assert!(
+            set.open_native_at("dev", "com.a", "libfoo.so".into(), 0x100)
+                .is_some()
+        );
+        let sent = workbench_commands(set.sync());
+        let Some(request) = sent.iter().find_map(|c| match c {
+            WorkbenchCommand::OpenNativeAt {
+                id: WorkbenchId(7),
+                lib_file,
+                offset: 0x100,
+                request,
+            } if lib_file == "libfoo.so" => Some(*request),
+            _ => None,
+        }) else {
+            panic!("{sent:?}");
+        };
+        // The answer goes to the library's disassembly at the vaddr.
+        set.route(
+            WorkbenchId(7),
+            request,
+            WorkbenchUpdate::NativeAt {
+                lib: "base.apk/lib/arm64-v8a/libfoo.so".into(),
+                vaddr: 0x4100,
+            },
+            &mut out,
+        );
+        assert_eq!(
+            set.with(0, |w| w.nav().current().cloned()),
+            Some(Place::Disasm(
+                "base.apk/lib/arm64-v8a/libfoo.so".into(),
+                DisasmStart::Address(0x4100)
+            ))
+        );
+        // A refusal is said in the window.
+        assert!(
+            set.open_native_at("dev", "com.a", "libfoo.so".into(), 1)
+                .is_some()
+        );
+        let request = workbench_commands(set.sync())
+            .iter()
+            .find_map(|c| match c {
+                WorkbenchCommand::OpenNativeAt { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("sent");
+        set.route(
+            WorkbenchId(7),
+            request,
+            WorkbenchUpdate::Failed(uerr("That offset isn't in this library's code", "")),
+            &mut out,
+        );
+        assert!(
+            set.with(0, |w| w.notice.clone())
+                .is_some_and(|n| n.contains("That offset isn't in this library's code")),
+        );
+        // A closed window is no longer listed.
+        set.with(0, |w| w.close());
+        assert!(set.app_packages("dev").is_empty());
     }
 
     #[test]

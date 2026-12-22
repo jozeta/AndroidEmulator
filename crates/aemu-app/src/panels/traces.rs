@@ -46,6 +46,50 @@ pub const VIEW_MIN: f32 = 320.0;
 
 /// No trace to show yet.
 pub const NO_TRACES: &str = "No traces yet. Trace an app to record its API calls here.";
+/// A JNI row's link to its function's disassembly (M7 D4.5).
+pub const OPEN_IN_WORKBENCH: &str = "Open in workbench";
+/// Why that link is off: no workbench session for the trace's app.
+pub const OPEN_APP_IN_WORKBENCH_FIRST: &str = "Open the app in the workbench first";
+
+/// A JNI row's "Open in workbench": the app's workbench opens library
+/// `lib_file` at runtime `offset`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeJump {
+    pub package: String,
+    pub lib_file: String,
+    pub offset: u64,
+}
+
+impl std::fmt::Debug for NativeJump {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NativeJump(package: {} bytes, lib_file: {} bytes, {:#x})",
+            self.package.len(),
+            self.lib_file.len(),
+            self.offset
+        )
+    }
+}
+
+/// The workbench link of `e`, traced in `package`: `None` when `e` isn't a
+/// JNI registration with a library and an offset; the reason when no
+/// workbench session of `package` is open (`open`).
+pub fn workbench_jump(
+    e: &TraceEvent,
+    package: &str,
+    open: &[String],
+) -> Option<Result<NativeJump, &'static str>> {
+    let (lib_file, offset) = aemu_core::jni_target(e)?;
+    if !open.iter().any(|p| p == package) {
+        return Some(Err(OPEN_APP_IN_WORKBENCH_FIRST));
+    }
+    Some(Ok(NativeJump {
+        package: package.to_owned(),
+        lib_file,
+        offset,
+    }))
+}
 
 /// Where traces come from (the core's [`TraceStore`]; a fake in tests).
 pub trait TraceSource {
@@ -330,6 +374,11 @@ pub struct TraceView {
     pending_row: Option<usize>,
     /// The row to scroll to in the next pass.
     scroll_to: Option<usize>,
+    /// The apps with a workbench session open on this window's device
+    /// (set by the app each pass).
+    workbench_apps: Vec<String>,
+    /// "Open in workbench" clicks, for the app to send.
+    jumps: Vec<NativeJump>,
 }
 
 /// A value from the trace as one plain, cut line.
@@ -454,6 +503,19 @@ impl TraceView {
     #[cfg(test)]
     pub fn rows(&self) -> &[TraceEvent] {
         &self.rows
+    }
+
+    /// The apps with a workbench session open on this device; whether
+    /// that changed (the window redraws).
+    pub fn set_workbench_apps(&mut self, apps: Vec<String>) -> bool {
+        let changed = self.workbench_apps != apps;
+        self.workbench_apps = apps;
+        changed
+    }
+
+    /// The "Open in workbench" clicks since the last call.
+    pub fn take_jumps(&mut self) -> Vec<NativeJump> {
+        std::mem::take(&mut self.jumps)
     }
 
     /// The selected call.
@@ -653,13 +715,25 @@ impl TraceView {
         // the view's own height: the table takes what is left.
         self.pager(ui, &meta);
         let selected = self.selected_row().cloned();
+        let link = selected
+            .as_ref()
+            .and_then(|e| workbench_jump(e, &meta.package, &self.workbench_apps));
         let rest = ui.available_height();
         let detail = selected
             .as_ref()
             .map_or(0.0, |_| (rest * 0.4).clamp(DETAIL_MIN, DETAIL_HEIGHT));
-        // The detail box's frame and the space above it.
+        // The detail box's frame and the space above it, and a JNI row's
+        // link with its reason.
         let framing = if selected.is_some() { 24.0 } else { 0.0 };
-        self.table(ui, id, (rest - detail - framing).max(TABLE_MIN));
+        let link_height = if link.is_some() { 48.0 } else { 0.0 };
+        self.table(
+            ui,
+            id,
+            (rest - detail - framing - link_height).max(TABLE_MIN),
+        );
+        if let Some(link) = link {
+            self.link_ui(ui, link);
+        }
         if let Some(e) = selected {
             ui.add_space(4.0);
             let hl = self
@@ -668,6 +742,24 @@ impl TraceView {
                 .unwrap_or_else(|| Arc::new(Highlighter::empty()));
             let (text, marks) = detail_marks(&e, &hl, &mut self.marks);
             crate::dialogs::text_box_marked(ui, &text, "frida-trace-detail", detail, (&hl, &marks));
+        }
+    }
+
+    /// A JNI row's "Open in workbench", off with its reason as text when
+    /// the app has no workbench session open.
+    fn link_ui(&mut self, ui: &mut Ui, link: Result<NativeJump, &'static str>) {
+        ui.add_space(4.0);
+        let clicked = ui
+            .add_enabled(link.is_ok(), egui::Button::new(OPEN_IN_WORKBENCH))
+            .clicked();
+        match link {
+            Ok(jump) if clicked => {
+                self.jumps.push(jump);
+                // The main window hands it to the workbench window.
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+            Ok(_) => {}
+            Err(why) => muted(ui, why),
         }
     }
 
@@ -1887,5 +1979,78 @@ mod tests {
         assert_eq!(m.step(&src, "d", &hl, &mut list), (2, 2));
         let counts: Vec<usize> = (0..5).map(|w| listed(&list, &hl, w).len()).collect();
         assert_eq!(counts, [0, 0, 1, 0, 1], "a.b, m0, needle, threw, 42");
+    }
+
+    fn jni_call() -> TraceEvent {
+        TraceEvent {
+            preset: aemu_core::Preset::Jni,
+            ..call(
+                "JNIEnv.RegisterNatives",
+                &[
+                    "com.example.app.Main",
+                    "nativeCall",
+                    "()V",
+                    "libfoo.so",
+                    "0x1f00",
+                ],
+                None,
+            )
+        }
+    }
+
+    #[test]
+    fn open_in_workbench_needs_open_session_reason() {
+        let e = jni_call();
+        let open = vec!["com.example.app".to_owned()];
+        // Not a JNI row: no link.
+        assert_eq!(
+            workbench_jump(&call("a.B.m", &[], None), "com.example.app", &open),
+            None
+        );
+        // No workbench session for the app: the reason.
+        assert_eq!(
+            workbench_jump(&e, "com.example.app", &[]),
+            Some(Err(OPEN_APP_IN_WORKBENCH_FIRST))
+        );
+        assert_eq!(
+            workbench_jump(&e, "com.other", &open),
+            Some(Err(OPEN_APP_IN_WORKBENCH_FIRST))
+        );
+        let jump = NativeJump {
+            package: "com.example.app".into(),
+            lib_file: "libfoo.so".into(),
+            offset: 0x1f00,
+        };
+        assert_eq!(
+            workbench_jump(&e, "com.example.app", &open),
+            Some(Ok(jump.clone()))
+        );
+
+        // The view: the reason as text under a disabled button, then the
+        // button queues the jump once a session is open.
+        let src = FakeTraces::with_device("t1", vec![jni_call()]);
+        let ctx = egui::Context::default();
+        let mut v = TraceView::default();
+        pass(&ctx, &mut v, &src, vec![], 1.0);
+        let shown = click(&ctx, &mut v, &src, "JNIEnv.RegisterNatives", 1.0);
+        assert!(v.selected_row().is_some());
+        assert!(
+            shown.iter().any(|(t, _)| t == OPEN_APP_IN_WORKBENCH_FIRST),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(|(t, _)| t == OPEN_IN_WORKBENCH),
+            "{shown:?}"
+        );
+        click(&ctx, &mut v, &src, OPEN_IN_WORKBENCH, 1.0);
+        assert!(v.take_jumps().is_empty(), "disabled");
+        v.set_workbench_apps(open);
+        let shown = click(&ctx, &mut v, &src, OPEN_IN_WORKBENCH, 1.0);
+        assert!(
+            !shown.iter().any(|(t, _)| t == OPEN_APP_IN_WORKBENCH_FIRST),
+            "{shown:?}"
+        );
+        assert_eq!(v.take_jumps(), vec![jump]);
+        assert!(v.take_jumps().is_empty());
     }
 }

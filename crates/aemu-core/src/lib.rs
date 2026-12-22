@@ -105,7 +105,7 @@ pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_frida::OutputKind;
 /// Frida's device side as the UI sees it (from `aemu-frida`).
 pub use aemu_frida::{
-    BypassPart, InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent,
+    BypassPart, InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent, jni_target,
 };
 /// Custom scripts' templates (M6 decision 2), filled in by the workbench's
 /// "Hook this" (from `aemu-frida`).

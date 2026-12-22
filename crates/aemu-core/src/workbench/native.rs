@@ -622,9 +622,107 @@ pub(super) async fn hook(
     .await
 }
 
+/// How well a library of `abi` fits the device a JNI row came from: the
+/// emulator runs the host's ABI (`arm64-v8a` on Apple Silicon, `x86_64`
+/// on x64), so that one first (0), its 32-bit partner next (1), any other
+/// last (2).
+fn abi_rank(abi: &str, host_arch: &str) -> u8 {
+    let (own, partner) = match host_arch {
+        "aarch64" => ("arm64-v8a", "armeabi-v7a"),
+        "x86_64" => ("x86_64", "x86"),
+        _ => return 2,
+    };
+    if abi == own {
+        0
+    } else if abi == partner {
+        1
+    } else {
+        2
+    }
+}
+
+/// The library whose file name is exactly `file` (never a path), of the
+/// best-fitting ABI ([`abi_rank`]); the first in list order among equals.
+fn pick_lib<'a>(libs: &'a [NativeLib], file: &str, host_arch: &str) -> Option<&'a NativeLib> {
+    libs.iter()
+        .filter(|l| l.file == file)
+        .min_by_key(|l| abi_rank(&l.abi, host_arch))
+}
+
+/// Answers `OpenNativeAt`: the library named `file` (a trace's module
+/// name, untrusted: only compared with the list's names) and the vaddr of
+/// runtime `offset` in it (T9's `vaddr_of_offset`), when that lies in an
+/// executable `PT_LOAD` of the file.
+pub(super) async fn open_at(
+    core: &SharedCore,
+    s: &Arc<Session>,
+    at: (WorkbenchId, u64),
+    file: String,
+    offset: u64,
+) -> Result<WorkbenchUpdate, UserError> {
+    let list = list(core, s, at).await?;
+    on_session(s, move |_| {
+        let lib = pick_lib(&list.libs, &file, std::env::consts::ARCH).ok_or_else(no_lib)?;
+        let key = entry_key(&lib.apk, &lib.entry);
+        let (_, info) = find_lib(&list, &key)?;
+        let outside = || uerr("That offset isn't in this library's code", "", "");
+        let vaddr = super::hook::vaddr_of_offset(info, offset).ok_or_else(outside)?;
+        let in_code = info
+            .segments
+            .iter()
+            .any(|seg| seg.exec && vaddr >= seg.vaddr && vaddr - seg.vaddr < seg.filesz);
+        if !in_code {
+            return Err(outside());
+        }
+        Ok(WorkbenchUpdate::NativeAt { lib: key, vaddr })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lib(abi: &str, file: &str) -> NativeLib {
+        NativeLib {
+            apk: "base.apk".into(),
+            entry: format!("lib/{abi}/{file}"),
+            abi: abi.into(),
+            file: file.into(),
+            size: 0,
+            info: Err(String::new()),
+        }
+    }
+
+    #[test]
+    fn jni_library_prefers_the_host_abi() {
+        let libs = [
+            lib("arm64-v8a", "libfoo.so"),
+            lib("armeabi-v7a", "libfoo.so"),
+            lib("x86", "libfoo.so"),
+            lib("x86_64", "libfoo.so"),
+            lib("x86_64", "libbar.so"),
+        ];
+        let abi = |host| pick_lib(&libs, "libfoo.so", host).map(|l| l.abi.as_str());
+        assert_eq!(abi("aarch64"), Some("arm64-v8a"));
+        assert_eq!(abi("x86_64"), Some("x86_64"));
+        assert_eq!(abi("riscv64"), Some("arm64-v8a"), "first in list order");
+        // A 32-bit-only app on an arm64 host: its partner ABI.
+        let only32 = [lib("x86", "libfoo.so"), lib("armeabi-v7a", "libfoo.so")];
+        assert_eq!(
+            pick_lib(&only32, "libfoo.so", "aarch64").map(|l| l.abi.as_str()),
+            Some("armeabi-v7a")
+        );
+        // Exact file names only: never a path or a case-folded match.
+        for name in [
+            "libFOO.so",
+            "arm64-v8a/libfoo.so",
+            "lib/arm64-v8a/libfoo.so",
+            "",
+        ] {
+            assert!(pick_lib(&libs, name, "aarch64").is_none(), "{name}");
+        }
+    }
 
     #[test]
     fn symbol_row_carries_name_cut() {

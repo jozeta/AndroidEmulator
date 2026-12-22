@@ -1085,6 +1085,88 @@ mod tests {
         assert_eq!(left_out_note(1), "1 trace left out of the save: too large");
     }
 
+    /// A session with one flow and the trace attachment `a`, saved and
+    /// read back: what loaded and the file's manifest version.
+    fn save_and_load(a: Attachment) -> (aemu_proxy::LoadReport, u64) {
+        let tmp = tempfile::tempdir().unwrap();
+        let flows = aemu_proxy::FlowStore::new(
+            tmp.path().join("spill"),
+            aemu_proxy::StoreLimits::default(),
+        );
+        let id = flows.begin(
+            aemu_proxy::NewFlow {
+                started: at(0),
+                device: "dev".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "example.com".into(),
+                path: "/".into(),
+                protocol: None,
+                transport: aemu_proxy::Transport::Tcp,
+                origin: aemu_proxy::Origin::Device,
+            },
+            Vec::new(),
+        );
+        flows.finish(id, aemu_proxy::FlowState::Complete);
+        let dest = tmp.path().join("s.aemutraffic");
+        aemu_proxy::save_session_with(&flows, &flows.ids(), &dest, "1.5.0", &[a]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        let version = manifest["version"].as_u64().unwrap();
+        let (_, report) = aemu_proxy::load_session(&dest, tmp.path().join("l")).unwrap();
+        (report, version)
+    }
+
+    /// One saved trace whose details name `presets` (raw ids).
+    fn attachment_naming(presets: serde_json::Value) -> Attachment {
+        let mut a = saved_copies("dev", "x", 1).remove(0);
+        let mut meta: serde_json::Value = serde_json::from_slice(&a.meta).unwrap();
+        meta["presets"] = presets;
+        a.meta = serde_json::to_vec(&meta).unwrap();
+        a
+    }
+
+    #[test]
+    fn unknown_preset_trace_left_out_session_opens() {
+        // A preset no version knows (as 1.4.0 sees "jni"): only the trace
+        // is left out, the session's flows still open (P-3).
+        let (report, _) = save_and_load(attachment_naming(serde_json::json!(["future"])));
+        assert_eq!(report.flows, 1);
+        let got = TraceStore::default().load_attachments(1, "s.aemutraffic", &report.attachments);
+        assert_eq!((got.traces, got.left_out), (0, 1));
+    }
+
+    #[test]
+    fn session_format_stays_3_with_jni_trace() {
+        // Plan call 5: a JNI trace needs no new format; 1.4.0 leaves out
+        // only that trace (see the test above).
+        let store = TraceStore::default();
+        store.begin_at("dev", RunId(1), "com.a", &[Preset::Jni], at(0), at(1));
+        let jni = TraceEvent {
+            preset: Preset::Jni,
+            api: "JNIEnv.RegisterNatives".into(),
+            args: ["Lcom/a/Main;", "nativeCall", "()V", "libfoo.so", "0x1f00"]
+                .map(String::from)
+                .to_vec(),
+            ret: None,
+            ..event(1)
+        };
+        store.push("dev", RunId(1), std::slice::from_ref(&jni));
+        store.end("dev", RunId(1));
+        let a = store.attachments("dev").0.remove(0);
+        let (report, version) = save_and_load(a);
+        assert_eq!(version, 3);
+        assert_eq!(report.flows, 1);
+        let loaded = TraceStore::default();
+        let got = loaded.load_attachments(1, "s.aemutraffic", &report.attachments);
+        assert_eq!((got.traces, got.left_out), (1, 0));
+        let m = &loaded.loaded_traces()[0];
+        assert_eq!(m.presets, vec![Preset::Jni]);
+        assert_eq!(loaded.loaded_trace_page(&m.name, 0, 10), vec![jni]);
+    }
+
     #[test]
     fn trace_query_matches_args() {
         let e = TraceEvent {

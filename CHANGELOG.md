@@ -4,6 +4,13 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **JNI registrations trace preset.** Trace… has a **JNI registrations** preset that records every
+  native method an app registers with `RegisterNatives` (taken from the JNIEnv function table): its
+  class, method name, JNI signature, library and offset, names and offsets only. With a call
+  selected, **Open in workbench** opens that library's disassembly at the function in the app's
+  workbench window ("Open the app in the workbench first" while none is open). Workspaces don't
+  keep this preset. 1.4.0 leaves out traces that include JNI registrations when it opens a 1.5.0
+  session.
 - **Native "Hook this" by offset.** In the workbench's Native tab, Hook this is on every function
   row of Symbols and Exports and on every disassembly header, exported or not (a symbol whose
   name the reader cut too, and a disassembly started at an address). The template hooks the

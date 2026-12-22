@@ -229,6 +229,9 @@ impl BypassPart {
     }
 }
 
+/// The JNI registrations preset (M7 D4.5).
+pub(crate) const JNI: JsAsset = js!("trace/jni.js");
+
 /// The module of one preset (`/trace/<id>.js`).
 fn preset_asset(p: Preset) -> JsAsset {
     match p {
@@ -238,6 +241,7 @@ fn preset_asset(p: Preset) -> JsAsset {
         Preset::Intents => js!("trace/intents.js"),
         Preset::Prefs => js!("trace/prefs.js"),
         Preset::WebView => js!("trace/webview.js"),
+        Preset::Jni => JNI,
     }
 }
 
