@@ -363,6 +363,37 @@ fn open_route_picks_the_kind_by_extension() {
     assert_eq!(open_route(dir.path()).unwrap_err(), RouteError::Unreadable);
 }
 
+#[cfg(unix)]
+#[test]
+fn open_route_refuses_a_link_to_a_valid_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.gpx");
+    std::fs::write(&real, gpx("<wpt lat=\"1\" lon=\"2\"/>")).unwrap();
+    assert!(open_route(&real).is_ok());
+    let link = dir.path().join("link.gpx");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(open_route(&link).unwrap_err(), RouteError::Unreadable);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_route_refuses_a_fifo_without_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.gpx");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_route(&fifo));
+    });
+    // With no writer, a blocking open of a FIFO never returns.
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("open_route hung on a FIFO");
+    assert_eq!(got.unwrap_err(), RouteError::Unreadable);
+}
+
 #[test]
 fn kmz_refused_with_unzip_hint() {
     let dir = tempfile::tempdir().unwrap();

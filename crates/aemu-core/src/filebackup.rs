@@ -1081,7 +1081,7 @@ fn valid_parts(parts: &[BackupPart], size: u64, sha256: &str) -> bool {
 
 /// Opens a plain file for reading, never through a link (and never
 /// blocking on a FIFO).
-fn open_plain(path: &Path) -> io::Result<File> {
+pub(crate) fn open_plain(path: &Path) -> io::Result<File> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(invalid_data("not a plain file"));

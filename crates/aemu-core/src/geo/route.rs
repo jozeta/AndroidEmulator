@@ -131,7 +131,7 @@ impl RouteError {
 }
 
 /// Reads a route file: at most [`MAX_ROUTE_BYTES`] (read with
-/// `take(cap + 1)`), a plain file only. `.kml` is KML and anything else
+/// `take(cap + 1)`), a plain file only (never a link or a FIFO). `.kml` is KML and anything else
 /// GPX; a `.kmz`, or any zip, is refused with the way round.
 pub fn open_route(path: &Path) -> Result<Vec<Track>, RouteError> {
     let ext = path
@@ -141,10 +141,9 @@ pub fn open_route(path: &Path) -> Result<Vec<Track>, RouteError> {
     if ext.as_deref() == Some("kmz") {
         return Err(RouteError::Kmz);
     }
-    let file = std::fs::File::open(path).map_err(|_| RouteError::Unreadable)?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(RouteError::Unreadable);
-    }
+    // Never through a link, and never blocking on a FIFO: checked before
+    // the open, opened with `O_NOFOLLOW | O_NONBLOCK`, checked again.
+    let file = crate::filebackup::open_plain(path).map_err(|_| RouteError::Unreadable)?;
     let mut bytes = Vec::new();
     file.take(MAX_ROUTE_BYTES + 1)
         .read_to_end(&mut bytes)
