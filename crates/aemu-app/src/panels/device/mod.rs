@@ -351,10 +351,12 @@ impl DeviceTab {
         if !self.running {
             show_reason(ui, NOT_RUNNING);
         }
-        // The hinge is asked for once per run, when Sensors and pose opens.
+        // The hinge is asked for once per run, when Sensors and pose opens;
+        // after a failure only when the user asks again.
         if self.running
             && self.is_open(Group::Sensors)
             && self.sensors.hinge.is_none()
+            && !self.sensors.hinge_failed
             && !self.sim_wait.contains(&SimCommandKind::ProbeHinge)
         {
             self.sim_wait.push(SimCommandKind::ProbeHinge);

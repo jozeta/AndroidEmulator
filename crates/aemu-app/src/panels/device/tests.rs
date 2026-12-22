@@ -518,3 +518,38 @@ fn a_failure_lands_in_its_own_group() {
     assert!(tab.biometrics.note.as_ref().unwrap().bad);
     assert_eq!(tab.phone.call_note, None);
 }
+
+fn hinge_failed() -> SimUpdate {
+    SimUpdate::Failed {
+        kind: SimCommandKind::ProbeHinge,
+        error: UserError {
+            title: "Couldn't ask for the hinge: Unavailable".into(),
+            next_step: "Try again.".into(),
+            details: String::new(),
+        },
+    }
+}
+
+#[test]
+fn failed_hinge_probe_is_not_sent_again_until_asked() {
+    let ctx = egui::Context::default();
+    let mut tab = running_with(Group::Sensors);
+    let (_, out) = draw(&ctx, &mut tab);
+    assert_eq!(sims(&out), vec![SimCommand::ProbeHinge]);
+    tab.apply_sim(hinge_failed());
+    for _ in 0..5 {
+        let (texts, out) = draw(&ctx, &mut tab);
+        assert!(out.is_empty(), "sent again: {out:?}");
+        assert!(texts.iter().any(|t| t == "Check again"), "{texts:?}");
+    }
+    // The user asks again: one probe.
+    let mut all = sims(&click(&ctx, &mut tab, "Check again"));
+    all.extend(sims(&draw(&ctx, &mut tab).1));
+    assert_eq!(all, vec![SimCommand::ProbeHinge]);
+    // After another failure, a new run asks again by itself.
+    tab.apply_sim(hinge_failed());
+    assert!(draw(&ctx, &mut tab).1.is_empty());
+    tab.device_stopped();
+    let (_, out) = draw(&ctx, &mut tab);
+    assert_eq!(sims(&out), vec![SimCommand::ProbeHinge]);
+}

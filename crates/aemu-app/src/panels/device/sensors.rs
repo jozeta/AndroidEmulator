@@ -112,6 +112,9 @@ pub struct SensorsGroup {
     pub note: Option<Note>,
     /// Whether the device has a hinge (asked once per run).
     pub hinge: Option<bool>,
+    /// Asking for the hinge failed in this run: not asked again until the
+    /// user presses Check again or the device restarts.
+    pub hinge_failed: bool,
     pub posture_note: Option<Note>,
     /// What the last sensor change set (for its note).
     sent: Option<&'static str>,
@@ -124,6 +127,7 @@ impl Default for SensorsGroup {
             rotation: ["0", "0", "0"].map(str::to_owned),
             note: None,
             hinge: None,
+            hinge_failed: false,
             posture_note: None,
             sent: None,
         }
@@ -168,15 +172,18 @@ impl SensorsGroup {
 
     pub(super) fn failed(&mut self, kind: SimCommandKind, note: Note) {
         match kind {
-            SimCommandKind::SetPosture | SimCommandKind::ProbeHinge => {
+            SimCommandKind::ProbeHinge => {
+                self.hinge_failed = true;
                 self.posture_note = Some(note);
             }
+            SimCommandKind::SetPosture => self.posture_note = Some(note),
             _ => self.note = Some(note),
         }
     }
 
     pub(super) fn device_stopped(&mut self) {
         self.hinge = None;
+        self.hinge_failed = false;
         self.sent = None;
     }
 
@@ -256,6 +263,13 @@ impl SensorsGroup {
 
     fn posture_ui(&mut self, ui: &mut Ui, cx: &mut Cx<'_>) {
         match self.hinge {
+            None if self.hinge_failed => {
+                show_reason(ui, "Couldn't tell whether the device has a hinge.");
+                if ui.button("Check again").clicked() {
+                    self.hinge_failed = false;
+                    self.posture_note = None;
+                }
+            }
             None => show_reason(ui, "Checking whether the device has a hinge…"),
             Some(false) => show_reason(ui, NO_HINGE),
             Some(true) => {
