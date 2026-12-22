@@ -457,10 +457,10 @@ async fn our_restart_holds_redirect() {
     );
     assert_eq!(RESTART_HOLD, Duration::from_secs(30));
     // An unreadable check removes nothing; an app never seen running
-    // isn't taken for stopped.
+    // isn't taken for stopped, but whether it is still installed is read.
     assert_eq!(verdict(&mut e, None, now), Verdict::Keep);
     e.seen_alive = false;
-    assert_eq!(verdict(&mut e, Some(0), now), Verdict::Keep);
+    assert_eq!(verdict(&mut e, Some(0), now), Verdict::CheckInstalled);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -968,4 +968,79 @@ async fn a_late_stop_never_closes_a_newer_pair() {
     );
     ports.stop(DEV, UID, new.generation).await;
     assert!(!accepts(new.tls) && !accepts(new.http));
+}
+
+/// Quit and a bounded proxy off sweep the device's rules before they
+/// return (no detached sweep that the runtime's end or a stop can skip).
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_and_bounded_off_sweep_before_returning() {
+    let f = redirect_on_with_scripted_adb().await;
+    crate::proxy::quit(&f.core).await;
+    assert!(f.calls().contains(&DevCall::Sweep), "quit: {:?}", f.calls());
+    assert!(!f.dirty());
+
+    let f = redirect_on_with_scripted_adb().await;
+    crate::proxy::off_bounded(&f.core, DEV).await;
+    assert!(f.calls().contains(&DevCall::Sweep), "off: {:?}", f.calls());
+    assert!(!f.dirty());
+}
+
+/// The uid's packages as the device lists them after `PKG`'s uninstall:
+/// its uid reused by a new app.
+const PM_REUSED: &str = "package:com.other uid:10200\npackage:com.newapp uid:10123\n";
+
+/// A redirect whose app never ran, then was uninstalled (its uid reused):
+/// the next process check reads the packages again and removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uninstalled_app_never_seen_running_loses_its_redirect() {
+    let f = fx(DeviceKind::Research, true);
+    f.alive.store(0, Ordering::SeqCst);
+    on(&f.core, DEV, PKG).await.expect("on");
+    // Still installed and not started yet: kept.
+    on_log_lines(&f.core, DEV, &[death(PKG)]);
+    until("the check", || f.alive_checks() >= 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!f.off_ran_for(UID));
+    assert_eq!(f.rows().len(), 1);
+    // Uninstalled; a new app has the uid now.
+    let l = f.log.clone();
+    f.core
+        .proxy
+        .redirects
+        .set_fake(Arc::new(move |call: &DevCall| {
+            lock(&l).push(call.clone());
+            Ok(match call {
+                DevCall::Packages => PM_REUSED.to_owned(),
+                DevCall::Alive(_) => "aemu-redir-alive: 0\n".to_owned(),
+                _ => String::new(),
+            })
+        }));
+    tokio::time::sleep(MARKER_GAP).await;
+    on_log_lines(&f.core, DEV, &[death(PKG)]);
+    until("off", || f.calls().contains(&DevCall::Off(UID))).await;
+    until("row gone", || f.rows().is_empty()).await;
+}
+
+/// Our own uninstall of a redirected package (the patched install) ends
+/// its redirect at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn our_uninstall_ends_the_redirect() {
+    let f = redirect_on_with_scripted_adb().await;
+    package_gone(&f.core, DEV, PKG).await;
+    assert!(f.calls().contains(&DevCall::Off(UID)));
+    assert!(f.rows().is_empty());
+}
+
+/// A device gone with redirects (no adb) is marked: when its next boot
+/// wait fails before the device-up sweep, the next proxy on sweeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn device_gone_marks_rules_for_the_next_proxy_on() {
+    let f = redirect_on_with_scripted_adb().await;
+    crate::proxy::device_gone(&f.core, DEV);
+    until("state", || f.rows().is_empty()).await;
+    assert!(f.dirty(), "rules may remain on the device");
+    let before = f.calls().len();
+    sweep_if_marked(&f.core, DEV).await;
+    assert_eq!(f.calls()[before..], [DevCall::Sweep]);
+    assert!(!f.dirty());
 }

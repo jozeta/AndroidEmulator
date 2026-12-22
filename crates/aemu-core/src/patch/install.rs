@@ -220,6 +220,17 @@ pub(crate) async fn install_on(
     Err(install_failure(&file_name, &reason, installed.is_some()))
 }
 
+/// Whether [`install_on`]'s `pm uninstall` ran, from its result: it runs
+/// only when the confirm named it (`named`), and an error after it says
+/// so with [`UNINSTALLED_NOTE`].
+pub(crate) fn uninstall_ran(done: &Result<(), UserError>, named: bool) -> bool {
+    named
+        && match done {
+            Ok(()) => true,
+            Err(e) => e.next_step.starts_with(UNINSTALLED_NOTE),
+        }
+}
+
 /// A failed install of `file_name` with the device's answer `reason`
 /// (mapped as Apps → Install APK maps it; the answer itself is the
 /// error's details), its next step starting with [`UNINSTALLED_NOTE`]
@@ -263,6 +274,16 @@ mod tests {
         // A device name can't add lines to the confirm.
         let (text, _) = install_confirm("com.a", "Pix\nel", None, 1);
         assert!(!text.contains('\n'));
+    }
+
+    #[test]
+    fn uninstall_ran_only_when_named_and_reached() {
+        assert!(uninstall_ran(&Ok(()), true));
+        assert!(!uninstall_ran(&Ok(()), false));
+        let after = install_failure("x.apk", "INSTALL_FAILED_OLDER_SDK", true);
+        assert!(uninstall_ran(&Err(after), true));
+        let before = uerr(APP_CHANGED, "Nothing was uninstalled or installed.", "");
+        assert!(!uninstall_ran(&Err(before), true));
     }
 
     #[test]

@@ -705,26 +705,44 @@ async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), Use
 }
 
 /// The device's proxy goes off (its lock held): every redirect of the
-/// device ends, as [`abandon`] ends them; without `adb` (the device is
-/// gone) only the state and the pairs go.
+/// device ends. With `adb` (the device runs) the sweep of every rule of
+/// ours runs here, before the caller goes on (at most [`OFF_SWEEP_LIMIT`]:
+/// a quit or a device stop that follows must find the rules gone), and
+/// only a sweep that ran out of time is left to [`sweep_later`]. Without
+/// `adb` (the device is gone) only the state and the pairs go, and the
+/// device stays marked "rules may remain" for its next proxy on.
 pub(crate) async fn proxy_off(core: &SharedCore, device: &str, adb: bool) {
-    end_all(core, device, adb);
+    let (pairs, sweep) = drop_state(core, device, adb);
+    // The pairs stop in their own task first, which no time limit on the
+    // caller can cut off.
+    finish_later(core, device, pairs, None);
+    let Some(mark) = sweep else {
+        return;
+    };
+    match tokio::time::timeout(OFF_SWEEP_LIMIT, sweep_now(core, device)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => sweep_failed(core, device, &e),
+        Err(_) => finish_later(core, device, Vec::new(), Some(mark)),
+    }
 }
+
+/// The longest inline sweep of [`proxy_off`].
+const OFF_SWEEP_LIMIT: Duration = Duration::from_secs(3);
 
 /// The device's proxy went off without its lock (its off ran out of time,
 /// or quit): every redirect of the device ends at once. No waiting here.
 pub(crate) fn abandon(core: &SharedCore, device: &str) {
-    end_all(core, device, true);
+    let (pairs, sweep) = drop_state(core, device, true);
+    finish_later(core, device, pairs, sweep);
 }
 
-/// Drops the device's redirect state (the monitor stops); with `adb`, when
-/// it had redirects or is marked, marks it "rules may remain". Then one
-/// task of its own, which no time limit on the caller can cut off, stops
-/// the pairs and (with `adb`) runs [`sweep_later`]: one sweep of every rule
-/// of ours, under the device's lock once it is free. The mark stays when
-/// the sweep fails (the user is told), so the next switch-on, proxy on or
-/// off, or device-up sweeps again.
-fn end_all(core: &SharedCore, device: &str, adb: bool) {
+/// Drops the device's redirect state (the monitor stops); its pairs, and
+/// with `adb` the mark to sweep. A device that had redirects is marked
+/// "rules may remain" (also without `adb`: the rules stay in a device that
+/// is gone, or in its snapshot, until a sweep); with `adb` an earlier mark
+/// is swept too. The mark stays when a sweep fails (the user is told), so
+/// the next switch-on, proxy on or off, or device-up sweeps again.
+fn drop_state(core: &SharedCore, device: &str, adb: bool) -> (Vec<(u32, u64)>, Option<u64>) {
     let state = lock(&core.proxy.redirects.devices).remove(device);
     let had = state.is_some();
     let pairs: Vec<(u32, u64)> = state
@@ -738,17 +756,22 @@ fn end_all(core: &SharedCore, device: &str, adb: bool) {
                 .collect()
         })
         .unwrap_or_default();
-    let sweep = if adb && had {
+    let mark = if had {
         Some(mark_dirty(core, device))
-    } else if adb {
-        lock(&core.proxy.redirects.dirty).get(device).copied()
     } else {
-        None
+        lock(&core.proxy.redirects.dirty).get(device).copied()
     };
     if had {
         tracing::info!(device, "redirects off");
         emit(core, device);
     }
+    (pairs, mark.filter(|_| adb))
+}
+
+/// One task of its own stops the pairs and (with a mark) runs
+/// [`sweep_later`]: one sweep of every rule of ours, under the device's
+/// lock once it is free.
+fn finish_later(core: &SharedCore, device: &str, pairs: Vec<(u32, u64)>, sweep: Option<u64>) {
     if pairs.is_empty() && sweep.is_none() {
         return;
     }
@@ -763,6 +786,15 @@ fn end_all(core: &SharedCore, device: &str, adb: bool) {
         if let Some(mark) = sweep {
             sweep_later(&c, &d, mark).await;
         }
+    });
+}
+
+/// A sweep failed: logged, and the user told (the mark stays).
+fn sweep_failed(core: &SharedCore, device: &str, e: &UserError) {
+    tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
+    core.emit(Event::ProxyNotice {
+        device: device.to_owned(),
+        message: "Some redirect rules may still be on the device. They are removed when you turn the proxy on or off again, or when the device starts.".to_owned(),
     });
 }
 
@@ -789,13 +821,7 @@ async fn sweep_later(core: &SharedCore, device: &str, mark: u64) {
     match sweep_now(core, device).await {
         // The host isolation no longer lets any pair through.
         Ok(()) => crate::proxy::isolate_after_redirects(core, device).await,
-        Err(e) => {
-            tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
-            core.emit(Event::ProxyNotice {
-            device: device.to_owned(),
-            message: "Some redirect rules may still be on the device. They are removed when you turn the proxy on or off again, or when the device starts.".to_owned(),
-        });
-        }
+        Err(e) => sweep_failed(core, device, &e),
     }
 }
 
@@ -835,6 +861,28 @@ pub(crate) async fn device_up(core: &SharedCore, device: &str) -> bool {
         tracing::warn!(device, details = %e.details, "stale redirect rules not swept");
     }
     had
+}
+
+/// Our own uninstall of `package` on `device` (the patched install): the
+/// redirect of its uid ends at once (its uid may go to another app).
+pub(crate) async fn package_gone(core: &SharedCore, device: &str, package: &str) {
+    let lock_ = core.proxy.op_lock(device);
+    let _one = lock_.lock().await;
+    let uids: Vec<u32> = lock(&core.proxy.redirects.devices)
+        .get(device)
+        .map(|d| {
+            d.uids
+                .iter()
+                .filter(|(_, e)| e.packages.iter().any(|p| p == package))
+                .map(|(uid, _)| *uid)
+                .collect()
+        })
+        .unwrap_or_default();
+    for uid in uids {
+        if let Err(e) = remove_uid(core, device, uid).await {
+            tracing::warn!(device, details = %e.details, "an uninstalled app's redirect rules stay");
+        }
+    }
 }
 
 /// One of our own restarts of `package` (a Frida spawn): its redirect is
@@ -952,6 +1000,11 @@ pub(crate) enum Verdict {
     Keep,
     /// The app stopped: its rules go.
     Remove,
+    /// No process, and none was ever seen: the app may not have started
+    /// yet, or may be gone. The packages are read again, and the rules go
+    /// when the package no longer has the uid (D21.8: a new app that
+    /// reuses the uid never inherits the redirect).
+    CheckInstalled,
 }
 
 /// The check's answer (`None`: unreadable or failed, which removes
@@ -981,7 +1034,7 @@ fn verdict(e: &mut Entry, processes: Option<u32>, now: Instant) -> Verdict {
             } else if e.seen_alive {
                 Verdict::Remove
             } else {
-                Verdict::Keep
+                Verdict::CheckInstalled
             }
         }
     }
@@ -1087,11 +1140,21 @@ async fn check_alive(core: &SharedCore, device: &str) {
             .await
             .ok()
             .and_then(|out| aemu_adb::parse_alive(&out));
-        let remove = lock(&core.proxy.redirects.devices)
+        let seen = lock(&core.proxy.redirects.devices)
             .get_mut(device)
             .and_then(|d| d.uids.get_mut(&uid))
             .filter(|e| e.epoch == epoch)
-            .is_some_and(|e| verdict(e, processes, Instant::now()) == Verdict::Remove);
+            .map(|e| (verdict(e, processes, Instant::now()), e.package.clone()));
+        let remove = match seen {
+            Some((Verdict::Remove, _)) => true,
+            Some((Verdict::CheckInstalled, package)) => {
+                // Unreadable: nothing is removed.
+                run(core, device, &DevCall::Packages)
+                    .await
+                    .is_ok_and(|listing| uid_of(&listing, &package).map(|(u, _)| u) != Some(uid))
+            }
+            _ => false,
+        };
         if remove && let Err(e) = remove_uid(core, device, uid).await {
             tracing::warn!(device, details = %e.details, "a stopped app's redirect rules stay");
         }

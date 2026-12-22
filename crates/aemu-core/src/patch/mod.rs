@@ -1146,7 +1146,7 @@ async fn install(
     device_checked(core, device)?;
     let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
     let (set, package, patched) = local_set(core, apk).await?;
-    install::install_on(
+    let done = install::install_on(
         &adb,
         &serial,
         &package,
@@ -1155,7 +1155,12 @@ async fn install(
         confirmed_installed,
         accept_older,
     )
-    .await
+    .await;
+    if install::uninstall_ran(&done, confirmed_installed.is_some()) {
+        // The app's uid is free now: a redirect of it ends (D21.8).
+        crate::redirect::package_gone(core, device, &package).await;
+    }
+    done
 }
 
 /// Removes our own `.tmp` files in `<data>/patched/` that a crash left,
