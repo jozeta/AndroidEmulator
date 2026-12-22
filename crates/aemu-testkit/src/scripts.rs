@@ -403,6 +403,41 @@ pub const AM_GET_INACTIVE_IDLE: &str = "Idle=true\n";
 /// What `am get-inactive <package>` prints for an active app.
 pub const AM_GET_INACTIVE_ACTIVE: &str = "Idle=false\n";
 
+/// The `insert`, `update`, `delete` and `read` parts of the usage text
+/// `content` prints with no arguments, as AOSP's `Content.java` has it from
+/// Android 11 (API 30, tag android-11.0.0_r48) to today's main branch (the
+/// same text and parser in both; read 2026-12-22). Two quirks of the
+/// parser the usage doesn't say: `update` needs at least one `--bind`
+/// (its example has one), and `delete` refuses `--bind` ("Unsupported
+/// argument"). A binding splits on unescaped `:`, `\` escaping the next
+/// character, into exactly three parts.
+pub const CONTENT_USAGE: &str = r#"usage: adb shell content insert --uri <URI> [--user <USER_ID>] --bind <BINDING> [--bind <BINDING>...] [--extra <BINDING>...]
+  <URI> a content provider URI.
+  <BINDING> binds a typed value to a column and is formatted:
+  <COLUMN_NAME>:<TYPE>:<COLUMN_VALUE> where:
+  <TYPE> specifies data type such as:
+  b - boolean, s - string, i - integer, l - long, f - float, d - double, n - null
+  Note: Omit the value for passing an empty string, e.g column:s:
+  Example:
+  # Add "new_setting" secure setting with value "new_value".
+  adb shell content insert --uri content://settings/secure --bind name:s:new_setting --bind value:s:new_value
+
+usage: adb shell content update --uri <URI> [--user <USER_ID>] [--where <WHERE>] [--extra <BINDING>...]
+  <WHERE> is a SQL style where clause in quotes (You have to escape single quotes - see example below).
+  Example:
+  # Change "new_setting" secure setting to "newer_value".
+  adb shell content update --uri content://settings/secure --bind value:s:newer_value --where "name='new_setting'"
+
+usage: adb shell content delete --uri <URI> [--user <USER_ID>] --bind <BINDING> [--bind <BINDING>...] [--where <WHERE>] [--extra <BINDING>...]
+  Example:
+  # Remove "new_setting" secure setting.
+  adb shell content delete --uri content://settings/secure --where "name='new_setting'"
+
+usage: adb shell content read --uri <URI> [--user <USER_ID>]
+  Example:
+  adb shell 'content read --uri content://settings/system/ringtone_cache' > host.ogg
+"#;
+
 /// What `pm get-app-links <package>` prints on an Android 12 (API 31)
 /// image (for a [`scripted_adb`] rule).
 pub const PM_GET_APP_LINKS_API31: &str = "  com.example.links:

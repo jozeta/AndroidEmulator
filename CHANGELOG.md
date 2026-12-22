@@ -4,6 +4,18 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Probe an app's exported content providers.** A provider's row in the app report has
+  **Probe…** beside **Query provider**, and the form switches between Query, **Insert**,
+  **Update**, **Delete** and **Read file**. Insert and update take up to 32 typed columns (Boolean,
+  String, Integer, Long, Float, Double or Null; column names of letters, digits and `_`, values up
+  to 4 KiB); update and delete take a where clause of up to 4 KiB, sent to the app as typed. The
+  exact command shows before Run, and insert, update and delete ask first ("Change data in
+  <package> through <authority>? This writes to another app's data.") naming the line they send.
+  **Read file** shows a file's text, or a hex dump when it isn't text, and its collapsed **Try path
+  traversal** list has 32 URIs (`../`, `..%2F`, `%2e%2e%2f` and `..%252f` at depths 1 to 8, toward
+  `shared_prefs/` or a target you type), each with its own Run: nothing runs by itself. On Research
+  devices every probe runs as the shell user, never as root. Output is capped at 256 KiB, and
+  launcher output that looks like a secret stays hidden until **Show secret text**.
 - **See an app's Android Keystore entries (Research devices).** The app detail view has a
   collapsed **Keystore** section. **Read keys** asks for consent on every run, then lists up to
   500 entries: each key's type, algorithm, size, purposes, block modes, paddings, digests, user

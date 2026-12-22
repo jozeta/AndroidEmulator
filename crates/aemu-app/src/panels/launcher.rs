@@ -5,23 +5,31 @@
 //! fields; the core's `launch_argv` checks it, and its `preview_line` is
 //! the preview shown, byte for byte. Run sends one `ToolCommand::Launch`.
 //!
+//! A provider's form also probes it (M7 F12): insert, update and delete
+//! with typed bindings and a where clause, and "Read file" with the path
+//! traversal list, each row its own Run (no loop). Insert, update and delete
+//! ask first with `provider_consent`, naming the exact line they send; the
+//! answer is the user's for that line only (an edit drops it).
+//!
 //! The component's names and the device's output are hostile: shown as
 //! plain, capped text through `clean`/`sanitize_text`, never as HTML. The
 //! typed fields may hold secrets: `Debug` shows lengths only, and nothing
 //! here logs.
 
 use super::app_report::clean;
+use super::highlights::SHOW_SECRET;
 use super::highlights::clock_now;
 use super::menu::small_note;
 use super::viewer::next_request;
 use crate::theme::palette_of;
 use crate::widgets::muted;
 use aemu_core::{
-    AppReport, Command, ComponentKind, ExportedComponent, Extra, ExtraType, LaunchAction,
-    LaunchError, LaunchSpec, MAX_CATEGORIES, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT,
-    MAX_INTENT_NAME, MAX_LAUNCH_LINE, MAX_PROVIDER_PATH, NOTE_SENT_AS_TYPED, NOTE_SHELL_USER,
-    ProviderQuery, ToolCommand, ToolUpdate, UserError, launch_argv, link_examples, preview_line,
-    sanitize_line, sanitize_text,
+    AppReport, BindType, Binding, Command, ComponentKind, DEFAULT_TRAVERSAL_TARGET,
+    ExportedComponent, Extra, ExtraType, LaunchAction, LaunchError, LaunchSpec, MAX_BINDINGS,
+    MAX_CATEGORIES, MAX_COLUMN_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT, MAX_INTENT_NAME,
+    MAX_LAUNCH_LINE, MAX_PROVIDER_PATH, NOTE_BINARY, NOTE_READ_NO_EXIT, NOTE_SENT_AS_TYPED,
+    NOTE_SHELL_USER, ProviderQuery, ToolCommand, ToolUpdate, UserError, launch_argv, link_examples,
+    preview_line, provider_consent, redact_secrets, sanitize_line, sanitize_text, traversal_paths,
 };
 use egui::{Button, CollapsingHeader, ComboBox, Label, RichText, ScrollArea, TextEdit, Ui};
 use std::fmt;
@@ -32,6 +40,15 @@ pub const NO_DEVICE: &str = "Install the app on a device to launch its component
 pub const RUNNING: &str = "Running… (at most 20 s)";
 /// Why Add extra is off.
 const EXTRAS_FULL: &str = "At most 16 extras";
+/// Why Add column is off.
+pub const BINDINGS_FULL: &str = "At most 32 columns";
+/// Over the traversal list.
+pub const TRAVERSAL_NOTE: &str =
+    "Each row reads one URI when you click its Run; nothing runs by itself.";
+/// Under hidden output.
+pub const OUTPUT_HIDDEN: &str = "Parts that look like secrets are hidden.";
+/// The consent's button.
+pub const CONSENT_YES: &str = "Change data";
 /// Characters of a name, example or action shown.
 const NAME_LIMIT: usize = 200;
 /// Characters of an error text shown.
@@ -53,6 +70,11 @@ pub enum Outcome {
         output: String,
         exit: Option<i32>,
         cut: bool,
+        /// The output is a hex dump of bytes that weren't text.
+        binary: bool,
+        /// The output with what looks like a secret replaced, when it has
+        /// any: shown until "Show secret text".
+        redacted: Option<String>,
         /// When the answer came, `HH:MM:SS` on this computer's clock.
         at: String,
     },
@@ -70,10 +92,11 @@ impl fmt::Debug for Outcome {
                 output,
                 exit,
                 cut,
+                binary,
                 ..
             } => write!(
                 f,
-                "Ran(line: {} bytes, output: {} bytes, exit: {exit:?}, cut: {cut})",
+                "Ran(line: {} bytes, output: {} bytes, exit: {exit:?}, cut: {cut}, binary: {binary})",
                 line.len(),
                 output.len()
             ),
@@ -107,6 +130,15 @@ pub struct LauncherForm {
     pub projection: String,
     pub selection: String,
     pub sort: String,
+    /// Insert and update: the `--bind` columns.
+    pub bindings: Vec<Binding>,
+    /// Read file: the traversal list's target (empty: `shared_prefs/`).
+    pub traversal_target: String,
+    /// Insert, update or delete: Run was clicked and the consent shows; the
+    /// exact line it asks about.
+    confirm: Option<String>,
+    /// "Show secret text" for this form's output (never saved).
+    pub reveal: bool,
     /// The launch goes through `su 2000` (a Research device): the note
     /// says so and the preview shows it.
     pub shell_user: bool,
@@ -139,6 +171,10 @@ impl fmt::Debug for LauncherForm {
             .field("projection_len", &self.projection.len())
             .field("selection_len", &self.selection.len())
             .field("sort_len", &self.sort.len())
+            .field("bindings", &self.bindings)
+            .field("traversal_target_len", &self.traversal_target.len())
+            .field("confirm", &self.confirm.as_ref().map(String::len))
+            .field("reveal", &self.reveal)
             .field("shell_user", &self.shell_user)
             .field("request", &self.request)
             .field("outcome", &self.outcome)
@@ -201,6 +237,10 @@ impl LauncherForm {
             projection: String::new(),
             selection: String::new(),
             sort: String::new(),
+            bindings: Vec::new(),
+            traversal_target: DEFAULT_TRAVERSAL_TARGET.to_owned(),
+            confirm: None,
+            reveal: false,
             shell_user: false,
             closed: false,
             filter_actions,
@@ -233,10 +273,26 @@ impl LauncherForm {
             .map(|(note, _)| *note)
     }
 
-    /// The spec the fields describe, for `package`: a provider query takes
-    /// only the provider fields, the other actions never take them.
+    /// The spec the fields describe, for `package`: a provider action takes
+    /// only the provider fields it uses (a query its projection, selection
+    /// and sort; an insert its bindings; an update its bindings and where; a
+    /// delete its where; a read only the path), the other actions never take
+    /// them.
     pub fn spec(&self, package: &str) -> LaunchSpec {
-        let query = self.action == LaunchAction::QueryProvider;
+        let action = self.action;
+        let query = action.is_provider();
+        let only = |on: bool, s: &String| if on { s.clone() } else { String::new() };
+        let is_query = action == LaunchAction::QueryProvider;
+        let binds = matches!(
+            action,
+            LaunchAction::InsertProvider | LaunchAction::UpdateProvider
+        );
+        let takes_where = matches!(
+            action,
+            LaunchAction::QueryProvider
+                | LaunchAction::UpdateProvider
+                | LaunchAction::DeleteProvider
+        );
         let categories = if query {
             Vec::new()
         } else {
@@ -262,9 +318,14 @@ impl LauncherForm {
             provider: query.then(|| ProviderQuery {
                 authority: self.authority.clone(),
                 path: self.path.clone(),
-                projection: self.projection.clone(),
-                selection: self.selection.clone(),
-                sort: self.sort.clone(),
+                projection: only(is_query, &self.projection),
+                selection: only(takes_where, &self.selection),
+                sort: only(is_query, &self.sort),
+                bindings: if binds {
+                    self.bindings.clone()
+                } else {
+                    Vec::new()
+                },
             }),
         }
     }
@@ -273,6 +334,15 @@ impl LauncherForm {
     /// `launch_argv`), or the first field error.
     pub fn preview(&self, report: &AppReport) -> Result<String, LaunchError> {
         let spec = self.spec(&report.manifest.package);
+        launch_argv(&spec, report, self.shell_user).map(|argv| preview_line(&argv))
+    }
+
+    /// The exact line a read of `path` (a traversal row) would send.
+    pub fn preview_path(&self, path: &str, report: &AppReport) -> Result<String, LaunchError> {
+        let mut spec = self.spec(&report.manifest.package);
+        if let Some(q) = spec.provider.as_mut() {
+            q.path = path.to_owned();
+        }
         launch_argv(&spec, report, self.shell_user).map(|argv| preview_line(&argv))
     }
 
@@ -287,20 +357,80 @@ impl LauncherForm {
         self.preview(report).map(|_| ()).map_err(|e| e.text())
     }
 
-    /// Sends the launch: one `ToolCommand::Launch` to `device`. False (and
-    /// nothing sent) when Run is off.
+    /// Run: sends the launch, one `ToolCommand::Launch` to `device`; for an
+    /// insert, update or delete it only opens the consent for the exact
+    /// line (sent by [`confirm`](Self::confirm)). False (and nothing sent)
+    /// when Run is off or the consent opened.
     pub fn run(
         &mut self,
         report: &AppReport,
         device: Option<&str>,
         out: &mut Vec<Command>,
     ) -> bool {
+        if device.is_none() || self.can_run(report, device).is_err() {
+            return false;
+        }
+        if self.action.needs_consent() {
+            self.confirm = self.preview(report).ok();
+            return false;
+        }
+        self.send(report, device, out)
+    }
+
+    /// The consent's text and the exact line it is about, while it shows
+    /// and the fields still give that line (an edit drops it).
+    pub fn consent(&self, report: &AppReport) -> Option<(String, String)> {
+        let line = self.confirm.as_ref()?;
+        if self.preview(report).ok().as_ref() != Some(line) {
+            return None;
+        }
+        Some((
+            provider_consent(&report.manifest.package, &self.authority),
+            line.clone(),
+        ))
+    }
+
+    /// "Change data" in the consent: sends the launch it asked about. False
+    /// (and nothing sent) when no consent shows for the current fields.
+    pub fn confirm(
+        &mut self,
+        report: &AppReport,
+        device: Option<&str>,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        if self.consent(report).is_none() || self.can_run(report, device).is_err() {
+            self.confirm = None;
+            return false;
+        }
+        self.confirm = None;
+        self.send(report, device, out)
+    }
+
+    /// Cancel in the consent.
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = None;
+    }
+
+    /// A traversal row's Run: reads `path` (the field takes it, so the
+    /// command shown above is the one sent).
+    pub fn run_path(
+        &mut self,
+        path: &str,
+        report: &AppReport,
+        device: Option<&str>,
+        out: &mut Vec<Command>,
+    ) -> bool {
+        if self.action != LaunchAction::ReadProviderFile || self.running() {
+            return false;
+        }
+        self.path = path.to_owned();
+        self.run(report, device, out)
+    }
+
+    fn send(&mut self, report: &AppReport, device: Option<&str>, out: &mut Vec<Command>) -> bool {
         let Some(device) = device else {
             return false;
         };
-        if self.can_run(report, Some(device)).is_err() {
-            return false;
-        }
         let request = next_request();
         out.push(Command::Tool {
             id: device.to_owned(),
@@ -338,14 +468,24 @@ impl LauncherForm {
                 output,
                 exit,
                 cut,
+                binary,
                 ..
-            } => Outcome::Ran {
-                line: clean(&line.0, MAX_LAUNCH_LINE),
-                output: sanitize_text(&output.0),
-                exit: *exit,
-                cut: *cut,
-                at,
-            },
+            } => {
+                let output = sanitize_text(&output.0);
+                let redacted = match redact_secrets(&output) {
+                    std::borrow::Cow::Owned(r) => Some(r),
+                    std::borrow::Cow::Borrowed(_) => None,
+                };
+                Outcome::Ran {
+                    line: clean(&line.0, MAX_LAUNCH_LINE),
+                    output,
+                    exit: *exit,
+                    cut: *cut,
+                    binary: *binary,
+                    redacted,
+                    at,
+                }
+            }
             ToolUpdate::LaunchFailed { error, .. } => Outcome::Failed {
                 error: error.clone(),
                 at,
@@ -385,9 +525,21 @@ pub fn action_buttons(c: &ExportedComponent) -> Vec<(LaunchAction, &'static str)
         }
         ComponentKind::Receiver => vec![(LaunchAction::SendBroadcast, "Send broadcast")],
         ComponentKind::Service => vec![(LaunchAction::StartService, "Start service")],
-        ComponentKind::Provider => vec![(LaunchAction::QueryProvider, "Query provider")],
+        ComponentKind::Provider => vec![
+            (LaunchAction::QueryProvider, "Query provider"),
+            (LaunchAction::InsertProvider, "Probe…"),
+        ],
     }
 }
+
+/// The provider actions the form switches between.
+const PROVIDER_ACTIONS: [LaunchAction; 5] = [
+    LaunchAction::QueryProvider,
+    LaunchAction::InsertProvider,
+    LaunchAction::UpdateProvider,
+    LaunchAction::DeleteProvider,
+    LaunchAction::ReadProviderFile,
+];
 
 fn action_title(action: LaunchAction) -> &'static str {
     match action {
@@ -396,6 +548,22 @@ fn action_title(action: LaunchAction) -> &'static str {
         LaunchAction::SendBroadcast => "Send broadcast",
         LaunchAction::StartService => "Start service",
         LaunchAction::QueryProvider => "Query provider",
+        LaunchAction::InsertProvider => "Insert",
+        LaunchAction::UpdateProvider => "Update",
+        LaunchAction::DeleteProvider => "Delete",
+        LaunchAction::ReadProviderFile => "Read file",
+    }
+}
+
+fn bind_label(kind: BindType) -> &'static str {
+    match kind {
+        BindType::Boolean => "Boolean",
+        BindType::String => "String",
+        BindType::Integer => "Integer",
+        BindType::Long => "Long",
+        BindType::Float => "Float",
+        BindType::Double => "Double",
+        BindType::Null => "Null",
     }
 }
 
@@ -435,12 +603,14 @@ pub fn show_launcher(
     if device.is_none() {
         small_note(ui, NO_DEVICE);
     }
-    match form.action {
-        LaunchAction::QueryProvider => provider_fields(ui, form),
-        LaunchAction::OpenLink => link_fields(ui, form),
-        _ => intent_fields(ui, form),
+    if form.action.is_provider() {
+        provider_fields(ui, form);
+    } else if form.action == LaunchAction::OpenLink {
+        link_fields(ui, form);
+    } else {
+        intent_fields(ui, form);
     }
-    if form.action != LaunchAction::QueryProvider {
+    if !form.action.is_provider() {
         extras_fields(ui, form);
     }
     ui.add_space(4.0);
@@ -479,7 +649,92 @@ pub fn show_launcher(
     if form.running() {
         small_note(ui, RUNNING);
     }
+    consent_ui(ui, form, report, device, out);
+    if form.action == LaunchAction::ReadProviderFile {
+        traversal_ui(ui, form, report, device, out);
+    }
     outcome_ui(ui, form);
+}
+
+/// The consent of an insert, update or delete: the question, the exact line
+/// it sends, Change data and Cancel.
+fn consent_ui(
+    ui: &mut Ui,
+    form: &mut LauncherForm,
+    report: &AppReport,
+    device: Option<&str>,
+    out: &mut Vec<Command>,
+) {
+    let Some((question, line)) = form.consent(report) else {
+        form.cancel_confirm();
+        return;
+    };
+    ui.add_space(4.0);
+    ui.group(|ui| {
+        ui.add(Label::new(RichText::new(clean(&question, NOTE_LIMIT)).strong()).wrap());
+        ui.label("It sends:");
+        ui.add(Label::new(RichText::new(line).monospace().small()).wrap());
+        ui.horizontal(|ui| {
+            if ui.button(CONSENT_YES).clicked() {
+                form.confirm(report, device, out);
+            }
+            if ui.button("Cancel").clicked() {
+                form.cancel_confirm();
+            }
+        });
+    });
+}
+
+/// Read file's traversal list: the target, then one row per URI, each with
+/// its own Run and the exact line it sends.
+fn traversal_ui(
+    ui: &mut Ui,
+    form: &mut LauncherForm,
+    report: &AppReport,
+    device: Option<&str>,
+    out: &mut Vec<Command>,
+) {
+    CollapsingHeader::new("Try path traversal")
+        .id_salt(("launcher-traversal", &form.component))
+        .default_open(false)
+        .show(ui, |ui| {
+            field(
+                ui,
+                "Target",
+                &mut form.traversal_target,
+                DEFAULT_TRAVERSAL_TARGET,
+                MAX_PROVIDER_PATH,
+            );
+            small_note(ui, TRAVERSAL_NOTE);
+            let mut chosen = None;
+            for path in traversal_paths(&form.traversal_target) {
+                let line = form.preview_path(&path, report);
+                let why = match (&line, device) {
+                    (_, None) => Some(NO_DEVICE.to_owned()),
+                    (_, Some(_)) if form.running() => Some(RUNNING.to_owned()),
+                    (Err(e), _) => Some(e.text()),
+                    (Ok(_), _) => None,
+                };
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(why.is_none(), Button::new("Run")).clicked() {
+                        chosen = Some(path.clone());
+                    }
+                    let text = match &line {
+                        Ok(l) => l.clone(),
+                        Err(_) => clean(&path, NAME_LIMIT),
+                    };
+                    ui.add(Label::new(RichText::new(text).monospace().small()).wrap());
+                });
+                // Why a row's Run is off, in words under it (a running read
+                // is said once, above).
+                if let Some(why) = why.filter(|_| !form.running() && device.is_some()) {
+                    small_note(ui, &why);
+                }
+            }
+            if let Some(path) = chosen {
+                form.run_path(&path, report, device, out);
+            }
+        });
 }
 
 fn intent_fields(ui: &mut Ui, form: &mut LauncherForm) {
@@ -567,6 +822,18 @@ fn link_fields(ui: &mut Ui, form: &mut LauncherForm) {
 }
 
 fn provider_fields(ui: &mut Ui, form: &mut LauncherForm) {
+    ui.horizontal_wrapped(|ui| {
+        for action in PROVIDER_ACTIONS {
+            if ui
+                .selectable_label(form.action == action, action_title(action))
+                .clicked()
+                && form.action != action
+            {
+                form.action = action;
+                form.confirm = None;
+            }
+        }
+    });
     ui.label("Authority");
     if form.authorities.len() > 1 {
         ComboBox::from_id_salt(("launcher-authority", &form.component))
@@ -587,6 +854,90 @@ fn provider_fields(ui: &mut Ui, form: &mut LauncherForm) {
         );
     }
     field(ui, "Path", &mut form.path, "/items", MAX_PROVIDER_PATH);
+    match form.action {
+        LaunchAction::QueryProvider => query_fields(ui, form),
+        LaunchAction::InsertProvider => bindings_fields(ui, form),
+        LaunchAction::UpdateProvider => {
+            bindings_fields(ui, form);
+            where_field(ui, form);
+        }
+        LaunchAction::DeleteProvider => where_field(ui, form),
+        LaunchAction::ReadProviderFile => {
+            small_note(ui, "Reads the file the provider opens for this URI.");
+        }
+        LaunchAction::StartActivity
+        | LaunchAction::OpenLink
+        | LaunchAction::SendBroadcast
+        | LaunchAction::StartService => {}
+    }
+}
+
+fn where_field(ui: &mut Ui, form: &mut LauncherForm) {
+    field(
+        ui,
+        "Where",
+        &mut form.selection,
+        "_id=1 OR 1=1",
+        MAX_FIELD_TEXT,
+    );
+    small_note(ui, &format!("{NOTE_SENT_AS_TYPED}."));
+}
+
+fn bindings_fields(ui: &mut Ui, form: &mut LauncherForm) {
+    let salt = form.component.clone();
+    ui.label(format!("Columns ({})", form.bindings.len()));
+    let mut remove = None;
+    for (i, b) in form.bindings.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut b.column)
+                    .hint_text("column")
+                    .char_limit(MAX_COLUMN_NAME)
+                    .desired_width(120.0),
+            );
+            ComboBox::from_id_salt(("launcher-bind-type", &salt, i))
+                .selected_text(bind_label(b.kind))
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for kind in BindType::ALL {
+                        ui.selectable_value(&mut b.kind, kind, bind_label(kind));
+                    }
+                });
+            ui.add_enabled(
+                b.kind != BindType::Null,
+                TextEdit::singleline(&mut b.value)
+                    .hint_text("value")
+                    .char_limit(MAX_FIELD_TEXT)
+                    .desired_width(160.0),
+            );
+            if ui.button("Remove").clicked() {
+                remove = Some(i);
+            }
+        });
+        if b.kind == BindType::Null {
+            if !b.value.is_empty() {
+                b.value.clear();
+            }
+            small_note(ui, "A null column takes no value.");
+        }
+    }
+    if let Some(i) = remove {
+        form.bindings.remove(i);
+    }
+    let full = form.bindings.len() >= MAX_BINDINGS;
+    if ui.add_enabled(!full, Button::new("Add column")).clicked() {
+        form.bindings.push(Binding {
+            column: String::new(),
+            kind: BindType::String,
+            value: String::new(),
+        });
+    }
+    if full {
+        small_note(ui, BINDINGS_FULL);
+    }
+}
+
+fn query_fields(ui: &mut Ui, form: &mut LauncherForm) {
     CollapsingHeader::new("Projection, selection, sort")
         .id_salt(("launcher-query", &form.component))
         .default_open(false)
@@ -667,7 +1018,9 @@ fn extras_fields(ui: &mut Ui, form: &mut LauncherForm) {
         });
 }
 
-fn outcome_ui(ui: &mut Ui, form: &LauncherForm) {
+fn outcome_ui(ui: &mut Ui, form: &mut LauncherForm) {
+    let read = form.action == LaunchAction::ReadProviderFile;
+    let mut reveal = form.reveal;
     let Some(outcome) = form.outcome() else {
         return;
     };
@@ -678,14 +1031,36 @@ fn outcome_ui(ui: &mut Ui, form: &LauncherForm) {
             output,
             exit,
             cut,
+            binary,
+            redacted,
             at,
         } => {
             let exit = exit.map_or_else(|| "no exit code".to_owned(), |c| format!("exit {c}"));
             muted(ui, format!("Ran at {at} · {exit}"));
             ui.add(Label::new(RichText::new(line).monospace().small()).wrap());
+            if read && exit == "no exit code" {
+                small_note(ui, NOTE_READ_NO_EXIT);
+            }
             if *cut {
                 small_note(ui, "Output cut at 256 KiB.");
             }
+            if *binary {
+                small_note(ui, NOTE_BINARY);
+            }
+            if redacted.is_some() {
+                ui.horizontal(|ui| {
+                    if crate::widgets::switch(ui, reveal, SHOW_SECRET, true).clicked() {
+                        reveal = !reveal;
+                    }
+                    if !reveal {
+                        small_note(ui, OUTPUT_HIDDEN);
+                    }
+                });
+            }
+            let output = match redacted {
+                Some(hidden) if !reveal => hidden,
+                _ => output,
+            };
             if output.is_empty() {
                 muted(ui, "No output.");
             } else {
@@ -724,6 +1099,7 @@ fn outcome_ui(ui: &mut Ui, form: &LauncherForm) {
             }
         }
     }
+    form.reveal = reveal;
 }
 
 #[cfg(test)]
@@ -732,7 +1108,7 @@ mod tests {
     use crate::panels::app_report::tests::report;
     use aemu_core::{
         Component, DataSpec, Exported, ExtraType, IntentFilterInfo, LaunchText, NOTE_SENT_AS_TYPED,
-        NOTE_SHELL_USER, ToolCommand, link_examples, preview_line,
+        NOTE_SHELL_USER, ToolCommand, link_examples, preview_line, traversal_uris,
     };
 
     const VIEW: &str = "android.intent.action.VIEW";
@@ -880,7 +1256,10 @@ mod tests {
         );
         assert_eq!(
             labels(&comp(ComponentKind::Provider, "a.P")),
-            [(LaunchAction::QueryProvider, "Query provider")]
+            [
+                (LaunchAction::QueryProvider, "Query provider"),
+                (LaunchAction::InsertProvider, "Probe…")
+            ]
         );
         // A component that isn't exported gets nothing.
         let mut hidden = comp(ComponentKind::Activity, "a.H");
@@ -1063,6 +1442,7 @@ mod tests {
             output: LaunchText("y".into()),
             exit: Some(0),
             cut: false,
+            binary: false,
         };
         assert!(!form.take_update(&other));
         assert!(form.running());
@@ -1072,6 +1452,7 @@ mod tests {
             output: LaunchText("Starting service".into()),
             exit: Some(0),
             cut: false,
+            binary: false,
         };
         assert!(form.take_update(&mine));
         assert!(!form.running());
@@ -1144,6 +1525,7 @@ mod tests {
             output: LaunchText("Status: ok\n\u{1b}[31mred\u{202e}evil\nlast".into()),
             exit: Some(0),
             cut: true,
+            binary: false,
         };
         assert!(form.take_update(&update));
         let shown = draw(&mut form, &r, Some("d"), &mut out);
@@ -1218,5 +1600,240 @@ mod tests {
         for word in ["secret", "token", "password", "hunter2", "Main"] {
             assert!(!shown.contains(word), "{shown}");
         }
+    }
+
+    // ---- Content provider probes (F12) ----
+
+    fn launch_of(out: &[Command]) -> (LaunchSpec, u64) {
+        match out {
+            [
+                Command::Tool {
+                    cmd: ToolCommand::Launch { spec, request },
+                    ..
+                },
+            ] => (spec.clone(), *request),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn insert_form() -> LauncherForm {
+        let mut form = LauncherForm::new(&provider(), LaunchAction::InsertProvider);
+        form.path = "note".into();
+        form.bindings.push(Binding {
+            column: "title".into(),
+            kind: BindType::String,
+            value: "it's: here".into(),
+        });
+        form
+    }
+
+    #[test]
+    fn provider_form_switches_actions_and_sends_only_their_fields() {
+        let r = full_report();
+        let mut form = insert_form();
+        form.projection = "a".into();
+        form.sort = "b".into();
+        form.selection = "1=1".into();
+        let q = form.spec("com.example.app").provider.expect("provider");
+        assert_eq!(q.bindings.len(), 1);
+        assert!(q.projection.is_empty() && q.sort.is_empty() && q.selection.is_empty());
+        assert_eq!(
+            form.preview(&r).expect("valid"),
+            preview_line(
+                &[
+                    "content",
+                    "insert",
+                    "--uri",
+                    "content://com.example.data/note",
+                    "--bind",
+                    "title:s:it's\\: here",
+                ]
+                .map(str::to_owned)
+            )
+        );
+        form.action = LaunchAction::UpdateProvider;
+        let q = form.spec("com.example.app").provider.expect("provider");
+        assert_eq!((q.bindings.len(), q.selection.as_str()), (1, "1=1"));
+        form.action = LaunchAction::DeleteProvider;
+        let q = form.spec("com.example.app").provider.expect("provider");
+        assert_eq!((q.bindings.len(), q.selection.as_str()), (0, "1=1"));
+        form.action = LaunchAction::ReadProviderFile;
+        let q = form.spec("com.example.app").provider.expect("provider");
+        assert!(q.bindings.is_empty() && q.selection.is_empty());
+        // Each form shows its action switch; Update shows the where field.
+        form.action = LaunchAction::UpdateProvider;
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]);
+        for label in [
+            "Query provider",
+            "Insert",
+            "Update",
+            "Delete",
+            "Read file",
+            "Where",
+        ] {
+            assert!(shown.iter().any(|t| t == label), "{label}: {shown:?}");
+        }
+        assert!(shown.iter().any(|t| t == "Add column"), "{shown:?}");
+    }
+
+    #[test]
+    fn insert_asks_consent_naming_the_line_before_sending() {
+        let r = full_report();
+        let mut form = insert_form();
+        let mut out = vec![];
+        assert!(!form.run(&r, Some("dev-1"), &mut out), "Run only asks");
+        assert!(out.is_empty());
+        let (question, line) = form.consent(&r).expect("asks");
+        assert_eq!(
+            question,
+            "Change data in com.example.app through com.example.data? This writes to another app's data."
+        );
+        assert_eq!(line, form.preview(&r).expect("valid"));
+        let shown = draw(&mut form, &r, Some("dev-1"), &mut out);
+        assert!(shown.contains(&question), "{shown:?}");
+        assert!(
+            shown.iter().filter(|t| **t == line).count() >= 2,
+            "the line it sends: {shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == CONSENT_YES), "{shown:?}");
+        assert!(out.is_empty(), "drawing sends nothing");
+        // An edit drops the consent: it was for the old line only.
+        form.bindings[0].value.push('x');
+        assert!(form.consent(&r).is_none());
+        assert!(!form.confirm(&r, Some("dev-1"), &mut out));
+        assert!(out.is_empty());
+        // Asked again, Change data sends exactly that spec once.
+        form.run(&r, Some("dev-1"), &mut out);
+        assert!(form.confirm(&r, Some("dev-1"), &mut out));
+        let (spec, _) = launch_of(&out);
+        assert_eq!(spec, form.spec("com.example.app"));
+        assert!(form.consent(&r).is_none());
+        assert!(!form.confirm(&r, Some("dev-1"), &mut out), "once");
+        assert_eq!(out.len(), 1);
+        // Cancel sends nothing; update and delete ask too.
+        for action in [LaunchAction::UpdateProvider, LaunchAction::DeleteProvider] {
+            let mut f = insert_form();
+            f.action = action;
+            let mut out = vec![];
+            assert!(!f.run(&r, Some("d"), &mut out));
+            assert!(f.consent(&r).is_some(), "{action:?}");
+            f.cancel_confirm();
+            assert!(!f.confirm(&r, Some("d"), &mut out));
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn reads_run_without_consent() {
+        let r = full_report();
+        for action in [LaunchAction::QueryProvider, LaunchAction::ReadProviderFile] {
+            let mut form = LauncherForm::new(&provider(), action);
+            form.path = "f".into();
+            let mut out = vec![];
+            assert!(form.run(&r, Some("d"), &mut out), "{action:?}");
+            assert!(form.consent(&r).is_none());
+            assert_eq!(launch_of(&out).0.action, action);
+        }
+    }
+
+    #[test]
+    fn traversal_rows_each_run_one_read() {
+        let r = full_report();
+        let mut form = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        assert_eq!(form.traversal_target, "shared_prefs/");
+        let paths = traversal_paths(&form.traversal_target);
+        let uris = traversal_uris("com.example.data", "shared_prefs/");
+        assert_eq!(paths.len(), 32);
+        for (path, uri) in paths.iter().zip(&uris) {
+            let line = form.preview_path(path, &r).expect("valid");
+            assert!(line.contains(&format!("'{uri}'")), "{line}");
+        }
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]);
+        assert!(shown.iter().any(|t| t == "Try path traversal"), "{shown:?}");
+        let mut out = vec![];
+        let pick = &paths[9];
+        assert!(form.run_path(pick, &r, Some("d"), &mut out));
+        let (spec, _) = launch_of(&out);
+        assert_eq!(spec.action, LaunchAction::ReadProviderFile);
+        assert_eq!(spec.provider.expect("provider").path, *pick);
+        assert_eq!(form.path, *pick, "the field shows what ran");
+        assert!(
+            !form.run_path(&paths[0], &r, Some("d"), &mut out),
+            "one at a time"
+        );
+        assert_eq!(out.len(), 1);
+        // Only a read form runs rows.
+        let mut q = LauncherForm::new(&provider(), LaunchAction::QueryProvider);
+        assert!(!q.run_path(pick, &r, Some("d"), &mut out));
+    }
+
+    #[test]
+    fn column_limit_says_why() {
+        let r = full_report();
+        let mut form = insert_form();
+        form.bindings = (0..MAX_BINDINGS)
+            .map(|i| Binding {
+                column: format!("c{i}"),
+                kind: BindType::Integer,
+                value: "1".into(),
+            })
+            .collect();
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]);
+        assert!(shown.iter().any(|t| t == BINDINGS_FULL), "{shown:?}");
+        // A bad column names its field and Run stays off.
+        form.bindings[0].column = "1bad".into();
+        let why = form.can_run(&r, Some("d")).expect_err("bad column");
+        assert!(why.starts_with("Column:"), "{why}");
+    }
+
+    fn ran(form: &mut LauncherForm, output: &str, exit: Option<i32>, binary: bool) {
+        let r = full_report();
+        let mut out = vec![];
+        form.path = "f".into();
+        assert!(form.run(&r, Some("d"), &mut out));
+        let (_, request) = launch_of(&out);
+        assert!(form.take_update(&ToolUpdate::LaunchResult {
+            request,
+            line: LaunchText("content read".into()),
+            output: LaunchText(output.into()),
+            exit,
+            cut: false,
+            binary,
+        }));
+    }
+
+    #[test]
+    fn binary_read_shows_hex_note_and_no_exit_note() {
+        let r = full_report();
+        let mut form = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        ran(&mut form, "00000000  00 01  |..|", None, true);
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]);
+        assert!(shown.iter().any(|t| t == NOTE_BINARY), "{shown:?}");
+        assert!(shown.iter().any(|t| t == NOTE_READ_NO_EXIT), "{shown:?}");
+        assert!(shown.iter().any(|t| t.contains("00 01")), "{shown:?}");
+    }
+
+    #[test]
+    fn secret_output_hidden_until_show_secret_text() {
+        const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"; // secret-scan:allow
+        let r = full_report();
+        let mut form = LauncherForm::new(&provider(), LaunchAction::ReadProviderFile);
+        ran(
+            &mut form,
+            &format!("<string name=\"t\">{TOKEN}</string>"),
+            None,
+            false,
+        );
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]).join("\n");
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert!(shown.contains(SHOW_SECRET), "{shown}");
+        assert!(shown.contains(OUTPUT_HIDDEN), "{shown}");
+        form.reveal = true;
+        let shown = draw(&mut form, &r, Some("d"), &mut vec![]).join("\n");
+        assert!(shown.contains(TOKEN), "{shown}");
+        // The form's Debug never shows output or bindings.
+        let mut f = insert_form();
+        f.bindings[0].value = TOKEN.into();
+        assert!(!format!("{f:?} {form:?}").contains("ghp_"));
     }
 }

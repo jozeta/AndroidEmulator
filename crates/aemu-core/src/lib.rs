@@ -257,11 +257,13 @@ pub use intruder::{
 };
 pub use intruder::{COUNT_CHANGED, FILE_CHANGED};
 pub use launcher::{
-    COMMAND_TOO_LONG, Extra, ExtraType, LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec,
-    LaunchText, MAX_CATEGORIES, MAX_COMPONENT_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT,
-    MAX_INTENT_NAME, MAX_LAUNCH_LINE, MAX_LAUNCH_OUTPUT, MAX_PROVIDER_PATH, NOTE_SENT_AS_TYPED,
-    NOTE_SHELL_USER, NOTE_TIMED_OUT, ProviderQuery, launch_argv, launches_as_shell_user,
-    preview_line,
+    BindType, Binding, COMMAND_TOO_LONG, DEFAULT_TRAVERSAL_TARGET, Extra, ExtraType,
+    LAUNCH_TIMEOUT, LaunchAction, LaunchError, LaunchSpec, LaunchText, MAX_BINDINGS,
+    MAX_CATEGORIES, MAX_COLUMN_NAME, MAX_COMPONENT_NAME, MAX_EXTRA_KEY, MAX_EXTRAS, MAX_FIELD_TEXT,
+    MAX_INTENT_NAME, MAX_LAUNCH_LINE, MAX_LAUNCH_OUTPUT, MAX_PROVIDER_PATH, MAX_TRAVERSAL_DEPTH,
+    NOTE_BINARY, NOTE_READ_NO_EXIT, NOTE_SENT_AS_TYPED, NOTE_SHELL_USER, NOTE_TIMED_OUT,
+    ProviderQuery, TRAVERSAL_STEPS, launch_argv, launches_as_shell_user, preview_line,
+    provider_consent, traversal_paths, traversal_uris,
 };
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{

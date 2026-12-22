@@ -1486,6 +1486,26 @@ git commit -m "Show an app's Android Keystore entries and key use"
   - `LaunchResult` gains `binary: bool` (hex display).
 
 - [ ] **Step 1 (probe):** On API 30 and API 36 images, run `adb shell content` with no arguments. Record the usage text for `insert`, `update`, `delete` and `read` under this task, and adjust the argv if it differs from D12.1.
+  - **Probe result (2026-12-22):** no API 30 or 36 image was reachable from the build machine (the
+    one running emulator, an API 37 Research image, was attached to none of the private adb
+    servers), so the usage was read from source instead: AOSP `cmds/content/.../Content.java` at
+    tag `android-11.0.0_r48` (API 30) and on `main`, read 2026-12-22; both have the same usage text
+    and parser. It is kept verbatim-in-substance as `aemu_testkit::scripts::CONTENT_USAGE`, and
+    `argv_flags_match_content_usage` checks every flag we send against the verb's usage block.
+    - `insert --uri <URI> [--user <USER_ID>] --bind <BINDING> [--bind <BINDING>...] [--extra <BINDING>...]`
+    - `update --uri <URI> [--user <USER_ID>] [--where <WHERE>] [--extra <BINDING>...]` (the parser
+      also needs at least one `--bind`: "Bindings not specified"; the usage's example has one)
+    - `delete --uri <URI> [--user <USER_ID>] --bind <BINDING> [--bind <BINDING>...] [--where <WHERE>] [--extra <BINDING>...]`
+      (the parser refuses `--bind` for delete: "Unsupported argument")
+    - `read --uri <URI> [--user <USER_ID>]` (copies the file's bytes to stdout unchanged)
+    - `<BINDING>` is `<COLUMN_NAME>:<TYPE>:<COLUMN_VALUE>`, types `b s i l f d n`, split on
+      unescaped `:` with `\` escaping the next character, exactly three parts ("Omit the value for
+      passing an empty string, e.g column:s:").
+
+    Adjustments to D12.1: insert and update need at least one binding; delete takes no binding (only
+    `--where`, optional); each value's `\` and `:` are escaped with `\` so the value arrives as
+    typed; `read` runs through `adb exec-out` so its bytes come back unchanged (no exit code). Live
+    check: run each probe once on API 30 and 36 images (Allsafe's `DataProvider`).
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

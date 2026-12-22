@@ -1,7 +1,12 @@
 //! The exported component launcher (M6 decisions 10–12): an `am` or
 //! `content` command built from an app's cached manifest report and the
 //! fields the user typed, so a tester can start an activity, open a link,
-//! send a broadcast, start a service or query a provider.
+//! send a broadcast, start a service or query a provider. M7 F12 adds the
+//! provider probes: `content insert`, `update`, `delete` and `read` (with
+//! typed `--bind` columns and the user's own `--where`), and a list of path
+//! traversal URIs, each one read only when the user runs it. Insert, update
+//! and delete ask for consent in the app ([`provider_consent`]); a read's
+//! output is read as bytes and shown in hex when it isn't text.
 //!
 //! Every typed field is hostile: it is checked against its rule (no control
 //! or invisible characters anywhere, lengths, character sets, the type of an
@@ -45,6 +50,17 @@ pub const MAX_FIELD_TEXT: usize = 4096;
 pub const MAX_PROVIDER_PATH: usize = 512;
 /// The longest component class name taken from a form.
 pub const MAX_COMPONENT_NAME: usize = 1024;
+/// At most this many `--bind` columns in one insert or update.
+pub const MAX_BINDINGS: usize = 32;
+/// The longest binding column name.
+pub const MAX_COLUMN_NAME: usize = 64;
+/// The traversal helper's target when the user types none.
+pub const DEFAULT_TRAVERSAL_TARGET: &str = "shared_prefs/";
+/// The deepest `../` the traversal helper tries.
+pub const MAX_TRAVERSAL_DEPTH: usize = 8;
+/// The four spellings of `../` the traversal helper tries: raw, `/`
+/// encoded, all encoded, and `/` encoded twice.
+pub const TRAVERSAL_STEPS: [&str; 4] = ["../", "..%2F", "%2e%2e%2f", "..%252f"];
 /// The longest device command line, counted as it can grow on its way: the
 /// quoted line's bytes plus one for every `"` and `\` (Windows escapes them
 /// again on adb's command line). Windows' 32 767-character command line is
@@ -60,6 +76,11 @@ pub const NOTE_SHELL_USER: &str = "Runs as the shell user (uid 2000) through su,
 pub const NOTE_SENT_AS_TYPED: &str = "Sent as typed to the app's provider";
 /// The last output line of a launch stopped by [`LAUNCH_TIMEOUT`].
 pub const NOTE_TIMED_OUT: &str = "Stopped: the command ran longer than 20 s.";
+/// Shown with a read's result: `exec-out` carries no exit code.
+pub const NOTE_READ_NO_EXIT: &str =
+    "A read reports no exit code: its bytes come through adb exec-out, which carries none.";
+/// Shown over output shown in hex.
+pub const NOTE_BINARY: &str = "Binary output, shown in hex.";
 
 /// The shell user's uid.
 const SHELL_UID: &str = "2000";
@@ -96,6 +117,14 @@ pub enum LaunchAction {
     StartService,
     /// `content query --uri content://<authority>/<path> …`.
     QueryProvider,
+    /// `content insert --uri <uri> --bind <col>:<t>:<value>…`.
+    InsertProvider,
+    /// `content update --uri <uri> --bind … [--where <w>]`.
+    UpdateProvider,
+    /// `content delete --uri <uri> [--where <w>]`.
+    DeleteProvider,
+    /// `content read --uri <uri>`: the provider's file, as bytes.
+    ReadProviderFile,
 }
 
 impl LaunchAction {
@@ -107,8 +136,134 @@ impl LaunchAction {
             }
             LaunchAction::SendBroadcast => kind == ComponentKind::Receiver,
             LaunchAction::StartService => kind == ComponentKind::Service,
-            LaunchAction::QueryProvider => kind == ComponentKind::Provider,
+            LaunchAction::QueryProvider
+            | LaunchAction::InsertProvider
+            | LaunchAction::UpdateProvider
+            | LaunchAction::DeleteProvider
+            | LaunchAction::ReadProviderFile => kind == ComponentKind::Provider,
         }
+    }
+
+    /// Whether the action goes to a content provider (and so takes the
+    /// provider fields).
+    pub fn is_provider(self) -> bool {
+        self.content_verb().is_some()
+    }
+
+    /// Whether the action changes another app's data, so the app asks
+    /// first ([`provider_consent`]): insert, update and delete. Reads don't
+    /// ask (D12.4).
+    pub fn needs_consent(self) -> bool {
+        matches!(
+            self,
+            LaunchAction::InsertProvider
+                | LaunchAction::UpdateProvider
+                | LaunchAction::DeleteProvider
+        )
+    }
+
+    /// The `content` verb of a provider action.
+    fn content_verb(self) -> Option<&'static str> {
+        match self {
+            LaunchAction::QueryProvider => Some("query"),
+            LaunchAction::InsertProvider => Some("insert"),
+            LaunchAction::UpdateProvider => Some("update"),
+            LaunchAction::DeleteProvider => Some("delete"),
+            LaunchAction::ReadProviderFile => Some("read"),
+            LaunchAction::StartActivity
+            | LaunchAction::OpenLink
+            | LaunchAction::SendBroadcast
+            | LaunchAction::StartService => None,
+        }
+    }
+}
+
+/// The type of a `--bind` value: `b s i l f d n`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindType {
+    Boolean,
+    String,
+    Integer,
+    Long,
+    Float,
+    Double,
+    Null,
+}
+
+impl BindType {
+    /// Every type, in the order `content`'s usage lists them.
+    pub const ALL: [BindType; 7] = [
+        BindType::Boolean,
+        BindType::String,
+        BindType::Integer,
+        BindType::Long,
+        BindType::Float,
+        BindType::Double,
+        BindType::Null,
+    ];
+
+    /// The letter `content` takes.
+    pub fn letter(self) -> char {
+        match self {
+            BindType::Boolean => 'b',
+            BindType::String => 's',
+            BindType::Integer => 'i',
+            BindType::Long => 'l',
+            BindType::Float => 'f',
+            BindType::Double => 'd',
+            BindType::Null => 'n',
+        }
+    }
+
+    /// Why `value` isn't one `content` parses as this type (its
+    /// `Integer.parseInt`, `Long.parseLong`, `Float.parseFloat` and
+    /// `Double.parseDouble`; `Boolean.parseBoolean` takes anything, so we
+    /// ask for true or false; a null binding ignores its value, so we ask
+    /// for none).
+    fn value_problem(self, value: &str) -> Option<&'static str> {
+        match self {
+            BindType::String => None,
+            BindType::Boolean => {
+                (!matches!(value, "true" | "false")).then_some("must be true or false")
+            }
+            BindType::Integer => value
+                .parse::<i32>()
+                .is_err()
+                .then_some("must be a whole number from -2147483648 to 2147483647"),
+            BindType::Long => value
+                .parse::<i64>()
+                .is_err()
+                .then_some("must be a whole number that fits in 64 bits"),
+            BindType::Float => value
+                .parse::<f32>()
+                .is_err()
+                .then_some("must be a number such as 1.5"),
+            BindType::Double => value
+                .parse::<f64>()
+                .is_err()
+                .then_some("must be a number such as 1.5"),
+            BindType::Null => (!value.is_empty()).then_some("a null binding takes no value"),
+        }
+    }
+}
+
+/// One `--bind <column>:<type>:<value>`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+    pub column: String,
+    pub kind: BindType,
+    /// Any text up to [`MAX_FIELD_TEXT`] bytes.
+    pub value: String,
+}
+
+impl fmt::Debug for Binding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Binding")
+            .field("column_len", &self.column.len())
+            .field("kind", &self.kind)
+            .field("value_len", &self.value.len())
+            .finish()
     }
 }
 
@@ -150,7 +305,7 @@ impl fmt::Debug for Extra {
     }
 }
 
-/// A provider query's typed fields. Empty means not given.
+/// A provider action's typed fields. Empty means not given.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProviderQuery {
     /// One of the provider's authorities.
@@ -159,10 +314,13 @@ pub struct ProviderQuery {
     pub path: String,
     /// `--projection`, sent as typed.
     pub projection: String,
-    /// `--where`, sent as typed.
+    /// `--where`, sent as typed (a query's selection, an update's or a
+    /// delete's where clause).
     pub selection: String,
     /// `--sort`, sent as typed.
     pub sort: String,
+    /// Insert and update: the `--bind` columns, at most [`MAX_BINDINGS`].
+    pub bindings: Vec<Binding>,
 }
 
 impl fmt::Debug for ProviderQuery {
@@ -173,6 +331,7 @@ impl fmt::Debug for ProviderQuery {
             .field("projection_len", &self.projection.len())
             .field("selection_len", &self.selection.len())
             .field("sort_len", &self.sort.len())
+            .field("bindings", &self.bindings)
             .finish()
     }
 }
@@ -193,7 +352,7 @@ pub struct LaunchSpec {
     pub data: String,
     /// At most [`MAX_EXTRAS`].
     pub extras: Vec<Extra>,
-    /// Query provider only.
+    /// Provider actions only.
     pub provider: Option<ProviderQuery>,
 }
 
@@ -296,7 +455,11 @@ pub fn launch_argv(
             intent_args(spec, &mut argv)?;
         }
         LaunchAction::OpenLink => open_link_args(spec, &mut argv)?,
-        LaunchAction::QueryProvider => query_args(spec, target, &mut argv)?,
+        LaunchAction::QueryProvider
+        | LaunchAction::InsertProvider
+        | LaunchAction::UpdateProvider
+        | LaunchAction::DeleteProvider
+        | LaunchAction::ReadProviderFile => provider_args(spec, target, &mut argv)?,
     }
     let line = preview_line(&argv);
     let grown = line.len() + line.bytes().filter(|b| matches!(b, b'"' | b'\\')).count();
@@ -343,10 +506,24 @@ fn check_all_plain(spec: &LaunchSpec) -> Result<(), LaunchError> {
         check("Authority", &q.authority)?;
         check("Path", &q.path)?;
         check("Projection", &q.projection)?;
-        check("Selection", &q.selection)?;
+        check(where_field(spec.action), &q.selection)?;
         check("Sort", &q.sort)?;
+        for b in &q.bindings {
+            check("Column", &b.column)?;
+            check("Value", &b.value)?;
+        }
     }
     Ok(())
+}
+
+/// A query's `--where` is its selection; an update's or delete's its where
+/// clause.
+fn where_field(action: LaunchAction) -> &'static str {
+    if action == LaunchAction::QueryProvider {
+        "Selection"
+    } else {
+        "Where"
+    }
 }
 
 fn data_field(action: LaunchAction) -> &'static str {
@@ -479,7 +656,7 @@ fn intent_args(spec: &LaunchSpec, argv: &mut Vec<String>) -> Result<(), LaunchEr
     if spec.provider.is_some() {
         return Err(refuse(
             "Provider",
-            "only a provider query takes these fields",
+            "only a provider action takes these fields",
         ));
     }
     if !spec.intent_action.is_empty() {
@@ -506,7 +683,7 @@ fn open_link_args(spec: &LaunchSpec, argv: &mut Vec<String>) -> Result<(), Launc
     if spec.provider.is_some() {
         return Err(refuse(
             "Provider",
-            "only a provider query takes these fields",
+            "only a provider action takes these fields",
         ));
     }
     if !spec.intent_action.is_empty() && spec.intent_action != VIEW {
@@ -538,13 +715,19 @@ fn open_link_args(spec: &LaunchSpec, argv: &mut Vec<String>) -> Result<(), Launc
     extras_args(&spec.extras, argv)
 }
 
-/// `content query --uri content://<authority>[/<path>] [--projection …]
-/// [--where …] [--sort …]`, the last three sent as typed.
-fn query_args(
+/// `content <verb> --uri content://<authority>[/<path>] …` for a provider
+/// action: a query's `[--projection …] [--where …] [--sort …]`, an insert's
+/// `--bind …`, an update's `--bind … [--where …]`, a delete's
+/// `[--where …]`, nothing more for a read. The projection, where and sort
+/// are sent as typed; each binding is one argument.
+fn provider_args(
     spec: &LaunchSpec,
     provider: &Component,
     argv: &mut Vec<String>,
 ) -> Result<(), LaunchError> {
+    let Some(verb) = spec.action.content_verb() else {
+        return Err(LaunchError::WrongKind);
+    };
     let Some(q) = &spec.provider else {
         return Err(refuse(
             "Authority",
@@ -552,12 +735,12 @@ fn query_args(
         ));
     };
     if !spec.extras.is_empty() {
-        return Err(refuse("Extras", "a provider query takes no extras"));
+        return Err(refuse("Extras", "a provider takes no extras"));
     }
     if !spec.intent_action.is_empty() || !spec.categories.is_empty() || !spec.data.is_empty() {
         return Err(refuse(
             "Intent",
-            "a provider query takes no action, categories or data",
+            "a provider takes no action, categories or data",
         ));
     }
     let known = provider.authorities.as_deref().is_some_and(|all| {
@@ -575,39 +758,166 @@ fn query_args(
     {
         return Err(refuse("Authority", "can't be used in a content URI"));
     }
-    let path_ok = q.path.len() <= MAX_PROVIDER_PATH
-        && q.path.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'/' | b'-')
-        });
-    if !path_ok {
+    if !valid_provider_path(&q.path) {
         return Err(refuse(
             "Path",
             "use at most 512 letters, digits, '.', '_', '~', '%', '/' or '-'",
         ));
     }
-    let mut uri = format!("content://{}", q.authority);
-    if !q.path.is_empty() {
-        if !q.path.starts_with('/') {
-            uri.push('/');
+    let action = spec.action;
+    let query = action == LaunchAction::QueryProvider;
+    let binds = matches!(
+        action,
+        LaunchAction::InsertProvider | LaunchAction::UpdateProvider
+    );
+    let takes_where = matches!(
+        action,
+        LaunchAction::QueryProvider | LaunchAction::UpdateProvider | LaunchAction::DeleteProvider
+    );
+    if !query {
+        if !q.projection.is_empty() {
+            return Err(refuse("Projection", "only a provider query takes one"));
         }
-        uri.push_str(&q.path);
+        if !q.sort.is_empty() {
+            return Err(refuse("Sort", "only a provider query takes one"));
+        }
     }
-    argv.extend(["content", "query", "--uri"].map(str::to_owned));
-    argv.push(uri);
-    for (flag, field, text) in [
-        ("--projection", "Projection", &q.projection),
-        ("--where", "Selection", &q.selection),
-        ("--sort", "Sort", &q.sort),
-    ] {
+    if !takes_where && !q.selection.is_empty() {
+        return Err(refuse(
+            "Where",
+            "only a query, an update or a delete takes one",
+        ));
+    }
+    if binds && q.bindings.is_empty() {
+        return Err(refuse("Bindings", "add at least one column"));
+    }
+    if !binds && !q.bindings.is_empty() {
+        return Err(refuse(
+            "Bindings",
+            "only an insert or an update takes columns",
+        ));
+    }
+    if q.bindings.len() > MAX_BINDINGS {
+        return Err(refuse("Bindings", "at most 32 are allowed"));
+    }
+    argv.extend(["content", verb, "--uri"].map(str::to_owned));
+    argv.push(content_uri(&q.authority, &q.path));
+    for b in &q.bindings {
+        argv.push("--bind".to_owned());
+        argv.push(binding_arg(b)?);
+    }
+    let fields: &[(&str, &'static str, &String)] = if query {
+        &[
+            ("--projection", "Projection", &q.projection),
+            ("--where", "Selection", &q.selection),
+            ("--sort", "Sort", &q.sort),
+        ]
+    } else {
+        &[("--where", "Where", &q.selection)]
+    };
+    for (flag, field, text) in fields {
         if text.len() > MAX_FIELD_TEXT {
             return Err(refuse(field, "is longer than 4 KiB"));
         }
         if !text.is_empty() {
-            argv.push(flag.to_owned());
-            argv.push(text.clone());
+            argv.push((*flag).to_owned());
+            argv.push((*text).clone());
         }
     }
     Ok(())
+}
+
+/// `[A-Za-z0-9._~%/-]{0,512}`.
+fn valid_provider_path(path: &str) -> bool {
+    path.len() <= MAX_PROVIDER_PATH
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'/' | b'-')
+        })
+}
+
+/// `content://<authority>[/<path>]`.
+fn content_uri(authority: &str, path: &str) -> String {
+    let mut uri = format!("content://{authority}");
+    if !path.is_empty() {
+        if !path.starts_with('/') {
+            uri.push('/');
+        }
+        uri.push_str(path);
+    }
+    uri
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+fn valid_column(column: &str) -> bool {
+    let mut b = column.bytes();
+    column.len() <= MAX_COLUMN_NAME
+        && b.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// `<column>:<letter>:<value>` with every `\` and `:` of the value escaped
+/// by a `\`: `content` splits a binding on unescaped `:` (a `\` escapes the
+/// next character) and needs exactly three parts, so the value reaches the
+/// provider exactly as typed.
+fn binding_arg(b: &Binding) -> Result<String, LaunchError> {
+    if !valid_column(&b.column) {
+        return Err(refuse(
+            "Column",
+            "use a letter or '_' then at most 63 letters, digits or '_'",
+        ));
+    }
+    if b.value.len() > MAX_FIELD_TEXT {
+        return Err(refuse("Value", "is longer than 4 KiB"));
+    }
+    if let Some(why) = b.kind.value_problem(&b.value) {
+        return Err(refuse("Value", why));
+    }
+    let mut arg = String::with_capacity(b.column.len() + 3 + b.value.len() * 2);
+    arg.push_str(&b.column);
+    arg.push(':');
+    arg.push(b.kind.letter());
+    arg.push(':');
+    for c in b.value.chars() {
+        if matches!(c, '\\' | ':') {
+            arg.push('\\');
+        }
+        arg.push(c);
+    }
+    Ok(arg)
+}
+
+/// The traversal helper's paths toward `target` (empty: the default,
+/// `shared_prefs/`): each spelling of `../` in [`TRAVERSAL_STEPS`] at depths
+/// 1 to 8, so 32 paths, each read only when the user runs it (no loop).
+pub fn traversal_paths(target: &str) -> Vec<String> {
+    let target = if target.is_empty() {
+        DEFAULT_TRAVERSAL_TARGET
+    } else {
+        target
+    };
+    let mut paths = Vec::with_capacity(TRAVERSAL_STEPS.len() * MAX_TRAVERSAL_DEPTH);
+    for step in TRAVERSAL_STEPS {
+        for depth in 1..=MAX_TRAVERSAL_DEPTH {
+            paths.push(format!("{}{target}", step.repeat(depth)));
+        }
+    }
+    paths
+}
+
+/// The traversal helper's URIs: `content://<authority>/<path>` for each of
+/// [`traversal_paths`]. A target outside the path's characters gives URIs
+/// the read then refuses, naming the Path field.
+pub fn traversal_uris(authority: &str, target: &str) -> Vec<String> {
+    traversal_paths(target)
+        .iter()
+        .map(|p| content_uri(authority, p))
+        .collect()
+}
+
+/// What the app asks before an insert, update or delete (D12.4).
+pub fn provider_consent(package: &str, authority: &str) -> String {
+    format!("Change data in {package} through {authority}? This writes to another app's data.")
 }
 
 /// The one line `aemu-adb` sends to the device for `argv`: the preview the
@@ -636,6 +946,8 @@ pub(crate) struct LaunchRun {
     pub output: LaunchText,
     pub exit: Option<i32>,
     pub cut: bool,
+    /// The output is a hex dump of bytes that weren't text.
+    pub binary: bool,
 }
 
 /// Runs `argv` on the device through one `adb shell` line, for at most
@@ -682,26 +994,7 @@ pub(crate) async fn run_launch(
                 .ok()
                 .flatten()
         };
-        let su_said = out
-            .text
-            .lines()
-            .any(|l| l.starts_with("su:") || l.contains(" su: "));
-        let why = if timed_out {
-            format!(
-                "The device didn't start the command in time ({} s). Nothing was run.",
-                timeout.as_secs()
-            )
-        } else if exit == Some(GUARD_REFUSED) || su_said {
-            format!(
-                "su couldn't switch to the shell user ({SHELL_UID}) on this device. Nothing was run, and nothing here is ever run as root."
-            )
-        } else {
-            "The command didn't start as the shell user (see the details). Nothing was run."
-                .to_owned()
-        };
-        let mut details = out.text;
-        details.truncate(floor_char_boundary(&details, REFUSAL_DETAILS));
-        return Err(uerr("The command wasn't run", why, details));
+        return Err(not_switched(out.text, exit, timed_out, timeout));
     }
     let exit = if timed_out {
         out.note(NOTE_TIMED_OUT);
@@ -716,7 +1009,192 @@ pub(crate) async fn run_launch(
         output: LaunchText(out.text),
         exit,
         cut: out.cut,
+        binary: false,
     })
+}
+
+/// Why a run through `su 2000` never started (the guard's token never
+/// came): only su's own failure (its message, or the guard's exit 125 for
+/// another uid) is blamed on su; adb's errors and a time limit say what
+/// they are. `text` is the plain output, put (cut) in the details.
+fn not_switched(text: String, exit: Option<i32>, timed_out: bool, timeout: Duration) -> UserError {
+    let su_said = text
+        .lines()
+        .any(|l| l.starts_with("su:") || l.contains(" su: "));
+    let why = if timed_out {
+        format!(
+            "The device didn't start the command in time ({} s). Nothing was run.",
+            timeout.as_secs()
+        )
+    } else if exit == Some(GUARD_REFUSED) || su_said {
+        format!(
+            "su couldn't switch to the shell user ({SHELL_UID}) on this device. Nothing was run, and nothing here is ever run as root."
+        )
+    } else {
+        "The command didn't start as the shell user (see the details). Nothing was run.".to_owned()
+    };
+    let mut details = text;
+    details.truncate(floor_char_boundary(&details, REFUSAL_DETAILS));
+    uerr("The command wasn't run", why, details)
+}
+
+/// Runs a `content read` (`argv`) through one `adb exec-out` line, which
+/// passes the provider file's bytes unchanged, for at most `timeout` (then
+/// adb is killed). At most [`MAX_LAUNCH_OUTPUT`] bytes are kept (past them
+/// adb is stopped and `cut` set). With `as_shell_user` the output must
+/// start with the guard's token line, or the run is refused. Text output is
+/// made plain line by line as any launch's; anything else is shown as a hex
+/// dump (`binary`), cut to fit the same cap. `exec-out` carries no exit
+/// code: `exit` is `None` unless adb itself failed.
+pub(crate) async fn run_read(
+    adb: &Adb,
+    serial: &str,
+    argv: &[String],
+    as_shell_user: bool,
+    timeout: Duration,
+) -> Result<LaunchRun, UserError> {
+    use tokio::io::AsyncReadExt;
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut stream = adb.exec_out_stream(serial, &words).await.map_err(|e| {
+        uerr(
+            "Couldn't run the command",
+            "Try again in a moment.",
+            e.to_string(),
+        )
+    })?;
+    let token = format!("{SHELL_USER_TOKEN}\n");
+    let cap = MAX_LAUNCH_OUTPUT + if as_shell_user { token.len() } else { 0 };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let deadline = Instant::now() + timeout;
+    let mut over = false;
+    let timed_out = loop {
+        tokio::select! {
+            n = stream.read(&mut chunk) => match n {
+                Ok(0) | Err(_) => break false,
+                Ok(n) => {
+                    let room = cap - bytes.len();
+                    bytes.extend_from_slice(chunk.get(..n.min(room)).unwrap_or_default());
+                    if n > room {
+                        over = true;
+                        break false;
+                    }
+                }
+            },
+            () = tokio::time::sleep_until(deadline) => break true,
+        }
+    };
+    // A cut or a time limit ends adb at once (dropping the stream kills
+    // it); otherwise wait for how it ended.
+    let adb_exit = if timed_out || over {
+        drop(stream);
+        None
+    } else {
+        match tokio::time::timeout(EXIT_WAIT, stream.finish()).await {
+            Ok(Err(aemu_adb::AdbError::Failed { code, stderr })) => Some((code, stderr)),
+            _ => None,
+        }
+    };
+    let exit = adb_exit.as_ref().and_then(|(code, _)| *code);
+    let body: &[u8] = if as_shell_user {
+        match bytes.strip_prefix(token.as_bytes()) {
+            Some(rest) => rest,
+            None => {
+                let mut out = Output::default();
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    out.push(line);
+                }
+                if let Some((_, stderr)) = &adb_exit {
+                    for line in stderr.lines() {
+                        out.push(line);
+                    }
+                }
+                return Err(not_switched(out.text, exit, timed_out, timeout));
+            }
+        }
+    } else {
+        &bytes
+    };
+    let binary = looks_binary(body);
+    let mut out = Output::default();
+    if binary {
+        let (text, cut) = hex_dump(body, MAX_LAUNCH_OUTPUT);
+        out.text = text;
+        out.cut = cut;
+    } else {
+        // Valid UTF-8 here (`looks_binary` said so).
+        for line in String::from_utf8_lossy(body).lines() {
+            out.push(line);
+        }
+    }
+    out.cut |= over;
+    if let Some((_, stderr)) = &adb_exit {
+        for line in stderr.lines() {
+            out.push(line);
+        }
+    }
+    if timed_out {
+        out.note(NOTE_TIMED_OUT);
+    }
+    Ok(LaunchRun {
+        output: LaunchText(out.text),
+        exit,
+        cut: out.cut,
+        binary,
+    })
+}
+
+/// Whether `bytes` aren't plain text: not UTF-8, or a control character
+/// other than a line break, carriage return or tab.
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
+        Err(_) => true,
+    }
+}
+
+/// A hex dump of `bytes`, 16 a line (`offset  8 bytes  8 bytes  |ascii|`,
+/// a `.` for anything but printable ASCII), of as many whole lines as fit in
+/// `max` bytes; true when lines were left out.
+pub(crate) fn hex_dump(bytes: &[u8], max: usize) -> (String, bool) {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for (n, row) in bytes.chunks(16).enumerate() {
+        let mut line = String::with_capacity(80);
+        let _ = write!(line, "{:08x} ", n * 16);
+        for i in 0..16 {
+            if i % 8 == 0 {
+                line.push(' ');
+            }
+            match row.get(i) {
+                Some(b) => {
+                    let _ = write!(line, "{b:02x} ");
+                }
+                None => line.push_str("   "),
+            }
+        }
+        line.push(' ');
+        line.push('|');
+        line.extend(row.iter().map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                '.'
+            }
+        }));
+        line.push('|');
+        let sep = usize::from(!text.is_empty());
+        if text.len() + sep + line.len() > max {
+            return (text, true);
+        }
+        if sep == 1 {
+            text.push('\n');
+        }
+        text.push_str(&line);
+    }
+    (text, false)
 }
 
 /// Output made plain line by line and kept up to [`MAX_LAUNCH_OUTPUT`]
@@ -800,13 +1278,18 @@ pub(crate) async fn launch(
     let as_shell_user = shell_user_for(t.kind, t.root);
     let argv = launch_argv(spec, &report, as_shell_user)
         .map_err(|e| uerr("The command wasn't run", e.text(), ""))?;
-    let run = run_launch(&t.adb, &t.serial, &argv, as_shell_user, LAUNCH_TIMEOUT).await?;
+    let run = if spec.action == LaunchAction::ReadProviderFile {
+        run_read(&t.adb, &t.serial, &argv, as_shell_user, LAUNCH_TIMEOUT).await?
+    } else {
+        run_launch(&t.adb, &t.serial, &argv, as_shell_user, LAUNCH_TIMEOUT).await?
+    };
     Ok(ToolUpdate::LaunchResult {
         request,
         line: LaunchText(preview_line(&argv)),
         output: run.output,
         exit: run.exit,
         cut: run.cut,
+        binary: run.binary,
     })
 }
 
@@ -854,7 +1337,10 @@ pub(crate) mod tests {
         }];
         let mut provider = component(ComponentKind::Provider, "com.example.app.Data", true);
         provider.authorities = Some("com.example.data;com.example.other".into());
+        let mut notes = component(ComponentKind::Provider, "com.example.app.Notes", true);
+        notes.authorities = Some("infosecadventures.allsafe.dataprovider".into());
         let components = vec![
+            notes,
             component(ComponentKind::Activity, "com.example.app.Main", true),
             link,
             component(ComponentKind::Receiver, "com.example.app.Rx", true),
@@ -1072,6 +1558,7 @@ pub(crate) mod tests {
             projection: "name:email".into(),
             selection: "name = 'a b' OR 1=1; --".into(),
             sort: "name DESC".into(),
+            bindings: vec![],
         });
         assert_eq!(
             argv(&s),
@@ -1239,6 +1726,7 @@ pub(crate) mod tests {
                 projection: "a".into(),
                 selection: "b".into(),
                 sort: "c".into(),
+                bindings: vec![],
             });
             s
         };
@@ -1650,6 +2138,11 @@ pub(crate) mod tests {
             projection: "secretproj".into(),
             selection: "secretsel".into(),
             sort: "secretsort".into(),
+            bindings: vec![Binding {
+                column: "secretcol".into(),
+                kind: BindType::String,
+                value: "secretval".into(),
+            }],
         });
         s.data = "secretdata".into();
         let d = format!("{s:?} {:?}", LaunchText("secretout".into()));
@@ -1683,6 +2176,15 @@ pub(crate) mod tests {
             "com.example.data",
             "\0",
         ];
+        const BIND_TYPES: [BindType; 7] = [
+            BindType::Boolean,
+            BindType::String,
+            BindType::Integer,
+            BindType::Long,
+            BindType::Float,
+            BindType::Double,
+            BindType::Null,
+        ];
         let mut st = 0x5eed_1a0e_u64;
         let text = |st: &mut u64| {
             let n = next(st) % 6;
@@ -1696,6 +2198,10 @@ pub(crate) mod tests {
             LaunchAction::SendBroadcast,
             LaunchAction::StartService,
             LaunchAction::QueryProvider,
+            LaunchAction::InsertProvider,
+            LaunchAction::UpdateProvider,
+            LaunchAction::DeleteProvider,
+            LaunchAction::ReadProviderFile,
         ];
         let kinds = [
             ExtraType::String,
@@ -1705,7 +2211,7 @@ pub(crate) mod tests {
         ];
         let r = report();
         for _ in 0..5000 {
-            let action = actions[(next(&mut st) % 5) as usize];
+            let action = actions[(next(&mut st) % actions.len() as u64) as usize];
             let mut s = spec(action, "");
             s.component = if next(&mut st).is_multiple_of(2) {
                 "com.example.app.Main".into()
@@ -1729,14 +2235,660 @@ pub(crate) mod tests {
                     projection: text(&mut st),
                     selection: text(&mut st),
                     sort: text(&mut st),
+                    bindings: (0..next(&mut st) % 34)
+                        .map(|_| Binding {
+                            column: text(&mut st),
+                            kind: BIND_TYPES[(next(&mut st) % 7) as usize],
+                            value: text(&mut st),
+                        })
+                        .collect(),
                 });
             }
             let shell = next(&mut st).is_multiple_of(2);
             if let Ok(a) = launch_argv(&s, &r, shell) {
                 let line = preview_line(&a);
                 assert!(!line.chars().any(char::is_control), "{line:?}");
-                assert!(a.len() <= 6 + 5 + 2 * MAX_CATEGORIES + 4 + 3 * MAX_EXTRAS + 8);
+                assert!(
+                    a.len()
+                        <= 6 + 5 + 2 * MAX_CATEGORIES + 4 + 3 * MAX_EXTRAS + 8 + 2 * MAX_BINDINGS
+                );
             }
+        }
+    }
+
+    // ---- Content provider probes (F12) ----
+
+    const NOTES: &str = "com.example.app.Notes";
+    const ALLSAFE: &str = "infosecadventures.allsafe.dataprovider";
+
+    fn sv(w: &[&str]) -> Vec<String> {
+        words(w)
+    }
+
+    fn bind(column: &str, kind: BindType, value: &str) -> Binding {
+        Binding {
+            column: column.into(),
+            kind,
+            value: value.into(),
+        }
+    }
+
+    fn probe_spec(
+        action: LaunchAction,
+        path: &str,
+        bindings: &[(&str, BindType, &str)],
+    ) -> LaunchSpec {
+        let mut s = spec(action, NOTES);
+        s.provider = Some(ProviderQuery {
+            authority: ALLSAFE.into(),
+            path: path.into(),
+            bindings: bindings.iter().map(|(c, k, v)| bind(c, *k, v)).collect(),
+            ..ProviderQuery::default()
+        });
+        s
+    }
+
+    fn insert_spec(bindings: &[(&str, BindType, &str)]) -> LaunchSpec {
+        probe_spec(LaunchAction::InsertProvider, "/note", bindings)
+    }
+
+    fn with_where(mut s: LaunchSpec, w: &str) -> LaunchSpec {
+        if let Some(q) = s.provider.as_mut() {
+            q.selection = w.into();
+        }
+        s
+    }
+
+    #[test]
+    fn insert_argv_binds_each_column_as_one_argument() {
+        let argv = launch_argv(
+            &insert_spec(&[
+                ("user", BindType::String, "a b'c"),
+                ("id", BindType::Integer, "5"),
+            ]),
+            &report(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            &argv[..],
+            &sv(&[
+                "content",
+                "insert",
+                "--uri",
+                "content://infosecadventures.allsafe.dataprovider/note",
+                "--bind",
+                "user:s:a b'c",
+                "--bind",
+                "id:i:5"
+            ])
+        );
+    }
+
+    #[test]
+    fn each_bind_type_renders_its_letter() {
+        let all = [
+            (BindType::Boolean, "true", "c:b:true"),
+            (BindType::String, "x", "c:s:x"),
+            (BindType::Integer, "-7", "c:i:-7"),
+            (BindType::Long, "9000000000", "c:l:9000000000"),
+            (BindType::Float, "1.5", "c:f:1.5"),
+            (BindType::Double, "-2e3", "c:d:-2e3"),
+            (BindType::Null, "", "c:n:"),
+        ];
+        for (kind, value, want) in all {
+            let a = launch_argv(&insert_spec(&[("c", kind, value)]), &report(), false).unwrap();
+            assert_eq!(a.last().map(String::as_str), Some(want), "{kind:?}");
+        }
+        // A value the device would refuse to parse is refused here, naming it.
+        for (kind, value) in [
+            (BindType::Boolean, "yes"),
+            (BindType::Integer, "5000000000"),
+            (BindType::Long, "x"),
+            (BindType::Float, "one"),
+            (BindType::Double, ""),
+            (BindType::Null, "something"),
+        ] {
+            assert_eq!(
+                field(launch_argv(
+                    &insert_spec(&[("c", kind, value)]),
+                    &report(),
+                    false
+                )),
+                "Value",
+                "{kind:?} {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_and_backslash_in_value_are_escaped_for_content() {
+        // `content` splits a binding on unescaped ':' with '\' escaping the
+        // next character: the value reaches the provider as typed.
+        let a = launch_argv(
+            &insert_spec(&[("u", BindType::String, r"http://x\y")]),
+            &report(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(a.last().map(String::as_str), Some(r"u:s:http\://x\\y"));
+    }
+
+    #[test]
+    fn update_delete_and_read_argv() {
+        let up = with_where(
+            probe_spec(
+                LaunchAction::UpdateProvider,
+                "note",
+                &[("title", BindType::String, "x")],
+            ),
+            "_id=1 OR 1=1",
+        );
+        assert_eq!(
+            argv(&up),
+            sv(&[
+                "content",
+                "update",
+                "--uri",
+                "content://infosecadventures.allsafe.dataprovider/note",
+                "--bind",
+                "title:s:x",
+                "--where",
+                "_id=1 OR 1=1"
+            ])
+        );
+        let del = with_where(probe_spec(LaunchAction::DeleteProvider, "note", &[]), "1=1");
+        assert_eq!(
+            argv(&del),
+            sv(&[
+                "content",
+                "delete",
+                "--uri",
+                "content://infosecadventures.allsafe.dataprovider/note",
+                "--where",
+                "1=1"
+            ])
+        );
+        // The where clause is optional.
+        let del = probe_spec(LaunchAction::DeleteProvider, "note", &[]);
+        assert_eq!(argv(&del).len(), 4);
+        let read = probe_spec(LaunchAction::ReadProviderFile, "../shared_prefs/a.xml", &[]);
+        assert_eq!(
+            argv(&read),
+            sv(&[
+                "content",
+                "read",
+                "--uri",
+                "content://infosecadventures.allsafe.dataprovider/../shared_prefs/a.xml"
+            ])
+        );
+    }
+
+    #[test]
+    fn each_action_takes_only_its_fields() {
+        // Insert and update need a binding; content refuses them without one.
+        for action in [LaunchAction::InsertProvider, LaunchAction::UpdateProvider] {
+            let s = probe_spec(action, "note", &[]);
+            assert_eq!(field(launch_argv(&s, &report(), false)), "Bindings");
+        }
+        // Delete, read and query take no binding (delete's parser refuses --bind).
+        for action in [
+            LaunchAction::DeleteProvider,
+            LaunchAction::ReadProviderFile,
+            LaunchAction::QueryProvider,
+        ] {
+            let s = probe_spec(action, "note", &[("c", BindType::String, "v")]);
+            assert_eq!(
+                field(launch_argv(&s, &report(), false)),
+                "Bindings",
+                "{action:?}"
+            );
+        }
+        // Insert and read take no where clause.
+        for action in [LaunchAction::InsertProvider, LaunchAction::ReadProviderFile] {
+            let s = with_where(
+                probe_spec(action, "n", &[("c", BindType::String, "v")]),
+                "1=1",
+            );
+            let s = if action == LaunchAction::ReadProviderFile {
+                with_where(probe_spec(action, "n", &[]), "1=1")
+            } else {
+                s
+            };
+            assert_eq!(
+                field(launch_argv(&s, &report(), false)),
+                "Where",
+                "{action:?}"
+            );
+        }
+        // Projection and sort belong to a query only.
+        let mut s = probe_spec(LaunchAction::DeleteProvider, "n", &[]);
+        if let Some(q) = s.provider.as_mut() {
+            q.sort = "a".into();
+        }
+        assert_eq!(field(launch_argv(&s, &report(), false)), "Sort");
+        // Every probe needs one of the provider's own authorities.
+        let mut s = probe_spec(LaunchAction::ReadProviderFile, "n", &[]);
+        if let Some(q) = s.provider.as_mut() {
+            q.authority = "com.example.data".into();
+        }
+        assert_eq!(
+            launch_argv(&s, &report(), false),
+            Err(LaunchError::UnknownAuthority)
+        );
+        // And a provider: an activity can't be probed.
+        let mut s = probe_spec(
+            LaunchAction::InsertProvider,
+            "n",
+            &[("c", BindType::String, "v")],
+        );
+        s.component = "com.example.app.Main".into();
+        assert_eq!(
+            launch_argv(&s, &report(), false),
+            Err(LaunchError::WrongKind)
+        );
+        // No provider fields: refused.
+        let mut s = probe_spec(LaunchAction::DeleteProvider, "n", &[]);
+        s.provider = None;
+        assert_eq!(field(launch_argv(&s, &report(), false)), "Authority");
+    }
+
+    #[test]
+    fn column_name_rule() {
+        for ok in ["a", "_", "A_1", "_id", &format!("a{}", "b".repeat(63))] {
+            assert!(
+                launch_argv(
+                    &insert_spec(&[(ok, BindType::String, "v")]),
+                    &report(),
+                    false
+                )
+                .is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "",
+            "1a",
+            "a-b",
+            "a b",
+            "a:b",
+            "-a",
+            "é",
+            "a.b",
+            &format!("a{}", "b".repeat(64)),
+        ] {
+            assert_eq!(
+                field(launch_argv(
+                    &insert_spec(&[(bad, BindType::String, "v")]),
+                    &report(),
+                    false
+                )),
+                "Column",
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thirty_third_binding_refused() {
+        let names: Vec<String> = (0..=MAX_BINDINGS).map(|i| format!("c{i}")).collect();
+        let all: Vec<(&str, BindType, &str)> = names
+            .iter()
+            .map(|n| (n.as_str(), BindType::Integer, "1"))
+            .collect();
+        assert_eq!(MAX_BINDINGS, 32);
+        assert!(launch_argv(&insert_spec(&all[..32]), &report(), false).is_ok());
+        assert_eq!(
+            field(launch_argv(&insert_spec(&all), &report(), false)),
+            "Bindings"
+        );
+    }
+
+    #[test]
+    fn value_over_4_kib_refused() {
+        let ok = "v".repeat(MAX_FIELD_TEXT);
+        assert!(
+            launch_argv(
+                &insert_spec(&[("c", BindType::String, &ok)]),
+                &report(),
+                false
+            )
+            .is_ok()
+        );
+        let over = "v".repeat(MAX_FIELD_TEXT + 1);
+        assert_eq!(
+            field(launch_argv(
+                &insert_spec(&[("c", BindType::String, &over)]),
+                &report(),
+                false
+            )),
+            "Value"
+        );
+    }
+
+    #[test]
+    fn where_clause_sent_as_typed_up_to_4_kib() {
+        let sql = "name = 'it''s' OR \"x\" LIKE '%$(id)%'; DROP TABLE t --";
+        for action in [LaunchAction::UpdateProvider, LaunchAction::DeleteProvider] {
+            let b: &[(&str, BindType, &str)] = if action == LaunchAction::UpdateProvider {
+                &[("c", BindType::String, "v")]
+            } else {
+                &[]
+            };
+            let a = argv(&with_where(probe_spec(action, "n", b), sql));
+            assert_eq!(a.last().map(String::as_str), Some(sql), "{action:?}");
+            assert_eq!(a.iter().filter(|w| *w == "--where").count(), 1);
+            let full = "w".repeat(MAX_FIELD_TEXT);
+            assert!(
+                launch_argv(
+                    &with_where(probe_spec(action, "n", b), &full),
+                    &report(),
+                    false
+                )
+                .is_ok()
+            );
+            let over = "w".repeat(MAX_FIELD_TEXT + 1);
+            assert_eq!(
+                field(launch_argv(
+                    &with_where(probe_spec(action, "n", b), &over),
+                    &report(),
+                    false
+                )),
+                "Where"
+            );
+        }
+    }
+
+    #[test]
+    fn traversal_list_depths_1_to_8_four_encodings() {
+        let uris = traversal_uris("a.b", "shared_prefs/");
+        assert_eq!(uris.len(), 32);
+        assert!(uris.contains(&"content://a.b/..%2F..%2Fshared_prefs/".to_owned()));
+        assert!(uris.contains(&"content://a.b/../shared_prefs/".to_owned()));
+        assert!(uris.contains(&format!(
+            "content://a.b/{}shared_prefs/",
+            "%2e%2e%2f".repeat(8)
+        )));
+        assert!(uris.contains(&"content://a.b/..%252f..%252f..%252fshared_prefs/".to_owned()));
+        let unique: std::collections::HashSet<&String> = uris.iter().collect();
+        assert_eq!(unique.len(), 32);
+        // The default target, and each path is one the read accepts.
+        assert_eq!(DEFAULT_TRAVERSAL_TARGET, "shared_prefs/");
+        for path in traversal_paths(DEFAULT_TRAVERSAL_TARGET) {
+            let s = probe_spec(LaunchAction::ReadProviderFile, &path, &[]);
+            let a = argv(&s);
+            assert_eq!(
+                a.last().map(String::as_str),
+                Some(format!("content://{ALLSAFE}/{path}").as_str())
+            );
+        }
+        assert_eq!(
+            traversal_uris("a.b", "x").first().map(String::as_str),
+            Some("content://a.b/../x")
+        );
+    }
+
+    #[test]
+    fn consent_text_exact() {
+        assert_eq!(
+            provider_consent("com.example.app", ALLSAFE),
+            "Change data in com.example.app through infosecadventures.allsafe.dataprovider? This writes to another app's data."
+        );
+        for action in [
+            LaunchAction::InsertProvider,
+            LaunchAction::UpdateProvider,
+            LaunchAction::DeleteProvider,
+        ] {
+            assert!(action.needs_consent(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn reads_need_no_consent() {
+        for action in [
+            LaunchAction::QueryProvider,
+            LaunchAction::ReadProviderFile,
+            LaunchAction::StartActivity,
+            LaunchAction::OpenLink,
+            LaunchAction::SendBroadcast,
+            LaunchAction::StartService,
+        ] {
+            assert!(!action.needs_consent(), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn provider_probes_run_as_shell_user_on_research() {
+        for s in [
+            insert_spec(&[("c", BindType::String, "v")]),
+            probe_spec(
+                LaunchAction::UpdateProvider,
+                "n",
+                &[("c", BindType::String, "v")],
+            ),
+            probe_spec(LaunchAction::DeleteProvider, "n", &[]),
+            probe_spec(LaunchAction::ReadProviderFile, "n", &[]),
+        ] {
+            let a = launch_argv(&s, &report(), true).unwrap();
+            assert_eq!(
+                a[..6].to_vec(),
+                words(&["su", "2000", "sh", "-c", SHELL_GUARD, GUARD_NAME])
+            );
+            assert_eq!(a[6..].to_vec(), argv(&s));
+        }
+    }
+
+    #[test]
+    fn argv_flags_match_content_usage() {
+        // The usage text `content` prints (AOSP Content.java, API 30 to 36).
+        let usage = aemu_testkit::scripts::CONTENT_USAGE;
+        for (s, verb) in [
+            (insert_spec(&[("c", BindType::String, "v")]), "insert"),
+            (
+                with_where(
+                    probe_spec(
+                        LaunchAction::UpdateProvider,
+                        "n",
+                        &[("c", BindType::String, "v")],
+                    ),
+                    "1",
+                ),
+                "update",
+            ),
+            (
+                with_where(probe_spec(LaunchAction::DeleteProvider, "n", &[]), "1"),
+                "delete",
+            ),
+            (probe_spec(LaunchAction::ReadProviderFile, "n", &[]), "read"),
+        ] {
+            // The verb's usage block, its example included.
+            let line = usage
+                .split("\n\n")
+                .find(|b| b.starts_with(&format!("usage: adb shell content {verb} ")))
+                .expect(verb);
+            let a = argv(&s);
+            assert_eq!(a.get(1).map(String::as_str), Some(verb));
+            for flag in a.iter().filter(|w| w.starts_with("--")) {
+                assert!(line.contains(flag.as_str()), "{verb}: {flag} not in {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn hex_dump_is_bounded_and_plain() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(40).collect();
+        let (text, cut) = hex_dump(&bytes, MAX_LAUNCH_OUTPUT);
+        assert!(!cut);
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            "00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f  |................|"
+        );
+        assert_eq!(text.lines().count(), 3);
+        assert!(
+            text.lines()
+                .nth(2)
+                .unwrap()
+                .starts_with("00000020  20 21 22 23 24 25 26 27")
+        );
+        assert!(text.lines().nth(2).unwrap().ends_with("| !\"#$%&'|"));
+        // A cap cuts whole lines and says so.
+        let big = vec![0x41u8; 1 << 20];
+        let (text, cut) = hex_dump(&big, 1000);
+        assert!(cut);
+        assert!(text.len() <= 1000);
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+    }
+
+    #[test]
+    fn binary_detection() {
+        assert!(!looks_binary(b"plain text\nwith lines\r\n\tand tabs"));
+        assert!(!looks_binary("é unicode ✓".as_bytes()));
+        assert!(!looks_binary(b""));
+        assert!(looks_binary(b"PK\x03\x04\x00\x00"));
+        assert!(looks_binary(b"\xff\xfe\xfd"));
+        assert!(looks_binary(b"text \x1b[31m with an escape"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn binary_read_output_shown_in_hex() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = aemu_testkit::scripts::fake_adb(
+            dir.path(),
+            r"printf 'aemu-launch-shell-user\n\000\001\002ABC\377'; exit 0",
+        );
+        let adb = Adb::new(bin, 5137, vec![]);
+        let a = launch_argv(
+            &probe_spec(LaunchAction::ReadProviderFile, "f", &[]),
+            &report(),
+            true,
+        )
+        .unwrap();
+        let run = run_read(&adb, "emulator-5554", &a, true, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(run.binary);
+        assert_eq!(
+            run.output.0,
+            "00000000  00 01 02 41 42 43 ff                              |...ABC.|"
+        );
+        // Read through exec-out, so the bytes come back unchanged.
+        assert!(
+            aemu_testkit::scripts::argv(&log)
+                .iter()
+                .any(|w| w == "exec-out"),
+            "{:?}",
+            aemu_testkit::scripts::argv(&log)
+        );
+        // Text from a read stays text, made plain.
+        let (bin, _) = aemu_testkit::scripts::fake_adb(
+            dir.path(),
+            r#"printf '<map>\n<string name="k">v</string>\n</map>\n'; exit 0"#,
+        );
+        let adb = Adb::new(bin, 5137, vec![]);
+        let plain = launch_argv(
+            &probe_spec(LaunchAction::ReadProviderFile, "f", &[]),
+            &report(),
+            false,
+        )
+        .unwrap();
+        let run = run_read(&adb, "emulator-5554", &plain, false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(!run.binary);
+        assert_eq!(run.output.0, "<map>\n<string name=\"k\">v</string>\n</map>");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_without_the_guard_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = launch_argv(
+            &probe_spec(LaunchAction::ReadProviderFile, "f", &[]),
+            &report(),
+            true,
+        )
+        .unwrap();
+        for (body, blames_su) in [
+            ("echo 'su: uid 2000 not allowed to su'; exit 0", true),
+            ("exit 125", true),
+            ("printf 'x aemu-launch-shell-user\\n\\000'; exit 0", false),
+        ] {
+            let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), body);
+            let adb = Adb::new(bin, 5137, vec![]);
+            let err = run_read(&adb, "emulator-5554", &a, true, LAUNCH_TIMEOUT)
+                .await
+                .expect_err(body);
+            assert!(err.next_step.contains("Nothing was run"), "{err:?}");
+            assert_eq!(
+                err.next_step.contains("su couldn't switch"),
+                blames_su,
+                "{body}: {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_output_capped_and_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, _) =
+            aemu_testkit::scripts::fake_adb(dir.path(), "head -c 2000000 /dev/zero; exit 0");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let run = run_read(&adb, "emulator-5554", &words(&["x"]), false, LAUNCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(run.binary && run.cut);
+        assert!(run.output.0.len() <= MAX_LAUNCH_OUTPUT);
+        let (bin, _) =
+            aemu_testkit::scripts::fake_adb(dir.path(), "printf 'started\\n'; exec sleep 600");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let started = std::time::Instant::now();
+        let run = run_read(
+            &adb,
+            "emulator-5554",
+            &words(&["x"]),
+            false,
+            Duration::from_millis(1500),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(run.exit, None);
+        assert!(run.output.0.starts_with("started"), "{:?}", run.output.0);
+        assert!(run.output.0.ends_with(NOTE_TIMED_OUT), "{:?}", run.output.0);
+    }
+
+    #[test]
+    fn newline_in_any_binding_field_refused() {
+        type BEdit = fn(&mut Binding, &str);
+        let edits: [BEdit; 2] = [|b, c| b.column.push_str(c), |b, c| b.value.push_str(c)];
+        for c in ["\n", "\r", "\0", "\u{1b}", "\u{7f}", "\u{85}", "\u{202e}"] {
+            for (n, e) in edits.iter().enumerate() {
+                let mut s = insert_spec(&[("c", BindType::String, "v")]);
+                if let Some(b) = s.provider.as_mut().and_then(|q| q.bindings.first_mut()) {
+                    e(b, c);
+                }
+                assert!(
+                    matches!(
+                        launch_argv(&s, &report(), true),
+                        Err(LaunchError::Field { .. })
+                    ),
+                    "binding edit {n} with {c:?}"
+                );
+            }
+            let s = with_where(
+                probe_spec(LaunchAction::DeleteProvider, "n", &[]),
+                &format!("a{c}"),
+            );
+            assert!(
+                matches!(
+                    launch_argv(&s, &report(), true),
+                    Err(LaunchError::Field { .. })
+                ),
+                "where with {c:?}"
+            );
         }
     }
 }

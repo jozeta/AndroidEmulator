@@ -992,13 +992,15 @@ pub enum ToolUpdate {
     /// `output` its output made plain (at most `MAX_LAUNCH_OUTPUT`; `cut`
     /// when more was dropped), `exit` its exit code (`None` when it was
     /// stopped after `LAUNCH_TIMEOUT`, which the output's last line says, or
-    /// ended without one).
+    /// ended without one, as a provider file read always does). `binary`:
+    /// the output is a hex dump of bytes that weren't text.
     LaunchResult {
         request: u64,
         line: crate::LaunchText,
         output: crate::LaunchText,
         exit: Option<i32>,
         cut: bool,
+        binary: bool,
     },
     /// `Launch` `request` was refused (a field, the component, or su
     /// couldn't switch to the shell user) or couldn't start: nothing ran.
