@@ -7,12 +7,17 @@
 // Rendering (D8.4): primitives exactly; String and other CharSequences of
 // the platform up to STRING_MAX chars, cut with "…(N more)"; byte[] as hex
 // up to BYTES_MAX bytes plus its length; other arrays as their first
-// ARRAY_MAX elements; null; boxed types, Uri, Intent (its toUri(0)), Bundle
-// keys, File paths and enums by name; any other object as
-// ClassName@identityHash. A platform method is called only on an object
-// whose runtime class is exactly that final or framework-only class, so no
-// app override runs. "Use toString() on other objects" (config.toString,
-// off by default) is the only way app code is called.
+// ARRAY_MAX elements; null; boxed types, Uri, Intent (its cloneFilter()'s
+// toUri(0), and its extras' keys), Bundle keys, File paths and enums by
+// name; any other object as ClassName@identityHash. A platform method is
+// called only on an object whose runtime class is exactly that final or
+// framework-only class, so no app override runs, and a parcelled Bundle is
+// never unparcelled (that would build the app's Parcelables and
+// Serializables): its keys show as "(extras not read)". With the opt-in
+// off, our rendering runs no app code. Two ways app code still runs:
+// "Use toString() on other objects" (config.toString, off by default,
+// which also reads parcelled Bundles), and a thrown exception, whose
+// message Frida's bridge builds with the exception's own toString().
 //
 // Payloads (each at most PAYLOAD_MAX bytes, counted at worst six bytes a
 // non-ASCII unit, as the class listing does: adb cuts a line at 4 KiB):
@@ -205,6 +210,29 @@ const TEXTS = new Set([
 // Uri's own subclasses (its constructor is private: an app has none).
 const URIS = new Set(['android.net.Uri$StringUri', 'android.net.Uri$OpaqueUri', 'android.net.Uri$HierarchicalUri']);
 
+// A Bundle's keys. A parcelled Bundle is never unparcelled without the
+// opt-in: keySet() would unparcel it, and on API 32 and older that builds
+// the app's Parcelables and Serializables (app code). Then, or when it
+// can't be told, "(extras not read)".
+function bundleKeys (bundle, depth) {
+  let parcelled = true;
+  try {
+    parcelled = bundle.isParcelled() === true;
+  } catch (e) {
+    parcelled = true;
+  }
+  if (parcelled && current.toString !== true) {
+    return '(extras not read)';
+  }
+  const keys = bundle.keySet().toArray();
+  const shown = [];
+  for (let i = 0; i < keys.length && i < ARRAY_MAX; i++) {
+    shown.push(render(keys[i], 'java.lang.String', depth + 1));
+  }
+  return '{' + shown.join(', ') + (keys.length > ARRAY_MAX ? ', …' : '') + '} (' +
+    keys.length + ' keys)';
+}
+
 // A Java object by the rules above.
 function object (v, depth) {
   const name = className(v);
@@ -222,17 +250,16 @@ function object (v, depth) {
       return 'Uri(' + quoted(String(v.toString())) + ')';
     }
     if (name === 'android.content.Intent') {
+      // The intent without its extras (cloneFilter copies action, data,
+      // type, package, component and categories): its toUri(0) never
+      // unparcels the app's Parcelables or Serializables.
       const intent = Java.cast(v, use('android.content.Intent'));
-      return 'Intent(' + quoted(String(intent.toUri(0))) + ')';
+      const uri = 'Intent(' + quoted(String(intent.cloneFilter().toUri(0))) + ')';
+      const extras = intent.getExtras();
+      return (extras === null) ? uri : uri + ' extras ' + bundleKeys(extras, depth);
     }
     if (name === 'android.os.Bundle') {
-      const keys = Java.cast(v, use('android.os.Bundle')).keySet().toArray();
-      const shown = [];
-      for (let i = 0; i < keys.length && i < ARRAY_MAX; i++) {
-        shown.push(render(keys[i], 'java.lang.String', depth + 1));
-      }
-      return 'Bundle{' + shown.join(', ') + (keys.length > ARRAY_MAX ? ', …' : '') + '} (' +
-        keys.length + ' keys)';
+      return 'Bundle' + bundleKeys(Java.cast(v, use('android.os.Bundle')), depth);
     }
     if (name === 'java.io.File') {
       return 'File(' + quoted(String(Java.cast(v, use('java.io.File')).getPath())) + ')';

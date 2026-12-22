@@ -1242,9 +1242,30 @@ mod tests {
         assert!(watch_calls(&core, DEV, run, 0, 10).0.is_empty());
     }
 
-    /// `text` before its first `#[cfg(test)]` (pre-flight #6).
-    fn before_tests(text: &str) -> &str {
-        text.split("#[cfg(test)]").next().unwrap_or_default()
+    /// The top-level test module's start: the scan reads everything before
+    /// it, test-only helpers elsewhere in the file included (pre-flight #6
+    /// as amended in T14's fix round: a nested `#[cfg(test)]` doesn't end
+    /// the scan).
+    const TEST_MODULE: &str = "\n#[cfg(test)]\nmod tests {";
+
+    /// `text` before its top-level `#[cfg(test)] mod tests` block; `None`
+    /// when it has none (a file the scan can't cut is a test failure).
+    fn before_test_module(text: &str) -> Option<&str> {
+        text.find(TEST_MODULE).and_then(|at| text.get(..at))
+    }
+
+    #[test]
+    fn scan_reads_past_nested_test_helpers() {
+        let fixture = "fn a() {}\n#[cfg(test)]\nfn helper() {}\n\
+                       fn b(v: WatchValue) {}\n    #[cfg(test)]\n    fn inner() {}\n\
+                       fn c(v: WatchCall) {}\n#[cfg(test)]\nmod tests {\n    WatchOutcome\n}\n";
+        let scanned = before_test_module(fixture).unwrap();
+        assert!(scanned.contains("WatchValue") && scanned.contains("WatchCall"));
+        assert!(!scanned.contains("WatchOutcome"));
+        assert_eq!(
+            before_test_module("fn a() {}\n#[cfg(test)]\nfn h() {}\n"),
+            None
+        );
     }
 
     #[test]
@@ -1265,7 +1286,8 @@ mod tests {
         files.extend(ws);
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap();
-            let scanned = before_tests(&text);
+            let scanned = before_test_module(&text)
+                .unwrap_or_else(|| panic!("{} has no test module to cut at", file.display()));
             assert!(
                 scanned.len() > 1000,
                 "{} is too short to scan",

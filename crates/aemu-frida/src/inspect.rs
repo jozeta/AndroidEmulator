@@ -597,6 +597,14 @@ mod tests {
         assert!(js.contains("identityHashCode(v)"));
         assert!(js.contains("current = { toString: config.toString === true"));
         assert_eq!(js.matches("current.toString === true").count(), 1);
+        // An Intent is rendered without its extras, and a parcelled Bundle
+        // is never unparcelled without the opt-in.
+        assert!(js.contains("intent.cloneFilter().toUri(0)"));
+        assert!(!js.contains("intent.toUri(0)"));
+        assert!(js.contains("parcelled = bundle.isParcelled() === true;"));
+        assert!(js.contains("if (parcelled && current.toString !== true) {"));
+        assert!(js.contains("return '(extras not read)';"));
+        assert_eq!(js.matches(".keySet()").count(), 1);
     }
 
     #[test]
