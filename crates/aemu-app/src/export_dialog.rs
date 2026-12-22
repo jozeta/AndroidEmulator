@@ -143,6 +143,7 @@ impl ExportDialog {
                 .collect(),
             notes: true,
             secret_rules: false,
+            secret_suppressions: false,
         };
         self.preview = Some(preview);
         self.error = None;
@@ -602,6 +603,8 @@ mod tests {
             notes_secret_kinds: vec![],
             rules: 3,
             secret_rules: 0,
+            suppressions: 0,
+            secret_suppressions: 0,
             has_certificate: true,
             snapshot: Some(("clean".into(), 2 * 1024 * 1024 * 1024)),
             over_import_caps: vec![],
@@ -813,6 +816,7 @@ mod tests {
                 captures: vec!["c-one".into()],
                 notes: true,
                 secret_rules: false,
+                secret_suppressions: false,
             }
         );
         // Started once: a second start sends nothing.

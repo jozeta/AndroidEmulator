@@ -1318,6 +1318,7 @@ mod tests {
             captures: Vec::new(),
             notes: false,
             secret_rules: false,
+            secret_suppressions: false,
         };
         super::super::bundle::export_workspace(
             &fx.core.workspaces,

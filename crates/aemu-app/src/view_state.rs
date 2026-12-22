@@ -1573,6 +1573,8 @@ mod tests {
             notes_secret_kinds: vec![],
             rules: 0,
             secret_rules: 0,
+            suppressions: 0,
+            secret_suppressions: 0,
             has_certificate: false,
             snapshot: None,
             over_import_caps: vec![],

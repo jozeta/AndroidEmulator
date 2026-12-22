@@ -831,35 +831,40 @@ impl WorkspaceStore {
         key: SuppressKey,
         reason: &str,
     ) -> Result<Vec<Suppression>, WorkspaceError> {
-        self.change_assessment(id, |a| a.suppress(key, reason, OffsetDateTime::now_utc()))
+        self.change_assessment(id, |a| {
+            a.suppress(key, reason, OffsetDateTime::now_utc())
+                .map(|()| true)
+        })
     }
 
-    /// Removes the suppression of `key` (nothing when there is none). The
-    /// list as saved.
+    /// Removes the suppression of `key`; when there is none nothing is
+    /// written (no file made, `updated` kept). The list as saved.
     pub fn unsuppress(
         &self,
         id: &WorkspaceId,
         key: &SuppressKey,
     ) -> Result<Vec<Suppression>, WorkspaceError> {
-        self.change_assessment(id, |a| {
-            a.unsuppress(key);
-            Ok(())
-        })
+        self.change_assessment(id, |a| Ok(a.unsuppress(key)))
     }
 
+    /// Applies `change` (which says whether it changed anything) under the
+    /// workspace's turn. The manifest is read first, so one that can't be
+    /// read refuses the change before anything is written; then the file is
+    /// written and `updated` moved.
     fn change_assessment(
         &self,
         id: &WorkspaceId,
-        change: impl FnOnce(&mut Assessment) -> Result<(), WorkspaceError>,
+        change: impl FnOnce(&mut Assessment) -> Result<bool, WorkspaceError>,
     ) -> Result<Vec<Suppression>, WorkspaceError> {
         let _turn = self.lock(id)?;
         let folder = self.folder(id)?;
+        let m = self.load(id)?;
         let mut a = read_assessment(&folder)?;
-        change(&mut a)?;
-        write_atomic(&folder, ASSESSMENT_FILE, &a.to_json()?)?;
-        if let Ok(m) = self.load(id) {
-            self.write_manifest(&m)?;
+        if !change(&mut a)? {
+            return Ok(a.suppressions);
         }
+        write_atomic(&folder, ASSESSMENT_FILE, &a.to_json()?)?;
+        self.write_manifest(&m)?;
         Ok(a.suppressions)
     }
 
@@ -1300,6 +1305,18 @@ mod tests {
         assert!(store.suppressions(&m.id).unwrap().is_empty());
         assert!(!folder.join(ASSESSMENT_FILE).exists());
         let key = SuppressKey::note("com.a", "Cleartext HTTP is allowed");
+        // Removing what isn't there writes nothing (no file, `updated` kept).
+        let before = store.load(&m.id).unwrap().updated;
+        assert!(store.unsuppress(&m.id, &key).unwrap().is_empty());
+        assert!(!folder.join(ASSESSMENT_FILE).exists());
+        assert_eq!(store.load(&m.id).unwrap().updated, before);
+        // A manifest that can't be read refuses the change before anything
+        // is written.
+        let manifest = std::fs::read(folder.join(MANIFEST_FILE)).unwrap();
+        std::fs::write(folder.join(MANIFEST_FILE), b"{ not json").unwrap();
+        assert!(store.suppress(&m.id, key.clone(), "x").is_err());
+        assert!(!folder.join(ASSESSMENT_FILE).exists());
+        std::fs::write(folder.join(MANIFEST_FILE), manifest).unwrap();
         let list = store
             .suppress(&m.id, key.clone(), "test build only")
             .unwrap();

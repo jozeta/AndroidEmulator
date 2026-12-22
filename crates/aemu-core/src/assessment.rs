@@ -132,14 +132,15 @@ impl SuppressKey {
         }
     }
 
-    /// The key as stored: every text plain, within [`MAX_KEY_TEXT`], a
+    /// The key as stored: every text plain, hosts in lower case, within
+    /// [`MAX_KEY_TEXT`], a
     /// package named, a known reason id.
     fn checked(self) -> Result<SuppressKey, WorkspaceError> {
         let bad = |what: &str| WorkspaceError::Damaged(format!("a suppression's {what}"));
         let key = match self {
             SuppressKey::Finding { kind, host, path } => SuppressKey::Finding {
                 kind,
-                host: plain(&host),
+                host: plain(&host).to_ascii_lowercase(),
                 path: plain(&path),
             },
             SuppressKey::Note { package, note } => SuppressKey::Note {
@@ -156,7 +157,7 @@ impl SuppressKey {
                 }
                 SuppressKey::Reject {
                     package: plain(&package),
-                    host: plain(&host),
+                    host: plain(&host).to_ascii_lowercase(),
                     reason,
                 }
             }
@@ -676,6 +677,21 @@ mod tests {
             Assessment::from_json(many.as_bytes()),
             Err(WorkspaceError::TooLarge(_))
         ));
+        // Hosts are stored in lower case, as the constructors make them.
+        let upper = br#"{"version":1,"suppressions":[{"key":{"source":"reject","package":"p","host":"H.Example","reason":"pinning"},"reason":"r","at":"2026-12-21T09:05:00Z"},{"key":{"source":"finding","kind":"cleartext","host":"A.Example","path":"/"},"reason":"r","at":"2026-12-21T09:05:00Z"}]}"#;
+        let a = Assessment::from_json(upper).unwrap();
+        assert_eq!(
+            a.suppressions[0].key,
+            SuppressKey::reject(
+                "p",
+                "h.example",
+                &RejectReason::Pinning { config_pins: false }
+            )
+        );
+        assert_eq!(
+            a.suppressions[1].key,
+            SuppressKey::finding(FindingKind::Cleartext, "a.example", "/")
+        );
         // Control characters in a hostile file are made plain.
         let esc = br#"{"version":1,"suppressions":[{"key":{"source":"note","package":"p\u001b","note":"n"},"reason":"r\u001b[2J","at":"2026-12-21T09:05:00Z"}]}"#;
         let a = Assessment::from_json(esc).unwrap();

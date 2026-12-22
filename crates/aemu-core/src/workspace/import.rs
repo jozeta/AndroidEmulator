@@ -1110,6 +1110,7 @@ mod tests {
             captures: vec!["c-one".into()],
             notes: true,
             secret_rules: true,
+            secret_suppressions: false,
         };
         export_workspace(&f.store, &m.id, &opts, &dest, &|_, _| {}).unwrap();
         (m.id, dest)
@@ -1182,6 +1183,7 @@ mod tests {
             captures: vec!["c-one".into()],
             notes: true,
             secret_rules: false,
+            secret_suppressions: false,
         }
     }
 
@@ -1221,7 +1223,7 @@ mod tests {
         // Included on purpose: both come back unchanged.
         let dest = f.path("with-secret.aemuworkspace");
         let opts = ExportOptions {
-            secret_rules: true,
+            secret_suppressions: true,
             ..full_opts()
         };
         export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
@@ -1397,6 +1399,7 @@ mod tests {
             captures: vec!["c-one".into()],
             notes: true,
             secret_rules: true,
+            secret_suppressions: false,
         };
         export_workspace(&f.store, &old, &opts, &dest, &|_, _| {}).unwrap();
         let r = f.import(&dest).unwrap();

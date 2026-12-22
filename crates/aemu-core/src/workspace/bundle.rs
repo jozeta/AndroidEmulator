@@ -35,6 +35,11 @@ pub struct ExportPreview {
     /// The Intercept pause condition looks like it holds a secret, so it
     /// is left out (blanked) unless the secret rules are included.
     pub secret_pause_condition: bool,
+    /// Suppressions recorded (M7 F10).
+    pub suppressions: usize,
+    /// Of them, those that look like they hold a secret (left out unless
+    /// `ExportOptions::secret_suppressions`).
+    pub secret_suppressions: usize,
 }
 
 /// What to export.
@@ -44,6 +49,9 @@ pub struct ExportOptions {
     pub captures: Vec<String>,
     pub notes: bool,
     pub secret_rules: bool,
+    /// Include the suppressions that look like they hold a secret (their
+    /// own tick, off by default; never implied by `secret_rules`).
+    pub secret_suppressions: bool,
 }
 
 /// Bytes between two `progress` calls.
@@ -79,6 +87,7 @@ pub fn export_preview(
     let scripts = store.scripts(id)?;
     let notes = store.notes(id)?;
     let folder = store.folder(id)?;
+    let assessment = read_assessment(&folder)?;
     let has_certificate =
         std::fs::symlink_metadata(folder.join(IDENTITY_FILE)).is_ok_and(|meta| meta.is_file());
     let caps = ImportCaps::default();
@@ -144,6 +153,12 @@ pub fn export_preview(
         snapshot,
         over_import_caps,
         secret_pause_condition: looks_secret(&scripts.intercept.pause_when),
+        suppressions: assessment.suppressions.len(),
+        secret_suppressions: assessment
+            .suppressions
+            .iter()
+            .filter(|s| s.looks_secret())
+            .count(),
     })
 }
 
@@ -156,7 +171,7 @@ pub fn export_preview(
 /// `opts.secret_rules`), `notes.md` (with `opts.notes`), `identity.pem`
 /// (the workspace's public certificate; the certificate store and the key
 /// store are never opened), `assessment.json` (the suppressions, without
-/// those that look like they hold secrets unless `opts.secret_rules`; no
+/// those that look like they hold secrets unless `opts.secret_suppressions`; no
 /// entry when none is left), then the chosen traffic parts (stored
 /// unchanged) and captures (deflated). `progress(done, total)` is called
 /// every 64 MiB and at the end.
@@ -259,9 +274,9 @@ fn snapshot(
         false => None,
     };
     // Suppressions (M7 F10): those that look like they hold a secret only
-    // when secret-looking items are included, as rules are.
+    // with their own tick (`secret_suppressions`), never with the rules'.
     let mut kept = read_assessment(&folder)?;
-    if !opts.secret_rules {
+    if !opts.secret_suppressions {
         kept.suppressions.retain(|s| !s.looks_secret());
     }
     let assessment = match kept.suppressions.is_empty() {
@@ -650,6 +665,7 @@ mod tests {
             captures: vec!["c-one".into()],
             notes: true,
             secret_rules: false,
+            secret_suppressions: false,
         }
     }
 
@@ -825,6 +841,76 @@ mod tests {
         assert_eq!(rule_names(&scripts), ["plain", "inject", "aws", "scoped"]);
     }
 
+    /// T21 fix I1: one plain and one secret-looking suppression.
+    fn with_suppressions(f: &Fx) {
+        use crate::assessment::SuppressKey;
+        f.store
+            .suppress(&f.id, SuppressKey::note("com.a", "plain"), "fine")
+            .unwrap();
+        f.store
+            .suppress(
+                &f.id,
+                SuppressKey::note("com.a", "secret"),
+                &format!("test key {AWS}"),
+            )
+            .unwrap();
+    }
+
+    fn exported_reasons(f: &Fx) -> Vec<String> {
+        let bytes = entry(&f.dest(), crate::assessment::ASSESSMENT_FILE);
+        crate::assessment::Assessment::from_json(&bytes)
+            .unwrap()
+            .suppressions
+            .into_iter()
+            .map(|s| s.reason)
+            .collect()
+    }
+
+    /// Ticking the secret-looking rules doesn't take secret-looking
+    /// suppressions along: they have their own tick.
+    #[test]
+    fn secret_suppressions_left_out_when_only_rules_ticked() {
+        let f = fx();
+        with_suppressions(&f);
+        let mut opts = full_without_parts();
+        opts.secret_rules = true;
+        f.export(&opts).unwrap();
+        assert_eq!(exported_reasons(&f), ["fine"]);
+        assert_eq!(
+            rule_names(&entry(&f.dest(), "scripts.json")),
+            ["plain", "inject", "aws", "scoped"]
+        );
+    }
+
+    #[test]
+    fn secret_suppressions_kept_when_ticked() {
+        let f = fx();
+        with_suppressions(&f);
+        let mut opts = full_without_parts();
+        opts.secret_suppressions = true;
+        f.export(&opts).unwrap();
+        assert_eq!(exported_reasons(&f), ["fine", &format!("test key {AWS}")]);
+        // Its own tick only: the secret-looking rules stay out.
+        assert_eq!(
+            rule_names(&entry(&f.dest(), "scripts.json")),
+            ["plain", "scoped"]
+        );
+        assert!(
+            !ExportOptions::default().secret_suppressions,
+            "off by default"
+        );
+    }
+
+    #[test]
+    fn preview_counts_suppressions_and_secret_looking_ones() {
+        let f = fx();
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert_eq!((p.suppressions, p.secret_suppressions), (0, 0));
+        with_suppressions(&f);
+        let p = export_preview(&f.store, &f.id, &f.paths.avd_home).unwrap();
+        assert_eq!((p.suppressions, p.secret_suppressions), (2, 1));
+    }
+
     #[test]
     fn secret_pause_condition_left_out_by_default() {
         let f = fx();
@@ -902,6 +988,7 @@ mod tests {
             captures: Vec::new(),
             notes: false,
             secret_rules: false,
+            secret_suppressions: false,
         };
         f.export(&opts).unwrap();
         let dest = f.dest();
@@ -1248,6 +1335,7 @@ mod tests {
                 captures: Vec::new(),
                 notes: true,
                 secret_rules: false,
+                secret_suppressions: false,
             },
             dest: "/Users/someone/Bank.aemuworkspace".into(),
         };
