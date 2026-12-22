@@ -12,7 +12,9 @@
 use super::{Cx, Note, WAITING, button, show_note, show_reason};
 use crate::panels::highlights::{SHOW_SECRET, clock_now};
 use crate::widgets;
-use aemu_core::{Orientation, ToolCommand, UiNode, WindowFacts, map_bounds, window_label};
+use aemu_core::{
+    Orientation, ToolCommand, UiNode, WindowNote, WindowReport, map_bounds, window_label,
+};
 use egui::{Label, RichText, ScrollArea, Ui};
 use std::fmt;
 
@@ -33,7 +35,14 @@ const MAX_INDENT_LEVELS: u16 = 32;
 /// One answered dump.
 struct Dump {
     nodes: Vec<UiNode>,
-    windows: Vec<WindowFacts>,
+    /// Each window's line and whether it is marked (secure or overlay),
+    /// made once when the answer came.
+    windows: Vec<(String, bool)>,
+    /// What to say about the window list (altered, cut, appops).
+    notes: Vec<WindowNote>,
+    /// Nodes with something hidden until "Show secret text", counted once
+    /// when the answer came (never by each frame).
+    hidden: usize,
     /// The device's display (current orientation) when it was asked for.
     display: (u32, u32),
     /// When the answer came (this computer's time, `HH:MM:SS`).
@@ -82,13 +91,23 @@ fn orientation_of(display: (u32, u32)) -> Orientation {
 impl ScreenGroup {
     /// The answer of `InspectScreen`; dropped unless one was asked for (a
     /// device stop forgets the request).
-    pub fn answer(&mut self, result: Result<(Vec<UiNode>, Vec<WindowFacts>), String>) {
+    pub fn answer(&mut self, result: Result<(Vec<UiNode>, WindowReport), String>) {
         let Some(display) = self.waiting.take() else {
             return;
         };
         match result {
-            Ok((nodes, windows)) => {
+            Ok((nodes, report)) => {
+                let windows = report
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        let marked = w.secure == Some(true) || w.overlay == Some(true);
+                        (window_label(w), marked)
+                    })
+                    .collect();
                 self.dump = Some(Dump {
+                    hidden: nodes.iter().filter(|n| n.secret_hidden()).count(),
+                    notes: report.notes(),
                     nodes,
                     windows,
                     display,
@@ -115,10 +134,21 @@ impl ScreenGroup {
         &mut self,
         display: (u32, u32),
         nodes: Vec<UiNode>,
-        windows: Vec<WindowFacts>,
+        windows: Vec<aemu_core::WindowFacts>,
     ) {
         self.waiting = Some(display);
-        self.answer(Ok((nodes, windows)));
+        let report = WindowReport {
+            windows,
+            ..WindowReport::default()
+        };
+        self.answer(Ok((nodes, report)));
+    }
+
+    /// How many of the dump's nodes have something hidden until "Show
+    /// secret text" (counted when the answer came).
+    #[cfg(test)]
+    pub(crate) fn hidden_count(&self) -> Option<usize> {
+        self.dump.as_ref().map(|d| d.hidden)
     }
 
     /// Whether a dump waits for its answer.
@@ -184,17 +214,25 @@ impl ScreenGroup {
             .strong(),
         );
         ui.label(RichText::new(WINDOWS).small().strong());
-        for w in &dump.windows {
-            let marked = w.secure == Some(true) || w.overlay == Some(true);
-            let text = RichText::new(window_label(w)).small();
-            let text = if marked {
+        for (label, marked) in &dump.windows {
+            let text = RichText::new(label.as_str()).small();
+            let text = if *marked {
                 text.color(p.accent)
             } else {
                 text.color(p.muted)
             };
             ui.add(Label::new(text).wrap());
         }
-        let hidden = dump.nodes.iter().filter(|n| n.secret_hidden()).count();
+        for n in &dump.notes {
+            let text = RichText::new(n.text.as_str()).small();
+            let text = if n.warn {
+                text.color(p.warn_text)
+            } else {
+                text.color(p.muted)
+            };
+            ui.add(Label::new(text).wrap());
+        }
+        let hidden = dump.hidden;
         let mut reveal = self.show_secret;
         ui.horizontal_wrapped(|ui| {
             if widgets::switch(ui, reveal, SHOW_SECRET, true).clicked() {

@@ -97,19 +97,66 @@ impl fmt::Debug for WindowFacts {
     }
 }
 
+/// The whole window list as read: the windows, and whether it can be
+/// trusted at all.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct WindowList {
+    /// One entry per window read, in the order listed (at most
+    /// [`MAX_WINDOWS`]); every fact `None` when `tampered`.
+    pub windows: Vec<WindowFacts>,
+    /// The list's structure is broken in a way only text inside it (an
+    /// app's window title) can cause: no fact of it is trusted.
+    pub tampered: bool,
+    /// Window headers past [`MAX_WINDOWS`], counted, not read.
+    pub left_out: usize,
+    /// The output had more than [`MAX_LINES`] lines; the rest wasn't read.
+    pub cut: bool,
+}
+
+impl fmt::Debug for WindowList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowList")
+            .field("windows", &self.windows.len())
+            .field("tampered", &self.tampered)
+            .field("left_out", &self.left_out)
+            .field("cut", &self.cut)
+            .finish()
+    }
+}
+
 /// One block being read.
 #[derive(Default)]
 struct Block {
     /// The header's indentation: a line indented no deeper ends the block.
     indent: usize,
+    /// Kept (not past [`MAX_WINDOWS`]).
+    kept: bool,
     facts: WindowFacts,
-    /// `mAttrs={` was seen, and whether its closing `}` came.
+    /// The framework's own lines were seen: `mOwnerUid=` and `mAttrs={`.
+    owner_seen: bool,
+    attrs_seen: bool,
+    /// Inside the `mAttrs={…}` span, and whether its closing `}` came.
     attrs_open: bool,
     attrs_closed: bool,
-    /// A `fl=` line was read.
+    /// A `fl=` line was read in the span.
     flags_seen: bool,
     /// A line of the block was skipped (too long).
     skipped: bool,
+    /// `mOwnerUid=` or `mAttrs=` came twice: forged lines.
+    repeated: bool,
+}
+
+/// Whether a `fl=` line's tokens hold `FLAG_SECURE`, by name or number.
+fn flags_secure(rest: &str) -> bool {
+    rest.split_whitespace()
+        .take_while(|t| !t.contains('='))
+        .any(|t| {
+            let t = t.trim_end_matches('}');
+            t == "SECURE"
+                || t.strip_prefix('#').is_some_and(|hex| {
+                    u32::from_str_radix(hex, 16).is_ok_and(|v| v & FLAG_SECURE != 0)
+                })
+        })
 }
 
 impl Block {
@@ -123,32 +170,41 @@ impl Block {
         facts
     }
 
+    /// One line of the block. Each fact comes only from the framework's
+    /// own line for it: the package from `mOwnerUid=`, the type and flags
+    /// from the `mAttrs={…}` span.
     fn line(&mut self, line: &str) {
         let trimmed = line.trim_start();
+        if trimmed.starts_with("mOwnerUid=") {
+            if self.owner_seen {
+                self.repeated = true;
+            }
+            self.owner_seen = true;
+            if let Some(p) = trimmed
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("package="))
+            {
+                self.facts.package = valid_package_name(p).then(|| p.to_owned());
+            }
+        }
+        if trimmed.starts_with("mAttrs=") {
+            if self.attrs_seen {
+                self.repeated = true;
+            }
+            self.attrs_seen = true;
+            self.attrs_open = true;
+        }
+        if !self.attrs_open || self.attrs_closed {
+            return;
+        }
         if let Some(rest) = trimmed.strip_prefix("fl=") {
             self.flags_seen = true;
-            let secure = rest
-                .split_whitespace()
-                .take_while(|t| !t.contains('='))
-                .any(|t| {
-                    let t = t.trim_end_matches('}');
-                    t == "SECURE"
-                        || t.strip_prefix('#').is_some_and(|hex| {
-                            u32::from_str_radix(hex, 16).is_ok_and(|v| v & FLAG_SECURE != 0)
-                        })
-                });
+            let secure = flags_secure(rest);
             // Several `fl=` lines: any one with SECURE counts.
             self.facts.secure = Some(self.facts.secure == Some(true) || secure);
         }
-        if trimmed.contains("mAttrs={") {
-            self.attrs_open = true;
-        }
         for token in trimmed.split_whitespace() {
-            if let Some(p) = token.strip_prefix("package=") {
-                if self.facts.package.is_none() {
-                    self.facts.package = valid_package_name(p).then(|| p.to_owned());
-                }
-            } else if let Some(ty) = token.strip_prefix("ty=") {
+            if let Some(ty) = token.strip_prefix("ty=") {
                 let ty = ty.trim_end_matches('}');
                 let overlay = matches!(
                     ty,
@@ -159,72 +215,167 @@ impl Block {
                 self.facts.overlay = Some(true);
             }
         }
-        if self.attrs_open && !self.attrs_closed && trimmed.ends_with('}') {
+        if trimmed.ends_with('}') {
             self.attrs_closed = true;
         }
     }
 }
 
-/// The header of a window block: `Window #<n> Window{…}:`.
-fn is_header(trimmed: &str) -> bool {
-    trimmed
-        .strip_prefix("Window #")
-        .and_then(|rest| rest.split_once(' '))
-        .is_some_and(|(n, rest)| {
-            !n.is_empty()
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && rest.starts_with("Window{")
-                && rest.ends_with("}:")
-        })
+/// The index of a window block's header `Window #<n> Window{…}:`.
+fn header_index(trimmed: &str) -> Option<usize> {
+    let (n, rest) = trimmed.strip_prefix("Window #")?.split_once(' ')?;
+    let ok = !n.is_empty()
+        && n.len() <= 9
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && rest.starts_with("Window{")
+        && rest.ends_with("}:");
+    if ok { n.parse().ok() } else { None }
 }
 
-/// Reads `dumpsys window windows`: one [`WindowFacts`] per `Window #<n>`
-/// block, in the order listed (at most [`MAX_WINDOWS`]). Tokens are matched
-/// loosely across releases; a fact the block doesn't give is `None`.
-pub fn parse_windows(dumpsys: &str) -> Vec<WindowFacts> {
-    let mut out = Vec::new();
-    let mut block: Option<Block> = None;
-    for line in dumpsys.lines().take(MAX_LINES) {
+/// The list being read.
+#[derive(Default)]
+struct ListReader {
+    list: WindowList,
+    block: Option<Block>,
+    /// The first header's indentation: every header must have it.
+    header_indent: Option<usize>,
+    /// The index the next header must have.
+    next_index: usize,
+    /// A non-header line at header indent ended the list.
+    ended: bool,
+    /// The line just after the list's end is still to come.
+    just_ended: bool,
+}
+
+impl ListReader {
+    fn close_block(&mut self) {
+        if let Some(b) = self.block.take() {
+            if b.repeated {
+                self.list.tampered = true;
+            }
+            if b.kept {
+                self.list.windows.push(b.finish());
+            }
+        }
+    }
+
+    fn header(&mut self, trimmed: &str, indent: usize) {
+        let index = header_index(trimmed.trim_end());
+        let indent_ok = *self.header_indent.get_or_insert(indent) == indent;
+        // Text inside a title can add or reshape headers, never without
+        // breaking one of these: the shape, the indent, the running index
+        // from 0, or the list's end.
+        if index != Some(self.next_index) || !indent_ok || self.ended {
+            self.list.tampered = true;
+        }
+        self.next_index = index.map_or(self.next_index + 1, |n| n.saturating_add(1));
+        self.close_block();
+        let kept = self.list.windows.len() < MAX_WINDOWS;
+        if !kept {
+            self.list.left_out += 1;
+        }
+        self.block = Some(Block {
+            indent,
+            kept,
+            ..Block::default()
+        });
+    }
+
+    fn line(&mut self, line: &str) {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("Window #") {
+            self.header(trimmed, indent);
+            return;
+        }
         if line.len() >= MAX_WINDOW_LINE {
-            if let Some(b) = block.as_mut() {
+            if let Some(b) = self.block.as_mut() {
                 b.skipped = true;
             }
-            continue;
+            return;
         }
-        if is_header(trimmed.trim_end()) {
-            if let Some(b) = block.take() {
-                out.push(b.finish());
-            }
-            if out.len() >= MAX_WINDOWS {
-                return out;
-            }
-            block = Some(Block {
-                indent,
-                ..Block::default()
-            });
-            continue;
+        if trimmed.is_empty() {
+            return;
         }
-        let ends = block
-            .as_ref()
-            .is_some_and(|b| !trimmed.is_empty() && indent <= b.indent);
+        if self.just_ended {
+            // What follows the list is at header indent or above; a deeper
+            // line right after it is the rest of a block a title cut short.
+            self.just_ended = false;
+            if self.header_indent.is_some_and(|h| indent > h) {
+                self.list.tampered = true;
+            }
+        }
+        let ends = self.block.as_ref().is_some_and(|b| indent <= b.indent);
         if ends {
-            if let Some(b) = block.take() {
-                out.push(b.finish());
-            }
-            continue;
+            self.close_block();
+            self.ended = true;
+            self.just_ended = true;
+            return;
         }
-        if let Some(b) = block.as_mut() {
+        if let Some(b) = self.block.as_mut() {
             b.line(line);
         }
     }
-    if let Some(b) = block.take()
-        && out.len() < MAX_WINDOWS
-    {
-        out.push(b.finish());
+}
+
+/// Reads `dumpsys window windows` (D14.3): one [`WindowFacts`] per
+/// `Window #<n>` block, in the order listed. Any window's title is app text
+/// that can hold line breaks, so the list's structure is checked (headers
+/// of one shape at one indent, indexes from 0 without gaps or repeats, no
+/// header after the list's end, one owner line and one attribute span per
+/// block); when any check fails the whole list is `tampered` and every fact
+/// is unknown. A fact the block doesn't give is `None`.
+pub fn read_window_list(dumpsys: &str) -> WindowList {
+    let mut r = ListReader::default();
+    let mut lines = dumpsys.lines();
+    for line in lines.by_ref().take(MAX_LINES) {
+        r.line(line);
     }
-    out
+    r.list.cut = lines.next().is_some();
+    r.close_block();
+    if r.list.tampered {
+        for w in &mut r.list.windows {
+            *w = WindowFacts::default();
+        }
+    }
+    r.list
+}
+
+/// [`read_window_list`]'s windows.
+pub fn parse_windows(dumpsys: &str) -> Vec<WindowFacts> {
+    read_window_list(dumpsys).windows
+}
+
+/// The device words that list the apps the user allowed to draw over
+/// other apps (`SYSTEM_ALERT_WINDOW` in mode allow): package names an app
+/// can't write into, a cross-check of the window list's overlays.
+pub const OVERLAY_APPOPS_ARGV: [&str; 5] =
+    ["cmd", "appops", "query-op", "SYSTEM_ALERT_WINDOW", "allow"];
+/// The most `appops` output read.
+pub const MAX_APPOPS_BYTES: usize = 256 * 1024;
+/// Packages kept from it.
+pub const MAX_OVERLAY_APPS: usize = 1_000;
+
+/// The packages `appops query-op` printed, one per line ("No operations.":
+/// none); `None` for no answer at all (su refused, the command didn't run)
+/// or any other line (an error, a release without the command): unknown,
+/// never a guess.
+pub fn parse_overlay_apps(out: &str) -> Option<Vec<String>> {
+    let mut apps = Vec::new();
+    let mut answered = false;
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        answered = true;
+        if line == "No operations." {
+            continue;
+        }
+        if !valid_package_name(line) {
+            return None;
+        }
+        if apps.len() < MAX_OVERLAY_APPS && !apps.iter().any(|a| a == line) {
+            apps.push(line.to_owned());
+        }
+    }
+    answered.then_some(apps)
 }
 
 #[cfg(test)]
@@ -395,6 +546,241 @@ mod tests {
             ));
         }
         assert_eq!(parse_windows(&text).len(), MAX_WINDOWS);
+        // The ones past the cap are counted, never dropped silently.
+        let list = read_window_list(&text);
+        assert_eq!((list.windows.len(), list.left_out), (MAX_WINDOWS, 10));
+        assert!(!list.tampered && !list.cut);
+    }
+
+    // ---- Fix round 1, I1: a window title that forges the list ----------
+
+    /// One honest block: header `#n`, then the owner and attribute lines.
+    fn block(n: usize, title: &str, package: &str, ty: &str, flags: &str) -> String {
+        format!(
+            "  Window #{n} Window{{a{n} u0 {title}}}:
+    mDisplayId=0 rootTaskId=1 mSession=Session{{1 2:u0a1}} mClient=android.os.BinderProxy@1
+    mOwnerUid=10{n:03} showForAllUsers=false package={package} appop=NONE
+    mAttrs={{(0,0)(fillxfill) ty={ty} fmt=TRANSPARENT
+      fl={flags}
+      pfl=USE_BLAST}}
+    Requested w=1080 h=2400 mLayoutSeq=1
+"
+        )
+    }
+
+    const TAIL: &str = "  mGlobalConfiguration={1.0 ?mcc0mnc [en_US]}\n  mHasPermanentDpad=false\n";
+
+    /// The reviewer's title: it ends its own header, forges an owner and
+    /// attribute lines naming systemui and SECURE, then a line at header
+    /// indent ends the block, so the app's real lines fall outside it.
+    const FORGED_TITLE: &str = "x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}
+  z";
+
+    fn with_overlay_at(n_before: usize, title: &str, after: usize) -> String {
+        let mut text = String::from("WINDOW MANAGER WINDOWS (dumpsys window windows)\n");
+        for n in 0..n_before {
+            text.push_str(&block(
+                n,
+                "com.a/.Main",
+                "com.a",
+                "BASE_APPLICATION",
+                "SPLIT_TOUCH",
+            ));
+        }
+        text.push_str(&block(
+            n_before,
+            title,
+            "com.evil.overlay",
+            "APPLICATION_OVERLAY",
+            "NOT_FOCUSABLE",
+        ));
+        for n in (n_before + 1)..(n_before + 1 + after) {
+            text.push_str(&block(
+                n,
+                "com.victim/.Login",
+                "com.victim",
+                "BASE_APPLICATION",
+                "SPLIT_TOUCH",
+            ));
+        }
+        text.push_str(TAIL);
+        text
+    }
+
+    #[test]
+    fn honest_list_is_not_tampered() {
+        for (api, f) in fixtures() {
+            let list = read_window_list(f);
+            assert!(!list.tampered, "api {api}");
+            assert_eq!((list.left_out, list.cut), (0, false), "api {api}");
+        }
+        let list = read_window_list(&with_overlay_at(1, "com.evil.overlay", 2));
+        assert!(!list.tampered);
+        assert_eq!(list.windows.len(), 4);
+        assert_eq!(list.windows[1].overlay, Some(true));
+        assert_eq!(list.windows[1].package.as_deref(), Some("com.evil.overlay"));
+    }
+
+    #[test]
+    fn forged_systemui_block_marks_the_list_tampered() {
+        // The overlay among other windows, and as the last window.
+        for after in [2, 0] {
+            let text = with_overlay_at(1, FORGED_TITLE, after);
+            let list = read_window_list(&text);
+            assert!(list.tampered, "after {after}");
+            // Every fact Unknown, never a mix.
+            assert!(
+                list.windows.iter().all(|w| *w == WindowFacts::default()),
+                "{:?}",
+                list.windows
+            );
+            assert!(
+                !parse_windows(&text)
+                    .iter()
+                    .any(|w| w.package.as_deref() == Some("com.android.systemui")),
+            );
+        }
+    }
+
+    #[test]
+    fn six_hundred_forged_headers_mark_the_list_tampered() {
+        // The title forges headers #2 to #601: the real #2 repeats an index,
+        // even though it comes after the window cap.
+        let mut title = String::from("x}:");
+        for n in 2..602 {
+            title.push_str(&format!("\n  Window #{n} Window{{f u0 com.victim/.Login"));
+            title.push_str("}:\n    mOwnerUid=1 package=com.victim appop=NONE\n    mAttrs={(0,0) ty=BASE_APPLICATION\n      fl=SECURE}");
+        }
+        title.push_str("\n  Window #602 Window{f u0 y");
+        let text = with_overlay_at(1, &title, 3);
+        let list = read_window_list(&text);
+        assert!(list.tampered);
+        assert!(list.left_out > 0, "the cut is said: {}", list.left_out);
+        assert!(list.windows.iter().all(|w| *w == WindowFacts::default()));
+    }
+
+    #[test]
+    fn repeated_owner_or_attrs_in_a_block_is_tampered() {
+        // The forged lines come first, the real ones after: one block with
+        // two `mAttrs` (or two `mOwnerUid`).
+        let title = "x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}";
+        let list = read_window_list(&with_overlay_at(1, title, 2));
+        assert!(list.tampered);
+        let attrs_only = "x}:
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}";
+        assert!(read_window_list(&with_overlay_at(0, attrs_only, 1)).tampered);
+    }
+
+    #[test]
+    fn header_shape_index_and_place_checked() {
+        let good = with_overlay_at(1, "t", 1);
+        // A malformed `Window #` line.
+        let bad = good.replace(
+            "  Window #2 Window{a2 u0 com.victim/.Login}:",
+            "  Window #2 nope",
+        );
+        assert!(read_window_list(&bad).tampered);
+        // A header at another indent.
+        let bad = good.replace("  Window #2 ", "      Window #2 ");
+        assert!(read_window_list(&bad).tampered);
+        // An index gap, or a list that doesn't start at 0.
+        assert!(read_window_list(&good.replace("Window #2 ", "Window #3 ")).tampered);
+        assert!(read_window_list(&good.replace("Window #0 ", "Window #5 ")).tampered);
+        // A header after the list ended.
+        let late = format!(
+            "{good}  Window #3 Window{{x u0 y}}:\n    mOwnerUid=1 package=com.b appop=NONE\n"
+        );
+        assert!(read_window_list(&late).tampered);
+    }
+
+    #[test]
+    fn facts_only_from_their_own_lines() {
+        let text = "  Window #0 Window{1 u0 x}:
+    mDisplayId=0 package=com.fake ty=APPLICATION_OVERLAY
+    mOwnerUid=1 package=com.real appop=NONE
+    something ty=APPLICATION_OVERLAY TYPE_APPLICATION_OVERLAY
+    fl=SECURE
+    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION
+      fl=SPLIT_TOUCH}
+    after fl=SECURE ty=APPLICATION_OVERLAY
+";
+        let w = parse_windows(text);
+        assert_eq!(
+            w,
+            vec![WindowFacts {
+                package: Some("com.real".into()),
+                secure: Some(false),
+                overlay: Some(false),
+            }]
+        );
+    }
+
+    #[test]
+    fn last_window_title_can_add_a_block_but_not_change_real_facts() {
+        // Known limit: on the last window a title can write one whole
+        // well-formed block (next index, its own header end) that no
+        // structural check can tell apart. The real lines still follow
+        // and keep their facts: the overlay stays an overlay, named.
+        let title = "x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}
+  Window #2 Window{f u0 y";
+        let list = read_window_list(&with_overlay_at(1, title, 0));
+        assert!(!list.tampered);
+        assert_eq!(list.windows.len(), 3);
+        assert_eq!(
+            list.windows[2],
+            WindowFacts {
+                package: Some("com.evil.overlay".into()),
+                secure: Some(false),
+                overlay: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn line_cap_is_said() {
+        let mut text = String::from("  Window #0 Window{1 u0 x}:\n");
+        for _ in 0..(MAX_LINES + 5) {
+            text.push_str("    x\n");
+        }
+        assert!(read_window_list(&text).cut);
+    }
+
+    #[test]
+    fn overlay_apps_from_appops() {
+        assert_eq!(
+            OVERLAY_APPOPS_ARGV,
+            ["cmd", "appops", "query-op", "SYSTEM_ALERT_WINDOW", "allow"]
+        );
+        assert_eq!(
+            parse_overlay_apps("com.evil.overlay\ncom.example.bubble\n"),
+            Some(vec![
+                "com.evil.overlay".to_owned(),
+                "com.example.bubble".to_owned()
+            ])
+        );
+        assert_eq!(parse_overlay_apps("No operations.\n"), Some(vec![]));
+        assert_eq!(parse_overlay_apps(""), None);
+        // Anything that isn't a package list is unknown, not a guess.
+        assert_eq!(parse_overlay_apps("Unknown command: query-op\n"), None);
+        assert_eq!(parse_overlay_apps("com.a\n$(reboot)\n"), None);
+        // Capped.
+        let many: String = (0..MAX_OVERLAY_APPS + 10)
+            .map(|i| format!("com.a{i}\n"))
+            .collect();
+        assert_eq!(
+            parse_overlay_apps(&many).map(|v| v.len()),
+            Some(MAX_OVERLAY_APPS)
+        );
     }
 
     #[test]
@@ -538,6 +924,7 @@ mod tests {
                 }
                 let text = String::from_utf8_lossy(&b);
                 let _ = parse_windows(&text);
+                let _ = parse_overlay_apps(&text);
                 let _ = dump_result(&text);
             }
         }

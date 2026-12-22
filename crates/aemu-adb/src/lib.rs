@@ -36,8 +36,9 @@ pub use procprops::*;
 pub use pty::{MAX_COLS, MAX_ROWS, MAX_WRITE, PtySession, WriteStatus, wait_for_reapers};
 pub use stream::*;
 pub use uidump::{
-    DUMPSYS_WINDOWS_ARGV, MAX_DUMPSYS_BYTES, MAX_WINDOW_LINE, MAX_WINDOWS, UI_DUMP_SH,
-    UI_FAIL_MARKER, WindowFacts, dump_result, parse_windows, ui_dump_argv,
+    DUMPSYS_WINDOWS_ARGV, MAX_APPOPS_BYTES, MAX_DUMPSYS_BYTES, MAX_OVERLAY_APPS, MAX_WINDOW_LINE,
+    MAX_WINDOWS, OVERLAY_APPOPS_ARGV, UI_DUMP_SH, UI_FAIL_MARKER, WindowFacts, WindowList,
+    dump_result, parse_overlay_apps, parse_windows, read_window_list, ui_dump_argv,
 };
 
 use std::ffi::OsString;

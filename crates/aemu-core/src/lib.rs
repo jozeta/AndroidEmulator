@@ -387,9 +387,10 @@ pub use ui_state::{
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use uitree::{
     DUMPSYS_TIMEOUT, INSPECT_NOTE, MAX_UI_ATTR, MAX_UI_DEPTH, MAX_UI_NODES, MAX_UI_XML,
-    NOT_SECURE_LABEL, NOTHING_BACK, NOTHING_BACK_SU, OVERLAY_LABEL, OVERLAY_UNKNOWN,
-    PASSWORD_HIDDEN, SECURE_LABEL, SECURE_UNKNOWN, TOO_DEEP, TOO_LARGE_XML, TOO_MANY_NODES,
-    UI_DUMP_TIMEOUT, UNKNOWN_PACKAGE, UiNode, UiTreeError, map_bounds, parse_ui_tree, window_label,
+    NOT_SECURE_LABEL, NOTHING_BACK, NOTHING_BACK_SU, OVERLAY_APPS_UNKNOWN, OVERLAY_LABEL,
+    OVERLAY_UNKNOWN, PASSWORD_HIDDEN, SECURE_LABEL, SECURE_UNKNOWN, TAMPERED_NOTE, TOO_DEEP,
+    TOO_LARGE_XML, TOO_MANY_NODES, UI_DUMP_TIMEOUT, UNKNOWN_PACKAGE, UiNode, UiTreeError,
+    WINDOWS_CUT, WindowNote, WindowReport, map_bounds, parse_ui_tree, window_label,
 };
 pub use view::*;
 pub use workbench::{

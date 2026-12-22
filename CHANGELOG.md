@@ -11,7 +11,11 @@ All notable changes to AndroidEmulator are listed here, newest first.
   outlines it on the device screen, in either orientation; nothing is tapped or typed. **Copy
   node** copies its details as shown. Each window is listed with its package and whether it is
   **Secure (FLAG_SECURE)**, and overlays are labelled **Overlay (tapjacking relevant)**; what the
-  device didn't say shows as Unknown. Password fields and text that looks like a secret stay
+  device didn't say shows as Unknown. Because a window's title is app text, the window list is
+  checked for lines a title wrote into it; when it looks altered, one note says "Window list looks
+  altered by an app title; facts not trusted" and every window shows Unknown. Windows past the
+  list's limits are counted. The apps appops allows to draw over other apps are listed, with a
+  warning when they and the window list's overlays disagree. Password fields and text that looks like a secret stay
   hidden until **Show secret text** (this window only, never saved). A failure such as "could not
   get idle state" is shown as the device returned it. Dumps are capped (8 MiB, 20 000 nodes, 128
   levels, 8 KiB per value), the dump file is removed in the same command, and a leftover one goes

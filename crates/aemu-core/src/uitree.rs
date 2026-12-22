@@ -106,14 +106,41 @@ fn cut_chars(text: &str, max: usize) -> String {
     }
 }
 
-/// Device text as shown: redacted unless `show`, then plain on one line.
-fn shown(text: &str, show: bool) -> String {
-    let t = if show {
-        Cow::Borrowed(text)
+/// `text` without invisible format characters (zero-width spaces, soft
+/// hyphens, bidi marks: what `sanitize_line` drops). Done before redaction
+/// so they can't split a secret past the rules; line breaks stay, so the
+/// several-line PEM rule still sees them (the full `sanitize_line`, which
+/// turns them into `␊`, comes after redaction).
+fn visible(text: &str) -> Cow<'_, str> {
+    if text.chars().any(aemu_adb::is_invisible_format) {
+        Cow::Owned(
+            text.chars()
+                .filter(|c| !aemu_adb::is_invisible_format(*c))
+                .collect(),
+        )
     } else {
-        crate::secrets::redact_secrets(text)
+        Cow::Borrowed(text)
+    }
+}
+
+/// Device text as shown: invisible characters dropped, then redacted unless
+/// `show`, then plain on one line.
+fn shown(text: &str, show: bool) -> String {
+    let text = visible(text);
+    let t = if show {
+        Cow::Borrowed(text.as_ref())
+    } else {
+        crate::secrets::redact_secrets(&text)
     };
     sanitize_line(&t, false)
+}
+
+/// Whether redaction would hide part of `text` (as [`shown`] reads it).
+fn has_hidden(text: &str) -> bool {
+    matches!(
+        crate::secrets::redact_secrets(&visible(text)),
+        Cow::Owned(_)
+    )
 }
 
 impl UiNode {
@@ -123,7 +150,7 @@ impl UiNode {
         (self.password && !self.text.is_empty())
             || [&self.text, &self.desc, &self.resource_id]
                 .iter()
-                .any(|t| matches!(crate::secrets::redact_secrets(t), Cow::Owned(_)))
+                .any(|t| has_hidden(t))
     }
 
     /// The node's text as shown: a password field's hidden whole, secrets
@@ -272,15 +299,24 @@ fn parse_bounds(v: &str) -> Option<[i32; 4]> {
 }
 
 /// `value` with its entities resolved (the five XML ones and character
-/// references only), cut to [`MAX_UI_ATTR`] bytes.
+/// references only) and invisible format characters dropped, cut to
+/// [`MAX_UI_ATTR`] bytes. The cut comes after redaction is worked out on
+/// the whole value: it never splits a secret, moving to the secret's start
+/// instead (a cut-off part no rule would match again).
 fn attr_text(value: &str, offset: u64) -> Result<String, UiTreeError> {
-    let mut text = quick_xml::escape::unescape(value)
-        .map_err(|_| UiTreeError::Malformed { offset })?
-        .into_owned();
+    let unescaped =
+        quick_xml::escape::unescape(value).map_err(|_| UiTreeError::Malformed { offset })?;
+    let mut text = visible(&unescaped).into_owned();
     if text.len() > MAX_UI_ATTR {
         let mut end = MAX_UI_ATTR;
         while !text.is_char_boundary(end) {
             end -= 1;
+        }
+        if let Some((start, _)) = crate::secrets::redaction_ranges(&text)
+            .into_iter()
+            .find(|(s, e)| *s < end && end < *e)
+        {
+            end = start;
         }
         text.truncate(end);
     }
@@ -523,11 +559,172 @@ fn adb_failure(e: &AdbError, limit: Duration) -> String {
     }
 }
 
+/// Said once, instead of any window's facts, when the window list's
+/// structure shows an app's title wrote lines into it.
+pub const TAMPERED_NOTE: &str = "Window list looks altered by an app title; facts not trusted";
+/// Said when `dumpsys window windows` was cut at its byte cap.
+pub const WINDOWS_CUT: &str =
+    "The window list was cut at 4 MiB; windows after the cut weren't read.";
+/// Said when appops couldn't be read.
+pub const OVERLAY_APPS_UNKNOWN: &str =
+    "Apps allowed to draw over other apps: Unknown (appops didn't answer)";
+/// How long the appops read may take.
+const APPOPS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most packages named in one note.
+const NOTE_APPS: usize = 20;
+
+/// The windows of one Inspect screen, and what checks them (D14.3, fix
+/// round 1 I1): whether the list was altered, what the caps left out, and
+/// the apps appops allows to draw over other apps (validated package names
+/// no window title can write).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct WindowReport {
+    /// One entry per window read; every fact unknown when `tampered`.
+    pub windows: Vec<WindowFacts>,
+    pub tampered: bool,
+    /// Windows past the window cap, counted, not read.
+    pub left_out: usize,
+    /// The output was cut (its byte or line cap): later windows weren't read.
+    pub cut: bool,
+    /// `appops query-op SYSTEM_ALERT_WINDOW allow`; `None`: unknown.
+    pub overlay_apps: Option<Vec<String>>,
+}
+
+// Device text: counts only.
+impl fmt::Debug for WindowReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowReport")
+            .field("windows", &self.windows.len())
+            .field("tampered", &self.tampered)
+            .field("left_out", &self.left_out)
+            .field("cut", &self.cut)
+            .field("overlay_apps", &self.overlay_apps.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// One line under the window list; `warn` ones are drawn as warnings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowNote {
+    pub text: String,
+    pub warn: bool,
+}
+
+fn note(text: impl Into<String>, warn: bool) -> WindowNote {
+    WindowNote {
+        text: text.into(),
+        warn,
+    }
+}
+
+/// Package names (already validated) as one plain, capped list.
+fn app_list(apps: &[String]) -> String {
+    let mut list = apps
+        .iter()
+        .take(NOTE_APPS)
+        .map(|a| sanitize_line(a, false))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if apps.len() > NOTE_APPS {
+        list.push_str(&format!(" and {} more", apps.len() - NOTE_APPS));
+    }
+    list
+}
+
+impl WindowReport {
+    /// What to say under the windows, in order: the list altered, windows
+    /// not read, the apps allowed to draw over other apps, and each way
+    /// the window list and appops disagree.
+    pub fn notes(&self) -> Vec<WindowNote> {
+        let mut out = Vec::new();
+        if self.tampered {
+            out.push(note(TAMPERED_NOTE, true));
+        }
+        if self.left_out > 0 {
+            out.push(note(
+                format!(
+                    "{} {} not read: the list is over its limit of {}.",
+                    self.left_out,
+                    if self.left_out == 1 {
+                        "window"
+                    } else {
+                        "windows"
+                    },
+                    aemu_adb::MAX_WINDOWS
+                ),
+                false,
+            ));
+        }
+        if self.cut {
+            out.push(note(WINDOWS_CUT, false));
+        }
+        let Some(allowed) = &self.overlay_apps else {
+            out.push(note(OVERLAY_APPS_UNKNOWN, false));
+            return out;
+        };
+        out.push(note(
+            if allowed.is_empty() {
+                "No app is allowed to draw over other apps (appops).".to_owned()
+            } else {
+                format!(
+                    "Apps allowed to draw over other apps: {}",
+                    app_list(allowed)
+                )
+            },
+            false,
+        ));
+        if self.tampered {
+            return out;
+        }
+        let mut overlays: Vec<String> = Vec::new();
+        for w in &self.windows {
+            if w.overlay == Some(true)
+                && let Some(p) = &w.package
+                && !overlays.contains(p)
+            {
+                overlays.push(p.clone());
+            }
+        }
+        let not_allowed: Vec<String> = overlays
+            .iter()
+            .filter(|p| !allowed.contains(p))
+            .cloned()
+            .collect();
+        if !not_allowed.is_empty() {
+            out.push(note(
+                format!(
+                    "Warning: the window list shows an overlay from {}, which appops doesn't list as allowed to draw over other apps; the two disagree (an app granted it by default isn't listed).",
+                    app_list(&not_allowed)
+                ),
+                true,
+            ));
+        }
+        // An allowed app with no overlay window in the list: drawing
+        // nothing now, or a window a title disguised.
+        let complete = self.left_out == 0 && !self.cut;
+        let unseen: Vec<String> = allowed
+            .iter()
+            .filter(|p| !overlays.contains(p))
+            .cloned()
+            .collect();
+        if complete && !unseen.is_empty() {
+            out.push(note(
+                format!(
+                    "Warning: appops allows {} to draw over other apps, but the window list shows no overlay from it. It may draw nothing now, or a window title may hide its overlay.",
+                    app_list(&unseen)
+                ),
+                true,
+            ));
+        }
+        out
+    }
+}
+
 /// Runs the dump and the window list on `t` (the shell user, through
 /// `su 2000` where adbd is root): the nodes and the windows, or why not.
 /// The windows are one "Unknown" entry when `dumpsys` can't be read; the
 /// tree still comes.
-pub(crate) async fn inspect_on(t: &Target) -> Result<(Vec<UiNode>, Vec<WindowFacts>), String> {
+pub(crate) async fn inspect_on(t: &Target) -> Result<(Vec<UiNode>, WindowReport), String> {
     let su = crate::launcher::shell_user_for(t.kind, t.root);
     let hex = crate::proxy::random_hex();
     let argv = dump_argv(&hex, su).ok_or_else(|| NOTHING_BACK.to_owned())?;
@@ -560,13 +757,25 @@ pub(crate) async fn inspect_on(t: &Target) -> Result<(Vec<UiNode>, Vec<WindowFac
     Ok((nodes, read_windows(t, su).await))
 }
 
-/// `dumpsys window windows` read and parsed; one "Unknown" entry when it
-/// can't be read or lists nothing. Cut output leaves its last window's
-/// flags unknown (its block may be cut).
-async fn read_windows(t: &Target, su: bool) -> Vec<WindowFacts> {
+/// The device words of the appops overlay list, as [`dump_argv`]'s user.
+pub(crate) fn appops_argv(as_shell_user: bool) -> Vec<String> {
+    let mut argv = if as_shell_user {
+        aemu_adb::shell_user_prefix()
+    } else {
+        Vec::new()
+    };
+    argv.extend(aemu_adb::OVERLAY_APPOPS_ARGV.map(str::to_owned));
+    argv
+}
+
+/// `dumpsys window windows` read and checked, and appops' overlay list;
+/// one "Unknown" window when the list can't be read or lists nothing. Cut
+/// output says so and leaves its last window's flags unknown (its block
+/// may be cut).
+async fn read_windows(t: &Target, su: bool) -> WindowReport {
     let argv = windows_argv(su);
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let out = match t
+    let mut report = match t
         .adb
         .exec_out_bytes(
             &t.serial,
@@ -576,20 +785,47 @@ async fn read_windows(t: &Target, su: bool) -> Vec<WindowFacts> {
         )
         .await
     {
-        Ok(out) => out,
-        Err(_) => return vec![WindowFacts::default()],
+        Ok(out) => {
+            let list = aemu_adb::read_window_list(&String::from_utf8_lossy(&out.bytes));
+            let mut report = WindowReport {
+                windows: list.windows,
+                tampered: list.tampered,
+                left_out: list.left_out,
+                cut: list.cut || out.truncated,
+                overlay_apps: None,
+            };
+            if out.truncated
+                && let Some(last) = report.windows.last_mut()
+            {
+                last.secure = None;
+                last.overlay = None;
+            }
+            report
+        }
+        Err(_) => WindowReport::default(),
     };
-    let mut windows = aemu_adb::parse_windows(&String::from_utf8_lossy(&out.bytes));
-    if out.truncated
-        && let Some(last) = windows.last_mut()
+    if report.windows.is_empty() {
+        report.windows.push(WindowFacts::default());
+    }
+    let argv = appops_argv(su);
+    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+    report.overlay_apps = match t
+        .adb
+        .exec_out_bytes(
+            &t.serial,
+            &words,
+            aemu_adb::MAX_APPOPS_BYTES,
+            APPOPS_TIMEOUT,
+        )
+        .await
     {
-        last.secure = None;
-        last.overlay = None;
-    }
-    if windows.is_empty() {
-        windows.push(WindowFacts::default());
-    }
-    windows
+        // A cut list could miss an app: unknown.
+        Ok(out) if !out.truncated => {
+            aemu_adb::parse_overlay_apps(&String::from_utf8_lossy(&out.bytes))
+        }
+        _ => None,
+    };
+    report
 }
 
 /// `ToolCommand::InspectScreen` on device `id`: the leftover sweep of the
@@ -597,7 +833,7 @@ async fn read_windows(t: &Target, su: bool) -> Vec<WindowFacts> {
 pub(crate) async fn inspect(
     core: &SharedCore,
     id: &str,
-) -> Result<(Vec<UiNode>, Vec<WindowFacts>), String> {
+) -> Result<(Vec<UiNode>, WindowReport), String> {
     let t = crate::tools::target(core, id).await.map_err(|e| {
         if e.next_step.is_empty() {
             e.title

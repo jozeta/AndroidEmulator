@@ -1040,7 +1040,7 @@ pub enum ToolUpdate {
     /// The answer of `InspectScreen`: the nodes in document order and each
     /// window's facts, or why not (plain text, such as `uiautomator`'s
     /// failure as returned).
-    Screen(Result<(Vec<crate::UiNode>, Vec<aemu_adb::WindowFacts>), String>),
+    Screen(Result<(Vec<crate::UiNode>, crate::WindowReport), String>),
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),

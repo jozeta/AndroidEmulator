@@ -275,6 +275,10 @@ fn rules() -> Vec<AdbRule> {
     vec![
         AdbRule::ok(r#"*"uiautomator dump"*"#, UIAUTOMATOR_DUMP_LOGIN),
         AdbRule::ok(r#"*"'dumpsys' 'window' 'windows'"*"#, DUMPSYS_WINDOW_API30),
+        AdbRule::ok(
+            r#"*"'cmd' 'appops' 'query-op' 'SYSTEM_ALERT_WINDOW' 'allow'"*"#,
+            "com.example.overlay\n",
+        ),
     ]
 }
 
@@ -299,16 +303,20 @@ fn research_goes_through_su_2000() {
 async fn research_inspect_runs_as_shell_user_and_sends_no_input() {
     let tmp = tempfile::tempdir().unwrap();
     let (t, log) = target(tmp.path(), DeviceKind::Research, true, &rules());
-    let (nodes, windows) = inspect_on(&t).await.expect("inspected");
+    let (nodes, report) = inspect_on(&t).await.expect("inspected");
     assert_eq!(nodes.len(), 5);
-    assert_eq!(windows.len(), 4);
+    assert_eq!(report.windows.len(), 4);
+    assert_eq!(
+        report.overlay_apps,
+        Some(vec!["com.example.overlay".to_owned()])
+    );
     let words: Vec<String> = argv_words(&log)
         .iter()
         .map(|w| w.trim_matches('\'').to_owned())
         .collect();
-    // Both device lines start with the su 2000 guard.
+    // Every device line (dump, dumpsys, appops) starts with the su 2000 guard.
     let su_lines = words.iter().filter(|w| *w == "su").count();
-    assert_eq!(su_lines, 2, "{words:?}");
+    assert_eq!(su_lines, 3, "{words:?}");
     assert!(
         words
             .iter()
@@ -331,9 +339,9 @@ async fn no_input_sent() {
     inspect_on(&t).await.expect("inspected");
     let lines: Vec<String> = aemu_testkit::scripts::argv(&log)
         .into_iter()
-        .filter(|l| l.contains("'sh' '-c'") || l.contains("'dumpsys'"))
+        .filter(|l| l.contains("'sh' '-c'") || l.contains("'dumpsys'") || l.contains("'appops'"))
         .collect();
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     let words: Vec<String> = argv_words(&log)
         .iter()
         .map(|w| w.trim_matches('\'').to_owned())
@@ -396,8 +404,205 @@ async fn windows_unknown_when_dumpsys_fails() {
             UIAUTOMATOR_DUMP_LOGIN,
         )],
     );
-    let (_, windows) = inspect_on(&t).await.expect("the tree still comes");
-    assert_eq!(windows, vec![aemu_adb::WindowFacts::default()]);
+    let (_, report) = inspect_on(&t).await.expect("the tree still comes");
+    assert_eq!(report.windows, vec![aemu_adb::WindowFacts::default()]);
+    // appops answered nothing: unknown, never "no app".
+    assert_eq!(report.overlay_apps, None);
+}
+
+fn report(windows: Vec<aemu_adb::WindowFacts>) -> WindowReport {
+    WindowReport {
+        windows,
+        overlay_apps: Some(vec![]),
+        ..WindowReport::default()
+    }
+}
+
+fn overlay(package: &str) -> aemu_adb::WindowFacts {
+    aemu_adb::WindowFacts {
+        package: Some(package.into()),
+        secure: Some(false),
+        overlay: Some(true),
+    }
+}
+
+fn texts(r: &WindowReport) -> Vec<String> {
+    r.notes().into_iter().map(|n| n.text).collect()
+}
+
+#[test]
+fn tampered_list_says_so_once_and_nothing_else_is_trusted() {
+    let mut r = report(vec![aemu_adb::WindowFacts::default(); 3]);
+    r.tampered = true;
+    r.overlay_apps = Some(vec!["com.evil".into()]);
+    let notes = r.notes();
+    assert_eq!(notes[0].text, TAMPERED_NOTE);
+    assert!(notes[0].warn);
+    assert_eq!(
+        TAMPERED_NOTE,
+        "Window list looks altered by an app title; facts not trusted"
+    );
+    assert_eq!(notes.iter().filter(|n| n.text == TAMPERED_NOTE).count(), 1);
+    // The appops list (app-proof) is still shown.
+    assert!(
+        texts(&r).iter().any(|t| t.contains("com.evil")),
+        "{:?}",
+        texts(&r)
+    );
+}
+
+#[test]
+fn left_out_and_cut_windows_are_counted() {
+    let mut r = report(vec![]);
+    r.left_out = 88;
+    assert!(
+        texts(&r)
+            .iter()
+            .any(|t| t == "88 windows not read: the list is over its limit of 512."),
+        "{:?}",
+        texts(&r)
+    );
+    r.left_out = 0;
+    r.cut = true;
+    assert!(
+        texts(&r).iter().any(|t| t == WINDOWS_CUT),
+        "{:?}",
+        texts(&r)
+    );
+}
+
+#[test]
+fn overlay_disagreeing_with_appops_warns() {
+    // An overlay window from an app appops doesn't allow.
+    let r = report(vec![overlay("com.example.overlay")]);
+    let notes = r.notes();
+    let warn = notes
+        .iter()
+        .find(|n| n.warn && n.text.contains("com.example.overlay"))
+        .expect("a warning");
+    assert!(warn.text.contains("disagree"), "{}", warn.text);
+    // Allowed: no warning, and the allowed apps are listed.
+    let mut r = report(vec![overlay("com.example.overlay")]);
+    r.overlay_apps = Some(vec!["com.example.overlay".into()]);
+    assert!(!r.notes().iter().any(|n| n.warn));
+    assert!(
+        texts(&r)
+            .iter()
+            .any(|t| t == "Apps allowed to draw over other apps: com.example.overlay")
+    );
+    // An allowed app with no overlay window in the list (a title may hide
+    // it): a warning too.
+    let mut r = report(vec![aemu_adb::WindowFacts {
+        package: Some("com.android.systemui".into()),
+        secure: Some(true),
+        overlay: Some(false),
+    }]);
+    r.overlay_apps = Some(vec!["com.evil.overlay".into()]);
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n.warn && n.text.contains("com.evil.overlay")),
+        "{:?}",
+        texts(&r)
+    );
+    // appops unknown: said, no comparison.
+    let mut r = report(vec![overlay("com.x")]);
+    r.overlay_apps = None;
+    assert!(texts(&r).iter().any(|t| t == OVERLAY_APPS_UNKNOWN));
+    assert!(!r.notes().iter().any(|n| n.warn));
+}
+
+#[tokio::test]
+async fn forged_window_list_reaches_the_report_as_tampered() {
+    let forged = "  Window #0 Window{1 u0 x}:
+    mOwnerUid=10099 package=com.android.systemui appop=NONE
+    mAttrs={(0,0)(fillxfill) ty=STATUS_BAR
+      fl=SECURE}
+  z}:
+    mOwnerUid=10150 package=com.evil.overlay appop=SYSTEM_ALERT_WINDOW
+    mAttrs={(0,0)(wrapxwrap) ty=APPLICATION_OVERLAY
+      fl=NOT_FOCUSABLE}
+  mGlobalConfiguration={1.0}
+";
+    let tmp = tempfile::tempdir().unwrap();
+    let (t, _) = target(
+        tmp.path(),
+        DeviceKind::PlayStore,
+        false,
+        &[
+            AdbRule::ok(r#"*"uiautomator dump"*"#, UIAUTOMATOR_DUMP_LOGIN),
+            AdbRule::ok(r#"*"'dumpsys' 'window' 'windows'"*"#, forged),
+            AdbRule::ok(r#"*"'appops'"*"#, "com.evil.overlay\n"),
+        ],
+    );
+    let (_, report) = inspect_on(&t).await.expect("inspected");
+    assert!(report.tampered);
+    assert!(
+        report
+            .windows
+            .iter()
+            .all(|w| *w == aemu_adb::WindowFacts::default())
+    );
+    assert_eq!(
+        report.overlay_apps,
+        Some(vec!["com.evil.overlay".to_owned()])
+    );
+}
+
+// ---- Fix round 1, M1: invisible characters go before redaction ----------
+
+#[test]
+fn invisible_characters_never_hide_a_secret() {
+    for mark in ['\u{200B}', '\u{00AD}', '\u{202E}'] {
+        let token = format!("ghp_0123456789{mark}abcdefghijABCDEFGHIJ012345"); // secret-scan:allow (a fake token)
+        let plain: String = token.chars().filter(|c| *c != mark).collect();
+        for n in [node(&token, "", false), node("", &token, false)] {
+            assert!(n.secret_hidden(), "{mark:?}");
+            for shown in [
+                n.shown_text(false),
+                n.shown_desc(false),
+                n.details(false),
+                n.row_label(false),
+            ] {
+                assert!(!shown.contains(&plain), "{mark:?}: {shown}");
+                assert!(!shown.contains("ghp_"), "{mark:?}: {shown}");
+            }
+        }
+        // Read from a dump too.
+        let xml = format!(r#"<hierarchy><node text="{token}"/></hierarchy>"#);
+        let nodes = parse_ui_tree(xml.as_bytes()).expect("parsed");
+        assert!(nodes[0].secret_hidden());
+        assert!(!nodes[0].shown_text(false).contains("ghp_"));
+        assert!(nodes[0].shown_text(true).contains(&plain));
+    }
+}
+
+#[test]
+fn a_pem_key_over_several_lines_stays_hidden() {
+    let pem =
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"; // secret-scan:allow (a fake, truncated key)
+    let n = node(pem, "", false);
+    assert!(n.secret_hidden());
+    assert!(
+        !n.shown_text(false).contains("MIIEvQIB"),
+        "{}",
+        n.shown_text(false)
+    );
+}
+
+#[test]
+fn the_attribute_cut_never_splits_a_secret() {
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345"; // secret-scan:allow (a fake token)
+    // The token starts 10 bytes before the 8 KiB cut.
+    let text = format!("{}{token} tail", "a".repeat(MAX_UI_ATTR - 10));
+    let xml = format!(r#"<hierarchy><node text="{text}"/></hierarchy>"#);
+    let nodes = parse_ui_tree(xml.as_bytes()).expect("parsed");
+    assert!(nodes[0].text.len() <= MAX_UI_ATTR);
+    assert!(
+        !nodes[0].text.contains("ghp_"),
+        "the cut moved before the token"
+    );
+    assert!(nodes[0].text.len() >= MAX_UI_ATTR - 10);
 }
 
 #[test]

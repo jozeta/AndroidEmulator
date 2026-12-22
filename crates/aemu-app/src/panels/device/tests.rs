@@ -575,6 +575,14 @@ fn windows() -> Vec<aemu_core::WindowFacts> {
     ]
 }
 
+fn report() -> aemu_core::WindowReport {
+    aemu_core::WindowReport {
+        windows: windows(),
+        overlay_apps: Some(vec!["com.example.overlay".into()]),
+        ..aemu_core::WindowReport::default()
+    }
+}
+
 /// A running tab with Screen open, a dump asked for at a 1000×2000
 /// portrait display and answered with [`LOGIN`].
 fn inspected() -> DeviceTab {
@@ -583,7 +591,7 @@ fn inspected() -> DeviceTab {
     tab.screen.display = (1000, 2000);
     click(&ctx, &mut tab, screen::INSPECT);
     let nodes = aemu_core::parse_ui_tree(LOGIN.as_bytes()).expect("parsed");
-    tab.screen.answer(Ok((nodes, windows())));
+    tab.screen.answer(Ok((nodes, report())));
     tab
 }
 
@@ -759,10 +767,88 @@ fn a_device_stop_drops_the_dump_and_a_late_answer() {
     click(&ctx, &mut tab, screen::INSPECT);
     tab.device_stopped();
     let nodes = aemu_core::parse_ui_tree(LOGIN.as_bytes()).expect("parsed");
-    tab.screen.answer(Ok((nodes, windows())));
+    tab.screen.answer(Ok((nodes, report())));
     assert!(tab.screen.copy_text().is_none());
     let (texts, _) = draw(&ctx, &mut tab);
     assert!(!texts.iter().any(|t| t.starts_with("3 nodes")));
+}
+
+#[test]
+fn hidden_count_is_worked_out_once_per_answer() {
+    let ctx = egui::Context::default();
+    let mut tab = inspected();
+    // Counted when the answer came and kept with the dump; frames read it.
+    assert_eq!(tab.screen.hidden_count(), Some(1));
+    for _ in 0..3 {
+        let (texts, _) = draw(&ctx, &mut tab);
+        assert!(texts.iter().any(|t| t.starts_with("1 node hidden")));
+    }
+    // A new answer counts again.
+    click(&ctx, &mut tab, screen::INSPECT);
+    tab.screen
+        .answer(Ok((vec![], aemu_core::WindowReport::default())));
+    assert_eq!(tab.screen.hidden_count(), Some(0));
+}
+
+#[test]
+fn window_notes_shown_tampered_left_out_and_appops() {
+    let ctx = egui::Context::default();
+    let mut tab = running_with(Group::Screen);
+    click(&ctx, &mut tab, screen::INSPECT);
+    let nodes = aemu_core::parse_ui_tree(LOGIN.as_bytes()).expect("parsed");
+    tab.screen.answer(Ok((
+        nodes,
+        aemu_core::WindowReport {
+            windows: vec![aemu_core::WindowFacts::default(); 2],
+            tampered: true,
+            left_out: 3,
+            cut: false,
+            overlay_apps: Some(vec!["com.evil.overlay".into()]),
+        },
+    )));
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| *t == aemu_core::TAMPERED_NOTE)
+            .count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "3 windows not read: the list is over its limit of 512."),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Apps allowed to draw over other apps: com.evil.overlay"),
+        "{texts:?}"
+    );
+    // Every window Unknown.
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| *t == "Unknown package · Secure: Unknown · Overlay: Unknown")
+            .count(),
+        2
+    );
+    // An honest list whose overlay appops doesn't allow: the warning.
+    let mut tab = running_with(Group::Screen);
+    click(&ctx, &mut tab, screen::INSPECT);
+    let mut r = report();
+    r.overlay_apps = Some(vec![]);
+    tab.screen.answer(Ok((vec![], r)));
+    let (texts, _) = draw(&ctx, &mut tab);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t
+                .starts_with("Warning: the window list shows an overlay from com.example.overlay")),
+        "{texts:?}"
+    );
 }
 
 #[test]
