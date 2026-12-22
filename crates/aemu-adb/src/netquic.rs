@@ -51,7 +51,7 @@ pub fn quic_block_args(on: bool) -> Vec<String> {
 
 /// The host's loopback as the emulator's guest sees it: IPv4, and the
 /// slirp IPv6 host alias.
-const HOST_V4: &str = "10.0.2.2";
+pub(crate) const HOST_V4: &str = "10.0.2.2";
 const HOST_V6: &str = "fec0::2";
 /// The emulator's DNS aliases (the host's first to fourth DNS servers);
 /// slirp forwards them on any port, to a loopback resolver too.
@@ -187,7 +187,7 @@ exit 0"#
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -208,15 +208,23 @@ mod tests {
 
     /// A fake `iptables`/`ip6tables` keeping its rules in `$STATE/<name>`,
     /// and an `id` that says root.
+    /// `-t <table>` keeps that table in `$STATE/<name>.<table>` (the
+    /// filter table stays `$STATE/<name>`); `-S <chain>` lists the chain as
+    /// `-N <chain>` and its rules as `-A <chain> <spec>` lines.
     #[cfg(unix)]
-    fn fake_bin(dir: &std::path::Path) -> std::path::PathBuf {
+    pub(crate) fn fake_bin(dir: &std::path::Path) -> std::path::PathBuf {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let tables = r#"f="$STATE/$(basename "$0")"; touch "$f"
+        let tables = r#"f="$STATE/$(basename "$0")"
 [ "$1" = -w ] && shift
+tn=""
+if [ "$1" = -t ]; then [ "$2" = filter ] || { f="$f.$2"; tn="-t $2 "; }; shift 2; fi
+touch "$f"
 op=$1; chain=$2; shift 2; rule="$chain $*"
-echo "$(basename "$0") $op $rule" >> "$STATE/log"
+echo "$(basename "$0") $tn$op $rule" >> "$STATE/log"
 case "$op" in
+  -S) grep -qxF "chain $chain" "$f" || exit 1; echo "-N $chain"
+      grep "^$chain " "$f" | sed "s/^/-A /" ;;
   -N) grep -qxF "chain $chain" "$f" && exit 1; echo "chain $chain" >> "$f" ;;
   -C) grep -qxF "$rule" "$f" ;;
   -A|-I) echo "$rule" >> "$f" ;;
@@ -235,7 +243,7 @@ esac"#;
     }
 
     #[cfg(unix)]
-    fn run(args: &[String], bin: &std::path::Path, state: &std::path::Path) -> bool {
+    pub(crate) fn run(args: &[String], bin: &std::path::Path, state: &std::path::Path) -> bool {
         let path = format!("{}:/usr/bin:/bin", bin.display());
         std::process::Command::new(&args[0])
             .args(&args[1..])
@@ -282,7 +290,7 @@ esac"#;
     }
 
     #[cfg(unix)]
-    fn table_of(state: &std::path::Path, name: &str) -> Vec<String> {
+    pub(crate) fn table_of(state: &std::path::Path, name: &str) -> Vec<String> {
         std::fs::read_to_string(state.join(name))
             .unwrap_or_default()
             .lines()
@@ -291,7 +299,7 @@ esac"#;
     }
 
     #[cfg(unix)]
-    fn table(state: &std::path::Path) -> Vec<String> {
+    pub(crate) fn table(state: &std::path::Path) -> Vec<String> {
         table_of(state, "iptables")
     }
 
@@ -416,7 +424,11 @@ esac"#;
 
     /// Runs `args`; its exit status and stderr.
     #[cfg(unix)]
-    fn run_err(args: &[String], bin: &std::path::Path, state: &std::path::Path) -> (bool, String) {
+    pub(crate) fn run_err(
+        args: &[String],
+        bin: &std::path::Path,
+        state: &std::path::Path,
+    ) -> (bool, String) {
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let out = std::process::Command::new(&args[0])
             .args(&args[1..])

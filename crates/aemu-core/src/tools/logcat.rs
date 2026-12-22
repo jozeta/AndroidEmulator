@@ -270,6 +270,13 @@ fn names_of(list: Vec<ProcessInfo>) -> Names {
     list.into_iter().map(|p| (p.pid, p.name)).collect()
 }
 
+/// The feed point of a device's log lines: the redirect sees them (a
+/// redirected app's death marker, plan call 8), then they go to the UI.
+fn feed(flow: &mut Flow, core: &SharedCore, id: &str, lines: Vec<aemu_adb::LogLine>, last: bool) {
+    crate::redirect::on_log_lines(core, id, &lines);
+    flow.logcat(core, id, lines, last);
+}
+
 async fn stream_task(
     core: SharedCore,
     id: String,
@@ -307,7 +314,7 @@ async fn stream_task(
                 if let Some(parsed) = parse_threadtime(&line) {
                     for ready in resolver.push(parsed, Instant::now()) {
                         if let Some(full) = batch.push(ready) {
-                            flow.logcat(&core, &id, full, false);
+                            feed(&mut flow, &core, &id, full, false);
                         }
                     }
                     // A pid nobody knows yet: read the names again soon,
@@ -319,7 +326,7 @@ async fn stream_task(
                 }
             }
             () = tokio::time::sleep_until(due), if batch.due().is_some() => {
-                flow.logcat(&core, &id, batch.take(), false);
+                feed(&mut flow, &core, &id, batch.take(), false);
             }
             _ = every.tick(), if refresh.is_none() => {
                 refresh = Some(Box::pin(adb.processes(&serial)));
@@ -328,7 +335,7 @@ async fn stream_task(
             () = tokio::time::sleep(Duration::from_millis(250)), if resolver.waiting() => {
                 for ready in resolver.release(Instant::now()) {
                     if let Some(full) = batch.push(ready) {
-                        flow.logcat(&core, &id, full, false);
+                        feed(&mut flow, &core, &id, full, false);
                     }
                 }
             }
@@ -343,7 +350,7 @@ async fn stream_task(
                     Ok(list) => {
                         for ready in resolver.set_names(names_of(list), Instant::now()) {
                             if let Some(full) = batch.push(ready) {
-                                flow.logcat(&core, &id, full, false);
+                                feed(&mut flow, &core, &id, full, false);
                             }
                         }
                     }
@@ -356,7 +363,7 @@ async fn stream_task(
     for ready in resolver.release(Instant::now() + NAME_WAIT) {
         let _ = batch.push(ready);
     }
-    flow.logcat(&core, &id, batch.take(), true);
+    feed(&mut flow, &core, &id, batch.take(), true);
     // Only a stream that is still the registered one reports its end: one
     // that was replaced or closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {

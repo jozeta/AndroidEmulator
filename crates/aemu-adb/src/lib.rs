@@ -6,6 +6,7 @@ mod appinfo;
 mod applinks;
 mod execio;
 mod netquic;
+mod netredir;
 mod nettable;
 mod ops;
 mod parse;
@@ -22,7 +23,14 @@ pub use applinks::{
 };
 pub use execio::*;
 pub use netquic::{
-    host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args, quic_block_args,
+    EPHEMERAL_PORTS, host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args,
+    quic_block_args,
+};
+pub use netredir::{
+    MAX_REDIR_LINES, REDIR_ALIVE_SH, REDIR_COUNT_SH, REDIR_OFF_SH, REDIR_ON_SH, REDIR_PROBE_SH,
+    REDIR_SWEEP_SH, REDIR_UIDS, RedirError, RedirMissing, parse_alive, parse_other_ports,
+    parse_probe, redirect_alive_args, redirect_count_args, redirect_off_args, redirect_on_args,
+    redirect_probe_args, redirect_sweep_args,
 };
 pub use nettable::{
     GuestSocket, MAX_NET_ROWS, MAX_PACKAGE_NAME, NET_CAP, parse_guest_sockets,

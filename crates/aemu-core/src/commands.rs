@@ -136,6 +136,8 @@ pub enum Command {
     Certs(crate::CertCommand),
     /// A device proxy or flow store command (see [`crate::ProxyCommand`]).
     Proxy(crate::ProxyCommand),
+    /// A per-app redirect command (see [`crate::RedirectCommand`]).
+    Redirect(crate::RedirectCommand),
     /// An Intercept command (see [`crate::InterceptCommand`]).
     Intercept(crate::InterceptCommand),
     /// A Match & Replace command (see [`crate::RulesCommand`]).
@@ -370,6 +372,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             let _ = core.certs_tx.send(cmd);
         }
         Command::Proxy(cmd) => crate::proxy::handle(core, cmd),
+        Command::Redirect(cmd) => crate::redirect::handle(core, cmd),
         Command::Intercept(cmd) => crate::intercept::handle(core, cmd),
         Command::Rules(cmd) => crate::rules::handle(core, cmd),
         Command::Capture(cmd) => crate::capture::handle(core, cmd),

@@ -1075,7 +1075,9 @@ pub(super) async fn spawn_reserved(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    // An old run (a Trace run too) was replaced, not refused.
+    // An old run (a Trace run too) was replaced, not refused. Our own
+    // restart keeps the app's redirect (D21.6).
+    crate::redirect::hold_for_restart(core, device, &package);
     if let Err(e) = t.adb.force_stop(&t.serial, &package).await {
         let e = super::adb_failed("Couldn't stop the app", e);
         finish(core, device, run, couldnt_start(&e.details)).await;

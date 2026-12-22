@@ -1,0 +1,814 @@
+//! The per-app transparent redirect (M7 F21, spec D21.1 to D21.6, D21.9):
+//! "Send all web traffic through the proxy" for one app of a Research
+//! device while its proxy is on. Firewall rules matched on the app's uid
+//! (`aemu-adb` `netredir.rs`) send its TCP to ports 443 and 80 to the uid's
+//! own pair of transparent listeners (D21.7 as amended: one pair per uid,
+//! started and stopped through [`RedirectPorts`]), so apps that ignore the
+//! proxy setting are seen too.
+//!
+//! Lifecycle: the switch-on probes the kernel first (D21.9) and adds the
+//! rules under the device's proxy lock, which every proxy change takes too.
+//! The rules go (removal checked on the device) on the switch off, the app
+//! stopping (its last process: a logcat death marker triggers a check of
+//! the uid's processes, which also runs every 10 s; our own Frida restarts
+//! hold the redirect for at most 30 s), the proxy going off, device stop,
+//! window close and quit (all through the proxy's off); the device-up sweep
+//! removes leftovers of a crash or a snapshot.
+//!
+//! The state is memory only: never saved, exported, put in a workspace or
+//! logged (`Debug` shows lengths only).
+
+use crate::state::{SharedCore, uerr};
+use crate::tools::LogLine;
+use crate::{Event, devices};
+use aemu_avd::DeviceKind;
+use aemu_emulator::RunState;
+use aemu_sdk::UserError;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// The title of a refused or failed switch-on.
+pub const REDIRECT_ON_FAILED: &str = "Couldn't send the app's web traffic through the proxy";
+/// The title of a failed switch-off.
+pub const REDIRECT_OFF_FAILED: &str =
+    "Couldn't stop sending the app's web traffic through the proxy";
+/// Why the redirect is unavailable on a Play Store device.
+pub const REDIRECT_NEEDS_ROOT: &str = "Needs a Research device (root)";
+/// Why the redirect is unavailable while the proxy is off.
+pub const REDIRECT_NEEDS_PROXY: &str = "Turn the proxy on first.";
+/// The most redirected app uids per device (each has its own pair of
+/// listeners, and the host isolation rules list every pair's ports).
+pub const MAX_REDIRECTS: usize = 8;
+/// The most packages named for one shared uid.
+const MAX_SHARED: usize = 16;
+
+/// The backstop check of the app's processes (D21.6, plan call 8).
+pub(crate) const ALIVE_EVERY: Duration = Duration::from_secs(10);
+/// The other-ports counters are read this often (D21.4).
+pub(crate) const COUNT_EVERY: Duration = Duration::from_secs(5);
+/// How long one of our own restarts holds the redirect (plan call 8).
+pub(crate) const RESTART_HOLD: Duration = Duration::from_secs(30);
+/// The least time between two checks a death marker triggers (an app can
+/// write log lines that look like markers).
+pub(crate) const MARKER_GAP: Duration = Duration::from_secs(1);
+/// The longest wait for a rule script.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(30);
+/// The most output bytes of the probe, counter and process checks.
+const OUT_CAP: usize = 256 * 1024;
+
+/// A redirect command (`Command::Redirect`).
+#[derive(Clone, PartialEq, Eq)]
+pub enum RedirectCommand {
+    /// Switch the redirect of `package`'s uid on (after the user's consent,
+    /// [`redirect_consent`]). Answered with `Event::Redirect`, or an
+    /// `Event::Error`.
+    On { device: String, package: String },
+    /// Switch it off. Answered with `Event::Redirect`, or an `Event::Error`.
+    Off { device: String, package: String },
+}
+
+impl fmt::Debug for RedirectCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, device, package) = match self {
+            RedirectCommand::On { device, package } => ("On", device, package),
+            RedirectCommand::Off { device, package } => ("Off", device, package),
+        };
+        f.debug_struct(name)
+            .field("device_len", &device.len())
+            .field("package_len", &package.len())
+            .finish()
+    }
+}
+
+/// One redirected uid of a device, for the UI.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedirectRow {
+    /// The package the redirect was switched on for.
+    pub package: String,
+    /// Every package of the uid (one, or a shared uid's).
+    pub packages: Vec<String>,
+    pub uid: u32,
+    /// Connections to TCP ports other than 80 and 443, not captured (D21.4).
+    pub other_ports: u64,
+}
+
+impl fmt::Debug for RedirectRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedirectRow")
+            .field("package_len", &self.package.len())
+            .field("packages", &self.packages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The consent text every switch-on asks (D21.2).
+pub fn redirect_consent(package: &str, device: &str) -> String {
+    format!(
+        "Send {package}'s web traffic (TCP ports 80 and 443) through the proxy, even though it \
+         ignores the proxy setting? This adds firewall rules on {device} for this app's user id; \
+         they are removed when you turn it off, the app stops or the device stops."
+    )
+}
+
+/// What a [`RedirectPorts`] call returns.
+pub type PortsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The transparent listener pairs (D21.7 as amended): one pair per
+/// redirected uid, bound to 127.0.0.1, started with its redirect and
+/// stopped with it.
+pub trait RedirectPorts: Send + Sync {
+    /// Starts uid `uid`'s pair on `device` (its `packages` name the flows);
+    /// its TLS and HTTP ports.
+    fn start<'a>(
+        &'a self,
+        device: &'a str,
+        uid: u32,
+        packages: Vec<String>,
+    ) -> PortsFuture<'a, Result<(u16, u16), UserError>>;
+    /// Stops uid `uid`'s pair on `device` (nothing when it has none).
+    fn stop<'a>(&'a self, device: &'a str, uid: u32) -> PortsFuture<'a, ()>;
+}
+
+/// Until the engine's listeners are set: no pair can start, so no rule is
+/// ever added that points at nothing.
+struct NoListeners;
+
+impl RedirectPorts for NoListeners {
+    fn start<'a>(
+        &'a self,
+        _device: &'a str,
+        _uid: u32,
+        _packages: Vec<String>,
+    ) -> PortsFuture<'a, Result<(u16, u16), UserError>> {
+        Box::pin(async {
+            Err(uerr(
+                REDIRECT_ON_FAILED,
+                "The proxy can't take redirected connections yet.",
+                "",
+            ))
+        })
+    }
+
+    fn stop<'a>(&'a self, _device: &'a str, _uid: u32) -> PortsFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// One redirected uid.
+struct Entry {
+    package: String,
+    packages: Vec<String>,
+    tls: u16,
+    http: u16,
+    other_ports: u64,
+    /// A process of the uid was seen since the switch-on: only then does
+    /// none mean the app stopped.
+    seen_alive: bool,
+    /// One of our own restarts holds the redirect until then.
+    hold_until: Option<Instant>,
+    /// Tells a check's answer from one for an earlier redirect of the uid.
+    epoch: u64,
+}
+
+/// A device's redirects.
+struct DeviceState {
+    /// Tells this state from a later one of the device (its monitor ends
+    /// when the state it was started for is gone).
+    id: u64,
+    uids: BTreeMap<u32, Entry>,
+    /// Wakes the monitor for a death marker.
+    wake: Arc<Notify>,
+    /// A death marker of a redirected package was seen.
+    marker: bool,
+    monitor: Option<tokio::task::AbortHandle>,
+}
+
+/// A device command of the redirect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DevCall {
+    Probe,
+    Packages,
+    On { uid: u32, tls: u16, http: u16 },
+    Off(u32),
+    Sweep,
+    Count,
+    Alive(u32),
+}
+
+#[cfg(test)]
+pub(crate) type FakeDevice = Arc<dyn Fn(&DevCall) -> Result<String, UserError> + Send + Sync>;
+
+/// Every device's redirects (memory only), and the listener pairs.
+pub(crate) struct Redirects {
+    devices: Mutex<HashMap<String, DeviceState>>,
+    ports: Mutex<Arc<dyn RedirectPorts>>,
+    #[cfg(test)]
+    fake: Mutex<Option<FakeDevice>>,
+}
+
+impl Default for Redirects {
+    fn default() -> Self {
+        Redirects {
+            devices: Mutex::default(),
+            ports: Mutex::new(Arc::new(NoListeners)),
+            #[cfg(test)]
+            fake: Mutex::default(),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Redirects {
+    /// Sets what starts and stops the listener pairs.
+    #[allow(dead_code)]
+    pub(crate) fn set_ports(&self, ports: Arc<dyn RedirectPorts>) {
+        *lock(&self.ports) = ports;
+    }
+
+    fn ports(&self) -> Arc<dyn RedirectPorts> {
+        Arc::clone(&lock(&self.ports))
+    }
+
+    /// Every transparent port of `device`'s redirected uids (for the host
+    /// isolation rules' `allow_only`).
+    pub(crate) fn transparent_ports(&self, device: &str) -> Vec<u16> {
+        lock(&self.devices)
+            .get(device)
+            .map(|d| d.uids.values().flat_map(|e| [e.tls, e.http]).collect())
+            .unwrap_or_default()
+    }
+
+    /// The device's rows, by uid.
+    fn rows(&self, device: &str) -> Vec<RedirectRow> {
+        lock(&self.devices)
+            .get(device)
+            .map(|d| {
+                d.uids
+                    .iter()
+                    .map(|(uid, e)| RedirectRow {
+                        package: e.package.clone(),
+                        packages: e.packages.clone(),
+                        uid: *uid,
+                        other_ports: e.other_ports,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fake(&self, fake: FakeDevice) {
+        *lock(&self.fake) = Some(fake);
+    }
+}
+
+fn emit(core: &SharedCore, device: &str) {
+    core.emit(Event::Redirect {
+        device: device.to_owned(),
+        rows: core.proxy.redirects.rows(device),
+    });
+}
+
+/// Runs `call` on the device as root.
+async fn run(core: &SharedCore, device: &str, call: &DevCall) -> Result<String, UserError> {
+    #[cfg(test)]
+    {
+        let fake = lock(&core.proxy.redirects.fake).clone();
+        if let Some(f) = fake {
+            return f(call);
+        }
+    }
+    let t = crate::tools::target(core, device).await?;
+    t.require_root()?;
+    let failed = |e: String| uerr("The device's firewall couldn't be changed", "Try again.", e);
+    let script = |args: Result<Vec<String>, aemu_adb::RedirError>| {
+        args.map_err(|e| {
+            uerr(
+                "The device's firewall couldn't be changed",
+                "",
+                e.to_string(),
+            )
+        })
+    };
+    let argv = match call {
+        DevCall::Packages => {
+            return t
+                .adb
+                .shell(&t.serial, &["pm", "list", "packages", "-U"])
+                .await
+                .map_err(|e| failed(e.to_string()));
+        }
+        DevCall::Probe => aemu_adb::redirect_probe_args(),
+        DevCall::Count => aemu_adb::redirect_count_args(),
+        DevCall::Alive(uid) => script(aemu_adb::redirect_alive_args(*uid))?,
+        DevCall::On { uid, tls, http } => script(aemu_adb::redirect_on_args(*uid, *tls, *http))?,
+        DevCall::Off(uid) => script(aemu_adb::redirect_off_args(*uid))?,
+        DevCall::Sweep => aemu_adb::redirect_sweep_args(),
+    };
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if matches!(call, DevCall::Probe | DevCall::Count | DevCall::Alive(_)) {
+        let out = t
+            .adb
+            .exec_out_bytes(&t.serial, &argv, OUT_CAP, SCRIPT_LIMIT)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        return Ok(String::from_utf8_lossy(&out.bytes).into_owned());
+    }
+    match tokio::time::timeout(SCRIPT_LIMIT, t.adb.shell(&t.serial, &argv)).await {
+        Ok(r) => r.map_err(|e| failed(e.to_string())),
+        Err(_) => Err(failed("the device didn't answer in time".to_owned())),
+    }
+}
+
+/// Handles `Command::Redirect` in the background.
+pub(crate) fn handle(core: &SharedCore, cmd: RedirectCommand) {
+    let c = core.clone();
+    tokio::spawn(async move {
+        let r = match cmd {
+            RedirectCommand::On { device, package } => on(&c, &device, &package).await,
+            RedirectCommand::Off { device, package } => off(&c, &device, &package).await,
+        };
+        if let Err(e) = r {
+            c.error(e);
+        }
+    });
+}
+
+/// The uid of `package` for user 0, and every user-0 package of that uid
+/// (sorted, at most [`MAX_SHARED`]), from `pm list packages -U`.
+fn uid_of(listing: &str, package: &str) -> Option<(u32, Vec<String>)> {
+    let all = aemu_adb::parse_packages_with_uid(listing);
+    let user0 = |uid: &u32| (aemu_adb::REDIR_UIDS.0..=aemu_adb::REDIR_UIDS.1).contains(uid);
+    let uid = all
+        .iter()
+        .find(|(p, u)| p == package && user0(u))
+        .map(|(_, u)| *u)?;
+    let mut packages: Vec<String> = all
+        .into_iter()
+        .filter(|(_, u)| *u == uid)
+        .map(|(p, _)| p)
+        .collect();
+    packages.sort();
+    packages.dedup();
+    packages.truncate(MAX_SHARED);
+    if !packages.iter().any(|p| p == package) {
+        packages.push(package.to_owned());
+    }
+    Some((uid, packages))
+}
+
+/// Switches the redirect of `package`'s uid on (D21.1 to D21.3, D21.9).
+pub(crate) async fn on(core: &SharedCore, device: &str, package: &str) -> Result<(), UserError> {
+    if devices::find_avd(core, device)?.meta.kind != DeviceKind::Research {
+        return Err(uerr(
+            REDIRECT_ON_FAILED,
+            REDIRECT_NEEDS_ROOT,
+            crate::NO_ROOT,
+        ));
+    }
+    if core.state_of(device) != RunState::Running {
+        return Err(uerr(REDIRECT_ON_FAILED, "Start the device first.", ""));
+    }
+    let lock_ = core.proxy.op_lock(device);
+    let _one = lock_.lock().await;
+    if core.proxy.closing() || !crate::proxy::is_on(core, device) {
+        return Err(uerr(REDIRECT_ON_FAILED, REDIRECT_NEEDS_PROXY, ""));
+    }
+    let probe = run(core, device, &DevCall::Probe).await?;
+    if let Err(missing) = aemu_adb::parse_probe(&probe) {
+        return Err(uerr(REDIRECT_ON_FAILED, missing.text(), ""));
+    }
+    let listing = run(core, device, &DevCall::Packages).await?;
+    let (uid, packages) = uid_of(&listing, package).ok_or_else(|| {
+        uerr(
+            REDIRECT_ON_FAILED,
+            "The app isn't installed for the device's main user.",
+            "",
+        )
+    })?;
+    {
+        let devices = lock(&core.proxy.redirects.devices);
+        let d = devices.get(device);
+        if d.is_some_and(|d| d.uids.contains_key(&uid)) {
+            drop(devices);
+            emit(core, device);
+            return Ok(());
+        }
+        if d.is_some_and(|d| d.uids.len() >= MAX_REDIRECTS) {
+            return Err(uerr(
+                REDIRECT_ON_FAILED,
+                format!(
+                    "At most {MAX_REDIRECTS} apps can be redirected at once. Turn another one off first."
+                ),
+                "",
+            ));
+        }
+    }
+    let ports = core.proxy.redirects.ports();
+    let (tls, http) = ports.start(device, uid, packages.clone()).await?;
+    if let Err(e) = aemu_adb::redirect_on_args(uid, tls, http) {
+        ports.stop(device, uid).await;
+        return Err(uerr(REDIRECT_ON_FAILED, "Try again.", e.to_string()));
+    }
+    let epoch = crate::state::next_epoch();
+    {
+        let mut devices = lock(&core.proxy.redirects.devices);
+        let d = devices
+            .entry(device.to_owned())
+            .or_insert_with(|| DeviceState {
+                id: crate::state::next_epoch(),
+                uids: BTreeMap::new(),
+                wake: Arc::new(Notify::new()),
+                marker: false,
+                monitor: None,
+            });
+        d.uids.insert(
+            uid,
+            Entry {
+                package: package.to_owned(),
+                packages,
+                tls,
+                http,
+                other_ports: 0,
+                seen_alive: false,
+                hold_until: None,
+                epoch,
+            },
+        );
+    }
+    // The host isolation rules let the pair's ports through before any
+    // connection is sent to them.
+    let added = match crate::proxy::reisolate(core, device).await {
+        Ok(()) => run(core, device, &DevCall::On { uid, tls, http }).await,
+        Err(why) => Err(uerr(REDIRECT_ON_FAILED, "Try again.", why)),
+    };
+    if let Err(e) = added {
+        let _ = run(core, device, &DevCall::Off(uid)).await;
+        forget_uid(core, device, uid);
+        ports.stop(device, uid).await;
+        let _ = crate::proxy::reisolate(core, device).await;
+        emit(core, device);
+        return Err(e);
+    }
+    // Whether the app runs now (a redirect switched on before the app
+    // starts waits for its first process).
+    if let Ok(out) = run(core, device, &DevCall::Alive(uid)).await
+        && aemu_adb::parse_alive(&out).is_some_and(|n| n > 0)
+        && let Some(e) = lock(&core.proxy.redirects.devices)
+            .get_mut(device)
+            .and_then(|d| d.uids.get_mut(&uid))
+    {
+        e.seen_alive = true;
+    }
+    ensure_monitor(core, device);
+    tracing::info!(device, "redirect on");
+    emit(core, device);
+    Ok(())
+}
+
+/// Takes the uid's entry out of the state (the monitor ends by itself with
+/// the device's last one: this may run inside it).
+fn forget_uid(core: &SharedCore, device: &str, uid: u32) {
+    let mut devices = lock(&core.proxy.redirects.devices);
+    let empty = devices.get_mut(device).is_some_and(|d| {
+        d.uids.remove(&uid);
+        d.uids.is_empty()
+    });
+    if empty {
+        devices.remove(device);
+    }
+}
+
+/// Switches the redirect of `package`'s uid off.
+pub(crate) async fn off(core: &SharedCore, device: &str, package: &str) -> Result<(), UserError> {
+    let lock_ = core.proxy.op_lock(device);
+    let _one = lock_.lock().await;
+    let uid = lock(&core.proxy.redirects.devices)
+        .get(device)
+        .and_then(|d| {
+            d.uids
+                .iter()
+                .find(|(_, e)| e.package == package || e.packages.iter().any(|p| p == package))
+                .map(|(uid, _)| *uid)
+        });
+    let Some(uid) = uid else {
+        emit(core, device);
+        return Ok(());
+    };
+    remove_uid(core, device, uid).await
+}
+
+/// Removes uid `uid`'s rules (checked on the device), then its entry and
+/// pair; the device's proxy lock held. A removal that failed keeps the
+/// entry and the pair (the rules still point at it), with the error.
+async fn remove_uid(core: &SharedCore, device: &str, uid: u32) -> Result<(), UserError> {
+    if let Err(e) = run(core, device, &DevCall::Off(uid)).await {
+        return Err(uerr(REDIRECT_OFF_FAILED, "Try again.", e.details));
+    }
+    forget_uid(core, device, uid);
+    core.proxy.redirects.ports().stop(device, uid).await;
+    if crate::proxy::is_on(core, device)
+        && let Err(why) = crate::proxy::reisolate(core, device).await
+    {
+        tracing::info!(
+            device,
+            "host isolation not narrowed after a redirect: {why}"
+        );
+    }
+    tracing::info!(device, "redirect off");
+    emit(core, device);
+    Ok(())
+}
+
+/// The device's proxy goes off (its lock held): every redirect of the
+/// device ends. With `adb` (the device runs) each uid's rules are removed,
+/// and when one removal fails the sweep removes them all; without it only
+/// the state and the pairs go.
+pub(crate) async fn proxy_off(core: &SharedCore, device: &str, adb: bool) {
+    let Some(mut state) = lock(&core.proxy.redirects.devices).remove(device) else {
+        return;
+    };
+    if let Some(m) = state.monitor.take() {
+        m.abort();
+    }
+    let uids: Vec<u32> = state.uids.keys().copied().collect();
+    if adb {
+        let mut all = true;
+        for uid in &uids {
+            all &= run(core, device, &DevCall::Off(*uid)).await.is_ok();
+        }
+        if !all && let Err(e) = run(core, device, &DevCall::Sweep).await {
+            tracing::warn!(device, details = %e.details, "redirect rules may be left until the next device-up");
+        }
+    }
+    let ports = core.proxy.redirects.ports();
+    for uid in uids {
+        ports.stop(device, uid).await;
+    }
+    tracing::info!(device, "redirects off");
+    emit(core, device);
+}
+
+/// A device came up (start, attach, snapshot load; the device's proxy lock
+/// held): any redirect state of an earlier run is dropped and every rule of
+/// ours on the device is swept (a crash or a snapshot can leave them).
+pub(crate) async fn device_up(core: &SharedCore, device: &str) {
+    proxy_off(core, device, false).await;
+    if let Err(e) = run(core, device, &DevCall::Sweep).await {
+        tracing::warn!(device, details = %e.details, "stale redirect rules not swept");
+    }
+}
+
+/// One of our own restarts of `package` (a Frida spawn): its redirect is
+/// held until the new process is seen, for at most [`RESTART_HOLD`].
+pub(crate) fn hold_for_restart(core: &SharedCore, device: &str, package: &str) {
+    let mut devices = lock(&core.proxy.redirects.devices);
+    let Some(d) = devices.get_mut(device) else {
+        return;
+    };
+    for e in d.uids.values_mut() {
+        if e.packages.iter().any(|p| p == package) {
+            e.hold_until = Some(Instant::now() + RESTART_HOLD);
+        }
+    }
+}
+
+/// Logcat lines of `device` as they are fed to the UI: a process-death
+/// marker of a redirected package triggers a check of its uid's processes
+/// (never a removal by itself: another process may live).
+pub(crate) fn on_log_lines(core: &SharedCore, device: &str, lines: &[LogLine]) {
+    let mut devices = lock(&core.proxy.redirects.devices);
+    let Some(d) = devices.get_mut(device) else {
+        return;
+    };
+    let mut seen = false;
+    for line in lines
+        .iter()
+        .filter(|l| l.tag == "ActivityManager" && l.message.starts_with("Process "))
+    {
+        let kind = crate::logevents::Annotator::new(None).annotate(line).kind;
+        let crate::logevents::LineKind::ProcessEnded { package, .. } = kind else {
+            continue;
+        };
+        let name = package.split(':').next().unwrap_or_default();
+        if d.uids
+            .values()
+            .any(|e| e.packages.iter().any(|p| p == name))
+        {
+            seen = true;
+        }
+    }
+    if seen {
+        d.marker = true;
+        d.wake.notify_one();
+    }
+}
+
+/// When the monitor's checks are due: the counters every [`COUNT_EVERY`],
+/// the processes every [`ALIVE_EVERY`] and after a death marker (at most
+/// once per [`MARKER_GAP`]).
+#[derive(Debug)]
+pub(crate) struct Schedule {
+    next_count: Instant,
+    next_alive: Instant,
+    marker: bool,
+    last_marker: Option<Instant>,
+}
+
+/// Which checks are due now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Due {
+    pub count: bool,
+    pub alive: bool,
+}
+
+impl Schedule {
+    pub(crate) fn new(now: Instant) -> Self {
+        Schedule {
+            next_count: now + COUNT_EVERY,
+            next_alive: now + ALIVE_EVERY,
+            marker: false,
+            last_marker: None,
+        }
+    }
+
+    /// A death marker was seen.
+    pub(crate) fn marker(&mut self) {
+        self.marker = true;
+    }
+
+    /// When a marker's check may run (`now` for the first one).
+    fn marker_at(&self, now: Instant) -> Option<Instant> {
+        self.marker
+            .then(|| self.last_marker.map_or(now, |t| t + MARKER_GAP))
+    }
+
+    /// When the next check is due, seen at `now`.
+    pub(crate) fn wake_at(&self, now: Instant) -> Instant {
+        let at = self.next_count.min(self.next_alive);
+        self.marker_at(now).map_or(at, |m| at.min(m))
+    }
+
+    /// The checks due at `now` (and the next ones planned).
+    pub(crate) fn take(&mut self, now: Instant) -> Due {
+        let count = now >= self.next_count;
+        if count {
+            self.next_count = now + COUNT_EVERY;
+        }
+        let by_marker = self.marker_at(now).is_some_and(|m| now >= m);
+        let alive = now >= self.next_alive || by_marker;
+        if alive {
+            self.next_alive = now + ALIVE_EVERY;
+            if by_marker {
+                self.marker = false;
+                self.last_marker = Some(now);
+            }
+        }
+        Due { count, alive }
+    }
+}
+
+/// What one check of the uid's processes means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Keep,
+    /// The app stopped: its rules go.
+    Remove,
+}
+
+/// The check's answer (`None`: unreadable or failed, which removes
+/// nothing) for one redirect at `now`.
+fn verdict(e: &mut Entry, processes: Option<u32>, now: Instant) -> Verdict {
+    match processes {
+        None => Verdict::Keep,
+        Some(n) if n > 0 => {
+            e.seen_alive = true;
+            e.hold_until = None;
+            Verdict::Keep
+        }
+        Some(_) if e.hold_until.is_some_and(|h| now < h) => Verdict::Keep,
+        Some(_) => {
+            e.hold_until = None;
+            if e.seen_alive {
+                Verdict::Remove
+            } else {
+                Verdict::Keep
+            }
+        }
+    }
+}
+
+fn ensure_monitor(core: &SharedCore, device: &str) {
+    let mut devices = lock(&core.proxy.redirects.devices);
+    let Some(d) = devices.get_mut(device) else {
+        return;
+    };
+    if d.monitor.as_ref().is_some_and(|m| !m.is_finished()) {
+        return;
+    }
+    let (c, dev, wake) = (core.clone(), device.to_owned(), Arc::clone(&d.wake));
+    d.monitor = Some(tokio::spawn(monitor(c, dev, d.id, wake)).abort_handle());
+}
+
+/// Whether `device`'s redirect state is still the one with `id`.
+fn same_state(core: &SharedCore, device: &str, id: u64) -> bool {
+    lock(&core.proxy.redirects.devices)
+        .get(device)
+        .is_some_and(|d| d.id == id)
+}
+
+/// While the device has redirects: the counters and the app-stop checks.
+async fn monitor(core: SharedCore, device: String, id: u64, wake: Arc<Notify>) {
+    let mut schedule = Schedule::new(Instant::now());
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(schedule.wake_at(Instant::now())) => {}
+            () = wake.notified() => {}
+        }
+        let marked = lock(&core.proxy.redirects.devices)
+            .get_mut(&device)
+            .filter(|d| d.id == id)
+            .is_some_and(|d| std::mem::take(&mut d.marker));
+        if marked {
+            schedule.marker();
+        }
+        if !same_state(&core, &device, id) {
+            return;
+        }
+        let due = schedule.take(Instant::now());
+        if due.count {
+            read_counts(&core, &device).await;
+        }
+        if due.alive {
+            check_alive(&core, &device).await;
+        }
+        if !same_state(&core, &device, id) {
+            return;
+        }
+    }
+}
+
+/// Reads the other-ports counters; sends the rows when one changed.
+async fn read_counts(core: &SharedCore, device: &str) {
+    let Ok(out) = run(core, device, &DevCall::Count).await else {
+        return;
+    };
+    let changed = {
+        let mut devices = lock(&core.proxy.redirects.devices);
+        let Some(d) = devices.get_mut(device) else {
+            return;
+        };
+        let mut changed = false;
+        for (uid, e) in &mut d.uids {
+            if let Some(n) = aemu_adb::parse_other_ports(&out, *uid)
+                && n != e.other_ports
+            {
+                e.other_ports = n;
+                changed = true;
+            }
+        }
+        changed
+    };
+    if changed {
+        emit(core, device);
+    }
+}
+
+/// Checks each redirected uid's processes; a uid whose app stopped loses
+/// its rules (under the device's proxy lock, only when the redirect is
+/// still the one checked).
+async fn check_alive(core: &SharedCore, device: &str) {
+    let uids: Vec<(u32, u64)> = lock(&core.proxy.redirects.devices)
+        .get(device)
+        .map(|d| d.uids.iter().map(|(u, e)| (*u, e.epoch)).collect())
+        .unwrap_or_default();
+    for (uid, epoch) in uids {
+        let processes = run(core, device, &DevCall::Alive(uid))
+            .await
+            .ok()
+            .and_then(|out| aemu_adb::parse_alive(&out));
+        let lock_ = core.proxy.op_lock(device);
+        let _one = lock_.lock().await;
+        let remove = lock(&core.proxy.redirects.devices)
+            .get_mut(device)
+            .and_then(|d| d.uids.get_mut(&uid))
+            .filter(|e| e.epoch == epoch)
+            .is_some_and(|e| verdict(e, processes, Instant::now()) == Verdict::Remove);
+        if remove && let Err(e) = remove_uid(core, device, uid).await {
+            tracing::warn!(device, details = %e.details, "a stopped app's redirect rules stay");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "redirect_tests.rs"]
+mod tests;

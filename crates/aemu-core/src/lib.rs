@@ -45,6 +45,7 @@ mod masvs;
 mod media;
 mod netcond;
 mod proxy;
+mod redirect;
 mod repeater;
 mod rules;
 mod scripts;
@@ -306,6 +307,10 @@ pub use proxy::{
     SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
     SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
     is_our_proxy_value,
+};
+pub use redirect::{
+    MAX_REDIRECTS, PortsFuture, REDIRECT_NEEDS_PROXY, REDIRECT_NEEDS_ROOT, REDIRECT_OFF_FAILED,
+    REDIRECT_ON_FAILED, RedirectCommand, RedirectPorts, RedirectRow, redirect_consent,
 };
 pub use repeater::{
     BodyDecoding, CUT_NOT_DECODED, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP,
@@ -728,6 +733,13 @@ pub enum Event {
     HostIsolation {
         device: String,
         state: HostIsolation,
+    },
+    /// Device `device`'s per-app redirects (M7 F21), by uid: after a
+    /// `RedirectCommand`, when one ends (the app stopped, the proxy went
+    /// off, the device stopped) and when a counter changed. Memory only.
+    Redirect {
+        device: String,
+        rows: Vec<RedirectRow>,
     },
     /// Device `device`'s raw capture files, newest first (after
     /// `CaptureCommand::List`, a delete, and a start with capture).

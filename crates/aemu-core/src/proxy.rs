@@ -303,6 +303,8 @@ pub(crate) struct Proxy {
     pub(crate) findings: Arc<crate::findings::Findings>,
     /// The highlight words' matches in the store shown.
     pub(crate) highlights: Arc<crate::highlights::TrafficMatcher>,
+    /// Each device's per-app redirects (M7 F21; memory only).
+    pub(crate) redirects: crate::redirect::Redirects,
 }
 
 impl Proxy {
@@ -337,6 +339,7 @@ impl Proxy {
             intruders: Arc::default(),
             findings: Arc::default(),
             highlights: Arc::default(),
+            redirects: crate::redirect::Redirects::default(),
         }
     }
 
@@ -1374,6 +1377,9 @@ async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserE
     // Remove HSTS goes off with the proxy (under the lock, so an `On`
     // waiting for it finds the proxy off).
     crate::hsts::off(core, device);
+    // Every redirect of the device ends with its proxy (D21.6), its rules
+    // first while the device still answers.
+    crate::redirect::proxy_off(core, device, adb && running(core, device)).await;
     let was = core.proxy.devices().get(device).cloned();
     let mut error = None;
     if adb && running(core, device) {
@@ -1518,13 +1524,14 @@ async fn isolation_rules(
         .await
         .map_err(|e| IsoError::NotReady(format!("{}: {}", e.title, e.details)))?;
     t.require_root().map_err(|e| IsoError::NotReady(e.title))?;
+    let allow = allow_only.map(|ports| allow_ports(core, device, ports));
     let args = aemu_adb::host_isolation_args(
         t.adb.port(),
         &[
             aemu_emulator::CONSOLE_PORT_RANGE,
             aemu_emulator::GRPC_PORT_RANGE,
         ],
-        allow_only,
+        allow.as_deref(),
     );
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     t.adb
@@ -1540,6 +1547,36 @@ async fn isolation_rules(
             }
             e => IsoError::NotReady(e.to_string()),
         })
+}
+
+/// What the host isolation lets through while the proxy is on: the
+/// listener `ports`, then each redirected uid's transparent pair (D21.3).
+pub(crate) fn allow_ports(core: &SharedCore, device: &str, ports: &[u16]) -> Vec<u16> {
+    let mut all = ports.to_vec();
+    for p in core.proxy.redirects.transparent_ports(device) {
+        if !all.contains(&p) {
+            all.push(p);
+        }
+    }
+    all
+}
+
+/// Sets the host isolation rules again for the device's proxy and redirects
+/// (its op lock held; a redirect's pair started or stopped). `Err` with the
+/// reason when the rules couldn't be set: the old ones may still refuse
+/// the pair's ports.
+pub(crate) async fn reisolate(core: &SharedCore, device: &str) -> Result<(), String> {
+    let Some(ports) = wanted_ports(core, device) else {
+        return Ok(());
+    };
+    let result = isolation_rules(core, device, Some(&ports)).await;
+    let outcome = match &result {
+        Ok(()) | Err(IsoError::Ipv6Only(_) | IsoError::Unsupported) => Ok(()),
+        Err(IsoError::Failed(_)) if !core.knobs.host_isolation => Ok(()),
+        Err(IsoError::NotReady(why) | IsoError::Failed(why)) => Err(why.clone()),
+    };
+    record_isolation(core, device, Some(&ports), result);
+    outcome
 }
 
 /// The rule set the device's proxy state calls for (under its op lock).
@@ -1674,6 +1711,21 @@ pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
 /// Whether the device's proxy is on in this run.
 pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
+}
+
+/// Records the device's proxy as on with a listener on `port` (tests: no
+/// listener or device change).
+#[cfg(test)]
+pub(crate) fn test_on(core: &SharedCore, device: &str, port: u16) {
+    core.proxy.devices().insert(
+        device.to_owned(),
+        On {
+            port,
+            moving_to: None,
+            identity: String::new(),
+            quic: Some(false),
+        },
+    );
 }
 
 /// What `window_closed` saw of the device's running reopen, per data
@@ -1843,6 +1895,11 @@ async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), 
     if !same_run(core, device, &serial, generation).await {
         tracing::info!(device, "device changed while booting; proxy check skipped");
         return Ok(());
+    }
+    // Redirect rules of a crash or a snapshot go, and so does any redirect
+    // state of the device's earlier run (D21.6).
+    if devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research) {
+        crate::redirect::device_up(core, device).await;
     }
     let on = core.proxy.devices().get(device).cloned();
     if on.is_some() && !was_on {

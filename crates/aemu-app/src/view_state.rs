@@ -203,6 +203,9 @@ pub struct ViewState {
     /// id; shown by the Findings, App analysis and TLS rejection views
     /// (each window takes its workspace's list, shared).
     pub suppressions: BTreeMap<String, std::sync::Arc<Vec<aemu_core::Suppression>>>,
+    /// Each device's per-app redirects as last sent (M7 F21), by AVD id;
+    /// memory only, shown by the device's window (T29).
+    pub redirects: BTreeMap<String, Vec<aemu_core::RedirectRow>>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -283,6 +286,7 @@ impl ViewState {
             restart_required: false,
             file_backups: None,
             suppressions: BTreeMap::new(),
+            redirects: BTreeMap::new(),
             view: None,
             refresh: Refresh::Loading,
             devices: vec![],
@@ -661,6 +665,14 @@ impl ViewState {
             }
             Event::HostIsolation { device, state } => {
                 self.traffic.entry(device).or_default().isolation = Some(state);
+            }
+            // Kept per device; the device's window shows them (M7 T29).
+            Event::Redirect { device, rows } => {
+                if rows.is_empty() {
+                    self.redirects.remove(&device);
+                } else {
+                    self.redirects.insert(device, rows);
+                }
             }
             Event::ProxyNotice { device, message } => {
                 self.traffic.entry(device).or_default().notice =
@@ -1567,6 +1579,27 @@ mod tests {
             list: vec![],
         });
         assert!(s.suppressions["0123456789abcdef"].is_empty());
+    }
+
+    #[test]
+    fn redirect_rows_are_kept_per_device() {
+        let mut s = ViewState::new();
+        let row = aemu_core::RedirectRow {
+            package: "com.a".into(),
+            packages: vec!["com.a".into(), "com.b".into()],
+            uid: 10_123,
+            other_ports: 2,
+        };
+        s.apply(Event::Redirect {
+            device: "dev_1".into(),
+            rows: vec![row.clone()],
+        });
+        assert_eq!(s.redirects["dev_1"], [row]);
+        s.apply(Event::Redirect {
+            device: "dev_1".into(),
+            rows: vec![],
+        });
+        assert!(!s.redirects.contains_key("dev_1"));
     }
 
     #[test]
