@@ -1568,6 +1568,19 @@ async fn isolation_rules(
         })
 }
 
+/// After a sweep of the redirect rules (the device's lock held): the host
+/// isolation is set for the proxy as it is now, with no pair let through
+/// (the base set when the proxy is off, as its off sets it).
+pub(crate) async fn isolate_after_redirects(core: &SharedCore, device: &str) {
+    if is_on(core, device) {
+        if let Err(why) = reisolate(core, device).await {
+            tracing::info!(device, "host isolation not narrowed: {why}");
+        }
+    } else if devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research) {
+        isolate(core, device, None).await;
+    }
+}
+
 /// Sets the host isolation rules again for the device's proxy and redirects
 /// (its op lock held; a redirect's pair started or stopped). `Err` with the
 /// reason when the rules couldn't be set: the old ones may still refuse
@@ -1709,6 +1722,8 @@ pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
         Err(_) => {
             tracing::warn!(device, "turning the proxy off took too long");
             core.proxy.devices().remove(device);
+            // Its redirects end too, without waiting for the device's lock.
+            crate::redirect::abandon(core, device);
             core.proxy.engine.stop_listener(device).await;
             emit_state(core, device, None);
         }
@@ -1733,6 +1748,12 @@ pub(crate) fn test_on(core: &SharedCore, device: &str, port: u16) {
             quic: Some(false),
         },
     );
+}
+
+/// Drops the device's proxy record (tests: a proxy-off's time-out branch).
+#[cfg(test)]
+pub(crate) fn test_off(core: &SharedCore, device: &str) {
+    core.proxy.devices().remove(device);
 }
 
 /// What `window_closed` saw of the device's running reopen, per data
@@ -1807,6 +1828,7 @@ pub(crate) async fn quit(core: &SharedCore) {
     }
     for d in on {
         core.proxy.devices().remove(&d);
+        crate::redirect::abandon(core, &d);
         core.proxy.engine.stop_listener(&d).await;
     }
 }

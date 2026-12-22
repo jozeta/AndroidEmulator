@@ -277,7 +277,7 @@ async fn device_up_sweep_removes_leftovers() {
     device_up(&f.core, DEV).await;
     assert_eq!(f.calls().last(), Some(&DevCall::Sweep));
     assert!(f.rows().is_empty());
-    assert_eq!(*lock(&f.ports.stopped), [UID]);
+    until("pair", || *lock(&f.ports.stopped) == [UID]).await;
     // On a device with no redirect state too (a crash's leftovers).
     let g = fx(DeviceKind::Research, true);
     device_up(&g.core, DEV).await;
@@ -425,6 +425,7 @@ async fn our_restart_holds_redirect() {
         seen_alive: true,
         hold: Some(Hold::new(now)),
         epoch: 1,
+        failed: false,
     };
     assert_eq!(verdict(&mut e, Some(0), now), Verdict::Keep);
     // The new process seen: the hold ends, and a later stop removes.
@@ -684,6 +685,122 @@ async fn a_failed_rollback_keeps_the_entry_and_pair() {
     assert_eq!(f.core.proxy.redirects.owned_ports(DEV).len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_entry_is_shown_and_a_switch_on_runs_the_rules_again() {
+    let f = fx(DeviceKind::Research, true);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (l, fl) = (f.log.clone(), fail.clone());
+    f.core
+        .proxy
+        .redirects
+        .set_fake(Arc::new(move |call: &DevCall| {
+            lock(&l).push(call.clone());
+            match call {
+                DevCall::Probe => Ok("aemu-redir-probe: ok\n".into()),
+                DevCall::Packages => Ok(PM.into()),
+                DevCall::Alive(_) => Ok("aemu-redir-alive: 1\n".into()),
+                DevCall::On { .. } | DevCall::Off(_) if fl.load(Ordering::SeqCst) => {
+                    Err(uerr("x", "", "iptables failed"))
+                }
+                _ => Ok(String::new()),
+            }
+        }));
+    on(&f.core, DEV, PKG).await.unwrap_err();
+    let rows = f.rows();
+    assert!(rows[0].failed, "{rows:?}");
+    // Still failing: the switch-on runs the rules again and says so.
+    let ons = |f: &Fx| {
+        f.calls()
+            .iter()
+            .filter(|c| matches!(c, DevCall::On { .. }))
+            .count()
+    };
+    on(&f.core, DEV, PKG).await.unwrap_err();
+    assert_eq!(ons(&f), 2);
+    assert!(f.rows()[0].failed);
+    // Now it works: the same pair, the flag cleared.
+    fail.store(false, Ordering::SeqCst);
+    on(&f.core, DEV, PKG).await.unwrap();
+    assert_eq!(ons(&f), 3);
+    assert!(f.calls().contains(&DevCall::On {
+        uid: UID,
+        tls: 50_000,
+        http: 50_001
+    }));
+    let rows = f.rows();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].failed);
+    assert_eq!(*lock(&f.ports.started), [UID]);
+    // A working redirect switched on again runs nothing.
+    on(&f.core, DEV, PKG).await.unwrap();
+    assert_eq!(ons(&f), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_proxy_off_abandons_the_redirects() {
+    let f = redirect_on_with_scripted_adb().await;
+    let lock_ = f.core.proxy.op_lock(DEV);
+    let held = lock_.lock().await;
+    let start = Instant::now();
+    crate::proxy::off_bounded(&f.core, DEV).await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!crate::proxy::is_on(&f.core, DEV));
+    assert!(f.rows().is_empty());
+    assert!(f.core.proxy.redirects.owned_ports(DEV).is_empty());
+    assert!(f.dirty());
+    until("pair", || lock(&f.ports.stopped).contains(&UID)).await;
+    // The sweep runs once the lock is free.
+    drop(held);
+    until("sweep", || !f.dirty()).await;
+    assert!(f.calls().contains(&DevCall::Sweep));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_on_racing_a_proxy_off_ends_off() {
+    let f = fx(DeviceKind::Research, true);
+    let (l, core) = (f.log.clone(), f.core.clone());
+    f.core
+        .proxy
+        .redirects
+        .set_fake(Arc::new(move |call: &DevCall| {
+            lock(&l).push(call.clone());
+            if let DevCall::On { .. } = call {
+                // The proxy's off ran out of time meanwhile.
+                crate::proxy::test_off(&core, DEV);
+                abandon(&core, DEV);
+            }
+            match call {
+                DevCall::Probe => Ok("aemu-redir-probe: ok\n".into()),
+                DevCall::Packages => Ok(PM.into()),
+                _ => Ok(String::new()),
+            }
+        }));
+    let e = on(&f.core, DEV, PKG).await.unwrap_err();
+    assert_eq!(e.next_step, REDIRECT_NEEDS_PROXY);
+    assert!(f.rows().is_empty());
+    assert!(f.core.proxy.redirects.owned_ports(DEV).is_empty());
+    assert!(f.off_ran_for(UID));
+    until("pair", || lock(&f.ports.stopped).contains(&UID)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_sweep_after_a_newer_one_does_nothing() {
+    let f = redirect_on_with_scripted_adb().await;
+    let lock_ = f.core.proxy.op_lock(DEV);
+    let held = lock_.lock().await;
+    let mark = mark_dirty(&f.core, DEV);
+    let (c, d) = (f.core.clone(), DEV.to_owned());
+    let queued = tokio::spawn(async move { sweep_later(&c, &d, mark).await });
+    // A newer sweep (here: under the held lock) clears the mark first.
+    sweep_now(&f.core, DEV).await.unwrap();
+    let sweeps = || f.calls().iter().filter(|c| **c == DevCall::Sweep).count();
+    assert_eq!(sweeps(), 1);
+    drop(held);
+    queued.await.unwrap();
+    assert_eq!(sweeps(), 1);
+    assert_eq!(f.rows().len(), 1, "the newer redirect stays");
+}
+
 #[test]
 fn restart_hold_survives_the_old_process() {
     let now = Instant::now();
@@ -696,6 +813,7 @@ fn restart_hold_survives_the_old_process() {
         seen_alive: true,
         hold: None,
         epoch: 1,
+        failed: false,
     };
     e.hold = Some(Hold::new(now));
     // The old process, still there before the forced stop ends, keeps

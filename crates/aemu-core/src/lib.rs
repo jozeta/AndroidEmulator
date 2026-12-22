@@ -310,7 +310,8 @@ pub use proxy::{
 };
 pub use redirect::{
     MAX_REDIRECTS, PortsFuture, REDIRECT_NEEDS_PROXY, REDIRECT_NEEDS_ROOT, REDIRECT_OFF_FAILED,
-    REDIRECT_ON_FAILED, RedirectCommand, RedirectPorts, RedirectRow, redirect_consent,
+    REDIRECT_ON_FAILED, REDIRECT_PARTIAL, RedirectCommand, RedirectPorts, RedirectRow,
+    redirect_consent,
 };
 pub use repeater::{
     BodyDecoding, CUT_NOT_DECODED, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP,

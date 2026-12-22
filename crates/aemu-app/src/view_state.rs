@@ -1589,6 +1589,7 @@ mod tests {
             packages: vec!["com.a".into(), "com.b".into()],
             uid: 10_123,
             other_ports: 2,
+            failed: false,
         };
         s.apply(Event::Redirect {
             device: "dev_1".into(),
