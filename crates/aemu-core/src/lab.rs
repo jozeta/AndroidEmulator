@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 
 use aemu_sdk::UserError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use time::OffsetDateTime;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -139,6 +138,7 @@ pub struct LabPack {
     pub salt: String,
     #[serde(default)]
     pub apps: Vec<LabApp>,
+    #[serde(deserialize_with = "capped_challenges")]
     pub challenges: Vec<Challenge>,
 }
 
@@ -179,25 +179,57 @@ impl fmt::Debug for LabPack {
     }
 }
 
-/// Whether `value` holds a key named `flag` (any case) at any depth. An
-/// explicit stack: no recursion on the input's depth.
-fn has_flag_key(value: &Value) -> bool {
-    let mut stack = vec![value];
-    while let Some(v) = stack.pop() {
-        match v {
-            Value::Object(map) => {
-                for (k, x) in map {
-                    if k.eq_ignore_ascii_case("flag") {
-                        return true;
-                    }
-                    stack.push(x);
-                }
+/// Whether the JSON text `bytes` holds a key named `flag` (any case, its
+/// name escaped or not) at any depth. One pass over the bytes, building
+/// nothing: every string is skipped to its closing quote, and one followed
+/// by `:` is a key. A key that could spell `flag` (at most 64 bytes with
+/// its escapes) is decoded and compared. On text that isn't JSON it may
+/// say yes; such text is refused either way.
+fn has_flag_key(bytes: &[u8]) -> bool {
+    /// "flag" with every character as `\uXXXX`, quoted, is 26 bytes.
+    const MAX_KEY: usize = 64;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) != Some(&b'"') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while let Some(b) = bytes.get(i) {
+            match b {
+                b'\\' => i += 2,
+                b'"' => break,
+                _ => i += 1,
             }
-            Value::Array(list) => stack.extend(list),
-            _ => {}
+        }
+        // `i` is at the closing quote (or past the end).
+        let end = i.min(bytes.len());
+        i += 1;
+        let mut j = i;
+        while bytes
+            .get(j)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b':')
+            && end - start < MAX_KEY
+            && bytes
+                .get(start..=end)
+                .and_then(|raw| serde_json::from_slice::<String>(raw).ok())
+                .is_some_and(|k| k.eq_ignore_ascii_case("flag"))
+        {
+            return true;
         }
     }
     false
+}
+
+/// The JSON text is an object (a struct could otherwise be read from an
+/// array).
+fn is_object(bytes: &[u8]) -> bool {
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
 }
 
 /// A challenge id: `[a-z0-9-]{1,32}`.
@@ -322,51 +354,96 @@ fn check_pack(pack: &mut LabPack) -> Result<(), LabError> {
     Ok(())
 }
 
-/// The format number of a pack's JSON, checked: a newer one is refused as
-/// such.
-fn check_format(value: &Value, key: &str, current: u32) -> Result<(), LabError> {
-    match value.get(key).and_then(Value::as_u64) {
+/// A pack's format number, read on its own: every other key is skipped as
+/// it is read, nothing kept.
+#[derive(Deserialize)]
+struct FormatHead {
+    format: Option<u64>,
+}
+
+/// `lab.json`'s version number, read the same way.
+#[derive(Deserialize)]
+struct VersionHead {
+    version: Option<u64>,
+}
+
+/// A format number, checked: a newer one is refused as such.
+fn check_format(number: Option<u64>, current: u32) -> Result<(), LabError> {
+    match number {
         None | Some(0) => Err(bad("This isn't a lab pack (no format number)")),
         Some(n) if n > u64::from(current) => Err(LabError::NewerFormat(n)),
         Some(_) => Ok(()),
     }
 }
 
-/// A pack from its parsed JSON (after the size cap).
-fn pack_from_value(value: Value) -> Result<LabPack, LabError> {
-    if !value.is_object() {
-        return Err(bad("This isn't a lab pack"));
+/// A JSON list of at most `N` items: reading stops with an error at item
+/// `N + 1`, before it is read into anything.
+fn capped_list<'de, T, D, const N: usize>(d: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct Capped<T, const N: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Capped<T, N> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {N} items")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Vec<T>, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < N {
+                match seq.next_element::<T>()? {
+                    Some(item) => out.push(item),
+                    None => return Ok(out),
+                }
+            }
+            match seq.next_element::<serde::de::IgnoredAny>()? {
+                None => Ok(out),
+                Some(_) => Err(serde::de::Error::custom("too many items")),
+            }
+        }
     }
-    if has_flag_key(&value) {
-        return Err(LabError::PlaintextFlag);
-    }
-    check_format(&value, "format", LAB_FORMAT)?;
-    if value
-        .get("challenges")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.len() > MAX_CHALLENGES)
-    {
-        return Err(bad(format!(
-            "A lab holds at most {MAX_CHALLENGES} challenges"
-        )));
-    }
-    let mut pack: LabPack = serde_json::from_value(value)
-        .map_err(|_| bad("This lab pack is damaged or missing a field"))?;
-    check_pack(&mut pack)?;
-    Ok(pack)
+    d.deserialize_any(Capped::<T, N>(std::marker::PhantomData))
+}
+
+fn capped_challenges<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Challenge>, D::Error> {
+    capped_list::<Challenge, D, MAX_CHALLENGES>(d)
+}
+
+fn capped_progress<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ChallengeProgress>, D::Error> {
+    capped_list::<ChallengeProgress, D, MAX_CHALLENGES>(d)
 }
 
 /// Reads a `.aemulab` pack (hostile input): at most [`MAX_PACK_BYTES`],
-/// UTF-8 JSON, no key named `flag` anywhere, a newer format refused
+/// a JSON object, no key named `flag` anywhere, a newer format refused
 /// ("Made for a newer version"), every rule of D18.1 checked; unknown keys
-/// are ignored.
+/// are skipped as they are read. No untyped tree is built; at most
+/// [`MAX_CHALLENGES`] challenges are read.
 pub fn parse_pack(bytes: &[u8]) -> Result<LabPack, LabError> {
     if bytes.len() > MAX_PACK_BYTES {
         return Err(LabError::TooLarge("lab pack"));
     }
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| bad("This isn't a lab pack (not JSON)"))?;
-    pack_from_value(value)
+    if !is_object(bytes) {
+        return Err(bad("This isn't a lab pack"));
+    }
+    if has_flag_key(bytes) {
+        return Err(LabError::PlaintextFlag);
+    }
+    let head: FormatHead = serde_json::from_slice(bytes)
+        .map_err(|_| bad("This isn't a lab pack (no format number)"))?;
+    check_format(head.format, LAB_FORMAT)?;
+    let mut pack: LabPack = serde_json::from_slice(bytes)
+        .map_err(|_| bad("This lab pack is damaged, missing a field or too long"))?;
+    check_pack(&mut pack)?;
+    Ok(pack)
 }
 
 /// The pack's bytes as [`save_pack`] writes them.
@@ -485,6 +562,16 @@ impl fmt::Debug for LabView {
     }
 }
 
+/// `lab.json` as read: the pack as its raw text (checked by
+/// [`parse_pack`]), the progress as a capped typed list.
+#[derive(Deserialize)]
+struct LabFileIn<'a> {
+    #[serde(borrow)]
+    pack: &'a serde_json::value::RawValue,
+    #[serde(default, deserialize_with = "capped_progress")]
+    progress: Vec<ChallengeProgress>,
+}
+
 #[derive(Serialize)]
 struct LabFileOut<'a> {
     version: u32,
@@ -514,9 +601,12 @@ impl LabView {
     }
 
     /// `pack` with this lab's progress kept for each challenge whose id and
-    /// flag hash are unchanged (a pack loaded again).
+    /// flag hash are unchanged under the same salt (a pack loaded again).
     pub fn with_new_pack(&self, pack: LabPack) -> LabView {
         let mut view = LabView::new(pack);
+        if view.pack.salt != self.pack.salt {
+            return view;
+        }
         for (c, p) in view
             .pack
             .challenges
@@ -636,28 +726,22 @@ impl LabView {
             return Err(LabError::TooLarge("lab file"));
         }
         let damaged = || bad("The lab file is damaged");
-        let mut value: Value = serde_json::from_slice(bytes).map_err(|_| damaged())?;
-        if !value.is_object() {
+        if !is_object(bytes) {
             return Err(damaged());
         }
-        if has_flag_key(&value) {
+        if has_flag_key(bytes) {
             return Err(LabError::PlaintextFlag);
         }
-        check_format(&value, "version", LAB_VERSION)?;
-        let pack = pack_from_value(value.get_mut("pack").map(Value::take).ok_or_else(damaged)?)?;
-        let progress = value
-            .get_mut("progress")
-            .map(Value::take)
-            .unwrap_or_default();
-        let list = match progress {
-            Value::Null => Vec::new(),
-            Value::Array(list) if list.len() <= MAX_CHALLENGES => list,
-            _ => return Err(damaged()),
-        };
+        // Typed reads only: unknown keys are skipped as they are read, the
+        // pack is kept as its raw text (held to the pack's own cap) and the
+        // progress list stops at `MAX_CHALLENGES`.
+        let head: VersionHead = serde_json::from_slice(bytes).map_err(|_| damaged())?;
+        check_format(head.version, LAB_VERSION)?;
+        let file: LabFileIn<'_> = serde_json::from_slice(bytes).map_err(|_| damaged())?;
+        let pack = parse_pack(file.pack.get().as_bytes())?;
         let mut view = LabView::new(pack);
         let mut seen = std::collections::HashSet::new();
-        for entry in list {
-            let p: ChallengeProgress = serde_json::from_value(entry).map_err(|_| damaged())?;
+        for p in file.progress {
             let i = view.index(&p.id).map_err(|_| damaged())?;
             if !seen.insert(i) || p.notes.len() > MAX_CHALLENGE_NOTES {
                 return Err(damaged());

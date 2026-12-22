@@ -27,7 +27,8 @@ quick-xml = { workspace = true }
 rcgen = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value` (a feature, no new crate): lab.json keeps its pack as raw text.
+serde_json = { workspace = true, features = ["raw_value"] }
 tar = { version = "0.4.47", default-features = false }
 tempfile = { workspace = true }
 thiserror = { workspace = true }

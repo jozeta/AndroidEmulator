@@ -807,18 +807,53 @@ async fn run_ticketed(
             }
             return Ok(());
         }
-        WorkspaceCommand::LoadLab { .. }
-        | WorkspaceCommand::SubmitFlag { .. }
-        | WorkspaceCommand::RevealHint { .. }
-        | WorkspaceCommand::SetLabNotes { .. }
-        | WorkspaceCommand::WriteUp { .. }
-        | WorkspaceCommand::SavePack { .. } => {
-            let changed = matches!(cmd, WorkspaceCommand::LoadLab { .. });
-            run_lab(core, cmd).await;
-            // Loading a lab moves `updated`: the list is sent again.
-            if !changed {
-                return Ok(());
-            }
+        // Loading a lab moves `updated`: the list is sent again.
+        WorkspaceCommand::LoadLab { id, path } => {
+            run_lab(core, LabCommand::Load { id, path }).await;
+        }
+        WorkspaceCommand::SubmitFlag {
+            id,
+            challenge,
+            flag,
+        } => {
+            run_lab(
+                core,
+                LabCommand::Submit {
+                    id,
+                    challenge,
+                    flag,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+        WorkspaceCommand::RevealHint { id, challenge } => {
+            run_lab(core, LabCommand::Hint { id, challenge }).await;
+            return Ok(());
+        }
+        WorkspaceCommand::SetLabNotes {
+            id,
+            challenge,
+            text,
+        } => {
+            run_lab(
+                core,
+                LabCommand::Notes {
+                    id,
+                    challenge,
+                    text,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+        WorkspaceCommand::WriteUp { id, dest, include } => {
+            run_lab(core, LabCommand::WriteUp { id, dest, include }).await;
+            return Ok(());
+        }
+        WorkspaceCommand::SavePack { draft, dest } => {
+            run_lab(core, LabCommand::SavePack { draft, dest }).await;
+            return Ok(());
         }
         WorkspaceCommand::Suppress { id, key, reason } => {
             let list = blocking(core, {
@@ -896,12 +931,43 @@ fn lab_event(core: &SharedCore, id: String, update: LabUpdate) {
     core.emit(Event::Lab { id, update });
 }
 
+/// The lab's workspace commands, as `run_lab` takes them.
+enum LabCommand {
+    Load {
+        id: String,
+        path: PathBuf,
+    },
+    Submit {
+        id: String,
+        challenge: String,
+        flag: crate::SecretText,
+    },
+    Hint {
+        id: String,
+        challenge: String,
+    },
+    Notes {
+        id: String,
+        challenge: String,
+        text: String,
+    },
+    WriteUp {
+        id: String,
+        dest: PathBuf,
+        include: Vec<usize>,
+    },
+    SavePack {
+        draft: Box<PackDraft>,
+        dest: PathBuf,
+    },
+}
+
 /// Runs a lab command (M7 F18) on a blocking thread; every answer, a
 /// failure too, is an `Event::Lab`. The typed flag is dropped (and wiped)
 /// with the command.
-async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
+async fn run_lab(core: &SharedCore, cmd: LabCommand) {
     match cmd {
-        WorkspaceCommand::LoadLab { id, path } => {
+        LabCommand::Load { id, path } => {
             let r = blocking(core, {
                 let id = id.clone();
                 move |c| c.workspaces.load_lab(&parse_id(&id)?, &path)
@@ -913,7 +979,7 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
             };
             lab_event(core, id, update);
         }
-        WorkspaceCommand::SubmitFlag {
+        LabCommand::Submit {
             id,
             challenge,
             flag,
@@ -931,7 +997,7 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
                 Err(e) => lab_event(core, id, LabUpdate::Failed(werr(FLAG_CHECK_FAILED, &e))),
             }
         }
-        WorkspaceCommand::RevealHint { id, challenge } => {
+        LabCommand::Hint { id, challenge } => {
             let r = blocking(core, {
                 let id = id.clone();
                 let challenge = challenge.clone();
@@ -946,7 +1012,7 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
                 Err(e) => lab_event(core, id, LabUpdate::Failed(werr(HINT_FAILED, &e))),
             }
         }
-        WorkspaceCommand::SetLabNotes {
+        LabCommand::Notes {
             id,
             challenge,
             text,
@@ -965,7 +1031,7 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
             };
             lab_event(core, id, update);
         }
-        WorkspaceCommand::WriteUp { id, dest, include } => {
+        LabCommand::WriteUp { id, dest, include } => {
             let path = dest.clone();
             let r = blocking(core, {
                 let id = id.clone();
@@ -987,7 +1053,7 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
             };
             lab_event(core, id, update);
         }
-        WorkspaceCommand::SavePack { draft, dest } => {
+        LabCommand::SavePack { draft, dest } => {
             let path = dest.clone();
             let r = blocking(core, move |_| {
                 crate::lab::save_pack(*draft, &dest).map_err(WorkspaceError::from)
@@ -999,7 +1065,6 @@ async fn run_lab(core: &SharedCore, cmd: WorkspaceCommand) {
             };
             lab_event(core, String::new(), update);
         }
-        _ => {}
     }
 }
 

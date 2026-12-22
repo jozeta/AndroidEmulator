@@ -805,3 +805,108 @@ fn pack_mutations_never_panic() {
     assert!(parse_pack(deep.as_bytes()).is_err());
     assert!(LabView::from_json(deep.as_bytes()).is_err());
 }
+
+/// Fix round 1: a lab file's JSON is never built as one untyped tree.
+/// Here `progress` holds 32 MiB of entries: the list stops at
+/// `MAX_CHALLENGES` (an error, before the rest is read into anything).
+#[test]
+fn huge_lab_json_progress_refused_at_the_cap() {
+    let pack = pack_json(&[challenge("c1", "FLAG{a}")]);
+    let entry = r#"{"id":"c1"},"#;
+    let n = (MAX_LAB_FILE_BYTES as usize - pack.len() - 64) / entry.len();
+    let mut json = format!(r#"{{"version":1,"pack":{pack},"progress":["#);
+    json.push_str(&entry.repeat(n));
+    json.push_str(r#"{"id":"c1"}]}"#);
+    assert!(json.len() as u64 <= MAX_LAB_FILE_BYTES);
+    assert!(json.len() > 31 << 20);
+    let e = LabView::from_json(json.as_bytes()).unwrap_err();
+    assert!(matches!(e, LabError::Invalid(_)), "{e:?}");
+    // 32 MiB of deep junk under an unknown key: refused by the depth
+    // limit, never a stack overflow.
+    let deep = format!(
+        r#"{{"version":1,"junk":{}{},"pack":{pack}}}"#,
+        "[".repeat(16 << 20),
+        "]".repeat(16 << 20)
+    );
+    assert!(LabView::from_json(deep.as_bytes()).is_err());
+}
+
+/// Wide junk under unknown keys is skipped as it is read (no tree is
+/// kept): the lab reads as itself.
+#[test]
+fn wide_junk_under_unknown_keys_skipped() {
+    let pack = pack_json(&[challenge("c1", "FLAG{a}")]);
+    let junk = "0,".repeat(7 << 20);
+    let json = format!(
+        r#"{{"version":1,"junk":[{junk}0],"pack":{pack},"progress":[{{"id":"c1","attempts":2,"extra":[{junk}0]}}]}}"#
+    );
+    assert!(json.len() as u64 <= MAX_LAB_FILE_BYTES);
+    let view = LabView::from_json(json.as_bytes()).unwrap();
+    assert_eq!(view.progress.challenges[0].attempts, 2);
+}
+
+/// The pack inside `lab.json` is held to the pack's own 1 MiB cap.
+#[test]
+fn embedded_pack_over_1_mib_refused() {
+    let pack = pack_json(&[challenge("c1", "FLAG{a}")]).replace(
+        r#""author":"a""#,
+        &format!(r#""author":"a","pad":"{}""#, "x".repeat(MAX_PACK_BYTES)),
+    );
+    let json = format!(r#"{{"version":1,"pack":{pack},"progress":[]}}"#);
+    assert!(matches!(
+        LabView::from_json(json.as_bytes()),
+        Err(LabError::TooLarge(_))
+    ));
+}
+
+/// A key named `flag` is refused in a lab file at any depth, in any case
+/// and however its name is escaped; a value "flag" is not a key.
+#[test]
+fn flag_key_refused_at_depth_in_lab_json() {
+    let pack = pack_json(&[challenge("c1", "FLAG{a}")]);
+    let ok = format!(
+        r#"{{"version":1,"pack":{pack},"progress":[{{"id":"c1","notes":"the \"flag\": was here"}}]}}"#
+    );
+    assert!(LabView::from_json(ok.as_bytes()).is_ok());
+    for key in [r#""flag""#, r#""FLAG""#, r#""flag""#, "\"Flag\" "] {
+        let bad = format!(
+            r#"{{"version":1,"pack":{pack},"x":{{"a":[{{"b":{{{key}:"FLAG{{x}}"}}}}]}},"progress":[]}}"#
+        );
+        assert!(
+            matches!(
+                LabView::from_json(bad.as_bytes()),
+                Err(LabError::PlaintextFlag)
+            ),
+            "{key}"
+        );
+        let in_progress =
+            format!(r#"{{"version":1,"pack":{pack},"progress":[{{"id":"c1",{key}:"x"}}]}}"#);
+        assert!(matches!(
+            LabView::from_json(in_progress.as_bytes()),
+            Err(LabError::PlaintextFlag)
+        ));
+        let in_pack = pack.replacen(r#""id":"c1","#, &format!(r#""id":"c1",{key}:1,"#), 1);
+        assert!(matches!(
+            parse_pack(in_pack.as_bytes()),
+            Err(LabError::PlaintextFlag)
+        ));
+    }
+}
+
+/// Progress carries over a reload only under the same salt.
+#[test]
+fn reload_keeps_progress_only_under_the_same_salt() {
+    let mut view = LabView::new(pack());
+    view.submit(
+        "c1",
+        "FLAG{first-long-random}",
+        time::macros::datetime!(2026-12-21 14:05 UTC),
+    )
+    .unwrap();
+    let same = view.with_new_pack(pack());
+    assert!(same.progress.challenges[0].solved_at.is_some());
+    let mut other = pack();
+    other.salt = "ffeeddccbbaa99887766554433221100".into();
+    let reset = view.with_new_pack(other);
+    assert!(reset.progress.challenges[0].solved_at.is_none());
+}
