@@ -1,6 +1,7 @@
 //! DEX dump runs (M7 F6 D6.1–D6.3): `js/inspect/dexdump.js` hooks the
 //! class loaders and `DexFile` in the app and reports every DEX it loads;
-//! the core copies each to this computer as root.
+//! the core copies each to this computer (read as the app's own uid in its
+//! folders, as root only under `/data/app/`).
 //!
 //! - A file loader's path is copied only when it lies in the app's folders
 //!   ([`pullable_path`]); any other is listed as [`DUMP_OUTSIDE`]. The
@@ -877,7 +878,8 @@ fn apply_pull(r: &mut RunDumps, index: usize, dest: &Path, result: Result<(u64, 
     }
 }
 
-/// Copies `job.remote` as root into the new owner-only file `job.dest`
+/// Copies `job.remote` (read as the uid `DEX_PULL_SCRIPT` picks) into the
+/// new owner-only file `job.dest`
 /// (at most `job.limit` bytes, with this computer's free space checked
 /// first through `free` and during the copy); its size and SHA-256, or
 /// why not (our own text). The device's answer is read by markers: the

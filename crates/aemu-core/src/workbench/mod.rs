@@ -41,7 +41,7 @@ use session::{Session, SessionApk};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1440,6 +1440,28 @@ fn new_folder(
     Ok((folder, root, apk_dir))
 }
 
+/// The refusal of a dumped file that isn't in a DEX dump run's own folder.
+pub const DUMP_NOT_OURS: &str = "That file isn't one of this app's DEX dump copies";
+
+/// Whether `path` is a plain file (not a link) right in a DEX dump run's
+/// host folder `<tmp>/dexdump-<hex>/`, as both resolve on disk (final
+/// review item 20: Open takes only those copies, never any host path).
+fn dump_copy_of_ours(tmp: &Path, path: &Path) -> bool {
+    let plain = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+    let (Ok(file), Ok(tmp)) = (path.canonicalize(), tmp.canonicalize()) else {
+        return false;
+    };
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    let ours = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(crate::frida::DUMP_HOST_PREFIX))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    plain && ours && folder.parent() == Some(tmp.as_path())
+}
+
 /// `Open` of the files a DEX dump run of `package` copied (M7 D6.4): each
 /// is copied into the session's folder and checked there
 /// ([`session::copy_dump`]), labelled by its file name.
@@ -1458,6 +1480,13 @@ async fn open_dumped(
         return Err(uerr(
             format!("At most {MAX_DUMPED_FILES} dumped files open in one workbench"),
             "Open fewer at once.",
+            "",
+        ));
+    }
+    if !files.iter().all(|f| dump_copy_of_ours(&core.paths.tmp, f)) {
+        return Err(uerr(
+            DUMP_NOT_OURS,
+            "Open the copies from the DEX dump view.",
             "",
         ));
     }

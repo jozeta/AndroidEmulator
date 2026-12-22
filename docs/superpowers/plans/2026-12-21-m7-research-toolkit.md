@@ -2904,6 +2904,12 @@ Run spec §12's L1–L21 as written there, on an Android 16 Research device and 
   - a fix with `passiveUpdate: false` reaches a location app; if it doesn't, try `true` and record which works (D1.3);
   - the ambient bounds of T4 are accepted at their ends.
 - **L4:** an offset hook in a library from a split APK passes the byte check.
+- **L6 (final review item 5):**
+  - a DEX dump of a file in the app's own folder is copied as the app's uid (`su <uid>` works on
+    the Research image; the copy arrives whole);
+  - a dumped file swapped for a FIFO (`mkfifo`) by the app blocks only a process of the app's uid,
+    never a root shell, and the run ends at its idle limit;
+  - a dumped file swapped for a link to a device node is refused without root opening it.
 - **L7:**
   - `network delay 40:100` (our `min:max`) is accepted;
   - throttling on a Research device's slirp Wi-Fi (D7.2); narrow `NOTE_WIFI` if it works.

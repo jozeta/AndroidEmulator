@@ -1558,6 +1558,47 @@ fn dumped(files: Vec<PathBuf>) -> WorkbenchSource {
     }
 }
 
+/// A DEX dump run's host folder, `<data>/tmp/dexdump-<hex>/` (made once):
+/// the only place a dump opens from.
+fn dumps(env: &Env) -> PathBuf {
+    let dir = env.core.paths.tmp.join("dexdump-00ff00ff");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Final review item 20: a dump opens only from a DEX dump run's own
+/// folder, never from any other host path (a link into one included).
+#[tokio::test]
+async fn open_dumped_refuses_outside_dump_dir() {
+    let env = env();
+    let dex = main_dex(&[]);
+    let inside = write_file(&dumps(&env), "d-0.dex", &dex);
+    std::fs::create_dir_all(env.core.paths.tmp.join("dexdump-xyz")).unwrap();
+    let (_, update) = open_dumped(&env, vec![inside.clone()], 1).await;
+    opened_apks(update);
+    for (n, outside) in [
+        write_file(env.dir.path(), "d-1.dex", &dex),
+        write_file(&env.core.paths.tmp, "d-2.dex", &dex),
+        write_file(&env.core.paths.tmp.join("dexdump-xyz"), "d-3.dex", &dex),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, update) = open_dumped(&env, vec![outside.clone()], 10 + n as u64).await;
+        assert_eq!(failed_title(&update), DUMP_NOT_OURS, "{outside:?}");
+    }
+    #[cfg(unix)]
+    {
+        let link = dumps(&env).join("d-4.dex");
+        std::os::unix::fs::symlink(env.dir.path().join("d-1.dex"), &link).unwrap();
+        let (_, update) = open_dumped(&env, vec![link], 20).await;
+        assert_eq!(failed_title(&update), DUMP_NOT_OURS);
+    }
+    // One outside file refuses the whole open.
+    let (_, update) = open_dumped(&env, vec![inside, env.dir.path().join("d-1.dex")], 21).await;
+    assert_eq!(failed_title(&update), DUMP_NOT_OURS);
+}
+
 /// Opens `files` as one dump session: its id and its first answer that
 /// isn't `Progress`.
 async fn open_dumped(
@@ -1658,7 +1699,7 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 async fn dumped_session_copies_files_owner_only() {
     let env = env();
     let dex = main_dex(&[]);
-    let src = write_file(env.dir.path(), "d-0.dex", &dex);
+    let src = write_file(&dumps(&env), "d-0.dex", &dex);
     assert_eq!(check_dump(&src), Ok(DumpKind::Dex));
     let (id, update) = open_dumped(&env, vec![src.clone()], 1).await;
     let (title, apks) = opened_apks(update);
@@ -1667,7 +1708,7 @@ async fn dumped_session_copies_files_owner_only() {
     // The dump itself is untouched; the session works on its own copy.
     assert_eq!(std::fs::read(&src).unwrap(), dex);
     let s = session(&env.core, id).unwrap();
-    assert!(!s.root.starts_with(env.dir.path().join("d-0.dex")));
+    assert!(!s.root.starts_with(dumps(&env).join("d-0.dex")));
     // A raw DEX opens directly: its classes are listed and its bytes are
     // paged exactly as they were dumped.
     let packages = dump_packages(&env, id, 2).await;
@@ -1719,7 +1760,7 @@ async fn unreadable_dump_says_not_a_dex_we_can_read() {
     // The DEX magic, then a cut file.
     let mut cut = main_dex(&[]);
     cut.truncate(0x40);
-    let cut = write_file(env.dir.path(), "d-0.dex", &cut);
+    let cut = write_file(&dumps(&env), "d-0.dex", &cut);
     let why = check_dump(&cut).unwrap_err();
     assert!(
         why.starts_with(&prefix) && why.len() > prefix.len(),
@@ -1727,20 +1768,20 @@ async fn unreadable_dump_says_not_a_dex_we_can_read() {
     );
     // Neither a DEX nor an archive.
     let junk_bytes = b"hello, not a dex file".to_vec();
-    let junk = write_file(env.dir.path(), "d-1.dex", &junk_bytes);
+    let junk = write_file(&dumps(&env), "d-1.dex", &junk_bytes);
     assert_eq!(
         check_dump(&junk).unwrap_err(),
         format!("{prefix}it starts with neither the DEX magic nor a ZIP header")
     );
-    let empty = write_file(env.dir.path(), "d-2.dex", b"");
+    let empty = write_file(&dumps(&env), "d-2.dex", b"");
     assert_eq!(
         check_dump(&empty).unwrap_err(),
         format!("{prefix}it is empty")
     );
-    let folder = env.dir.path().join("d-3.dex");
+    let folder = dumps(&env).join("d-3.dex");
     std::fs::create_dir(&folder).unwrap();
     assert!(check_dump(&folder).unwrap_err().starts_with(&prefix));
-    let gone = env.dir.path().join("d-4.dex");
+    let gone = dumps(&env).join("d-4.dex");
     assert!(check_dump(&gone).unwrap_err().starts_with(&prefix));
     // Its hex stays available: the session opens it as one plain entry.
     let (id, update) = open_dumped(&env, vec![junk.clone()], 1).await;
@@ -1765,12 +1806,12 @@ async fn jar_zip_apk_dump_opens_like_apk() {
         ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
     ]);
     for ext in ["jar", "zip", "apk"] {
-        let p = write_file(env.dir.path(), &format!("d-0.{ext}"), &archive);
+        let p = write_file(&dumps(&env), &format!("d-0.{ext}"), &archive);
         assert_eq!(check_dump(&p), Ok(DumpKind::Archive), "{ext}");
     }
     let prefix = format!("{NOT_A_DEX}: ");
     let no_dex = write_file(
-        env.dir.path(),
+        &dumps(&env),
         "d-5.jar",
         &zip_bytes(&[("a.txt", b"x".as_slice())]),
     );
@@ -1779,7 +1820,7 @@ async fn jar_zip_apk_dump_opens_like_apk() {
         format!("{prefix}its archive holds no classes.dex")
     );
     let bad_dex = write_file(
-        env.dir.path(),
+        &dumps(&env),
         "d-6.jar",
         &zip_bytes(&[("classes.dex", b"dex\n035\0 and then nothing".as_slice())]),
     );
@@ -1790,12 +1831,12 @@ async fn jar_zip_apk_dump_opens_like_apk() {
     );
     let mut broken = archive.clone();
     broken.truncate(archive.len() / 2);
-    let broken = write_file(env.dir.path(), "d-7.zip", &broken);
+    let broken = write_file(&dumps(&env), "d-7.zip", &broken);
     assert!(check_dump(&broken).unwrap_err().starts_with(&prefix));
     // A jar and a raw DEX in one session: the jar's entries as an APK's,
     // and the classes of both.
-    let jar = env.dir.path().join("d-0.jar");
-    let raw = write_file(env.dir.path(), "d-1.dex", &second_dex());
+    let jar = dumps(&env).join("d-0.jar");
+    let raw = write_file(&dumps(&env), "d-1.dex", &second_dex());
     let (id, update) = open_dumped(&env, vec![jar, raw], 1).await;
     let (_, apks) = opened_apks(update);
     assert_eq!(apks, vec!["d-0.jar".to_string(), "d-1.dex".to_string()]);

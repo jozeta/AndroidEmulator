@@ -258,59 +258,76 @@ fn dump_too_big() -> UserError {
     )
 }
 
+/// "Not a DEX we can read: <reason>" (plain, our own words and the
+/// parser's).
+fn not_a_dex(why: &str) -> String {
+    let cut: String = why.chars().take(REASON_CHARS).collect();
+    format!("{NOT_A_DEX}: {}", aemu_adb::sanitize_line(&cut, false))
+}
+
+/// The bytes of the plain file `f` (`len` long), at most `MAX_DEX_BYTES`.
+fn read_dump(f: std::fs::File, len: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let max = aemu_apk::MAX_DEX_BYTES as u64;
+    if len == 0 {
+        return Err(not_a_dex("it is empty"));
+    }
+    if len > max {
+        return Err(not_a_dex("it is over 128 MiB"));
+    }
+    let mut bytes = Vec::new();
+    if f.take(max + 1).read_to_end(&mut bytes).is_err() {
+        return Err(not_a_dex("it couldn't be read"));
+    }
+    if bytes.len() as u64 > max {
+        return Err(not_a_dex("it is over 128 MiB"));
+    }
+    if bytes.is_empty() {
+        return Err(not_a_dex("it is empty"));
+    }
+    Ok(bytes)
+}
+
+/// What the dump's `bytes` are; a ZIP archive is read from `archive_at`,
+/// a file holding exactly these bytes.
+fn kind_of(bytes: Vec<u8>, archive_at: &Path) -> Result<DumpKind, String> {
+    let head = bytes.get(..8).unwrap_or_default();
+    if aemu_apk::has_dex_magic(head) {
+        return parse_model(bytes)
+            .map(|()| DumpKind::Dex)
+            .map_err(|e| not_a_dex(&e));
+    }
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(not_a_dex(
+            "it starts with neither the DEX magic nor a ZIP header",
+        ));
+    }
+    drop(bytes);
+    let mut apk = aemu_apk::open_apk(archive_at)
+        .map_err(|e| not_a_dex(&format!("its archive can't be read ({e})")))?;
+    if !apk.entries().iter().any(|e| e.name == DEX_ENTRY) {
+        return Err(not_a_dex("its archive holds no classes.dex"));
+    }
+    let dex = apk
+        .read_entry(DEX_ENTRY, aemu_apk::MAX_DEX_BYTES)
+        .map_err(|e| not_a_dex(&format!("its classes.dex: {e}")))?;
+    parse_model(dex)
+        .map(|()| DumpKind::Archive)
+        .map_err(|e| not_a_dex(&format!("its classes.dex: {e}")))
+}
+
 /// Checks the dumped file at `path` with the DEX model (hostile input, at
 /// most `MAX_DEX_BYTES`): a DEX that parses is [`DumpKind::Dex`]; a ZIP
 /// archive whose `classes.dex` parses is [`DumpKind::Archive`]. Anything
 /// else is "Not a DEX we can read: <reason>" (plain, our own words and the
 /// parser's). Blocking.
 pub fn check_dump(path: &Path) -> Result<DumpKind, String> {
-    use std::io::Read;
-    let fail = |why: &str| {
-        let cut: String = why.chars().take(REASON_CHARS).collect();
-        format!("{NOT_A_DEX}: {}", aemu_adb::sanitize_line(&cut, false))
-    };
-    let max = aemu_apk::MAX_DEX_BYTES as u64;
     let (f, len) = match open_plain(path) {
         Ok(Some(opened)) => opened,
-        Ok(None) => return Err(fail("it isn't a plain file")),
-        Err(_) => return Err(fail("it couldn't be read")),
+        Ok(None) => return Err(not_a_dex("it isn't a plain file")),
+        Err(_) => return Err(not_a_dex("it couldn't be read")),
     };
-    if len == 0 {
-        return Err(fail("it is empty"));
-    }
-    if len > max {
-        return Err(fail("it is over 128 MiB"));
-    }
-    let mut bytes = Vec::new();
-    if f.take(max + 1).read_to_end(&mut bytes).is_err() {
-        return Err(fail("it couldn't be read"));
-    }
-    if bytes.len() as u64 > max {
-        return Err(fail("it is over 128 MiB"));
-    }
-    let head = bytes.get(..8).unwrap_or_default();
-    if aemu_apk::has_dex_magic(head) {
-        return parse_model(bytes)
-            .map(|()| DumpKind::Dex)
-            .map_err(|e| fail(&e));
-    }
-    if !bytes.starts_with(b"PK\x03\x04") {
-        return Err(fail(
-            "it starts with neither the DEX magic nor a ZIP header",
-        ));
-    }
-    drop(bytes);
-    let mut apk =
-        aemu_apk::open_apk(path).map_err(|e| fail(&format!("its archive can't be read ({e})")))?;
-    if !apk.entries().iter().any(|e| e.name == DEX_ENTRY) {
-        return Err(fail("its archive holds no classes.dex"));
-    }
-    let dex = apk
-        .read_entry(DEX_ENTRY, aemu_apk::MAX_DEX_BYTES)
-        .map_err(|e| fail(&format!("its classes.dex: {e}")))?;
-    parse_model(dex)
-        .map(|()| DumpKind::Archive)
-        .map_err(|e| fail(&format!("its classes.dex: {e}")))
+    kind_of(read_dump(f, len)?, path)
 }
 
 /// Parses `bytes` with the DEX model (a panic is a refusal too).
@@ -330,20 +347,17 @@ fn parse_model(bytes: Vec<u8>) -> Result<(), String> {
 /// an archive as it is; a DEX as the one stored entry `classes.dex` of a
 /// ZIP, and anything else as the stored entry [`DUMP_ENTRY`] (hex only), so
 /// the session reads every dump as it reads an APK. Checked here again
-/// ([`check_dump`]): the kind comes from the bytes, never from the name.
-/// At most `MAX_DEX_BYTES`, with its size plus `MIN_FREE_DISK` free.
-/// Blocking.
+/// ([`check_dump`]'s checks): the kind comes from the bytes, never from the
+/// name. The file is opened once, and the bytes checked are the bytes
+/// copied (an archive is checked as the session's own copy). At most
+/// `MAX_DEX_BYTES`, with its size plus `MIN_FREE_DISK` free. Blocking.
 pub(crate) fn copy_dump(
     src: &Path,
     dest: &Path,
     free: super::hex::FreeSpace<'_>,
     stop: &CancellationToken,
 ) -> Result<(), UserError> {
-    let entry = match check_dump(src) {
-        Ok(DumpKind::Archive) => return copy_local(src, dest, free, stop),
-        Ok(DumpKind::Dex) => DEX_ENTRY,
-        Err(_) => DUMP_ENTRY,
-    };
+    use std::io::Read;
     let Some((f, len)) = open_plain(src).map_err(|e| unreadable(&e))? else {
         return Err(uerr("That isn't a file", "", ""));
     };
@@ -352,6 +366,28 @@ pub(crate) fn copy_dump(
         return Err(dump_too_big());
     }
     check_room(dest, len, free)?;
+    let mut bytes = Vec::new();
+    f.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable(&e))?;
+    if bytes.len() as u64 > max {
+        return Err(dump_too_big());
+    }
+    if stop.is_cancelled() {
+        return Err(closed());
+    }
+    let entry = if bytes.starts_with(b"PK\x03\x04") {
+        write_private(dest, &bytes)?;
+        if kind_of(bytes.clone(), dest) == Ok(DumpKind::Archive) {
+            return Ok(());
+        }
+        std::fs::remove_file(dest).map_err(|e| copy_failed(&e))?;
+        DUMP_ENTRY
+    } else if !bytes.is_empty() && kind_of(bytes.clone(), dest) == Ok(DumpKind::Dex) {
+        DEX_ENTRY
+    } else {
+        DUMP_ENTRY
+    };
     let zip_failed = |e: zip::result::ZipError| copy_failed(&std::io::Error::other(e));
     let out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
     let mut w = zip::ZipWriter::new(out);
@@ -359,9 +395,16 @@ pub(crate) fn copy_dump(
         .compression_method(zip::CompressionMethod::Stored)
         .large_file(false);
     w.start_file(entry, options).map_err(zip_failed)?;
-    copy_pieces(f, &mut w, max, dump_too_big, stop)?;
+    std::io::Write::write_all(&mut w, &bytes).map_err(|e| copy_failed(&e))?;
     w.finish().map_err(zip_failed)?;
     Ok(())
+}
+
+/// `bytes` as the new owner-only file `dest`.
+fn write_private(dest: &Path, bytes: &[u8]) -> Result<(), UserError> {
+    use std::io::Write;
+    let mut out = create_private_file(dest).map_err(|e| copy_failed(&e))?;
+    out.write_all(bytes).map_err(|e| copy_failed(&e))
 }
 
 /// `label` made unique among `taken`, with no path separator and no
