@@ -1710,18 +1710,7 @@ async fn run(
     loop {
         match rx.recv().await {
             Some(Command::Quit) => {
-                // A reopen still running does nothing more.
-                workspace::quit(&core);
-                // Workbench folders go with their windows.
-                workbench::quit(&core).await;
-                // Devices are switched off the proxy, and their Frida
-                // servers stopped, before they stop (each within 3 s).
-                // A route playing stops sending.
-                geo::play::quit(&core);
-                sweep_activities::quit(&core);
-                tokio::join!(proxy::quit(&core), frida::quit(&core));
-                supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
-                proxy::shutdown_store(&core).await;
+                shutdown(&core).await;
                 core.flush_devices().await;
                 // An adb client that ignored its hangup still gets its kill.
                 let _ = tokio::task::spawn_blocking(|| {
@@ -1734,19 +1723,30 @@ async fn run(
             Some(cmd) => commands::handle(&core, cmd),
             // The UI is gone without a Quit: follow the setting.
             None => {
-                // A reopen still running does nothing more.
-                workspace::quit(&core);
-                workbench::quit(&core).await;
-                // A route playing stops sending.
-                geo::play::quit(&core);
-                sweep_activities::quit(&core);
-                tokio::join!(proxy::quit(&core), frida::quit(&core));
-                supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
-                proxy::shutdown_store(&core).await;
+                shutdown(&core).await;
                 return;
             }
         }
     }
+}
+
+/// Quit's steps (a Quit, or the UI gone without one).
+pub(crate) async fn shutdown(core: &state::SharedCore) {
+    // The AI connection stops listening first: no answer reads what the
+    // steps below take away (it is stopped again, harmlessly, in
+    // `supervisor::quit`).
+    mcp::quit(core).await;
+    // A reopen still running does nothing more.
+    workspace::quit(core);
+    // Workbench folders go with their windows.
+    workbench::quit(core).await;
+    // Devices are switched off the proxy, and their Frida servers stopped,
+    // before they stop (each within 3 s). A route playing stops sending.
+    geo::play::quit(core);
+    sweep_activities::quit(core);
+    tokio::join!(proxy::quit(core), frida::quit(core));
+    supervisor::quit(core, core.settings().stop_devices_on_quit).await;
+    proxy::shutdown_store(core).await;
 }
 
 #[cfg(test)]

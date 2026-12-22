@@ -1,7 +1,9 @@
 //! The HTTP side (D20.4): the listener, the checks in their fixed order
 //! before the body is read, and the JSON-RPC answers.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::SystemTime;
 
@@ -15,7 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::jsonrpc::{self, Cancel, Message, RpcError};
@@ -233,12 +235,25 @@ fn rpc_error(status: StatusCode, id: &Value, err: &RpcError) -> Answer {
     json_answer(status, &jsonrpc::failure(id, err)).0
 }
 
-/// Every answer: never cached, never CORS.
+/// Every answer: never cached, never CORS. A refusal (401, 403, 429)
+/// closes its connection, so a refused client holds no slot.
 fn finish(mut r: Answer) -> Answer {
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if matches!(
+        r.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        r.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     r
 }
+
+/// The pause after a failed accept.
+const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long an evicted connection has to give back its slot.
+const EVICT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// One header's text; `Err` when it is repeated or not visible ASCII.
 fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
@@ -258,6 +273,9 @@ pub(crate) async fn serve(
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut conns = JoinSet::new();
+    // Each open connection, oldest first: whether a request of it carried
+    // the token, and its task.
+    let mut open: VecDeque<(Arc<AtomicBool>, AbortHandle)> = VecDeque::new();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -266,22 +284,56 @@ pub(crate) async fn serve(
         };
         // Reap finished connections so the set stays small.
         while conns.try_join_next().is_some() {}
-        let Ok((stream, _)) = accepted else {
-            continue;
+        open.retain(|(_, task)| !task.is_finished());
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // Out of file descriptors and the like: never spin.
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            // Over the connection cap: closed at once.
-            drop(stream);
-            continue;
+        let slot = match slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                // Over the connection cap: the oldest connection that never
+                // carried the token makes room (a tokenless process can't
+                // lock the client out); with none, the new one is closed.
+                let Some(i) = open
+                    .iter()
+                    .position(|(authed, _)| !authed.load(Ordering::SeqCst))
+                else {
+                    drop(stream);
+                    continue;
+                };
+                if let Some((_, task)) = open.remove(i) {
+                    task.abort();
+                }
+                match tokio::time::timeout(EVICT_WAIT, slots.clone().acquire_owned()).await {
+                    Ok(Ok(slot)) => slot,
+                    _ => {
+                        drop(stream);
+                        continue;
+                    }
+                }
+            }
         };
         let shared = shared.clone();
         let mut conn_stop = stop.clone();
-        conns.spawn(async move {
+        let authed = Arc::new(AtomicBool::new(false));
+        let conn_authed = authed.clone();
+        let task = conns.spawn(async move {
             let _slot = slot;
             let svc_shared = shared.clone();
             let svc = service_fn(move |req| {
                 let shared = svc_shared.clone();
-                async move { Ok::<_, Infallible>(finish(handle(shared, req).await)) }
+                let authed = conn_authed.clone();
+                async move {
+                    if shared.authorized(req.headers()) {
+                        authed.store(true, Ordering::SeqCst);
+                    }
+                    Ok::<_, Infallible>(finish(handle(shared, req).await))
+                }
             });
             let mut builder = http1::Builder::new();
             builder
@@ -300,6 +352,7 @@ pub(crate) async fn serve(
                 }
             }
         });
+        open.push_back((authed, task));
     }
     drop(listener);
     lock(&shared.sessions).clear();

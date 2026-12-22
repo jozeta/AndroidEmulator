@@ -530,6 +530,9 @@ impl Redactor<'_> {
             || (self.redacting()
                 && v.is_some_and(|v| !v.is_empty())
                 && (named() || v.is_some_and(also_value)));
+        // A bare name that `also_value` flags (an encoded pair such as
+        // `password%3Dx`) is masked whole.
+        let mask_name = mask_name || (self.redacting() && v.is_none() && also_value(n));
         match ((mask_name, mask_value), v) {
             ((true, _), Some(_)) => format!("{REDACTED}={REDACTED}"),
             ((true, _), None) => REDACTED.to_owned(),
@@ -558,7 +561,15 @@ impl Redactor<'_> {
                 part.to_owned()
             }
         };
-        let mut out = path.split('/').map(mask).collect::<Vec<_>>().join("/");
+        // A path segment that `also_value` flags (`%3Fpin%3D4711`) too.
+        let segment = |part: &str| -> String {
+            if !part.is_empty() && also_value(part) {
+                REDACTED.to_owned()
+            } else {
+                mask(part)
+            }
+        };
+        let mut out = path.split('/').map(segment).collect::<Vec<_>>().join("/");
         if let Some(q) = query {
             out.push('?');
             let pairs: Vec<String> = q

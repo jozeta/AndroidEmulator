@@ -396,3 +396,33 @@ async fn commands_run_in_arrival_order() {
     }
     assert_eq!(seen, [true, false, true, false]);
 }
+
+/// Final review item 10: quit stops the listener before any other step
+/// (here the workbench step, held).
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_stops_the_listener_before_the_other_steps() {
+    let (_dir, paths) = setup();
+    let (core, rx) = crate::test_core(paths.clone());
+    apply(&core, McpCommand::On).await;
+    let (on, port, error) = last_state(&rx);
+    assert!(on, "{error:?}");
+    assert!(!port_is_free(port));
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crate::workbench::QUIT_GATES
+        .lock()
+        .unwrap()
+        .push((paths.root.clone(), gate.clone()));
+    let c = core.clone();
+    let quitting = tokio::spawn(async move { crate::shutdown(&c).await });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !port_is_free(port) {
+        assert!(
+            std::time::Instant::now() < end,
+            "still listening while quit waits on the workbench"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!quitting.is_finished(), "the workbench step is held");
+    gate.add_permits(1);
+    quitting.await.unwrap();
+}

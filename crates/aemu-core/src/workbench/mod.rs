@@ -1821,8 +1821,25 @@ pub(crate) fn set_app_origin(
 /// `QUIT_WAIT`; the folders of any still running after that are removed
 /// here (the start-up sweep stays the backstop).
 pub(crate) async fn quit(core: &SharedCore) {
+    #[cfg(test)]
+    {
+        let gate = QUIT_GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(root, _)| *root == core.paths.root)
+            .map(|(_, g)| Arc::clone(g));
+        if let Some(g) = gate {
+            let _ = g.acquire().await;
+        }
+    }
     quit_with(core, QUIT_WAIT).await;
 }
+
+/// Tests: a gate [`quit`] waits on first, per data folder.
+#[cfg(test)]
+pub(crate) static QUIT_GATES: Mutex<Vec<(PathBuf, Arc<tokio::sync::Semaphore>)>> =
+    Mutex::new(Vec::new());
 
 /// [`quit`] with its own wait.
 pub(crate) async fn quit_with(core: &SharedCore, wait: Duration) {

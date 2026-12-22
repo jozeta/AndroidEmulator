@@ -2693,8 +2693,9 @@ device, starts a Frida run, edits traffic, writes a file or changes a setting.
   form (`a=b&c=d`), in both cases with the values of fields whose names look secret (such as
   `password`, `token`, `apiKey` or `pin`) masked. A body that can't be read that way and could name a
   secret is shown only as its size; binary bodies as "binary, N bytes". Each side is cut at 64 KiB.
-- **URLs and headers:** values of query parameters and headers whose names look secret are masked,
-  as are user names and passwords in URLs.
+- **URLs and headers:** values of query parameters and headers whose names look secret (such as
+  `X-Api-Key` or `X-Session`) are masked, as are user names and passwords in URLs, a header value
+  that names a secret field, and URL parts that hide one when decoded (`%3Fpin%3D…`).
 - **Private keys** (PEM blocks) are never shown, also not inside Strings hits or log lines.
 
 Masking goes by names and patterns, so an assistant may still see a secret that has an ordinary

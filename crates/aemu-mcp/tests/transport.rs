@@ -787,3 +787,81 @@ async fn stop_answers_in_flight_calls_with_an_error() {
     // The port is free again.
     std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 }
+
+/// Sends `head` (and keeps the connection open, as a client that wants
+/// keep-alive does); the answer and whether the server closed it.
+async fn raw_keep_alive(port: u16, head: &str) -> (Resp, bool) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut out))
+        .await
+        .is_ok();
+    (parse_response(&out), closed)
+}
+
+#[tokio::test]
+async fn unauthorized_closes_connection() {
+    let s = server().await;
+    let port = s.port;
+    // No token: 401, and the connection is closed (a tokenless process
+    // can't hold a connection slot).
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{{}}"
+    );
+    let (r, closed) = raw_keep_alive(port, &head).await;
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.header("connection"), Some("close"));
+    assert!(closed, "the server closed the connection");
+    // A refused Origin (403) closes too.
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nOrigin: http://evil.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{{}}",
+        s.token
+    );
+    let (r, closed) = raw_keep_alive(port, &head).await;
+    assert_eq!(r.status(), 403);
+    assert!(closed);
+}
+
+#[tokio::test]
+async fn wrong_content_type_is_415() {
+    let s = server().await;
+    let r = s
+        .send(post(TOOLS_LIST).header("Content-Type", "text/plain"))
+        .await;
+    assert_eq!(r.status(), 415);
+}
+
+#[tokio::test]
+async fn a_body_that_never_comes_is_408() {
+    let s = server().await;
+    let port = s.port;
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMCP-Session-Id: {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
+        s.token, s.session
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut out = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut out))
+        .await
+        .expect("answered within the body limit")
+        .unwrap();
+    assert_eq!(parse_response(&out[..n]).status(), 408);
+}
+
+#[tokio::test]
+async fn idle_unauthenticated_connections_never_lock_out_the_client() {
+    let s = server().await;
+    // Every connection slot held by connections that never sent a token.
+    let mut idle = Vec::new();
+    for _ in 0..40 {
+        idle.push(TcpStream::connect(("127.0.0.1", s.port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The client with the token still gets through.
+    let start = std::time::Instant::now();
+    assert_eq!(s.rpc("ping").await["result"], json!({}));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    drop(idle);
+}

@@ -202,8 +202,15 @@ pub(crate) fn tools_list(handler: &dyn McpHandler) -> Value {
 fn call_result(r: ToolResult) -> Value {
     let mut out = Map::new();
     out.insert("content".into(), json!([{"type": "text", "text": r.text}]));
-    if let Some(s) = r.structured {
-        out.insert("structuredContent".into(), s);
+    // MCP's structuredContent is an object: anything else is wrapped.
+    match r.structured {
+        Some(s @ Value::Object(_)) => {
+            out.insert("structuredContent".into(), s);
+        }
+        Some(other) => {
+            out.insert("structuredContent".into(), json!({ "value": other }));
+        }
+        None => {}
     }
     if r.truncated {
         out.insert("truncated".into(), Value::Bool(true));
@@ -287,6 +294,22 @@ mod tests {
     use crate::limits::CALL_LIMIT;
     use crate::{BoxFuture, ToolDef};
     use tokio::time::Instant;
+
+    #[test]
+    fn structured_content_is_always_an_object() {
+        let r = |s: Value| ToolResult {
+            structured: Some(s),
+            text: String::new(),
+            truncated: false,
+            is_error: false,
+        };
+        let out = call_result(r(json!([1, 2])));
+        assert_eq!(out["structuredContent"], json!({"value": [1, 2]}));
+        let out = call_result(r(json!("text")));
+        assert_eq!(out["structuredContent"], json!({"value": "text"}));
+        let out = call_result(r(json!({"a": 1})));
+        assert_eq!(out["structuredContent"], json!({"a": 1}));
+    }
 
     struct Tools;
 

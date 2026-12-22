@@ -69,6 +69,10 @@ const FINDING_SAMPLES: usize = 5;
 /// How much past [`MAX_BODY_TEXT`] a body is read, so a secret the cut
 /// splits is still seen whole by the redaction before the cut.
 const BODY_REACH: usize = 4 * 1024;
+/// The most tool reads running at once on blocking threads.
+const MAX_BLOCKING_CALLS: usize = 4;
+/// The answer when every blocking read slot is taken.
+const BUSY: &str = "The app is busy with other AI requests. Try again in a moment.";
 
 /// What the answer is when a lookup fails: the message to show.
 pub type QueryError = String;
@@ -444,6 +448,10 @@ fn tool_defs() -> Vec<ToolDef> {
 #[derive(Clone)]
 pub struct CoreMcp {
     query: Arc<dyn McpQuery>,
+    /// One permit per blocking read ([`MAX_BLOCKING_CALLS`]), held until
+    /// the read ends (also when its call already timed out), so AI calls
+    /// never fill the blocking pool the app shares.
+    blocking: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for CoreMcp {
@@ -455,7 +463,10 @@ impl fmt::Debug for CoreMcp {
 impl CoreMcp {
     /// The tools over `query`.
     pub fn new(query: Arc<dyn McpQuery>) -> CoreMcp {
-        CoreMcp { query }
+        CoreMcp {
+            query,
+            blocking: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_CALLS)),
+        }
     }
 }
 
@@ -466,6 +477,7 @@ impl McpHandler for CoreMcp {
 
     fn call(&self, name: &str, args: Value) -> BoxFuture<'static, ToolResult> {
         let query = Arc::clone(&self.query);
+        let blocking = Arc::clone(&self.blocking);
         let name = name.to_owned();
         Box::pin(async move {
             let args = match args {
@@ -475,7 +487,14 @@ impl McpHandler for CoreMcp {
             if name == "list_apps" {
                 return list_apps(query, args).await;
             }
-            let answered = tokio::task::spawn_blocking(move || answer(&*query, &name, &args)).await;
+            let Ok(permit) = Arc::clone(&blocking).try_acquire_owned() else {
+                return failure(BUSY);
+            };
+            let answered = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                answer(&*query, &name, &args)
+            })
+            .await;
             answered.unwrap_or_else(|_| failure("The tool failed."))
         })
     }
@@ -681,9 +700,25 @@ fn page_from(
     limit: usize,
     reversed: bool,
 ) -> ToolResult {
-    let items: Vec<Value> = items.into_iter().take(limit).map(clean_value).collect();
+    let mut items: Vec<Value> = items.into_iter().take(limit).map(clean_value).collect();
     let want = items.len();
     head.insert("total".into(), json!(total));
+    // An item too large for any answer alone is replaced by its size, so
+    // the page still moves on (a client never loops on one offset).
+    let mut omitted = false;
+    if let Some(first) = items.first_mut() {
+        let mut one = head.clone();
+        one.insert(key.into(), Value::Array(vec![first.clone()]));
+        one.insert("returned".into(), json!(1));
+        one.insert("truncated".into(), Value::Bool(true));
+        one.insert("next_offset".into(), json!(start + 1));
+        let v = Value::Object(one);
+        let text = serde_json::to_string(&v).unwrap_or_default();
+        if weight(&v, &text) > MAX_RESPONSE {
+            *first = json!({"omitted": "over 256 KiB", "bytes": json_len(first)});
+            omitted = true;
+        }
+    }
     let build = |k: usize, cut: bool| {
         let mut m = head.clone();
         let mut shown: Vec<Value> = items.iter().take(k).cloned().collect();
@@ -716,7 +751,7 @@ fn page_from(
         }
         k = lo;
     }
-    let cut = k < want;
+    let cut = k < want || omitted;
     finish(build(k, cut), cut)
 }
 
@@ -1161,6 +1196,12 @@ fn flagged(text: &str) -> bool {
     crate::secrets::has_secret(text)
 }
 
+/// Whether a secret rule flags any part of `text`, past the bounded
+/// scan's first 4 KiB too.
+fn flagged_whole(text: &str) -> bool {
+    !crate::secrets::redaction_ranges(text).is_empty()
+}
+
 /// A flow's summary as an answer shows it: the path as the redacted URL
 /// shows it (token query values, flagged segments), the host without
 /// user info, every other text cleaned and redacted. Filters match this,
@@ -1245,12 +1286,21 @@ fn traffic_flows(q: &dyn McpQuery, args: &Args) -> Result<ToolResult, QueryError
     Ok(page(head, "flows", items, offset, size))
 }
 
-/// A head's lines as text: credential headers and flagged values masked,
-/// and a URL in a value (`Location`, `Referer`) masked as the redacted URL.
+/// A head's lines as text: credential headers, headers with a secret name
+/// ([`secret_field`]: `X-Api-Key`, `X-Session`) and flagged values masked;
+/// a value that isn't a URL is masked whole when it holds a secret name
+/// ([`holds_a_secret_name`]); a URL in a value (`Location`, `Referer`) is
+/// masked as the redacted URL.
 fn head_text(first: &str, headers: &[Header]) -> String {
     let mut out = String::from(first);
     for h in headers {
-        let value = crate::redacted_header_value(h, &flagged, &secret_field, &holds_a_secret_name);
+        let raw = String::from_utf8_lossy(&h.value);
+        let url = raw.contains("://") || raw.trim_start().starts_with("//");
+        let value = if secret_field(&h.name) || (!url && holds_a_secret_name(&raw)) {
+            crate::REDACTED.to_owned()
+        } else {
+            crate::redacted_header_value(h, &flagged, &secret_field, &holds_a_secret_name)
+        };
         out.push('\n');
         out.push_str(&h.name);
         out.push_str(": ");
@@ -1613,7 +1663,11 @@ fn form_shaped(text: &str) -> bool {
 fn form_hides_a_secret(text: &str) -> bool {
     let mut found = false;
     for pair in text.split('&') {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some((name, value)) = pair.split_once('=') else {
+            // A bare name may be an encoded pair (`password%3Dx`).
+            found |= holds_a_secret_name(pair);
+            continue;
+        };
         if secret_field(&percent_decoded(name)) {
             continue;
         }
@@ -1818,7 +1872,7 @@ fn body_text(b: &BodyBytes, content_type: &str, has_credentials: bool) -> (Strin
     // A top-level string is judged decoded too (`\u` escapes hide a name
     // or a token from the checks on the raw text, fix round 5).
     let decoded_secret = matches!(&parsed, Some(Value::String(s))
-        if scalar && (holds_a_secret_name(s) || flagged(s)));
+        if scalar && (holds_a_secret_name(s) || flagged_whole(s)));
     let masked = if let Some(mut v) = parsed.filter(|_| !scalar) {
         mask_json(&mut v, 0);
         serde_json::to_string(&v).unwrap_or_default()
@@ -2634,6 +2688,8 @@ mod tests {
         xrefs: Vec<XrefUseRow>,
         strings: Vec<StringHit>,
         asked: Mutex<Vec<String>>,
+        /// How long each device listing takes.
+        slow: Option<std::time::Duration>,
     }
 
     impl Fake {
@@ -2644,6 +2700,9 @@ mod tests {
 
     impl McpQuery for Fake {
         fn devices(&self) -> Vec<DeviceRow> {
+            if let Some(d) = self.slow {
+                std::thread::sleep(d);
+            }
             self.devices.clone()
         }
         fn apps(
@@ -2900,6 +2959,7 @@ mod tests {
                 })
                 .collect(),
             asked: Mutex::new(Vec::new()),
+            slow: None,
         }
     }
 
@@ -4299,5 +4359,106 @@ mod tests {
         assert!(reader.workbench_method(1, "La;->b()V", false).is_err());
         let (mcp, _) = tools_of(full());
         assert_eq!(format!("{mcp:?}"), "CoreMcp");
+    }
+
+    // ---- final review ----
+
+    #[test]
+    fn x_api_key_and_x_session_headers_are_masked() {
+        let h = |name: &str, value: &str| Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        };
+        let head = head_text(
+            "GET /",
+            &[
+                h("X-Api-Key", "3f9a77c1"),
+                h("X-Session", "abcd5150"),
+                h("X-Note", "user=bob; password=pw77q"),
+                h("Accept", "text/html"),
+            ],
+        );
+        for v in ["3f9a77c1", "abcd5150", "pw77q"] {
+            assert!(!head.contains(v), "{v}: {head}");
+        }
+        assert!(head.contains("X-Api-Key: [redacted]"), "{head}");
+        assert!(head.contains("Accept: text/html"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn bare_encoded_pairs_and_path_segments_are_masked() {
+        let shown = shown_summary(&summary(
+            323,
+            "dev1",
+            "api.example.com",
+            "/r/%3Fpin%3D4711/x?password%3Dpw7q&q=keep",
+            FlowState::Complete,
+        ));
+        assert!(
+            !shown.path.contains("4711") && !shown.path.contains("pw7q"),
+            "{}",
+            shown.path
+        );
+        assert!(
+            shown.path.contains("q=keep") && shown.path.starts_with("/r/"),
+            "{}",
+            shown.path
+        );
+        // A bare pair in a form: the form is only its size.
+        let form = "u=bob&password%3Dpw7q";
+        let text = flow_text(login_flow("application/x-www-form-urlencoded", form, false)).await;
+        assert!(!text.contains("pw7q"), "{text}");
+        assert!(text.contains(&format!("{} bytes", form.len())), "{text}");
+    }
+
+    #[tokio::test]
+    async fn top_level_string_secret_past_4k_is_size_only() {
+        // The token's first letter escaped: only the decoded string shows
+        // it, past the bounded scan's 4 KiB.
+        let tail = token();
+        let tail = tail.get(1..).unwrap();
+        let body = format!("\"{}\\u0067{tail}\"", "a".repeat(5000));
+        let text = flow_text(login_flow("application/json", &body, false)).await;
+        assert!(!text.contains(tail), "the token leaked");
+        assert!(text.contains(&format!("{} bytes", body.len())), "{text}");
+    }
+
+    #[test]
+    fn oversized_first_item_advances_next_offset() {
+        let big = json!("a".repeat(MAX_RESPONSE + 10));
+        let r = page(Map::new(), "items", vec![big.clone(), big], 0, 10);
+        let s = structured(&r);
+        assert_eq!(s["returned"], json!(1), "{s:?}");
+        assert_eq!(s["next_offset"], json!(1), "{s:?}");
+        let first = &s["items"][0];
+        assert_eq!(first["omitted"], json!("over 256 KiB"), "{first}");
+        assert!(first["bytes"].as_u64().unwrap() > MAX_RESPONSE as u64);
+        assert!(r.truncated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn blocking_reads_are_capped_and_answer_busy() {
+        let (mcp, _) = tools_of(Fake {
+            slow: Some(std::time::Duration::from_millis(1500)),
+            ..full()
+        });
+        let calls: Vec<_> = (0..MAX_BLOCKING_CALLS)
+            .map(|_| {
+                let m = mcp.clone();
+                tokio::spawn(async move { m.call("list_devices", json!({})).await })
+            })
+            .collect();
+        // Let the first ones take every slot.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let start = std::time::Instant::now();
+        let busy = mcp.call("list_devices", json!({})).await;
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        assert!(busy.is_error, "{}", busy.text);
+        assert!(busy.text.contains("busy"), "{}", busy.text);
+        for c in calls {
+            assert!(!c.await.unwrap().is_error);
+        }
+        // Free again.
+        assert!(!mcp.call("list_devices", json!({})).await.is_error);
     }
 }
