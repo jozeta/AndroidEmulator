@@ -21,6 +21,8 @@ test-writers = []
 [dev-dependencies]
 # Only the ignored test that regenerates `permtable.rs` reads XML with it.
 quick-xml = { workspace = true }
+# Test certificates for the APK signer (already a dependency of aemu-certs).
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 # Test APKs are built with `zip::ZipWriter`; reading never uses `zip`.
 zip = { workspace = true }

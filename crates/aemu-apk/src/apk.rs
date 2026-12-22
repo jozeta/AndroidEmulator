@@ -36,23 +36,23 @@ const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_SIG: [u8; 4] = 0x0706_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_LEN: usize = 20;
 const MAX_COMMENT: usize = 0xFFFF;
-const ZIP64: &str = "Zip64 APKs aren't supported";
+pub(crate) const ZIP64: &str = "Zip64 APKs aren't supported";
 /// Largest central directory read. Real APKs need a few MiB.
 const MAX_CD_BYTES: u64 = 16 << 20;
-const CD_SIG: u32 = 0x0201_4b50;
-const CD_HEADER: usize = 46;
-const LOCAL_SIG: u32 = 0x0403_4b50;
-const LOCAL_HEADER: usize = 30;
+pub(crate) const CD_SIG: u32 = 0x0201_4b50;
+pub(crate) const CD_HEADER: usize = 46;
+pub(crate) const LOCAL_SIG: u32 = 0x0403_4b50;
+pub(crate) const LOCAL_HEADER: usize = 30;
 const FLAG_ENCRYPTED: u16 = 0x0001;
-const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
-const METHOD_STORED: u16 = 0;
+pub(crate) const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+pub(crate) const METHOD_STORED: u16 = 0;
 
-const SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
+pub(crate) const SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
 /// The signing block's footer: its size (`u64`) and the magic.
-const SIG_FOOTER_LEN: u64 = 24;
+pub(crate) const SIG_FOOTER_LEN: u64 = 24;
 /// Most bytes of a signing block's pairs read; real blocks are a few KiB to
 /// a few MiB. Pairs past this are not seen.
-const MAX_SIG_PAIR_BYTES: u64 = 16 << 20;
+pub(crate) const MAX_SIG_PAIR_BYTES: u64 = 16 << 20;
 const V2_ID: u32 = 0x7109_871a;
 const V3_ID: u32 = 0xf053_68c0;
 const V31_ID: u32 = 0x1b93_ad61;
@@ -128,6 +128,40 @@ struct Record {
     compressed: u64,
     size: u64,
     local: u64,
+    /// Where the record itself starts in the file, and its whole length
+    /// (header, name, extra field and comment).
+    cd_at: u64,
+    cd_len: usize,
+}
+
+/// Where the four parts of an APK lie, as the APK Signature Scheme pages
+/// name them: entries `[0, section1_end)`, the signing block (when there is
+/// a valid one) `[section1_end, cd_offset)`, the central directory
+/// `[cd_offset, eocd_offset)` and the end record `[eocd_offset, size)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ZipLayout {
+    pub(crate) section1_end: u64,
+    pub(crate) cd_offset: u64,
+    pub(crate) eocd_offset: u64,
+    pub(crate) size: u64,
+}
+
+/// One entry's raw zip parts, for copying it unchanged ([`Apk::raw_entry`]).
+#[derive(Debug, Clone)]
+pub(crate) struct RawEntry {
+    pub(crate) flags: u16,
+    pub(crate) method: u16,
+    pub(crate) compressed: u64,
+    /// The 30 fixed bytes of the local header.
+    pub(crate) header: [u8; LOCAL_HEADER],
+    /// The local header's name, as the directory's.
+    pub(crate) name: Vec<u8>,
+    /// The local header's extra field.
+    pub(crate) extra: Vec<u8>,
+    /// Where the entry's data starts.
+    pub(crate) data: u64,
+    /// The central directory record, whole.
+    pub(crate) cd_record: Vec<u8>,
 }
 
 /// An open APK. Keeps the file open, so later reads see the same file.
@@ -135,6 +169,9 @@ pub struct Apk {
     file: File,
     size: u64,
     cd_offset: u64,
+    eocd_offset: u64,
+    /// Where a valid signing block starts (`cd_offset` when there is none).
+    section1_end: u64,
     entries: Vec<ApkEntry>,
     records: Vec<Record>,
     /// Raw name -> index.
@@ -158,7 +195,7 @@ fn io(e: std::io::Error) -> ApkError {
     ApkError::Io(e.to_string())
 }
 
-fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> Result<(), ApkError> {
+pub(crate) fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> Result<(), ApkError> {
     file.seek(SeekFrom::Start(offset)).map_err(io)?;
     file.read_exact(buf).map_err(io)
 }
@@ -184,7 +221,7 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
         return Err(ApkError::TooLarge("APK"));
     }
     let eocd = read_eocd(&file, size)?;
-    let (v2, v3, v31) = signing_block(&file, eocd.cd_offset);
+    let ((v2, v3, v31), section1_end) = signing_block(&file, eocd.cd_offset);
     let mut cd = vec![0u8; usize::try_from(eocd.cd_size).unwrap_or(0)];
     read_at(&file, eocd.cd_offset, &mut cd)?;
     let (entries, records, names) = read_directory(&cd, eocd.cd_offset, eocd.entries)?;
@@ -199,6 +236,8 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
         file,
         size,
         cd_offset: eocd.cd_offset,
+        eocd_offset: eocd.cd_offset + eocd.cd_size,
+        section1_end,
         entries,
         records,
         names,
@@ -275,6 +314,8 @@ fn read_directory(cd: &[u8], cd_offset: u64, count: usize) -> Result<Directory, 
             compressed: u64::from(compressed),
             size: u64::from(size),
             local: u64::from(local),
+            cd_at: cd_offset + pos as u64,
+            cd_len: h.pos() - pos,
         });
         pos = h.pos();
     }
@@ -479,6 +520,59 @@ impl Apk {
     pub fn signing(&self) -> SigningSchemes {
         self.signing
     }
+
+    /// The open file, for reads at offsets from [`Apk::layout`].
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn layout(&self) -> ZipLayout {
+        ZipLayout {
+            section1_end: self.section1_end,
+            cd_offset: self.cd_offset,
+            eocd_offset: self.eocd_offset,
+            size: self.size,
+        }
+    }
+
+    /// Entry `index`'s raw parts: its local header (whose name must be the
+    /// directory's), local extra field, data offset and directory record.
+    /// The data must end before the signing block (or the central directory
+    /// when there is none).
+    pub(crate) fn raw_entry(&self, index: usize) -> Result<RawEntry, ApkError> {
+        let (rec, data) = self.locate(index)?;
+        let bad = |part| ApkError::Malformed {
+            part,
+            offset: rec.local,
+        };
+        let mut header = [0u8; LOCAL_HEADER];
+        read_at(&self.file, rec.local, &mut header).map_err(|_| bad("zip local header"))?;
+        let mut h = Reader::new(&header, "zip local header").at(26)?;
+        let name_len = usize::from(h.u16()?);
+        let extra_len = usize::from(h.u16()?);
+        let mut name_extra = vec![0u8; name_len + extra_len];
+        read_at(&self.file, rec.local + LOCAL_HEADER as u64, &mut name_extra)
+            .map_err(|_| bad("zip local header"))?;
+        let extra = name_extra.split_off(name_len);
+        if data.saturating_add(rec.compressed) > self.section1_end {
+            return Err(bad("zip entry (data past the entries)"));
+        }
+        let mut cd_record = vec![0u8; rec.cd_len];
+        read_at(&self.file, rec.cd_at, &mut cd_record).map_err(|_| bad("zip directory"))?;
+        if cd_record.get(..4) != Some(CD_SIG.to_le_bytes().as_slice()) {
+            return Err(bad(CHANGED));
+        }
+        Ok(RawEntry {
+            flags: rec.flags,
+            method: rec.method,
+            compressed: rec.compressed,
+            header,
+            name: name_extra,
+            extra,
+            data,
+            cd_record,
+        })
+    }
 }
 
 /// `TooLarge` and `MissingEntry` carry a static part name: the well-known
@@ -581,21 +675,43 @@ fn read_eocd(file: &File, size: u64) -> Result<Eocd, ApkError> {
 }
 
 /// The (v2, v3, v3.1) ids in the APK Signing Block that ends where the
-/// central directory starts. Like the framework's
-/// `findApkSignatureSchemeBlock`, pairs are walked in order and a scheme
-/// counts when its id comes before the first damaged pair. A block whose
-/// sizes disagree or reach outside the file shows nothing.
-fn signing_block(file: &File, cd_offset: u64) -> (bool, bool, bool) {
+/// central directory starts, and where that block starts (`cd_offset` when
+/// there is none). Like the framework's `findApkSignatureSchemeBlock`, pairs
+/// are walked in order and a scheme counts when its id comes before the
+/// first damaged pair. A block whose sizes disagree or reach outside the
+/// file shows nothing.
+fn signing_block(file: &File, cd_offset: u64) -> ((bool, bool, bool), u64) {
     let mut found = (false, false, false);
-    let Some((start, pairs_len)) = block_bounds(file, cd_offset) else {
-        return found;
+    let Some((start, pairs)) = block_pairs(file, cd_offset) else {
+        return (found, cd_offset);
     };
-    let len = usize::try_from(pairs_len.min(MAX_SIG_PAIR_BYTES)).unwrap_or(0);
-    let mut pairs = vec![0u8; len];
-    if read_at(file, start + 8, &mut pairs).is_err() {
-        return found;
+    for (id, _) in walk_pairs(&pairs) {
+        match id {
+            V2_ID => found.0 = true,
+            V3_ID => found.1 = true,
+            V31_ID => found.2 = true,
+            _ => {}
+        }
     }
-    let mut r = Reader::new(&pairs, "signing block");
+    (found, start)
+}
+
+/// The signing block that ends at `cd_offset`: where it starts and its pair
+/// bytes (at most `MAX_SIG_PAIR_BYTES` of them; pairs past that are not
+/// seen), when its footer, magic and both sizes agree.
+pub(crate) fn block_pairs(file: &File, cd_offset: u64) -> Option<(u64, Vec<u8>)> {
+    let (start, pairs_len) = block_bounds(file, cd_offset)?;
+    let len = usize::try_from(pairs_len.min(MAX_SIG_PAIR_BYTES)).ok()?;
+    let mut pairs = vec![0u8; len];
+    read_at(file, start + 8, &mut pairs).ok()?;
+    Some((start, pairs))
+}
+
+/// A signing block's (id, value) pairs in order, up to the first damaged
+/// pair.
+pub(crate) fn walk_pairs(pairs: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut out = Vec::new();
+    let mut r = Reader::new(pairs, "signing block");
     while r.remaining() > 0 {
         let Some(pair_len) = r
             .slice(8)
@@ -609,17 +725,12 @@ fn signing_block(file: &File, cd_offset: u64) -> (bool, bool, bool) {
             break;
         }
         let Ok(id) = r.u32() else { break };
-        match id {
-            V2_ID => found.0 = true,
-            V3_ID => found.1 = true,
-            V31_ID => found.2 = true,
-            _ => {}
-        }
-        if r.slice(pair_len as usize - 4).is_err() {
+        let Ok(value) = r.slice(pair_len as usize - 4) else {
             break;
-        }
+        };
+        out.push((id, value));
     }
-    found
+    out
 }
 
 /// Where the signing block before `cd_offset` starts and how many bytes of

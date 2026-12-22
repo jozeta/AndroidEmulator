@@ -164,6 +164,7 @@ dependencies = [
  "flate2",
  "iced-x86",
  "quick-xml 0.42.0",
+ "rcgen",
  "tempfile",
  "thiserror 2.0.21",
  "yaxpeax-arch",

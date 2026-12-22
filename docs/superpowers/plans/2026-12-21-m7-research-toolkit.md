@@ -2485,6 +2485,7 @@ block = u64 size ‖ pairs (u64 len ‖ u32 id ‖ value) ‖ u64 size ‖ "APK 
 ```
 
 - [ ] **Step 1 (probe):** Read source.android.com's "APK Signature Scheme v2" and "APK Signature Scheme v3" pages. Confirm every constant and layout line above. Record the date and any correction under this task, and cite both pages in `sign/mod.rs`.
+  - **Probe result (2026-12-22):** confirmed against <https://source.android.com/docs/security/features/apksigning/v2> and <https://source.android.com/docs/security/features/apksigning/v3>: the block layout and magic, ids `0x7109871a` and `0xf05368c0`, algorithm `0x0103`, the four sections, 1 MiB chunks per section (a chunk never spans two), the `0xa5` and `0x5a` prefixes with `u32le` lengths, the EOCD offset read as the signing block's offset, the v2 and v3 signer and signed-data layouts, and v3's minSDK/maxSDK duplicated in the signer. One correction: neither page names `0xbeeff00d`; the stripping-protection attribute (value 3) comes from AOSP apksig (Apache-2.0), `V2SchemeSigner.generateAdditionalAttributes`, cited in `sign/mod.rs`. apksig also appends an empty length-prefixed field after v2's attributes; Android's verifier ignores trailing bytes there, so we follow the brief's layout without it. The output was cross-checked outside our code: a hashlib-only script recomputed the content digest (matching `FROZEN_TOP_DIGEST` and both embedded digests), and `openssl dgst -sha256 -verify` accepted both RSA signatures against the embedded public key.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust

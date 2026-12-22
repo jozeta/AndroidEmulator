@@ -29,6 +29,7 @@ mod permissions;
 mod permtable;
 mod report;
 mod resolve;
+mod sign;
 mod smali;
 mod strings;
 #[cfg(any(test, feature = "test-writers"))]
@@ -37,6 +38,7 @@ pub mod testelf;
 #[cfg(any(test, feature = "test-writers"))]
 #[doc(hidden)]
 pub mod testxml;
+mod zipwrite;
 
 pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_facts};
 pub use arsc::{MAX_BAG_ITEMS, MAX_RES_STRINGS, ResString, ResourceTable, parse_arsc};
@@ -121,12 +123,21 @@ pub use report::{
     NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE, NOTE_READS_OPEN, NOTE_SPLIT_RESOURCES,
     NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, NOTE_WRITES_OPEN, Note, NoteLevel, analyze_apks,
 };
+pub use sign::{
+    CHUNK, MAX_LIST_ITEMS, MAX_SIGNERS, SIG_RSA_PKCS1_SHA256, STRIPPING_PROTECTION,
+    STRIPPING_PROTECTION_V3, SignError, V2_BLOCK_ID, V3_BLOCK_ID, V3_MAX_SDK, V3_MIN_SDK, Verified,
+    VerifyError, sign_apk, verify_apk,
+};
 pub use smali::{
     CallSiteAst, ClassAst, CodeIr, CodeItemAst, CodeLine, FieldAst, FieldKey, HandleMember,
     HandlerIr, IdResolver, InsnAst, MAX_ASM_REGISTERS, MAX_ASM_UNITS, MAX_CLASS_ITEMS,
     MAX_CLASS_METHODS, MAX_ERRORS, MAX_LABELS, MAX_SMALI_LINE, MAX_SMALI_TEXT, MAX_STRING_LITERAL,
     MethodAst, MethodHandleAst, MethodKey, ProtoKey, RefAst, Reg, RegCount, RegsAst, SmaliError,
     TryIr, ValueAst, encode_method, parse_class,
+};
+pub use zipwrite::{
+    ALIGN_NATIVE, ALIGN_STORED, ALIGNMENT_EXTRA_ID, MAX_REPACK_BYTES, MAX_REPACK_ENTRIES,
+    RepackSummary, ZipWriteError, repack,
 };
 
 /// Most strings one string pool may hold.
