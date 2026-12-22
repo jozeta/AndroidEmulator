@@ -97,6 +97,10 @@ pub struct ImportReport {
     pub certificate_dropped: bool,
     /// Made from a traffic recording, not a bundle.
     pub from_session: bool,
+    /// The bundle's `assessment.json` (the suppressions) failed its checks,
+    /// was over its cap or newer, and was left out whole (also counted in
+    /// `skipped_entries`).
+    pub assessment_dropped: bool,
 }
 
 /// Imports `src` by its extension (any case): a bundle (`.aemuworkspace`)
@@ -563,6 +567,7 @@ fn import_bundle_with(
     // cap or is newer is left out whole and counted as skipped; the rest of
     // the workspace is imported.
     let mut assessment = None;
+    let mut assessment_dropped = false;
     if let Some(index) = found.assessment {
         let (bytes, over) = read_index(
             &mut archive,
@@ -579,7 +584,10 @@ fn import_bundle_with(
         };
         match read {
             Some((a, json)) => assessment = (!a.suppressions.is_empty()).then_some(json),
-            None => found.skipped += 1,
+            None => {
+                found.skipped += 1;
+                assessment_dropped = true;
+            }
         }
     }
 
@@ -675,6 +683,7 @@ fn import_bundle_with(
         notes_cut,
         certificate_dropped,
         from_session: false,
+        assessment_dropped,
     })
 }
 
@@ -818,6 +827,7 @@ fn import_session_with(
         notes_cut: false,
         certificate_dropped: false,
         from_session: true,
+        assessment_dropped: false,
     })
 }
 
@@ -1365,11 +1375,14 @@ mod tests {
             match Assessment::from_json(&bytes) {
                 Ok(want) => {
                     assert_eq!(r.skipped_entries, 0);
+                    assert!(!r.assessment_dropped);
                     assert_eq!(f.store.suppressions(&id).unwrap(), want.suppressions);
                 }
                 Err(_) => {
                     dropped += 1;
+                    // Counted as skipped, and said as itself (T22).
                     assert_eq!(r.skipped_entries, 1);
+                    assert!(r.assessment_dropped);
                     assert!(f.store.suppressions(&id).unwrap().is_empty());
                     assert!(!f.store.dir_of(&id).join(ASSESSMENT_FILE).exists());
                 }

@@ -12,15 +12,23 @@
 //! Package names, hosts and errors are device and network text: drawn
 //! plain, cut, and truncated to the card's width with the full (plain,
 //! capped) text on hover.
+//!
+//! M7 F10: a card shows its likely reason's MASVS category and MASTG tests,
+//! and each host of a known app offers "Not an issue…" once its reason is
+//! known (the key is app, host and reason); a suppressed host is left out
+//! (a card with none left goes) unless "Show suppressed" is on.
 
+use super::assessment::{
+    SuppressAction, SuppressCtx, suppress_control, suppress_header, tag_label,
+};
 use super::traces::plain;
 use super::traffic_filters as filt;
 use crate::widgets::{self, muted};
 use aemu_core::{
     CertStatus, Command, DeviceKind, FlowSummary, FridaCommand, FridaRunState, FridaView,
-    MAX_GROUP_FLOWS, MAX_RUNS_PER_DEVICE, OffsetDateTime, ReasonFacts, RejectGroup, RejectReason,
-    RunId, RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason,
-    unpin_outcome, unpin_run,
+    MAX_GROUP_FLOWS, MAX_RUNS_PER_DEVICE, MasvsSource, OffsetDateTime, ReasonFacts, RejectGroup,
+    RejectReason, ReportItem, RunId, RunView, SuppressKey, ToolCommand, UnpinOutcome, UserError,
+    group_rejections, likely_reason, masvs_for, unpin_outcome, unpin_run,
 };
 use egui::{Align, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -248,6 +256,10 @@ pub struct TlsRejectView {
     /// [`aemu_core::OUTCOME_GRACE`]): the view is drawn again until it
     /// freezes.
     settling: bool,
+    /// The workspace's suppressions (set by the window each pass).
+    pub suppress: SuppressCtx,
+    /// What the view's "Not an issue…" controls asked for.
+    actions: Vec<SuppressAction>,
 }
 
 impl Default for TlsRejectView {
@@ -267,6 +279,8 @@ impl Default for TlsRejectView {
             frida: None,
             clock: None,
             settling: false,
+            suppress: SuppressCtx::default(),
+            actions: Vec::new(),
         }
     }
 }
@@ -425,6 +439,44 @@ impl TlsRejectView {
     }
 
     /// The reason for `host` of group `g`.
+    /// What the "Not an issue…" controls asked for since last taken.
+    pub fn take_actions(&mut self) -> Vec<SuppressAction> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// The suppression key of `host` in `g`: a known app's, once the
+    /// host's reason is known.
+    fn key_of(&self, cx: &TlsContext<'_>, g: &RejectGroup, host: &str) -> Option<SuppressKey> {
+        let package = g.package.as_deref()?;
+        match self.reason(cx, g, host) {
+            ReasonLine::Reason(r) => Some(SuppressKey::reject(package, host, &r)),
+            ReasonLine::Checking => None,
+        }
+    }
+
+    /// Whether `host` of `g` is hidden as Not an issue.
+    fn host_hidden(&self, cx: &TlsContext<'_>, g: &RejectGroup, host: &str) -> bool {
+        self.key_of(cx, g, host)
+            .is_some_and(|k| self.suppress.hides(&k))
+    }
+
+    /// This device's TLS rejections as report items (M7 F10): one per app
+    /// and host, with the reason the card shows (unknown while checking).
+    pub fn report_items(&self, cx: &TlsContext<'_>) -> Vec<ReportItem> {
+        let mut items = Vec::new();
+        for g in group_rejections(cx.rows, Some(cx.id)) {
+            let package = g.package.as_deref().unwrap_or("unknown");
+            for (host, _) in &g.hosts {
+                let reason = match self.reason(cx, &g, host) {
+                    ReasonLine::Reason(r) => r,
+                    ReasonLine::Checking => RejectReason::Unknown,
+                };
+                items.push(ReportItem::reject(package, host, &reason));
+            }
+        }
+        items
+    }
+
     fn reason(&self, cx: &TlsContext<'_>, g: &RejectGroup, host: &str) -> ReasonLine {
         let base = cx.base_facts(g);
         let without = likely_reason(&base);
@@ -638,6 +690,7 @@ impl TlsRejectView {
         });
         let muted_color = crate::theme::palette_of(ui).muted;
         ui.add(Label::new(RichText::new(ABOUT_LINE).color(muted_color)).wrap());
+        suppress_header(ui, &self.suppress, &mut self.actions);
         ui.add_space(4.0);
         if self.groups.is_empty() {
             ui.add_space(4.0);
@@ -654,6 +707,12 @@ impl TlsRejectView {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for g in &groups {
+                    // Every host marked Not an issue: the card goes.
+                    if !g.hosts.is_empty()
+                        && g.hosts.iter().all(|(h, _)| self.host_hidden(&cx, g, h))
+                    {
+                        continue;
+                    }
                     let mut pass = Pass {
                         out: &mut *out,
                         action: &mut action,
@@ -711,6 +770,7 @@ impl TlsRejectView {
         let key = group_key(g);
         let mut hosts_open = self.open_hosts.contains(&key);
         let mut clicked = Clicked::default();
+        let mut acts = Vec::new();
         widgets::card(ui, |ui| {
             let narrow = ui.available_width() < NARROW;
             let row = ui.spacing().interact_size.y;
@@ -751,8 +811,11 @@ impl TlsRejectView {
                 }
             });
             ui.add_space(4.0);
-            // The likely reason: the card's main line.
+            // The likely reason: the card's main line, and its MASVS tag.
             ui.add(Label::new(RichText::new(main.text()).color(p.text)).wrap());
+            if let ReasonLine::Reason(r) = &main {
+                tag_label(ui, masvs_for(MasvsSource::Reject(r)));
+            }
             if let Some(e) = &error {
                 cut_label(
                     ui,
@@ -760,12 +823,19 @@ impl TlsRejectView {
                 );
             }
             ui.add_space(4.0);
+            // Hosts marked Not an issue are left out (and out of the
+            // counts) unless "Show suppressed" is on.
+            let visible: Vec<&(String, u32)> = g
+                .hosts
+                .iter()
+                .filter(|(h, _)| !self.host_hidden(cx, g, h))
+                .collect();
             let shown = if hosts_open {
-                g.hosts.len()
+                visible.len()
             } else {
-                HOSTS_SHOWN.min(g.hosts.len())
+                HOSTS_SHOWN.min(visible.len())
             };
-            for (host, count) in g.hosts.iter().take(shown) {
+            for (host, count) in visible.iter().take(shown).map(|e| (&e.0, &e.1)) {
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), row - 4.0),
                     Layout::right_to_left(Align::Center),
@@ -787,15 +857,26 @@ impl TlsRejectView {
                         RichText::new(format!("↳ {}", own.text())).color(p.muted),
                     );
                 }
+                if let Some(key) = self.key_of(cx, g, host) {
+                    let what = format!(
+                        "{} · {} · {}",
+                        plain(g.package.as_deref().unwrap_or(""), NAME_CHARS),
+                        plain(host, NAME_CHARS),
+                        own.text()
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        suppress_control(ui, &self.suppress, &key, &what, &mut acts);
+                    });
+                }
             }
-            if g.hosts.len() > HOSTS_SHOWN {
+            if visible.len() > HOSTS_SHOWN {
                 let label = if hosts_open {
                     "Fewer hosts".to_owned()
                 } else {
-                    format!("{} more hosts", g.hosts.len() - HOSTS_SHOWN)
+                    format!("{} more hosts", visible.len() - HOSTS_SHOWN)
                 };
                 let hidden_differ = !hosts_open
-                    && g.hosts
+                    && visible
                         .iter()
                         .skip(HOSTS_SHOWN)
                         .any(|(h, _)| self.reason(cx, g, h) != main);
@@ -856,6 +937,7 @@ impl TlsRejectView {
         if let Some((Outcome::Next(UnpinOutcome::Waiting), _)) = &outcome {
             *pass.waiting = true;
         }
+        self.actions.extend(acts);
         if hosts_open {
             self.open_hosts.insert(key);
         } else {
@@ -1756,5 +1838,119 @@ mod tests {
         assert!(built.is_some());
         draw(&mut v, DeviceKind::Research);
         assert_eq!(v.tls.built, built, "same rows: no new build");
+    }
+
+    /// The texts of three passes of App analysis's sections for `view`.
+    fn report_texts(view: &mut super::super::app_report::ReportView) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..3 {
+            let mut out = vec![];
+            let input = table::testing::input((900.0, 1400.0), vec![]);
+            let mut o = ctx.run_ui(input, |ui| {
+                super::super::app_report::show_report_sections(ui, view, &mut out);
+            });
+            o.textures_delta.clear();
+            texts = o
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    /// M7 T22: each view shows its items' MASVS category and MASTG tests,
+    /// and, with no workspace open, why "Not an issue…" is off as text.
+    #[test]
+    fn tags_shown_in_findings_app_analysis_tls_rejections() {
+        use super::super::assessment::{SuppressCtx, tag_text};
+        use aemu_core::{
+            Finding, FindingKind, FindingsSnapshot, MasvsSource, NO_WORKSPACE, NOTE_DEBUGGABLE,
+            Note, NoteLevel, Where, masvs_for,
+        };
+        let no_ws = |t: &[String]| t.iter().any(|s| s == NO_WORKSPACE);
+
+        // TLS rejections: the group's reason with its tag.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        v.pull(&s, 1);
+        draw(&mut v, DeviceKind::Research);
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, true),
+                ("a2.test".into(), true, true),
+            ],
+        );
+        let (_, all) = draw(&mut v, DeviceKind::Research);
+        assert!(
+            all.iter().any(|t| t.starts_with("MASVS-NETWORK")),
+            "{all:?}"
+        );
+        assert!(no_ws(&all), "{all:?}");
+
+        // Findings: each kind's tag.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let f = flow(&s, 1, "GET", "api.test", 1);
+        s.finish(f, FlowState::Complete);
+        let mut v = tab(&s);
+        v.set_findings(Arc::new(FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: [(
+                f,
+                vec![Finding {
+                    kind: FindingKind::TokenInUrl,
+                    side: aemu_core::Side::Request,
+                    at: Where::Query("token".into()),
+                    rule: "token-in-url",
+                }],
+            )]
+            .into_iter()
+            .collect(),
+            tech: std::collections::HashMap::new(),
+            pending: 0,
+        }));
+        v.set_mode(TrafficMode::Findings);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        let want = tag_text(masvs_for(MasvsSource::Finding(FindingKind::TokenInUrl)));
+        assert!(want.starts_with("MASVS-"), "{want}");
+        assert!(texts.contains(&want), "{want}: {texts:?}");
+        assert!(no_ws(&texts), "{texts:?}");
+        // Its report items are the finding (one per flow and kind).
+        assert_eq!(v.report_items("d", DeviceKind::Research).len(), 1);
+
+        // App analysis: each note's tag, and the unprotected components'.
+        let mut report = super::super::app_report::tests::report();
+        report.notes = vec![Note {
+            level: NoteLevel::Warn,
+            text: NOTE_DEBUGGABLE.into(),
+        }];
+        let mut view = super::super::app_report::ReportView::for_app("d", "com.example.app");
+        view.default_open = true;
+        view.state = super::super::app_report::ReportState::Loaded(Arc::new(report));
+        let texts = report_texts(&mut view);
+        let want = tag_text(masvs_for(MasvsSource::Note(NOTE_DEBUGGABLE)));
+        assert!(want.starts_with("MASVS-"), "{want}");
+        assert!(texts.contains(&want), "{want}: {texts:?}");
+        assert!(no_ws(&texts), "{texts:?}");
+        // With a workspace, no reason: "Not an issue…" is on.
+        view.suppress = SuppressCtx {
+            workspace: Some("0123456789abcdef".into()),
+            ..SuppressCtx::default()
+        };
+        let texts = report_texts(&mut view);
+        assert!(!no_ws(&texts), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == super::super::assessment::NOT_AN_ISSUE)
+        );
     }
 }

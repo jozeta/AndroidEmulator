@@ -4,7 +4,14 @@
 //! APK, which is untrusted: every string goes through `clean` (control and
 //! bidi characters made harmless, cut to a limit) and is drawn as plain text.
 //! Long lists draw only the rows on screen.
+//!
+//! M7 F10: each note shows its MASVS category and MASTG tests and offers
+//! "Not an issue…" (keyed by package and the note's text); the exported
+//! components say the tests of each unprotected kind.
 
+use super::assessment::{
+    SuppressAction, SuppressCtx, suppress_control, suppress_header, tag_label, tag_text,
+};
 use super::deeplinks::{DeepLinksPane, show_deep_links, try_form};
 use super::launcher::{LauncherForm, NO_DEVICE, action_buttons, show_launcher};
 use super::marks::{TextMarks, append_marked};
@@ -15,10 +22,11 @@ use crate::theme::palette_of;
 use crate::widgets::muted;
 use aemu_core::{
     AppLinkState, AppReport, ClassifiedPermission, Command, ComponentKind, DeepLinkRow, Exported,
-    ExportedComponent, FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, NOTE_INCOMPLETE,
+    ExportedComponent, FLAG_PRIVILEGED, Highlighter, MAX_MATCH_TEXT, MasvsSource, NOTE_INCOMPLETE,
     NOTE_NSC_INCOMPLETE, Note, NoteLevel, PackageFacts, PermissionClass, Protection,
-    ProtectionBase, ReportSection, ToolCommand, ToolUpdate, UserError, WorkbenchCommand,
-    WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, sanitize_line,
+    ProtectionBase, ReportItem, ReportSection, SuppressKey, ToolCommand, ToolUpdate, UserError,
+    WorkbenchCommand, WorkbenchId, WorkbenchSource, WorkbenchSummary, WorkbenchUpdate, masvs_for,
+    sanitize_line,
 };
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -128,9 +136,34 @@ pub struct ReportView {
     wb_open: Option<WorkbenchSource>,
     /// The Deep links section: the catalogue and the App Links state.
     pub deep_links: DeepLinksPane,
+    /// The workspace's suppressions (set by the window each pass).
+    pub suppress: SuppressCtx,
+    /// What the notes' "Not an issue…" controls asked for.
+    actions: Vec<SuppressAction>,
+}
+
+/// An app report's notes and unprotected exported components as report
+/// items (M7 F10).
+pub fn report_items(r: &AppReport) -> Vec<ReportItem> {
+    let package = &r.manifest.package;
+    r.notes
+        .iter()
+        .map(|n| ReportItem::note(package, &n.text))
+        .chain(
+            r.exported
+                .iter()
+                .filter(|c| c.unprotected)
+                .map(|c| ReportItem::exported(c.component.kind, &c.component.name)),
+        )
+        .collect()
 }
 
 impl ReportView {
+    /// What the notes' "Not an issue…" controls asked for since last taken.
+    pub fn take_actions(&mut self) -> Vec<SuppressAction> {
+        std::mem::take(&mut self.actions)
+    }
+
     /// The highlight words to mark the report with.
     pub fn set_highlighter(&mut self, hl: &Arc<Highlighter>) {
         self.hl = Arc::clone(hl);
@@ -183,6 +216,8 @@ impl ReportView {
             wb: WorkbenchProbe::default(),
             wb_open: None,
             deep_links: DeepLinksPane::default(),
+            suppress: SuppressCtx::default(),
+            actions: Vec::new(),
         }
     }
 
@@ -1055,6 +1090,10 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
     if !r.notes.is_empty() {
         ui.add_space(6.0);
         ui.label(RichText::new("Notes").strong());
+        suppress_header(ui, &view.suppress, &mut view.actions);
+        let suppress = &view.suppress;
+        let actions = &mut view.actions;
+        let package = &r.manifest.package;
         ScrollArea::vertical()
             .id_salt(("report-notes", &r.manifest.package))
             .max_height(LIST_HEIGHT)
@@ -1062,6 +1101,10 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
             .show(ui, |ui| {
                 let p = palette_of(ui);
                 for n in ordered_notes(r) {
+                    let key = SuppressKey::note(package, &n.text);
+                    if suppress.hides(&key) {
+                        continue;
+                    }
                     let color = match n.level {
                         NoteLevel::Warn => p.warn_text,
                         NoteLevel::Info => p.muted,
@@ -1069,6 +1112,12 @@ fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
                     // Notes are the app's words: never marked.
                     let text = RichText::new(note_text(n)).color(color);
                     ui.add(Label::new(text).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        tag_label(ui, masvs_for(MasvsSource::Note(&n.text)));
+                        let what = format!("{} · {}", clean(package, NAME_LIMIT), note_text(n));
+                        suppress_control(ui, suppress, &key, &what, actions);
+                    });
+                    ui.add_space(2.0);
                 }
             });
     }
@@ -1270,6 +1319,9 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &m
         ui,
         format!("{} exported, {unprotected} unprotected", r.exported.len()),
     );
+    for line in unprotected_tags(r) {
+        small_note(ui, &line);
+    }
     // Only an installed app's report launches; a file's says why, in words.
     let device = match view.source {
         Source::App(_) => Some(view.device.clone()),
@@ -1323,6 +1375,27 @@ fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport, out: &m
             view.launcher = None;
         }
     }
+}
+
+/// One line per kind of unprotected exported component: its MASVS tag.
+pub fn unprotected_tags(r: &AppReport) -> Vec<String> {
+    let mut kinds: Vec<ComponentKind> = Vec::new();
+    for c in r.exported.iter().filter(|c| c.unprotected) {
+        if !kinds.contains(&c.component.kind) {
+            kinds.push(c.component.kind);
+        }
+    }
+    kinds
+        .into_iter()
+        .map(|k| {
+            let row = masvs_for(MasvsSource::Exported(k));
+            format!(
+                "Unprotected {}: {}",
+                kind_label(k).to_lowercase(),
+                tag_text(row)
+            )
+        })
+        .collect()
 }
 
 /// The Workbench section: the counts (asked the first time it opens) and

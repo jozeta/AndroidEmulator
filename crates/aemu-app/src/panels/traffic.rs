@@ -3915,6 +3915,87 @@ impl TrafficView {
         }
     }
 
+    /// The workspace's suppressions, for the Findings and TLS rejections
+    /// views (M7 F10).
+    pub fn set_suppress(&mut self, cx: &super::assessment::SuppressCtx) {
+        self.findings_view.suppress = cx.clone();
+        self.tls.suppress = cx.clone();
+    }
+
+    /// What the views' "Not an issue…" controls asked for.
+    pub fn take_suppress_actions(&mut self) -> Vec<super::assessment::SuppressAction> {
+        let mut out = self.findings_view.take_actions();
+        out.extend(self.tls.take_actions());
+        out
+    }
+
+    /// Device `id`'s flows in the traffic shown (M7 F10's report).
+    fn device_rows<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a FlowSummary> {
+        self.rows.iter().filter(move |r| r.device == id)
+    }
+
+    /// Device `id`'s findings (one item per flow and kind; technologies are
+    /// not findings) and TLS rejections in the traffic shown, as report
+    /// items (at most `MAX_REPORT_ITEMS`).
+    pub fn report_items(&self, id: &str, kind: DeviceKind) -> Vec<aemu_core::ReportItem> {
+        let mut items = Vec::new();
+        if let Some(snap) = self.current_findings() {
+            for r in self.device_rows(id) {
+                let Some(list) = snap.by_flow.get(&r.id) else {
+                    continue;
+                };
+                for k in aemu_core::FindingKind::ALL {
+                    if k != aemu_core::FindingKind::Technology && list.iter().any(|f| f.kind == k) {
+                        items.push(aemu_core::ReportItem::finding(k, &r.host, &r.path));
+                    }
+                }
+                if items.len() >= aemu_core::MAX_REPORT_ITEMS {
+                    break;
+                }
+            }
+        }
+        let cx = TlsContext {
+            id,
+            kind,
+            live: self.running,
+            api: self.api,
+            cert: self.cert.status.as_ref().map(|s| &s.status),
+            rows: &self.rows,
+            version: self.version,
+            store_epoch: self.store_epoch,
+            all_devices: false,
+        };
+        items.extend(self.tls.report_items(&cx));
+        items.truncate(aemu_core::MAX_REPORT_ITEMS);
+        items
+    }
+
+    /// The first start and the last end of device `id`'s flows shown.
+    pub fn report_range(
+        &self,
+        id: &str,
+    ) -> Option<(aemu_core::OffsetDateTime, aemu_core::OffsetDateTime)> {
+        let mut range: Option<(aemu_core::OffsetDateTime, aemu_core::OffsetDateTime)> = None;
+        for r in self.device_rows(id) {
+            let end = r.started
+                + std::time::Duration::from_millis(
+                    r.duration_ms.unwrap_or(0).min(u64::from(u32::MAX)),
+                );
+            range = Some(match range {
+                Some((a, b)) => (a.min(r.started), b.max(end)),
+                None => (r.started, end),
+            });
+        }
+        range
+    }
+
+    /// The apps named on device `id`'s flows shown (`unknown` left out).
+    pub fn report_apps(&self, id: &str) -> BTreeSet<String> {
+        self.device_rows(id)
+            .filter_map(|r| r.package.clone())
+            .collect()
+    }
+
     /// The TLS rejections view: the rejections of this device (or every
     /// device), grouped by app; not filtered by the Flows filter.
     fn tls_ui(

@@ -4,6 +4,18 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **MASVS tags, Not an issue and the assessment report.** Findings, App analysis notes and TLS
+  rejections show each item's MASVS category and MASTG test ids. With a workspace open on the
+  device, each finding's endpoint, note and rejected host has **Not an issue…**, which asks for a
+  reason (1 to 500 characters) and records it in the workspace; **Show suppressed** brings those
+  items back with their reason and **Count it again**. Without a workspace the button is off and
+  "Open a workspace to record this" says why. The Workspace tab's **Assessment report…** saves a
+  Markdown report grouped by MASVS category (evidence counts, MASTG ids, the first five examples,
+  backend issues under their own heading), what was marked Not an issue with its reasons, and
+  your notes; times use the 24-hour clock with the UTC offset. Pieces that look like secrets are
+  listed and left out unless ticked; commands you ran and scripts are never in it. The workspace
+  export has its own tick for suppressions that look like secrets, and the import report says
+  when a workspace's suppressions couldn't be read.
 - **Probe an app's exported content providers.** A provider's row in the app report has
   **Probe…** beside **Query provider**, and the form switches between Query, **Insert**,
   **Update**, **Delete** and **Read file**. Insert and update take up to 32 typed columns (Boolean,

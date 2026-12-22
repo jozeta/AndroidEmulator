@@ -97,6 +97,8 @@ pub enum TabRequest {
     PickTrafficFile(String),
     /// Close workspace: the window asks about unsaved items first.
     CloseWorkspace,
+    /// "Assessment report…": the report dialog (M7 F10).
+    AssessmentReport,
 }
 
 /// Saves the notes [`NOTES_SAVE_DELAY`] after the last edit, and at once on
@@ -681,6 +683,11 @@ fn notes_section(ui: &mut Ui, tab: &mut WorkspaceTab) {
     } else {
         muted(ui, NOTES_HINT);
     }
+    ui.add_space(6.0);
+    if ui.button(super::assessment::REPORT_BUTTON).clicked() {
+        tab.requests.push(TabRequest::AssessmentReport);
+    }
+    muted(ui, super::assessment::REPORT_HINT);
 }
 
 /// The inline confirmation of a part's Remove; true while it shows for

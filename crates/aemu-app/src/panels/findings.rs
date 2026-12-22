@@ -9,13 +9,21 @@
 //!
 //! Findings hold no matched text: the view shows kinds, apps and counts
 //! only. App names came from the device and are drawn cut and made plain.
+//!
+//! M7 F10: each kind shows its MASVS category and MASTG tests, and its
+//! endpoints (host and path template, collapsed) each offer "Not an
+//! issue…" (`super::assessment`); a suppressed endpoint's flows leave the
+//! counts unless "Show suppressed" is on.
 
+use super::assessment::{
+    SuppressAction, SuppressCtx, suppress_control, suppress_header, tag_label,
+};
 use super::marks::{TextMarks, marked_job};
 use super::traffic_filters as filt;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    FindingKind, FindingsSnapshot, FlowSummary, Highlighter, Severity, TechRow, sanitize_line,
-    technology_rows,
+    FindingKind, FindingsSnapshot, FlowSummary, Highlighter, MasvsSource, Severity, SuppressKey,
+    TechRow, masvs_for, sanitize_line, technology_rows,
 };
 use egui::{Button, CollapsingHeader, Label, RichText, Ui};
 use std::collections::BTreeMap;
@@ -33,6 +41,20 @@ pub const EMPTY_LINE: &str = "No findings yet. Flows are checked as they complet
 pub const NOTHING_TO_REPORT: &str = "No findings to report yet";
 /// Characters of an app name shown at most.
 const APP_CHARS: usize = 120;
+/// Endpoints listed per kind at most (the most flows first).
+pub const ENDPOINTS_SHOWN: usize = 50;
+/// Characters of an endpoint shown at most.
+const ENDPOINT_CHARS: usize = 200;
+
+/// One endpoint (host and path template) of a kind: what "Not an issue…"
+/// records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointCount {
+    pub key: SuppressKey,
+    /// The host and path template, plain.
+    pub label: String,
+    pub flows: usize,
+}
 
 /// One app's flows of a kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +78,10 @@ pub struct KindCount {
     pub flows: usize,
     /// The apps, most flows first.
     pub apps: Vec<AppCount>,
+    /// The endpoints, most flows first (at most [`ENDPOINTS_SHOWN`]).
+    pub endpoints: Vec<EndpointCount>,
+    /// Endpoints past [`ENDPOINTS_SHOWN`].
+    pub more_endpoints: usize,
 }
 
 /// The findings of `snap` on `rows` (of `device`, or every device),
@@ -67,17 +93,26 @@ pub fn group(
     rows: &[FlowSummary],
     device: Option<&str>,
 ) -> Vec<KindCount> {
-    group_where(snap, rows, &|r| device.is_none_or(|d| r.device == d))
+    group_where(
+        snap,
+        rows,
+        &|r| device.is_none_or(|d| r.device == d),
+        &|_| false,
+    )
 }
 
-/// The findings of `snap` on the rows `keep` takes, grouped as by [`group`].
+/// The findings of `snap` on the rows `keep` takes, grouped as by [`group`];
+/// a flow's finding of a kind whose endpoint `hide` hides (suppressed) is
+/// left out.
 pub fn group_where(
     snap: &FindingsSnapshot,
     rows: &[FlowSummary],
     keep: &dyn Fn(&FlowSummary) -> bool,
+    hide: &dyn Fn(&SuppressKey) -> bool,
 ) -> Vec<KindCount> {
     let mut kinds: BTreeMap<FindingKind, BTreeMap<String, (usize, Severity)>> = BTreeMap::new();
     let mut ranges: BTreeMap<FindingKind, (Severity, Severity)> = BTreeMap::new();
+    let mut endpoints: BTreeMap<FindingKind, BTreeMap<SuppressKey, usize>> = BTreeMap::new();
     for r in rows {
         if !keep(r) {
             continue;
@@ -98,6 +133,11 @@ pub fn group_where(
             else {
                 continue;
             };
+            let key = SuppressKey::finding(kind, &r.host, &r.path);
+            if hide(&key) {
+                continue;
+            }
+            *endpoints.entry(kind).or_default().entry(key).or_default() += 1;
             let least = list
                 .iter()
                 .filter(|f| f.kind == kind)
@@ -132,17 +172,42 @@ pub fn group_where(
                 })
                 .collect();
             apps.sort_by(|a, b| b.flows.cmp(&a.flows).then_with(|| a.app.cmp(&b.app)));
+            let mut ends: Vec<EndpointCount> = endpoints
+                .remove(&kind)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, flows)| EndpointCount {
+                    label: endpoint_label(&key),
+                    key,
+                    flows,
+                })
+                .collect();
+            ends.sort_by(|a, b| b.flows.cmp(&a.flows).then_with(|| a.label.cmp(&b.label)));
+            let more_endpoints = ends.len().saturating_sub(ENDPOINTS_SHOWN);
+            ends.truncate(ENDPOINTS_SHOWN);
             KindCount {
                 kind,
                 lo,
                 hi,
                 flows: apps.iter().map(|a| a.flows).sum(),
                 apps,
+                endpoints: ends,
+                more_endpoints,
             }
         })
         .collect();
     out.sort_by_key(|k| (std::cmp::Reverse(k.hi), k.kind));
     out
+}
+
+/// An endpoint's host and path template, plain and cut.
+fn endpoint_label(key: &SuppressKey) -> String {
+    match key {
+        SuppressKey::Finding { host, path, .. } => {
+            sanitize_line(&truncate(&format!("{host}{path}"), ENDPOINT_CHARS), false)
+        }
+        _ => String::new(),
+    }
 }
 
 /// The Flows filter for an app's flows of `kind`.
@@ -343,9 +408,10 @@ pub enum FindingsAction {
 }
 
 /// What the grouping was made for: the snapshot (epoch, version), the
-/// rows' version, whether every device was in scope and the Flows filter
-/// (a number that changes whenever the filter or what it matches does).
-type GroupsKey = (u64, u64, u64, bool, u64);
+/// rows' version, whether every device was in scope, the Flows filter (a
+/// number that changes whenever the filter or what it matches does) and
+/// the suppressions (`SuppressCtx::version`).
+type GroupsKey = (u64, u64, u64, bool, u64, (usize, bool, bool));
 
 /// The grouping as last made, and for which snapshot, rows and scope.
 #[derive(Debug)]
@@ -359,6 +425,10 @@ pub struct FindingsView {
     /// technologies' versions); the app's own titles and advice never are.
     pub highlighter: Arc<Highlighter>,
     marks: TextMarks,
+    /// The workspace's suppressions (set by the window each pass).
+    pub suppress: SuppressCtx,
+    /// What the view's "Not an issue…" controls asked for.
+    actions: Vec<SuppressAction>,
 }
 
 impl Default for FindingsView {
@@ -369,6 +439,8 @@ impl Default for FindingsView {
             tech_by_category: false,
             highlighter: Arc::new(Highlighter::empty()),
             marks: TextMarks::default(),
+            suppress: SuppressCtx::default(),
+            actions: Vec::new(),
         }
     }
 }
@@ -401,6 +473,11 @@ impl FindingsView {
         self.tech_by_category = on;
     }
 
+    /// What the "Not an issue…" controls asked for since last taken.
+    pub fn take_actions(&mut self) -> Vec<SuppressAction> {
+        std::mem::take(&mut self.actions)
+    }
+
     /// The groups for `snap` on the `rows` of `device` (or every device)
     /// that the Flows filter `filter` keeps; made again only when the
     /// snapshot (`version`), the rows (`rows_version`), the scope or the
@@ -420,6 +497,7 @@ impl FindingsView {
             rows_version,
             device.is_none(),
             filter_key,
+            self.suppress.version(),
         );
         if let Some((k, v)) = &self.cache
             && *k == key
@@ -427,7 +505,8 @@ impl FindingsView {
             return v.clone();
         }
         let keep = |r: &FlowSummary| device.is_none_or(|d| r.device == d) && matches(r);
-        let groups = group_where(snap, rows, &keep);
+        let cx = &self.suppress;
+        let groups = group_where(snap, rows, &keep, &|k| cx.hides(k));
         let with = FindingsCount::of(snap, rows.iter().filter(|r| keep(r)));
         self.tech = technology_rows(snap, rows.iter().filter(|r| keep(r)));
         self.cache = Some((key, (groups.clone(), with)));
@@ -461,6 +540,7 @@ impl FindingsView {
         });
         muted(ui, status_line(groups, count, pending));
         note(ui, ABOUT_LINE);
+        suppress_header(ui, &self.suppress, &mut self.actions);
         if groups.is_empty() {
             ui.add_space(8.0);
             ui.label(EMPTY_LINE);
@@ -472,6 +552,8 @@ impl FindingsView {
         let by_category = &mut self.tech_by_category;
         let hl = &*self.highlighter;
         let marks = &mut self.marks;
+        let suppress = &self.suppress;
+        let actions = &mut self.actions;
         egui::ScrollArea::vertical()
             .id_salt(("findings-view", id))
             .auto_shrink([false, false])
@@ -501,6 +583,7 @@ impl FindingsView {
                         .id_salt(("finding-kind", id, g.kind.id()))
                         .default_open(true)
                         .show(ui, |ui| {
+                            tag_label(ui, masvs_for(MasvsSource::Finding(g.kind)));
                             let advice = RichText::new(g.kind.advice()).color(p.muted);
                             ui.add(Label::new(advice).wrap());
                             for a in &g.apps {
@@ -523,6 +606,7 @@ impl FindingsView {
                                     }
                                 });
                             }
+                            endpoints_ui(ui, id, g, suppress, actions);
                         });
                 }
                 if !tech.is_empty()
@@ -533,6 +617,37 @@ impl FindingsView {
             });
         action
     }
+}
+
+/// A kind's endpoints, collapsed: each with its flows and "Not an issue…"
+/// (or, shown suppressed, its mark and reason).
+fn endpoints_ui(
+    ui: &mut Ui,
+    id: &str,
+    g: &KindCount,
+    suppress: &SuppressCtx,
+    actions: &mut Vec<SuppressAction>,
+) {
+    if g.endpoints.is_empty() {
+        return;
+    }
+    let total = g.endpoints.len() + g.more_endpoints;
+    CollapsingHeader::new(format!("Endpoints ({total})"))
+        .id_salt(("finding-endpoints", id, g.kind.id()))
+        .default_open(false)
+        .show(ui, |ui| {
+            for e in &g.endpoints {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&e.label).monospace());
+                    muted(ui, flows(e.flows));
+                    let what = format!("{} on {}", g.kind.title(), e.label);
+                    suppress_control(ui, suppress, &e.key, &what, actions);
+                });
+            }
+            if g.more_endpoints > 0 {
+                muted(ui, format!("and {} more endpoints", g.more_endpoints));
+            }
+        });
 }
 
 /// The Technologies section: per app, a table of host, technology and

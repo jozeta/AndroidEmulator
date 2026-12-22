@@ -200,8 +200,9 @@ pub struct ViewState {
     /// asked (`None` while it waits).
     pub file_backups: Option<(u64, u64)>,
     /// Each workspace's suppressions as last sent (M7 F10), by workspace
-    /// id; shown by the Findings, App analysis and TLS rejection views.
-    pub suppressions: BTreeMap<String, Vec<aemu_core::Suppression>>,
+    /// id; shown by the Findings, App analysis and TLS rejection views
+    /// (each window takes its workspace's list, shared).
+    pub suppressions: BTreeMap<String, std::sync::Arc<Vec<aemu_core::Suppression>>>,
     pub view: Option<ComponentsView>,
     pub refresh: Refresh,
     pub devices: Vec<DeviceSummary>,
@@ -784,9 +785,10 @@ impl ViewState {
             }
             // The Settings backups row.
             Event::FileBackups { bytes, files } => self.file_backups = Some((bytes, files)),
-            // Kept per workspace until the views show them (M7 T22).
+            // Kept per workspace; the window of the device it is open on
+            // hands them to its views (M7 T22).
             Event::Suppressions { id, list } => {
-                self.suppressions.insert(id, list);
+                self.suppressions.insert(id, std::sync::Arc::new(list));
             }
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
@@ -1533,6 +1535,7 @@ mod tests {
             notes_cut: false,
             certificate_dropped: false,
             from_session: false,
+            assessment_dropped: false,
         }));
         // The report dialog says what the import did (no banner).
         assert!(s.messages.is_empty());
@@ -1554,7 +1557,7 @@ mod tests {
             id: "0123456789abcdef".into(),
             list: a.suppressions.clone(),
         });
-        assert_eq!(s.suppressions["0123456789abcdef"], a.suppressions);
+        assert_eq!(*s.suppressions["0123456789abcdef"], a.suppressions);
         s.apply(Event::Suppressions {
             id: "0123456789abcdef".into(),
             list: vec![],

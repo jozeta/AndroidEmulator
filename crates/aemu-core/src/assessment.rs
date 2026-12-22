@@ -16,7 +16,10 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use aemu_apk::ComponentKind;
+
 use crate::findings::FindingKind;
+use crate::masvs::{Masvs, MasvsRow, MasvsSource, masvs_for};
 use crate::tlsreject::RejectReason;
 use crate::workspace::WorkspaceError;
 
@@ -454,6 +457,515 @@ where
         .collect()
 }
 
+// ---- The assessment report (M7 F10 D10.3) ----
+
+/// Examples listed per issue in the report.
+pub const REPORT_EXAMPLES: usize = 5;
+/// Items a report is made from at most (the window gathers no more).
+pub const MAX_REPORT_ITEMS: usize = 50_000;
+/// Apps and devices named in the report's header at most.
+const REPORT_NAMES: usize = 20;
+/// Characters of an issue's name, an example or a name in the report.
+const REPORT_TEXT: usize = 300;
+
+/// One piece of evidence for the report: its MASVS row, the issue's name
+/// (`what`), an example of where it is (a host and path template, a
+/// component name, a host and app) and the key a suppression of it has
+/// (none for an exported component, which can't be suppressed). Texts are
+/// made plain when the item is made. `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReportItem {
+    pub row: MasvsRow,
+    pub what: String,
+    pub example: String,
+    pub key: Option<SuppressKey>,
+}
+
+impl ReportItem {
+    /// A traffic finding: its example is the host and the endpoint map's
+    /// path template (ids as `{id}`, secret-looking segments redacted).
+    pub fn finding(kind: FindingKind, host: &str, path: &str) -> ReportItem {
+        let key = SuppressKey::finding(kind, host, path);
+        let example = match &key {
+            SuppressKey::Finding { host, path, .. } => format!("{host}{path}"),
+            _ => String::new(),
+        };
+        ReportItem {
+            row: masvs_for(MasvsSource::Finding(kind)),
+            what: kind.title().to_owned(),
+            example,
+            key: Some(key),
+        }
+    }
+
+    /// An App analysis note of `package` (the note's text is the issue).
+    pub fn note(package: &str, note: &str) -> ReportItem {
+        ReportItem {
+            row: masvs_for(MasvsSource::Note(note)),
+            what: plain(note),
+            example: plain(package),
+            key: Some(SuppressKey::note(package, note)),
+        }
+    }
+
+    /// A TLS rejection of `host` by `package`, with its likely reason.
+    pub fn reject(package: &str, host: &str, reason: &RejectReason) -> ReportItem {
+        ReportItem {
+            row: masvs_for(MasvsSource::Reject(reason)),
+            what: reason.text().to_owned(),
+            example: format!("{} ({})", plain(host), plain(package)),
+            key: Some(SuppressKey::reject(package, host, reason)),
+        }
+    }
+
+    /// An exported component that other apps reach freely (its name is the
+    /// example).
+    pub fn exported(kind: ComponentKind, name: &str) -> ReportItem {
+        let what = match kind {
+            ComponentKind::Activity => "Exported activity without protection",
+            ComponentKind::ActivityAlias => "Exported activity alias without protection",
+            ComponentKind::Service => "Exported service without protection",
+            ComponentKind::Receiver => "Exported receiver without protection",
+            ComponentKind::Provider => "Exported provider without protection",
+        };
+        ReportItem {
+            row: masvs_for(MasvsSource::Exported(kind)),
+            what: what.to_owned(),
+            example: plain(name),
+            key: None,
+        }
+    }
+}
+
+impl fmt::Debug for ReportItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportItem")
+            .field("row", &self.row)
+            .field("what", &format!("<{} bytes>", self.what.len()))
+            .field("example", &format!("<{} bytes>", self.example.len()))
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+/// What the report is written from: the workspace's name, the time range of
+/// the evidence and when it is saved (both at the offset to show), the
+/// devices and apps, the items, the workspace's suppressions and notes.
+/// Nothing else: no command the user ran and no script (M6 keeps scripts
+/// out of workspaces). `Debug` shows counts and lengths only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReportInput {
+    pub workspace: String,
+    pub range: Option<(OffsetDateTime, OffsetDateTime)>,
+    pub saved: OffsetDateTime,
+    pub devices: Vec<String>,
+    pub apps: Vec<String>,
+    pub items: Vec<ReportItem>,
+    pub suppressions: Vec<Suppression>,
+    pub notes: String,
+    pub app_version: String,
+}
+
+impl fmt::Debug for ReportInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportInput")
+            .field("workspace", &format!("<{} bytes>", self.workspace.len()))
+            .field("range", &self.range)
+            .field("saved", &self.saved)
+            .field("devices", &self.devices.len())
+            .field("apps", &self.apps.len())
+            .field("items", &self.items.len())
+            .field("suppressions", &self.suppressions.len())
+            .field("notes", &format!("<{} bytes>", self.notes.len()))
+            .finish()
+    }
+}
+
+/// What the report would leave out: each secret-looking piece of text by
+/// its number and the first secret rule it matches, and what it is in
+/// words (`labels`, same order; never the text itself).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportPreview {
+    pub secret_looking: Vec<(usize, &'static str)>,
+    pub labels: Vec<String>,
+    /// Items in the report's main list, and those a suppression hides.
+    pub items: usize,
+    pub suppressed: usize,
+}
+
+/// The pieces of text the report shows, numbered in the order it writes
+/// them: one that looks like a secret is left out unless its number is in
+/// `include`.
+struct Pieces<'a> {
+    include: &'a [usize],
+    next: usize,
+    secret_looking: Vec<(usize, &'static str)>,
+    labels: Vec<String>,
+}
+
+impl Pieces<'_> {
+    /// `shown(text)`, or the left-out marker when `text` looks like a
+    /// secret and isn't included.
+    fn put(&mut self, text: &str, label: &str, shown: impl FnOnce(&str) -> String) -> String {
+        let n = self.next;
+        self.next += 1;
+        if let Some(rule) = crate::secrets::rule_ids_in(text).first().copied() {
+            self.secret_looking.push((n, rule));
+            self.labels.push(label.to_owned());
+            if !self.include.contains(&n) {
+                return format!("[left out: looks like {rule}]");
+            }
+        }
+        shown(text)
+    }
+}
+
+/// `text` as Markdown text: line breaks as spaces, other control and
+/// invisible characters dropped, every character Markdown or HTML acts on
+/// escaped, at most `max` characters.
+fn md_text(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text
+        .chars()
+        .filter(|c| !crate::is_invisible_format(*c))
+        .map(|c| if c.is_control() { ' ' } else { c });
+    for c in chars.by_ref().take(max) {
+        if matches!(
+            c,
+            '\\' | '`'
+                | '*'
+                | '_'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '#'
+                | '+'
+                | '!'
+                | '|'
+                | '~'
+                | '&'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn md_code(text: &str) -> String {
+    crate::findings::md_code(text, REPORT_TEXT)
+}
+
+/// `t` at this computer's offset from UTC at that time (for the report's
+/// times; UTC when the offset can't be told).
+pub fn local_time(t: OffsetDateTime) -> OffsetDateTime {
+    let secs = aemu_platform::local_offset_secs(t.unix_timestamp());
+    t.to_offset(time::UtcOffset::from_whole_seconds(secs).unwrap_or(time::UtcOffset::UTC))
+}
+
+/// `t` as `2026-12-21 09:05 +01:00` (24-hour, its own offset).
+fn stamp(t: OffsetDateTime) -> String {
+    let off = t.offset();
+    let secs = off.whole_seconds();
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs = secs.unsigned_abs();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} {sign}{:02}:{:02}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        abs / 3600,
+        (abs % 3600) / 60
+    )
+}
+
+/// One issue of a category: its MASTG tests, evidence count and examples.
+struct Issue<'a> {
+    what: &'a str,
+    mastg: &'static [&'static str],
+    count: usize,
+    examples: Vec<&'a str>,
+    seen: std::collections::HashSet<&'a str>,
+}
+
+/// The issues of each category in report order, and how many items each
+/// suppression hides.
+type Arranged<'a> = (
+    Vec<(Masvs, Vec<Issue<'a>>)>,
+    HashMap<&'a SuppressKey, usize>,
+);
+
+/// The items no suppression hides, by category in [`Masvs::ALL`] order and
+/// by issue in the order first seen; and how many each suppression hides.
+fn arrange(input: &ReportInput) -> Arranged<'_> {
+    let by_key: std::collections::HashSet<&SuppressKey> =
+        input.suppressions.iter().map(|s| &s.key).collect();
+    let mut hidden: HashMap<&SuppressKey, usize> = HashMap::new();
+    let mut cats: HashMap<Masvs, Vec<Issue<'_>>> = HashMap::new();
+    for item in input.items.iter().take(MAX_REPORT_ITEMS) {
+        if let Some(k) = item.key.as_ref().filter(|k| by_key.contains(k)) {
+            *hidden.entry(k).or_default() += 1;
+            continue;
+        }
+        let issues = cats.entry(item.row.category).or_default();
+        let at = match issues.iter().position(|i| i.what == item.what) {
+            Some(at) => at,
+            None => {
+                issues.push(Issue {
+                    what: &item.what,
+                    mastg: item.row.mastg,
+                    count: 0,
+                    examples: Vec::new(),
+                    seen: std::collections::HashSet::new(),
+                });
+                issues.len() - 1
+            }
+        };
+        if let Some(issue) = issues.get_mut(at) {
+            issue.count += 1;
+            if issue.seen.insert(&item.example) {
+                issue.examples.push(&item.example);
+            }
+        }
+    }
+    let ordered = Masvs::ALL
+        .into_iter()
+        .filter_map(|c| cats.remove(&c).map(|issues| (c, issues)))
+        .collect();
+    (ordered, hidden)
+}
+
+/// A list of names: the first [`REPORT_NAMES`] as code, then "and N more".
+fn names(pieces: &mut Pieces<'_>, list: &[String], label: &str) -> String {
+    if list.is_empty() {
+        return "none".to_owned();
+    }
+    let mut out: Vec<String> = list
+        .iter()
+        .take(REPORT_NAMES)
+        .map(|n| pieces.put(n, label, md_code))
+        .collect();
+    if list.len() > REPORT_NAMES {
+        out.push(format!("and {} more", list.len() - REPORT_NAMES));
+    }
+    out.join(", ")
+}
+
+fn mastg_line(mastg: &[&str]) -> String {
+    if mastg.is_empty() {
+        "none".to_owned()
+    } else {
+        mastg
+            .iter()
+            .map(|n| crate::masvs::mastg_id(n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The words of a rejection reason's id in a key.
+fn reject_reason_words(id: &str) -> &'static str {
+    let r = match id {
+        "certificate-transparency" => RejectReason::CertificateTransparency,
+        "ca-not-installed" => RejectReason::CaNotInstalled,
+        "user-ca-not-trusted" => RejectReason::UserCaNotTrusted,
+        "pinning" => RejectReason::Pinning { config_pins: true },
+        _ => RejectReason::Unknown,
+    };
+    r.text()
+}
+
+/// What a suppression hides, in words (its texts as code or escaped).
+fn suppressed_item(key: &SuppressKey) -> String {
+    match key {
+        SuppressKey::Finding { kind, host, path } => {
+            format!("{} · {}", kind.title(), md_code(&format!("{host}{path}")))
+        }
+        SuppressKey::Note { package, note } => {
+            format!("{} · {}", md_code(package), md_text(note, REPORT_TEXT))
+        }
+        SuppressKey::Reject {
+            package,
+            host,
+            reason,
+        } => format!(
+            "{} · {} · {}",
+            md_code(package),
+            md_code(host),
+            reject_reason_words(reason)
+        ),
+    }
+}
+
+fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize) {
+    let (cats, hidden) = arrange(input);
+    let mut md = String::from("# Assessment report\n\n");
+    let name = pieces.put(&input.workspace, "The workspace name", |t| {
+        md_text(t, REPORT_TEXT)
+    });
+    md.push_str(&format!("- Workspace: {name}\n"));
+    let range = match input.range {
+        Some((a, b)) => format!("{} to {}", stamp(a), stamp(b)),
+        None => "none (no evidence was recorded)".to_owned(),
+    };
+    md.push_str(&format!("- Time range: {range}\n"));
+    md.push_str(&format!("- Saved: {}\n", stamp(input.saved)));
+    let devices = names(pieces, &input.devices, "A device name");
+    md.push_str(&format!("- Devices: {devices}\n"));
+    let apps = names(pieces, &input.apps, "An app name");
+    md.push_str(&format!("- Apps: {apps}\n"));
+    md.push_str(&format!(
+        "- Made with AndroidEmulator {}; MASTG test ids as listed on mas.owasp.org on {}\n",
+        md_code(&input.app_version),
+        crate::masvs::MASTG_CHECKED
+    ));
+    md.push_str(
+        "\nItems are grouped by OWASP MASVS v2 category, each with the MASTG tests that check \
+         it. Items marked \"Not an issue\" in this workspace are listed under Suppressed \
+         instead. No recorded value is quoted; paths are templates.\n\n## Summary\n\n",
+    );
+    let shown: usize = cats
+        .iter()
+        .flat_map(|(_, issues)| issues.iter().map(|i| i.count))
+        .sum();
+    if cats.is_empty() {
+        md.push_str("Nothing to report.\n");
+    } else {
+        md.push_str("| Category | Issues | Evidence |\n| --- | ---: | ---: |\n");
+        for (cat, issues) in &cats {
+            let evidence: usize = issues.iter().map(|i| i.count).sum();
+            md.push_str(&format!(
+                "| {} | {} | {evidence} |\n",
+                cat.title(),
+                issues.len()
+            ));
+        }
+    }
+    for (cat, issues) in &cats {
+        md.push_str(&format!("\n## {}\n", cat.title()));
+        match cat {
+            Masvs::Backend => md.push_str(
+                "\nMASVS covers the app, not its servers: these are issues of the servers it \
+                 talks to.\n",
+            ),
+            Masvs::Info => {
+                md.push_str("\nWhat the analysis couldn't check or read; these aren't issues.\n")
+            }
+            _ => {}
+        }
+        let label = format!("An issue's name under {}", cat.tag());
+        let example_label = format!("An example under {}", cat.tag());
+        for issue in issues {
+            let what = pieces.put(issue.what, &label, |t| md_text(t, REPORT_TEXT));
+            md.push_str(&format!("\n### {what}\n\n"));
+            md.push_str(&format!("- MASTG: {}\n", mastg_line(issue.mastg)));
+            md.push_str(&format!("- Evidence: {}\n", issue.count));
+            md.push_str("- Examples:\n");
+            for e in issue.examples.iter().take(REPORT_EXAMPLES) {
+                let e = pieces.put(e, &example_label, md_code);
+                md.push_str(&format!("  - {e}\n"));
+            }
+            if issue.examples.len() > REPORT_EXAMPLES {
+                md.push_str(&format!(
+                    "  - and {} more\n",
+                    issue.examples.len() - REPORT_EXAMPLES
+                ));
+            }
+        }
+    }
+    md.push_str("\n## Suppressed\n\n");
+    if input.suppressions.is_empty() {
+        md.push_str("Nothing was marked as not an issue.\n");
+    }
+    let offset = input.saved.offset();
+    for s in &input.suppressions {
+        let texts = s.key.texts().join(" ");
+        let item = pieces.put(&texts, "A suppressed item", |_| suppressed_item(&s.key));
+        let reason = pieces.put(&s.reason, "A suppression's reason", |t| {
+            md_text(t, MAX_REASON_CHARS)
+        });
+        let n = hidden.get(&s.key).copied().unwrap_or(0);
+        let hides = match n {
+            1 => "hides 1 item here".to_owned(),
+            n => format!("hides {n} items here"),
+        };
+        md.push_str(&format!(
+            "- {item}: {reason} (recorded {}; {hides})\n",
+            stamp(s.at.to_offset(offset))
+        ));
+    }
+    md.push_str("\n## Notes\n\n");
+    let notes = crate::sanitize_text(input.notes.trim_end());
+    if notes.trim().is_empty() {
+        md.push_str("No notes.\n");
+    } else {
+        let block = pieces.put(&notes, "Your notes", |t| {
+            // A fence longer than any run of backticks in the notes: they
+            // are kept as written and never rendered.
+            let mut run = 0;
+            let mut longest = 0;
+            for c in t.chars() {
+                run = if c == '`' { run + 1 } else { 0 };
+                longest = longest.max(run);
+            }
+            let fence = "`".repeat((longest + 1).max(3));
+            format!("{fence}\n{t}\n{fence}")
+        });
+        md.push_str(&block);
+        md.push('\n');
+    }
+    let suppressed = hidden.values().sum();
+    (md, shown, suppressed)
+}
+
+/// The secret check of the report's preview: every piece of text that looks
+/// like a secret (as `export_preview` judges notes and rules), named in
+/// words, and the item counts.
+pub fn report_preview(input: &ReportInput) -> ReportPreview {
+    let mut pieces = Pieces {
+        include: &[],
+        next: 0,
+        secret_looking: Vec::new(),
+        labels: Vec::new(),
+    };
+    let (_, items, suppressed) = render(input, &mut pieces);
+    ReportPreview {
+        secret_looking: pieces.secret_looking,
+        labels: pieces.labels,
+        items,
+        suppressed,
+    }
+}
+
+/// The assessment report as Markdown (D10.3): the workspace, the time
+/// range (24-hour, with the UTC offset), devices and apps; the items no
+/// suppression hides, by MASVS category (MASVS order, then "Backend
+/// (outside MASVS)" and the analysis notes), each issue with its MASTG
+/// tests, evidence count and first [`REPORT_EXAMPLES`] examples; the
+/// suppressions with their reasons; the workspace notes, as written. Every
+/// text from the device, the apps or a file is escaped; a piece that looks
+/// like a secret is left out unless its number (from [`report_preview`])
+/// is in `include_secret_looking`.
+pub fn assessment_report(input: &ReportInput, include_secret_looking: &[usize]) -> String {
+    let mut pieces = Pieces {
+        include: include_secret_looking,
+        next: 0,
+        secret_looking: Vec::new(),
+        labels: Vec::new(),
+    };
+    render(input, &mut pieces).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +1272,281 @@ mod tests {
             let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
             let _ = Assessment::from_json(&bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use time::UtcOffset;
+
+    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+
+    fn plus_one(h: u8, m: u8) -> OffsetDateTime {
+        time::macros::datetime!(2026-12-21 00:00 +01:00)
+            .replace_hour(h)
+            .unwrap()
+            .replace_minute(m)
+            .unwrap()
+    }
+
+    fn finding(kind: FindingKind, host: &str, path: &str) -> ReportItem {
+        ReportItem::finding(kind, host, path)
+    }
+
+    fn input(items: Vec<ReportItem>) -> ReportInput {
+        ReportInput {
+            workspace: "Shop app review".into(),
+            range: Some((plus_one(9, 5), plus_one(17, 40))),
+            saved: plus_one(18, 2),
+            devices: vec!["Pixel Research".into()],
+            apps: vec!["com.shop".into()],
+            items,
+            suppressions: Vec::new(),
+            notes: String::new(),
+            app_version: "1.5.0".into(),
+        }
+    }
+
+    /// The text of section `heading` (up to the next `## `).
+    fn section<'a>(md: &'a str, heading: &str) -> &'a str {
+        let start = md
+            .find(heading)
+            .unwrap_or_else(|| panic!("{heading}:\n{md}"));
+        let rest = &md[start + heading.len()..];
+        let end = rest.find("\n## ").map_or(rest.len(), |e| e + 1);
+        &rest[..end]
+    }
+
+    #[test]
+    fn groups_by_category_with_mastg_counts_and_first_5_examples() {
+        let mut items: Vec<ReportItem> = (0..8)
+            .map(|i| finding(FindingKind::Cleartext, &format!("h{i}.example"), "/a/1"))
+            .collect();
+        // The same endpoint again counts as evidence, not as a new example.
+        items.push(finding(FindingKind::Cleartext, "h0.example", "/a/2"));
+        items.push(ReportItem::note("com.shop", aemu_apk::NOTE_DEBUGGABLE));
+        items.push(ReportItem::exported(
+            ComponentKind::Activity,
+            "com.shop.Main",
+        ));
+        let md = assessment_report(&input(items), &[]);
+        let net = section(&md, &format!("## {}", Masvs::Network.title()));
+        assert!(net.contains("### Cleartext HTTP"), "{net}");
+        assert!(net.contains("MASTG-TEST-0235, MASTG-TEST-0236"), "{net}");
+        assert!(net.contains("Evidence: 9"), "{net}");
+        for i in 0..5 {
+            assert!(net.contains(&format!("`h{i}.example/a/{{id}}`")), "{net}");
+        }
+        assert!(!net.contains("h5.example"), "{net}");
+        assert!(net.contains("and 3 more"), "{net}");
+        let res = section(&md, &format!("## {}", Masvs::Resilience.title()));
+        assert!(res.contains("MASTG-TEST-0039, MASTG-TEST-0226"), "{res}");
+        let plat = section(&md, &format!("## {}", Masvs::Platform.title()));
+        assert!(plat.contains("`com.shop.Main`"), "{plat}");
+        assert!(plat.contains("MASTG-TEST-0364"), "{plat}");
+        // Categories in MASVS order, empty ones left out.
+        let at = |h: &str| md.find(&format!("## {h}")).unwrap();
+        assert!(at(Masvs::Network.title()) < at(Masvs::Platform.title()));
+        assert!(at(Masvs::Platform.title()) < at(Masvs::Resilience.title()));
+        assert!(!md.contains(&format!("## {}", Masvs::Crypto.title())));
+        // The summary table counts issues and evidence per category.
+        let summary = section(&md, "## Summary");
+        assert!(
+            summary.contains(&format!("| {} | 1 | 9 |", Masvs::Network.title())),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn backend_heading_separate() {
+        let md = assessment_report(
+            &input(vec![
+                finding(FindingKind::CorsNullOrigin, "api.example", "/x"),
+                finding(FindingKind::Cleartext, "api.example", "/y"),
+            ]),
+            &[],
+        );
+        let backend = section(&md, "## Backend (outside MASVS)");
+        assert!(backend.contains("MASVS covers the app"), "{backend}");
+        assert!(backend.contains(FindingKind::CorsNullOrigin.title()));
+        let net = section(&md, &format!("## {}", Masvs::Network.title()));
+        assert!(!net.contains(FindingKind::CorsNullOrigin.title()));
+        // After every MASVS category.
+        assert!(md.find("## Backend").unwrap() > md.find("## MASVS-NETWORK").unwrap());
+    }
+
+    #[test]
+    fn suppressed_section_with_reasons() {
+        let mut i = input(vec![
+            finding(FindingKind::Cleartext, "a.example", "/users/12"),
+            finding(FindingKind::Cleartext, "a.example", "/users/13"),
+            finding(FindingKind::Cleartext, "b.example", "/x"),
+        ]);
+        let mut a = Assessment::default();
+        a.suppress(
+            SuppressKey::finding(FindingKind::Cleartext, "a.example", "/users/1"),
+            "Test server *only*, never shipped",
+            plus_one(10, 0).to_offset(UtcOffset::UTC),
+        )
+        .unwrap();
+        i.suppressions = a.suppressions;
+        let md = assessment_report(&i, &[]);
+        let net = section(&md, &format!("## {}", Masvs::Network.title()));
+        assert!(net.contains("Evidence: 1"), "{net}");
+        assert!(!net.contains("a.example"), "{net}");
+        let s = section(&md, "## Suppressed");
+        assert!(s.contains("`a.example/users/{id}`"), "{s}");
+        // The reason, escaped as Markdown, and when it was recorded, in the
+        // report's offset.
+        assert!(s.contains("Test server \\*only\\*, never shipped"), "{s}");
+        assert!(s.contains("2026-12-21 10:00 +01:00"), "{s}");
+        assert!(s.contains("hides 2 items"), "{s}");
+        // Every item suppressed: the category goes, the section stays.
+        let none = assessment_report(
+            &ReportInput {
+                items: vec![finding(FindingKind::Cleartext, "a.example", "/users/9")],
+                ..i.clone()
+            },
+            &[],
+        );
+        assert!(!none.contains("## MASVS-NETWORK"), "{none}");
+        assert!(none.contains("## Suppressed"));
+    }
+
+    #[test]
+    fn notes_appended() {
+        let mut i = input(vec![]);
+        i.notes = "## Write-up\n\nLogin ```bypassed``` <b>here</b>".into();
+        let md = assessment_report(&i, &[]);
+        // The rest of the file (the notes hold a heading of their own).
+        let notes = &md[md.find("## Notes").unwrap()..];
+        // Kept as written, inside a fence longer than any backtick run.
+        assert!(
+            notes.contains("````\n## Write-up\n\nLogin ```bypassed``` <b>here</b>\n````"),
+            "{notes}"
+        );
+        assert!(md.trim_end().ends_with("````"), "the notes come last");
+        // No notes: said so.
+        let empty = assessment_report(&input(vec![]), &[]);
+        assert!(section(&empty, "## Notes").contains("No notes"));
+    }
+
+    #[test]
+    fn time_range_24_hour_with_utc_offset() {
+        let md = assessment_report(&input(vec![]), &[]);
+        assert!(
+            md.contains("- Time range: 2026-12-21 09:05 +01:00 to 2026-12-21 17:40 +01:00"),
+            "{md}"
+        );
+        assert!(md.contains("- Saved: 2026-12-21 18:02 +01:00"), "{md}");
+        assert!(!md.contains(" PM") && !md.contains(" AM"));
+        let west = time::macros::datetime!(2026-12-21 21:30 -05:30);
+        let mut i = input(vec![]);
+        i.range = Some((west, west));
+        i.saved = west;
+        assert!(assessment_report(&i, &[]).contains("2026-12-21 21:30 -05:30"));
+        i.range = None;
+        assert!(assessment_report(&i, &[]).contains("- Time range: none"));
+    }
+
+    #[test]
+    fn secret_looking_text_listed_and_left_out_unless_ticked() {
+        let mut i = input(vec![finding(
+            FindingKind::Cleartext,
+            "api.example",
+            &format!("/k/{AWS}"),
+        )]);
+        i.notes = format!("key {AWS}");
+        let mut a = Assessment::default();
+        a.suppress(
+            SuppressKey::note("com.shop", "n"),
+            &format!("uses {AWS} on purpose"),
+            plus_one(9, 0),
+        )
+        .unwrap();
+        i.suppressions = a.suppressions;
+        i.workspace = format!("ws {AWS}");
+        let p = report_preview(&i);
+        // The workspace name, the notes and the suppression's reason; the
+        // path was redacted when the item was made.
+        assert_eq!(p.secret_looking.len(), 3, "{p:?}");
+        assert!(p.secret_looking.iter().all(|(_, rule)| *rule == "aws-key"));
+        assert_eq!(p.labels.len(), 3);
+        assert!(p.labels.iter().all(|l| !l.contains(AWS)), "{:?}", p.labels);
+        let md = assessment_report(&i, &[]);
+        assert!(!md.contains(AWS), "{md}");
+        assert_eq!(
+            md.matches("[left out: looks like aws-key]").count(),
+            3,
+            "{md}"
+        );
+        // Ticked: only that one comes back.
+        let notes = p
+            .secret_looking
+            .iter()
+            .zip(&p.labels)
+            .find(|(_, l)| l.as_str() == "Your notes")
+            .map(|((i, _), _)| *i)
+            .unwrap();
+        let md = assessment_report(&i, &[notes]);
+        assert_eq!(md.matches(AWS).count(), 1, "{md}");
+        assert!(section(&md, "## Notes").contains(AWS));
+        // An index that isn't a secret-looking piece includes nothing.
+        let others: Vec<usize> = (0..200)
+            .filter(|n| p.secret_looking.iter().all(|(i, _)| i != n))
+            .collect();
+        let md = assessment_report(&i, &others);
+        assert_eq!(md.matches("[left out").count(), 3, "{md}");
+    }
+
+    #[test]
+    fn no_launcher_history_or_script_names() {
+        // The input has no place for them, and the report never names them.
+        let mut i = input(vec![finding(FindingKind::Cleartext, "a.example", "/")]);
+        i.notes = "plain".into();
+        let md = assessment_report(&i, &[]);
+        let lower = md.to_lowercase();
+        for word in ["launcher", "script", "history", "frida"] {
+            assert!(!lower.contains(word), "{word} in {md}");
+        }
+        let src = include_str!("assessment.rs");
+        let start = src.find("// ---- The assessment report").unwrap();
+        let end = src.find("#[cfg(test)]\nmod tests").unwrap();
+        let report_src = &src[start..end];
+        for word in ["launcher", "ScriptStore", "history"] {
+            assert!(!report_src.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn app_text_is_escaped_in_the_report() {
+        let i = ReportInput {
+            items: vec![
+                ReportItem::note("com.x", "Path '/[a](javascript:x)': <img src=x> # h"),
+                ReportItem::exported(ComponentKind::Service, "a`b|c"),
+            ],
+            apps: vec!["com.x</td>".into()],
+            ..input(vec![])
+        };
+        let md = assessment_report(&i, &[]);
+        assert!(!md.contains("](javascript"), "{md}");
+        // Every `<` and `[` escaped.
+        assert!(md.contains("\\<img") && !md.contains(" <img"), "{md}");
+        assert!(md.contains("\\[a\\]"), "{md}");
+        assert!(md.contains("`a'b\\|c`"), "{md}");
+        // Names are code spans, where nothing is rendered.
+        assert!(md.contains("- Apps: `com.x</td>`"), "{md}");
+    }
+
+    #[test]
+    fn debug_shows_lengths_only() {
+        let mut i = input(vec![finding(FindingKind::Cleartext, "secret.example", "/")]);
+        i.notes = "hunter2".into();
+        let d = format!("{i:?}");
+        assert!(
+            !d.contains("hunter2") && !d.contains("secret.example"),
+            "{d}"
+        );
     }
 }

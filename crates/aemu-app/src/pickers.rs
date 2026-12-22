@@ -92,6 +92,14 @@ pub enum Pick {
         run: aemu_core::RunId,
         filter: aemu_core::OutputFilter,
     },
+    /// Where the Workspace tab's assessment report of workspace `id` goes:
+    /// the report of `input` as its preview showed it, with the ticked
+    /// secret-looking pieces `include` (M7 F10).
+    SaveAssessmentReport {
+        id: String,
+        include: Vec<usize>,
+        input: Box<aemu_core::ReportInput>,
+    },
     /// A GPX or KML route for the Device tab's Location group ("Open
     /// route…"). The app reads it at once (`open_route`: capped, a plain
     /// file only) and hands the tracks to the tab; nothing is sent.
@@ -200,6 +208,12 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Open route")
             .add_filter("Route (GPX or KML)", &["gpx", "kml", "kmz"])
             .pick_file()
+            .map(|p| vec![p]),
+        Pick::SaveAssessmentReport { .. } => dialog
+            .set_title("Save assessment report")
+            .add_filter("Markdown", &["md"])
+            .set_file_name("assessment-report.md")
+            .save_file()
             .map(|p| vec![p]),
         Pick::SaveFridaOutput { .. } => dialog
             .set_title("Save output as text")
@@ -400,6 +414,18 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
         Pick::PayloadFile { .. } => vec![],
         // The chosen path goes to the Database view (`db_cell_file`).
         Pick::DbCellSave { .. } | Pick::DbCellOpen => vec![],
+        Pick::SaveAssessmentReport { id, include, input } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Workspace(WorkspaceCommand::Report {
+                    id: id.clone(),
+                    dest,
+                    include: include.clone(),
+                    input: input.clone(),
+                })
+            })
+            .collect(),
         // The core checks the file (a plain session file within its caps).
         Pick::WorkspaceTrafficFile { id } => paths
             .into_iter()

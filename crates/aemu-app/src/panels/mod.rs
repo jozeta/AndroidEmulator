@@ -14,6 +14,7 @@ pub mod adb_complete;
 pub mod app_detail;
 pub mod app_report;
 pub mod apps;
+pub mod assessment;
 pub mod capture;
 pub mod certs;
 pub mod classes;
@@ -352,6 +353,9 @@ pub struct Tools {
     /// the shown app's were made for.
     reports_hl: highlights::Relisted<String>,
     report_made: Option<(String, u64, u64)>,
+    /// The workspace's suppressions and the "Not an issue…" and
+    /// assessment report dialogs (M7 F10).
+    pub assessment: assessment::AssessmentState,
 }
 
 /// The most Logcat lines matched with the highlight words per frame.
@@ -412,6 +416,7 @@ impl Default for Tools {
             trace_progress: (0, 0),
             reports_hl: highlights::Relisted::with_cap(highlights::MAX_REPORT_APPS),
             report_made: None,
+            assessment: assessment::AssessmentState::default(),
         }
     }
 }
@@ -1686,9 +1691,86 @@ impl Tools {
                 workspace::TabRequest::PickTrafficFile(id) => {
                     self.pick = Some(Pick::WorkspaceTrafficFile { id });
                 }
+                workspace::TabRequest::AssessmentReport => self.assessment.want_report = true,
                 other @ (workspace::TabRequest::NewFromDevice
                 | workspace::TabRequest::OpenLibrary
                 | workspace::TabRequest::CloseWorkspace) => self.window_requests.push(other),
+            }
+        }
+    }
+
+    /// The workspace's suppressions as the app last heard them; whether
+    /// the window must redraw.
+    pub fn set_suppressions(&mut self, list: Option<Arc<Vec<aemu_core::Suppression>>>) -> bool {
+        let ws = self.workspace.link.as_ref().map(|l| l.id.clone());
+        self.assessment.set(ws.as_deref(), list)
+    }
+
+    /// The assessment report of device `id` (M7 F10 D10.3): this window's
+    /// findings and TLS rejections (the traffic shown), the App analysis
+    /// reports analysed here, the workspace's suppressions and notes as
+    /// edited. Times at this computer's offset. Nothing else: no command
+    /// run and no script.
+    pub fn report_input(&self, id: &str, kind: DeviceKind) -> Option<aemu_core::ReportInput> {
+        let link = self.workspace.link.as_ref()?;
+        let mut items = self.traffic.report_items(id, kind);
+        let mut apps = self.traffic.report_apps(id);
+        for r in self.apps.analysed() {
+            items.extend(app_report::report_items(r));
+            apps.insert(r.manifest.package.clone());
+        }
+        items.truncate(aemu_core::MAX_REPORT_ITEMS);
+        let device = self
+            .workspace
+            .details
+            .as_ref()
+            .and_then(|d| d.manifest.device.as_ref())
+            .map_or_else(|| id.to_owned(), |d| d.display_name.clone());
+        Some(aemu_core::ReportInput {
+            workspace: link.name.clone(),
+            range: self
+                .traffic
+                .report_range(id)
+                .map(|(a, b)| (aemu_core::local_time(a), aemu_core::local_time(b))),
+            saved: aemu_core::local_time(aemu_core::OffsetDateTime::now_utc()),
+            devices: vec![device],
+            apps: apps.into_iter().collect(),
+            items,
+            suppressions: self.assessment.cx.list.to_vec(),
+            notes: self.workspace.notes.clone(),
+            app_version: aemu_platform::app_version().to_owned(),
+        })
+    }
+
+    /// The views' "Not an issue…" requests, and the dialogs (M7 F10).
+    fn assessment_ui(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        kind: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
+        let mut actions = self.traffic.take_suppress_actions();
+        actions.extend(self.apps.take_suppress_actions());
+        self.assessment.apply(actions, out);
+        if std::mem::take(&mut self.assessment.want_report)
+            && let (Some(link), Some(input)) =
+                (self.workspace.link.clone(), self.report_input(id, kind))
+        {
+            self.assessment.report = Some(assessment::ReportDialog::new(&link.id, input));
+        }
+        if let Some(d) = &mut self.assessment.dialog
+            && assessment::suppress_dialog_ui(ctx, d, out)
+        {
+            self.assessment.dialog = None;
+        }
+        if let Some(d) = &mut self.assessment.report {
+            let (pick, closed) = assessment::report_dialog_ui(ctx, d);
+            if let Some(pick) = pick {
+                self.pick = Some(pick);
+            }
+            if closed {
+                self.assessment.report = None;
             }
         }
     }
@@ -1719,6 +1801,16 @@ impl Tools {
     ) {
         // Whatever the tab: the workspace open on the device and its Save.
         workspace::workspace_header(ui, &mut self.workspace, out);
+        // The views offer "Not an issue…" for the workspace open here.
+        if self.assessment.cx.workspace.as_deref()
+            != self.workspace.link.as_ref().map(|l| l.id.as_str())
+        {
+            // Another workspace: its list comes from the app.
+            let ws = self.workspace.link.as_ref().map(|l| l.id.clone());
+            self.assessment.set(ws.as_deref(), None);
+        }
+        self.traffic.set_suppress(&self.assessment.cx);
+        self.apps.set_suppress(&self.assessment.cx);
         // The Search memory window stays while another tab shows.
         let runs = self
             .frida
@@ -1946,6 +2038,7 @@ impl Tools {
             }
         }
         self.workspace_requests(out);
+        self.assessment_ui(ui.ctx(), id, device, out);
         if shell {
             self.notice_action(band_action.get(), id, out);
         }

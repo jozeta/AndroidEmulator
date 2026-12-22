@@ -77,7 +77,14 @@ pub struct AppsView {
     /// Summary opens of reports gone before the open's id came: the first
     /// answer to one gets its `Close` (at most [`MAX_WB_ORPHANS`] kept).
     wb_orphans: VecDeque<u64>,
+    /// The installed apps' reports analysed in this window, newest last
+    /// (at most [`MAX_ANALYSED`]; one per package), for the assessment
+    /// report.
+    analysed: VecDeque<Arc<AppReport>>,
 }
+
+/// Installed apps' reports kept for the assessment report.
+const MAX_ANALYSED: usize = 16;
 
 /// Summary opens of gone reports remembered at most (the core answers an
 /// open at once, so one waits a moment at most).
@@ -282,8 +289,46 @@ impl AppsView {
     /// for it takes the report; a late or unknown id is dropped.
     pub fn set_report(&mut self, id: u64, report: Arc<AppReport>) {
         if let Some(v) = self.report_of(id) {
-            v.loaded(id, report);
+            let installed = matches!(v.source, app_report::Source::App(_));
+            v.loaded(id, Arc::clone(&report));
+            if installed {
+                let package = &report.manifest.package;
+                self.analysed.retain(|r| &r.manifest.package != package);
+                self.analysed.push_back(report);
+                if self.analysed.len() > MAX_ANALYSED {
+                    self.analysed.pop_front();
+                }
+            }
         }
+    }
+
+    /// The installed apps' reports analysed in this window (M7 F10).
+    pub fn analysed(&self) -> impl Iterator<Item = &Arc<AppReport>> {
+        self.analysed.iter()
+    }
+
+    /// The workspace's suppressions, for every report's notes.
+    pub fn set_suppress(&mut self, cx: &super::assessment::SuppressCtx) {
+        for v in self
+            .detail
+            .as_mut()
+            .map(|d| &mut d.report)
+            .into_iter()
+            .chain(self.file_reports.iter_mut())
+        {
+            v.suppress = cx.clone();
+        }
+    }
+
+    /// What the reports' "Not an issue…" controls asked for.
+    pub fn take_suppress_actions(&mut self) -> Vec<super::assessment::SuppressAction> {
+        self.detail
+            .as_mut()
+            .map(|d| &mut d.report)
+            .into_iter()
+            .chain(self.file_reports.iter_mut())
+            .flat_map(|v| v.take_actions())
+            .collect()
     }
 
     /// The analysis with request id `id` failed (refused, timed out or

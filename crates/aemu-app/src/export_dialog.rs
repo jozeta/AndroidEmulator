@@ -41,6 +41,10 @@ pub const PAUSE_INCLUDED: &str =
     "The Intercept pause condition, which looks like it holds a secret, is included.";
 pub const FROM_SESSION: &str = "Made from a traffic recording, without a device.";
 pub const NOTHING_LEFT_OUT: &str = "Everything in the file was imported.";
+/// The import report's line for a bundle whose suppressions file failed its
+/// checks (left out whole; the rest was imported).
+pub const SUPPRESSIONS_DROPPED: &str = "The items marked Not an issue (assessment.json) couldn't \
+     be read and were left out; the rest of the workspace was imported.";
 pub const CLOSE_GOES_ON: &str =
     "The export goes on if you close this; a message says when it is saved.";
 
@@ -64,6 +68,30 @@ pub fn secret_rules_label(n: usize) -> String {
         1 => "Include 1 rule that looks like it holds a secret".into(),
         n => format!("Include {n} rules that look like they hold secrets"),
     }
+}
+
+/// "Include 2 suppressions that look like they hold secrets": their own
+/// tick, apart from the rules'.
+pub fn secret_suppressions_label(n: usize) -> String {
+    match n {
+        1 => "Include 1 suppression that looks like it holds a secret".into(),
+        n => format!("Include {n} suppressions that look like they hold secrets"),
+    }
+}
+
+/// The count line of the suppressions (`total`, of which `secret` look
+/// like they hold secrets; `included`: their tick is on).
+pub fn suppressions_line(total: usize, secret: usize, included: bool) -> String {
+    let items = if total == 1 { "item" } else { "items" };
+    if secret == 0 || included {
+        return format!("{total} {items} marked Not an issue are exported, with their reasons.");
+    }
+    let verb = if secret == 1 {
+        "looks like it holds a secret and is"
+    } else {
+        "look like they hold secrets and are"
+    };
+    format!("{total} {items} marked Not an issue: {secret} {verb} left out.")
 }
 
 fn flows(n: u64) -> String {
@@ -452,6 +480,27 @@ impl ExportDialog {
                 }
             }
         }
+        // Suppressions (M7 F10): a count line, and the secret-looking ones'
+        // own tick (never the rules').
+        if p.suppressions > 0 {
+            ui.add_space(6.0);
+            let line = suppressions_line(
+                p.suppressions,
+                p.secret_suppressions,
+                self.options.secret_suppressions,
+            );
+            if p.secret_suppressions > 0 && !self.options.secret_suppressions {
+                ui.add(egui::Label::new(RichText::new(line).color(warn)).wrap());
+            } else {
+                muted(ui, line);
+            }
+        }
+        if p.secret_suppressions > 0 {
+            ui.checkbox(
+                &mut self.options.secret_suppressions,
+                secret_suppressions_label(p.secret_suppressions),
+            );
+        }
     }
 }
 
@@ -509,7 +558,15 @@ impl ImportReportDialog {
         if r.from_session {
             out.push(FROM_SESSION.to_owned());
         }
-        match r.skipped_entries {
+        // A dropped `assessment.json` is counted as skipped too, but said
+        // as itself.
+        if r.assessment_dropped {
+            out.push(SUPPRESSIONS_DROPPED.to_owned());
+        }
+        let others = r
+            .skipped_entries
+            .saturating_sub(usize::from(r.assessment_dropped));
+        match others {
             0 => {}
             1 => out.push("1 entry wasn't ours and was skipped".into()),
             n => out.push(format!("{n} entries weren't ours and were skipped")),
@@ -681,6 +738,64 @@ mod tests {
         assert_eq!(t.iter().filter(|s| *s == OVER_CAP).count(), 2, "{t:?}");
         click_in(&mut d, "t-two · 3.0 MB · 1 flow");
         assert_eq!(d.options.traffic, ["t-one"], "it can't be ticked");
+    }
+
+    /// T21 carry-over: secret-looking suppressions have their own tick and
+    /// a count line, apart from the rules' tick; off by default.
+    #[test]
+    fn secret_suppressions_listed_and_separate_tick() {
+        let mut p = preview();
+        p.suppressions = 5;
+        p.secret_suppressions = 2;
+        p.secret_rules = 1;
+        let mut d = dialog(p);
+        assert!(!d.options.secret_suppressions);
+        let t = drawn(&mut d);
+        let label = secret_suppressions_label(2);
+        assert_eq!(
+            label,
+            "Include 2 suppressions that look like they hold secrets"
+        );
+        assert!(has(&t, &label), "{t:?}");
+        assert!(has(&t, &suppressions_line(5, 2, false)), "{t:?}");
+        assert!(has(&t, &secret_rules_label(1)), "{t:?}");
+        // The rules' tick leaves the suppressions alone, and the other way.
+        click_in(&mut d, &secret_rules_label(1));
+        assert!(d.options.secret_rules && !d.options.secret_suppressions);
+        click_in(&mut d, &label);
+        assert!(d.options.secret_suppressions);
+        assert!(has(&drawn(&mut d), &suppressions_line(5, 2, true)));
+        let Some(Command::Workspace(WorkspaceCommand::Export { options, .. })) =
+            d.start(PathBuf::from("/tmp/x/s.aemuworkspace"))
+        else {
+            panic!("an export");
+        };
+        assert!(options.secret_suppressions);
+        // Only suppressions look secret: their tick shows without the
+        // rules' one.
+        let mut p = preview();
+        p.suppressions = 1;
+        p.secret_suppressions = 1;
+        let t = drawn(&mut dialog(p));
+        assert!(has(&t, &secret_suppressions_label(1)), "{t:?}");
+        assert!(!t.iter().any(|s| s.contains("rule")), "{t:?}");
+        // Plain suppressions: a count line, no tick.
+        let mut p = preview();
+        p.suppressions = 3;
+        let t = drawn(&mut dialog(p));
+        assert!(has(&t, &suppressions_line(3, 0, false)), "{t:?}");
+        assert!(
+            !t.iter()
+                .any(|s| s.starts_with("Include") && s.contains("suppression"))
+        );
+        assert_eq!(
+            suppressions_line(3, 0, false),
+            "3 items marked Not an issue are exported, with their reasons."
+        );
+        assert_eq!(
+            suppressions_line(5, 2, false),
+            "5 items marked Not an issue: 2 look like they hold secrets and are left out."
+        );
     }
 
     #[test]
@@ -916,7 +1031,32 @@ mod tests {
             notes_cut: true,
             certificate_dropped: true,
             from_session: false,
+            assessment_dropped: false,
         }
+    }
+
+    /// T21 carry-over: a bad `assessment.json` is dropped whole and counted
+    /// as skipped; the report says so as itself, not as "not ours".
+    #[test]
+    fn import_report_says_suppressions_were_dropped() {
+        let r = ImportReport {
+            skipped_entries: 1,
+            assessment_dropped: true,
+            ..report()
+        };
+        let t = report_texts(&mut ImportReportDialog::new(r));
+        assert!(has(&t, SUPPRESSIONS_DROPPED), "{t:?}");
+        assert!(!t.iter().any(|s| s.contains("wasn't ours")), "{t:?}");
+        assert!(!has(&t, NOTHING_LEFT_OUT));
+        // With other skipped entries, they are counted apart.
+        let r = ImportReport {
+            skipped_entries: 3,
+            assessment_dropped: true,
+            ..report()
+        };
+        let t = report_texts(&mut ImportReportDialog::new(r));
+        assert!(has(&t, SUPPRESSIONS_DROPPED), "{t:?}");
+        assert!(has(&t, "2 entries weren't ours and were skipped"), "{t:?}");
     }
 
     fn report_texts(d: &mut ImportReportDialog) -> Vec<String> {

@@ -161,9 +161,10 @@ pub use aemu_sdk::{
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
 pub use assessment::{
     ASSESSMENT_FILE, ASSESSMENT_VERSION, Assessment, MAX_ASSESSMENT_BYTES, MAX_KEY_TEXT,
-    MAX_REASON_CHARS, MAX_SUPPRESSIONS, NO_WORKSPACE, REASON_EMPTY, REASON_TOO_LONG, SuppressKey,
-    Suppression, TOO_MANY_SUPPRESSIONS, check_reason, reject_reason_id, suppress_disabled_reason,
-    with_suppressions,
+    MAX_REASON_CHARS, MAX_REPORT_ITEMS, MAX_SUPPRESSIONS, NO_WORKSPACE, REASON_EMPTY,
+    REASON_TOO_LONG, REPORT_EXAMPLES, ReportInput, ReportItem, ReportPreview, SuppressKey,
+    Suppression, TOO_MANY_SUPPRESSIONS, assessment_report, check_reason, local_time,
+    reject_reason_id, report_preview, suppress_disabled_reason, with_suppressions,
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
@@ -393,13 +394,13 @@ pub use workspace::{
     MAX_CAPTURE_BYTES, MAX_CAPTURE_PARTS, MAX_FRIDA_PLAN,
     MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES, MAX_SCRIPTS_BYTES,
     MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace, NotesText,
-    PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, ReopenDetails,
-    ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind, StepState, StoredWorkspace,
-    TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
-    WorkspaceDetails, WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin,
-    WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary, build_plan,
-    check_name as check_workspace_name, install_step_for, is_part_name, is_snapshot_name,
-    proxy_step_for,
+    PROXY_INSTALLS_CA, REOPEN_BOOT_LIMIT, REOPEN_FAILED, REOPEN_PLAN_FAILED, REPORT_FAILED,
+    REPORT_SAVED, ReopenDetails, ReopenFacts, ReopenPlan, ReopenStep, SaveReport, StepKind,
+    StepState, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT, WORKSPACE_VERSION,
+    WorkspaceCommand, WorkspaceDetails, WorkspaceError, WorkspaceId, WorkspaceManifest,
+    WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary,
+    build_plan, check_name as check_workspace_name, install_step_for, is_part_name,
+    is_snapshot_name, proxy_step_for,
 };
 
 /// The SQLite browser's and editor's types (from `aemu-sqlite`): the UI

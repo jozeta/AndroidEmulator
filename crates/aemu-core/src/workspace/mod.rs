@@ -19,7 +19,7 @@ use aemu_sdk::UserError;
 use time::OffsetDateTime;
 
 use crate::Event;
-use crate::assessment::SuppressKey;
+use crate::assessment::{ReportInput, SuppressKey};
 use crate::state::{Core, SharedCore, uerr};
 
 pub use bundle::{ExportOptions, ExportPreview};
@@ -37,6 +37,10 @@ pub use store::*;
 
 /// The title of an export that failed (`Event::Error`).
 pub const EXPORT_FAILED: &str = "Couldn't export the workspace";
+/// What `Event::Saved` names for an assessment report.
+pub const REPORT_SAVED: &str = "Assessment report";
+/// The title of an assessment report that couldn't be saved.
+pub const REPORT_FAILED: &str = "Couldn't save the assessment report";
 /// The title of an export preview that couldn't be made.
 pub const EXPORT_PREVIEW_FAILED: &str = "Couldn't prepare the export";
 /// The title of an import that failed.
@@ -188,6 +192,20 @@ pub enum WorkspaceCommand {
     Unsuppress {
         id: String,
         key: SuppressKey,
+    },
+    /// Write the assessment report of workspace `id` (M7 F10 D10.3), made
+    /// from `input` as its preview showed it, to `dest` (a path the user
+    /// chose; a file there is replaced whole, a link there replaced, never
+    /// followed). `include` holds the numbers of the secret-looking pieces
+    /// the user ticked (`ReportPreview::secret_looking`); every other one
+    /// is left out. Refused while workspace `id` can't be read. Answered
+    /// with `Event::Saved` ([`REPORT_SAVED`]) or `Event::Error`
+    /// ([`REPORT_FAILED`]).
+    Report {
+        id: String,
+        dest: PathBuf,
+        include: Vec<usize>,
+        input: Box<ReportInput>,
     },
 }
 
@@ -349,6 +367,18 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("Unsuppress")
                 .field("id", &len(id))
                 .field("key", key)
+                .finish(),
+            WorkspaceCommand::Report {
+                id,
+                dest,
+                include,
+                input,
+            } => f
+                .debug_struct("Report")
+                .field("id", &len(id))
+                .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
+                .field("include", &include.len())
+                .field("input", input)
                 .finish(),
         }
     }
@@ -662,6 +692,31 @@ async fn run_ticketed(
             .await
             .map_err(|e| werr("Couldn't remove the suppression", &e))?;
             core.emit(Event::Suppressions { id, list });
+            return Ok(());
+        }
+        WorkspaceCommand::Report {
+            id,
+            dest,
+            include,
+            input,
+        } => {
+            let path = dest.clone();
+            blocking(core, move |c| {
+                // The workspace is still there (it may have been deleted
+                // since the preview).
+                c.workspaces.load(&parse_id(&id)?)?;
+                let md = crate::assessment::assessment_report(&input, &include);
+                crate::proxy::write_replacing(&dest, |out| {
+                    std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
+                })
+                .map_err(WorkspaceError::Io)
+            })
+            .await
+            .map_err(|e| werr(REPORT_FAILED, &e))?;
+            core.emit(Event::Saved {
+                what: REPORT_SAVED.into(),
+                path,
+            });
             return Ok(());
         }
         WorkspaceCommand::UpdateScripts { id, device } => {
@@ -1066,6 +1121,76 @@ mod tests {
             reason: "password=hunter2".into(),
         };
         assert!(!format!("{cmd:?}").contains("hunter2"));
+    }
+
+    /// M7 T22: Report writes the report of the input shown in the preview,
+    /// with only the ticked secret-looking pieces; a gone workspace writes
+    /// nothing.
+    #[tokio::test]
+    async fn report_command_writes_the_previewed_report() {
+        use crate::assessment::{ReportInput, ReportItem, report_preview};
+        let (dir, core, id, events) = fx();
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+        let now = OffsetDateTime::now_utc();
+        let input = ReportInput {
+            workspace: "Assessment".into(),
+            range: None,
+            saved: now,
+            devices: vec![DEV.into()],
+            apps: vec![],
+            items: vec![ReportItem::finding(
+                crate::FindingKind::Cleartext,
+                "a.example",
+                "/x",
+            )],
+            suppressions: vec![],
+            notes: format!("found {aws}"),
+            app_version: "1.5.0".into(),
+        };
+        assert_eq!(report_preview(&input).secret_looking.len(), 1);
+        let dest = dir.path().join("report.md");
+        run(
+            &core,
+            WorkspaceCommand::Report {
+                id: id.to_string(),
+                dest: dest.clone(),
+                include: vec![],
+                input: Box::new(input.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&dest).unwrap();
+        assert!(md.starts_with("# Assessment report"), "{md}");
+        assert!(md.contains("`a.example/x`") && !md.contains(aws), "{md}");
+        assert!(events.try_iter().any(|e| matches!(
+            e,
+            Event::Saved { ref what, ref path } if what == REPORT_SAVED && *path == dest
+        )));
+        // Debug shows no text of the input.
+        let cmd = WorkspaceCommand::Report {
+            id: id.to_string(),
+            dest: dest.clone(),
+            include: vec![0],
+            input: Box::new(input.clone()),
+        };
+        assert!(!format!("{cmd:?}").contains(aws));
+        // A workspace that is gone: refused, nothing written.
+        core.workspaces.delete(&id).unwrap();
+        let other = dir.path().join("other.md");
+        let err = run(
+            &core,
+            WorkspaceCommand::Report {
+                id: id.to_string(),
+                dest: other.clone(),
+                include: vec![],
+                input: Box::new(input),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:?}").contains(REPORT_FAILED), "{err:?}");
+        assert!(!other.exists());
     }
 
     #[tokio::test]

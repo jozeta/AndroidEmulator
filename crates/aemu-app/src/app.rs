@@ -710,6 +710,16 @@ impl App {
             if window.set_workspace_link(self.state.links.get(id).cloned()) {
                 ctx.request_repaint_of(window.viewport());
             }
+            // The suppressions of the workspace open on it (M7 F10).
+            let list = self
+                .state
+                .links
+                .get(id)
+                .and_then(|l| self.state.suppressions.get(&l.id))
+                .cloned();
+            if window.set_suppressions(list) {
+                ctx.request_repaint_of(window.viewport());
+            }
             // "New workspace from this device…" in its Workspace tab.
             if window.take_new_workspace_request() {
                 self.dialog = Some(Dialog::NewWorkspace(NewWorkspaceDraft::for_device(id)));

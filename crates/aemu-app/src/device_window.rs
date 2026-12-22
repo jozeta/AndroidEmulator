@@ -919,6 +919,15 @@ impl DeviceWindow {
         true
     }
 
+    /// The suppressions of the workspace open on the device (M7 F10), as
+    /// the app last heard them; true if the window must redraw.
+    pub fn set_suppressions(
+        &self,
+        list: Option<std::sync::Arc<Vec<aemu_core::Suppression>>>,
+    ) -> bool {
+        lock(&self.state).tools.set_suppressions(list)
+    }
+
     /// A workspace event for the Workspace tab and the close prompt.
     pub fn workspace_event(&self, event: &aemu_core::Event) {
         let mut st = lock(&self.state);
