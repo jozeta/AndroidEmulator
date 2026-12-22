@@ -29,7 +29,8 @@ mod tests;
 
 pub use install::{
     APP_CHANGED, INSTALLED_NEWER, InstallFacts, Installed, MIN_INSTALL_API, NEEDS_ANDROID_7,
-    OLDER_TICK, UNINSTALLED_NOTE, api_supported, install_confirm, install_failure, parse_installed,
+    OLDER_TICK, SET_CHANGED, UNINSTALLED_NOTE, api_supported, install_confirm, install_failure,
+    parse_installed,
 };
 pub use signkey::{
     APK_SIGNING_ACCOUNT, CERT_FILE, CERT_YEARS, CREATE_KEY_CONFIRM, NO_KEY, PatchError,
@@ -108,17 +109,20 @@ pub enum PatchCommand {
     /// `device`: `InstallFacts`.
     InstallFacts { device: String, apk: PathBuf },
     /// Installs the patched base `apk` with its re-signed splits found
-    /// beside it, after the confirm `InstallFacts` gave:
-    /// `confirmed_installed` is the installed version that confirm showed
-    /// (`InstallFacts.installed`'s version code; `None` when it showed the
-    /// app as not installed, so it named no uninstall). When the device
-    /// shows anything else now, Install is refused with [`APP_CHANGED`]
-    /// before anything runs; otherwise `pm uninstall` runs only when the
-    /// confirm named it. `Installed`.
+    /// beside it, after the confirm `InstallFacts` gave: `package` and
+    /// `patched` are the set it named, `confirmed_installed` the installed
+    /// app it showed (`InstallFacts.installed`: its version and signers;
+    /// `None` when it showed the app as not installed, so it named no
+    /// uninstall). When the set read now is another, Install is refused
+    /// with [`SET_CHANGED`]; when the device shows anything else now, with
+    /// [`APP_CHANGED`], before anything runs; otherwise `pm uninstall` runs
+    /// only when the confirm named it. `Installed`.
     Install {
         device: String,
         apk: PathBuf,
-        confirmed_installed: Option<u64>,
+        package: String,
+        patched: u64,
+        confirmed_installed: Option<Installed>,
         accept_older: bool,
     },
 }
@@ -171,13 +175,17 @@ impl fmt::Debug for PatchCommand {
             PatchCommand::Install {
                 device,
                 apk,
+                package,
+                patched,
                 confirmed_installed,
                 accept_older,
             } => write!(
                 f,
-                "Install(device: {} bytes, apk: {} bytes, confirmed_installed: {confirmed_installed:?}, accept_older: {accept_older})",
+                "Install(device: {} bytes, apk: {} bytes, package: {} bytes, patched: {patched}, confirmed_installed: {:?}, accept_older: {accept_older})",
                 device.len(),
-                len(apk)
+                len(apk),
+                package.len(),
+                confirmed_installed.as_ref().map(|i| i.version_code)
             ),
         }
     }
@@ -499,13 +507,22 @@ pub(crate) async fn run(core: &SharedCore, cmd: PatchCommand) {
         PatchCommand::Install {
             device,
             apk,
+            package,
+            patched,
             confirmed_installed,
             accept_older,
         } => (
             0,
-            install(core, &device, &apk, confirmed_installed, accept_older)
-                .await
-                .map_or_else(failed, |()| PatchUpdate::Installed),
+            install(
+                core,
+                &device,
+                &apk,
+                (&package, patched),
+                confirmed_installed.as_ref(),
+                accept_older,
+            )
+            .await
+            .map_or_else(failed, |()| PatchUpdate::Installed),
         ),
     };
     send(core, request, update);
@@ -917,12 +934,7 @@ pub(crate) fn write_patched(
         tmps.0.push(tmp.clone());
         aemu_apk::sign_apk(&unsigned, &tmp, key.key.expose(), &key.cert)
             .map_err(|e| not_written("Couldn't sign the patched APK", e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| not_written("Couldn't sign the patched APK", e.to_string()))?;
-        }
+        // `sign_apk` creates it owner-only.
         let _ = std::fs::remove_file(&unsigned);
         let checked = verify(&tmp).map_err(|e| {
             not_written(
@@ -1133,19 +1145,23 @@ async fn local_set(
 }
 
 /// Installs after the confirm: everything is read again here (the device
-/// may have stopped, the app changed: [`install::install_on`] refuses when
-/// it shows other than `confirmed_installed`), and an installed newer
-/// version needs `accept_older`.
+/// may have stopped, the set or the app changed: refused when the set isn't
+/// `confirmed_set`, the package and patched version the confirm named, and
+/// [`install::install_on`] refuses when the device shows other than
+/// `confirmed_installed`), and an installed newer version needs
+/// `accept_older`.
 async fn install(
     core: &SharedCore,
     device: &str,
     apk: &Path,
-    confirmed_installed: Option<u64>,
+    confirmed_set: (&str, u64),
+    confirmed_installed: Option<&Installed>,
     accept_older: bool,
 ) -> Result<(), UserError> {
     device_checked(core, device)?;
     let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
     let (set, package, patched) = local_set(core, apk).await?;
+    install::set_matches_confirm(&package, patched, confirmed_set.0, confirmed_set.1)?;
     let done = install::install_on(
         &adb,
         &serial,

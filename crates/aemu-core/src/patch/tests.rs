@@ -994,7 +994,7 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         7,
         std::slice::from_ref(&base),
-        Some(7),
+        Some(&installed(7)),
         false,
     )
     .await
@@ -1038,7 +1038,7 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         7,
         &[base.clone(), split],
-        Some(7),
+        Some(&installed(7)),
         false,
     )
     .await
@@ -1095,16 +1095,24 @@ async fn install_commands_exact_no_r_no_d() {
         "com.a",
         6,
         std::slice::from_ref(&base),
-        Some(7),
+        Some(&installed(7)),
         false,
     )
     .await
     .unwrap_err();
     assert!(e.title.starts_with(INSTALLED_NEWER), "{e:?}");
     assert_eq!(calls(&log).len(), 1);
-    install::install_on(&adb, "emulator-5554", "com.a", 6, &[base], Some(7), true)
-        .await
-        .unwrap();
+    install::install_on(
+        &adb,
+        "emulator-5554",
+        "com.a",
+        6,
+        &[base],
+        Some(&installed(7)),
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(calls(&log).len(), 4);
 }
 
@@ -1153,7 +1161,7 @@ async fn install_errors_mapped_as_install_apk() {
         "com.a",
         7,
         &[PathBuf::from("/p/x.apk")],
-        Some(7),
+        Some(&installed(7)),
         false,
     )
     .await
@@ -1184,14 +1192,14 @@ async fn install_refused_when_app_changed_since_confirm() {
     // Confirmed as not installed (no data-loss sentence), installed now.
     for (name, rules, confirmed) in [
         ("was-none", installed_v7.to_vec(), None),
-        ("other-version", installed_v7.to_vec(), Some(5)),
+        ("other-version", installed_v7.to_vec(), Some(installed(5))),
         (
             "gone-now",
             vec![
                 AdbRule::ok("*\"'dumpsys' 'package' 'com.a'\"*", "Packages:\n"),
                 AdbRule::ok("*install*", "Success\n"),
             ],
-            Some(7),
+            Some(installed(7)),
         ),
     ] {
         let (bin, log) = scripted_adb(&fresh_dir(dir.path(), name), &rules);
@@ -1202,7 +1210,7 @@ async fn install_refused_when_app_changed_since_confirm() {
             "com.a",
             7,
             std::slice::from_ref(&base),
-            confirmed,
+            confirmed.as_ref(),
             true,
         )
         .await
@@ -1212,6 +1220,58 @@ async fn install_refused_when_app_changed_since_confirm() {
         assert_eq!(c.len(), 1, "{name}: only the dumpsys read ran: {c:?}");
         assert!(!c.iter().flatten().any(|w| w == "uninstall"), "{name}");
     }
+}
+
+/// Final review item 6: the same version with other signers than the
+/// confirm showed is refused before the uninstall.
+#[cfg(unix)]
+#[tokio::test]
+async fn install_refused_when_signers_changed_since_confirm() {
+    use aemu_testkit::scripts::{AdbRule, DUMPSYS_PACKAGE_API34, scripted_adb};
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, log) = scripted_adb(
+        dir.path(),
+        &[
+            AdbRule::ok("*\"'dumpsys' 'package' 'com.a'\"*", DUMPSYS_PACKAGE_API34),
+            AdbRule::ok("*\"'pm' 'uninstall' 'com.a'\"*", "Success\n"),
+            AdbRule::ok("*install*", "Success\n"),
+        ],
+    );
+    let adb = aemu_adb::Adb::new(bin, 5137, vec![]);
+    let mut confirmed = installed(7);
+    confirmed.signers = vec!["0badc0de".into()];
+    let e = install::install_on(
+        &adb,
+        "emulator-5554",
+        "com.a",
+        7,
+        &[PathBuf::from("/p/com.a-7-20261221T090507.apk")],
+        Some(&confirmed),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.title, install::APP_CHANGED);
+    let c = calls(&log);
+    assert!(!c.iter().flatten().any(|w| w == "uninstall"), "{c:?}");
+}
+
+/// Final review item 6: a confirm made for another package or patched
+/// version than the set Install reads now is refused.
+#[test]
+fn install_refused_when_the_set_differs_from_the_confirm() {
+    assert!(install::set_matches_confirm("com.a", 7, "com.a", 7).is_ok());
+    for (pkg, v) in [("com.b", 7), ("com.a", 8)] {
+        let e = install::set_matches_confirm(pkg, v, "com.a", 7).unwrap_err();
+        assert_eq!(e.title, install::SET_CHANGED, "{pkg} {v}");
+    }
+}
+
+/// The app as `DUMPSYS_PACKAGE_API34` shows it, with `version`.
+fn installed(version: u64) -> install::Installed {
+    let mut i = install::parse_installed(aemu_testkit::scripts::DUMPSYS_PACKAGE_API34).unwrap();
+    i.version_code = version;
+    i
 }
 
 /// Fix round 1: a failed install after the uninstall says the app and its
@@ -1236,7 +1296,7 @@ async fn failed_install_after_uninstall_says_the_app_is_gone() {
         "com.a",
         7,
         &[PathBuf::from("/p/com.a-7-20261221T090507.apk")],
-        Some(7),
+        Some(&installed(7)),
         false,
     )
     .await
@@ -1279,6 +1339,8 @@ async fn install_refused_below_api_24() {
         PatchCommand::Install {
             device: id.clone(),
             apk: apk.clone(),
+            package: "com.a".into(),
+            patched: 7,
             confirmed_installed: None,
             accept_older: true,
         },
@@ -1317,6 +1379,8 @@ async fn install_refused_when_device_stopped_between_confirm_and_run() {
         PatchCommand::Install {
             device: id.clone(),
             apk,
+            package: "com.a".into(),
+            patched: 7,
             confirmed_installed: None,
             accept_older: false,
         },

@@ -349,7 +349,7 @@ pub use patch::{
     CREATE_KEY_CONFIRM, EditSource, INSTALLED_NEWER, InstallFacts, Installed as InstalledBuild,
     MAX_LISTED as MAX_PATCHED_LISTED, MAX_PATCHED_SPLITS, MIN_INSTALL_API, NEEDS_ANDROID_7, NO_KEY,
     NOT_LOCAL_KEY, OLDER_TICK, PatchCommand, PatchError, PatchUpdate, REPLACE_KEY_CONFIRM,
-    SIGNING_CN, UNINSTALLED_NOTE, api_supported, create_confirm, create_signing_key,
+    SET_CHANGED, SIGNING_CN, UNINSTALLED_NOTE, api_supported, create_confirm, create_signing_key,
     install_confirm, install_failure, parse_installed, patched_name, replace_signing_key,
     signing_cert_der,
 };

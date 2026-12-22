@@ -152,11 +152,15 @@ pub fn sign_apk(
     let mut eocd = end_record(file, &layout)?;
     put_cd_offset(&mut eocd, new_cd_offset);
 
-    let out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(io)?;
+    // Owner-only from the start (no window with the umask's mode).
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let out = options.open(dest).map_err(io)?;
     let mut w = std::io::BufWriter::new(&out);
     copy_range(file, 0, layout.section1_end, &mut w)?;
     w.write_all(&signing_block).map_err(io)?;

@@ -1209,7 +1209,9 @@ impl PatchShared {
         let cmd = PatchCommand::Install {
             device: facts.device.clone(),
             apk: facts.apk.clone(),
-            confirmed_installed: facts.installed.as_ref().map(|i| i.version_code),
+            package: facts.package.clone(),
+            patched: facts.patched,
+            confirmed_installed: facts.installed.clone(),
             accept_older: facts.needs_tick && flow.tick,
         };
         self.start(Busy::Install, cmd);

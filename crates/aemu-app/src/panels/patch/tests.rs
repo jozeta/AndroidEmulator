@@ -427,7 +427,10 @@ fn older_install_needs_tick() {
             },
         ] => {
             assert_eq!(device, "pixel");
-            assert_eq!(*confirmed_installed, Some(9));
+            assert_eq!(
+                confirmed_installed.as_ref().map(|i| i.version_code),
+                Some(9)
+            );
             assert!(*accept_older);
         }
         other => panic!("{other:?}"),

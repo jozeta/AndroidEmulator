@@ -23,6 +23,9 @@ pub const INSTALLED_NEWER: &str = "The installed version is newer";
 /// showed (installed or not, and the version): the confirm named no
 /// uninstall, or named another one.
 pub const APP_CHANGED: &str = "The app changed on the device. Check again.";
+/// Install's refusal when the patched set read now isn't the one the
+/// confirm named (another package or patched version).
+pub const SET_CHANGED: &str = "The patched APK changed. Check again.";
 /// The first words of a failed install's next step once the uninstall ran.
 pub const UNINSTALLED_NOTE: &str =
     "The original app was uninstalled and its data on the device is gone.";
@@ -164,9 +167,29 @@ pub(crate) async fn installed_on(
     Ok(installed_for(&dump.text, package))
 }
 
-/// The install after the confirm: `confirmed` is the installed version
-/// the confirm showed (`None`: not installed, so it named no uninstall).
-/// The device is read again, and anything else there now is refused with
+/// Whether the patched set read now (`package`, `patched`) is the one the
+/// confirm named; [`SET_CHANGED`] otherwise.
+pub(crate) fn set_matches_confirm(
+    package: &str,
+    patched: u64,
+    confirmed_package: &str,
+    confirmed_patched: u64,
+) -> Result<(), UserError> {
+    if package == confirmed_package && patched == confirmed_patched {
+        Ok(())
+    } else {
+        Err(uerr(
+            SET_CHANGED,
+            "Nothing was uninstalled or installed.",
+            "",
+        ))
+    }
+}
+
+/// The install after the confirm: `confirmed` is the installed app the
+/// confirm showed, its version and signers (`None`: not installed, so it
+/// named no uninstall). The device is read again, and anything else there
+/// now (another version, other signers, installed or gone) is refused with
 /// [`APP_CHANGED`] before anything runs. Then `pm uninstall` when the
 /// confirm named it, and the install of `files` (base first) with no `-r`
 /// and no `-d`. An installed newer version is refused unless
@@ -177,11 +200,11 @@ pub(crate) async fn install_on(
     package: &str,
     patched: u64,
     files: &[PathBuf],
-    confirmed: Option<u64>,
+    confirmed: Option<&Installed>,
     accept_older: bool,
 ) -> Result<(), UserError> {
     let installed = installed_on(adb, serial, package).await?;
-    if installed.as_ref().map(|i| i.version_code) != confirmed {
+    if installed.as_ref() != confirmed {
         return Err(uerr(
             APP_CHANGED,
             "Nothing was uninstalled or installed.",

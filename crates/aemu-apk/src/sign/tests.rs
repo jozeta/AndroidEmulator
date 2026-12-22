@@ -506,6 +506,20 @@ fn unsigned_apk_is_not_signed() {
     assert_eq!(verify_bytes(&fixed_apk()), Err(VerifyError::NotSigned));
 }
 
+/// Final review item 24: the signed file is created owner-only (never
+/// with the umask's mode first).
+#[cfg(unix)]
+#[test]
+fn the_signed_file_is_created_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    let src = d.put("unsigned.apk", &fixed_apk());
+    let dest = d.dir.path().join("signed.apk.tmp");
+    sign_apk(&src, &dest, &key().0, &key().1).unwrap();
+    let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
 #[test]
 fn signing_a_signed_apk_replaces_its_block() {
     let once = sign_fixture();
