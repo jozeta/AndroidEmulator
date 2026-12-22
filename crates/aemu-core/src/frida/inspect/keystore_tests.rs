@@ -623,9 +623,12 @@ async fn spawn_refused_beside_a_starting_run_of_the_app() {
         false,
     )
     .unwrap();
-    let e = runs::spawn_refusal(&core, DEV, PKG).expect("refused");
+    let keystore = || RunKind::Inspect(Inspect::Keystore);
+    let Err(e) = runs::reserve_spawn(&core, DEV, PKG, keystore()) else {
+        panic!("a spawn beside a starting run of the app was reserved")
+    };
     assert_eq!(e.title, "Another Frida run of this app is starting");
-    assert!(runs::spawn_refusal(&core, DEV, "com.other").is_none());
+    assert!(runs::reserve_spawn(&core, DEV, "com.other", keystore()).is_ok());
 }
 
 #[tokio::test]

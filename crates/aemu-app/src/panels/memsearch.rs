@@ -917,9 +917,7 @@ mod tests {
     fn skipped_ranges_are_shown() {
         let mut b = Bench::new();
         b.with_result(MemorySearch {
-            partial: vec![
-                "Partial: 2 ranges of our Frida agent weren't searched (its own memory).".into(),
-            ],
+            notes: vec!["2 ranges of our Frida agent weren't searched (its own memory).".into()],
             ..result(vec![])
         });
         let shown = b.drawn().join("\n");

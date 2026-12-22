@@ -280,11 +280,23 @@ fn skips_are_partial_with_their_reason() {
     c.payload(json!({ "summary": { "skipped": 2, "noread": 1, "devices": 3 } }));
     let r = c.finish(Ending::Done);
     let all = r.partial.join("\n");
-    assert!(all.contains("2 ranges of our Frida agent"), "{all}");
     assert!(all.contains("1 range that can't be read"), "{all}");
-    assert!(all.contains("3 device mappings"), "{all}");
-    assert_eq!(r.partial.len(), 3, "{all}");
+    assert_eq!(r.partial.len(), 1, "{all}");
     assert!(r.partial.iter().all(|p| p.starts_with("Partial: ")));
+}
+
+/// Final review item 19: what is skipped by design (our own agent's
+/// ranges, device mappings) is a note, never Partial.
+#[test]
+fn by_design_skips_are_notes_not_partial() {
+    let mut c = collector(&text("abc"));
+    c.payload(json!({ "summary": { "skipped": 2, "devices": 3 } }));
+    let r = c.finish(Ending::Done);
+    assert!(r.partial.is_empty(), "{:?}", r.partial);
+    let notes = r.notes.join("\n");
+    assert!(notes.contains("2 ranges of our Frida agent"), "{notes}");
+    assert!(notes.contains("3 device mappings"), "{notes}");
+    assert!(r.notes.iter().all(|n| !n.starts_with("Partial")), "{notes}");
 }
 
 #[test]
@@ -421,15 +433,17 @@ fn summary_caps_and_losses_make_it_partial() {
             r.partial
         );
     }
-    // Skipped device mappings make it partial too, with their reason
-    // (review of T18: any skip is said).
+    // Skipped device mappings are said with their reason (review of T18:
+    // any skip is said), as a note: they are skipped by design (final
+    // review item 19).
     assert!(
-        r.partial
+        r.notes
             .iter()
             .any(|n| n.contains("3 device mappings") && n.contains("stall")),
         "{:?}",
-        r.partial
+        r.notes
     );
+    assert!(!r.partial.iter().any(|p| p.contains("device mappings")));
     // A complete search says nothing partial.
     let mut c = collector(&text("abc"));
     c.payload(json!({ "summary": { "ranges": 1, "scanned": 4096 } }));

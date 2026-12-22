@@ -569,18 +569,19 @@ impl MemCollector {
                 counted(self.lost, "part", "parts")
             ));
         }
+        // Skipped by design (never the app's data): notes, not Partial.
         let mut notes = Vec::new();
         let devices = count("devices");
         if devices > 0 {
-            partial.push(format!(
-                "Partial: {} weren't searched (reading one can stall the device).",
+            notes.push(format!(
+                "{} weren't searched (reading one can stall the device).",
                 counted(devices, "device mapping", "device mappings")
             ));
         }
         let skipped = count("skipped");
         if skipped > 0 {
-            partial.push(format!(
-                "Partial: {} of our Frida agent weren't searched (its own memory).",
+            notes.push(format!(
+                "{} of our Frida agent weren't searched (its own memory).",
                 ranges(skipped)
             ));
         }

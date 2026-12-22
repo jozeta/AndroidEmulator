@@ -58,7 +58,9 @@ const CALL_OVERHEAD: usize = 128;
 
 /// One rendered value of a watched call, kept as the device sent it (made
 /// plain). It has no `Serialize`; `Debug` shows its length only, and the
-/// text is wiped on drop. Only the watch handler makes one.
+/// kept copy is wiped on drop (the call's parts while they are put together
+/// are too; the raw output lines and the parsed JSON tree they pass through
+/// are not). Only the watch handler makes one.
 #[derive(Clone, PartialEq, Eq)]
 pub struct WatchValue(String);
 
@@ -189,7 +191,8 @@ struct Pending {
     w: u64,
     n: usize,
     next: usize,
-    text: String,
+    /// The parts so far, wiped on drop.
+    text: zeroize::Zeroizing<String>,
 }
 
 /// Puts a watch run's payloads (the app's JSON, raw) together into calls,
@@ -356,12 +359,12 @@ impl WatchCollector {
                 w,
                 n,
                 next: 1,
-                text: d.to_owned(),
+                text: zeroize::Zeroizing::new(d.to_owned()),
             });
         }
         if self.pending.as_ref().is_some_and(|p| p.next == p.n) {
             let text = self.pending.take().map(|p| p.text).unwrap_or_default();
-            self.complete(&text, now);
+            self.complete(text.as_str(), now);
         }
     }
 

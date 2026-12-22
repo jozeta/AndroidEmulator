@@ -449,14 +449,44 @@ pub(super) fn reserve(
     core: &SharedCore,
     device: &str,
     package: &str,
+    kind: RunKind,
+    replace: bool,
+) -> Result<(RunId, oneshot::Receiver<End>, u64), UserError> {
+    reserve_with(core, device, package, kind, replace, false)
+}
+
+/// [`reserve`] for a short run that spawns `package`: refused, under the
+/// same lock, while any run of the app is active ([`spawn_refusal`]'s
+/// check), so no other spawn of the app can reserve in between.
+pub(super) fn reserve_spawn(
+    core: &SharedCore,
+    device: &str,
+    package: &str,
+    kind: RunKind,
+) -> Result<(RunId, oneshot::Receiver<End>, u64), UserError> {
+    reserve_with(core, device, package, kind, false, true)
+}
+
+fn reserve_with(
+    core: &SharedCore,
+    device: &str,
+    package: &str,
     mut kind: RunKind,
     replace: bool,
+    spawn: bool,
 ) -> Result<(RunId, oneshot::Receiver<End>, u64), UserError> {
     let mut devices = core.frida.devices();
     if core.frida.closing.load(Ordering::SeqCst) {
         return Err(uerr("The app is closing", "", ""));
     }
     let d = devices.entry(device.to_owned()).or_default();
+    if spawn
+        && d.runs
+            .iter()
+            .any(|r| r.active() && r.view.package == package)
+    {
+        return Err(spawn_busy());
+    }
     if replace {
         let of_app = || {
             d.runs
@@ -990,19 +1020,12 @@ impl AttachFor {
 
 /// Why a short run can't spawn `package` now: another run of it is active
 /// (it is starting it, or would be ended by the spawn's restart).
-pub(super) fn spawn_refusal(core: &SharedCore, device: &str, package: &str) -> Option<UserError> {
-    let busy = core.frida.devices().get(device).is_some_and(|d| {
-        d.runs
-            .iter()
-            .any(|r| r.active() && r.view.package == package)
-    });
-    busy.then(|| {
-        uerr(
-            "Another Frida run of this app is starting",
-            "Wait for it, then try again.",
-            "",
-        )
-    })
+fn spawn_busy() -> UserError {
+    uerr(
+        "Another Frida run of this app is starting",
+        "Wait for it, then try again.",
+        "",
+    )
 }
 
 /// Spawns `package` for the short run `kind` of `script` (the app isn't
@@ -1015,10 +1038,7 @@ pub(super) async fn spawn_short(
     script: Packed,
     kind: RunKind,
 ) -> Result<RunId, UserError> {
-    if let Some(e) = spawn_refusal(core, device, &package) {
-        return Err(e);
-    }
-    let reserved = reserve(core, device, &package, kind, false)?;
+    let reserved = reserve_spawn(core, device, &package, kind)?;
     emit_update(
         core,
         device,
@@ -2470,6 +2490,38 @@ mod tests {
             methods: vec![],
             also: vec![],
         }
+    }
+
+    /// Final review item 13: a short run that spawns its app checks for
+    /// another run of the app under the same lock as its reserve, so a
+    /// long spawn can't slip in between.
+    #[tokio::test]
+    async fn a_spawning_short_run_reserves_only_when_no_run_of_the_app_is_active() {
+        let (_d, core) = core();
+        let _w = add_run(&core, PKG, watch());
+        let Err(e) = reserve_spawn(&core, DEV, PKG, RunKind::Inspect(Inspect::Keystore)) else {
+            panic!("a spawn beside the app's run was reserved")
+        };
+        assert_eq!(e.title, "Another Frida run of this app is starting");
+        assert!(
+            reserve_spawn(
+                &core,
+                DEV,
+                "com.example.other",
+                RunKind::Inspect(Inspect::Keystore)
+            )
+            .is_ok()
+        );
+        // The spawn reserved first: the next spawn of that app is refused.
+        let Err(e) = reserve_spawn(
+            &core,
+            DEV,
+            "com.example.other",
+            RunKind::Inspect(Inspect::Memory),
+        ) else {
+            panic!("two spawns of one app")
+        };
+        assert_eq!(e.title, "Another Frida run of this app is starting");
     }
 
     #[tokio::test]
