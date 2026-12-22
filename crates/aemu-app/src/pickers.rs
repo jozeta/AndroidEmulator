@@ -109,7 +109,12 @@ pub enum Pick {
     OpenLabPack { id: String },
     /// Where workspace `id`'s write-up goes, with the ticked secret-looking
     /// pieces `include` (M7 D18.5).
-    SaveWriteUp { id: String, include: Vec<usize> },
+    /// `view` is the lab the preview was made from: the core writes it.
+    SaveWriteUp {
+        id: String,
+        include: Vec<usize>,
+        view: Box<aemu_core::LabView>,
+    },
     /// Where the author tool's pack goes (M7 D18.4): the core hashes the
     /// flags with a fresh salt and wipes them.
     SaveLabPack { draft: crate::panels::lab::DraftBox },
@@ -485,7 +490,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
-        Pick::SaveWriteUp { id, include } => paths
+        Pick::SaveWriteUp { id, include, view } => paths
             .into_iter()
             .take(1)
             .map(|dest| {
@@ -493,6 +498,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                     id: id.clone(),
                     dest,
                     include: include.clone(),
+                    view: view.clone(),
                 })
             })
             .collect(),

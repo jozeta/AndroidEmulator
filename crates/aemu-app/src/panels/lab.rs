@@ -66,6 +66,11 @@ pub const NO_LAB: &str = "No lab is loaded. A lab pack (.aemulab) holds challeng
 pub const IMPORTED_PROGRESS: &str = "This workspace was imported: its lab progress is what the \
      file says, not proof that anything was solved.";
 pub const SAVING_NOTES_FIRST: &str = "Saving your notes first…";
+/// Under Write-up… while a Load lab… is on its way.
+pub const LOADING_LAB: &str = "Loading the lab…";
+/// In the write-up dialog when the lab changed while it was open.
+pub const LAB_CHANGED: &str =
+    "The lab changed while this was open, so the list was made again and nothing is ticked.";
 pub const NOTES_HINT: &str =
     "Your notes on this challenge, saved as you type. They go in the write-up.";
 pub const NOTES_CUT: &str =
@@ -169,8 +174,12 @@ pub struct LabPanel {
     /// Notes edited and not written yet: since when unchanged (set at the
     /// first poll after the edit).
     dirty: BTreeMap<String, Option<Instant>>,
-    /// A notes change was sent and the lab hasn't come back yet.
-    awaiting_notes: bool,
+    /// Notes sent and not yet seen in a lab from the core, by challenge:
+    /// the text sent. A lab without them (an older answer) changes neither
+    /// the notes shown nor this.
+    sent: BTreeMap<String, String>,
+    /// Load lab… was asked for and hasn't been answered (or cancelled).
+    loading: bool,
     /// Challenges whose notes reached the cap.
     notes_cut: BTreeSet<String>,
     outbox: Vec<Command>,
@@ -221,6 +230,9 @@ impl LabPanel {
     /// The workspace's lab as the app last heard it; true if it changed.
     /// Notes not being edited take the lab's.
     pub fn set_view(&mut self, view: Option<Arc<LabView>>) -> bool {
+        if let Some(v) = &view {
+            self.settle(v);
+        }
         let same = match (&self.view, &view) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (None, None) => true,
@@ -229,17 +241,44 @@ impl LabPanel {
         if same {
             return false;
         }
-        self.awaiting_notes = false;
         if let Some(v) = &view {
             for p in &v.progress.challenges {
-                if !self.dirty.contains_key(&p.id) {
+                // Notes being edited or still on their way keep what the
+                // user typed: a late lab never rolls them back.
+                if !self.dirty.contains_key(&p.id) && !self.sent.contains_key(&p.id) {
                     self.notes
                         .insert(p.id.clone(), clean_block(&p.notes, MAX_CHALLENGE_NOTES));
                 }
             }
+            // An open write-up previews this lab now, with no tick kept.
+            if let Some(d) = &mut self.write_up {
+                d.rebuild(v);
+            }
         }
         self.view = view;
         true
+    }
+
+    /// Notes the core now holds as sent are no longer on their way.
+    fn settle(&mut self, view: &LabView) {
+        self.sent.retain(|id, text| {
+            !view
+                .progress
+                .challenges
+                .iter()
+                .any(|p| &p.id == id && p.notes == *text)
+        });
+    }
+
+    /// Why Write-up… is off now, if it is.
+    fn write_up_blocked(&self) -> Option<&'static str> {
+        if self.loading {
+            Some(LOADING_LAB)
+        } else if !self.dirty.is_empty() || !self.sent.is_empty() {
+            Some(SAVING_NOTES_FIRST)
+        } else {
+            None
+        }
     }
 
     /// The lab shown (for the assessment report).
@@ -274,20 +313,37 @@ impl LabPanel {
                 }
                 self.error = None;
             }
+            // Each failure ends only what it is about.
             LabUpdate::Failed(e) => {
-                self.checking = None;
-                self.awaiting_notes = false;
+                match e.title.as_str() {
+                    aemu_core::FLAG_CHECK_FAILED => self.checking = None,
+                    aemu_core::LAB_NOTES_FAILED => self.sent.clear(),
+                    aemu_core::LAB_LOAD_FAILED => self.loading = false,
+                    _ => {}
+                }
                 self.error = Some(error_text(e));
             }
             LabUpdate::Hint { .. } | LabUpdate::Saved(_) => self.error = None,
-            LabUpdate::Loaded(_) => {}
+            // The lab itself comes through `set_view`; its answer ends a
+            // load and the wait for notes it holds.
+            LabUpdate::Loaded(view) => {
+                self.loading = false;
+                self.settle(view);
+            }
         }
     }
 
-    /// The file picker was cancelled: the author form can save again.
+    /// The file picker was cancelled: the author form can save again, and
+    /// a Load lab… is not on its way.
     pub fn pick_cancelled(&mut self, pick: &Pick) {
-        if let (Pick::SaveLabPack { .. }, Some(form)) = (pick, &mut self.author) {
-            form.saving = false;
+        match pick {
+            Pick::SaveLabPack { .. } => {
+                if let Some(form) = &mut self.author {
+                    form.saving = false;
+                }
+            }
+            Pick::OpenLabPack { .. } => self.loading = false,
+            _ => {}
         }
     }
 
@@ -335,7 +391,7 @@ impl LabPanel {
             return;
         };
         let text = self.notes.get(challenge).cloned().unwrap_or_default();
-        self.awaiting_notes = true;
+        self.sent.insert(challenge.to_owned(), text.clone());
         self.outbox
             .push(Command::Workspace(WorkspaceCommand::SetLabNotes {
                 id: ws,
@@ -471,6 +527,7 @@ pub fn show_lab(
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         if ui.button(LOAD_LAB).clicked() {
+            panel.loading = true;
             panel
                 .requests
                 .push(LabRequest::Pick(Pick::OpenLabPack { id: ws.clone() }));
@@ -479,15 +536,15 @@ pub fn show_lab(
             panel.author = Some(AuthorForm::default());
         }
         if let Some(v) = &view {
-            let waiting = !panel.dirty.is_empty() || panel.awaiting_notes;
+            let blocked = panel.write_up_blocked();
             if ui
-                .add_enabled(!waiting, egui::Button::new(WRITE_UP))
+                .add_enabled(blocked.is_none(), egui::Button::new(WRITE_UP))
                 .clicked()
             {
                 panel.write_up = Some(WriteUpDialog::new(&ws, v));
             }
-            if waiting {
-                small_note(ui, SAVING_NOTES_FIRST);
+            if let Some(why) = blocked {
+                small_note(ui, why);
             }
         }
     });
@@ -987,24 +1044,43 @@ impl AuthorForm {
 #[derive(Debug, Clone)]
 pub struct WriteUpDialog {
     pub workspace: String,
+    /// The lab the preview was made from; the core writes exactly this.
+    pub view: Arc<LabView>,
     pub preview: WriteUpPreview,
     pub ticked: BTreeSet<usize>,
+    /// The lab changed while the dialog was open (said in it).
+    pub changed: bool,
 }
 
 impl WriteUpDialog {
     pub fn new(workspace: &str, view: &LabView) -> WriteUpDialog {
         WriteUpDialog {
             workspace: workspace.to_owned(),
+            view: Arc::new(view.clone()),
             preview: aemu_core::write_up_preview(view),
             ticked: BTreeSet::new(),
+            changed: false,
         }
     }
 
-    /// Where to save it, with the ticked pieces.
+    /// A new lab while open: its preview, and no tick kept (a number may
+    /// name another piece now).
+    pub fn rebuild(&mut self, view: &LabView) {
+        if *self.view == *view {
+            return;
+        }
+        self.view = Arc::new(view.clone());
+        self.preview = aemu_core::write_up_preview(view);
+        self.ticked.clear();
+        self.changed = true;
+    }
+
+    /// Where to save it, with the ticked pieces and the previewed lab.
     pub fn pick(&self) -> Pick {
         Pick::SaveWriteUp {
             id: self.workspace.clone(),
             include: self.ticked.iter().copied().collect(),
+            view: Box::new((*self.view).clone()),
         }
     }
 
@@ -1015,6 +1091,10 @@ impl WriteUpDialog {
         ui.heading("Write-up");
         ui.add_space(4.0);
         ui.add(Label::new(WRITE_UP_HINT).wrap());
+        if self.changed {
+            let warn = crate::theme::palette_of(ui).warn_text;
+            ui.add(Label::new(RichText::new(LAB_CHANGED).color(warn)).wrap());
+        }
         ui.add_space(6.0);
         let p = &self.preview;
         if p.secret_looking.is_empty() {
@@ -1424,10 +1504,149 @@ mod tests {
         click(&ctx, &label, |ui| {
             d.body(ui);
         });
-        let crate::pickers::Pick::SaveWriteUp { id, include } = d.pick() else {
+        let crate::pickers::Pick::SaveWriteUp { id, include, view } = d.pick() else {
             panic!()
         };
         assert_eq!(id, WS);
         assert_eq!(include, vec![d.preview.secret_looking[0].0]);
+        // The previewed lab goes with it, so the core writes what was shown.
+        assert_eq!(*view, v);
+    }
+
+    fn notes_failed() -> aemu_core::UserError {
+        aemu_core::UserError {
+            title: aemu_core::LAB_NOTES_FAILED.into(),
+            next_step: String::new(),
+            details: String::new(),
+        }
+    }
+
+    /// Fix round 1: notes that change between the preview and the write
+    /// (renumbering every later piece) change nothing written: the command
+    /// carries the previewed view, whose pieces are the ones listed.
+    #[test]
+    fn write_up_writes_the_previewed_view_after_notes_renumber() {
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key)
+        let v = view();
+        let mut d = WriteUpDialog::new(WS, &v);
+        assert!(d.preview.secret_looking.is_empty());
+        // Every number ticked: still only the previewed pieces can go out.
+        d.ticked = (0..16).collect();
+        let cmds = crate::pickers::commands_for(DEV, &d.pick(), vec!["/tmp/w.md".into()]);
+        let [
+            Command::Workspace(WorkspaceCommand::WriteUp {
+                view: sent,
+                include,
+                ..
+            }),
+        ] = cmds.as_slice()
+        else {
+            panic!("a write-up: {cmds:?}");
+        };
+        assert_eq!(**sent, v);
+        // The stored lab now has secret notes on c1, before c2's title: the
+        // file is rendered from the view sent, so the secret is not in it.
+        let mut stored = v.clone();
+        stored.set_notes("c1", &format!("key {aws}")).unwrap();
+        let written = aemu_core::write_up_with(sent, include);
+        assert!(!written.contains(aws), "{written}");
+        assert!(
+            aemu_core::write_up_with(&stored, include).contains(aws),
+            "the stale way would"
+        );
+    }
+
+    /// Fix round 1: a lab arriving while the write-up dialog is open
+    /// rebuilds its preview and clears the ticks, and says so.
+    #[test]
+    fn new_lab_view_resets_open_write_up() {
+        let mut p = panel();
+        let mut v = view();
+        v.set_notes("c1", "key AKIAABCDEFGHIJKLMNOP").unwrap(); // secret-scan:allow (a fake key)
+        p.set_view(Some(Arc::new(v.clone())));
+        let mut d = WriteUpDialog::new(WS, &v);
+        d.ticked.insert(d.preview.secret_looking[0].0);
+        p.write_up = Some(d);
+        let mut w = v.clone();
+        w.set_notes("c1", "").unwrap();
+        w.set_notes("c2", "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB") // secret-scan:allow (a fake token)
+            .unwrap();
+        p.set_view(Some(Arc::new(w.clone())));
+        let d = p.write_up.as_ref().expect("still open");
+        assert!(d.ticked.is_empty(), "the ticks are cleared");
+        assert_eq!(d.preview, aemu_core::write_up_preview(&w));
+        assert_eq!(d.view.as_ref(), &w);
+        assert!(d.changed);
+        let ctx = egui::Context::default();
+        let mut d = d.clone();
+        let t = texts(&ctx, |ui| {
+            d.body(ui);
+        });
+        assert!(t.iter().any(|s| s == LAB_CHANGED), "{t:?}");
+    }
+
+    /// Fix round 1: Write-up… stays off (with its reason) while a notes
+    /// change or a Load lab… is in flight, whatever other lab answers come
+    /// back first.
+    #[test]
+    fn write_up_stays_off_while_notes_or_a_load_are_in_flight() {
+        let mut p = panel();
+        let t0 = std::time::Instant::now();
+        p.edit_notes("c2", "my notes");
+        let mut out = vec![];
+        p.poll(t0, &mut out);
+        p.poll(t0 + NOTES_SAVE_DELAY, &mut out);
+        assert_eq!(out.len(), 1, "the notes are sent");
+        // A flag answer's lab (without the notes) comes back first.
+        let mut v = view();
+        v.reveal_hint("c1").unwrap();
+        p.set_view(Some(Arc::new(v.clone())));
+        let (t, _) = draw(&mut p);
+        assert!(t.iter().any(|s| s == SAVING_NOTES_FIRST), "{t:?}");
+        assert!(clicked(&mut p, WRITE_UP).is_empty() && p.write_up.is_none());
+        // Minor 1: the late lab doesn't roll the notes shown back.
+        assert!(t.iter().any(|s| s == "my notes"), "{t:?}");
+        // The notes' own answer: on again.
+        v.set_notes("c2", "my notes").unwrap();
+        p.set_view(Some(Arc::new(v.clone())));
+        let (t, _) = draw(&mut p);
+        assert!(!t.iter().any(|s| s == SAVING_NOTES_FIRST), "{t:?}");
+        // Load lab… keeps it off until the load answers or the picker is
+        // cancelled.
+        clicked(&mut p, LOAD_LAB);
+        let requests = p.take_requests();
+        let [LabRequest::Pick(pick)] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        let (t, _) = draw(&mut p);
+        assert!(t.iter().any(|s| s == LOADING_LAB), "{t:?}");
+        p.pick_cancelled(pick);
+        let (t, _) = draw(&mut p);
+        assert!(!t.iter().any(|s| s == LOADING_LAB), "{t:?}");
+        clicked(&mut p, LOAD_LAB);
+        p.take_requests();
+        p.on_update(WS, &LabUpdate::Loaded(v.clone()));
+        let (t, _) = draw(&mut p);
+        assert!(!t.iter().any(|s| s == LOADING_LAB), "{t:?}");
+        // A failed notes save also ends the wait.
+        p.edit_notes("c1", "x");
+        p.flush_notes();
+        p.on_update(WS, &LabUpdate::Failed(notes_failed()));
+        let (t, _) = draw(&mut p);
+        assert!(!t.iter().any(|s| s == SAVING_NOTES_FIRST), "{t:?}");
+    }
+
+    /// Minor 2: a notes failure doesn't drop a flag check in flight.
+    #[test]
+    fn notes_failure_keeps_the_flag_check() {
+        let mut p = panel();
+        p.set_flag("c1", FLAG1);
+        clicked(&mut p, CHECK);
+        p.on_update(WS, &LabUpdate::Failed(notes_failed()));
+        let (t, _) = draw(&mut p);
+        assert!(t.iter().any(|s| s == CHECKING), "{t:?}");
+        p.on_update(WS, &LabUpdate::Flag(FlagCheck::Wrong));
+        let (t, _) = draw(&mut p);
+        assert!(t.iter().any(|s| s == WRONG), "{t:?}");
     }
 }

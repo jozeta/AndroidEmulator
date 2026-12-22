@@ -251,12 +251,16 @@ pub enum WorkspaceCommand {
     /// Write the lab's write-up (D18.5) to `dest` (a file there is
     /// replaced whole, a link there replaced, never followed). `include`
     /// holds the numbers of the secret-looking pieces the user ticked
-    /// (`write_up_preview`); every other one is left out. Answered with
-    /// `Saved` or `Failed`.
+    /// (`write_up_preview`); every other one is left out. `view` is the
+    /// lab the preview was made from: the file is rendered from it, never
+    /// from the lab stored now, so the ticked numbers name the pieces the
+    /// user saw (the workspace and its lab must still be there). Answered
+    /// with `Saved` or `Failed`.
     WriteUp {
         id: String,
         dest: PathBuf,
         include: Vec<usize>,
+        view: Box<crate::lab::LabView>,
     },
     /// The author tool's Save (D18.4): the flags hashed with a fresh salt
     /// and wiped, the pack written owner-only to `dest`. Answered with
@@ -473,11 +477,17 @@ impl fmt::Debug for WorkspaceCommand {
                 .field("challenge", &len(challenge))
                 .field("text", &len(text))
                 .finish(),
-            WorkspaceCommand::WriteUp { id, dest, include } => f
+            WorkspaceCommand::WriteUp {
+                id,
+                dest,
+                include,
+                view,
+            } => f
                 .debug_struct("WriteUp")
                 .field("id", &len(id))
                 .field("dest", &format!("<{} bytes>", dest.as_os_str().len()))
                 .field("include", &include.len())
+                .field("view", view)
                 .finish(),
             WorkspaceCommand::SavePack { draft, dest } => f
                 .debug_struct("SavePack")
@@ -847,8 +857,22 @@ async fn run_ticketed(
             .await;
             return Ok(());
         }
-        WorkspaceCommand::WriteUp { id, dest, include } => {
-            run_lab(core, LabCommand::WriteUp { id, dest, include }).await;
+        WorkspaceCommand::WriteUp {
+            id,
+            dest,
+            include,
+            view,
+        } => {
+            run_lab(
+                core,
+                LabCommand::WriteUp {
+                    id,
+                    dest,
+                    include,
+                    view,
+                },
+            )
+            .await;
             return Ok(());
         }
         WorkspaceCommand::SavePack { draft, dest } => {
@@ -950,6 +974,7 @@ enum LabCommand {
         id: String,
         dest: PathBuf,
         include: Vec<usize>,
+        view: Box<crate::lab::LabView>,
     },
     SavePack {
         draft: Box<PackDraft>,
@@ -1026,15 +1051,22 @@ async fn run_lab(core: &SharedCore, cmd: LabCommand) {
             };
             lab_event(core, id, update);
         }
-        LabCommand::WriteUp { id, dest, include } => {
+        LabCommand::WriteUp {
+            id,
+            dest,
+            include,
+            view,
+        } => {
             let path = dest.clone();
             let r = blocking(core, {
                 let id = id.clone();
                 move |c| {
-                    let lab = c.workspaces.lab(&parse_id(&id)?)?.ok_or_else(|| {
+                    // The workspace still has a lab; the file is the
+                    // previewed view's, so the ticked numbers hold.
+                    c.workspaces.lab(&parse_id(&id)?)?.ok_or_else(|| {
                         WorkspaceError::Refused("Load a lab into this workspace first".into())
                     })?;
-                    let md = crate::lab::write_up_with(&lab, &include);
+                    let md = crate::lab::write_up_with(&view, &include);
                     crate::proxy::write_replacing(&dest, |out| {
                         std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
                     })
@@ -1560,21 +1592,41 @@ mod tests {
         run(&core, WorkspaceCommand::Details(wid.clone()))
             .await
             .unwrap();
-        assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Loaded(_))]));
+        let previewed = match &labs(&events)[..] {
+            [(_, LabUpdate::Loaded(v))] => v.clone(),
+            other => panic!("the lab: {other:?}"),
+        };
+        // The stored notes change after the preview (an answer in flight):
+        // the write-up is the previewed view's, so a piece the preview never
+        // listed can't be written, whatever numbers were ticked.
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key)
+        run(
+            &core,
+            WorkspaceCommand::SetLabNotes {
+                id: wid.clone(),
+                challenge: "c1".into(),
+                text: format!("key {aws}"),
+            },
+        )
+        .await
+        .unwrap();
+        labs(&events);
         let dest = dir.path().join("write-up.md");
         run(
             &core,
             WorkspaceCommand::WriteUp {
                 id: wid.clone(),
                 dest: dest.clone(),
-                include: vec![],
+                include: (0..16).collect(),
+                view: Box::new(previewed),
             },
         )
         .await
         .unwrap();
         assert!(matches!(&labs(&events)[..], [(_, LabUpdate::Saved(p))] if *p == dest));
         let md = std::fs::read_to_string(&dest).unwrap();
-        assert!(md.contains("in logcat") && md.contains("First"));
+        assert!(md.contains("in logcat") && md.contains("First"), "{md}");
+        assert!(!md.contains(aws), "{md}");
         assert!(!md.contains("c0ffee"));
         // A pack that isn't one: Failed, with the load title.
         let bad = dir.path().join("bad.aemulab");

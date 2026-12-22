@@ -804,9 +804,9 @@ impl ViewState {
                 self.suppressions.insert(id, std::sync::Arc::new(list));
             }
             // The lab's state per workspace (M7 F18), handed to the window it
-            // is open on each pass; its other answers go to the windows'
-            // Workspace tabs (a flag check's result, a pack's save). A save
-            // and a failure are said at once too.
+            // is open on each pass; every answer also goes to the windows'
+            // Workspace tabs (a flag check's result, a pack's save, the end
+            // of a load). A save and a failure are said at once too.
             Event::Lab { id, update } => {
                 match &update {
                     aemu_core::LabUpdate::Loaded(view) => {
@@ -819,10 +819,8 @@ impl ViewState {
                     aemu_core::LabUpdate::Failed(e) => self.push_error(e.clone()),
                     aemu_core::LabUpdate::Flag(_) | aemu_core::LabUpdate::Hint { .. } => {}
                 }
-                if !matches!(update, aemu_core::LabUpdate::Loaded(_)) {
-                    self.window_events
-                        .push(WindowEvent::Workspace(Event::Lab { id, update }));
-                }
+                self.window_events
+                    .push(WindowEvent::Workspace(Event::Lab { id, update }));
             }
             Event::WorkspaceClosed { device } => {
                 self.links.remove(&device);
@@ -1623,7 +1621,9 @@ mod tests {
             update: aemu_core::LabUpdate::Loaded(view.clone()),
         });
         assert_eq!(*s.labs[ws], view);
-        assert!(s.window_events.is_empty(), "the lab goes by `labs`");
+        // Handed on too: its answer ends a Load lab… in the tab.
+        assert_eq!(s.window_events.len(), 1);
+        s.window_events.clear();
         // Its other answers go to the windows' Workspace tabs.
         s.apply(Event::Lab {
             id: ws.into(),

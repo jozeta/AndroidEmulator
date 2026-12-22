@@ -53,6 +53,9 @@ pub const CANCEL: &str = "Cancel";
 pub const CLOSE_ANYWAY: &str = "Close anyway";
 pub const QUIT_ANYWAY: &str = "Quit anyway";
 pub const COULDNT_COUNT: &str = "Couldn't count unsaved items";
+/// Under Assessment report… until the workspace's details (and its lab)
+/// are in.
+pub const REPORT_WAITS: &str = "Reading the workspace and its lab first…";
 /// Shown under the notes when they reached [`MAX_NOTES_BYTES`].
 pub const NOTES_CUT: &str = "Notes are limited to 256 KiB; the text past that was cut.";
 const NOTES_HINT: &str = "Plain text, saved as you type. Only this computer has it until you \
@@ -714,8 +717,17 @@ fn notes_section(ui: &mut Ui, tab: &mut WorkspaceTab) {
         muted(ui, NOTES_HINT);
     }
     ui.add_space(6.0);
-    if ui.button(super::assessment::REPORT_BUTTON).clicked() {
+    // The details bring the workspace's lab: the report waits for them, so
+    // it never leaves the lab out unsaid.
+    let ready = tab.details.is_some();
+    if ui
+        .add_enabled(ready, egui::Button::new(super::assessment::REPORT_BUTTON))
+        .clicked()
+    {
         tab.requests.push(TabRequest::AssessmentReport);
+    }
+    if !ready {
+        super::menu::small_note(ui, REPORT_WAITS);
     }
     muted(ui, super::assessment::REPORT_HINT);
 }
@@ -1409,6 +1421,27 @@ pub mod tests {
             )),
             "{out:?}"
         );
+    }
+
+    /// Fix round 1 (Minor 3): before the workspace's details (and its lab)
+    /// are in, Assessment report… is off and says why, so a report never
+    /// leaves the lab out silently.
+    #[test]
+    fn report_waits_for_the_details() {
+        let mut tab = WorkspaceTab {
+            device: DEV.into(),
+            ..WorkspaceTab::default()
+        };
+        tab.set_link(Some(link()));
+        let (t, _) = draw(&mut tab);
+        assert!(t.iter().any(|s| s == REPORT_WAITS), "{t:?}");
+        clicked(&mut tab, super::super::assessment::REPORT_BUTTON);
+        assert!(tab.take_requests().is_empty());
+        let mut tab = open_tab();
+        let (t, _) = draw(&mut tab);
+        assert!(!t.iter().any(|s| s == REPORT_WAITS), "{t:?}");
+        clicked(&mut tab, super::super::assessment::REPORT_BUTTON);
+        assert_eq!(tab.take_requests(), [TabRequest::AssessmentReport]);
     }
 
     #[test]
