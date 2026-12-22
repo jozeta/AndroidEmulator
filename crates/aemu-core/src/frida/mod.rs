@@ -20,12 +20,14 @@ mod inspect;
 mod output;
 mod runs;
 
-pub(crate) use inspect::class_listing;
 pub use inspect::{
     CLASS_BATCH, ClassListing, ConsentFacts, Inspect, InspectUpdate, LiveClass, LiveOverload,
     MAX_CLASS_NAMES, MAX_CLASSES_WITH_METHODS, MAX_METHODS_PER_CLASS, MAX_METHODS_TOTAL,
+    MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
+    WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
     consent_text, default_class_prefix,
 };
+pub(crate) use inspect::{class_listing, watch_calls};
 pub use output::{
     OUTPUT_SAVE_FAILED, OutputFilter, SAVED_OUTPUT, output_clock, output_kind_word,
     output_line_text, output_matches, output_text,
@@ -157,6 +159,23 @@ pub enum FridaCommand {
         package: String,
         prefix: String,
     },
+    /// "Watch" (D8.3), after the user's consent (`consent_text`, every
+    /// run): a long run in `package` that hooks `methods` (overload keys
+    /// from a class listing, at most [`MAX_WATCHED`]), spawned or attached,
+    /// with a backtrace per call when `backtraces`, `toString()` of other
+    /// objects only when `to_string` ([`TO_STRING_NOTE`]), and the bypass
+    /// parts `also`. Calls are pulled with `CoreHandle::watch_calls` after
+    /// `RunUpdate::Inspect(InspectUpdate::Watched)`; they are kept in memory
+    /// only. Research devices only.
+    Watch {
+        device: String,
+        package: String,
+        methods: Vec<String>,
+        spawn: bool,
+        backtraces: bool,
+        to_string: bool,
+        also: Vec<aemu_frida::BypassPart>,
+    },
     /// "Save as text…" of run `run`'s Output panel: its kept output lines
     /// that pass `filter`, as plain text, to `dest` (the OS save dialog's
     /// choice). Answered with `Event::Saved` ([`SAVED_OUTPUT`]) or
@@ -180,6 +199,7 @@ impl FridaCommand {
             | FridaCommand::Trace { device, .. }
             | FridaCommand::StopRun { device, .. }
             | FridaCommand::ListClasses { device, .. }
+            | FridaCommand::Watch { device, .. }
             | FridaCommand::SaveOutput { device, .. } => device,
             FridaCommand::StartServer(d)
             | FridaCommand::StopServer(d)
@@ -279,6 +299,9 @@ struct DeviceFrida {
     /// The last class listing of each app (D8.1), oldest first: memory
     /// only, gone with the window, the device and quit.
     classes: Vec<(String, inspect::ClassListing)>,
+    /// Watch runs' calls (D8.5): memory only, gone with their run, the
+    /// window, the device and quit (§8.1).
+    watch: inspect::WatchStore,
 }
 
 impl Default for DeviceFrida {
@@ -292,6 +315,7 @@ impl Default for DeviceFrida {
             generation: crate::state::next_epoch(),
             starting: 0,
             classes: Vec::new(),
+            watch: inspect::WatchStore::default(),
         }
     }
 }
@@ -396,6 +420,25 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
             } => inspect::list_classes(&c, &device, package, prefix)
                 .await
                 .map(|_| ()),
+            FridaCommand::Watch {
+                device,
+                package,
+                methods,
+                spawn,
+                backtraces,
+                to_string,
+                also,
+            } => {
+                let req = inspect::WatchRequest {
+                    package,
+                    methods,
+                    spawn,
+                    backtraces,
+                    to_string,
+                    also,
+                };
+                inspect::watch(&c, &device, req).await.map(|_| ())
+            }
             FridaCommand::SaveOutput {
                 device,
                 run,
@@ -1177,6 +1220,7 @@ fn forget_all(core: &SharedCore, device: &str, generation: u64) {
         d.health = ServerHealth::Stopped;
         d.runs.clear();
         d.classes.clear();
+        d.watch = inspect::WatchStore::default();
     }
 }
 

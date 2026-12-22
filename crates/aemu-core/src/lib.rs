@@ -205,6 +205,10 @@ pub use frida::{
     SCRIPT_FAILED, SERVER_ACCESS_COPIED, SecretText, consent_text, default_class_prefix,
     output_clock, output_kind_word, output_line_text, output_matches, output_text,
 };
+pub use frida::{
+    MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
+    WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
+};
 pub use geo::{
     DEFAULT_KMH, KMH_RANGE, MAX_ATTR_BYTES, MAX_COORD_TEXT, MAX_INTERVAL, MAX_ROUTE_BYTES,
     MAX_ROUTE_POINTS, MAX_TRACK_NAME, MAX_TRACKS, MAX_XML_DEPTH, MIN_INTERVAL, MULTIPLIERS,
@@ -1093,6 +1097,25 @@ impl CoreHandle {
     /// `RunUpdate::Inspect(InspectUpdate::Classes)`; its names are plain.
     pub fn class_listing(&self, device: &str, package: &str) -> Option<ClassListing> {
         frida::class_listing(&self.core.upgrade()?, device, package)
+    }
+
+    /// Up to `n` of watch run `run`'s calls on device `device` from call
+    /// number `from` on (`WatchMeta::first` is the oldest kept), and the
+    /// run's state. Memory only: empty once the run ended, its window
+    /// closed, the device stopped, or the core is gone. Pull after
+    /// `RunUpdate::Inspect(InspectUpdate::Watched)`. The values are the
+    /// app's, shown in full and never logged, saved or exported (§8.1).
+    pub fn watch_calls(
+        &self,
+        device: &str,
+        run: RunId,
+        from: u64,
+        n: usize,
+    ) -> (Vec<WatchCall>, WatchMeta) {
+        match self.core.upgrade() {
+            Some(core) => frida::watch_calls(&core, device, run, from, n),
+            None => (Vec::new(), WatchMeta::default()),
+        }
     }
 
     /// Counts what a device has that the workspace open on it doesn't

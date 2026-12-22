@@ -43,7 +43,9 @@ pub use device::{
 };
 pub use inspect::{
     CLASS_BATCH, InspectKind, InspectLine, MAX_CLASS_NAMES, MAX_CLASSES_WITH_METHODS,
-    MAX_CONFIG_BYTES, MAX_METHODS_PER_CLASS, MAX_METHODS_TOTAL, inspect_bundle, parse_inspect_line,
+    MAX_CONFIG_BYTES, MAX_METHODS_PER_CLASS, MAX_METHODS_TOTAL, MAX_WATCHED, WATCH_CALL_BYTES,
+    WATCH_CALLS_KEPT, WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, inspect_bundle,
+    parse_inspect_line,
 };
 pub use output::{
     ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, OUTPUT_MAX_BYTES, OutputKind,

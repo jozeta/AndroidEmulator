@@ -14,8 +14,8 @@
 //!   `Debug` shows lengths only.
 
 use crate::bundle::{
-    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_PENDING, INSPECT_RUNTIME, JsAsset, pack_sources,
-    part_assets, with_runtime,
+    ALIASES, BypassPart, INSPECT_CLASSES, INSPECT_PENDING, INSPECT_RUNTIME, INSPECT_WATCH, JsAsset,
+    pack_sources, part_assets, with_runtime,
 };
 use crate::output::{ERROR_MAX_BYTES, LOG_MAX_BYTES};
 use crate::script::{MAX_BUNDLE_BYTES, RunNonce, ScriptError, js_string};
@@ -34,6 +34,18 @@ pub const MAX_METHODS_PER_CLASS: usize = 200;
 pub const MAX_METHODS_TOTAL: usize = 100_000;
 /// Most class names in one payload of a listing.
 pub const CLASS_BATCH: usize = 500;
+/// Most overloads one watch run hooks (D8.2).
+pub const MAX_WATCHED: usize = 64;
+/// Most calls a watch run sends a second; the rest are counted as dropped
+/// (D8.5).
+pub const WATCH_CALLS_PER_SECOND: u32 = 200;
+/// Most calls the host keeps of one watch run (D8.5).
+pub const WATCH_CALLS_KEPT: usize = 5_000;
+/// Most text one watched call keeps, in bytes (D8.5).
+pub const WATCH_CALL_BYTES: usize = 16 * 1024;
+/// Most watched-call text kept per device, in bytes: past it the oldest
+/// calls go (D8.5).
+pub const WATCH_DEVICE_BYTES: usize = 64 << 20;
 /// Most names in each list of a bypass part's report.
 const LIST_MAX: usize = 64;
 /// Longest name of a hook, in chars.
@@ -73,10 +85,8 @@ impl InspectKind {
     fn module(self) -> JsAsset {
         match self {
             InspectKind::Classes => INSPECT_CLASSES,
-            InspectKind::Watch
-            | InspectKind::DexDump
-            | InspectKind::Memory
-            | InspectKind::Keystore => INSPECT_PENDING,
+            InspectKind::Watch => INSPECT_WATCH,
+            InspectKind::DexDump | InspectKind::Memory | InspectKind::Keystore => INSPECT_PENDING,
         }
     }
 }
@@ -560,6 +570,7 @@ mod tests {
             ("inspect/runtime.js", crate::bundle::INSPECT_RUNTIME.source),
             ("inspect/pending.js", crate::bundle::INSPECT_PENDING.source),
             ("inspect/classes.js", crate::bundle::INSPECT_CLASSES.source),
+            ("inspect/watch.js", crate::bundle::INSPECT_WATCH.source),
         ] {
             assert!(!src.contains("console."), "{name}");
             assert!(!src.contains("eval("), "{name}");
@@ -569,6 +580,46 @@ mod tests {
         assert!(rt.contains("sendEvent({ kind: 'payload', data: data });"));
         assert!(rt.contains("sendReport({ kind: 'done' });"));
         assert!(rt.contains("sendReport({ kind: 'ready' });"));
+    }
+
+    #[test]
+    fn value_rendering_rules_in_script() {
+        // Our asset's text (pre-flight #26).
+        let js = crate::bundle::INSPECT_WATCH.source;
+        assert!(
+            js.contains("STRING_MAX = 4096")
+                && js.contains("BYTES_MAX = 1024")
+                && js.contains("ARRAY_MAX = 16")
+                && js.contains("FRAMES_MAX = 16")
+        );
+        assert!(js.contains("toUri(0)"));
+        // Other objects by identity; their toString() only when asked.
+        assert!(js.contains("identityHashCode(v)"));
+        assert!(js.contains("current = { toString: config.toString === true"));
+        assert_eq!(js.matches("current.toString === true").count(), 1);
+    }
+
+    #[test]
+    fn watch_script_matches_host_caps() {
+        let js = crate::bundle::INSPECT_WATCH.source;
+        assert!(js.contains(&format!("const MAX_METHODS = {MAX_WATCHED};")));
+        assert!(js.contains(&format!("const CALL_MAX = {WATCH_CALL_BYTES};")));
+        assert!(js.contains(&format!(
+            "const CALLS_PER_SECOND = {WATCH_CALLS_PER_SECOND};"
+        )));
+        // Every line stays under adb's cut, and under the host's rate.
+        assert!(js.contains("const PAYLOAD_MAX = 3584;"));
+        const { assert!(3584 + 256 < aemu_adb::MAX_LINE_BYTES) };
+        assert!(js.contains("const LINES_PER_SECOND = 400;"));
+        // Parts and calls go out uncapped by common.js (the script counts
+        // its own drops); nothing is logged.
+        assert!(js.contains("sendReport({ kind: 'payload', data: data });"));
+        assert!(!js.contains("sendEvent("));
+        // The Watch kind runs it.
+        let n = nonce();
+        assert!(main_module(InspectKind::Watch, &[]).contains("import run from './watch.js';"));
+        let bundle = inspect_bundle(InspectKind::Watch, "{}", &[], &n).unwrap();
+        assert!(bundle.contains("/inspect/watch.js"));
     }
 
     struct Rng(u64);

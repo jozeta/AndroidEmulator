@@ -439,7 +439,7 @@ pub(super) fn is_own_run(core: &SharedCore, run: RunId) -> bool {
 ///
 /// An app holds one long run and one short run (an Inspect, §9) at a time;
 /// every active run counts toward [`MAX_RUNS_PER_DEVICE`].
-fn reserve(
+pub(super) fn reserve(
     core: &SharedCore,
     device: &str,
     package: &str,
@@ -841,9 +841,35 @@ pub(crate) async fn run_script(
         name: req.name,
         also,
     };
+    start_long(
+        core,
+        device,
+        package,
+        kind,
+        script,
+        req.spawn,
+        AttachFor::Script,
+    )
+    .await
+}
+
+/// Starts the long run `kind` of `script` in `package`: with `spawn` the
+/// installed app is force-stopped and spawned (reserved first: a refusal
+/// never touches the app); otherwise Frida attaches to its running process
+/// (`attach` says what to do when it can't). Never replaces another run of
+/// the app.
+pub(super) async fn start_long(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+    kind: RunKind,
+    script: Packed,
+    spawn: bool,
+    attach: AttachFor,
+) -> Result<RunId, UserError> {
     let t = crate::tools::target(core, device).await?;
-    if !req.spawn {
-        let pid = app_pid(&t, &package, AttachFor::Script).await?;
+    if !spawn {
+        let pid = app_pid(&t, &package, attach).await?;
         return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
     }
     check_installed(&t, &package).await?;
@@ -898,6 +924,7 @@ pub(super) async fn app_pid(t: &Target, package: &str, run: AttachFor) -> Result
 pub(super) enum AttachFor {
     Trace,
     Script,
+    Watch,
     /// An attach-only inspection: there is no other way.
     Inspect,
 }
@@ -908,6 +935,7 @@ impl AttachFor {
         match self {
             AttachFor::Trace => "Open the app first, or trace it from its start.",
             AttachFor::Script => "Open the app first, or start the script with the app instead.",
+            AttachFor::Watch => "Open the app first, or watch it from its start.",
             AttachFor::Inspect => "Open the app first, then try again.",
         }
     }
@@ -917,6 +945,7 @@ impl AttachFor {
         match self {
             AttachFor::Trace => "Try again, or trace it from its start.",
             AttachFor::Script => "Try again, or start the script with the app instead.",
+            AttachFor::Watch => "Try again, or watch it from its start.",
             AttachFor::Inspect => "Try again.",
         }
     }
@@ -926,6 +955,7 @@ impl AttachFor {
         match self {
             AttachFor::Trace => "Trace it from its start instead.",
             AttachFor::Script => "Start the script with the app instead.",
+            AttachFor::Watch => "Watch it from its start instead.",
             AttachFor::Inspect => {
                 "An inspection attaches to one process. Close the app's other processes, then \
                  try again."
@@ -1286,12 +1316,14 @@ pub(super) async fn stop_run_on_device(t: &Target, device: &str, run: RunId) {
 }
 
 /// Marks `run` ended with `text` (in the state, if still there) and says so.
-async fn finish(core: &SharedCore, device: &str, run: RunId, text: String) {
+pub(super) async fn finish(core: &SharedCore, device: &str, run: RunId, text: String) {
     with_run(core, device, run, |r| {
         r.view.ended.get_or_insert_with(OffsetDateTime::now_utc);
         r.view.state = RunState::Ended(text.clone());
         r.stop = None;
     });
+    // A watch run's calls go with its end (§8.1).
+    super::inspect::drop_watch(core, device, run);
     core.traces.end(device, run);
     emit_update(core, device, run, RunUpdate::State(RunState::Ended(text)));
     emit_view(core, device).await;
@@ -1745,7 +1777,20 @@ impl Pump {
 
     /// Sends the batch and a changed drop count, and keeps the totals in the
     /// run's view.
-    fn flush(&mut self, core: &SharedCore, device: &str, run: RunId) {
+    pub(super) fn flush(&mut self, core: &SharedCore, device: &str, run: RunId) {
+        // A watch run's calls are kept first, so a pull after the update
+        // finds them; its count is its calls, not its lines.
+        if let Some(m) = self.inspect.as_mut() {
+            if let Some(update) = m.on_flush(core, device, run) {
+                emit_update(core, device, run, RunUpdate::Inspect(update));
+            }
+            if let Some(n) = m.results()
+                && n != self.events
+            {
+                self.events = n;
+                self.dirty = true;
+            }
+        }
         if !self.output.is_empty() {
             // Kept first, so a pull after the update finds the lines.
             let batch = std::mem::take(&mut self.output);

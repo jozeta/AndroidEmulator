@@ -22,6 +22,19 @@ use aemu_frida::{InjectTarget, InspectKind, RunId, RunNonce};
 use aemu_sdk::UserError;
 use serde_json::Value;
 
+mod watch;
+pub use watch::{
+    MAX_WATCHED, OLDER_CALLS_REMOVED, TO_STRING_NOTE, WATCH_CALL_BYTES, WATCH_CALLS_KEPT,
+    WATCH_CALLS_PER_SECOND, WATCH_DEVICE_BYTES, WatchCall, WatchMeta, WatchOutcome, WatchValue,
+};
+pub(crate) use watch::{WatchRequest, WatchStore, drop_run as drop_watch, watch, watch_calls};
+
+/// No constructor is needed, so the only possible error is the missing `Serialize` (pre-flight #20):
+/// ```compile_fail
+/// fn f(v: &aemu_core::WatchValue) { serde_json::to_string(v).unwrap(); }
+/// ```
+fn _watch_value_is_not_serialize() {}
+
 /// What a short inspection run reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Inspect {
@@ -57,6 +70,10 @@ pub enum InspectUpdate {
         /// The listing says "Partial: …".
         partial: bool,
     },
+    /// A watch run kept `new` calls (or its dropped count or hooks
+    /// changed): pull them with `CoreHandle::watch_calls`. A count only:
+    /// the values stay in the core.
+    Watched { new: u32 },
 }
 
 impl std::fmt::Debug for InspectUpdate {
@@ -72,6 +89,7 @@ impl std::fmt::Debug for InspectUpdate {
                 .field("methods", methods)
                 .field("partial", partial)
                 .finish(),
+            InspectUpdate::Watched { new } => f.debug_struct("Watched").field("new", new).finish(),
         }
     }
 }
@@ -783,6 +801,8 @@ pub(super) enum Handler {
     None,
     /// A class listing (D8.1).
     Classes(Box<ClassCollector>),
+    /// A watch run's calls (D8.3).
+    Watch(Box<watch::WatchCollector>),
 }
 
 /// How a Watch, DEX dump or Inspect run's output is read: with its nonce,
@@ -820,6 +840,7 @@ impl InspectMode {
         let fits = match &handler {
             Handler::None => true,
             Handler::Classes(_) => self.kind == InspectKind::Classes,
+            Handler::Watch(_) => self.kind == InspectKind::Watch,
         };
         fits.then(|| {
             self.handler = handler;
@@ -839,12 +860,34 @@ impl InspectMode {
             .expect("the listing's handler")
     }
 
+    /// A watch of `methods` (keys), with `nonce`.
+    #[cfg(test)]
+    pub(super) fn watch(nonce: RunNonce, methods: Vec<String>) -> InspectMode {
+        InspectMode::for_run(
+            &RunKind::Watch {
+                methods: methods.clone(),
+                also: vec![],
+            },
+            nonce,
+        )
+        .and_then(|m| {
+            m.with_handler(Handler::Watch(Box::new(watch::WatchCollector::new(
+                methods,
+            ))))
+        })
+        .expect("the watch's handler")
+    }
+
     /// One payload of the run: its kind's handler keeps what it needs and
     /// says what changed. The value is the app's: never logged.
     pub(super) fn on_payload(&mut self, value: Value) -> Option<InspectUpdate> {
         match &mut self.handler {
             Handler::Classes(c) => {
                 c.payload(value);
+                None
+            }
+            Handler::Watch(w) => {
+                w.payload(value, std::time::Instant::now());
                 None
             }
             Handler::None => None,
@@ -855,15 +898,44 @@ impl InspectMode {
     pub(super) fn on_lost(&mut self, n: u64) {
         match &mut self.handler {
             Handler::Classes(c) => c.lost(n),
+            Handler::Watch(w) => w.lost(n),
             Handler::None => {}
+        }
+    }
+
+    /// The run's output is flushed: what its handler gathered since the
+    /// last flush is kept (a watch run's calls, in the device's
+    /// `WatchStore`), and what changed is said.
+    pub(super) fn on_flush(
+        &mut self,
+        core: &SharedCore,
+        device: &str,
+        run: RunId,
+    ) -> Option<InspectUpdate> {
+        match &mut self.handler {
+            Handler::Watch(w) => watch::store_batch(core, device, run, w.take()),
+            Handler::Classes(_) | Handler::None => None,
+        }
+    }
+
+    /// The results the run's handler kept so far, where it counts them
+    /// itself (a watch run's calls, which come in parts).
+    pub(super) fn results(&self) -> Option<u64> {
+        match &self.handler {
+            Handler::Watch(w) => Some(w.calls()),
+            Handler::Classes(_) | Handler::None => None,
         }
     }
 
     /// The script said it is done: what it gathered is kept on `device`.
     pub(super) fn on_done(&mut self, core: &SharedCore, device: &str) -> Option<InspectUpdate> {
-        match std::mem::replace(&mut self.handler, Handler::None) {
-            Handler::Classes(c) => store_listing(core, device, *c),
-            Handler::None => None,
+        match &mut self.handler {
+            Handler::Classes(_) => match std::mem::replace(&mut self.handler, Handler::None) {
+                Handler::Classes(c) => store_listing(core, device, *c),
+                Handler::Watch(_) | Handler::None => None,
+            },
+            // A long run keeps watching after a `done`.
+            Handler::Watch(_) | Handler::None => None,
         }
     }
 }
