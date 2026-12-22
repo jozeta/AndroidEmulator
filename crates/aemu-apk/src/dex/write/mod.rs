@@ -337,18 +337,35 @@ fn tables_in_order(ir: &DexIr, map: &[(u16, u32, u32)]) -> bool {
             .collect();
         want.as_deref() == ir.strings.get(p.shorty as usize).map(Vec::as_slice)
     };
+    // Interface lists are shared parts: each distinct one is checked once,
+    // however many classes name it.
+    let mut checked = vec![false; ir.type_lists.len()];
+    let interfaces_ok = ir.classes.iter().all(|c| {
+        let Some(slot) = c.interfaces.and_then(|l| checked.get_mut(l as usize)) else {
+            return true;
+        };
+        if std::mem::replace(slot, true) {
+            return true;
+        }
+        let l = list(c.interfaces);
+        work::add(l.len());
+        let mut seen = std::collections::HashSet::with_capacity(l.len());
+        l.iter().all(|t| seen.insert(*t))
+    });
+    // Per proto, the walks below are at most `MAX_PROTO_PARAMS` long, so
+    // a shared parameter list costs at most 255 steps a proto.
     let mut types_seen = std::collections::HashSet::new();
-    rising(&ir.strings)
+    interfaces_ok
+        && rising(&ir.strings)
         && rising(&ir.types)
-        && rising(ir.protos.iter().map(|p| (p.ret, list(p.params))))
+        && rising(ir.protos.iter().map(|p| {
+            let l = list(p.params);
+            work::add(l.len());
+            (p.ret, l)
+        }))
         && ir.protos.iter().all(shorty_ok)
         && rising(ir.fields.iter().map(|f| (f.class, f.name, f.ty)))
         && rising(ir.methods.iter().map(|m| (m.class, m.name, m.proto)))
-        && ir.classes.iter().all(|c| {
-            let l = list(c.interfaces);
-            let mut seen = std::collections::HashSet::with_capacity(l.len());
-            l.iter().all(|t| seen.insert(*t))
-        })
         && rising(map.iter().map(|e| e.2))
         && map.iter().all(|e| types_seen.insert(e.0))
 }

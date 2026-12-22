@@ -1291,3 +1291,24 @@ fn self_check_refuses_unsorted_ids_wrong_shorty_and_map_order() {
     });
     assert_eq!(r.unwrap_err(), err);
 }
+
+// ---- Fix round 2: the self-check's work on shared parts ----
+
+#[test]
+fn self_check_reads_a_shared_interface_list_once() {
+    let src = rich();
+    let mut ir = read_ir(&src).unwrap();
+    let map = ir::read_map(&src).unwrap();
+    // 2 000 classes share one list of 60 000 distinct entries.
+    let list = u32::try_from(ir.type_lists.len()).unwrap();
+    ir.type_lists.push((0..60_000).collect());
+    let mut class = ir.classes[0];
+    class.interfaces = Some(list);
+    ir.classes.extend(std::iter::repeat_n(class, 2_000));
+    work::start(10 << 20);
+    assert!(tables_in_order(&ir, &map));
+    assert!(work::steps() < 200_000, "{}", work::steps());
+    // A repeat in the shared list is still found.
+    ir.type_lists[list as usize][59_999] = 0;
+    assert!(!tables_in_order(&ir, &map));
+}
