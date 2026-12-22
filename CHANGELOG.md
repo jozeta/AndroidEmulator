@@ -4,6 +4,25 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+## 1.5.0 (2026-12-23), milestone M7: research toolkit
+
+Twenty-one features for app-security work, built on the parts the app already has: a **Device**
+tab that simulates location (points and GPX or KML routes), calls, SMS, the fingerprint sensor,
+battery, sensors, posture and network conditions, with Doze and App Standby; runtime inspection on
+Research devices (live classes with watched calls, memory search, the Android Keystore, loaded-DEX
+dumps into the workbench and a JNI registrations preset); more bypasses (Frida and emulator
+detection, Flutter's TLS check) and a per-app redirect that sends an app's web traffic through the
+proxy even when it ignores the proxy setting; a method caller, content provider probes, an
+exported activity sweep and a deep-link catalogue; framework detection; MASVS tags with "Not an
+issue" and an assessment report; lab mode for CTF-style exercises; renames, comments and bookmarks
+in the workbench; a UI hierarchy view of any app's screen; smali patching with our own assembler,
+DEX writer and APK v2/v3 signer; and a read-only **AI connection** (MCP on `127.0.0.1`, off at
+every start). No new third-party crate: the crate list is still 593, and the new `aemu-mcp` crate
+is our own. Formats: `.aemutraffic` stays format 3 (1.4.0 opens a 1.5.0 session and leaves out
+only traces that include JNI registrations) and `.aemuworkspace` stays format 1, with new optional
+entries `assessment.json`, `lab.json` and `annotations/` that 1.4.0 skips. The live run on macOS
+is still to be done, so the README has no screenshots of the new views yet; Windows is untested.
+
 - **AI connection: a read-only MCP server for an assistant on this computer.** Settings has an
   **AI connection** section. **Turn on the AI connection** listens on `127.0.0.1` only, at a port
   picked at random from 49152–65535 the first time and then kept (change it under **Port** while

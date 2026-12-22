@@ -44,6 +44,16 @@ Only the latest version on the `main` branch receives security fixes.
 - Frida traces (1.2.0): the API calls recorded from an app, in memory and, when the user chooses,
   in saved sessions. They hold no secret values by design (see below), but their arguments (file
   paths, URLs, preference keys, intent actions) can still be personal data.
+- The APK signing key (1.5.0, `keys/apk-signing.key`, owner-only): whoever holds it can sign an
+  update that a device with one of the user's patched apps installed accepts in place of it. Made
+  only after a confirm; its public certificate is `signing/cert.der`.
+- The AI connection's token (1.5.0, `keys/mcp-token.key`, owner-only): whoever holds it can read,
+  while the connection is on, what the AI connection exposes (devices, apps, logcat held in
+  memory, traffic, findings and workbench code, redacted; see "Research toolkit" below).
+- Watched calls, memory-search hits, keystore results and loaded-code lists (1.5.0): often secret
+  (tokens, keys, personal data) and shown on purpose; kept in memory only.
+- Patched APKs (1.5.0, `patched/`, owner-only) and workbench notes (`annotations/`, owner-only):
+  the user's own work, never cleaned or shared automatically.
 
 ### Private keys in the key folder
 
@@ -218,6 +228,10 @@ Bounded buffers (every untrusted stream or result has a cap; past it the data is
   Research devices.
 - Upstream: with an upstream proxy set, every recorded request goes on to that host; one that
   isn't this computer is shown as "Traffic will go to another computer".
+- The AI connection and the assistant (1.5.0): the app answers a local MCP client that holds the
+  token and never contacts an AI service itself. What the assistant does with the answers (keep
+  them, send them to its provider) is outside the app's control; the answers are read-only,
+  redacted and capped (see "Research toolkit" below).
 
 The private adb server listens on 127.0.0.1 only, on a free port picked at every start (a port that already answers is never used, so another local user can't pass off a server of their own as ours, apart from a race between checking the port and adb binding it), but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
 
@@ -721,6 +735,126 @@ Paste) and host files (Download, backups, CSV). Everything the device returns is
   while the run lasts (root checks answer "not rooted", the secure flag is cleared); a script running
   in the app makes them wait rather than replacing it silently.
 
+### Research toolkit (1.5.0)
+
+The numbers follow §8 of the M7 design
+(`docs/superpowers/specs/2026-12-21-m7-research-toolkit-design.md`).
+
+#### 8.1 Watched calls
+
+Watched calls show an app's arguments and return values in full, because that is what the user
+asked for, and they are often secrets. The rule is that they **leave the screen only through the
+user's own Copy of one row**.
+
+- **Device side:** the watch script sends only events stamped with the run's random nonce; the
+  `frida-inject` output is read from a pipe and never written to a file. A value is cut in the
+  script (text 4 KiB, `byte[]` 1 KiB as hex, other arrays 16 elements), and objects show as
+  `ClassName@hash` unless the user ticks "Use toString() on other objects", which runs the app's
+  code. An `Intent`'s extras are listed by key only, and an app's own classes are never unparcelled
+  without that tick.
+- **Host side:** the values live in a per-device store in memory (5 000 calls per run, 16 KiB each,
+  64 MiB per device), in a type with no serialisation and a `Debug` that shows lengths only. They
+  are dropped when the run leaves the list, the window closes, the device stops or the app quits,
+  and never reach the log, `ui_state`, traces, `.aemutraffic`, workspaces or the AI connection; a
+  source-scan test enforces that. There is no Save, Export or Copy all. Panic messages never format
+  a value. Each watch asks first, naming the count and the app.
+
+#### 8.2 Memory search
+
+A root action inside another process: a question every run naming the process and its pid,
+Research devices only, app processes only (uid 10000 or more), and run in exactly the process the
+user confirmed (its pid and app checked again on the device). No regex runs on the device: text
+and hex use Frida's `Memory.scanSync`, and a page that can't be read ends that range, not the app.
+Ranges over 512 MiB, 4 GiB in all, 1 000 hits and 60 s are the limits; what they skip is said as
+"Partial: …". Hits follow 8.1's rules: memory only, never in a file or the AI connection, and those
+that look like secrets stay hidden until "Show secret text".
+
+The Keystore view and loaded-code dumps follow the same run rules: a question each run, Research
+devices only, memory-only results. The Keystore view never reads key material, and watching key
+use records the operation and alias, never data, IVs or output. Loaded DEX files are copied only
+from the app's own folders, `/data/app/` or `/data/local/tmp/`, as owner-only files removed with the
+run's list, the window, the device's stop and quit; the device's copies are removed with the run and
+at the next device start.
+
+#### 8.3 The smali assembler and DEX writer
+
+Both the original APK and the smali text (possibly pasted from anywhere) are hostile input. The
+lexer, parser, assembler, DEX IR reader and writer in `aemu-apk` are bounded (4 MiB of smali, lines
+of 64 KiB, 200 errors; a DEX of at most 128 MiB in and 512 MiB out), use no recursion on input
+depth, deny `clippy::indexing_slicing` and forbid `unsafe`, and return errors, never panics; seeded
+random, mutation and truncation tests feed each of them. The writer writes only the IR it built,
+sizes are computed before allocation, and the output is checked by reading it back (the model, the
+checksum and the signature) before it gets its final name. DEX files the writer can't carry over
+correctly (`hiddenapi_class_data`, `041` containers, a merge that would move an unchanged
+`const-string` past index 65 535 or a table past 65 535) are refused. Writes go to a `.tmp` file in
+the owner-only `patched/` folder and are then renamed.
+
+#### 8.4 The signer and its key
+
+Our own APK Signature Scheme v2 and v3 signer and verifier over aws-lc-rs (no Java, no apksigner).
+The RSA 3072 key is made only after a confirm, stored only in the owner-only key folder, read into a
+zeroizing buffer for each signing and dropped after; it is never in settings, logs, workspaces,
+exports or the AI connection, and rcgen never holds it (the self-signed certificate is made through
+a signer over aws-lc-rs). The certificate is public and may be exported. Our verifier checks every
+patched APK before it exists under its final name, and a wrong signature is also caught by the
+device's verifier. A patched APK is installed only after a confirm that says the installed app and
+its data are removed first; it never replaces a newer version without the explicit tick, and the
+install is refused when the device's state changed since the confirm.
+
+#### 8.5 The AI connection (MCP)
+
+1. **Another local user or process:** loopback only, a bearer token of 32 random bytes compared in
+   constant time (401 otherwise).
+2. **A web page through DNS rebinding:** any `Origin` header gets 403, the `Host` must be
+   `127.0.0.1:<port>` or `localhost:<port>`, and no CORS header is ever sent.
+3. **Data theft by a compromised assistant:** read-only tools; a source-scan test keeps commands and
+   the memory-only stores out of the tools' file. Every text field goes through the secret rules
+   with no way to show secrets; bodies are shown only as parsed JSON or a strict form with
+   secret-named fields masked, otherwise only as their size when they could name a secret; secret
+   names are masked in URLs and headers; private keys are never shown. Watched-call values, memory
+   hits, script output, keystore data, lab flags and hashes, workspace notes, secret-looking
+   Highlight words, keys and tokens are never returned. Each answer is capped at 256 KiB.
+4. **Prompt injection through device text:** the app can't stop an assistant from obeying text it
+   reads. Nothing a tool does can act on a device or the app, and each tool's description says its
+   output is untrusted.
+5. **Resource exhaustion:** 64 KiB bodies, 16 KiB headers, 8 sessions idle-closed after 30 minutes,
+   10 requests a second and 4 at once per session (429), and 10 s per call. The listener runs on its
+   own task, so a flood can't starve the app's command loop.
+6. **Token leakage:** an owner-only file, never shown, copied only after a confirm, never logged;
+   the log records only on/off and refusals by class. The connection is off at every start and
+   never turned on by itself.
+
+#### 8.6 Other new inputs
+
+GPX and KML routes (8 MiB, no DOCTYPE or entities), `uiautomator` XML, `dumpsys window` text (a
+window list an app's title could have altered is not trusted), `pm get-app-links` output, `content`
+output, `mapping.txt`, `.aemulab` packs (a pack with a plain `flag` key is refused; flags are stored
+only as salted hashes), the Hermes header, pulled DEX dumps, Frida event payloads, TLS ClientHellos
+and HTTP request heads on the transparent listeners, and `iptables` counters are all untrusted. Each
+has stated caps, a bounded parser with seeded mutation tests, and plain-text display. Commands built
+from user input (content provider probes, the activity sweep, the UI dump) reach the device as
+quoted arguments through the launcher's checks, and run as the shell user on Research devices,
+never as root. Provider authorities are limited to letters, digits, `.`, `_` and `-`, because the
+device decodes `%` escapes.
+
+#### 8.7 The per-app redirect
+
+- **Rules that outlive their purpose** would send an app's traffic to a closed port or a later
+  listener. Every way out removes them (switch off, the app's stop, proxy off, device stop, window
+  close, quit), each removal is checked with `-C`, the device-start sweep removes leftovers, and the
+  rules match one uid only.
+- **Script injection:** the uid and ports are numbers checked before they reach a fixed script as
+  arguments; no text from the device or the user is put in it.
+- **Hostile ClientHello or request head:** bounded parsers (16 KiB and 64 KiB) with seeded mutation
+  tests; a parse failure closes that one connection.
+- **The transparent listeners** bind 127.0.0.1 only, one pair per redirected uid, and accept only
+  connections the emulator process owns (the same ownership check as the normal listener); the
+  internal hop to the normal listener is ours and never counted as an accept.
+- **Scope:** only TCP ports 80 and 443 of one uid of user 0; IPv6 to those ports is refused so
+  nothing slips past on IPv6; other ports pass through and are counted, never silently captured.
+  The proxy resolves the host name the app sent (the original IP isn't known), under the same
+  destination policy as every proxied request.
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):
@@ -764,6 +898,20 @@ Research devices only (Play Store devices have no root and are never changed thi
   443 while the proxy is on and Block QUIC is set), both for IPv4 and IPv6, hooked into `OUTPUT`;
   rules are checked before they are added, so nothing stacks. They live in the kernel only and go
   on reboot; `AEMU_QUIC` is removed when the proxy goes off.
+- **The per-app redirect** (1.5.0, only after the user's confirm for one app): `AEMU_REDIR` in the
+  nat table (hooked into nat `OUTPUT`) sends that app's uid's TCP ports 80 and 443 to its own
+  listener pair on this computer (`10.0.2.2`), and `AEMU_REDIR6` in the IPv6 filter table rejects
+  them on IPv6; `AEMU_HOST` also lets the pair's ports through. Kernel only, removed on every way
+  out and swept at every device start (see 8.7).
+- **Simulation and power state** (1.5.0, only on the user's action): the emulator's location,
+  battery, sensors, posture, phone and network state through its own gRPC and console, Doze
+  (`dumpsys deviceidle`) and App Standby (`am set-inactive`). They last until changed, reset or the
+  device's next cold boot.
+- **Short-lived files** (1.5.0): the UI dump file under `/data/local/tmp` (removed in the same
+  command, a leftover at the next sweep) and loaded-code copies in Frida's run folder (removed with
+  the run and at the next device start).
+- **Patched apps** (1.5.0, only after the install confirm): `pm uninstall` of the installed app,
+  which removes its data, then `adb install` of the patched build.
 - **Android's global proxy.** `http_proxy` is set to `10.0.2.2:<port>` while the proxy is on and
   cleared (`:0`, then deleted with the `global_http_proxy_*` keys) when it goes off; a value the
   app didn't set is left alone.
@@ -825,3 +973,11 @@ are wiped on drop.
 - A user's own Frida script runs as root inside the app it targets: only after a question bound to
   the SHA-256 of the saved text, on Research devices, and never from anywhere but the owner-only
   store.
+- The AI connection (1.5.0): while it is on, anyone with its token can read the devices, apps,
+  traffic and code it exposes, and an assistant may pass what it reads to its provider. It is
+  read-only, off at every start, redacted by names and patterns (a secret with an ordinary name in
+  an unusual form can still get through), and the token never leaves the app except by the
+  confirmed copy.
+- Watched calls (1.5.0) show secrets on screen on purpose; they are memory only, but a screen
+  recording, screenshot or the user's own Copy takes them wherever it goes.
+- The APK signing key (1.5.0): whoever copies it can sign updates for the user's patched apps.

@@ -1,7 +1,7 @@
 THIRD-PARTY NOTICES FOR ANDROIDEMULATOR
 ==============================================================================
 
-Generated from docs/third-party-crates.txt (crate list of 2026-12-21) and each crate's own
+Generated from docs/third-party-crates.txt (crate list of 2026-12-23) and each crate's own
 package by `cargo test -p aemu-app regenerate_third_party_notices -- --ignored`. Do not edit by
 hand.
 

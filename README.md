@@ -4,20 +4,61 @@ A self-contained desktop app that runs **Google's official Android Emulator** fo
 security researchers, on **macOS (Apple Silicon)** and **Windows (x64)**. It sets itself up (no
 Android Studio, no Java), creates phone and tablet devices with or without Google Play, and adds a
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
-capture, root shell, Frida with your own scripts and API call recording, a file browser and
-editor, and a read-only APK analysis workbench.
+capture, root shell, Frida with your own scripts and API call recording, live runtime inspection,
+device simulation, a file browser and editor, an APK analysis workbench with smali patching, and a
+read-only AI connection for an assistant on this computer.
 
-**Version:** 1.4.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+**Version:** 1.5.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
 (researcher tools), M3a (traffic and certificates), M3b (traffic power tools), M4 (app analysis
-and Frida), M5 (assessment workspace), Highlights, the file browser and editor, the SQLite editor
-and M6 (app-testing toolkit and APK workbench) are implemented. Started 2026-12-14.
+and Frida), M5 (assessment workspace), Highlights, the file browser and editor, the SQLite editor,
+M6 (app-testing toolkit and APK workbench) and M7 (research toolkit) are implemented. Started
+2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b, M3a, M3b, M4, M5, Highlights, the file browser and editor, the SQLite editor and
-> M6 on macOS is still to be done. Windows is untested and there are no installers yet. Design:
+> run of M2, M2b, M3a, M3b, M4, M5, Highlights, the file browser and editor, the SQLite editor, M6
+> and M7 on macOS is still to be done. Windows is untested and there are no installers yet. Design:
 > [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
+
+### 1.5.0 (2026-12-23, milestone M7: research toolkit)
+
+**Simulate the device** (new **Device** tab, both kinds of device): a location point or a GPX or
+KML route played back, incoming calls and SMS, the device's number, a fingerprint touch, battery
+and charger, Doze, sensors, a foldable's posture, network speed, delay and the cellular state, and
+App Standby per app. See "Simulate location, calls and sensors".
+
+**Look inside a running app** (Research devices, each run after a question): **Classes** lists the
+classes an app has loaded and **Watch ticked methods** records each call with its full arguments
+and return value (memory only); **Search memory…** in the Processes tab; the app's **Keystore**
+entries and which key each encrypt or sign uses; **Record loaded code** copies every DEX the app
+loads into the workbench; a **JNI registrations** trace preset.
+
+**Get past an app's defences:** **Bypass Frida detection**, **Bypass emulator detection** and
+**Bypass Flutter TLS checks** beside the other bypasses; **Send all web traffic through the proxy**
+for an app that ignores the proxy setting (its flows are then named for certain); native **Hook
+this** by offset, which waits for the library and checks it; a method caller and **Try every
+value** template; content provider **Probe…** (insert, update, delete, read file, path traversal);
+**Sweep N activities…** into a contact sheet; a **Deep links** catalogue with App Links state; the
+app's framework (Flutter, React Native, Xamarin, Unity, Cordova, Capacitor) named in App analysis.
+
+**Report and practise:** MASVS tags and MASTG ids on findings, **Not an issue…** with a reason,
+and an **Assessment report…** in Markdown; **Lab** mode for CTF-style exercises with flag checks
+that never keep the flag; **Inspect screen** shows any app's UI tree with secure and overlay
+windows marked.
+
+**Workbench:** **Rename…**, **Comment…** and **Bookmark…** on code, **Import mapping.txt…**, and
+**Edit smali…**: build one class with our own assembler and DEX writer, then **Create patched
+APK…** signed with a local key and **Install…** it after a confirm (no Java, no apksigner).
+
+**AI connection** (Settings): a read-only MCP server on `127.0.0.1` for an assistant on this
+computer, off at every start, behind a token. See [AI connection: what it exposes](#ai-connection-what-it-exposes).
+
+**Changed:** the Traffic tab's column is now **App**; a guessed name carries "(inferred)" in its
+cell. **Unchanged:** `.aemutraffic` stays format 3 (1.4.0 opens a 1.5.0 session and leaves out
+only traces that include JNI registrations) and `.aemuworkspace` stays format 1 (the new optional
+entries `assessment.json`, `lab.json` and `annotations/` are skipped by 1.4.0). No new third-party
+crate. Screenshots of the new views come with the owner's live run on macOS.
 
 ### 1.4.0 (2026-12-21, milestone M6: app-testing toolkit and APK workbench)
 
@@ -62,44 +103,7 @@ word); now only text from the phone or its traffic is marked and listed.
 new bypasses are not saved in workspaces. Screenshots of the new views come with the owner's live
 run on macOS (see [Screenshots](#screenshots)); known limits are under [Known limits](#known-limits).
 
-### 1.3.0 (2026-12-18, milestone M5: assessment workspace)
-
-- **Workspaces:** one assessment kept together in the library: a device and its start snapshot, the
-  certificate identity, the proxy settings, Match & Replace rules, Intercept settings and a Frida
-  plan, the traffic you saved, Frida traces, captures and your notes. **Open…** puts it back as it
-  was, one step at a time, each with a check box (nothing runs before you click **Open**; Match &
-  Replace, Intercept and Remove HSTS always stay off). See "Create a workspace", "Reopen a workspace"
-  and "Save traffic to a workspace" under How to.
-- **Workspace tab** in the device window, with **Save** (new flows, traces and finished captures, only
-  on your click), plain-text **Notes**, the workspace's recordings and captures, and a prompt before a
-  close, a quit or **Close workspace** would leave flows, traces or captures unsaved.
-- **Export and import:** **Export…** writes a `.aemuworkspace` file you choose the parts of; private
-  keys are never in it. **Import…** takes a `.aemuworkspace` file or an older `.aemutraffic` session
-  (which becomes a workspace); both are treated as untrusted. See "Export a workspace" and "Import a
-  workspace or a traffic session".
-- **Processes:** a right-click menu (**Properties…**, **Go to ▸**, **Copy ▸**, **Show in Logcat**,
-  **Show details**, **Stop app…**, **Kill…**), a **Properties** window, and a redesigned tree with
-  guide lines, chevrons, child counts, **Expand all** and **Collapse all**, and ← and → keys.
-- **Highlights:** one list of words (text or regex, with **Regex** and **Match case**, a colour each,
-  on or off) that the app marks wherever it shows text: Logcat, adb and Shell output, Traffic (URL,
-  headers and bodies), Findings, Frida runs and traces, App analysis, Apps, Processes and Files. The
-  new **Highlights** tab lists this device's matches by word and source, with a time, a snippet and
-  **Jump**, and a count pill on the tab. See "Highlight words everywhere" under How to.
-- **Traffic:** the App (inferred) column ties each connection to this device's emulator process before
-  it names an app, so a host program or another emulator is never named after one of its apps and
-  unproven connections stay `unknown` (macOS; see Known limits). The **CONNECT** box now hides every
-  CONNECT row when unchecked (the default); the Filters panel says what its boxes hide; the **App**
-  and **Device** pickers match the whole name; a failed flow's Status cell shows its reason. The
-  **Map** has a **Group by** menu: App › Site, Site › App, Site, or a sortable Flat list (see "Map
-  an app's endpoints" under How to).
-- **Frida tab:** a **How to use Frida** guide at the top; Unpin's hooks and a trace's calls show while
-  the run runs, and a stopped run keeps its last lines.
-- **Fixed:** a dropdown with a text field (Logcat's app picker, the **Saved** menu, the library's
-  **Snapshots** menu) no longer closes when you click in the field and type.
-- **Changed:** `.aemuworkspace` is new (format 1); 1.2.0 can't open it. Traffic session files are
-  unchanged.
-
-Older versions (1.2.0 and before) are listed in [CHANGELOG.md](CHANGELOG.md).
+Older versions (1.3.0 and before) are listed in [CHANGELOG.md](CHANGELOG.md).
 
 
 ## Who it's for
@@ -123,6 +127,7 @@ Older versions (1.2.0 and before) are listed in [CHANGELOG.md](CHANGELOG.md).
 | **Highlights** | 1.3.0 (done) | One list of words (text or regex, with colours) marked everywhere the app shows text, and a tab that lists the matches with Jump |
 | **Files and SQLite editor** | 1.4.0 (done) | File browser, text and hex viewer and editor with verified saves and backups, Search in files, and editing SQLite databases on a copy |
 | **M6 App-testing toolkit and APK workbench** | 1.4.0 (done) | Your own Frida scripts, root-detection and screenshot bypasses, an exported-component launcher, and a read-only APK workbench: hex, manifest, resources, smali and Java-like code, strings, cross-references, native symbols and disassembly |
+| **M7 Research toolkit** | 1.5.0 (done) | Device simulation (location and routes, calls, SMS, fingerprint, battery, sensors, network conditions, Doze, App Standby), live classes with watched calls, memory search, the Keystore, loaded-DEX dumps, Frida, emulator and Flutter TLS bypasses, a per-app proxy redirect, provider probes, an activity sweep, deep links, framework detection, MASVS tags and an assessment report, lab mode, workbench notes, a UI tree, smali patching with re-signing, and a read-only AI connection |
 
 ### Two kinds of device
 
@@ -208,6 +213,13 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Your Frida scripts (`scripts/` in the data folder) | none | Not a setting: the Frida tab's **Scripts** keeps each script as an owner-only file `s-<name>.js` (name: lower-case letters, digits and `-`, 1 to 48 characters). At most 200 scripts of 256 KiB of UTF-8 each, written whole or not at all. Never fetched from the internet, never in a session or workspace. |
 | Script runs | fixed | Not settings: a script run counts toward the 4 runs per device and one per app; Research devices only; a question before every run with the SHA-256 of the saved text; the packed script at most 1 MiB; `console` and `send` at most 200 lines a second (the rest counted as dropped); each output line at most 4 KiB; the last 2 000 lines kept per run, never saved or logged. |
 | Exported-component launcher | fixed | Not settings: action and categories of `A-Z a-z 0-9 _ . $`, at most 256 characters, at most 8 categories; data a URI with a scheme, at most 4 KiB; at most 16 extras (key at most 128 characters, value at most 4 KiB); provider path at most 512 characters; projection, selection and sort at most 4 KiB each; each run stops after 20 s and shows at most 256 KiB of output. Research devices run it as the shell user (`su 2000`). |
+| AI connection port (`[mcp]` `port`) | none until first use, then a random port from 49152–65535, kept | Settings → **AI connection** → **Port**, changeable only while the connection is off; 1024 or higher. A port in use is an error that names it; the app never moves to another port. Whether the connection is on is never saved: it is off at every start (see [AI connection: what it exposes](#ai-connection-what-it-exposes)). |
+| AI connection token (`keys/mcp-token.key`) | made on first use | Not a setting: 32 random bytes kept in an owner-only file, never in `settings.toml`, never shown and never logged. **Copy connection details…** copies it after a question; **Replace token…** makes a new one and ends every open session. |
+| AI connection limits | fixed | Not settings: at most 8 sessions (each closed after 30 minutes unused), 10 requests a second and 4 at once per session (more get 429), request bodies 64 KiB and headers 16 KiB, each tool call 10 s, each answer 256 KiB; `logcat` at most 500 lines, traffic pages at most 200 rows, bodies 64 KiB each side, a method 256 KiB, lists 2 000 rows. **Activity** keeps the last 200 calls of this run in memory. |
+| APK signing key (`keys/apk-signing.key`, `signing/cert.der`) | none | Not a setting: an RSA 3072 key made only when the first **Create patched APK…** asks and you agree, kept in an owner-only file; its public certificate is `signing/cert.der`. **Replace signing key…** warns first (an app patched with the old key then needs an uninstall to update); **Export signing certificate…** saves the public certificate. The key is never in settings, logs, workspaces or exports. |
+| Patched APKs (`patched/`) | none | Not a setting: each **Create patched APK…** writes `<package>-<versionCode>-<time>.apk` (and its re-signed splits) here, owner-only. Never cleaned on its own; the workbench's **Patched APKs** list shows the total size with **Reveal** and **Delete…**. |
+| Workbench notes (`annotations/a-<sha256>.json`) | none | Not a setting: your renames, comments and bookmarks per exact build (the SHA-256 of `base.apk`), owner-only, written whole or not at all. At most 10 000 renames, 10 000 comments of 4 KiB, 500 bookmarks (names of 200 characters) and 16 MiB per file; a renamed name at most 128 characters. |
+| Saved locations and SMS senders (`ui/<device>.json`) | none | Not settings: the Device tab keeps up to 50 saved points, the last 10 SMS senders and which of its groups are open, in the device's view settings. SMS text is never saved. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -216,7 +228,7 @@ another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `
 `keys/` (the identities' private keys, one owner-only file each), `captures/` (pcap files), `tmp/` (traffic bodies too big
 for memory, database copies, removed when no longer needed), `proxy/` (a note of the proxy value the
 app set on each device, so a crash can be cleaned up), `history/` (only with Remember command
-history on), `ui/` (each device window's view settings, one `<device>.json` each), `workspaces/` (one folder per assessment workspace, owner-only), `backups/files/<device>/` (backups of files and databases you saved to a device, owner-only), `scripts/` (your Frida scripts, owner-only) and `settings.toml`. Each open workbench keeps its copy of the APK in `tmp/apk-<hex>/`, removed with its window. Folders and files the app creates there are owner-only. The app never reads or writes an
+history on), `ui/` (each device window's view settings, one `<device>.json` each), `workspaces/` (one folder per assessment workspace, owner-only), `backups/files/<device>/` (backups of files and databases you saved to a device, owner-only), `scripts/` (your Frida scripts, owner-only), `annotations/` (workbench notes per APK, owner-only), `patched/` (patched APKs, owner-only, never cleaned on their own), `signing/` (the public certificate of your APK signing key) and `settings.toml`. Each open workbench keeps its copy of the APK in `tmp/apk-<hex>/`, removed with its window. Folders and files the app creates there are owner-only. The app never reads or writes an
 existing Android SDK or `~/.android`.
 
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
@@ -282,6 +294,29 @@ all…**; the Files tab's folder, sort and columns are the per-device view setti
 | Cross-references | Built on first use: at most 8 000 000 references, methods over 262 144 code units skipped, 120 s; past a limit each answer says "Partial: …"; at most 2 000 uses listed |
 | Native libraries | At most 256 libraries of 128 MiB each, 100 000 symbols (names cut at 1 024 bytes), 50 000 strings and 2 MiB of string text per library; tables in pages of 5 000 rows |
 | Disassembly | One function per request, at most 64 KiB and 16 384 instructions; AArch64, x86-64 and x86 only |
+| Smali editor | One class of at most 4 MiB of text (lines of 64 KiB, 10 000 methods); at most 200 errors listed |
+| DEX writer | At most 255 parameters a method (proto), 65 536 call sites and 65 535 method handles; 512 MiB of output; an unchanged `const-string` that would point past 65 535 is refused |
+| mapping.txt | At most 32 MiB, lines of 64 KiB (longer ones skipped and counted), 10 000 renames kept |
+
+**Research toolkit caps** (1.5.0; fixed in the app, no settings):
+
+| What | Cap |
+|---|---|
+| Routes (GPX, KML) | 8 MiB, 20 000 points, 64 tracks, 64 levels of nesting; sent to the GPS at most once a second; speeds 1×, 2×, 5× and 10× |
+| Network conditions | Speed 1 to 1 000 000 kbps; delay 0 to 60 000 ms (`min ≤ max`) |
+| Frida runs | Still at most 4 per device and one long run per app; a short listing, memory search or keystore read may run beside it (one per app) |
+| Classes | 20 000 class names, 2 000 classes with methods, 200 methods a class, 100 000 methods; at most 64 overloads watched |
+| Watched calls | 200 calls a second sent (the rest counted as dropped); the last 5 000 calls per run, 16 KiB each, 64 MiB per device ("Older calls removed"); backtraces of 16 frames; memory only |
+| Memory search | Ranges of at most 512 MiB, 4 GiB in all, 1 000 hits, 60 s |
+| Keystore | 500 entries; Also watch key use at most 30 minutes |
+| Loaded code | 16 dumps and 512 MiB a run, 128 MiB each |
+| Provider probes | 32 columns, values and where clauses of 4 KiB, 256 KiB of output |
+| Activity sweep | 200 activities at a time, 20 s per launch, a screenshot after 2 s, 360 px thumbnails |
+| Deep links | 2 000 link forms |
+| UI tree | 8 MiB of dump, 20 000 nodes, 128 levels, 8 KiB per value, 512 windows |
+| Not an issue | A reason of 1 to 500 characters; 5 000 per workspace |
+| Lab packs | 1 MiB, 200 challenges, 3 hints each, 20 apps; notes 64 KiB per challenge |
+| Per-app redirect | 8 apps per device; the "not captured" count read every 5 s |
 
 **Proxy:** each device on the proxy gets its own listener on `127.0.0.1` at a random port (shown in
 its Traffic tab); the device reaches it as `10.0.2.2:<port>`.
@@ -558,12 +593,16 @@ read, so none are listed"), and a list cut at a limit says what was left out. **
 function row, or an address typed in hex under **Disassemble at**, shows that function (AArch64,
 x86-64 or x86; at most 64 KiB, with "… cut at 64 KiB" past it) as address, bytes, instruction and
 note; branch and call targets are links that open the target (Back returns). 32-bit ARM libraries
-aren't disassembled ("ARM32 isn't disassembled"). **Hook this** on an export row or the disassembly's
-header makes a Frida script that waits for the library and logs each call of that symbol, handed to
-the device window's **Frida** tab or copied, as for a method. It is off, with the reason under it,
-when the library is for another ABI than the device runs ("This library is for x86_64; the device
-runs arm64-v8a"), for a data object, for a disassembly opened at an address (it needs a symbol), or
-when the name couldn't be put in the script exactly.
+aren't disassembled ("ARM32 isn't disassembled"). **Hook this** is on every function row of
+**Symbols** and **Exports** and on every disassembly header, exported or not (also a disassembly
+started at an address). It makes a Frida script that hooks the function at its offset from the
+library's load base, taken from the analysed file (never typed), and logs each call; it is handed to
+the device window's **Frida** tab or copied, as for a method. The script waits for the library with
+no time limit (already loaded, else Frida's module observer, else a hook on `android_dlopen_ext`),
+and before it attaches it checks that the app runs the library's ABI ("This library is for …; the
+app runs as …") and that the first 8 bytes at the offset are the analysed file's ("The code at this
+offset differs from the analysed file"), so a wrong split, a packed library or an updated app is
+never hooked. It is off, with the reason under it, for a data object and for ARM32 libraries.
 
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
 "Frida needs root. Use a Research device.", and its bypass buttons and **Run** are off with that reason; scripts can still be written there). Open the **Frida** tab and click
@@ -869,7 +908,9 @@ device's, or ones your filter hides) never move it. Uncheck the box and new flow
 list. The choice is kept per device. Click a row to select
 it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove one; the arrow keys
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
-**App (inferred)** column is a best guess: on a Research device the app reads the device's connection
+**App** column names the app that opened the connection. A name followed by "(inferred)" is a best
+guess; a name without it is certain, because that app's web traffic was sent through the proxy by
+its redirect (see "Send an app's web traffic through the proxy"). For the guess, on a Research device the app reads the device's connection
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
 can't tell (a connection that closed within moments, two apps connecting at once, or a connection that didn't come from the device's emulator; each connection is first tied to this device's emulator process, which works on macOS: on Windows that check is compiled but not yet run, and on Linux it can't tell, so bursts stay `unknown` there); on a Play Store device every row says `unknown` ("App names need root (Research
 devices)"). To see one app, pick it in the **App** list of the Filters panel (it lists the apps seen
@@ -960,7 +1001,7 @@ the device off the proxy; stopping the device or closing its window does that to
 chosen, the one clicked last; with none, "Select a request to see it here"). Drag the line between
 the table and the inspector to give either more room. Every tab starts with the request line
 (method, full URL and HTTP version; a QUIC flow says "QUIC (not decrypted)"). **Overview** shows the
-status, protocol, device, app (inferred), content type, sizes and duration, and the request and
+status, protocol, device, app ("App (inferred)" unless the app's redirect names it for certain), content type, sizes and duration, and the request and
 response headers at a glance. **Headers**, **Cookies**, **Body** and **Raw** show the request or the
 response (switch with **Request** and **Response**); **Query** lists the URL's parameters, decoded.
 Bodies are read 1 MiB at a time (**Load more** adds the next MiB). JSON and XML are indented (XML
@@ -2168,6 +2209,215 @@ written to a log, and the matches are kept in memory only.
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and
 saves it first; if that isn't possible, the app says so.
 
+### Research toolkit (1.5.0)
+
+These how-tos follow the order of the 1.5.0 features. The steps follow the code; the live run on
+macOS hasn't happened yet. Everything marked "Research devices" needs root, and every Frida run
+asks first, every time, and ends with its device, its window or the app.
+
+**Simulate location, calls and sensors.** Open the **Device** tab (after Processes; both kinds of
+device, while the device runs). Its groups fold open and shut; only **Location** is open at first.
+**Location:** type a latitude, longitude and altitude and click **Set location**, or **Save point** to
+keep it under a name (up to 50 saved points). **Open route…** loads a GPX or KML file (at most 8 MiB and 20 000
+points; a bad value refuses the whole file and names its line). Pick a track, a speed (1×, 2×, 5× or
+10×) and once, loop or back and forth, then **Play**: the points are listed with the current one
+marked (there is no map). **Phone:** an incoming call from a number you type, then **Answer**,
+**Hold**, **Resume**, **End** or **Busy**; an incoming SMS (the last 10 senders are kept for reuse,
+the text never); the device's own number. **Biometrics:** touch the fingerprint sensor with finger
+1 to 10 (enrol the finger in Android's settings first). **Battery and power:** level, charger,
+status, health and presence; **Reset battery** puts back what the first change replaced; **Enter
+Doze** and **Leave Doze**. **Sensors and pose:** temperature, proximity, light, pressure,
+humidity, rotation, and a foldable's posture (shown only when the device has a hinge). Every answer
+and every reason a control is off shows as small text under it.
+
+**Bypass Frida and emulator detection** (Research devices). In the Frida tab choose the app, then
+**Bypass Frida detection** or **Bypass emulator detection** beside the other bypasses (or tick them
+under a script's Run options). The app restarts with every bypass it already has. Frida detection:
+Frida's threads and files are hidden from the app's reads of its own `/proc` maps, smaps, status and
+thread names (TracerPid reads 0) and from `strstr` and `strcasestr` checks. Emulator detection: the
+device reads as a Pixel 8 (build fields, system properties, the emulator's device files, the
+operator "Carrier" on the 001/01 test network, a number and a test IMEI). Each hook is listed as
+hooked or missing. Play Integrity and hardware-backed key attestation can't be faked, and
+`/proc/cpuinfo` and `/proc/tty/drivers` aren't changed; the notes under the buttons say so.
+
+**See which framework built an app.** **App analysis** and the workbench's summary name the
+framework (Flutter, React Native with Hermes bytecode and its version or plain JS, Xamarin / .NET
+MAUI, Unity IL2CPP or Mono, Cordova, Capacitor), each with a note on where its logic lives (for
+Flutter, `libapp.so`; for React Native, `assets/index.android.bundle`). It is read from entry names
+and the first 16 bytes of the React Native bundle, across the base APK and its splits.
+
+**Hook a native function by offset, and see JNI registrations.** In the workbench's **Native** tab,
+**Hook this** on any function row or disassembly header makes a script that hooks the function at
+its offset from the library's base, waits for the library and checks the ABI and the first 8 bytes
+before it attaches (see "Inspect and disassemble a native library"). For methods an app registers
+at runtime, **Trace…** has a **JNI registrations** preset: each `RegisterNatives` call is listed with
+its class, method name, JNI signature, library and offset. With a call selected, **Open in
+workbench** opens that library's disassembly at the function in the app's workbench window ("Open
+the app in the workbench first" while none is open). Workspaces don't keep this preset.
+
+**Call a method, or try every value.** In the Frida tab's **Scripts**, open **From a template**:
+**Call a method** calls a static method, or one on up to 100 live instances, with arguments typed as
+JSON; **Try every value** calls it with every value of a range (at most 1 000 000) or a pasted list
+(at most 10 000 lines) until it returns the value you chose or stops throwing, with progress once a
+second. **Make script** puts the script in the editor; while the text is still what the template
+made, the editor and the run's question say "Calls `<Class.method>` up to N times, about R a
+second." In the workbench's **Code** tab, **Call this…** on a method opens the call template
+prefilled.
+
+**Record the code an app loads at runtime** (Research devices). In the Frida tab's **Loaded code**
+section choose the app and **Record loaded code** (it restarts the app while **Restart the app
+recorded** is ticked, the default; untick it to attach to the running app).
+Every DEX the app loads from a file or from memory is copied to this computer and listed with its
+path (or "in memory"), size, SHA-256, time, loader and stack; a file outside the app's folders,
+`/data/app/` and `/data/local/tmp/` is listed as "Outside the app's folders" and not copied. **Open in
+workbench** opens one copy (a `.jar`, `.zip` or `.apk` opens like an APK), **Open all in workbench**
+opens the run's copies in one window. The copies are owner-only and removed with the run's list, the
+window, the device's stop and quit.
+
+**Put an app to sleep, or slow its network.** In the Device tab's **Network** group set the speed
+(a preset from GSM to LTE and full, or kbps, the same both ways or up and down) and the delay (one number or `min:max` in
+ms), turn cellular data and voice on or off, and set the signal. The emulator applies them to the
+cellular network; the note under the group says that Wi-Fi may not follow. **Battery and power →
+Enter Doze** puts the whole device into deep Doze. For one app, its detail view in Apps has **App
+Standby** with **Make inactive**, **Make active** and its state. The Traffic tab's **Timeline**
+shows each of these actions with its 24-hour time, next to the app's flows.
+
+**Watch an app's methods with their values** (Research devices). In the Frida tab's **Classes**
+section choose the app, check the prefix (the package by default) and click **List classes**:
+every class under it is listed with each constructor and method overload as its own row, with a
+filter, a **New** badge on classes new since the last listing, and "Partial: …" where a limit left
+something out. Tick overloads (or **All overloads** of a method; at most 64), choose **Start the
+app** or **Attach to it**, optionally tick **Backtraces** and "Use toString() on other objects" (off
+by default, because it runs the app's own code), and click **Watch ticked methods**. The question
+names the count and the app. **Watched calls** shows each call's time, thread, arguments and
+return value or exception **in full**: text that looks like a secret is coloured, never hidden.
+The calls stay in memory only, until the run leaves the list or the device stops, and leave the
+screen only through a row's **Copy call**: there is no Save, Export or Copy all, and they are never
+logged, saved, put in a workspace or sent through the AI connection.
+
+**Search an app's memory** (Research devices). In the Processes tab right-click an app process and
+choose **Search memory…** (other processes say "Only app processes"). Search for **Text** (UTF-8,
+and UTF-16LE unless unticked), **Hex** bytes with `??` for any byte, or **Text, then regex** (a
+plain prefix of at least 3 bytes is searched on the device; the regex runs on this computer). The
+question names the process and its pid, and the search runs in exactly that process. Each hit shows
+its address, module and offset (or "anonymous"), the protection, and 64 bytes before and 192 after
+as hex and text; hits that look like secrets stay hidden until **Show secret text**, and **Copy
+hit** copies a row as shown. Limits and skipped ranges are said as "Partial: …". Hits are kept in
+memory only.
+
+**Mark findings as not an issue, and write the assessment report.** Findings, App analysis notes
+and TLS rejections show each item's MASVS category and MASTG test ids. With a workspace open on the
+device, **Not an issue…** on a finding's endpoint, a note or a rejected host asks for a reason (1 to
+500 characters) and records it in the workspace; **Show suppressed** brings those items back with
+their reason and **Count it again**. Without a workspace the button is off: "Open a workspace to
+record this". In the Workspace tab, **Assessment report…** shows a preview, lists the pieces that
+look like secrets (left out unless ticked) and saves a Markdown report grouped by MASVS category:
+evidence counts, MASTG ids and the first five examples, backend issues under their own heading,
+what was marked Not an issue with its reasons, the lab's progress and your notes, with times in the
+24-hour clock and the UTC offset. Commands you ran and scripts are never in it.
+
+**Read an app's Keystore** (Research devices). In an app's detail view open **Keystore** and click
+**Read keys** (a question each time; an app that isn't running is started). Up to 500 entries are
+listed: each key's type, algorithm, size, purposes, block modes, paddings, digests, user
+authentication, security level, origin and validity, and each certificate's subject, issuer and
+expiry. Key material is never read. Tick **Also watch key use** to keep the run on (at most 30
+minutes, or until **Stop watching**): each encrypt, decrypt, sign, verify and MAC with an
+AndroidKeyStore key is listed with its time, operation, transformation and alias, never the data.
+**Copy as Markdown** copies the entries; results stay in memory only.
+
+**Probe an app's content provider.** In **App analysis → Exported components**, **Probe…** on a
+provider row opens a form with **Query**, **Insert**, **Update**, **Delete** and **Read file**.
+Insert and update take up to 32 typed columns (Boolean, String, Integer, Long, Float, Double or
+Null); update and delete take a where clause, sent as typed. The exact command shows before
+**Run**; insert, update and delete ask first, naming the line they send, and a delete without a
+where clause says it may delete every row. **Read file** shows text, or a hex dump; its collapsed
+**Try path traversal** list has 32 URIs (`../`, `..%2F`, `%2e%2e%2f` and `..%252f` at depths 1 to 8,
+toward `shared_prefs/` or a target you type), each with its own **Run**. On Research devices every
+probe runs as the shell user, never as root.
+
+**Rename, comment and bookmark code.** In the workbench's **Code** tab, **Rename…** (beside a class
+or method, or on a name's right-click menu) gives a class, method or field your own name;
+**Comment…** adds a `// note:` line to a class, method or instruction; **Bookmark…** keeps a place,
+and the **Bookmarks** menu beside Back and Forward goes there. Your names and notes show in green,
+and a renamed line ends with the real name (`# was …`). Copy as smali, Hook this, Find uses and the
+templates keep the real names. **Import mapping.txt…** turns a ProGuard or R8 mapping into renames
+(yours win) and says how many were added, left out, skipped or not found. Notes are kept per exact
+build on this computer; a workspace export can include them, one check box per app, none ticked.
+**Copy all** on the Strings and Xrefs tabs copies up to 2 000 rows.
+
+**Inspect any app's screen.** In the Device tab's **Screen** group click **Inspect screen**: the
+screen's UI tree is listed (class, text, description, id and flags such as clickable, password,
+scrollable). Selecting a node outlines it on the device screen; nothing is tapped. Each window shows
+its package and whether it is **Secure (FLAG_SECURE)**, and overlays are labelled **Overlay
+(tapjacking relevant)**, with the apps allowed to draw over others. When the window list looks
+altered by an app's title, or was cut at a limit, its facts are shown as Unknown with a note.
+Password fields and text that looks like a secret stay hidden until **Show secret text**. **Copy
+node** copies a node as shown. The dump runs as the shell user and its file is removed at once.
+
+**Unpin a Flutter app** (Research devices). In the Frida tab choose the app and click **Bypass
+Flutter TLS checks** (or tick it under a script's Run options). The part waits for `libflutter.so`,
+checks its ABI and looks for BoringSSL's certificate check with byte patterns made for the stable
+Flutter releases 3.27.0 to 3.50.4 (arm64-v8a and x86_64). It changes the check only when exactly one
+place matches; the run then lists it as hooked with the releases its pattern was checked on.
+Otherwise it says "Flutter engine not supported (checked on 3.27.0–3.50.4)" or "Flutter engine not
+recognised (N matches)", and nothing is changed. Flutter ignores the proxy setting, so the note
+under the part has a button that opens **Send all web traffic through the proxy** for the app.
+
+**Sweep an app's exported activities.** In **App analysis**, **Sweep N activities…** above the
+exported components (an installed app's report; at most 200 at a time, so filter a longer list
+first) asks first, then starts each activity in turn through the launcher (as the shell user on
+Research devices), stopping the app between them. Each gets 20 s; a screenshot is taken after 2 s.
+The contact sheet shows each activity as shown, crashed (with the crash from the log), refused (with
+the reason) or timed out, with a thumbnail. **Stop** ends it at any time. **Save sheet…** writes the
+PNGs and an `index.md` into a new folder you name; **Clear sheet** drops it. Screenshots can show
+secrets that are on the screen.
+
+**Find an app's deep links.** **App analysis → Deep links** lists every link form the app's
+exported activities open (scheme, host, port and path of their browsable VIEW filters), with the
+activity and whether the filter asks for verification (`autoVerify`). **Try** fills in the
+launcher's **Open link** for that activity (a pattern is put in as written, with "Pattern: edit
+before Run"). **Check verification** shows each domain's App Links state ("Needs Android 12" on older
+images), and **Re-verify…** asks the device to verify again after a note that the device contacts
+each domain.
+
+**Practise with a lab pack.** With a workspace open, the Workspace tab's **Lab** section has **Load
+lab…**, which copies a `.aemulab` pack into the workspace and lists its challenges. Type a flag and
+**Check**: "Correct", "That's not the flag" or "Looks like a flag, but it's not this one" (with **Use
+as Highlight**). The flag is checked against the pack's salted hash and forgotten at once. Hints show
+one at a time after a question; a solved challenge shows when. The pack's app links are text with
+**Copy link** (never opened). Each challenge has notes, saved as you type, and **Write-up…** saves a
+Markdown write-up after the same secret check as the report. **New lab pack…** is the author form:
+Save hashes each flag with a fresh salt, so the pack holds no flag; make flags long and random.
+
+**Patch an app's smali and install it.** In the workbench's **Code** tab choose **Edit smali…** on a
+class (its bar or right-click menu): the whole class opens in an editor, with real names. Edit it and
+click **Build**: errors are listed by line (click to go there), refusals say why, and a good build
+shows the methods changed, added and removed, the DEX size before and after and a line diff.
+**Create patched APK…** asks first (the first time it also offers to make your local signing key)
+and writes `<package>-<versionCode>-<time>.apk`, with its splits re-signed, to the patched folder;
+**Open patched APK** opens it in a new workbench for the next change. The **Patched APKs** list has
+**Open**, **Reveal**, **Save a copy…**, **Install…** and **Delete…**. **Install…** needs a running
+device with Android 7.0 or newer and says first that the installed app is uninstalled and its data
+removed, because the signature differs; an older patched build needs the tick "Install the older
+patched build". **Replace signing key…** and **Export signing certificate…** are in the same place.
+
+**Connect an AI assistant (read-only).** Open **Settings → AI connection** and turn on **Turn on the
+AI connection**. **Copy connection details…** says first that anyone with the token can read your
+devices, apps, traffic and code while the connection is on, then copies the address
+(`http://127.0.0.1:<port>/mcp`) and the `Authorization: Bearer …` line, for your assistant's MCP
+settings. **Activity** lists the calls of this run. Turn it off, or quit, to end every session;
+**Replace token…** makes a new token. What the assistant can read is under [AI connection: what it
+exposes](#ai-connection-what-it-exposes).
+
+**Send an app's web traffic through the proxy** (Research devices, proxy on). In an app's detail
+view in Apps, open **Proxy redirect** and turn on **Send all web traffic through the proxy**. It asks
+every time, naming the app and the device. Firewall rules for the app's user id then send its TCP
+ports 80 and 443 to the proxy, whether or not the app honours the proxy setting; its flows show in
+Traffic with the app named for certain (no "(inferred)"). The section counts connections to other
+ports that weren't captured, names every package of a shared user id, and offers **Show its
+traffic** and **Show connections it couldn't redirect**. The rules go when you turn it off, the app
+stops, the proxy goes off or the device stops; a bypass restart keeps them. Not on Linux.
+
 ### Solve Allsafe (a walkthrough)
 
 [Allsafe](https://github.com/t0thkr1s/allsafe-android) is an intentionally vulnerable Android app
@@ -2202,9 +2452,12 @@ The steps follow Allsafe's source code; they haven't been run live with this ver
 9. **SQL Injection.** Type `' OR 1=1 --` into the challenge's fields.
 10. **Vulnerable WebView.** Type `<script>alert(1)</script>`, or `file:///etc/hosts`, into the
     challenge. A WebView trace (Frida tab → **Trace…** → WebView) shows the loads.
-11. **Smali Patching** (patching and re-signing are out of scope). Read `SmaliPatch` in the
-    workbench's **Code** tab: both the smali and the Java-like view show the `equals(Firewall.ACTIVE)`
-    test. You can try a script that hooks `java.lang.Enum.equals` instead.
+11. **Smali Patching.** Read `SmaliPatch` in the workbench's **Code** tab: both the smali and the
+    Java-like view show the `equals(Firewall.ACTIVE)` test. Choose **Edit smali…** on the class, change
+    that comparison (for example, invert the branch that tests its result), **Build**, check the
+    diff, then **Create patched APK…** and **Install…** it on the device (the installed Allsafe is
+    uninstalled first, after the question). The challenge now passes. See "Patch an app's smali and
+    install it".
 12. **Native Library.** In the workbench's **Native** tab open `arm64-v8a/libnative_library.so`:
     its **Strings** show `8>;.98.(9.?` (the password XORed with `K`). **Disassemble** the
     `Java_…_checkPassword` export, then **Hook this**: in the Frida tab, uncomment
@@ -2213,7 +2466,8 @@ The steps follow Allsafe's source code; they haven't been run live with this ver
 
 The extra **Insecure Providers** challenge (number 17 in the app): **Query provider** on
 `DataProvider` with the path `note` lists the notes; its selection is sent as typed, so it can be
-used for SQL injection too.
+used for SQL injection too. **Probe…** on the same row inserts, updates and deletes notes through it
+(each after a question that names the line it sends).
 
 ## Troubleshooting
 
@@ -2260,8 +2514,9 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   Transparency", a guess from timing.
 - **User CAs on Play Store devices.** Without root the certificate can only be a user CA, which
   Chrome accepts but most apps ignore. Use a Research device for them.
-- **The app behind a connection is a guess.** On Research devices it is matched by time and port
-  from the device's connection table; `unknown` is normal when that isn't certain.
+- **The app behind a connection is a guess** ("(inferred)"), unless the app's web traffic is sent
+  through the proxy by its redirect. On Research devices it is matched by time and port from the
+  device's connection table; `unknown` is normal when that isn't certain.
 - **Brotli and zstd bodies are not decoded**; they show as encoded binary, aren't searched by
   `body:` and aren't rewritten by Match & Replace.
 - **HTTP/2 frame details aren't visible.** The proxy's HTTP library doesn't expose SETTINGS, flow
@@ -2280,16 +2535,28 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   capture** (see What a capture holds).
 - **Screenshots** in this README predate 1.0.0; the new tabs and views (including Intercept,
   Repeater, Findings, Map, Compare and Messages, 1.2.0's App analysis, Frida tab, trace view and
-  TLS rejections, and 1.4.0's workbench, Scripts, Files viewer and SQLite editor) are shown after
-  the live run.
+  TLS rejections, 1.4.0's workbench, Scripts, Files viewer and SQLite editor, and every 1.5.0 view)
+  are shown after the live run.
 - **Package conditions are inferred.** "Pause only when" and Match & Replace rules with
   `package:` rely on the app guess above, which on a Research device can lag behind a connection's first
   request; on a Play Store device the app is always `unknown`.
 - **Intruder-lite isn't a scanner.** It sends the payloads you give it and sorts the answers; it
   doesn't judge them, crawl or test for vulnerabilities.
-- **Unpinning covers Java-level checks only.** Flutter and other native TLS (BoringSSL inside the
-  app, as in `libflutter.so`), Cronet's native pinning and custom native checks are not unpinned;
-  such an app's card then says "Still rejected: <host>. The app may pin in native code."
+- **Unpinning covers Java-level checks only.** Native TLS (BoringSSL inside the app), Cronet's
+  native pinning and custom native checks are not unpinned; such an app's card then says "Still
+  rejected: <host>. The app may pin in native code." Flutter has its own part, below.
+- **Flutter coverage is by the checked versions.** **Bypass Flutter TLS checks** finds BoringSSL's
+  check in `libflutter.so` with byte patterns made for the stable Flutter releases 3.27.0 to 3.50.4,
+  arm64-v8a and x86_64 only. An engine outside them, or one where the pattern matches more than one
+  place, is left unchanged and the run says so ("not supported" or "not recognised"). The patterns
+  are not yet checked live on a Flutter app.
+- **Emulator hiding doesn't defeat hardware attestation or Play Integrity.** **Bypass emulator
+  detection** changes what the app reads (build fields, properties, files, the phone's identity);
+  attestation and Play Integrity are decided off the device and can't be faked. `/proc/cpuinfo` and
+  `/proc/tty/drivers` aren't changed.
+- **Network throttling may not reach Wi-Fi.** Speed and delay are the emulator console's
+  `network` commands, which shape the cellular link; whether they also shape a Research device's
+  Wi-Fi is not yet checked live, so the Network group says Wi-Fi may not follow.
 - **A redirected app's connections go by host name.** With "Send all web traffic through the
   proxy" on (an app's detail view in Apps, Research devices, proxy on), the device's firewall sends
   the app's TCP ports 80 and 443 to the proxy, but the emulator's network hides the address the app
@@ -2298,7 +2565,11 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   address than the app's own lookup would have. A TLS hello without a server name can't be
   redirected: the connection is closed and listed as a failed CONNECT row, which the Flows list
   hides until CONNECT is ticked under Filters ("Show connections it couldn't redirect" shows them).
-  Other ports pass through, counted; IPv6 to ports 80 and 443 is refused so the app uses IPv4. On
+  The redirect covers only TCP ports 80 and 443 of the app in Android's user 0 (the device's main
+  user): other ports pass through, counted as "not captured", and IPv6 to ports 80 and 443 is
+  refused so the app uses IPv4 (an app that doesn't fall back fails instead). At most 8 apps per
+  device. The rules need the kernel's `nat` table, `DNAT` and `owner` match; a device without them
+  refuses with the missing piece named (not yet checked live on the images). On
   Linux the redirect is off, because the proxy can't tell that a redirected connection comes from
   the emulator and would refuse every one; on Windows that check is untested.
 - **Traces are Java-level only.** The presets hook Java APIs; calls made in native code don't show.
@@ -2345,16 +2616,89 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Script output isn't saved** with the window, a session or a workspace (use **Save as text…**),
   and scripts aren't kept in workspaces.
 - **Scripts run in strict mode,** and `Java.registerClass` is unsupported.
-- **No patching.** Smali patching, rebuilding and re-signing an APK, and proof-of-concept apps, are
-  out of scope.
+- **Patching is one class at a time.** One class per patch; no resource, manifest or native-library
+  patching (so no "make debuggable"); proof-of-concept apps are out of scope.
+- **The DEX writer's limits.** A rebuilt DEX takes at most 255 parameters per method prototype,
+  65 536 call sites and 65 535 method handles, and at most 512 MiB; a change that would push an
+  unchanged `const-string` past string index 65 535 is refused ("This DEX has too many strings to
+  add more"), and so is a new superclass or interface defined later in the same DEX. DEX files with
+  `hiddenapi_class_data` and `041` containers aren't rebuilt. Changed methods keep their line numbers
+  and parameter names but not their local-variable names.
+- **Patched APKs are signed with v2 and v3 only** (no v1 JAR signing), so they install on Android
+  7.0 (API 24) and newer only. The signature differs from the original's, so installing one always
+  uninstalls the app and its data first; an app patched with a replaced key needs another uninstall.
+  Our verifier checks every build; `apksigner verify` hasn't been run on one yet (live check).
+- **The AI connection is read-only and redacted.** Its tools can't change, run, install or start
+  anything, and they leave out or mask what could be secret, so an assistant sees less than you do
+  (see [AI connection: what it exposes](#ai-connection-what-it-exposes)).
+- **Watched calls, memory hits, keystore results, loaded-code lists and sweep sheets are memory
+  only.** They are gone with the run, the window, the device's stop or quit, and are never in a
+  session, workspace or the AI connection (a sweep sheet only through **Save sheet…**).
+- **Inspect screen** uses `uiautomator dump`, which some screens refuse ("could not get idle state");
+  a window's facts are Unknown when an app's title makes the window list look altered.
 - **Not yet checked live:** the M6 tools (scripts, bypasses, the launcher, the workbench; the
-  Allsafe walkthrough), the file browser and editor, and the SQLite editor.
+  Allsafe walkthrough), the file browser and editor, the SQLite editor, and every 1.5.0 feature (the
+  owner's checks L1 to L21 in the M7 plan).
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 - **Highlights.** `ß` doesn't match `ss` (case folding is simple, per character). Logcat is matched
   only while its panel is open, the Shell when its output last changed, and Processes, Files and
   Apps at their last refresh. A body jump opens the Body tab but doesn't scroll to the line. At most
   16 devices keep Traffic matches. The Overview, Query, Cookies and form views aren't marked. Not
   yet checked live.
+
+## AI connection: what it exposes
+
+The AI connection (Settings → **AI connection**) lets an AI assistant on this computer, such as a
+coding assistant that speaks MCP (the Model Context Protocol), read what the app already holds.
+The app itself never contacts an AI service: the assistant connects to the app, and what the
+assistant then does with the answers, including sending them to its provider, is up to the
+assistant and its settings. Turn it on only for an assistant you trust with your devices' data.
+
+**How it is reached:**
+
+- **Off at every start.** You turn it on by hand in each run; there is no option to start it with
+  the app, and the switch is never saved. Turning it off or quitting stops the listener and ends
+  every session.
+- **On `127.0.0.1` only**, at one port (`http://127.0.0.1:<port>/mcp`), never on the network.
+  Requests with an `Origin` header (a web page) or another `Host` are refused (403).
+- **Behind a token.** Every request needs `Authorization: Bearer <token>` (compared in constant
+  time; 401 otherwise). The token is kept in an owner-only file in the app's data folder, never in
+  the settings, never shown on screen and never logged; **Copy connection details…** puts it on the
+  clipboard only after a question, and **Replace token…** makes a new one and ends every session.
+- **Limited:** 8 sessions, 10 requests a second and 4 at once per session, 64 KiB requests, 10 s per
+  call and 256 KiB per answer. **Activity** shows the last 200 calls (time, tool, size, ok or
+  error) in memory only; the log records only that the connection went on or off, and refused
+  requests by class (401, 403, 429), never header values.
+
+**What it can read (13 tools, all read-only):** the devices (name, kind, running, API level, ABI);
+an app list per device (the one live device command, `pm list packages`, read-only); an app's cached
+App analysis report (it never starts an analysis); the newest Logcat lines this app already holds
+for a device (only while its Logcat tab streams; nothing is started); the traffic flows and one
+flow's request and response; Findings with their MASVS tags and your suppressions applied; TLS
+rejections; and the open workbench windows: class names, one method as smali or Java-like, cross-
+references and Strings hits. Every description tells the assistant that the text comes from the
+device, apps and network and is untrusted.
+
+**What it can't do:** change, run, install, record or start anything. No tool sends a command to a
+device, starts a Frida run, edits traffic, writes a file or changes a setting.
+
+**What it never sends, and how answers are redacted:**
+
+- **Never sent:** watched-call values, memory-search hits, script output, keystore data, lab flags
+  and their hashes, workspace notes, Highlight words that look like secrets, private keys and
+  tokens (the app's own and the CA keys).
+- **Secret text** in every field goes through the app's secret rules (with no "Show secret text"),
+  and control characters are escaped.
+- **Bodies** are shown only when they can be read in a known shape: as parsed JSON, or as a strict
+  form (`a=b&c=d`), in both cases with the values of fields whose names look secret (such as
+  `password`, `token`, `apiKey` or `pin`) masked. A body that can't be read that way and could name a
+  secret is shown only as its size; binary bodies as "binary, N bytes". Each side is cut at 64 KiB.
+- **URLs and headers:** values of query parameters and headers whose names look secret are masked,
+  as are user names and passwords in URLs.
+- **Private keys** (PEM blocks) are never shown, also not inside Strings hits or log lines.
+
+Masking goes by names and patterns, so an assistant may still see a secret that has an ordinary
+name and an unusual form; it also sees less than you do (some harmless values are masked too).
 
 ## Development
 
@@ -2394,9 +2738,10 @@ Screenshots of the developer and researcher tools (Apps, Logcat, Processes, File
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
 run of 0.2.0, 0.3.0, 1.0.0, 1.1.0, 1.2.0 and 1.3.0 (for 1.1.0: Intercept, Repeater, Findings, Map,
 Compare and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS
-rejections). The live run of 1.2.0, 1.3.0 and 1.4.0 hasn't happened yet. The 1.3.0 and 1.4.0
-screenshots below (the Highlights tab, the workbench, Scripts, the Files viewer and the SQLite
-editor) will be taken during it.
+rejections). The live run of 1.2.0, 1.3.0, 1.4.0 and 1.5.0 hasn't happened yet. The 1.3.0, 1.4.0
+and 1.5.0 screenshots below (the Highlights tab, the workbench, Scripts, the Files viewer, the
+SQLite editor, and 1.5.0's Device tab, inspection views, report, lab, patching and AI connection)
+will be taken during it.
 
 <table>
   <tr>
@@ -2429,6 +2774,30 @@ editor) will be taken during it.
   </tr>
   <tr>
     <td align="center"><em>Screenshot pending (owner's live run)</em><br>Database view: rows, the Changes list and Save</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Device tab: Location with a route playing, and the other groups</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Frida tab: Classes with ticked overloads, and Watched calls</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Search memory: hits with their bytes as hex and text</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Keystore: an app's entries and the keys it uses</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Loaded code: recorded DEX files with Open in workbench</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Inspect screen: the UI tree with a node outlined on the device</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Proxy redirect: an app's switch and its "not captured" count</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Activity sweep: the contact sheet with thumbnails</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Findings with MASVS tags and Not an issue</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Lab: challenges with a flag check and hints</td>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Workbench: Edit smali, a build's diff and Create patched APK</td>
+  </tr>
+  <tr>
+    <td align="center"><em>Screenshot pending (owner's live run)</em><br>Settings: the AI connection section with Activity</td>
     <td></td>
   </tr>
 </table>
@@ -2444,8 +2813,13 @@ Frida's server runs only on your click, with a token that is never shown or logg
 process ends with its device, window or the app; everything from devices and traffic is shown as
 plain, size-limited text. The workbench parses DEX, ELF and resources as hostile input and runs
 nothing from an APK on this computer; your own scripts run as root inside an app only after you
-confirm each run, bound to the SHA-256 of the text you saw. Changes the app makes inside a Research device (certificate, iptables
-rules, Chrome's command line, Frida's files) are listed there too.
+confirm each run, bound to the SHA-256 of the text you saw. 1.5.0's inspection runs (watched
+calls, memory search, the Keystore, loaded code) ask before every run and keep their results in
+memory only; the smali assembler, DEX writer and APK signer treat the APK and the pasted smali as
+hostile input, and the signing key and the AI connection's token are owner-only files; the AI
+connection is read-only, off at every start, on `127.0.0.1` behind a token, and redacts what it
+answers. Changes the app makes inside a Research device (certificate, iptables
+rules, the per-app redirect, Chrome's command line, Frida's files) are listed there too.
 
 ## License
 

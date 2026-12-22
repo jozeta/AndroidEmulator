@@ -914,6 +914,7 @@ git commit -m "Add Frida-detection and emulator-detection bypass parts"
   - `Process.arch` names `arm64`, `x64` and `ia32`.
 
   Record both. If the observer is absent, the template's fallback hooks `android_dlopen_ext` (D4.3).
+  - **Probe result (2026-12-22, recorded in T41 from the T9 report):** from frida.re/docs/javascript-api/ (the 17.x API): `Process.arch` is `ia32`, `x64`, `arm` or `arm64` (arm64-v8a → arm64, x86_64 → x64, x86 → ia32), and `Process.attachModuleObserver(callbacks)` exists, its `onAdded(module)` called with every existing module at once, returning an observer with `detach()`. The 16.7.0 introduction was taken from the spec, not the release notes. Docs only; not yet run on a device (live L4).
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust
@@ -1569,6 +1570,7 @@ git commit -m "Add content provider insert, update, delete, read and traversal p
   - the file `<workspace>/assessment.json`, which is in exports and imported.
 
 - [ ] **Step 1 (probe):** Open mas.owasp.org/MASTG/tests and confirm each MASTG id in D10.1's table exists with the stated meaning: 0235, 0236, 0286, 0022, 0242, 0020, 0039, 0226, 0009, 0216, 0029, 0364, 0365, 0366, 0355, 0028, 0393, 0045, 0049, 0048, 0212. Record the date in `MASTG_CHECKED` and correct any that moved.
+  - **Probe result (2026-12-22, recorded in T41 from the T21 report):** mas.owasp.org/MASTG/tests fetched; all 21 ids exist with the stated meaning, all Android tests: 0235, 0236, 0286, 0022, 0242 and 0020 NETWORK; 0039, 0226, 0045, 0049 and 0048 RESILIENCE; 0009 and 0216 STORAGE; 0029, 0364, 0365, 0366, 0355, 0028 and 0393 PLATFORM; 0212 CRYPTO. No id moved, so `MASTG_CHECKED` stays 2026-12-21. The OWASP/mastg licence is CC-BY-SA-4.0; the table holds only category names, test ids and our own short wording.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust
@@ -2563,6 +2565,7 @@ git commit -m "Repack APKs with alignment and sign them with APK Signature Schem
   - `pub struct Installed { pub version_code: u64, pub signers: Vec<String> }` and `pub fn parse_installed(dumpsys: &str) -> Option<Installed>`.
 
 - [ ] **Step 1 (probe):** Confirm rcgen 0.14's way to self-sign from an aws-lc-rs RSA PKCS#8 key, for example `KeyPair::from_pkcs8_der_and_sign_algo` with `PKCS_RSA_SHA256` (plan call 12). Record the call used.
+  - **Probe result (2026-12-22, recorded in T41 from the T36 report):** rcgen 0.14.12 offers `KeyPair::from_pkcs8_der_and_sign_algo(&PrivatePkcs8KeyDer, &PKCS_RSA_SHA256)` and `KeyPair::try_from(&[u8])`, but both copy the PKCS#8 into rcgen's own buffer, which is not zeroized, and the first needs `rustls-pki-types` as a direct dependency. Used instead: our own `rcgen::SigningKey` + `PublicKeyData` over aws-lc-rs's `RsaKeyPair` (`CertSigner`: the SPKI as `der_bytes`, `PKCS_RSA_SHA256`, signing with `RSA_PKCS1_SHA256`) and `CertificateParams::self_signed(&signer)`, so rcgen never holds the private key.
 - [ ] **Step 2: Write the failing tests.**
 
 ```rust
