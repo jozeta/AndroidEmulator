@@ -1035,12 +1035,29 @@ impl DeviceWindow {
         self
     }
 
-    /// What the core said about Frida on this device.
+    /// Reads class listings and watched calls from `source` (the core's).
+    pub fn with_inspect(
+        self,
+        source: Arc<dyn crate::panels::watch::InspectSource + Send + Sync>,
+    ) -> Self {
+        lock(&self.state).tools.inspect = Some(crate::panels::watch::SharedInspect(source));
+        self
+    }
+
+    /// What the core said about Frida on this device. An inspection run's
+    /// news is pulled at once (the core drops a watch's calls when its run
+    /// ends, so the view keeps what it pulled).
     pub fn frida_event(&self, update: crate::view_state::FridaUpdate) {
         let mut st = lock(&self.state);
         match update {
             crate::view_state::FridaUpdate::View(view) => st.tools.frida.on_view(view),
-            crate::view_state::FridaUpdate::Run(run, update) => st.tools.frida.on_run(run, update),
+            crate::view_state::FridaUpdate::Run(run, update) => {
+                let inspect = matches!(update, aemu_core::RunUpdate::Inspect(_));
+                st.tools.frida.on_run(run, update);
+                if inspect && let Some(source) = st.tools.inspect.clone() {
+                    st.tools.frida.pull_inspect(&self.id, &*source.0);
+                }
+            }
         }
     }
 

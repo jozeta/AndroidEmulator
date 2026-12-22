@@ -12,19 +12,21 @@
 //! texts (package names, hooked and missing lists, script errors, end
 //! texts) come from the device: plain text, cut, never markup.
 
+use super::classes::{ClassesView, InspectContext};
 use super::highlights::{Relisted, clock_now};
 use super::marks::TextMarks;
 use super::scripts::{RunContext, ScriptsPane};
 use super::traces::{OutputSource, OutputView, TraceSource, TraceView, plain, preset_names};
+use super::watch::{InspectSource, WatchView};
 use crate::model::Availability;
 use crate::pickers::Pick;
 use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
     BypassPart, Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT,
     FRIDA_VERSION, FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, HighlightSource,
-    Highlighter, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION, NOTE_DEFAULT_PORT,
-    NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView,
-    ServerHealth,
+    Highlighter, InspectUpdate, JumpTarget, MAX_RUNS_PER_DEVICE, MatchList, NOTE_ATTESTATION,
+    NOTE_DEFAULT_PORT, NOTE_PROC_FILES, PackageInfo, Preset, RUN_COULDNT_START, RunId, RunKind,
+    RunUpdate, RunView, ServerHealth,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
@@ -46,6 +48,8 @@ pub const EMULATOR_LABEL: &str = "Bypass emulator detection";
 /// What the bypass parts can't do, always shown as small text under their
 /// buttons (D2.2, D2.3).
 pub const BYPASS_NOTES: [&str; 3] = [NOTE_DEFAULT_PORT, NOTE_ATTESTATION, NOTE_PROC_FILES];
+/// A watch run's button that shows its calls under Watched calls.
+pub const CALLS_LABEL: &str = "Calls";
 /// A script run's button that shows its Output panel.
 pub const OUTPUT_LABEL: &str = "Output";
 pub use super::traces::SAVE_OUTPUT_LABEL;
@@ -73,8 +77,11 @@ const NO_PRESET: &str = "Choose at least one preset";
 const NOT_RUNNING: &str = "Start the server first";
 /// Why the bypasses wait: a script run is never replaced (decision 6).
 pub(crate) const SCRIPT_RUNS: &str = "A script runs in this app. Stop it first.";
-/// Why a script can't run: one Frida run per app.
+/// Why a script or a watch can't run: one long Frida run per app (an
+/// inspection may run beside it, M7 §9).
 const APP_HAS_RUN: &str = "This app already has a Frida run. Stop it first.";
+/// Why a listing waits: one short inspection per app at a time.
+const INSPECT_RUNS: &str = "An inspection runs in this app. Wait for it to end.";
 const DOWNLOADING: &str = "Frida is being downloaded";
 /// What the status says while Frida's download runs.
 const DOWNLOADING_TEXT: &str = "Downloading Frida…";
@@ -139,6 +146,10 @@ pub struct FridaTab {
     pub scripts: ScriptsPane,
     /// A script run's Output panel (shown in the trace view's place).
     pub output: OutputView,
+    /// The Classes view: listings and the ticks of a watch.
+    pub classes: ClassesView,
+    /// The watch runs' calls, as pulled (memory only).
+    pub watch: WatchView,
 }
 
 /// The help's steps: a title and its plain text (never Markdown), naming
@@ -287,6 +298,8 @@ impl Default for FridaTab {
             traces: TraceView::default(),
             scripts: ScriptsPane::default(),
             output: OutputView::default(),
+            classes: ClassesView::default(),
+            watch: WatchView::default(),
         }
     }
 }
@@ -452,6 +465,9 @@ impl FridaTab {
             .retain(|run| view.runs.iter().any(|r| r.run.0 == *run));
         self.hit_hosts
             .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
+        // A watch's rows stay while the tab lists its run.
+        self.watch
+            .retain(|run| view.runs.iter().any(|r| r.run == run));
         if let Some(run) = self.output.run
             && !view.runs.iter().any(|r| r.run == run)
         {
@@ -515,10 +531,24 @@ impl FridaTab {
             RunUpdate::Output(lines) => {
                 r.output_lines = r.output_lines.saturating_add(lines.len() as u64);
             }
-            // The inspection views take these (M7 T15 and on).
-            RunUpdate::Inspect(_) => {}
+            // Counts only: the views pull the values from the core's
+            // memory-only stores (`pull_inspect`).
+            RunUpdate::Inspect(InspectUpdate::Classes { .. }) => {
+                self.classes.listing_ready(&r.package);
+            }
+            RunUpdate::Inspect(InspectUpdate::Watched { new }) => {
+                r.events = r.events.saturating_add(u64::from(new));
+                self.watch.watched(run, &r.package);
+            }
         }
         self.relist();
+    }
+
+    /// Pulls what the inspection runs reported from the core's memory-only
+    /// stores: a ready class listing and new watched calls.
+    pub fn pull_inspect(&mut self, device: &str, src: &dyn InspectSource) {
+        self.classes.pull(device, src);
+        self.watch.pull(device, src);
     }
 
     /// The highlight words changed: the rows are marked and listed with
@@ -680,6 +710,8 @@ impl FridaTab {
         self.hit_hosts.clear();
         self.output.close();
         self.scripts.consent = None;
+        self.classes.device_stopped();
+        self.watch.clear();
         self.relist();
     }
 
@@ -806,12 +838,66 @@ impl FridaTab {
             return Err(FRIDA_NEEDS_ROOT);
         }
         self.run_availability()?;
-        let busy = self.package.as_deref().is_some_and(|p| {
-            self.view
-                .as_ref()
-                .is_some_and(|v| v.runs.iter().any(|r| is_active(r) && r.package == p))
-        });
-        if busy { Err(APP_HAS_RUN) } else { Ok(()) }
+        if self.long_run_in_app() {
+            Err(APP_HAS_RUN)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether the chosen app has an active run of the kind `short` says:
+    /// the core keeps one long run (Bypass, Trace, Script, Watch, DEX dump)
+    /// and one short inspection per app, and lets them run side by side.
+    fn app_has_active(&self, short: bool) -> bool {
+        self.package.as_deref().is_some_and(|p| {
+            self.view.as_ref().is_some_and(|v| {
+                v.runs
+                    .iter()
+                    .any(|r| is_active(r) && r.package == p && r.kind.is_short() == short)
+            })
+        })
+    }
+
+    fn long_run_in_app(&self) -> bool {
+        self.app_has_active(false)
+    }
+
+    /// Whether "List classes" can run now, or why not.
+    fn list_availability(&self, device: DeviceKind) -> Availability {
+        if device == DeviceKind::PlayStore {
+            return Err(FRIDA_NEEDS_ROOT);
+        }
+        self.run_availability()?;
+        if self.app_has_active(true) {
+            Err(INSPECT_RUNS)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether a watch can start now (before its ticks), or why not.
+    fn watch_availability(&self, device: DeviceKind) -> Availability {
+        self.script_availability(device)
+    }
+
+    /// The Classes view and the watched calls.
+    fn inspect_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind) {
+        let package = self.package.clone();
+        let cx = InspectContext {
+            device: id,
+            package: package.as_deref(),
+            list: self.list_availability(device),
+            watch: self.watch_availability(device),
+        };
+        self.classes.ui(ui, &cx);
+    }
+
+    fn watch_rows_ui(&mut self, ui: &mut Ui) {
+        let hl = self
+            .hl
+            .clone()
+            .unwrap_or_else(|| Arc::new(Highlighter::empty()));
+        self.watch.ui(ui, &hl);
     }
 
     /// The device's ABI as Android names it, once known.
@@ -930,10 +1016,14 @@ impl FridaTab {
         apps: &[PackageInfo],
         traces: Option<&dyn TraceSource>,
         output: Option<&dyn OutputSource>,
+        inspect: Option<&dyn InspectSource>,
         now: f64,
         pick: &mut Option<Pick>,
         out: &mut Vec<Command>,
     ) {
+        if let Some(src) = inspect {
+            self.pull_inspect(id, src);
+        }
         let has_loaded = traces.is_some_and(|t| !t.loaded().is_empty());
         if device == DeviceKind::PlayStore {
             // Frida needs root: the bypasses and Run say so; scripts can
@@ -952,6 +1042,7 @@ impl FridaTab {
                     section(ui, id, "Apps", |ui| {
                         self.action_row(ui, id, device, None, out)
                     });
+                    section(ui, id, "Classes", |ui| self.inspect_ui(ui, id, device));
                     section(ui, id, "Scripts", |ui| {
                         self.scripts_ui(ui, id, device, pick, out);
                     });
@@ -1005,6 +1096,8 @@ impl FridaTab {
                         section(ui, id, "Server", |ui| self.server(ui, id, out));
                         section(ui, id, "Apps", |ui| self.apps(ui, id, device, apps, out));
                         section(ui, id, "Runs", |ui| self.runs(ui, id, out));
+                        section(ui, id, "Classes", |ui| self.inspect_ui(ui, id, device));
+                        section(ui, id, "Watched calls", |ui| self.watch_rows_ui(ui));
                         section(ui, id, "Scripts", |ui| {
                             self.scripts_ui(ui, id, device, pick, out);
                         });
@@ -1037,6 +1130,13 @@ impl FridaTab {
             device_abi: self.device_abi(),
         };
         self.scripts.dialogs(ui, &cx, out);
+        let inspect = InspectContext {
+            device: id,
+            package: package.as_deref(),
+            list: self.list_availability(device),
+            watch: self.watch_availability(device),
+        };
+        self.classes.dialogs(ui, &inspect, out);
     }
 
     /// "How to use Frida": closed until clicked, kept open or shut while
@@ -1376,6 +1476,14 @@ impl FridaTab {
                 }
                 muted(ui, count(r.output_lines, "line", "lines"));
             }
+            if matches!(r.kind, RunKind::Watch { .. })
+                && ui
+                    .button(CALLS_LABEL)
+                    .on_hover_text("Shows this run's calls under Watched calls")
+                    .clicked()
+            {
+                self.watch.show(r.run);
+            }
             if r.errors > 0 {
                 let label = ui.label(
                     RichText::new(count(r.errors, "script error", "script errors"))
@@ -1596,7 +1704,9 @@ mod tests {
             let source = self.output.as_ref().map(|o| o as &dyn OutputSource);
             let pick = &mut self.pick;
             let mut output = self.ctx.run_ui(input::input(self.size, events), |ui| {
-                tab.ui(ui, "d", device, apps, traces, source, now, pick, &mut out);
+                tab.ui(
+                    ui, "d", device, apps, traces, source, None, now, pick, &mut out,
+                );
             });
             output.textures_delta.clear();
             (out, output)
@@ -2842,5 +2952,104 @@ mod tests {
         let mut again = FridaTab::default();
         again.restore_ui(&saved);
         assert_eq!(again.scripts.selected_name().as_deref(), Some("probe"));
+    }
+
+    /// The app matches the core (M7 §9): a script or a watch may start
+    /// beside an inspection, never beside another long run; a listing
+    /// waits only for another inspection.
+    #[test]
+    fn script_and_watch_allowed_beside_an_inspect_run() {
+        let inspect = run(
+            1,
+            RunKind::Inspect(aemu_core::Inspect::Classes),
+            FridaRunState::Running,
+        );
+        let mut t = FridaTab {
+            package: Some("com.example.app".into()),
+            ..FridaTab::default()
+        };
+        t.on_view(view(Some(FRIDA_VERSION), running(), vec![inspect]));
+        assert_eq!(t.script_availability(DeviceKind::Research), Ok(()));
+        assert_eq!(t.watch_availability(DeviceKind::Research), Ok(()));
+        assert_eq!(t.list_availability(DeviceKind::Research), Err(INSPECT_RUNS));
+        let watch = run(
+            2,
+            RunKind::Watch {
+                methods: vec!["La/B;->m()V".into()],
+                also: vec![],
+            },
+            FridaRunState::Running,
+        );
+        t.on_view(view(Some(FRIDA_VERSION), running(), vec![watch]));
+        assert_eq!(
+            t.script_availability(DeviceKind::Research),
+            Err(APP_HAS_RUN)
+        );
+        assert_eq!(t.watch_availability(DeviceKind::Research), Err(APP_HAS_RUN));
+        assert_eq!(t.list_availability(DeviceKind::Research), Ok(()));
+        assert_eq!(
+            t.list_availability(DeviceKind::PlayStore),
+            Err(FRIDA_NEEDS_ROOT)
+        );
+    }
+
+    /// `RunUpdate::Inspect` carries counts; the tab pulls the values, keeps
+    /// a watch's rows past the run's end and drops them on a device stop.
+    #[test]
+    fn inspect_updates_pull_listing_and_calls() {
+        use super::super::watch::testing::{FakeInspect, call};
+        let watch_kind = RunKind::Watch {
+            methods: vec!["La/B;->m()V".into()],
+            also: vec![],
+        };
+        let mut t = FridaTab::default();
+        t.on_view(view(
+            Some(FRIDA_VERSION),
+            running(),
+            vec![
+                run(
+                    1,
+                    RunKind::Inspect(aemu_core::Inspect::Classes),
+                    FridaRunState::Running,
+                ),
+                run(2, watch_kind, FridaRunState::Running),
+            ],
+        ));
+        let src = FakeInspect::default().with_listing(
+            "com.example.app",
+            aemu_core::ClassListing {
+                prefix: "com.example.app".into(),
+                classes: vec![],
+                partial: vec![],
+            },
+        );
+        src.add(RunId(2), vec![call(1, &["v"], None), call(2, &["w"], None)]);
+        t.on_run(
+            RunId(1),
+            RunUpdate::Inspect(InspectUpdate::Classes {
+                classes: 0,
+                methods: 0,
+                partial: false,
+            }),
+        );
+        t.on_run(
+            RunId(2),
+            RunUpdate::Inspect(InspectUpdate::Watched { new: 2 }),
+        );
+        t.pull_inspect("d", &src);
+        assert!(t.classes.listing().is_some());
+        assert_eq!(t.watch.calls(RunId(2)), 2);
+        let events = t.view.as_ref().unwrap().runs[1].events;
+        assert_eq!(events, 2);
+        src.end(RunId(2));
+        t.on_run(
+            RunId(2),
+            RunUpdate::State(FridaRunState::Ended("Stopped".into())),
+        );
+        t.pull_inspect("d", &src);
+        assert_eq!(t.watch.calls(RunId(2)), 2, "kept after the stop");
+        t.device_stopped();
+        assert_eq!(t.watch.calls(RunId(2)), 0);
+        assert!(t.classes.listing().is_none());
     }
 }

@@ -23,6 +23,7 @@ vt100 = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+aemu-core = { path = "../aemu-core", features = ["test-values"] }
 tempfile = { workspace = true }
 
 [package.metadata.packager]

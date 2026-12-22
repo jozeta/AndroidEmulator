@@ -4,6 +4,19 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- **Live classes and watched calls (Research devices).** The Frida tab has a **Classes** section:
+  **List classes** lists the classes the chosen app has loaded under a prefix (its package by
+  default, editable), with every constructor and method overload as its own row, a filter, a
+  **New** badge on classes new since the app's last listing and "Partial: …" lines where a limit
+  left something out. Tick overloads one by one or with **All overloads** (at most 64), then
+  **Watch ticked methods** records each call with its arguments, its return value or exception,
+  its thread and, with **Backtraces**, up to 16 frames; "Use toString() on other objects" is off
+  by default because it runs the app's own code. Each listing and watch asks for consent every
+  time. **Watched calls** shows the values in full, with text that looks like a secret coloured,
+  never hidden, and Highlights marked; the calls stay in memory only, are kept after the run stops
+  until the run leaves the list or the device stops, and leave the screen only through a row's
+  **Copy call** (no Save, Export or Copy all). Times use the 24-hour clock. A script or a watch can
+  now start while a listing runs in the same app.
 - **Deep links and App Links.** App analysis has a **Deep links** section listing every link form
   the app's exported activities open (each scheme, host, port and path of their browsable VIEW
   filters, at most 2 000), with the activity, the path kind and whether the filter asks for

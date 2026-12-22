@@ -16,6 +16,7 @@ pub mod app_report;
 pub mod apps;
 pub mod capture;
 pub mod certs;
+pub mod classes;
 pub mod clipboard;
 pub mod compare;
 pub mod context;
@@ -62,6 +63,7 @@ pub mod traces;
 pub mod traffic;
 pub mod traffic_filters;
 pub mod viewer;
+pub mod watch;
 pub mod workspace;
 pub mod wsview;
 
@@ -300,6 +302,9 @@ pub struct Tools {
     /// Custom script runs' kept output (the core's), for the Frida tab's Output
     /// panel.
     pub output: Option<traces::SharedOutput>,
+    /// Class listings and watched calls (the core's memory-only stores),
+    /// for the Frida tab's Classes and Watched calls.
+    pub inspect: Option<watch::SharedInspect>,
     /// The app the Logcat, Files and Processes tabs are scoped to.
     pub context: Option<AppContext>,
     /// The context changed since the tabs last looked (see
@@ -381,6 +386,7 @@ impl Default for Tools {
             markers: Vec::new(),
             traces: None,
             output: None,
+            inspect: None,
             context: None,
             context_changed: false,
             pick: None,
@@ -1845,6 +1851,10 @@ impl Tools {
                         .output
                         .as_ref()
                         .map(|o| &*o.0 as &dyn traces::OutputSource);
+                    let inspect = self
+                        .inspect
+                        .as_ref()
+                        .map(|s| &*s.0 as &dyn watch::InspectSource);
                     self.frida.ui(
                         ui,
                         id,
@@ -1852,6 +1862,7 @@ impl Tools {
                         &self.apps.apps,
                         traces,
                         output,
+                        inspect,
                         now,
                         &mut self.pick,
                         out,

@@ -65,8 +65,11 @@ impl WatchValue {
         &self.0
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_tests(text: &str) -> WatchValue {
+    /// A value for tests (this crate's, and the app's through the
+    /// `test-values` feature, which only its dev-dependency turns on).
+    #[cfg(any(test, feature = "test-values"))]
+    #[doc(hidden)]
+    pub fn for_tests(text: &str) -> WatchValue {
         WatchValue(text.to_owned())
     }
 }

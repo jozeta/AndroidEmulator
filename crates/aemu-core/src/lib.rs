@@ -901,6 +901,40 @@ impl OutputProbe {
     }
 }
 
+/// The reader of the memory-only inspection stores (class listings and
+/// watched calls) for a device window; clones of it are cheap. It holds the
+/// core weakly, so it answers nothing once the core is gone.
+#[derive(Clone)]
+pub struct InspectProbe(std::sync::Weak<Core>);
+
+impl InspectProbe {
+    /// As [`CoreHandle::class_listing`].
+    pub fn class_listing(&self, device: &str, package: &str) -> Option<ClassListing> {
+        frida::class_listing(&self.0.upgrade()?, device, package)
+    }
+
+    /// As [`CoreHandle::watch_calls`]: the values are the app's, shown in
+    /// full and never logged, saved or exported (§8.1).
+    pub fn watch_calls(
+        &self,
+        device: &str,
+        run: RunId,
+        from: u64,
+        n: usize,
+    ) -> (Vec<WatchCall>, WatchMeta) {
+        match self.0.upgrade() {
+            Some(core) => frida::watch_calls(&core, device, run, from, n),
+            None => (Vec::new(), WatchMeta::default()),
+        }
+    }
+}
+
+impl std::fmt::Debug for InspectProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InspectProbe")
+    }
+}
+
 impl std::fmt::Debug for OutputProbe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OutputProbe")
@@ -1127,6 +1161,12 @@ impl CoreHandle {
     /// The reader of custom script runs' kept output (see [`OutputProbe`]).
     pub fn output_probe(&self) -> OutputProbe {
         OutputProbe(self.core.clone())
+    }
+
+    /// The reader of class listings and watched calls (see
+    /// [`InspectProbe`]).
+    pub fn inspect_probe(&self) -> InspectProbe {
+        InspectProbe(self.core.clone())
     }
 
     /// Whether Remove HSTS is on for device `device` now.

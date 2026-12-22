@@ -41,6 +41,11 @@ zeroize = { workspace = true }
 # Workspace bundles; already in the graph through aemu-proxy.
 zip = { workspace = true }
 
+[features]
+# `WatchValue::for_tests` for the app's view tests (its dev-dependency
+# only; never in a shipped build).
+test-values = []
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

@@ -257,6 +257,52 @@ impl TextMarks {
     }
 }
 
+/// Most secret-rule matches drawn in one revealed text.
+pub const MAX_REVEALED_SECRETS: usize = 1_000;
+
+/// Phone text shown in full with nothing hidden (watched values, D8.7):
+/// its secret-rule matches over the whole text get the secret look (a
+/// colour, so they stand out; it wins where a highlight meets it), and its
+/// Highlights words are marked. The job's text equals `text`.
+pub fn revealed_job(
+    text: &str,
+    hl: &Highlighter,
+    marks: &mut TextMarks,
+    font: &FontId,
+    color: Color32,
+    p: &crate::theme::Palette,
+) -> LayoutJob {
+    let (found, _) = aemu_core::scan_all(text, MAX_REVEALED_SECRETS);
+    let hits: Vec<super::logbuffer::Hit> = found
+        .into_iter()
+        .map(|h| super::logbuffer::Hit {
+            start: h.start,
+            end: h.end,
+            label: "Secret",
+        })
+        .collect();
+    let words = marks.of(hl, text);
+    super::highlight::line_job(text, &[], &hits, &words, hl, font, color, p)
+}
+
+/// [`revealed_job`] for a label in the body or monospace font.
+pub fn revealed_text(
+    ui: &Ui,
+    text: &str,
+    hl: &Highlighter,
+    marks: &mut TextMarks,
+    mono: bool,
+) -> WidgetText {
+    let style = if mono {
+        TextStyle::Monospace
+    } else {
+        TextStyle::Body
+    };
+    let font = style.resolve(ui.style());
+    let p = crate::theme::palette_of(ui);
+    revealed_job(text, hl, marks, &font, ui.visuals().text_color(), &p).into()
+}
+
 /// `marks` of a part of a text, as marks of the whole text where the part
 /// starts at byte `by`.
 pub fn shifted(marks: &[Mark], by: usize) -> Vec<Mark> {
@@ -405,6 +451,31 @@ mod tests {
         }
         assert_eq!(marked, "bbbbbbbbbbbbbbbb");
         assert!(rows_with_marked > 1, "the marked range should span rows");
+    }
+
+    #[test]
+    fn revealed_job_shows_secrets_in_full_with_the_secret_look() {
+        let p = crate::theme::DARK;
+        let hl = compile(&[word("user", yellow())], 1);
+        let secret = format!("ghp_{}", "a1".repeat(18)); // secret-scan:allow
+        let text = format!("user {secret} end");
+        let mut marks = TextMarks::default();
+        let job = revealed_job(&text, &hl, &mut marks, &FontId::monospace(12.0), p.text, &p);
+        assert_eq!(job.text, text, "nothing hidden or cut");
+        let at = text.find(&secret).unwrap();
+        let background_at = |i: usize| {
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start.0 <= i && i < s.byte_range.end.0)
+                .map(|s| s.format.background)
+        };
+        for i in at..at + secret.len() {
+            assert_eq!(background_at(i), Some(p.warn), "byte {i}");
+        }
+        for i in 0..4 {
+            assert_eq!(background_at(i), Some(background(yellow())), "the word");
+        }
+        assert_ne!(background_at(text.len() - 1), Some(p.warn));
     }
 
     #[test]
