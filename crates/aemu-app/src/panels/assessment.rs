@@ -91,8 +91,8 @@ impl SuppressCtx {
     }
 }
 
-/// What a view asks of the window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a view asks of the window. `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SuppressAction {
     /// Ask for a reason, then record `key` (`what` names it, plain).
     Ask {
@@ -102,6 +102,20 @@ pub enum SuppressAction {
     Unsuppress(SuppressKey),
     /// "Show suppressed" switched.
     Show(bool),
+}
+
+impl std::fmt::Debug for SuppressAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SuppressAction::Ask { key, what } => f
+                .debug_struct("Ask")
+                .field("key", key)
+                .field("what", &format!("<{} bytes>", what.len()))
+                .finish(),
+            SuppressAction::Unsuppress(key) => f.debug_tuple("Unsuppress").field(key).finish(),
+            SuppressAction::Show(on) => f.debug_tuple("Show").field(on).finish(),
+        }
+    }
 }
 
 /// A row's MASVS tag: the category and its MASTG tests
@@ -187,14 +201,25 @@ pub fn suppress_control(
 }
 
 /// "Not an issue…": asks for the reason, then records the suppression in
-/// workspace `workspace`.
-#[derive(Debug, Clone)]
+/// workspace `workspace`. `Debug` shows lengths only.
+#[derive(Clone)]
 pub struct SuppressDialog {
     pub workspace: String,
     pub key: SuppressKey,
     /// What the item is, plain.
     pub what: String,
     pub reason: String,
+}
+
+impl std::fmt::Debug for SuppressDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SuppressDialog")
+            .field("workspace", &self.workspace)
+            .field("key", &self.key)
+            .field("what", &format!("<{} bytes>", self.what.len()))
+            .field("reason", &format!("<{} bytes>", self.reason.len()))
+            .finish()
+    }
 }
 
 impl SuppressDialog {
@@ -389,6 +414,37 @@ pub struct AssessmentState {
     pub report: Option<ReportDialog>,
     /// The Workspace tab asked for the report dialog.
     pub want_report: bool,
+    /// Since when the report waits for the TLS rejections' app facts.
+    pub gathering: Option<std::time::Instant>,
+}
+
+/// How long the report waits for the TLS rejections' app facts; past it,
+/// a group without them is "reason not yet known".
+pub const REPORT_FACTS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Said while the report waits for them.
+pub const GATHERING: &str = "Gathering facts…";
+
+/// "Gathering facts…" as a modal, with how many apps are awaited and
+/// Cancel; true when cancelled.
+pub fn gathering_ui(ctx: &egui::Context, waiting: usize) -> bool {
+    let modal = Modal::new(egui::Id::unique("assessment-gathering")).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.heading(GATHERING);
+        });
+        muted(
+            ui,
+            format!(
+                "Checking why {waiting} {} rejected TLS, for the report. At most {} s; \
+                 what isn't known by then is said as not yet known.",
+                if waiting == 1 { "app" } else { "apps" },
+                REPORT_FACTS_WAIT.as_secs()
+            ),
+        );
+        ui.button(CANCEL).clicked()
+    });
+    modal.inner || modal.should_close()
 }
 
 impl AssessmentState {
@@ -428,6 +484,7 @@ impl AssessmentState {
         if !same_ws {
             self.dialog = None;
             self.report = None;
+            self.gathering = None;
             self.cx.workspace = workspace.map(str::to_owned);
         }
         self.cx.list = list;
@@ -550,6 +607,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_shows_lengths_only() {
+        let mut d = SuppressDialog::new(WS, key(), "com.a · hunter2-item");
+        d.reason = "hunter2-reason".into();
+        let a = SuppressAction::Ask {
+            key: key(),
+            what: "hunter2-item".into(),
+        };
+        let st = AssessmentState {
+            dialog: Some(d.clone()),
+            ..AssessmentState::default()
+        };
+        for text in [format!("{d:?}"), format!("{a:?}"), format!("{st:?}")] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+
+    #[test]
     fn suppressed_item_shows_reason_and_counts_again() {
         let mut a = aemu_core::Assessment::default();
         a.suppress(key(), "fine", aemu_core::OffsetDateTime::UNIX_EPOCH)
@@ -584,6 +658,7 @@ mod tests {
             saved: aemu_core::OffsetDateTime::UNIX_EPOCH,
             devices: vec!["Pixel".into()],
             apps: vec![],
+            analysed: vec![],
             items: vec![ReportItem::finding(
                 aemu_core::FindingKind::TokenInUrl,
                 "api.test",

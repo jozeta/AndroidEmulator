@@ -1138,6 +1138,7 @@ mod tests {
             saved: now,
             devices: vec![DEV.into()],
             apps: vec![],
+            analysed: vec![],
             items: vec![ReportItem::finding(
                 crate::FindingKind::Cleartext,
                 "a.example",

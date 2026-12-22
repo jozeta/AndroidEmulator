@@ -1715,9 +1715,11 @@ impl Tools {
         let link = self.workspace.link.as_ref()?;
         let mut items = self.traffic.report_items(id, kind);
         let mut apps = self.traffic.report_apps(id);
+        let mut analysed = Vec::new();
         for r in self.apps.analysed() {
             items.extend(app_report::report_items(r));
             apps.insert(r.manifest.package.clone());
+            analysed.push(r.manifest.package.clone());
         }
         items.truncate(aemu_core::MAX_REPORT_ITEMS);
         let device = self
@@ -1735,6 +1737,7 @@ impl Tools {
             saved: aemu_core::local_time(aemu_core::OffsetDateTime::now_utc()),
             devices: vec![device],
             apps: apps.into_iter().collect(),
+            analysed,
             items,
             suppressions: self.assessment.cx.list.to_vec(),
             notes: self.workspace.notes.clone(),
@@ -1753,11 +1756,26 @@ impl Tools {
         let mut actions = self.traffic.take_suppress_actions();
         actions.extend(self.apps.take_suppress_actions());
         self.assessment.apply(actions, out);
-        if std::mem::take(&mut self.assessment.want_report)
-            && let (Some(link), Some(input)) =
-                (self.workspace.link.clone(), self.report_input(id, kind))
-        {
-            self.assessment.report = Some(assessment::ReportDialog::new(&link.id, input));
+        // The report first asks for the app facts every TLS rejection
+        // needs (drawn or not), and waits for them up to a limit.
+        if std::mem::take(&mut self.assessment.want_report) && self.workspace.link.is_some() {
+            self.traffic.ask_report_facts(id, kind, out);
+            self.assessment.gathering = Some(std::time::Instant::now());
+        }
+        if let Some(since) = self.assessment.gathering {
+            let waiting = self.traffic.report_facts_pending(id, kind);
+            if waiting == 0 || since.elapsed() >= assessment::REPORT_FACTS_WAIT {
+                self.assessment.gathering = None;
+                if let (Some(link), Some(input)) =
+                    (self.workspace.link.clone(), self.report_input(id, kind))
+                {
+                    self.assessment.report = Some(assessment::ReportDialog::new(&link.id, input));
+                }
+            } else if assessment::gathering_ui(ctx, waiting) {
+                self.assessment.gathering = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
         if let Some(d) = &mut self.assessment.dialog
             && assessment::suppress_dialog_ui(ctx, d, out)
@@ -5480,6 +5498,117 @@ mod tests {
                     .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200f}'),
                 "{shown:?}"
             );
+        }
+    }
+
+    /// Fix round 1: "Assessment report…" asks for every TLS rejection's
+    /// app facts (the TLS view never drawn), shows "Gathering facts…", and
+    /// opens the report once they are in, or at the limit with the reason
+    /// said as not yet known.
+    mod assessment_report {
+        use super::super::*;
+        use aemu_core::{
+            CertCurrency, CertStatus, Masvs, REASON_NOT_KNOWN, StoreLimits, ToolCommand, TrustStore,
+        };
+
+        fn rejected_tools(dir: &tempfile::TempDir) -> Tools {
+            let s = Arc::new(aemu_core::FlowStore::new(
+                dir.path().join("spill"),
+                StoreLimits::default(),
+            ));
+            let id = s.begin(
+                aemu_core::NewFlow {
+                    started: aemu_core::OffsetDateTime::from_unix_timestamp(1_800_000_000)
+                        .expect("time"),
+                    device: "d".into(),
+                    conn: 1,
+                    method: "CONNECT".into(),
+                    scheme: "https".into(),
+                    host: "a.test".into(),
+                    path: "/".into(),
+                    protocol: Some(aemu_core::Protocol::Http1),
+                    transport: aemu_core::Transport::Tcp,
+                    origin: aemu_core::Origin::Device,
+                },
+                vec![],
+            );
+            s.finish(id, aemu_core::FlowState::TlsRejected);
+            s.set_package_for_conn("d", 1, "com.a".into());
+            let mut t = Tools::default();
+            t.traffic.set_source(Arc::clone(&s), 1);
+            t.traffic.pull(&s, 1);
+            t.traffic.running = true;
+            t.traffic.api = 34;
+            t.traffic.cert.set_status(certs::DeviceCertView {
+                status: CertStatus::Trusted(TrustStore::User),
+                currency: CertCurrency::Current,
+                identity: None,
+                detail: None,
+            });
+            t.workspace.link = Some(workspace::WorkspaceLink {
+                id: "0123456789abcdef".into(),
+                name: "W".into(),
+            });
+            t
+        }
+
+        fn frame(t: &mut Tools, out: &mut Vec<Command>) {
+            let ctx = egui::Context::default();
+            let mut o = ctx.run_ui(egui::RawInput::default(), |ui| {
+                t.assessment_ui(ui.ctx(), "d", DeviceKind::Research, out);
+            });
+            o.textures_delta.clear();
+        }
+
+        fn asked(out: &[Command]) -> usize {
+            out.iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Command::Tool {
+                            cmd: ToolCommand::RejectionFacts { .. },
+                            ..
+                        }
+                    )
+                })
+                .count()
+        }
+
+        #[test]
+        fn waits_for_tls_facts_then_opens() {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut t = rejected_tools(&dir);
+            t.assessment.want_report = true;
+            let mut out = vec![];
+            frame(&mut t, &mut out);
+            assert_eq!(asked(&out), 1, "{out:?}");
+            assert!(t.assessment.gathering.is_some() && t.assessment.report.is_none());
+            // Still waiting: no second ask, no dialog.
+            frame(&mut t, &mut out);
+            assert_eq!(asked(&out), 1);
+            assert!(t.assessment.report.is_none());
+            t.traffic
+                .tls
+                .facts_answered("com.a", vec![("a.test".into(), true, true)]);
+            frame(&mut t, &mut out);
+            assert!(t.assessment.gathering.is_none());
+            let d = t.assessment.report.as_ref().expect("the dialog");
+            assert_eq!(d.input.items.len(), 1);
+            assert_eq!(d.input.items[0].row.category, Masvs::Network);
+        }
+
+        #[test]
+        fn at_the_limit_the_reason_is_not_yet_known() {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut t = rejected_tools(&dir);
+            t.assessment.want_report = true;
+            frame(&mut t, &mut vec![]);
+            t.assessment.gathering = std::time::Instant::now()
+                .checked_sub(assessment::REPORT_FACTS_WAIT + Duration::from_secs(1));
+            frame(&mut t, &mut vec![]);
+            let d = t.assessment.report.as_ref().expect("the dialog");
+            assert_eq!(d.input.items[0].what, REASON_NOT_KNOWN);
+            assert_eq!(d.input.items[0].row.category, Masvs::Info);
         }
     }
 }

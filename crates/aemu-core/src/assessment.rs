@@ -518,6 +518,31 @@ impl ReportItem {
         }
     }
 
+    /// A TLS rejection of `host` by `package` whose reason wasn't checked
+    /// yet (the app's facts didn't come in time): said as such under
+    /// "What the analysis couldn't check", never as a confirmed issue. A
+    /// suppression the workspace keeps for this app and host (whatever its
+    /// reason) is its key, so it stays hidden; with none, no key.
+    pub fn reject_unchecked(package: &str, host: &str, suppressions: &[Suppression]) -> ReportItem {
+        let (p, h) = (plain(package), plain(host).to_ascii_lowercase());
+        let key = suppressions
+            .iter()
+            .find(|s| {
+                matches!(&s.key, SuppressKey::Reject { package, host, .. }
+                    if *package == p && *host == h)
+            })
+            .map(|s| s.key.clone());
+        ReportItem {
+            row: MasvsRow {
+                category: Masvs::Info,
+                mastg: &[],
+            },
+            what: REASON_NOT_KNOWN.to_owned(),
+            example: format!("{h} ({p})"),
+            key,
+        }
+    }
+
     /// An exported component that other apps reach freely (its name is the
     /// example).
     pub fn exported(kind: ComponentKind, name: &str) -> ReportItem {
@@ -560,11 +585,20 @@ pub struct ReportInput {
     pub saved: OffsetDateTime,
     pub devices: Vec<String>,
     pub apps: Vec<String>,
+    /// The installed apps App analysis ran on in this window this run (the
+    /// report says it covers only these).
+    pub analysed: Vec<String>,
     pub items: Vec<ReportItem>,
     pub suppressions: Vec<Suppression>,
     pub notes: String,
     pub app_version: String,
 }
+
+/// The issue of a TLS rejection whose reason wasn't checked in time.
+pub const REASON_NOT_KNOWN: &str =
+    "TLS rejection, reason not yet known: the app's facts didn't come in time";
+/// The report's App analysis line when none ran.
+pub const NOT_ANALYSED: &str = "none run in this window this run";
 
 impl fmt::Debug for ReportInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -574,6 +608,7 @@ impl fmt::Debug for ReportInput {
             .field("saved", &self.saved)
             .field("devices", &self.devices.len())
             .field("apps", &self.apps.len())
+            .field("analysed", &self.analysed.len())
             .field("items", &self.items.len())
             .field("suppressions", &self.suppressions.len())
             .field("notes", &format!("<{} bytes>", self.notes.len()))
@@ -661,7 +696,11 @@ fn md_text(text: &str, max: usize) -> String {
 }
 
 fn md_code(text: &str) -> String {
-    crate::findings::md_code(text, REPORT_TEXT)
+    let text: String = text
+        .chars()
+        .filter(|c| !crate::is_invisible_format(*c))
+        .collect();
+    crate::findings::md_code(&text, REPORT_TEXT)
 }
 
 /// `t` at this computer's offset from UTC at that time (for the report's
@@ -824,6 +863,15 @@ fn render(input: &ReportInput, pieces: &mut Pieces<'_>) -> (String, usize, usize
     md.push_str(&format!("- Devices: {devices}\n"));
     let apps = names(pieces, &input.apps, "An app name");
     md.push_str(&format!("- Apps: {apps}\n"));
+    let analysed = if input.analysed.is_empty() {
+        NOT_ANALYSED.to_owned()
+    } else {
+        format!(
+            "{} (only the apps analysed in this window this run)",
+            names(pieces, &input.analysed, "An app name")
+        )
+    };
+    md.push_str(&format!("- App analysis: {analysed}\n"));
     md.push_str(&format!(
         "- Made with AndroidEmulator {}; MASTG test ids as listed on mas.owasp.org on {}\n",
         md_code(&input.app_version),
@@ -1301,6 +1349,7 @@ mod report_tests {
             saved: plus_one(18, 2),
             devices: vec!["Pixel Research".into()],
             apps: vec!["com.shop".into()],
+            analysed: Vec::new(),
             items,
             suppressions: Vec::new(),
             notes: String::new(),
@@ -1547,6 +1596,76 @@ mod report_tests {
         assert!(
             !d.contains("hunter2") && !d.contains("secret.example"),
             "{d}"
+        );
+    }
+
+    /// Fix round 1: a rejection whose reason wasn't checked yet is said as
+    /// such (an Info item, never a confirmed "unknown" Network issue), and
+    /// a saved suppression of its app and host still hides it.
+    #[test]
+    fn unchecked_rejection_is_not_a_confirmed_issue_and_keeps_its_suppression() {
+        let pinned = SuppressKey::reject(
+            "com.shop",
+            "a.test",
+            &RejectReason::Pinning { config_pins: true },
+        );
+        let mut i = input(vec![]);
+        i.suppressions = vec![Suppression {
+            key: pinned.clone(),
+            reason: "Pinning is wanted".into(),
+            at: plus_one(10, 0),
+        }];
+        i.items = vec![
+            ReportItem::reject_unchecked("com.shop", "A.test", &i.suppressions),
+            ReportItem::reject_unchecked("com.shop", "b.test", &i.suppressions),
+        ];
+        assert_eq!(i.items[0].key, Some(pinned), "the saved reason's key");
+        assert_eq!(i.items[1].key, None, "nothing to match: no key");
+        let md = assessment_report(&i, &[]);
+        assert!(
+            !md.contains(&format!("## {}", Masvs::Network.title())),
+            "never a confirmed Network issue: {md}"
+        );
+        assert!(!md.contains(RejectReason::Unknown.text()), "{md}");
+        let info = section(&md, &format!("## {}", Masvs::Info.title()));
+        assert!(info.contains(REASON_NOT_KNOWN), "{info}");
+        assert!(info.contains("b.test"), "{info}");
+        assert!(
+            !info.contains("a.test"),
+            "hidden by its suppression: {info}"
+        );
+        let s = section(&md, "## Suppressed");
+        assert!(s.contains("hides 1 item here"), "{s}");
+    }
+
+    #[test]
+    fn code_spans_drop_bidi_and_invisible_characters() {
+        let i = ReportInput {
+            apps: vec!["com.a\u{202e}b\u{200b}c".into()],
+            ..input(vec![])
+        };
+        let md = assessment_report(&i, &[]);
+        assert!(md.contains("- Apps: `com.abc`"), "{md}");
+        assert!(!md.contains('\u{202e}') && !md.contains('\u{200b}'));
+    }
+
+    #[test]
+    fn says_which_apps_app_analysis_covered() {
+        let md = assessment_report(&input(vec![]), &[]);
+        assert!(
+            md.contains(&format!("- App analysis: {NOT_ANALYSED}")),
+            "{md}"
+        );
+        let i = ReportInput {
+            analysed: vec!["com.shop".into()],
+            ..input(vec![])
+        };
+        let md = assessment_report(&i, &[]);
+        assert!(
+            md.contains(
+                "- App analysis: `com.shop` (only the apps analysed in this window this run)"
+            ),
+            "{md}"
         );
     }
 }

@@ -3954,6 +3954,30 @@ impl TrafficView {
                 }
             }
         }
+        items.extend(self.tls.report_items(&self.report_tls(id, kind)));
+        items.truncate(aemu_core::MAX_REPORT_ITEMS);
+        items
+    }
+
+    /// The TLS rejections of device `id` as the report reads them (every
+    /// device's flows shown, never the Flows filter).
+    fn report_tls<'a>(&'a self, id: &'a str, kind: DeviceKind) -> TlsContext<'a> {
+        TlsContext {
+            id,
+            kind,
+            live: self.running,
+            api: self.api,
+            cert: self.cert.status.as_ref().map(|s| &s.status),
+            rows: &self.rows,
+            version: self.version,
+            store_epoch: self.store_epoch,
+            all_devices: false,
+        }
+    }
+
+    /// Asks for the app facts every TLS rejection group of device `id`
+    /// needs before its report (M7 F10).
+    pub fn ask_report_facts(&mut self, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
         let cx = TlsContext {
             id,
             kind,
@@ -3965,9 +3989,12 @@ impl TrafficView {
             store_epoch: self.store_epoch,
             all_devices: false,
         };
-        items.extend(self.tls.report_items(&cx));
-        items.truncate(aemu_core::MAX_REPORT_ITEMS);
-        items
+        self.tls.ask_report_facts(&cx, out);
+    }
+
+    /// How many of device `id`'s rejection groups wait for app facts.
+    pub fn report_facts_pending(&self, id: &str, kind: DeviceKind) -> usize {
+        self.tls.report_facts_pending(&self.report_tls(id, kind))
     }
 
     /// The first start and the last end of device `id`'s flows shown.

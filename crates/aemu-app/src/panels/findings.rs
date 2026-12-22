@@ -1503,4 +1503,52 @@ mod tests {
         assert!(marked.is_empty(), "{marked:?}");
         assert!(listed(&f.snap, &f.store, &highlighter(&["nginx"])).is_empty());
     }
+
+    /// Fix round 1: an endpoint marked Not an issue leaves its kind's
+    /// counts and endpoint list, the kind goes when every endpoint is
+    /// suppressed, and "Show suppressed" brings them back.
+    #[test]
+    fn suppressed_endpoint_is_hidden_in_findings() {
+        use super::super::assessment::SuppressCtx;
+        use aemu_core::{SuppressKey, Suppression};
+        let f = fixture();
+        let sup = |hosts: &[&str]| -> Arc<Vec<Suppression>> {
+            Arc::new(
+                hosts
+                    .iter()
+                    .map(|h| Suppression {
+                        key: SuppressKey::finding(FindingKind::Cleartext, h, "/x"),
+                        reason: "Test server".into(),
+                        at: OffsetDateTime::UNIX_EPOCH,
+                    })
+                    .collect(),
+            )
+        };
+        let cleartext = |v: &mut FindingsView| {
+            let (groups, _) = v.groups(&f.snap, &f.rows, 1, Some("d"), (0, &|_| true));
+            groups
+                .into_iter()
+                .find(|g| g.kind == FindingKind::Cleartext)
+                .map(|g| (g.flows, g.endpoints.len()))
+        };
+        let mut v = FindingsView::default();
+        assert_eq!(cleartext(&mut v), Some((2, 2)), "a1 and a2");
+        // Without a workspace nothing is hidden.
+        v.suppress = SuppressCtx {
+            workspace: None,
+            list: sup(&["a1.test"]),
+            show: false,
+        };
+        assert_eq!(cleartext(&mut v), Some((2, 2)));
+        v.suppress.workspace = Some("0123456789abcdef".into());
+        assert_eq!(cleartext(&mut v), Some((1, 1)), "a1 hidden");
+        v.suppress.show = true;
+        assert_eq!(cleartext(&mut v), Some((2, 2)), "shown again");
+        v.suppress = SuppressCtx {
+            workspace: Some("0123456789abcdef".into()),
+            list: sup(&["a1.test", "a2.test"]),
+            show: false,
+        };
+        assert_eq!(cleartext(&mut v), None, "every endpoint hidden: no kind");
+    }
 }

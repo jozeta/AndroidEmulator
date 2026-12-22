@@ -161,9 +161,9 @@ pub use aemu_sdk::{
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
 pub use assessment::{
     ASSESSMENT_FILE, ASSESSMENT_VERSION, Assessment, MAX_ASSESSMENT_BYTES, MAX_KEY_TEXT,
-    MAX_REASON_CHARS, MAX_REPORT_ITEMS, MAX_SUPPRESSIONS, NO_WORKSPACE, REASON_EMPTY,
-    REASON_TOO_LONG, REPORT_EXAMPLES, ReportInput, ReportItem, ReportPreview, SuppressKey,
-    Suppression, TOO_MANY_SUPPRESSIONS, assessment_report, check_reason, local_time,
+    MAX_REASON_CHARS, MAX_REPORT_ITEMS, MAX_SUPPRESSIONS, NO_WORKSPACE, NOT_ANALYSED, REASON_EMPTY,
+    REASON_NOT_KNOWN, REASON_TOO_LONG, REPORT_EXAMPLES, ReportInput, ReportItem, ReportPreview,
+    SuppressKey, Suppression, TOO_MANY_SUPPRESSIONS, assessment_report, check_reason, local_time,
     reject_reason_id, report_preview, suppress_disabled_reason, with_suppressions,
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};

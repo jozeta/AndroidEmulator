@@ -461,20 +461,44 @@ impl TlsRejectView {
     }
 
     /// This device's TLS rejections as report items (M7 F10): one per app
-    /// and host, with the reason the card shows (unknown while checking).
+    /// and host, with the reason the card shows. A host whose app facts
+    /// haven't come is "reason not yet known" (never a confirmed Unknown),
+    /// keyed by a suppression the workspace keeps for its app and host.
     pub fn report_items(&self, cx: &TlsContext<'_>) -> Vec<ReportItem> {
         let mut items = Vec::new();
         for g in group_rejections(cx.rows, Some(cx.id)) {
             let package = g.package.as_deref().unwrap_or("unknown");
             for (host, _) in &g.hosts {
-                let reason = match self.reason(cx, &g, host) {
-                    ReasonLine::Reason(r) => r,
-                    ReasonLine::Checking => RejectReason::Unknown,
-                };
-                items.push(ReportItem::reject(package, host, &reason));
+                items.push(match self.reason(cx, &g, host) {
+                    ReasonLine::Reason(r) => ReportItem::reject(package, host, &r),
+                    ReasonLine::Checking => {
+                        ReportItem::reject_unchecked(package, host, &self.suppress.list)
+                    }
+                });
             }
         }
         items
+    }
+
+    /// Asks for the app facts of every group of this device the report
+    /// covers, drawn or not (the view asks only for cards on screen).
+    pub fn ask_report_facts(&mut self, cx: &TlsContext<'_>, out: &mut Vec<Command>) {
+        let now = Instant::now();
+        for g in group_rejections(cx.rows, Some(cx.id)) {
+            self.ask_facts(cx, &g, now, out);
+        }
+    }
+
+    /// How many of this device's groups still wait for their app facts.
+    pub fn report_facts_pending(&self, cx: &TlsContext<'_>) -> usize {
+        group_rejections(cx.rows, Some(cx.id))
+            .iter()
+            .filter(|g| {
+                g.hosts
+                    .iter()
+                    .any(|(h, _)| matches!(self.reason(cx, g, h), ReasonLine::Checking))
+            })
+            .count()
     }
 
     fn reason(&self, cx: &TlsContext<'_>, g: &RejectGroup, host: &str) -> ReasonLine {
@@ -1952,5 +1976,87 @@ mod tests {
                 .iter()
                 .any(|t| t == super::super::assessment::NOT_AN_ISSUE)
         );
+    }
+
+    /// Fix round 1: the report asks for the facts of every group (the TLS
+    /// view never drawn), takes the real reasons once answered, and a
+    /// suppression of the real reason hides its host; a group still
+    /// unanswered is "reason not yet known", never a confirmed Unknown.
+    #[test]
+    fn report_asks_every_group_for_facts_and_keeps_suppressions() {
+        use super::super::assessment::SuppressCtx;
+        use aemu_core::{
+            Masvs, REASON_NOT_KNOWN, ReportInput, SuppressKey, Suppression, assessment_report,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let pinned = SuppressKey::reject(
+            "com.a",
+            "a1.test",
+            &RejectReason::Pinning { config_pins: true },
+        );
+        let list = vec![Suppression {
+            key: pinned.clone(),
+            reason: "Pinning is wanted".into(),
+            at: at(0),
+        }];
+        let cx = SuppressCtx {
+            workspace: Some("0123456789abcdef".into()),
+            list: Arc::new(list.clone()),
+            show: false,
+        };
+        let report = |items| ReportInput {
+            workspace: "W".into(),
+            range: None,
+            saved: at(0),
+            devices: vec![],
+            apps: vec![],
+            analysed: vec![],
+            items,
+            suppressions: list.clone(),
+            notes: String::new(),
+            app_version: "1".into(),
+        };
+
+        // Answered: the real reasons, the suppression hides a1.test.
+        let mut v = tab(&s);
+        v.set_suppress(&cx);
+        let mut out = vec![];
+        v.ask_report_facts("d", DeviceKind::Research, &mut out);
+        assert_eq!(facts_asked(&out), ["com.a"], "never drawn, still asked");
+        assert_eq!(v.report_facts_pending("d", DeviceKind::Research), 1);
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, true),
+                ("a2.test".into(), true, true),
+            ],
+        );
+        assert_eq!(v.report_facts_pending("d", DeviceKind::Research), 0);
+        let items = v.report_items("d", DeviceKind::Research);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|i| i.what != REASON_NOT_KNOWN));
+        assert!(items.iter().all(|i| i.row.category == Masvs::Network));
+        assert!(items.iter().any(|i| i.key.as_ref() == Some(&pinned)));
+        let md = assessment_report(&report(items), &[]);
+        assert!(md.contains("hides 1 item here"), "{md}");
+        assert!(!md.contains("a1.test (com.a)"), "hidden: {md}");
+
+        // Unanswered at the limit: said as not yet known, the saved
+        // suppression still hides its host.
+        let mut v = tab(&s);
+        v.set_suppress(&cx);
+        v.ask_report_facts("d", DeviceKind::Research, &mut vec![]);
+        let items = v.report_items("d", DeviceKind::Research);
+        assert!(
+            items.iter().all(|i| i.what == REASON_NOT_KNOWN),
+            "{items:?}"
+        );
+        assert!(items.iter().all(|i| i.row.category == Masvs::Info));
+        assert!(items.iter().any(|i| i.key.as_ref() == Some(&pinned)));
+        let md = assessment_report(&report(items), &[]);
+        assert!(md.contains("hides 1 item here"), "{md}");
+        assert!(!md.contains("## MASVS-NETWORK"), "{md}");
+        assert!(md.contains("a2.test"), "{md}");
     }
 }
