@@ -105,7 +105,7 @@ fn unavailable() -> ClipboardState {
 
 /// The gRPC status name of a failed call ("Unavailable"), never the
 /// emulator's message; "timed out" for a deadline.
-fn code_of(e: &EmuError) -> String {
+pub(crate) fn code_of(e: &EmuError) -> String {
     match e {
         EmuError::Grpc(m) => m
             .split(':')

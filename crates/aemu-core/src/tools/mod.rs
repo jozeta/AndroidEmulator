@@ -10,6 +10,7 @@ mod access;
 mod adbcmd;
 mod adbline;
 pub(crate) use adbline::split_line;
+pub(crate) use clipboard::code_of as grpc_code;
 mod apps;
 mod backup;
 mod clipboard;
@@ -562,6 +563,8 @@ pub enum ToolCommand {
     /// Sets the device clipboard to this text (at most 4 KiB, set only on an
     /// explicit user action) and reads it back; answers `Clipboard`.
     ClipboardSet(ClipText),
+    /// A device simulation command (F1); answered only by `Sim`.
+    Sim(crate::sim::SimCommand),
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
     ProcessDetail(u32),
@@ -1001,6 +1004,8 @@ pub enum ToolUpdate {
     },
     /// The answer of `ClipboardGet` and `ClipboardSet`.
     Clipboard(ClipboardState),
+    /// The answers of `ToolCommand::Sim`, refusals included.
+    Sim(crate::sim::SimUpdate),
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),
@@ -2090,6 +2095,7 @@ async fn run(
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Download { items, dest } => files::download(core, id, &items, &dest).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
+        ToolCommand::Sim(c) => Ok(crate::sim::run(core, id, c).await),
         ToolCommand::ClipboardGet => clipboard::get(core, id).await,
         ToolCommand::ClipboardSet(text) => clipboard::set(core, id, text.as_str()).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,

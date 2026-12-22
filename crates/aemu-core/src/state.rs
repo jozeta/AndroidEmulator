@@ -138,6 +138,10 @@ pub(crate) struct Live {
     pub capture_known: bool,
     /// The pcap recording in progress (started on the running device).
     pub pcap: Option<crate::capture_record::PcapRec>,
+    /// The battery state this run's first battery change replaced (D1.8),
+    /// what Reset battery restores; goes with the entry. The lock is held
+    /// across a battery command's calls, so they go one at a time.
+    pub battery_baseline: Arc<tokio::sync::Mutex<Option<aemu_emulator::BatteryState>>>,
 }
 
 /// A running transfer: the way to cancel it and the key of the action for
@@ -237,6 +241,7 @@ impl Live {
             capture: None,
             capture_known: false,
             pcap: None,
+            battery_baseline: Arc::default(),
         }
     }
 

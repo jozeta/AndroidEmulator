@@ -1115,6 +1115,8 @@ impl Tools {
                 self.set_notice(Message::error(error));
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
+            // The Device tab (M7 Task 7) shows these; nothing sends them yet.
+            ToolUpdate::Sim(_) => {}
             ToolUpdate::FileReadFailed { path, error } => {
                 self.files.viewer_failed(&path, &error.title);
                 self.set_notice(Message::error(error));

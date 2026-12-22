@@ -44,6 +44,7 @@ mod rules;
 mod scripts;
 mod secrets;
 mod settings;
+mod sim;
 mod state;
 mod supervisor;
 mod sweep;
@@ -248,6 +249,11 @@ pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, InterceptSettings, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS,
     MAX_TRAFFIC_COLUMNS, MIN_PANEL_WIDTH, ProxySettings, SavedFilter, Settings, TrafficPrefs,
     clamp_panel_width,
+};
+pub use sim::{
+    BatteryHealth, BatteryState, BatteryStatus, Charger, FINGER_HOLD, PhoneOp, PhoneResult,
+    Posture, SensorTarget, SimCommand, SimCommandKind, SimUpdate, check_finger, check_location,
+    check_number, check_sensor, check_sms_sender, check_sms_text,
 };
 pub use sweep::sweep_stale;
 pub use technology::{TECH_SIGNATURES, TechCategory};
