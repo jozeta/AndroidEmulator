@@ -33,9 +33,19 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
+        if: runner.os != 'Windows'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        if: runner.os != 'Windows'
         run: cargo test --workspace
+      # Windows is untested: the tests drive a shell-script fake adb and Unix file
+      # modes, so only the shipped code is linted and built there until the port.
+      - name: Clippy (shipped code)
+        if: runner.os == 'Windows'
+        run: cargo clippy --workspace -- -D warnings
+      - name: Build
+        if: runner.os == 'Windows'
+        run: cargo build --workspace
 
   deny:
     runs-on: ubuntu-latest
