@@ -458,7 +458,7 @@ mod tests {
             vec!["private-key"]
         );
         assert_eq!(
-            rules_of("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."), // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
+            rules_of("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."), // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
             vec!["jwt"]
         ); // secret-scan:allow
     }

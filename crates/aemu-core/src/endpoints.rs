@@ -1294,7 +1294,7 @@ mod tests {
 
     #[test]
     fn jwt_segment_folds_to_id() {
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl"; // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         assert_eq!(template_path(&format!("/v1/{jwt}/x")), "/v1/{id}/x");
         assert_eq!(template_path("/a.b/c.d.e.f"), "/a.b/c.d.e.f");
     }
@@ -1312,7 +1312,7 @@ mod tests {
 
     #[test]
     fn two_part_jwt_segments_are_masked() {
-        let two = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjMifQ"; // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
+        let two = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjMifQ"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         assert_eq!(template_path(&format!("/v1/{two}/x")), "/v1/{id}/x");
         assert_eq!(template_path("/a.b/eyJ.x"), "/a.b/{id}");
         assert_eq!(template_path("/a.b/c.d"), "/a.b/c.d");

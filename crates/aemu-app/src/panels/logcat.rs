@@ -1980,7 +1980,7 @@ mod tests {
             .collect();
         assert_eq!(
             secret,
-            ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"] // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
+            ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"] // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         );
         assert_eq!(segments[0].text, "token ");
         assert_eq!(segments[0].label, None);
@@ -2323,7 +2323,7 @@ mod tests {
         assert_eq!(near.hits.len(), 1);
         assert_eq!(
             &JWT_LINE[near.hits[0].start..near.hits[0].end],
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl" // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl" // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         );
         assert!(b.secret_info(0).is_some() && b.look(0).secret);
     }

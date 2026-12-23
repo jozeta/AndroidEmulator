@@ -17,3 +17,6 @@ d9e70e5f1b7944f910271b4103e90606d86d0e97:crates/aemu-app/src/panels/logcat.rs:jw
 ebc4835ddd0c7bd9dc289a7020989f4dcf407cc6:crates/aemu-app/src/panels/frida.rs:generic-api-key:1195
 f56e4abd80537374e6b0d3d4e0a7279eb0139c86:crates/aemu-proxy/src/har.rs:generic-api-key:1008
 f56e4abd80537374e6b0d3d4e0a7279eb0139c86:crates/aemu-proxy/src/har.rs:generic-api-key:981
+15be0696eacdb26599dacb1e1dc34efbf8f34519:crates/aemu-app/src/panels/logcat.rs:jwt:1983
+15be0696eacdb26599dacb1e1dc34efbf8f34519:crates/aemu-app/src/panels/logcat.rs:jwt:2326
+15be0696eacdb26599dacb1e1dc34efbf8f34519:crates/aemu-core/src/secrets.rs:jwt:461
