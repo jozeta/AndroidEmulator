@@ -31,6 +31,8 @@ pub const REPLACE_QUESTION: &str =
     "Make a new token? Assistants set up with the old one stop working, and open sessions end.";
 /// The replace confirm's button.
 pub const REPLACE_CONFIRM_BUTTON: &str = "Replace";
+/// Why Set is off while the port field holds no new port.
+pub const SET_NEEDS_PORT: &str = "Type another port number to set it.";
 /// Why the port can't be edited now.
 pub const PORT_LOCKED: &str = "Turn the connection off to change its port.";
 /// Shown while no port was picked yet.
@@ -48,6 +50,8 @@ pub struct McpView {
     pub error: Option<String>,
     /// The last calls, oldest first (at most 200, the core's cap).
     pub activity: Vec<McpActivity>,
+    /// How many `Event::McpState`s came (a replace waits for the next).
+    pub states: u64,
 }
 
 /// The section's own state while Settings is open (not a setting).
@@ -57,7 +61,9 @@ pub struct McpDraft {
     port_text: Option<String>,
     confirm_copy: bool,
     confirm_replace: bool,
-    /// Replace was confirmed: say what it did.
+    /// Replace was sent after this many states; said once the next comes.
+    replace_sent: Option<u64>,
+    /// The replace's answer came without an error: say what it did.
     replaced: bool,
 }
 
@@ -113,7 +119,7 @@ pub fn section(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut 
     }
     port_row(ui, draft, view, actions);
     copy_row(ui, draft, actions);
-    replace_row(ui, draft, actions);
+    replace_row(ui, draft, view, actions);
     activity(ui, view);
 }
 
@@ -148,12 +154,17 @@ fn port_row(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut Vec
     });
     if view.on {
         small_note(ui, PORT_LOCKED);
-    } else if draft.port_text.is_some() {
-        if let Some(problem) = &problem {
-            small_note(ui, problem);
+        return;
+    }
+    match &problem {
+        Some(problem) if draft.port_text.is_some() => small_note(ui, problem),
+        _ if !changed => {
+            if view.port == 0 {
+                small_note(ui, PORT_NOT_CHOSEN);
+            }
+            small_note(ui, SET_NEEDS_PORT);
         }
-    } else if view.port == 0 {
-        small_note(ui, PORT_NOT_CHOSEN);
+        _ => {}
     }
 }
 
@@ -182,14 +193,21 @@ fn copy_row(ui: &mut Ui, draft: &mut McpDraft, actions: &mut Vec<Action>) {
     }
 }
 
-fn replace_row(ui: &mut Ui, draft: &mut McpDraft, actions: &mut Vec<Action>) {
+fn replace_row(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut Vec<Action>) {
+    // The core answers every command with a state; the replace worked
+    // when that answer has no error.
+    if draft.replace_sent.is_some_and(|sent| view.states > sent) {
+        draft.replace_sent = None;
+        draft.replaced = view.error.is_none();
+    }
     if draft.confirm_replace {
         ui.label(REPLACE_QUESTION);
         ui.horizontal(|ui| {
             if ui.button(REPLACE_CONFIRM_BUTTON).clicked() {
                 actions.push(Action::Send(Command::Mcp(McpCommand::ReplaceToken)));
                 draft.confirm_replace = false;
-                draft.replaced = true;
+                draft.replaced = false;
+                draft.replace_sent = Some(view.states);
             }
             if primary_button(ui, true, "Cancel").clicked() {
                 draft.confirm_replace = false;
@@ -355,8 +373,70 @@ mod tests {
             section(ui, &mut draft, &view, &mut actions)
         });
         assert_eq!(sent(&actions), [McpCommand::ReplaceToken]);
-        let t = texts(&ctx, |ui| section(ui, &mut draft, &view, &mut vec![]));
+    }
+
+    /// Final review item 11 (a): the replace is said only once the core's
+    /// next state comes without an error.
+    #[test]
+    fn token_replaced_only_after_a_good_answer() {
+        let ctx = egui::Context::default();
+        let mut state = crate::view_state::ViewState::new();
+        let mut draft = McpDraft::default();
+        let mut actions = vec![];
+        click(&ctx, REPLACE_LABEL, |ui| {
+            section(ui, &mut draft, &state.mcp, &mut actions)
+        });
+        click(&ctx, REPLACE_CONFIRM_BUTTON, |ui| {
+            section(ui, &mut draft, &state.mcp, &mut actions)
+        });
+        assert_eq!(sent(&actions), [McpCommand::ReplaceToken]);
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
+        assert!(
+            !t.iter().any(|s| s == TOKEN_REPLACED),
+            "not before the answer: {t:?}"
+        );
+        state.apply(aemu_core::Event::McpState {
+            on: false,
+            port: 0,
+            error: Some("The token couldn't be saved.".into()),
+        });
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
+        assert!(
+            !t.iter().any(|s| s == TOKEN_REPLACED),
+            "a failed replace: {t:?}"
+        );
+        // A replace that works says so.
+        let mut actions = vec![];
+        click(&ctx, REPLACE_LABEL, |ui| {
+            section(ui, &mut draft, &state.mcp, &mut actions)
+        });
+        click(&ctx, REPLACE_CONFIRM_BUTTON, |ui| {
+            section(ui, &mut draft, &state.mcp, &mut actions)
+        });
+        state.apply(aemu_core::Event::McpState {
+            on: false,
+            port: 0,
+            error: None,
+        });
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
         assert!(t.iter().any(|s| s == TOKEN_REPLACED), "{t:?}");
+    }
+
+    /// Final review item 11 (b): a disabled Set says why, as small text.
+    #[test]
+    fn set_off_says_why() {
+        let ctx = egui::Context::default();
+        let mut draft = McpDraft::default();
+        let kept = McpView {
+            port: 50123,
+            ..McpView::default()
+        };
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &kept, &mut vec![]));
+        assert!(t.iter().any(|s| s == SET_NEEDS_PORT), "unchanged: {t:?}");
+        let t = texts(&ctx, |ui| {
+            section(ui, &mut draft, &McpView::default(), &mut vec![])
+        });
+        assert!(t.iter().any(|s| s == SET_NEEDS_PORT), "empty: {t:?}");
     }
 
     /// Activity rows: a 24-hour time, the tool, the size and the outcome.

@@ -822,6 +822,7 @@ impl ViewState {
                 self.mcp.on = on;
                 self.mcp.port = port;
                 self.mcp.error = error;
+                self.mcp.states += 1;
             }
             Event::McpActivity(list) => self.mcp.activity = list,
             // Kept per workspace; the window of the device it is open on

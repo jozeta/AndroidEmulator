@@ -171,7 +171,7 @@ fn is_limit(e: &UserError) -> bool {
 /// The heading of the prompt about unsaved smali edits.
 pub const SMALI_PROMPT_HEADING: &str = "Discard your smali edits?";
 /// Its note: what is lost.
-pub const SMALI_PROMPT_NOTE: &str = "These edits aren't in a patched APK. Build and Create      patched APK… keep them in a patched copy; closing drops them.";
+pub const SMALI_PROMPT_NOTE: &str = "These edits aren't in a patched APK. Use Build, then Create patched APK…, to keep them in a patched copy; closing drops them.";
 
 /// The prompt about unsaved smali edits (window close, quit): the
 /// classes with edits, Discard (labelled `discard`) and Cancel; the

@@ -767,7 +767,10 @@ fn dialogs(ui: &mut Ui, panel: &mut LabPanel) {
                 panel.requests.push(LabRequest::Pick(pick));
             }
             Some(AuthorEnd::Cancel) => panel.author = None,
-            None if modal.should_close() && !form.saving => panel.author = None,
+            None if modal.should_close() && !form.saving => {
+                forget_author_flags(&ctx);
+                panel.author = None;
+            }
             None => {}
         }
     }
@@ -804,6 +807,22 @@ impl std::fmt::Debug for ChallengeRow {
             .field("flag", &self.flag.len())
             .finish()
     }
+}
+
+/// The author form's flag field of challenge row `i` (a fixed id, so its
+/// state can be dropped).
+fn author_flag_id(i: usize) -> egui::Id {
+    egui::Id::unique(("lab-author-flag", i))
+}
+
+/// Drops the author form's flag fields' state: egui's undo history keeps
+/// plain copies of what was typed (D18.4: flags are forgotten).
+fn forget_author_flags(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        for i in 0..MAX_CHALLENGES {
+            d.remove::<egui::text_edit::TextEditState>(author_flag_id(i));
+        }
+    });
 }
 
 /// How the author form ended.
@@ -908,6 +927,9 @@ impl AuthorForm {
         if self.saving {
             small_note(ui, SAVING_PACK);
         }
+        if end.is_some() {
+            forget_author_flags(ui.ctx());
+        }
         end
     }
 
@@ -1006,6 +1028,7 @@ impl AuthorForm {
                 );
                 ui.add(
                     TextEdit::singleline(&mut *row.flag)
+                        .id(author_flag_id(i))
                         .hint_text("Flag (only its hash is saved)")
                         .desired_width(f32::INFINITY),
                 );
@@ -1384,6 +1407,41 @@ mod tests {
         });
         assert!(pick.is_none());
         assert!(bad.error.is_some());
+    }
+
+    /// Final review item 18: the author form's flag fields keep no state
+    /// (egui's undo history holds what was typed) once the form saves or
+    /// is cancelled.
+    #[test]
+    fn author_flag_fields_leave_no_state() {
+        let has_state = |ctx: &egui::Context, i: usize| {
+            ctx.data(|d| {
+                d.get_temp::<egui::text_edit::TextEditState>(author_flag_id(i))
+                    .is_some()
+            })
+        };
+        for button in [CANCEL, SAVE_PACK] {
+            let ctx = egui::Context::default();
+            let mut form = AuthorForm {
+                title: "Lab".into(),
+                ..AuthorForm::default()
+            };
+            form.add_challenge();
+            let row = form.challenges.last_mut().unwrap();
+            row.id = "c1".into();
+            row.title = "One".into();
+            *row.flag = FLAG1.into();
+            texts(&ctx, |ui| {
+                form.body(ui);
+            });
+            assert!(has_state(&ctx, 0), "the field's state is at its id");
+            let mut ended = false;
+            click(&ctx, button, |ui| {
+                ended |= form.body(ui).is_some();
+            });
+            assert!(ended, "{button}");
+            assert!(!has_state(&ctx, 0), "{button}: state left");
+        }
     }
 
     #[test]

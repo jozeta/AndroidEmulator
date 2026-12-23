@@ -122,8 +122,8 @@ pub fn refused_query(row: &RedirectRow) -> String {
     format!("{} {REFUSED_QUERY}", traffic_query(row))
 }
 
-/// What the app detail view's section needs.
-#[derive(Debug, Clone)]
+/// What the app detail view's section needs. `Debug` shows counts only.
+#[derive(Clone)]
 pub struct RedirectInputs {
     pub rows: Vec<RedirectRow>,
     /// Whether the switch can be turned on, or why not.
@@ -133,8 +133,9 @@ pub struct RedirectInputs {
 }
 
 /// One device window's redirect state: the rows as last sent, the consent
-/// asked and the switch waiting for its answer. Memory only.
-#[derive(Debug, Default)]
+/// asked and the switch waiting for its answer. Memory only; `Debug` shows
+/// lengths and counts only.
+#[derive(Default)]
 pub struct RedirectState {
     pub rows: Vec<RedirectRow>,
     /// The device's name, as the consent says it.
@@ -143,6 +144,27 @@ pub struct RedirectState {
     ask: Option<String>,
     /// The package whose switch was sent, and when (window time).
     pending: Option<(String, f64)>,
+}
+
+impl std::fmt::Debug for RedirectInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedirectInputs")
+            .field("rows", &self.rows.len())
+            .field("available", &self.availability.is_ok())
+            .field("waiting", &self.waiting)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RedirectState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedirectState")
+            .field("rows", &self.rows.len())
+            .field("device_name_len", &self.device_name.len())
+            .field("ask_len", &self.ask.as_ref().map(String::len))
+            .field("pending_len", &self.pending.as_ref().map(|(p, _)| p.len()))
+            .finish()
+    }
 }
 
 impl RedirectState {
@@ -235,6 +257,40 @@ impl RedirectState {
         }
         if close || response.should_close() {
             self.ask = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Final review item 16: `Debug` shows lengths and counts, never a
+    /// package or device name.
+    #[test]
+    fn debug_shows_no_names() {
+        let row = RedirectRow {
+            package: "com.secret.pkg".into(),
+            packages: vec!["com.secret.pkg".into()],
+            uid: 10_123,
+            other_ports: 0,
+            failed: false,
+        };
+        let inputs = RedirectInputs {
+            rows: vec![row.clone()],
+            availability: Ok(()),
+            waiting: false,
+        };
+        let mut state = RedirectState {
+            rows: vec![row],
+            device_name: "Pixel Secret".into(),
+            ..RedirectState::default()
+        };
+        state.request("dev", "com.secret.pkg", true, 0.0, &mut vec![]);
+        state.request("dev", "com.secret.pkg", false, 0.0, &mut vec![]);
+        for shown in [format!("{inputs:?}"), format!("{state:?}")] {
+            assert!(!shown.contains("com.secret"), "{shown}");
+            assert!(!shown.contains("Pixel Secret"), "{shown}");
         }
     }
 }

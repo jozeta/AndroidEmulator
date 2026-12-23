@@ -811,6 +811,13 @@ fn unsaved_smali_asks_before_close_and_quit() {
         "{shown:?}"
     );
     assert!(has(&shown, SMALI_PROMPT_NOTE), "{shown:?}");
+    // Final review item 17: the literal words, naming the real buttons.
+    assert_eq!(
+        SMALI_PROMPT_NOTE,
+        "These edits aren't in a patched APK. Use Build, then Create patched APK…, to keep \
+         them in a patched copy; closing drops them."
+    );
+    assert!(!SMALI_PROMPT_NOTE.contains("  "));
     // Built and written: nothing unsaved, until the text changes again.
     set.with(0, |w| w.patch().build());
     let r = match patch_commands(&set.sync()).as_slice() {
