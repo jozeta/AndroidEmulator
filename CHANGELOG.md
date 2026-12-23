@@ -281,6 +281,34 @@ is still to be done, so the README has no screenshots of the new views yet; Wind
   and every reason a control is off shows as small text. The app detail has an **App Standby**
   section (Make inactive, Make active, its state), and the Traffic tab's Timeline shows these
   actions with their 24-hour times.
+- **Fixed before release (final review of M7):**
+  - Turning the proxy off removes the per-app redirect rules before it says it is done, within a
+    few seconds; a device that went away keeps its rules marked for removal at the next proxy-on;
+    an app that is uninstalled (by you, or by Install of a patched build) loses its redirect.
+  - The Flutter TLS bypass says when it can't read `libflutter.so` and changes nothing, instead of
+    reporting the check as not found.
+  - AI connection: `X-Api-Key`, `X-Session` and header values that name a secret field are
+    masked; a header value is spared only when it is one URL; encoded pairs in query names, form
+    names and path parts (`password%3D…`) are masked; a secret past the first 4 KiB of a text
+    field is caught; a first item over 256 KiB no longer stalls paging; at most 4 slow reads run
+    at once ("The app is busy with other AI requests"); refused requests close their connection;
+    idle connections that never sent the token can't lock the assistant out; the listener stops
+    first at quit.
+  - DEX dumps are read on the device as the app's own user (root only under `/data/app/`), dump
+    folders are removed relative to their checked parent, and the workbench opens only this app's
+    own dump copies, checking and copying each from one read.
+  - Install of a patched build is bound to the package, version and signers the confirm showed;
+    the signed APK is created owner-only.
+  - A spawning inspection can't start beside another Frida run of the same app. A memory search
+    that skips only our own agent's memory and device mappings is no longer Partial; those skips
+    are notes.
+  - Workbench notes keep an app label only up to the 120 characters shown and never one that
+    looks like a secret. An import says why a lab was left out. A redirected request for
+    `localhost` is refused, and an internal redirect connection must be this app's own.
+  - Settings: **Replace token…** says the new token is in use only when the replace worked, and
+    the port's **Set** button says why it is off. The lab author form forgets typed flags (also
+    from the field's undo history) on Save and Cancel, and the unsaved-smali prompt names the real
+    buttons.
 
 ## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
 
