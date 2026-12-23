@@ -216,6 +216,7 @@ impl Staging {
         ensure_private_dir(tmp).map_err(|e| io(&e))?;
         plain_dir(tmp)?;
         let dir = tmp.join(format!("{IMPORT_PREFIX}{}", crate::proxy::random_hex()));
+        #[cfg_attr(not(unix), allow(unused_mut))] // the mode is set on Unix only
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

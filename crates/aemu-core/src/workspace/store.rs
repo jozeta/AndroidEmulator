@@ -734,6 +734,7 @@ impl WorkspaceStore {
         let _turn = self.lock(&id)?;
         let stage = self.creating_dir(&id);
         let made = (|| {
+            #[cfg_attr(not(unix), allow(unused_mut))] // the mode is set on Unix only
             let mut b = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

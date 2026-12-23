@@ -45,6 +45,7 @@ pub(super) fn ensure_exports(core: &SharedCore) -> Result<PathBuf, UserError> {
 
 /// A new directory at `path`, readable by the owner only (unix).
 pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))] // the mode is set on Unix only
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

@@ -1020,6 +1020,7 @@ fn copy_journal_set(main: &Path, dest: &Path) -> Result<(), SqlError> {
 
 /// Makes a new owner-only folder (never one that exists).
 fn make_private_dir(path: &Path) -> Result<(), SqlError> {
+    #[cfg_attr(not(unix), allow(unused_mut))] // the mode is set on Unix only
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
