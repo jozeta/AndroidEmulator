@@ -311,6 +311,11 @@ is still to be done, so the README has no screenshots of the new views yet; Wind
     the port's **Set** button says why it is off. The lab author form forgets typed flags (also
     from the field's undo history) on Save and Cancel, and the unsaved-smali prompt names the real
     buttons.
+  - **Replace token…** takes what it says (the note, or why it failed, under its row) only from
+    the replace's own answer, never from the answer to another AI connection change. A lab flag
+    typed and never checked leaves no copy in the field's undo history once another workspace opens
+    or the window closes, and removing a challenge row in the lab author form takes its flag field
+    with it (the rows after it keep their own).
 
 ## 1.4.0 (2026-12-21), milestone M6: app-testing toolkit and APK workbench
 

@@ -1607,6 +1607,8 @@ fn close_window(ctx: &Context, st: &mut WindowState) {
     // this pass.
     st.tools.workspace.saver.flush();
     st.tools.workspace.lab.flush_pending();
+    // A flag typed and never checked leaves no field state (undo history).
+    st.tools.workspace.lab.forget_fields(ctx);
     st.closed = true;
     ctx.request_repaint_of(ViewportId::ROOT);
 }
@@ -1647,6 +1649,8 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // A prompt about unsaved edits holds the keys like the close prompts.
     let asking = st.asking_close || st.tools.files.edits_prompt.is_some();
     st.tools.workspace.device = id.to_owned();
+    // The flag fields of a lab gone (another workspace) leave no state.
+    st.tools.workspace.lab.forget_stale(&ctx);
     if let Some(due) = st.tools.workspace.poll(std::time::Instant::now(), out) {
         ctx.request_repaint_after(due);
     }

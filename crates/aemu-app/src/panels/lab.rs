@@ -161,6 +161,13 @@ pub struct LabPanel {
     view: Option<Arc<LabView>>,
     /// Each challenge's flag field (wiped on drop).
     flags: BTreeMap<String, Zeroizing<String>>,
+    /// The flag fields drawn (their egui ids), whose state is dropped when
+    /// the lab goes: egui's undo history keeps plain copies of a flag typed
+    /// and never checked.
+    flag_fields: Vec<egui::Id>,
+    /// Flag fields of a lab gone (another workspace), dropped at the next
+    /// [`LabPanel::forget_stale`].
+    stale_fields: Vec<egui::Id>,
     /// The challenge whose flag is being checked.
     checking: Option<String>,
     /// Each challenge's last check.
@@ -219,12 +226,49 @@ impl LabPanel {
             return;
         }
         let waiting = self.flush_notes();
+        let stale = self.take_field_ids();
         *self = LabPanel {
             workspace: id.map(str::to_owned),
             author: self.author.take(),
             outbox: waiting,
+            stale_fields: stale,
             ..LabPanel::default()
         };
+    }
+
+    /// The ids of every flag field drawn or waiting to be dropped, taken
+    /// out (the panel is about to be made again: see
+    /// [`LabPanel::forget_later`]).
+    pub fn take_field_ids(&mut self) -> Vec<egui::Id> {
+        let mut ids = std::mem::take(&mut self.stale_fields);
+        ids.append(&mut self.flag_fields);
+        ids
+    }
+
+    /// Flag fields of a lab gone, dropped at the next
+    /// [`LabPanel::forget_stale`].
+    pub fn forget_later(&mut self, ids: Vec<egui::Id>) {
+        self.stale_fields.extend(ids);
+    }
+
+    /// Every pass of the window: drops the state of the flag fields of a
+    /// lab gone.
+    pub fn forget_stale(&mut self, ctx: &egui::Context) {
+        if self.stale_fields.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.stale_fields);
+        forget_text_states(ctx, &ids);
+    }
+
+    /// The window closes: drops the state of every flag field, the
+    /// challenges' and the author form's.
+    pub fn forget_fields(&mut self, ctx: &egui::Context) {
+        let ids = self.take_field_ids();
+        forget_text_states(ctx, &ids);
+        if let Some(form) = &self.author {
+            form.forget_flags(ctx);
+        }
     }
 
     /// The workspace's lab as the app last heard it; true if it changed.
@@ -459,6 +503,21 @@ impl LabPanel {
     }
 }
 
+/// The flag field of challenge `challenge` in `device`'s window (a fixed
+/// id, so its state can be dropped).
+pub fn flag_field_id(device: &str, challenge: &str) -> egui::Id {
+    egui::Id::unique(("lab-flag", device, challenge))
+}
+
+/// Drops the text fields' state at `ids` (with its undo history).
+fn forget_text_states(ctx: &egui::Context, ids: &[egui::Id]) {
+    ctx.data_mut(|d| {
+        for id in ids {
+            d.remove::<egui::text_edit::TextEditState>(*id);
+        }
+    });
+}
+
 /// Cuts `text` to `max` bytes on a character boundary; whether it was cut.
 fn cut_at(text: &mut String, max: usize) -> bool {
     if text.len() <= max {
@@ -643,7 +702,10 @@ fn flag_ui(
     c: &aemu_core::Challenge,
     out: &mut Vec<Command>,
 ) {
-    let field = egui::Id::unique(("lab-flag", device, &c.id));
+    let field = flag_field_id(device, &c.id);
+    if !panel.flag_fields.contains(&field) {
+        panel.flag_fields.push(field);
+    }
     let checking = panel.checking.is_some();
     let flag = panel.flags.entry(c.id.clone()).or_default();
     let (go, empty) = ui
@@ -768,7 +830,7 @@ fn dialogs(ui: &mut Ui, panel: &mut LabPanel) {
             }
             Some(AuthorEnd::Cancel) => panel.author = None,
             None if modal.should_close() && !form.saving => {
-                forget_author_flags(&ctx);
+                form.forget_flags(&ctx);
                 panel.author = None;
             }
             None => {}
@@ -791,6 +853,9 @@ fn dialogs(ui: &mut Ui, panel: &mut LabPanel) {
 /// One challenge of the author form; its flag is wiped on drop.
 #[derive(Default)]
 pub struct ChallengeRow {
+    /// The row's own key for its fields' ids: it moves with the row when
+    /// one above is removed (never reused within the form).
+    pub key: u64,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -809,20 +874,10 @@ impl std::fmt::Debug for ChallengeRow {
     }
 }
 
-/// The author form's flag field of challenge row `i` (a fixed id, so its
-/// state can be dropped).
-fn author_flag_id(i: usize) -> egui::Id {
-    egui::Id::unique(("lab-author-flag", i))
-}
-
-/// Drops the author form's flag fields' state: egui's undo history keeps
-/// plain copies of what was typed (D18.4: flags are forgotten).
-fn forget_author_flags(ctx: &egui::Context) {
-    ctx.data_mut(|d| {
-        for i in 0..MAX_CHALLENGES {
-            d.remove::<egui::text_edit::TextEditState>(author_flag_id(i));
-        }
-    });
+/// The author form's flag field of the challenge row with key `key` (a
+/// fixed id, so its state can be dropped).
+fn author_flag_id(key: u64) -> egui::Id {
+    egui::Id::unique(("lab-author-flag", key))
 }
 
 /// How the author form ended.
@@ -846,6 +901,8 @@ pub struct AuthorForm {
     pub error: Option<String>,
     /// Save… was clicked and the save hasn't ended.
     pub saving: bool,
+    /// The next challenge row's key.
+    next_key: u64,
 }
 
 impl std::fmt::Debug for AuthorForm {
@@ -863,8 +920,23 @@ impl AuthorForm {
     /// Adds an empty challenge row.
     pub fn add_challenge(&mut self) {
         if self.challenges.len() < MAX_CHALLENGES {
-            self.challenges.push(ChallengeRow::default());
+            self.challenges.push(ChallengeRow {
+                key: self.next_key,
+                ..ChallengeRow::default()
+            });
+            self.next_key += 1;
         }
+    }
+
+    /// Drops the flag fields' state: egui's undo history keeps plain
+    /// copies of what was typed (D18.4: flags are forgotten).
+    pub fn forget_flags(&self, ctx: &egui::Context) {
+        let ids: Vec<egui::Id> = self
+            .challenges
+            .iter()
+            .map(|r| author_flag_id(r.key))
+            .collect();
+        forget_text_states(ctx, &ids);
     }
 
     /// The form as the core's draft (the flags copied into wiped buffers).
@@ -928,7 +1000,7 @@ impl AuthorForm {
             small_note(ui, SAVING_PACK);
         }
         if end.is_some() {
-            forget_author_flags(ui.ctx());
+            self.forget_flags(ui.ctx());
         }
         end
     }
@@ -1002,7 +1074,7 @@ impl AuthorForm {
         ui.label(RichText::new("Challenges").strong());
         let mut remove = None;
         for (i, row) in self.challenges.iter_mut().enumerate() {
-            ui.push_id(("author-challenge", i), |ui| {
+            ui.push_id(("author-challenge", row.key), |ui| {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(format!("{}.", i + 1));
@@ -1028,7 +1100,7 @@ impl AuthorForm {
                 );
                 ui.add(
                     TextEdit::singleline(&mut *row.flag)
-                        .id(author_flag_id(i))
+                        .id(author_flag_id(row.key))
                         .hint_text("Flag (only its hash is saved)")
                         .desired_width(f32::INFINITY),
                 );
@@ -1047,7 +1119,9 @@ impl AuthorForm {
             });
         }
         if let Some(i) = remove {
-            self.challenges.remove(i);
+            // The removed row's flag field goes with it.
+            let row = self.challenges.remove(i);
+            forget_text_states(ui.ctx(), &[author_flag_id(row.key)]);
         }
         let more = self.challenges.len() < MAX_CHALLENGES;
         if ui
@@ -1414,9 +1488,9 @@ mod tests {
     /// is cancelled.
     #[test]
     fn author_flag_fields_leave_no_state() {
-        let has_state = |ctx: &egui::Context, i: usize| {
+        let has_state = |ctx: &egui::Context, key: u64| {
             ctx.data(|d| {
-                d.get_temp::<egui::text_edit::TextEditState>(author_flag_id(i))
+                d.get_temp::<egui::text_edit::TextEditState>(author_flag_id(key))
                     .is_some()
             })
         };
@@ -1431,16 +1505,81 @@ mod tests {
             row.id = "c1".into();
             row.title = "One".into();
             *row.flag = FLAG1.into();
+            let key = row.key;
             texts(&ctx, |ui| {
                 form.body(ui);
             });
-            assert!(has_state(&ctx, 0), "the field's state is at its id");
+            assert!(has_state(&ctx, key), "the field's state is at its id");
             let mut ended = false;
             click(&ctx, button, |ui| {
                 ended |= form.body(ui).is_some();
             });
             assert!(ended, "{button}");
-            assert!(!has_state(&ctx, 0), "{button}: state left");
+            assert!(!has_state(&ctx, key), "{button}: state left");
+        }
+    }
+
+    /// Code review: a removed challenge row's flag field state goes with
+    /// it, and the rows after it keep their own fields (ids that move with
+    /// the row, not its place), so no undo brings its flag into another.
+    #[test]
+    fn removed_author_row_takes_its_flag_state() {
+        let has_state = |ctx: &egui::Context, key: u64| {
+            ctx.data(|d| {
+                d.get_temp::<egui::text_edit::TextEditState>(author_flag_id(key))
+                    .is_some()
+            })
+        };
+        let ctx = egui::Context::default();
+        let mut form = AuthorForm::default();
+        form.add_challenge();
+        form.add_challenge();
+        *form.challenges[0].flag = FLAG1.into();
+        *form.challenges[1].flag = "FLAG{second-long-random-flag}".into();
+        let (first, second) = (form.challenges[0].key, form.challenges[1].key);
+        assert_ne!(first, second, "each row has its own field");
+        texts(&ctx, |ui| {
+            form.body(ui);
+        });
+        assert!(has_state(&ctx, first) && has_state(&ctx, second));
+        // No apps: the first Remove is the first challenge's.
+        click(&ctx, REMOVE, |ui| {
+            form.body(ui);
+        });
+        assert_eq!(form.challenges.len(), 1);
+        assert_eq!(form.challenges[0].key, second, "the second row moved up");
+        assert!(!has_state(&ctx, first), "the removed row's state is gone");
+        assert!(has_state(&ctx, second), "the moved row keeps its own field");
+        // A row added later never takes a removed row's field.
+        form.add_challenge();
+        assert_ne!(form.challenges[1].key, first);
+    }
+
+    /// Code review: a flag typed and never checked leaves no field state
+    /// (egui's undo history holds what was typed) once another workspace
+    /// opens on the device or the window closes.
+    #[test]
+    fn unsent_flag_fields_leave_no_state() {
+        let has_state = |ctx: &egui::Context| {
+            ctx.data(|d| {
+                d.get_temp::<egui::text_edit::TextEditState>(flag_field_id(DEV, "c1"))
+                    .is_some()
+            })
+        };
+        for window_closes in [false, true] {
+            let ctx = egui::Context::default();
+            let mut p = panel();
+            p.set_flag("c1", FLAG1);
+            let mut out = vec![];
+            texts(&ctx, |ui| show_lab(ui, &mut p, DEV, false, &mut out));
+            assert!(has_state(&ctx), "the field's state is at its id");
+            if window_closes {
+                p.forget_fields(&ctx);
+            } else {
+                p.set_workspace(Some("fedcba9876543210"));
+                p.forget_stale(&ctx);
+            }
+            assert!(!has_state(&ctx), "window closes: {window_closes}");
         }
     }
 

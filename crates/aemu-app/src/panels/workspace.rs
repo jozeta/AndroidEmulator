@@ -241,6 +241,8 @@ impl WorkspaceTab {
         let mut outbox = self.saver.take_commands();
         outbox.extend(self.lab.flush_notes());
         let author = self.lab.author.take();
+        // The old lab's flag fields are dropped at the next pass.
+        let fields = self.lab.take_field_ids();
         *self = WorkspaceTab {
             device: std::mem::take(&mut self.device),
             frida_block: self.frida_block.take(),
@@ -251,6 +253,7 @@ impl WorkspaceTab {
         self.lab
             .set_workspace(self.link.as_ref().map(|l| l.id.as_str()));
         self.lab.author = author;
+        self.lab.forget_later(fields);
         self.saver.outbox = outbox;
     }
 
@@ -1421,6 +1424,50 @@ pub mod tests {
             )),
             "{out:?}"
         );
+    }
+
+    /// Code review: a lab flag typed and never checked leaves no field
+    /// state once another workspace opens on the device (the next pass
+    /// drops it, whatever tab shows).
+    #[test]
+    fn another_workspace_drops_the_lab_flag_fields() {
+        use zeroize::Zeroizing;
+        let pack = aemu_core::build_pack(aemu_core::PackDraft {
+            title: "Lab".into(),
+            author: String::new(),
+            description: String::new(),
+            apps: vec![],
+            challenges: vec![aemu_core::DraftChallenge {
+                id: "c1".into(),
+                title: "One".into(),
+                description: String::new(),
+                flag_format: None,
+                hints: vec![],
+            }],
+            flags: vec![Zeroizing::new("FLAG{first-long-random-flag}".to_owned())],
+        })
+        .unwrap();
+        let mut tab = open_tab();
+        tab.lab
+            .set_view(Some(std::sync::Arc::new(aemu_core::LabView::new(pack))));
+        tab.lab.set_flag("c1", "FLAG{typed-and-never-checked}");
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        texts(&ctx, |ui| show_workspace_tab(ui, &mut tab, &mut out));
+        let field = super::super::lab::flag_field_id(DEV, "c1");
+        let has_state = || {
+            ctx.data(|d| {
+                d.get_temp::<egui::text_edit::TextEditState>(field)
+                    .is_some()
+            })
+        };
+        assert!(has_state(), "the field's state is at its id");
+        tab.set_link(Some(WorkspaceLink {
+            id: "fedcba9876543210".into(),
+            name: "Other".into(),
+        }));
+        tab.lab.forget_stale(&ctx);
+        assert!(!has_state(), "the old workspace's flag field is gone");
     }
 
     /// Fix round 1 (Minor 3): before the workspace's details (and its lab)

@@ -370,6 +370,49 @@ fn logs_only_on_off_and_refusal_classes() {
     }
 }
 
+/// The replace's answers among the events so far, in order.
+fn replace_answers(events: &[Event]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::McpTokenReplaced { error } => Some(error.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Code review: Replace token has its own answer, so the app ties "A new
+/// token is in use" to the replace itself, never to whichever state comes
+/// next. Other commands send none; a failed replace says why in it.
+#[tokio::test]
+async fn replace_token_has_its_own_answer() {
+    let (_dir, paths) = setup();
+    let (core, rx) = crate::test_core(paths);
+    apply(&core, McpCommand::SetPort(50_000)).await;
+    apply(&core, McpCommand::CopyDetails).await;
+    apply(&core, McpCommand::ReplaceToken).await;
+    let events: Vec<Event> = rx.try_iter().collect();
+    assert_eq!(replace_answers(&events), [None], "one answer, no error");
+
+    // A key store that refuses every write: the replace fails and says so.
+    let (_dir, paths) = setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = crate::CoreOptions {
+        sources: Some(Vec::new()),
+        check_accel: false,
+        keystore: Some(Arc::new(aemu_platform::RefusingKeyStore)),
+        ..crate::CoreOptions::default()
+    };
+    let (core, _, _, _) = crate::build_core(paths, crate::Emitter::new(tx, Box::new(|_| {})), opts);
+    apply(&core, McpCommand::ReplaceToken).await;
+    let events: Vec<Event> = rx.try_iter().collect();
+    let answers = replace_answers(&events);
+    assert!(
+        matches!(answers.as_slice(), [Some(e)] if e.contains("token")),
+        "{answers:?}"
+    );
+}
+
 /// `Command::Mcp` goes through one worker, in arrival order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_run_in_arrival_order() {

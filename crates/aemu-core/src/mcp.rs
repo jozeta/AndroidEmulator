@@ -1,6 +1,7 @@
 //! The AI connection's switch, token and port (M7 F20, D20.2, D20.3 and
 //! D20.8): Settings › AI connection sends [`McpCommand`]s, answered with
-//! `Event::McpState` and `Event::McpActivity`.
+//! `Event::McpState` and `Event::McpActivity` (a Replace token also with
+//! `Event::McpTokenReplaced`, its own answer).
 //!
 //! - **Off at every start.** The switch lives in memory only ([`McpConn`]);
 //!   `settings.toml` keeps the port alone (`[mcp] port`), picked at random
@@ -130,7 +131,12 @@ pub(crate) async fn apply(core: &SharedCore, cmd: McpCommand) {
         }
         McpCommand::SetPort(port) => set_port(core, server.is_some(), port).await.err(),
         McpCommand::CopyDetails => copy_details(core).await.err(),
-        McpCommand::ReplaceToken => replace_token(core, server.as_ref()).await.err(),
+        McpCommand::ReplaceToken => {
+            // Its own answer, so the app ties what it says to the replace.
+            let error = replace_token(core, server.as_ref()).await.err();
+            core.emit(Event::McpTokenReplaced { error });
+            None
+        }
     };
     let port = server
         .as_ref()

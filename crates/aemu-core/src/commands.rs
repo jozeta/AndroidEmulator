@@ -171,7 +171,8 @@ pub enum Command {
     /// answered with `Event::FileBackups`.
     FileBackups(crate::BackupsCommand),
     /// A Settings › AI connection command (see [`crate::McpCommand`]),
-    /// answered by `Event::McpState`.
+    /// answered by `Event::McpState` (Replace token first by
+    /// `Event::McpTokenReplaced`).
     Mcp(crate::McpCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.

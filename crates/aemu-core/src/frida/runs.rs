@@ -456,8 +456,8 @@ pub(super) fn reserve(
 }
 
 /// [`reserve`] for a short run that spawns `package`: refused, under the
-/// same lock, while any run of the app is active ([`spawn_refusal`]'s
-/// check), so no other spawn of the app can reserve in between.
+/// same lock, while any run of the app is active (answered with
+/// [`spawn_busy`]), so no other spawn of the app can reserve in between.
 pub(super) fn reserve_spawn(
     core: &SharedCore,
     device: &str,

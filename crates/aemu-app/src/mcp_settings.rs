@@ -50,8 +50,11 @@ pub struct McpView {
     pub error: Option<String>,
     /// The last calls, oldest first (at most 200, the core's cap).
     pub activity: Vec<McpActivity>,
-    /// How many `Event::McpState`s came (a replace waits for the next).
-    pub states: u64,
+    /// How many `Event::McpTokenReplaced`s came (a replace waits for its
+    /// own).
+    pub replaces: u64,
+    /// Why the last replace failed, from its own answer.
+    pub replace_error: Option<String>,
 }
 
 /// The section's own state while Settings is open (not a setting).
@@ -61,10 +64,12 @@ pub struct McpDraft {
     port_text: Option<String>,
     confirm_copy: bool,
     confirm_replace: bool,
-    /// Replace was sent after this many states; said once the next comes.
+    /// The replace answer count that answers the last Replace sent (each
+    /// Replace gets exactly one `Event::McpTokenReplaced`, in order).
     replace_sent: Option<u64>,
-    /// The replace's answer came without an error: say what it did.
-    replaced: bool,
+    /// The last Replace's own answer: `Ok` said as the note, `Err` as its
+    /// error (plain text).
+    replaced: Option<Result<(), String>>,
 }
 
 /// Why `text` can't be the port, if it can't.
@@ -194,11 +199,17 @@ fn copy_row(ui: &mut Ui, draft: &mut McpDraft, actions: &mut Vec<Action>) {
 }
 
 fn replace_row(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut Vec<Action>) {
-    // The core answers every command with a state; the replace worked
-    // when that answer has no error.
-    if draft.replace_sent.is_some_and(|sent| view.states > sent) {
+    // Each Replace gets its own answer (`Event::McpTokenReplaced`), in
+    // order: what is said comes only from the last Replace's.
+    if draft
+        .replace_sent
+        .is_some_and(|target| view.replaces >= target)
+    {
         draft.replace_sent = None;
-        draft.replaced = view.error.is_none();
+        draft.replaced = Some(match &view.replace_error {
+            None => Ok(()),
+            Some(e) => Err(sanitize_line(e, false)),
+        });
     }
     if draft.confirm_replace {
         ui.label(REPLACE_QUESTION);
@@ -206,8 +217,11 @@ fn replace_row(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut 
             if ui.button(REPLACE_CONFIRM_BUTTON).clicked() {
                 actions.push(Action::Send(Command::Mcp(McpCommand::ReplaceToken)));
                 draft.confirm_replace = false;
-                draft.replaced = false;
-                draft.replace_sent = Some(view.states);
+                draft.replaced = None;
+                // One more answer than the last Replace still waiting
+                // (or than those already in).
+                let base = draft.replace_sent.unwrap_or(view.replaces);
+                draft.replace_sent = Some(base + 1);
             }
             if primary_button(ui, true, "Cancel").clicked() {
                 draft.confirm_replace = false;
@@ -217,8 +231,13 @@ fn replace_row(ui: &mut Ui, draft: &mut McpDraft, view: &McpView, actions: &mut 
         draft.confirm_replace = true;
         draft.confirm_copy = false;
     }
-    if draft.replaced {
-        small_note(ui, TOKEN_REPLACED);
+    match &draft.replaced {
+        Some(Ok(())) => small_note(ui, TOKEN_REPLACED),
+        Some(Err(e)) => {
+            let p = theme::palette_of(ui);
+            ui.add(egui::Label::new(RichText::new(e).color(p.bad_text)).wrap());
+        }
+        None => {}
     }
 }
 
@@ -375,8 +394,10 @@ mod tests {
         assert_eq!(sent(&actions), [McpCommand::ReplaceToken]);
     }
 
-    /// Final review item 11 (a): the replace is said only once the core's
-    /// next state comes without an error.
+    /// Final review item 11 (a) and code review: "A new token is in use"
+    /// is said only from the replace's own answer
+    /// (`Event::McpTokenReplaced`), never from a state answering another
+    /// command; a failed replace says why under its row.
     #[test]
     fn token_replaced_only_after_a_good_answer() {
         let ctx = egui::Context::default();
@@ -395,17 +416,33 @@ mod tests {
             !t.iter().any(|s| s == TOKEN_REPLACED),
             "not before the answer: {t:?}"
         );
+        // A clean state answering an earlier command (On, say) says
+        // nothing of the replace.
         state.apply(aemu_core::Event::McpState {
-            on: false,
-            port: 0,
-            error: Some("The token couldn't be saved.".into()),
+            on: true,
+            port: 50123,
+            error: None,
+        });
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
+        assert!(
+            !t.iter().any(|s| s == TOKEN_REPLACED),
+            "another command's answer: {t:?}"
+        );
+        // The replace's own answer: it failed, and says why.
+        state.apply(aemu_core::Event::McpTokenReplaced {
+            error: Some("Couldn't keep the AI connection's token: refused".into()),
         });
         let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
         assert!(
             !t.iter().any(|s| s == TOKEN_REPLACED),
             "a failed replace: {t:?}"
         );
-        // A replace that works says so.
+        assert!(
+            t.iter()
+                .any(|s| s == "Couldn't keep the AI connection's token: refused"),
+            "{t:?}"
+        );
+        // A replace that works says so (and the old failure goes).
         let mut actions = vec![];
         click(&ctx, REPLACE_LABEL, |ui| {
             section(ui, &mut draft, &state.mcp, &mut actions)
@@ -414,12 +451,16 @@ mod tests {
             section(ui, &mut draft, &state.mcp, &mut actions)
         });
         state.apply(aemu_core::Event::McpState {
-            on: false,
-            port: 0,
+            on: true,
+            port: 50123,
             error: None,
         });
         let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
+        assert!(!t.iter().any(|s| s == TOKEN_REPLACED), "{t:?}");
+        state.apply(aemu_core::Event::McpTokenReplaced { error: None });
+        let t = texts(&ctx, |ui| section(ui, &mut draft, &state.mcp, &mut vec![]));
         assert!(t.iter().any(|s| s == TOKEN_REPLACED), "{t:?}");
+        assert!(!t.iter().any(|s| s.starts_with("Couldn't keep")), "{t:?}");
     }
 
     /// Final review item 11 (b): a disabled Set says why, as small text.

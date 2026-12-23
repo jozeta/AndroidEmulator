@@ -643,10 +643,17 @@ pub enum Event {
     },
     /// The AI connection (F20): whether it listens, its kept port (0: none
     /// picked yet) and why the last command failed. Sent at start (off)
-    /// and after every `Command::Mcp`.
+    /// and after every `Command::Mcp` (a Replace token's failure is in
+    /// `McpTokenReplaced`, not here).
     McpState {
         on: bool,
         port: u16,
+        error: Option<String>,
+    },
+    /// The answer to `McpCommand::ReplaceToken` (sent just before its
+    /// `McpState`): `None` when the new token is kept and in use, else why
+    /// it isn't. No other command sends it.
+    McpTokenReplaced {
         error: Option<String>,
     },
     /// The AI connection's last calls, oldest first (at most
