@@ -194,7 +194,7 @@ const MAX_MARKER: u64 = 128;
 /// The host loopback as the emulator's guest sees it.
 const HOST_FROM_GUEST: &str = "10.0.2.2";
 /// Off on quit, window close and stop request waits at most this long.
-const OFF_LIMIT: Duration = Duration::from_secs(3);
+pub(crate) const OFF_LIMIT: Duration = Duration::from_secs(3);
 /// `FlowsChanged` comes at most this often.
 const FLOWS_EVERY: Duration = Duration::from_millis(100);
 /// How long a stopping store may take to remove its spill folder.

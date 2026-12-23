@@ -1044,3 +1044,11 @@ async fn device_gone_marks_rules_for_the_next_proxy_on() {
     assert_eq!(f.calls()[before..], [DevCall::Sweep]);
     assert!(!f.dirty());
 }
+
+/// Re-review R2: the inline sweep takes at most half the proxy's off
+/// budget, so clearing the device's proxy setting still fits after it.
+#[test]
+fn the_off_sweep_leaves_room_in_the_off_budget() {
+    assert!(OFF_SWEEP_LIMIT * 2 <= crate::proxy::OFF_LIMIT);
+    assert_eq!(OFF_SWEEP_LIMIT, Duration::from_millis(1500));
+}

@@ -2190,7 +2190,9 @@ pub const DEX_DIR_SWEEP_SCRIPT: &str = concat!(
     r#"case ${n#aemu-dex-} in *[!0-9a-f]*) continue;; esac; "#,
     r#"case $d in /data/user/*/*/cache/"$n") ;; *) continue;; esac; "#,
     r#"(cd -P -- "${d%/*}" 2>/dev/null || exit 3; p=$(pwd -P) || exit 3; "#,
-    r#"[ "$p" = "${d%/*}" ] || exit 3; "#,
+    // User 0's folder is a link to /data/data: its cache resolves there.
+    r#"c=${d%/*}; a=${c%/cache}; k=${a##*/}; u=${a%/*}; u=${u##*/}; "#,
+    r#"[ "$p" = "$c" ] || { [ "$u" = 0 ] && [ "$p" = "/data/data/$k/cache" ]; } || exit 3; "#,
     r#"if [ -d "./$n" ] && [ ! -L "./$n" ]; then rm -rf -- "./$n"; fi); done; echo ok"#,
 );
 
@@ -5959,7 +5961,7 @@ mod dex_dump_tests {
         }
         assert!(DEX_DIR_REMOVE_SCRIPT.contains(r#"rm -rf -- "./$2""#));
         assert!(DEX_DIR_SWEEP_SCRIPT.contains(r#"rm -rf -- "./$n""#));
-        assert!(DEX_DIR_SWEEP_SCRIPT.contains(r#"[ "$p" = "${d%/*}" ]"#));
+        assert!(DEX_DIR_SWEEP_SCRIPT.contains(r#"[ "$p" = "$c" ]"#));
     }
 
     #[test]
@@ -6045,12 +6047,20 @@ mod dex_dump_tests {
             DEX_DIR_SWEEP_SCRIPT
                 .starts_with("find /data/user/*/*/cache -maxdepth 1 -name 'aemu-dex-*' -type d")
         );
-        // The script with `/data/user` moved into a folder of this computer.
+        // The script with `/data/user` and `/data/data` moved into folders
+        // of this computer. As on a device, user 0's folder is a link to
+        // the data folder (review R1).
         let (_t, root) = real_tmp();
         let users = root.join("user");
-        let script = DEX_DIR_SWEEP_SCRIPT.replace("/data/user", users.to_str().expect("utf8"));
+        let data = root.join("data");
+        let script = DEX_DIR_SWEEP_SCRIPT
+            .replace("/data/user", users.to_str().expect("utf8"))
+            .replace("/data/data", data.to_str().expect("utf8"));
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&users).expect("users");
+        std::os::unix::fs::symlink(&data, users.join("0")).expect("user 0 link");
         for d in [
             "0/com.a/cache/aemu-dex-0a1b",
             "0/com.a/cache/aemu-dex-XYZ",
@@ -6090,7 +6100,7 @@ mod dex_dump_tests {
         assert_eq!(
             removed.lines().collect::<Vec<_>>(),
             [
-                format!("{u}/0/com.a/cache -rf -- ./aemu-dex-0a1b"),
+                format!("{}/com.a/cache -rf -- ./aemu-dex-0a1b", data.display()),
                 format!("{u}/10/com.b/cache -rf -- ./aemu-dex-ff"),
             ]
         );

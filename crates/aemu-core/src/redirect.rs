@@ -726,8 +726,9 @@ pub(crate) async fn proxy_off(core: &SharedCore, device: &str, adb: bool) {
     }
 }
 
-/// The longest inline sweep of [`proxy_off`].
-const OFF_SWEEP_LIMIT: Duration = Duration::from_secs(3);
+/// The longest inline sweep of [`proxy_off`]: half the 3 s off budget, so
+/// clearing the device's proxy setting still fits after it.
+const OFF_SWEEP_LIMIT: Duration = Duration::from_millis(1500);
 
 /// The device's proxy went off without its lock (its off ran out of time,
 /// or quit): every redirect of the device ends at once. No waiting here.
