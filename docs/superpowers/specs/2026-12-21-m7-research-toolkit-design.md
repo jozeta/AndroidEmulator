@@ -1207,9 +1207,13 @@ instead of falling back.
 **D21.6 Ways out.** The rules for an app are removed (rules deleted, chains removed when empty,
 checked with `-C` afterwards as `UNBLOCK_SH` does) on:
 - the switch off;
-- the app stopping: the `logevents` process-death marker for its last process, with a 10 s
-  `pidof` check as a backstop. Our own restarts (a bypass, watch or script spawn) hold the redirect
-  across the restart;
+- the app stopping: no process left running as the app's uid. The check counts them (every
+  `/proc/<pid>/status` whose `Uid:` line's real uid is the app's, so `:remote` processes and a
+  shared uid's other packages count too), at once after a `logevents` process-death marker of one
+  of the uid's packages and every 10 s as a backstop; the rules go when the count is 0 after a
+  process was seen (with none ever seen, only when the package no longer has the uid; an
+  unreadable answer removes nothing). Our own restarts (a bypass, watch or script spawn) hold the
+  redirect across the restart (until the count drops to 0 and a new process shows, at most 30 s);
 - the proxy switched off, device stop, window close and quit;
 - device-up: a stale-rule sweep flushes and removes `AEMU_REDIR` and `AEMU_REDIR6`, as the QUIC
   block's cleanup does.

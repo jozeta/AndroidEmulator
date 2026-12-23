@@ -376,7 +376,7 @@ async fn rules_stay_while_another_process_lives() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn death_marker_triggers_pidof_not_removal_alone() {
+async fn death_marker_triggers_uid_check_not_removal_alone() {
     let f = redirect_on_with_scripted_adb().await;
     f.alive.store(0, Ordering::SeqCst);
     // Lines that aren't a marker of the app's packages check nothing.
@@ -397,7 +397,7 @@ async fn death_marker_triggers_pidof_not_removal_alone() {
 }
 
 #[test]
-fn pidof_backstop_every_10_s() {
+fn uid_process_check_every_10_s() {
     let t0 = Instant::now();
     let mut s = Schedule::new(t0);
     assert_eq!(s.wake_at(t0), t0 + COUNT_EVERY);

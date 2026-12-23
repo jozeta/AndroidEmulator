@@ -373,10 +373,15 @@ release. Version 1.5.0 is set locally; no release is published.
   - **Plan calls kept:** (5) **JNI traces keep `.aemutraffic` format 3**: 1.4.0 opens a 1.5.0
     session and leaves out only the traces that include JNI registrations; `Preset::Jni` is never
     written to `FridaPlanEntry` (workspaces don't hold the new presets, and 1.4.0 would refuse the
-    whole `scripts.json`). (8) **"The app stopping" for the redirect:** `pidof <pkg>` every 10 s as
-    the backstop, a process-death marker seen at the Logcat feed point triggers an immediate
-    `pidof`, the rules go only when `pidof` finds no process, and our own restarts mark the package
-    "restarting" until the new pid shows (at most 30 s). (10) **DEX writer edges:** unchanged
+    whole `scripts.json`). (8) **"The app stopping" for the redirect:** the check counts the
+    processes running as the redirected uid (`aemu-adb` `REDIR_ALIVE_SH`: every
+    `/proc/<pid>/status` whose `Uid:` line's real uid is the app's, so `:remote` processes and the
+    other packages of a shared uid count too; `redirect::check_alive`), every 10 s as the backstop
+    and at once (at most once a second) after a process-death marker of one of the uid's packages
+    seen at the Logcat feed point; the rules go only when the count is 0 after a process was seen
+    (0 with none ever seen reads the packages again and removes them only when the package no
+    longer has the uid; an unreadable answer removes nothing), and our own restarts hold the
+    redirect until the count drops to 0 and a new process shows (at most 30 s). (10) **DEX writer edges:** unchanged
     methods' debug info is re-encoded with remapped indexes (byte-equal when no index moved); an
     unchanged non-jumbo `const-string` pushed past 65 535 refuses the build ("This DEX has too many
     strings to add more"); a new superclass or interface defined later in the same DEX is refused,

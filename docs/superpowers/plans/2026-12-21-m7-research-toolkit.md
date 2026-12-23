@@ -117,9 +117,10 @@ The spec's Calls stand as approved. These are the gaps this plan settled; each i
    - the analysis-completeness notes → `Masvs::Info` ("Analysis notes"), listed in the report's appendix and never as issues.
 7. **`Inspect` is a plain enum** (`Classes`, `Memory`, `Keystore`); its inputs ride in the command. A Keystore read with "Also watch key use" is an Inspect that lasts until stopped, and still counts as the app's one Inspect (T12, T19).
 8. **"The app stopping" for the redirect** (D21.6):
-   - **Backstop:** `pidof <pkg>` every 10 s.
-   - **Marker:** a process-death marker for the package, seen at the logcat feed point when a Logcat stream runs, triggers an immediate `pidof`. The rules go only when `pidof` finds no process, since another process of the app may live.
-   - **Our own restarts:** they mark the package "restarting" until the new spawn's pid is seen (at most 30 s) (T27).
+   - **The check (as built):** it counts the processes running as the app's uid (`aemu-adb` `REDIR_ALIVE_SH`: every `/proc/<pid>/status` whose `Uid:` line's real uid is the app's), so `:remote` processes and the other packages of a shared uid count too; `pidof <pkg>` (the plan's first choice) would miss them.
+   - **Backstop:** the check every 10 s.
+   - **Marker:** a process-death marker for one of the uid's packages, seen at the logcat feed point when a Logcat stream runs, triggers the check at once (at most once a second). The rules go only when the count is 0 after a process was seen, since another process of the app may live; 0 with none ever seen reads the packages again and removes the rules only when the package no longer has the uid, and an unreadable answer removes nothing.
+   - **Our own restarts:** they hold the redirect until the count drops to 0 and a new process shows (at most 30 s) (T27).
 9. **Sweep crash attribution and thumbnails** (D16.1):
    - **Crashes:** after each activity's window, one `logcat -b crash -d -v threadtime -T '<device time at launch>'` (never clearing a buffer), parsed with `parse_threadtime`. A crash counts when its text names `Process: <pkg>, PID: <pid of that launch>`.
    - **Screenshots:** the core sends each PNG once and keeps none. The app makes the 360 px thumbnail (`image` lives only there, P-6) and keeps it as PNG for "Save sheet…" (T30).
@@ -1987,8 +1988,8 @@ async fn rules_removed_on_every_way_out() {
   - `consent_text_exact`;
   - `shared_uid_names_all_packages` ("shared uid: a, b");
   - `rules_stay_while_another_process_lives`;
-  - `death_marker_triggers_pidof_not_removal_alone`;
-  - `pidof_backstop_every_10_s`;
+  - `death_marker_triggers_uid_check_not_removal_alone`;
+  - `uid_process_check_every_10_s`;
   - `our_restart_holds_redirect`;
   - `other_ports_counter_read_every_5_s`;
   - `counter_parse_mutations_never_panic`;
