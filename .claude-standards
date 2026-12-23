@@ -1,4 +1,3 @@
 # Per-app decisions and reasoned waivers for the app standards
 # (~/Desktop/code/tools/standards/STANDARDS.md). key=value, parsed, never executed.
 baseline=2026-11              # held to the full security and UX baseline (rollout rules count as important)
-open-blocker=third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all crate licenses) must ship with any distributed binary; generate a notices file and link it from About before the first release

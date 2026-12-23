@@ -12,6 +12,7 @@ mod device_window;
 mod dialogs;
 mod export_dialog;
 mod first_run;
+mod icon;
 mod library;
 mod logging;
 mod mcp_settings;
@@ -69,7 +70,7 @@ fn main() -> eframe::Result {
         }
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: icon::with_app_icon(egui::ViewportBuilder::default())
             .with_title("AndroidEmulator")
             .with_inner_size([960.0, 640.0])
             .with_min_inner_size([720.0, 480.0]),
@@ -86,7 +87,7 @@ fn main() -> eframe::Result {
 /// there is no console to print to).
 fn already_running() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: icon::with_app_icon(egui::ViewportBuilder::default())
             .with_title("AndroidEmulator")
             .with_inner_size([360.0, 130.0])
             .with_resizable(false),

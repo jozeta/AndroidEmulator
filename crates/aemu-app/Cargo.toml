@@ -36,6 +36,8 @@ license-file = "../../LICENSE"
 formats = ["app", "dmg", "nsis"]
 out-dir = "../../target/packager"
 binaries = [{ path = "aemu-app", main = true }]
+# The app icon (DES-ICON-1), drawn from assets/icon.svg; the windows embed assets/icon.png.
+icons = ["../../assets/icon.icns", "../../assets/icon.ico", "../../assets/icon.png"]
 # The third-party license notices (also embedded in the app, About →
 # Third-party licenses…). A plain file path lands by its file name in the
 # package root: Contents/Resources on macOS, beside the .exe with NSIS.

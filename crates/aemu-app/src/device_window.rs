@@ -1451,7 +1451,7 @@ impl DeviceWindow {
     /// The window has the phone's size and can't be resized by hand (no bars
     /// beside the screen); the app turns it on rotation.
     fn viewport_builder(&self) -> ViewportBuilder {
-        ViewportBuilder::default()
+        crate::icon::with_app_icon(ViewportBuilder::default())
             .with_inner_size(self.initial_size)
             .with_resizable(false)
             .with_maximize_button(false)

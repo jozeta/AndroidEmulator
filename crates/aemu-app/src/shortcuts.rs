@@ -210,7 +210,7 @@ pub fn viewport() -> egui::ViewportId {
 /// Shows the Shortcuts window (its own window, so it stays in front of
 /// whichever window asked for it); true once the user closed it.
 pub fn show_window(ctx: &egui::Context) -> bool {
-    let builder = egui::ViewportBuilder::default()
+    let builder = crate::icon::with_app_icon(egui::ViewportBuilder::default())
         .with_title("Keyboard shortcuts — AndroidEmulator")
         .with_inner_size([380.0, 640.0])
         .with_resizable(false);

@@ -16,7 +16,7 @@ M6 (app-testing toolkit and APK workbench) and M7 (research toolkit) are impleme
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
 > run of M2, M2b, M3a, M3b, M4, M5, Highlights, the file browser and editor, the SQLite editor, M6
-> and M7 on macOS is still to be done. Windows is untested and there are no installers yet. Design:
+> and M7 on macOS is still to be done. Windows is untested; the macOS download is signed and notarized. Design:
 > [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
@@ -144,12 +144,18 @@ don't run on any emulator.
 
 ## Installation
 
-There are no installers yet (signed ones are planned: macOS Apple Silicon notarized, Windows x64).
+**macOS (Apple Silicon):** download `AndroidEmulator_1.5.0_aarch64.dmg` from the
+[Releases](https://github.com/jozeta/AndroidEmulator/releases) page, open it and drag
+AndroidEmulator to Applications. The app is signed with a Developer ID and notarized by Apple, so
+it opens without a warning.
+
+**Windows (x64):** there is no installer yet (Windows is untested). Build from source.
+
 Build from source:
 
 ```sh
 # Rust via rustup (stable, see rust-toolchain.toml)
-git clone <repository> && cd AndroidEmulator
+git clone https://github.com/jozeta/AndroidEmulator.git && cd AndroidEmulator
 cargo run --release -p aemu-app
 ```
 

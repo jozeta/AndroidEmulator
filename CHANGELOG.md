@@ -23,6 +23,8 @@ only traces that include JNI registrations) and `.aemuworkspace` stays format 1,
 entries `assessment.json`, `lab.json` and `annotations/` that 1.4.0 skips. The live run on macOS
 is still to be done, so the README has no screenshots of the new views yet; Windows is untested.
 
+- **The app has its own icon** (an "A" on a blue tile) on every window, in the Dock and in the
+  macOS download, which is signed with a Developer ID and notarized by Apple.
 - **AI connection: a read-only MCP server for an assistant on this computer.** Settings has an
   **AI connection** section. **Turn on the AI connection** listens on `127.0.0.1` only, at a port
   picked at random from 49152–65535 the first time and then kept (change it under **Port** while

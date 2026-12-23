@@ -1659,7 +1659,7 @@ impl WorkbenchWindows {
     pub fn show(&self, ctx: &egui::Context, commands: &Sender<Command>) {
         for h in &self.windows {
             let title = lock(&h.state).title();
-            let builder = egui::ViewportBuilder::default()
+            let builder = crate::icon::with_app_icon(egui::ViewportBuilder::default())
                 .with_title(title)
                 .with_inner_size([1100.0, 720.0])
                 .with_min_inner_size([640.0, 400.0]);
