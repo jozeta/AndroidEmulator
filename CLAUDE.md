@@ -29,7 +29,8 @@ Processes tab's right-click menu, Properties window and redesigned tree), M4 (ap
 Frida, 1.2.0, branch `m4-app-analysis-frida`), M3b (traffic power tools, 1.1.0, branch
 `m3b-traffic-power-tools`), M3a (traffic and certificates, 1.0.0, branch `m3a-traffic-certs`), M2b
 (researcher tools, 0.3.0, branch `m2b-researcher-tools`) and M2 (developer tools, 0.2.0, branch
-`m2-developer-tools`). Not pushed or merged yet. The live run on macOS of M2, M2b, M3a, M3b, M4, M5,
+`m2-developer-tools`). All of them are merged into `main` and public at
+https://github.com/jozeta/AndroidEmulator since 2026-12-23. The live run on macOS of M2, M2b, M3a, M3b, M4, M5,
 Highlights, the file browser and editor, the SQLite editor and M6 (Research and Play Store devices,
 panels, proxy, certificate injection, captures, the M3b views, Frida, App analysis, TLS rejections,
 workspaces, Files, the viewer and the Database view, scripts, bypasses, the launcher, the workbench
@@ -76,7 +77,9 @@ uninstall) before the first public release. (6) Legal read of the AI connection 
 release. (7) Legal read of the byte patterns of compiled BoringSSL code inside Flutter's engine
 (`aemu-frida` `flutter_patterns.rs`, made from a survey of public engine builds; the engine is never
 downloaded or bundled) used by the Flutter TLS bypass (M7 F15, T26) before the first public
-release. Version 1.5.0 is set locally; no release is published.
+release. **Owner decision 2026-12-23:** the repo went public and 1.5.0 was released (a signed and
+notarized macOS dmg built and notarized locally, no Windows installer) before the legal reads (3) to
+(7) were done; they stay open and must still be done.
 
 ## Decisions (don't reopen without the owner)
 
@@ -497,4 +500,4 @@ In M1 adb is a plain CLI wrapper around Google's `adb` binary (no `adb_client` c
   `crates/aemu-app/Cargo.toml` equal to `VERSION`.
 - The README stays detailed: what it is, installation, configuration and settings, how-tos, and
   screenshots in a grid with a caption under each.
-- There is no GitHub remote yet. Don't push or create repos unless asked.
+- The repo is public on GitHub (`jozeta/AndroidEmulator`, `main` protected). Push only when asked.
