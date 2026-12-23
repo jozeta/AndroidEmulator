@@ -720,7 +720,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use time::OffsetDateTime;
 
-    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
     const BEARER: &str = "Authorization: Bearer abcdef0123456789"; // secret-scan:allow
 
     struct Fx {

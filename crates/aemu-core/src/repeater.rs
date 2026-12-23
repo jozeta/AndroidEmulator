@@ -910,7 +910,7 @@ mod tests {
         assert!(why.contains("request line"), "{why}");
         let why = parse_target("https://user@a.test").unwrap_err();
         assert!(why.contains("user name"), "{why}");
-        let why = parse_target("ws://a.test").unwrap_err();
+        let why = parse_target("ws://a.test").unwrap_err(); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- fake test value
         assert!(why.contains("http:// or https://"), "{why}");
     }
 

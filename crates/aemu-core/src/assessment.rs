@@ -1349,7 +1349,7 @@ mod report_tests {
     use super::*;
     use time::UtcOffset;
 
-    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
 
     fn plus_one(h: u8, m: u8) -> OffsetDateTime {
         time::macros::datetime!(2026-12-21 00:00 +01:00)

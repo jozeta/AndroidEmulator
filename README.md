@@ -1037,7 +1037,7 @@ message), **Open session…** shows a saved one read-only under the banner "Save
 read-only" while live traffic keeps recording, and **Close session** goes back to it. What an
 export, copy or save did, or why it failed, shows right under these buttons.
 
-**WebSockets.** `ws://` and `wss://` connections pass through the proxy (a `wss` server's
+**WebSockets.** `ws://` and `wss://` connections pass through the proxy (a `wss` server's <!-- nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- names the protocol, no connection -->
 certificate is checked like an HTTPS server's) and show as one row each, with the scheme `ws` or
 `wss` and status 101 while open; the row ends when the socket closes (an error when it broke off
 without a close). Every message is recorded: direction, time, kind (text, binary, ping, pong,

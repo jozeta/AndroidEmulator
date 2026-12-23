@@ -6,7 +6,7 @@ use crate::workspace::{NewWorkspace, WorkspaceProxy, WorkspaceScripts, Workspace
 use aemu_platform::AppPaths;
 
 const SALT: &str = "00112233445566778899aabbccddeeff";
-const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
 
 fn hex_sha256(bytes: &[u8]) -> String {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)

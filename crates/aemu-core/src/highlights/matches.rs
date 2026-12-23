@@ -946,7 +946,7 @@ mod tests {
         assert_eq!(shown.text.get(shown.mark.unwrap()), Some("bc"));
     }
 
-    const SECRET: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+    const SECRET: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
 
     #[test]
     fn shown_redacts_unless_revealed() {

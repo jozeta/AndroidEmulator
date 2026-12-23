@@ -186,7 +186,7 @@ mod tests {
     fn secrets_straddling_the_cut_leave_no_prefix() {
         for secret in [
             "password=abcdefghijklmnop",     // secret-scan:allow
-            "AKIAABCDEFGHIJKLMNOP",          // secret-scan:allow
+            "AKIAABCDEFGHIJKLMNOP", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             "Bearer abcdef0123456789abcdef", // secret-scan:allow
         ] {
             for inside in [1, 4, 8, 12, 18] {

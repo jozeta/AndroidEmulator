@@ -2663,7 +2663,7 @@ mod tests {
     #[test]
     fn secret_in_a_response_body_is_a_finding_without_text() {
         // Beyond the first 4 KiB, so the whole body is scanned.
-        let res = format!("{}{{\"k\":\"AKIAQWERTYUIOPASDFGH\"}}", "x ".repeat(5000)); // secret-scan:allow
+        let res = format!("{}{{\"k\":\"AKIAQWERTYUIOPASDFGH\"}}", "x ".repeat(5000)); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let d = https(&[], &[("Content-Type", "application/json")]);
         let f = check(&d, "", &res);
         assert!(
@@ -2715,7 +2715,7 @@ mod tests {
     #[test]
     fn aws_key_in_a_response_is_high() {
         let res = format!(
-            "{} {{\"k\":\"AKIAQWERTYUIOPASDFGH\"}}", // secret-scan:allow
+            "{} {{\"k\":\"AKIAQWERTYUIOPASDFGH\"}}", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             "jane.doe@example.com ".repeat(40)
         );
         let f = check(&https(&[], &[]), "", &res);
@@ -2737,7 +2737,7 @@ mod tests {
             .iter()
             .map(|n| (n.as_str(), "password=hunter2hunter2")) // secret-scan:allow
             .collect();
-        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow
+        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let f = check(&https(&req, &[]), "", res);
         assert_eq!(
             secret(&f, Side::Response, Where::Body, "aws-key"),
@@ -2765,7 +2765,7 @@ mod tests {
             &[
                 ("Authorization", "Bearer abcdef0123456789abcdef"), // secret-scan:allow
                 ("Cookie", "api_key=abcdef0123456789"),             // secret-scan:allow
-                ("X-Api-Key", "AKIAQWERTYUIOPASDFGH"),              // secret-scan:allow
+                ("X-Api-Key", "AKIAQWERTYUIOPASDFGH"), // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             ],
             &[],
         );
@@ -2790,7 +2790,7 @@ mod tests {
 
     #[test]
     fn secret_rule_hit_on_an_unlisted_query_name_is_token_in_url() {
-        let d = flow("https", "/v1/items?k=AKIAQWERTYUIOPASDFGH", &[], &[]); // secret-scan:allow
+        let d = flow("https", "/v1/items?k=AKIAQWERTYUIOPASDFGH", &[], &[]); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let f = check(&d, "", "");
         assert!(
             f.iter().any(|f| f.kind == FindingKind::TokenInUrl
@@ -3155,11 +3155,11 @@ mod tests {
         res.push(("Server", "Apache/2.4.1"));
         let mut req: Vec<(&str, &str)> = keys
             .iter()
-            .map(|k| (k.as_str(), "AKIAQWERTYUIOPASDFGH")) // secret-scan:allow
+            .map(|k| (k.as_str(), "AKIAQWERTYUIOPASDFGH")) // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             .collect();
         req.push(("Authorization", auth.as_str()));
         let query: Vec<String> = (0..20)
-            .map(|i| format!("sid{i}=AKIAQWERTYUIOPASDFGH")) // secret-scan:allow
+            .map(|i| format!("sid{i}=AKIAQWERTYUIOPASDFGH")) // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             .collect();
         let path = format!("/v1?{}", query.join("&"));
         let d = flow("https", &path, &req, &res);
@@ -3244,7 +3244,7 @@ mod tests {
             "{f:?}"
         );
         // A name the secret rules flag is never shown.
-        let d = https(&[], &[("Set-Cookie", "AKIAQWERTYUIOPASDFGH=1; Secure")]); // secret-scan:allow
+        let d = https(&[], &[("Set-Cookie", "AKIAQWERTYUIOPASDFGH=1; Secure")]); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let f = check(&d, "", "");
         assert!(
             has(
@@ -4688,7 +4688,7 @@ mod tests {
             ],
         );
         d.summary.package = Some("com.example.leaky".into());
-        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow
+        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let found = check(&d, "", res);
         for kind in [
             FindingKind::Secret,
@@ -4704,7 +4704,7 @@ mod tests {
             "tokVALUE9f8e7d6c5b",   // secret-scan:allow
             "CKVALUE1234567",       // secret-scan:allow
             "SETCKVALUE98765",      // secret-scan:allow
-            "AKIAQWERTYUIOPASDFGH", // secret-scan:allow
+            "AKIAQWERTYUIOPASDFGH", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             "nginx/1.18.0",
         ] {
             assert!(!md.contains(value), "{value} in\n{md}");

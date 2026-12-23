@@ -1448,7 +1448,7 @@ mod highlight_tests {
     fn secret_looking_word_in_a_hand_edited_file_is_dropped_with_warning() {
         // A hand edit can't sneak a secret in, even marked as a plain word.
         let (s, warning) = load_text(
-            "[highlights]\nversion = 1\n[[highlights.words]]\npattern = \"AKIAABCDEFGHIJKLMNOP\"\nsession_only = false\n[[highlights.words]]\npattern = \"fine\"\n", // secret-scan:allow
+            "[highlights]\nversion = 1\n[[highlights.words]]\npattern = \"AKIAABCDEFGHIJKLMNOP\"\nsession_only = false\n[[highlights.words]]\npattern = \"fine\"\n", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         );
         assert_eq!(s.highlights.words, vec![word("fine")]);
         let warning = warning.expect("a warning");

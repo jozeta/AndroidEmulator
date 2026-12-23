@@ -1850,7 +1850,7 @@ mod tests {
         assert!(!lower.is_key(&key, 5));
     }
 
-    const JWT_LINE: &str = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow
+    const JWT_LINE: &str = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token
     const BEARER_LINE: &str = "Authorization: Bearer abcdef0123456789"; // secret-scan:allow
     const PASSWORD_LINE: &str = "login password=hunter2hunter2 ok"; // secret-scan:allow
 
@@ -1980,7 +1980,7 @@ mod tests {
             .collect();
         assert_eq!(
             secret,
-            ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"]
+            ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"] // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         );
         assert_eq!(segments[0].text, "token ");
         assert_eq!(segments[0].label, None);
@@ -2323,7 +2323,7 @@ mod tests {
         assert_eq!(near.hits.len(), 1);
         assert_eq!(
             &JWT_LINE[near.hits[0].start..near.hits[0].end],
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl" // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
         );
         assert!(b.secret_info(0).is_some() && b.look(0).secret);
     }

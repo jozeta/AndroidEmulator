@@ -665,7 +665,7 @@ mod tests {
                 "/x",
             )],
             suppressions: vec![],
-            notes: "key AKIAABCDEFGHIJKLMNOP".into(), // secret-scan:allow (a fake key)
+            notes: "key AKIAABCDEFGHIJKLMNOP".into(), // secret-scan:allow (a fake key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             app_version: "1.4.0".into(),
             lab: None,
         }

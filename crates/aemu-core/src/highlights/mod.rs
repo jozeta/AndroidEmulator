@@ -686,7 +686,7 @@ mod tests {
     fn words_to_save_leave_out_a_secret_look_without_the_flag() {
         // Final review A M5: never written, even when a caller built the
         // list without marking the word session-only.
-        let secret = word("AKIAABCDEFGHIJKLMNOP", false, false); // secret-scan:allow
+        let secret = word("AKIAABCDEFGHIJKLMNOP", false, false); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         assert!(!secret.session_only);
         let s = HighlightSettings::with_words(vec![secret, word("token", false, false)]);
         let saved: Vec<&str> = s
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn looks_secret_matches_redact_rule() {
-        assert!(looks_secret("AKIAABCDEFGHIJKLMNOP")); // secret-scan:allow
+        assert!(looks_secret("AKIAABCDEFGHIJKLMNOP")); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         assert!(!looks_secret("password"));
     }
 
@@ -806,7 +806,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_highlights_marks_session_only_and_emits_state() {
         let (_tmp, core, events) = core_with(None);
-        let secret = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+        let secret = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let mut stale_flag = word("plain", false, false);
         stale_flag.session_only = true; // the core decides, not the sender
         crate::commands::handle(

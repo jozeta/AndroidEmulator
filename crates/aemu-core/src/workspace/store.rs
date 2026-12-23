@@ -1387,7 +1387,7 @@ mod tests {
             "no temporary file is left"
         );
         // A refused manifest leaves the old one as it was.
-        changed.name = "AKIAABCDEFGHIJKLMNOP".into(); // secret-scan:allow
+        changed.name = "AKIAABCDEFGHIJKLMNOP".into(); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         assert_eq!(
             store.save_manifest(&changed),
             Err(WorkspaceError::LooksSecret)
@@ -1769,11 +1769,11 @@ mod tests {
         let (_d, _p, store) = setup();
         let m = store.create("Plain", plain()).unwrap();
         assert_eq!(
-            store.rename(&m.id, "AKIAABCDEFGHIJKLMNOP"), // secret-scan:allow
+            store.rename(&m.id, "AKIAABCDEFGHIJKLMNOP"), // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             Err(WorkspaceError::LooksSecret)
         );
         assert_eq!(
-            store.create("ASIAABCDEFGHIJKLMNOP", plain()), // secret-scan:allow
+            store.create("ASIAABCDEFGHIJKLMNOP", plain()), // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             Err(WorkspaceError::LooksSecret)
         );
         assert_eq!(store.load(&m.id).unwrap().name, "Plain");

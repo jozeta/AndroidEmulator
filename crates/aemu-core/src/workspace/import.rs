@@ -1035,7 +1035,7 @@ mod tests {
     use std::sync::Arc;
     use time::OffsetDateTime;
 
-    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+    const AWS: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
 
     struct Fx {
         dir: tempfile::TempDir,

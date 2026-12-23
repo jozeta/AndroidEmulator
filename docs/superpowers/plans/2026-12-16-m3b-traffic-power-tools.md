@@ -360,7 +360,7 @@ Choices the spec leaves open. Each is reversible; the cost of a wrong one is rew
 - [x] **Step 4: Run** all checks → PASS. README "Compare two requests"; CHANGELOG.
 - [x] **Step 5: Commit** `Compare two flows side by side`.
 
-### Task 20: WebSockets (`ws://` and `wss://`)
+### Task 20: WebSockets (`ws://` and `wss://`) <!-- nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- names the protocol, no connection -->
 
 **Files:** Create `crates/aemu-proxy/src/ws.rs`, `crates/aemu-proxy/tests/websocket.rs`. Modify `crates/aemu-proxy/{Cargo.toml,src/handler.rs,src/upstream.rs,src/flow.rs,src/store.rs,src/session.rs,src/har.rs,src/lib.rs}`, `crates/aemu-core/src/{flowquery.rs,lib.rs}`, `Cargo.toml` (workspace entries for `hyper-tungstenite`, `tokio-tungstenite`).
 

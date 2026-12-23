@@ -1823,7 +1823,7 @@ mod tests {
 
     #[test]
     fn snippets_redacted_until_show_secret_text() {
-        const SECRET: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+        const SECRET: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let w = word("needle");
         let mut list = MatchList::default();
         list.push(entry(

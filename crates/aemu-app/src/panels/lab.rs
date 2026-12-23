@@ -1686,7 +1686,7 @@ mod tests {
     #[test]
     fn write_up_lists_secret_pieces_and_picks_a_file() {
         let mut v = view();
-        v.set_notes("c1", "key AKIAABCDEFGHIJKLMNOP").unwrap(); // secret-scan:allow (a fake key)
+        v.set_notes("c1", "key AKIAABCDEFGHIJKLMNOP").unwrap(); // secret-scan:allow (a fake key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let mut d = WriteUpDialog::new(WS, &v);
         assert_eq!(d.preview.secret_looking.len(), 1);
         let ctx = egui::Context::default();
@@ -1723,7 +1723,7 @@ mod tests {
     /// carries the previewed view, whose pieces are the ones listed.
     #[test]
     fn write_up_writes_the_previewed_view_after_notes_renumber() {
-        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key)
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let v = view();
         let mut d = WriteUpDialog::new(WS, &v);
         assert!(d.preview.secret_looking.is_empty());
@@ -1759,7 +1759,7 @@ mod tests {
     fn new_lab_view_resets_open_write_up() {
         let mut p = panel();
         let mut v = view();
-        v.set_notes("c1", "key AKIAABCDEFGHIJKLMNOP").unwrap(); // secret-scan:allow (a fake key)
+        v.set_notes("c1", "key AKIAABCDEFGHIJKLMNOP").unwrap(); // secret-scan:allow (a fake key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         p.set_view(Some(Arc::new(v.clone())));
         let mut d = WriteUpDialog::new(WS, &v);
         d.ticked.insert(d.preview.secret_looking[0].0);

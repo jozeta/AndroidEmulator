@@ -3334,7 +3334,7 @@ mod tests {
             crate::has_secret
         ));
         let mut far = vec![b'a'; 20_000];
-        far.extend_from_slice(b" AKIAABCDEFGHIJKLMNOP "); // secret-scan:allow
+        far.extend_from_slice(b" AKIAABCDEFGHIJKLMNOP "); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         assert!(aemu_proxy::has_credentials(&d, &far, crate::has_secret));
         // Percent-encoded: masked by Redact, so it counts.
         let mut enc = d.clone();

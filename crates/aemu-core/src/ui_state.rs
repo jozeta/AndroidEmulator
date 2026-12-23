@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     /// A fake AWS key: matches a secret rule.
-    const FAKE_KEY: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+    const FAKE_KEY: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
 
     #[test]
     fn filter_with_secret_is_not_saved() {

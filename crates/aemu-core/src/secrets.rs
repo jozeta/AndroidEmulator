@@ -329,7 +329,7 @@ mod tests {
         let pem = "-----BEGIN PRIVATE KEY-----\nAKIAABCDEFGHIJKLMNOP\n-----END PRIVATE KEY-----"; // secret-scan:allow
         assert_eq!(redaction_ranges(pem), vec![(0, pem.len())]);
         // Two separate keys stay two ranges, in order.
-        let two = "AKIAABCDEFGHIJKLMNOP x AKIAQRSTUVWXYZABCDEF"; // secret-scan:allow
+        let two = "AKIAABCDEFGHIJKLMNOP x AKIAQRSTUVWXYZABCDEF"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let ranges = redaction_ranges(two);
         assert_eq!(ranges.len(), 2);
         assert!(ranges[0].1 <= ranges[1].0);
@@ -346,7 +346,7 @@ mod tests {
         let (hits, cut) = scan_all(&tokens, 1000);
         assert_eq!(hits.len(), 40);
         assert!(!cut);
-        let far = format!("{}AKIAABCDEFGHIJKLMNOP", "x ".repeat(100_000)); // secret-scan:allow
+        let far = format!("{}AKIAABCDEFGHIJKLMNOP", "x ".repeat(100_000)); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let (hits, _) = scan_all(&far, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].start, 200_000);
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn jwt_is_found() {
-        let t = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow
+        let t = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token
         assert!(rules_of(t).contains(&"jwt"));
     }
 
@@ -408,7 +408,7 @@ mod tests {
 
     #[test]
     fn aws_and_google_keys_are_found() {
-        assert_eq!(rules_of("id AKIAABCDEFGHIJKLMNOP"), vec!["aws-key"]); // secret-scan:allow
+        assert_eq!(rules_of("id AKIAABCDEFGHIJKLMNOP"), vec!["aws-key"]); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let g = format!("k AIza{}", "a".repeat(35)); // secret-scan:allow
         assert_eq!(rules_of(&g), vec!["google-key"]);
     }
@@ -452,13 +452,13 @@ mod tests {
 
     #[test]
     fn more_key_kinds_are_found() {
-        assert_eq!(rules_of("id ASIAABCDEFGHIJKLMNOP"), vec!["aws-key"]); // secret-scan:allow
+        assert_eq!(rules_of("id ASIAABCDEFGHIJKLMNOP"), vec!["aws-key"]); // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         assert_eq!(
-            rules_of("-----BEGIN PGP PRIVATE KEY BLOCK-----"), // secret-scan:allow
+            rules_of("-----BEGIN PGP PRIVATE KEY BLOCK-----"), // secret-scan:allow nosemgrep: generic.secrets.security.detected-pgp-private-key-block.detected-pgp-private-key-block
             vec!["private-key"]
         );
         assert_eq!(
-            rules_of("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."),
+            rules_of("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."), // nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token -- fake test value
             vec!["jwt"]
         ); // secret-scan:allow
     }
@@ -497,7 +497,7 @@ mod tests {
         // More than MAX_HITS earlier hits in one window, and a key far
         // beyond the first 4 KiB: every rule present is named once.
         let t = format!(
-            "{}{} key AKIAQWERTYUIOPASDFGH token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", // secret-scan:allow
+            "{}{} key AKIAQWERTYUIOPASDFGH token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value, generic.secrets.security.detected-jwt-token.detected-jwt-token
             "a@example.com ".repeat(40),
             "x".repeat(20_000)
         );
@@ -674,12 +674,12 @@ mod tests {
     fn rules_agree_with_grep_e() {
         let lines = [
             "Start proc 4021:com.example.notes/u0a190",
-            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl", // secret-scan:allow
+            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl", // secret-scan:allow nosemgrep: generic.secrets.security.detected-jwt-token.detected-jwt-token
             "Authorization: Bearer abcdef0123456789",                      // secret-scan:allow
             "password=hunter2",                                            // secret-scan:allow
             r#"{"api_key": "abc123abc123"}"#,                              // secret-scan:allow
             "token=null",
-            "id AKIAABCDEFGHIJKLMNOP",         // secret-scan:allow
+            "id AKIAABCDEFGHIJKLMNOP", // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
             "-----BEGIN RSA PRIVATE KEY-----", // secret-scan:allow
             "mail jane.doe@example.com now",
             "key ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", // secret-scan:allow

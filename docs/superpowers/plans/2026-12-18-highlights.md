@@ -199,7 +199,7 @@ Each ruling names its reason and the cost if it is wrong.
   - `paint_runs_cover_the_text_without_gaps`;
   - `word_key_ignores_colour_and_on`;
   - `word_debug_shows_length_only` (no pattern in `format!("{:?}")`);
-  - `looks_secret_matches_redact_rule` (`AKIAABCDEFGHIJKLMNOP` with `// secret-scan:allow`);
+  - `looks_secret_matches_redact_rule` (`AKIAABCDEFGHIJKLMNOP` with `// secret-scan:allow`); <!-- nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value -- names the protocol, no connection -->
   - `random_patterns_never_panic` (seeded, 5 000 patterns × 20 inputs);
   - `random_inputs_marks_are_valid` (sorted, non-empty, on boundaries, inside the text).
 - [ ] **Step 2: Run** `cargo test -p aemu-core highlights::` → FAIL (module missing).

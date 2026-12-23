@@ -1,0 +1,19 @@
+# Reviewed gitleaks findings (2026-12-23): all are deliberate test fixtures, not secrets.
+# The RFC 6455 sample WebSocket key, demo JWTs (sub 1234), "hunter2" and made-up test tokens.
+# Fingerprints are commit:file:rule:line; findings in new code get a secret-scan:allow comment instead.
+206b1dd79925ba5d64e0075e822b75fc7838b93e:crates/aemu-app/src/view_state.rs:generic-api-key:873
+21a2f3fb77bdf1e9922769f6cf203b5f9ef563e6:crates/aemu-core/src/tools/search.rs:generic-api-key:276
+21a2f3fb77bdf1e9922769f6cf203b5f9ef563e6:crates/aemu-core/src/tools/search.rs:generic-api-key:299
+2a290fe8e90e9dc39a2872eead0defba4e0e2c65:crates/aemu-app/src/panels/logcat.rs:jwt:1673
+939b1240837ad47d9393d51a1311e272b7a09a80:crates/aemu-proxy/tests/websocket.rs:generic-api-key:503
+939b1240837ad47d9393d51a1311e272b7a09a80:crates/aemu-proxy/tests/websocket.rs:generic-api-key:526
+9415cf1a06406cb655ef8a1ed0d53cd9607bf949:crates/aemu-proxy/tests/end_to_end.rs:generic-api-key:619
+9415cf1a06406cb655ef8a1ed0d53cd9607bf949:crates/aemu-proxy/tests/end_to_end.rs:generic-api-key:673
+a37ab628aa68c1e003eeceb251f7884905d66204:crates/aemu-proxy/src/handler.rs:generic-api-key:959
+a37ab628aa68c1e003eeceb251f7884905d66204:crates/aemu-proxy/tests/end_to_end.rs:generic-api-key:965
+d016566184067da1621c391059094d1f2d342403:crates/aemu-core/src/secrets.rs:jwt:251
+d7939921cfc291d0260b402c5f40a35d04e0b3d6:crates/aemu-app/src/panels/viewer/tests.rs:generic-api-key:372
+d9e70e5f1b7944f910271b4103e90606d86d0e97:crates/aemu-app/src/panels/logcat.rs:jwt:2052
+ebc4835ddd0c7bd9dc289a7020989f4dcf407cc6:crates/aemu-app/src/panels/frida.rs:generic-api-key:1195
+f56e4abd80537374e6b0d3d4e0a7279eb0139c86:crates/aemu-proxy/src/har.rs:generic-api-key:1008
+f56e4abd80537374e6b0d3d4e0a7279eb0139c86:crates/aemu-proxy/src/har.rs:generic-api-key:981

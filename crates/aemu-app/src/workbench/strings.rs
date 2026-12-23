@@ -807,7 +807,7 @@ mod tests {
         reason = "one range is the case tested"
     )]
     fn strings_hits_draw_secret_ranges_without_hover() {
-        let snippet = "key=AKIAABCDEFGHIJKLMNOP end"; // secret-scan:allow (fake test key)
+        let snippet = "key=AKIAABCDEFGHIJKLMNOP end"; // secret-scan:allow (fake test key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let job = hit_job(snippet, &[0..3], &[4..24], &FontId::monospace(12.0), &DARK);
         assert_eq!(job.text, snippet);
         let at = |byte: usize| {

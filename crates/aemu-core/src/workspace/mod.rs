@@ -1599,7 +1599,7 @@ mod tests {
         // The stored notes change after the preview (an answer in flight):
         // the write-up is the previewed view's, so a piece the preview never
         // listed can't be written, whatever numbers were ticked.
-        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key)
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow (a fake key) nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         run(
             &core,
             WorkspaceCommand::SetLabNotes {
@@ -1691,7 +1691,7 @@ mod tests {
     async fn report_command_writes_the_previewed_report() {
         use crate::assessment::{ReportInput, ReportItem, report_preview};
         let (dir, core, id, events) = fx();
-        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+        let aws = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow nosemgrep: generic.secrets.security.detected-aws-access-key-id-value.detected-aws-access-key-id-value
         let now = OffsetDateTime::now_utc();
         let input = ReportInput {
             workspace: "Assessment".into(),

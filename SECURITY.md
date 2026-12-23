@@ -338,7 +338,7 @@ with leaf certificates signed by the device's CA.
   "Tunnel (not inspected)" flows when they end or their connection closes, and as errors when no
   address could be reached, the port wasn't used in time, the client closed before the server was
   reached, or the tunnel closed without carrying any data.
-- **WebSockets** (`ws://` and `wss://`, plain or inside a tunnel) are answered by the proxy
+- **WebSockets** (`ws://` and `wss://`, plain or inside a tunnel) are answered by the proxy <!-- nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- names the protocol, no connection -->
   itself, never by hudsucker's WebSocket code: only valid upgrades (HTTP/1.1, a key, version 13;
   otherwise 400) for `http`, `https`, `ws` or `wss` URLs (any other scheme gets 501). The name is
   resolved and checked like a CONNECT's, the proxy connects to those addresses itself (the next
